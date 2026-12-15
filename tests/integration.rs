@@ -289,3 +289,220 @@ fn smp_parallel_js_domains_spawn_and_teardown_cleanly() {
         );
     }
 }
+
+#[test]
+fn js_control_flow_operators_scoping_and_closures() {
+    let kernel = Kernel::new(2);
+    let script = r#"
+        // Line comment and /* inline */ block comment
+        /* multi-line
+           block comment */
+        let sum = 0;
+        let i = 0;
+        while (i < 10) {
+            i++;
+            if (i % 2 === 0) continue;
+            if (i > 7) break;
+            sum += i; // 1 + 3 + 5 + 7 = 16
+        }
+
+        // Prefix/postfix ++/-- and compound assignments
+        let a = 10;
+        const post = a++;   // 10, a=11
+        const pre = ++a;    // 12, a=12
+        const preD = --a;   // 11, a=11
+        const postD = a--;  // 11, a=10
+        a -= 2;             // 8
+        a *= 3;             // 24
+        a /= 4;             // 6
+
+        // Short-circuit && and || must not evaluate RHS
+        let side = 0;
+        const bump = () => { side += 1; return true; };
+        const sc1 = false && bump();
+        const sc2 = true || bump();
+
+        // Loose vs strict equality, relational (num + string), ternary, unary, typeof
+        const eqs = [
+            null == undefined,
+            null === undefined,
+            "5" == 5,
+            "5" === 5,
+            true == 1,
+            false != 1,
+            "abc" < "abd",
+            "b" >= "b",
+            3 <= 3,
+            -(-5) === +5,
+            !0 === true,
+            typeof undefined,
+            typeof null,
+            typeof true,
+            typeof 42,
+            typeof "s",
+            typeof [1],
+            typeof {},
+            typeof bump,
+            typeof totallyUndeclaredVar
+        ];
+
+        // Block-level let shadowing + closure mutating outer variable + anonymous function expr
+        let x = "outer";
+        {
+            let x = "inner";
+            if (x !== "inner") throw "shadow failed";
+        }
+        const makeCounter = function named(start) {
+            let n = start;
+            return function(step) {
+                const s = step === undefined ? 1 : step;
+                n += s;
+                return n;
+            };
+        };
+        const c = makeCounter(10);
+        const c1 = c();
+        const c2 = c(5);
+
+        // String += compound assignment
+        let greeting = "hi";
+        greeting += ", sho";
+
+        JSON.stringify({
+            sum: sum,
+            updates: [post, pre, preD, postD, a],
+            side: side,
+            sc: [sc1, sc2],
+            eqs: eqs,
+            x: x,
+            c: [c1, c2],
+            greeting: greeting
+        });
+    "#;
+
+    let (outcome, replies) = eval_js_scripts(&kernel, &[script], true, u64::MAX);
+    assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    assert_eq!(
+        replies,
+        vec![
+            r#"{"c":[11,16],"eqs":[true,false,true,false,true,true,true,true,true,true,true,"undefined","object","boolean","number","string","object","object","function","undefined"],"greeting":"hi, sho","sc":[false,true],"side":0,"sum":16,"updates":[10,12,11,11,6],"x":"outer"}"#
+        ]
+    );
+}
+
+#[test]
+fn js_builtins_math_array_string_object_json_and_parseint() {
+    let kernel = Kernel::new(2);
+    let script = r#"
+        const mathRes = [
+            Math.floor(2.9),
+            Math.ceil(2.1),
+            Math.abs(-7.5),
+            Math.sqrt(81),
+            Math.min(5, -2, 9),
+            Math.max(5, -2, 9)
+        ];
+
+        const arr = [1, 2];
+        const newLen = arr.push(3, 4);
+        const popped = arr.pop();
+        arr[4] = 99;
+        const joined = arr.join("-");
+
+        const s = "Hello, World!";
+        const strRes = [
+            s.slice(0, 5),
+            s.slice(-6, -1),
+            s.slice(7),
+            s.indexOf("World"),
+            s.indexOf("missing"),
+            s.toLowerCase(),
+            s[1],
+            "a\nb\tc\"d\\e".length
+        ];
+
+        const obj = { 1: "one", "two": 2, three: 3 };
+        obj["four"] = 4;
+        const keys = Object.keys(obj);
+
+        const parsed = [parseInt("42"), parseInt("ff", 16), parseInt("nope")];
+        const escaped = JSON.stringify({ q: "a\"b\\c\nd\te", bad: 1 / 0 });
+
+        JSON.stringify({
+            math: mathRes,
+            arr: [newLen, popped, joined, arr.length],
+            str: strRes,
+            keys: keys,
+            parsed: parsed,
+            escaped: escaped
+        });
+    "#;
+
+    let (outcome, replies) = eval_js_scripts(&kernel, &[script], true, u64::MAX);
+    assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    assert_eq!(
+        replies,
+        vec![
+            r#"{"arr":[4,4,"1-2-3-undefined-99",5],"escaped":"{\"bad\":null,\"q\":\"a\\\"b\\\\c\\nd\\te\"}","keys":["1","four","three","two"],"math":[2,3,7.5,9,-2,9],"parsed":[42,255,null],"str":["Hello","World","World!",7,-1,"hello, world!","e",9]}"#
+        ]
+    );
+}
+
+#[test]
+fn js_error_paths_and_invalid_ipc_handles() {
+    let kernel = Kernel::new(2);
+    let scripts = [
+        // 1. const reassignment -> TypeError
+        "const k = 1; k = 2;",
+        // 2. undeclared identifier -> ReferenceError (also caught inside try/catch)
+        "let msg = ''; try { missingVar + 1; } catch (e) { msg = e; } msg",
+        // 3. calling non-function -> TypeError
+        "const x = 5; x();",
+        // 4. property read on null -> TypeError
+        "const n = null; n.foo;",
+        // 5. syntax error: unterminated string
+        "let s = \"unterminated;",
+        // 6. syntax error: unterminated block comment
+        "/* never closed",
+        // 7. syntax error: illegal break outside loop
+        "break;",
+        // 8. denied/invalid IPC capability handles return -1 / null safely
+        "JSON.stringify([ipc.send(99999, 'hi'), ipc.recv(99999)])",
+    ];
+
+    let (outcome, replies) = eval_js_scripts(&kernel, &scripts, true, u64::MAX);
+    assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    assert_eq!(replies.len(), 8);
+    assert!(
+        replies[0].starts_with("Error: TypeError:"),
+        "got {}",
+        replies[0]
+    );
+    assert!(replies[1].contains("ReferenceError"), "got {}", replies[1]);
+    assert!(
+        replies[2].starts_with("Error: TypeError:"),
+        "got {}",
+        replies[2]
+    );
+    assert!(
+        replies[3].starts_with("Error: TypeError:"),
+        "got {}",
+        replies[3]
+    );
+    assert!(
+        replies[4].starts_with("Error: unterminated string"),
+        "got {}",
+        replies[4]
+    );
+    assert!(
+        replies[5].starts_with("Error: unterminated block comment"),
+        "got {}",
+        replies[5]
+    );
+    assert!(
+        replies[6].starts_with("Error: SyntaxError:"),
+        "got {}",
+        replies[6]
+    );
+    assert_eq!(replies[7], "[-1,null]");
+}
