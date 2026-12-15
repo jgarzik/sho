@@ -1,0 +1,4332 @@
+//! Direct JS-to-WASM compiler.
+//!
+//! Compiles parsed ES6+ ASTs directly into validated WebAssembly modules
+//! targeting `sho`'s x86-64-v3 backend, with:
+//! - Compile-time lexical scope and closure capture resolution.
+//! - Direct inline WASM fast paths over 16-byte aligned `ShadowStack` slots for
+//!   numeric arithmetic, comparisons, literal stores, slot copies, and truthiness.
+//! - Structured `try` / `catch` / `finally` / `return` / `break` / `continue`
+//!   unwinding that preserves GC rooting and shadow-stack invariants on every path.
+//! - Dynamic module compilation, linking, and automatic unloading over
+//!   `sho.ring_enter`.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::abi::{
+    BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
+    BINOP_IN, BINOP_INSTANCEOF, BINOP_LE, BINOP_LT, BINOP_MOD, BINOP_MUL, BINOP_NEQ, BINOP_POW,
+    BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR, UNOP_BIT_NOT,
+    UNOP_NEG, UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
+};
+use crate::ast::{
+    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElemKind, ClassNode, Expr, ForEachLeft,
+    ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase,
+    UnaryOp, UpdateOp, VarDeclarator, VarKind,
+};
+use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
+use crate::parser::parse_program;
+use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime};
+use crate::value::{
+    JsResult, JsThrow, JsValue, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER, TAG_UNDEFINED,
+};
+use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
+
+/// Fixed parameter indices of every compiled JS-to-WASM function:
+/// `(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref) -> i32`.
+const P_RT: u32 = 0;
+const P_RET: u32 = 1;
+const P_THIS: u32 = 2;
+const P_ARGS: u32 = 3;
+const P_ARGC: u32 = 4;
+const P_ENV: u32 = 5;
+const JS_PARAM_COUNT: u32 = 6;
+
+const ABRUPT_NORMAL: i32 = 0;
+const ABRUPT_THROW: i32 = 1;
+const ABRUPT_RETURN: i32 = 2;
+
+/// Metadata for one compiled function before table-slot assignment.
+#[derive(Clone, Debug)]
+pub struct PendingFuncMeta {
+    pub arity: u32,
+    pub is_arrow: bool,
+    pub is_constructor: bool,
+    pub is_strict: bool,
+    pub name: String,
+}
+
+/// Self-contained compiled WebAssembly module produced from a JS [`Program`].
+pub struct CompiledProgram {
+    pub wasm: Vec<u8>,
+    pub funcs: Vec<PendingFuncMeta>,
+}
+
+/// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
+/// executes natively on `sho`'s x86-64-v3 backend, and returns the completion value.
+pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
+    let prog = match parse_program(src, force_strict) {
+        Ok(p) => p,
+        Err(msg) => {
+            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+            rt.throw_syntax_error(clean);
+            return Err(JsThrow);
+        }
+    };
+
+    // Reserve a script_id slot in `rt.scripts` before emitting WASM so closures
+    // embedded in the script know their `script_id` at compile time.
+    let script_id = if let Some(pos) = rt.scripts.iter().position(Option::is_none) {
+        pos as u32
+    } else {
+        let id = rt.scripts.len() as u32;
+        rt.scripts.push(None);
+        id
+    };
+
+    let compiled = match compile_program_to_wasm(rt, script_id, &prog) {
+        Ok(c) => c,
+        Err(msg) => {
+            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+            rt.throw_syntax_error(clean);
+            return Err(JsThrow);
+        }
+    };
+
+    let mod_id = match host_module_compile(&compiled.wasm) {
+        Ok(id) => id,
+        Err(rc) => {
+            rt.throw_range_error(&format!(
+                "Failed to compile generated WebAssembly module (status {rc})"
+            ));
+            return Err(JsThrow);
+        }
+    };
+
+    let mut table_slots = vec![0u32; compiled.funcs.len()];
+    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error(&format!(
+            "Failed to instantiate generated WebAssembly module (status {rc})"
+        ));
+        return Err(JsThrow);
+    }
+
+    let funcs: Vec<CompiledFuncMeta> = compiled
+        .funcs
+        .into_iter()
+        .zip(table_slots.iter().copied())
+        .map(|(m, table_slot)| CompiledFuncMeta {
+            table_slot,
+            arity: m.arity,
+            is_arrow: m.is_arrow,
+            is_constructor: m.is_constructor,
+            is_strict: m.is_strict,
+            name: m.name,
+        })
+        .collect();
+    let single_func_only = funcs.len() == 1;
+    let entry_slot = funcs[0].table_slot;
+    rt.scripts[script_id as usize] = Some(CompiledScript { mod_id, funcs });
+
+    let global_this = JsValue::from_object(rt.global_obj);
+    let res = rt.invoke_compiled(script_id, entry_slot, global_this, &[], None);
+
+    // If the script defined zero nested functions/closures, its entry function
+    // can never escape; unload immediately to recycle table slots & quotas.
+    if single_func_only {
+        let _ = host_module_unload(mod_id);
+        rt.scripts[script_id as usize] = None;
+    }
+
+    res
+}
+
+/// Compiles a parsed [`Program`] directly into a validated WebAssembly binary
+/// module without invoking host loader opcodes (testable on host & wasm32).
+pub fn compile_program_to_wasm(
+    rt: &mut Runtime,
+    script_id: u32,
+    prog: &Program,
+) -> Result<CompiledProgram, String> {
+    let mut mc = ModuleCompiler::new(rt, script_id);
+    mc.compile_script(prog)?;
+    Ok(mc.finish())
+}
+
+// ---------------------------------------------------------------------------
+// Module-level compiler state
+// ---------------------------------------------------------------------------
+
+struct ModuleCompiler<'a> {
+    rt: &'a mut Runtime,
+    script_id: u32,
+    wasm: WasmModuleBuilder,
+    js_fn_type: u32,
+    funcs: Vec<PendingFuncMeta>,
+}
+
+impl<'a> ModuleCompiler<'a> {
+    fn new(rt: &'a mut Runtime, script_id: u32) -> Self {
+        let mut wasm = WasmModuleBuilder::new();
+        let js_fn_type = wasm.intern_type(FuncSig {
+            params: vec![WasmType::I32; JS_PARAM_COUNT as usize],
+            results: vec![WasmType::I32],
+        });
+        Self {
+            rt,
+            script_id,
+            wasm,
+            js_fn_type,
+            funcs: Vec::new(),
+        }
+    }
+
+    fn finish(self) -> CompiledProgram {
+        CompiledProgram {
+            wasm: self.wasm.finish(),
+            funcs: self.funcs,
+        }
+    }
+
+    fn import_fn(&mut self, name: &str, n_i32_params: usize, has_i32_result: bool) -> u32 {
+        self.wasm.import_func(
+            name,
+            FuncSig {
+                params: vec![WasmType::I32; n_i32_params],
+                results: if has_i32_result {
+                    vec![WasmType::I32]
+                } else {
+                    Vec::new()
+                },
+            },
+        )
+    }
+
+    fn intern_sym(&mut self, name: &str) -> u32 {
+        self.rt.interner.intern(name).0
+    }
+
+    fn intern_str_const(&mut self, s: &str) -> u32 {
+        self.rt.intern_const_string(s.to_owned())
+    }
+
+    fn compile_script(&mut self, prog: &Program) -> Result<(), String> {
+        let fn_idx = self.reserve_func(PendingFuncMeta {
+            arity: 0,
+            is_arrow: false,
+            is_constructor: false,
+            is_strict: prog.strict,
+            name: String::new(),
+        });
+        let slot_idx = self
+            .wasm
+            .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
+        let body = self.compile_function_body(
+            fn_idx,
+            &[],
+            None,
+            &prog.body,
+            prog.strict,
+            true,
+            false,
+            None,
+            &[],
+        )?;
+        self.wasm.set_defined_func_body(slot_idx, body);
+        Ok(())
+    }
+
+    fn reserve_func(&mut self, meta: PendingFuncMeta) -> u32 {
+        let idx = self.funcs.len() as u32;
+        self.funcs.push(meta);
+        idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_nested_function(
+        &mut self,
+        func: &FuncNode,
+        outer_envs: &[Vec<EnvVarInfo>],
+        is_constructor: bool,
+    ) -> Result<u32, String> {
+        let fn_idx = self.reserve_func(PendingFuncMeta {
+            arity: func.params.len() as u32,
+            is_arrow: func.is_arrow,
+            is_constructor,
+            is_strict: func.is_strict,
+            name: func.name.clone().unwrap_or_default(),
+        });
+        let slot_idx = self
+            .wasm
+            .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
+        let body = self.compile_function_body(
+            fn_idx,
+            &func.params,
+            func.rest.as_deref(),
+            &func.body,
+            func.is_strict,
+            false,
+            func.is_arrow,
+            if !func.is_arrow && !func.is_method {
+                func.name.as_deref()
+            } else {
+                None
+            },
+            outer_envs,
+        )?;
+        self.wasm.set_defined_func_body(slot_idx, body);
+        Ok(fn_idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_function_body(
+        &mut self,
+        fn_idx: u32,
+        params: &[Pattern],
+        rest: Option<&Pattern>,
+        stmts: &[Stmt],
+        is_strict: bool,
+        is_script: bool,
+        is_arrow: bool,
+        self_expr_name: Option<&str>,
+        outer_envs: &[Vec<EnvVarInfo>],
+    ) -> Result<FuncBody, String> {
+        // Analyze names referenced inside nested functions to decide which
+        // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
+        let mut captured_names = HashSet::new();
+        let mut arrow_uses_this = false;
+        for p in params {
+            collect_captures_in_pattern(p, &mut captured_names, &mut arrow_uses_this);
+        }
+        if let Some(r) = rest {
+            collect_captures_in_pattern(r, &mut captured_names, &mut arrow_uses_this);
+        }
+        for s in stmts {
+            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
+        }
+        if arrow_uses_this && !is_arrow {
+            captured_names.insert("$this".to_owned());
+        }
+
+        let uses_arguments = !is_arrow && !is_script && stmts_reference_ident(stmts, "arguments");
+
+        let mut fc = FuncCompiler::new(
+            self,
+            fn_idx,
+            is_strict,
+            is_script,
+            is_arrow,
+            captured_names,
+            outer_envs.to_vec(),
+        );
+
+        fc.compile_body(
+            params,
+            rest,
+            stmts,
+            self_expr_name,
+            uses_arguments,
+            arrow_uses_this,
+        )?;
+        Ok(fc.finish())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture & Hoisting Analysis
+// ---------------------------------------------------------------------------
+
+fn collect_captures_in_stmt(
+    stmt: &Stmt,
+    in_nested: bool,
+    out: &mut HashSet<String>,
+    arrow_this: &mut bool,
+) {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::Expr(e) | Stmt::Throw(e) => {
+            collect_captures_in_expr(e, in_nested, out, arrow_this);
+        }
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
+        Stmt::Block(list) => {
+            for s in list {
+                collect_captures_in_stmt(s, in_nested, out, arrow_this);
+            }
+        }
+        Stmt::VarDecl { decls, .. } => {
+            for d in decls {
+                collect_captures_in_pattern(&d.pat, out, arrow_this);
+                if let Some(e) = &d.init {
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
+                }
+            }
+        }
+        Stmt::If { test, cons, alt } => {
+            collect_captures_in_expr(test, in_nested, out, arrow_this);
+            collect_captures_in_stmt(cons, in_nested, out, arrow_this);
+            if let Some(a) = alt {
+                collect_captures_in_stmt(a, in_nested, out, arrow_this);
+            }
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            collect_captures_in_expr(test, in_nested, out, arrow_this);
+            collect_captures_in_stmt(body, in_nested, out, arrow_this);
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(init) = init {
+                match init.as_ref() {
+                    ForInit::Var(_, decls) => {
+                        for d in decls {
+                            collect_captures_in_pattern(&d.pat, out, arrow_this);
+                            if let Some(e) = &d.init {
+                                collect_captures_in_expr(e, in_nested, out, arrow_this);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
+                }
+            }
+            if let Some(t) = test {
+                collect_captures_in_expr(t, in_nested, out, arrow_this);
+            }
+            if let Some(u) = update {
+                collect_captures_in_expr(u, in_nested, out, arrow_this);
+            }
+            collect_captures_in_stmt(body, in_nested, out, arrow_this);
+        }
+        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+            match left {
+                ForEachLeft::Var(_, p) => collect_captures_in_pattern(p, out, arrow_this),
+                ForEachLeft::Target(t) => collect_captures_in_target(t, in_nested, out, arrow_this),
+            }
+            collect_captures_in_expr(right, in_nested, out, arrow_this);
+            collect_captures_in_stmt(body, in_nested, out, arrow_this);
+        }
+        Stmt::Switch { disc, cases } => {
+            collect_captures_in_expr(disc, in_nested, out, arrow_this);
+            for c in cases {
+                if let Some(t) = &c.test {
+                    collect_captures_in_expr(t, in_nested, out, arrow_this);
+                }
+                for s in &c.body {
+                    collect_captures_in_stmt(s, in_nested, out, arrow_this);
+                }
+            }
+        }
+        Stmt::Labeled { body, .. } => collect_captures_in_stmt(body, in_nested, out, arrow_this),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            for s in body {
+                collect_captures_in_stmt(s, in_nested, out, arrow_this);
+            }
+            if let Some((pat, cbody)) = catch {
+                if let Some(p) = pat {
+                    collect_captures_in_pattern(p, out, arrow_this);
+                }
+                for s in cbody {
+                    collect_captures_in_stmt(s, in_nested, out, arrow_this);
+                }
+            }
+            if let Some(fbody) = finally {
+                for s in fbody {
+                    collect_captures_in_stmt(s, in_nested, out, arrow_this);
+                }
+            }
+        }
+        Stmt::FuncDecl(f) => collect_captures_in_func(f, out, arrow_this),
+        Stmt::ClassDecl(c) => collect_captures_in_class(c, in_nested, out, arrow_this),
+    }
+}
+
+fn collect_captures_in_func(f: &FuncNode, out: &mut HashSet<String>, arrow_this: &mut bool) {
+    let mut inner_this = false;
+    for p in &f.params {
+        collect_captures_in_pattern_nested(p, out, &mut inner_this);
+    }
+    if let Some(r) = &f.rest {
+        collect_captures_in_pattern_nested(r, out, &mut inner_this);
+    }
+    for s in &f.body {
+        collect_captures_in_stmt(s, true, out, &mut inner_this);
+    }
+    if f.is_arrow && inner_this {
+        *arrow_this = true;
+    }
+}
+
+fn collect_captures_in_class(
+    c: &ClassNode,
+    in_nested: bool,
+    out: &mut HashSet<String>,
+    arrow_this: &mut bool,
+) {
+    if let Some(sup) = &c.super_class {
+        collect_captures_in_expr(sup, in_nested, out, arrow_this);
+        out.insert("$super".to_owned());
+    }
+    if let Some(ctor) = &c.constructor {
+        collect_captures_in_func(ctor, out, arrow_this);
+    }
+    for el in &c.elems {
+        if let PropKey::Computed(e) = &el.key {
+            collect_captures_in_expr(e, in_nested, out, arrow_this);
+        }
+        collect_captures_in_func(&el.func, out, arrow_this);
+    }
+}
+
+fn collect_captures_in_pattern(pat: &Pattern, out: &mut HashSet<String>, arrow_this: &mut bool) {
+    match pat {
+        Pattern::Ident(_) => {}
+        Pattern::Array { elems, rest } => {
+            for p in elems.iter().flatten() {
+                collect_captures_in_pattern(p, out, arrow_this);
+            }
+            if let Some(r) = rest {
+                collect_captures_in_pattern(r, out, arrow_this);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (k, p) in props {
+                if let PropKey::Computed(e) = k {
+                    collect_captures_in_expr(e, false, out, arrow_this);
+                }
+                collect_captures_in_pattern(p, out, arrow_this);
+            }
+            if let Some(r) = rest {
+                collect_captures_in_pattern(r, out, arrow_this);
+            }
+        }
+        Pattern::Default { pat, default } => {
+            collect_captures_in_pattern(pat, out, arrow_this);
+            collect_captures_in_expr(default, false, out, arrow_this);
+        }
+    }
+}
+
+fn collect_captures_in_pattern_nested(
+    pat: &Pattern,
+    out: &mut HashSet<String>,
+    arrow_this: &mut bool,
+) {
+    match pat {
+        Pattern::Ident(n) => {
+            out.insert(n.clone());
+        }
+        Pattern::Array { elems, rest } => {
+            for p in elems.iter().flatten() {
+                collect_captures_in_pattern_nested(p, out, arrow_this);
+            }
+            if let Some(r) = rest {
+                collect_captures_in_pattern_nested(r, out, arrow_this);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (k, p) in props {
+                if let PropKey::Computed(e) = k {
+                    collect_captures_in_expr(e, true, out, arrow_this);
+                }
+                collect_captures_in_pattern_nested(p, out, arrow_this);
+            }
+            if let Some(r) = rest {
+                collect_captures_in_pattern_nested(r, out, arrow_this);
+            }
+        }
+        Pattern::Default { pat, default } => {
+            collect_captures_in_pattern_nested(pat, out, arrow_this);
+            collect_captures_in_expr(default, true, out, arrow_this);
+        }
+    }
+}
+
+fn collect_captures_in_target(
+    target: &AssignTarget,
+    in_nested: bool,
+    out: &mut HashSet<String>,
+    arrow_this: &mut bool,
+) {
+    match target {
+        AssignTarget::Ident(n) => {
+            if in_nested {
+                out.insert(n.clone());
+            }
+        }
+        AssignTarget::Member { obj, prop } => {
+            collect_captures_in_expr(obj, in_nested, out, arrow_this);
+            if let MemberProp::Computed(e) = prop {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
+        AssignTarget::Pattern(p) => {
+            if in_nested {
+                collect_captures_in_pattern_nested(p, out, arrow_this);
+            } else {
+                collect_captures_in_pattern(p, out, arrow_this);
+            }
+        }
+    }
+}
+
+fn collect_captures_in_expr(
+    expr: &Expr,
+    in_nested: bool,
+    out: &mut HashSet<String>,
+    arrow_this: &mut bool,
+) {
+    match expr {
+        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) => {}
+        Expr::This => {
+            if in_nested {
+                *arrow_this = true;
+            }
+        }
+        Expr::Ident(n) => {
+            if in_nested {
+                out.insert(n.clone());
+            }
+        }
+        Expr::Array(elems) => {
+            for el in elems {
+                match el {
+                    ArrayElem::Expr(e) | ArrayElem::Spread(e) => {
+                        collect_captures_in_expr(e, in_nested, out, arrow_this);
+                    }
+                    ArrayElem::Hole => {}
+                }
+            }
+        }
+        Expr::Object(props) => {
+            for p in props {
+                match p {
+                    ObjProp::Prop(k, v) => {
+                        if let PropKey::Computed(e) = k {
+                            collect_captures_in_expr(e, in_nested, out, arrow_this);
+                        }
+                        collect_captures_in_expr(v, in_nested, out, arrow_this);
+                    }
+                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                        if let PropKey::Computed(e) = k {
+                            collect_captures_in_expr(e, in_nested, out, arrow_this);
+                        }
+                        collect_captures_in_func(f, out, arrow_this);
+                    }
+                    ObjProp::Spread(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
+                }
+            }
+        }
+        Expr::Template { exprs, .. } => {
+            for e in exprs {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
+        Expr::Function(f) | Expr::Arrow(f) => collect_captures_in_func(f, out, arrow_this),
+        Expr::Class(c) => collect_captures_in_class(c, in_nested, out, arrow_this),
+        Expr::Unary(_, e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
+        Expr::Update { target, .. } => {
+            collect_captures_in_target(target, in_nested, out, arrow_this);
+        }
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            collect_captures_in_expr(a, in_nested, out, arrow_this);
+            collect_captures_in_expr(b, in_nested, out, arrow_this);
+        }
+        Expr::Assign { left, right, .. } => {
+            collect_captures_in_target(left, in_nested, out, arrow_this);
+            collect_captures_in_expr(right, in_nested, out, arrow_this);
+        }
+        Expr::Conditional { test, cons, alt } => {
+            collect_captures_in_expr(test, in_nested, out, arrow_this);
+            collect_captures_in_expr(cons, in_nested, out, arrow_this);
+            collect_captures_in_expr(alt, in_nested, out, arrow_this);
+        }
+        Expr::Sequence(list) => {
+            for e in list {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
+        Expr::Member { obj, prop, .. } => {
+            collect_captures_in_expr(obj, in_nested, out, arrow_this);
+            if let MemberProp::Computed(e) = prop {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            collect_captures_in_expr(callee, in_nested, out, arrow_this);
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => {
+                        collect_captures_in_expr(e, in_nested, out, arrow_this);
+                    }
+                }
+            }
+        }
+        Expr::SuperCall(args) => {
+            out.insert("$super".to_owned());
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => {
+                        collect_captures_in_expr(e, in_nested, out, arrow_this);
+                    }
+                }
+            }
+        }
+        Expr::SuperMember(prop) => {
+            out.insert("$super".to_owned());
+            if let MemberProp::Computed(e) = prop {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
+    }
+}
+
+fn stmts_reference_ident(stmts: &[Stmt], target: &str) -> bool {
+    stmts.iter().any(|s| stmt_references_ident(s, target))
+}
+
+fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::FuncDecl(_) => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_references_ident(e, target),
+        Stmt::Return(e) => e.as_ref().is_some_and(|e| expr_references_ident(e, target)),
+        Stmt::Block(list) => stmts_reference_ident(list, target),
+        Stmt::VarDecl { decls, .. } => decls.iter().any(|d| {
+            d.init
+                .as_ref()
+                .is_some_and(|e| expr_references_ident(e, target))
+        }),
+        Stmt::If { test, cons, alt } => {
+            expr_references_ident(test, target)
+                || stmt_references_ident(cons, target)
+                || alt
+                    .as_ref()
+                    .is_some_and(|a| stmt_references_ident(a, target))
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            expr_references_ident(test, target) || stmt_references_ident(body, target)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            let init_hit = match init.as_deref() {
+                Some(ForInit::Var(_, ds)) => ds.iter().any(|d| {
+                    d.init
+                        .as_ref()
+                        .is_some_and(|e| expr_references_ident(e, target))
+                }),
+                Some(ForInit::Expr(e)) => expr_references_ident(e, target),
+                None => false,
+            };
+            init_hit
+                || test
+                    .as_ref()
+                    .is_some_and(|e| expr_references_ident(e, target))
+                || update
+                    .as_ref()
+                    .is_some_and(|e| expr_references_ident(e, target))
+                || stmt_references_ident(body, target)
+        }
+        Stmt::ForIn { right, body, .. } | Stmt::ForOf { right, body, .. } => {
+            expr_references_ident(right, target) || stmt_references_ident(body, target)
+        }
+        Stmt::Switch { disc, cases } => {
+            expr_references_ident(disc, target)
+                || cases.iter().any(|c| {
+                    c.test
+                        .as_ref()
+                        .is_some_and(|e| expr_references_ident(e, target))
+                        || stmts_reference_ident(&c.body, target)
+                })
+        }
+        Stmt::Labeled { body, .. } => stmt_references_ident(body, target),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            stmts_reference_ident(body, target)
+                || catch
+                    .as_ref()
+                    .is_some_and(|(_, b)| stmts_reference_ident(b, target))
+                || finally
+                    .as_ref()
+                    .is_some_and(|b| stmts_reference_ident(b, target))
+        }
+        Stmt::ClassDecl(c) => c
+            .super_class
+            .as_ref()
+            .is_some_and(|e| expr_references_ident(e, target)),
+    }
+}
+
+fn expr_references_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Ident(n) => n == target,
+        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) | Expr::This => false,
+        Expr::Function(_) => false,
+        Expr::Arrow(f) => stmts_reference_ident(&f.body, target),
+        Expr::Class(c) => c
+            .super_class
+            .as_ref()
+            .is_some_and(|e| expr_references_ident(e, target)),
+        Expr::Array(es) => es.iter().any(|el| match el {
+            ArrayElem::Expr(e) | ArrayElem::Spread(e) => expr_references_ident(e, target),
+            ArrayElem::Hole => false,
+        }),
+        Expr::Object(ps) => ps.iter().any(|p| match p {
+            ObjProp::Prop(_, e) | ObjProp::Spread(e) => expr_references_ident(e, target),
+            _ => false,
+        }),
+        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
+            exprs.iter().any(|e| expr_references_ident(e, target))
+        }
+        Expr::Unary(_, e) => expr_references_ident(e, target),
+        Expr::Update { target: t, .. } => match t {
+            AssignTarget::Ident(n) => n == target,
+            AssignTarget::Member { obj, prop } => {
+                expr_references_ident(obj, target)
+                    || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
+            }
+            AssignTarget::Pattern(_) => false,
+        },
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            expr_references_ident(a, target) || expr_references_ident(b, target)
+        }
+        Expr::Assign { left, right, .. } => {
+            let l = match left {
+                AssignTarget::Ident(n) => n == target,
+                AssignTarget::Member { obj, prop } => {
+                    expr_references_ident(obj, target)
+                        || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
+                }
+                AssignTarget::Pattern(_) => false,
+            };
+            l || expr_references_ident(right, target)
+        }
+        Expr::Conditional { test, cons, alt } => {
+            expr_references_ident(test, target)
+                || expr_references_ident(cons, target)
+                || expr_references_ident(alt, target)
+        }
+        Expr::Member { obj, prop, .. } => {
+            expr_references_ident(obj, target)
+                || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_references_ident(callee, target)
+                || args.iter().any(|a| match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => expr_references_ident(e, target),
+                })
+        }
+        Expr::SuperCall(args) => args.iter().any(|a| match a {
+            CallArg::Expr(e) | CallArg::Spread(e) => expr_references_ident(e, target),
+        }),
+        Expr::SuperMember(MemberProp::Computed(e)) => expr_references_ident(e, target),
+        Expr::SuperMember(MemberProp::Named(_)) => false,
+    }
+}
+
+fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Ident(n) => out.push(n.clone()),
+        Pattern::Array { elems, rest } => {
+            for p in elems.iter().flatten() {
+                collect_pattern_names(p, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(r, out);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (_, p) in props {
+                collect_pattern_names(p, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(r, out);
+            }
+        }
+        Pattern::Default { pat, .. } => collect_pattern_names(pat, out),
+    }
+}
+
+fn collect_hoisted_vars_in_stmts(
+    stmts: &[Stmt],
+    vars: &mut Vec<String>,
+    funcs: &mut Vec<FuncNode>,
+) {
+    for s in stmts {
+        collect_hoisted_vars(s, vars, funcs, true);
+    }
+}
+
+fn collect_hoisted_vars(
+    stmt: &Stmt,
+    vars: &mut Vec<String>,
+    funcs: &mut Vec<FuncNode>,
+    top_level_of_fn: bool,
+) {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Var,
+            decls,
+        } => {
+            for d in decls {
+                collect_pattern_names(&d.pat, vars);
+            }
+        }
+        Stmt::FuncDecl(f) if top_level_of_fn => {
+            if let Some(name) = &f.name {
+                vars.push(name.clone());
+            }
+            funcs.push(f.clone());
+        }
+        Stmt::Block(list) => {
+            for s in list {
+                collect_hoisted_vars(s, vars, funcs, false);
+            }
+        }
+        Stmt::If { cons, alt, .. } => {
+            collect_hoisted_vars(cons, vars, funcs, false);
+            if let Some(a) = alt {
+                collect_hoisted_vars(a, vars, funcs, false);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
+            collect_hoisted_vars(body, vars, funcs, false);
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(ForInit::Var(VarKind::Var, decls)) = init.as_deref() {
+                for d in decls {
+                    collect_pattern_names(&d.pat, vars);
+                }
+            }
+            collect_hoisted_vars(body, vars, funcs, false);
+        }
+        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+            if let ForEachLeft::Var(VarKind::Var, pat) = left {
+                collect_pattern_names(pat, vars);
+            }
+            collect_hoisted_vars(body, vars, funcs, false);
+        }
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                for s in &c.body {
+                    collect_hoisted_vars(s, vars, funcs, false);
+                }
+            }
+        }
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            for s in body {
+                collect_hoisted_vars(s, vars, funcs, false);
+            }
+            if let Some((_, cbody)) = catch {
+                for s in cbody {
+                    collect_hoisted_vars(s, vars, funcs, false);
+                }
+            }
+            if let Some(fbody) = finally {
+                for s in fbody {
+                    collect_hoisted_vars(s, vars, funcs, false);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_lex_names(stmts: &[Stmt]) -> Vec<(String, bool, bool)> {
+    // Returns (name, is_const, is_func_decl)
+    let mut out = Vec::new();
+    for s in stmts {
+        match s {
+            Stmt::VarDecl {
+                kind: VarKind::Let,
+                decls,
+            } => {
+                for d in decls {
+                    let mut names = Vec::new();
+                    collect_pattern_names(&d.pat, &mut names);
+                    for n in names {
+                        out.push((n, false, false));
+                    }
+                }
+            }
+            Stmt::VarDecl {
+                kind: VarKind::Const,
+                decls,
+            } => {
+                for d in decls {
+                    let mut names = Vec::new();
+                    collect_pattern_names(&d.pat, &mut names);
+                    for n in names {
+                        out.push((n, true, false));
+                    }
+                }
+            }
+            Stmt::ClassDecl(c) => {
+                if let Some(name) = &c.name {
+                    out.push((name.clone(), false, false));
+                }
+            }
+            Stmt::FuncDecl(f) => {
+                if let Some(name) = &f.name {
+                    out.push((name.clone(), false, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Per-Function Compiler
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct EnvVarInfo {
+    name: String,
+    slot: u32,
+    is_const: bool,
+}
+
+#[derive(Clone, Debug)]
+enum VarStorage {
+    /// Local slot on `ShadowStack` (`frame_base + slot`).
+    Local {
+        slot: u32,
+        is_const: bool,
+        tdz: bool,
+    },
+    /// Captured variable stored in `JsEnv` (`env_depth_from_top` hops from `cur_env`).
+    Env {
+        env_idx: usize,
+        slot: u32,
+        is_const: bool,
+    },
+    /// Top-level script lexical binding (`Runtime::global_lex`).
+    GlobalLex { sym: u32, is_const: bool },
+    /// Top-level script `var` / hoisted function on `globalThis`.
+    GlobalVar { sym: u32 },
+}
+
+struct ScopeFrame {
+    vars: HashMap<String, VarStorage>,
+    /// If this scope allocated a `JsEnv`, index into `env_stack` and saved outer env local.
+    env_idx: Option<usize>,
+    saved_env_local: Option<u32>,
+    env_root_slot: Option<u32>,
+}
+
+enum CtrlTarget {
+    FuncExit {
+        wasm_depth: u32,
+    },
+    TryBody {
+        wasm_depth: u32,
+    },
+    CatchBody {
+        wasm_depth: u32,
+    },
+    FinallyBody {
+        wasm_depth: u32,
+    },
+    Loop {
+        label: Option<String>,
+        break_depth: u32,
+        continue_depth: u32,
+        break_id: i32,
+        continue_id: i32,
+    },
+    Switch {
+        label: Option<String>,
+        break_depth: u32,
+        break_id: i32,
+    },
+    LabeledBlock {
+        label: String,
+        break_depth: u32,
+        break_id: i32,
+    },
+}
+
+struct FuncCompiler<'a, 'b> {
+    mc: &'a mut ModuleCompiler<'b>,
+    fn_idx: u32,
+    is_strict: bool,
+    is_script: bool,
+    is_arrow: bool,
+    captured_names: HashSet<String>,
+    /// Outer function `JsEnv` layers (index 0 = outermost, last = immediate parent `P_ENV`).
+    outer_envs: Vec<Vec<EnvVarInfo>>,
+    /// Active `JsEnv` layers allocated INSIDE this function (appended after `outer_envs`).
+    local_envs: Vec<Vec<EnvVarInfo>>,
+    scopes: Vec<ScopeFrame>,
+
+    // WASM builder & fixed locals
+    body: FuncBody,
+    l_frame_base: u32,
+    l_sbase: u32,
+    l_faddr: u32,
+    l_cur_env: u32,
+    l_abrupt: u32,
+    l_tmp_i32_a: u32,
+    l_tmp_i32_b: u32,
+    l_tmp_f64_a: u32,
+
+    // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
+    next_slot: u32,
+    max_slots: u32,
+
+    // Control-flow nesting
+    wasm_depth: u32,
+    targets: Vec<CtrlTarget>,
+    next_jump_id: i32,
+    pending_label: Option<String>,
+}
+
+impl<'a, 'b> FuncCompiler<'a, 'b> {
+    fn new(
+        mc: &'a mut ModuleCompiler<'b>,
+        fn_idx: u32,
+        is_strict: bool,
+        is_script: bool,
+        is_arrow: bool,
+        captured_names: HashSet<String>,
+        outer_envs: Vec<Vec<EnvVarInfo>>,
+    ) -> Self {
+        let mut body = FuncBody::new();
+        let l_frame_base = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_sbase = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_faddr = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_cur_env = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_abrupt = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_tmp_i32_a = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_tmp_i32_b = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_tmp_f64_a = body.add_local(JS_PARAM_COUNT, WasmType::F64);
+
+        Self {
+            mc,
+            fn_idx,
+            is_strict,
+            is_script,
+            is_arrow,
+            captured_names,
+            outer_envs,
+            local_envs: Vec::new(),
+            scopes: Vec::new(),
+            body,
+            l_frame_base,
+            l_sbase,
+            l_faddr,
+            l_cur_env,
+            l_abrupt,
+            l_tmp_i32_a,
+            l_tmp_i32_b,
+            l_tmp_f64_a,
+            next_slot: 0,
+            max_slots: 0,
+            wasm_depth: 0,
+            targets: Vec::new(),
+            next_jump_id: 3,
+            pending_label: None,
+        }
+    }
+
+    fn alloc_slot(&mut self) -> u32 {
+        let s = self.next_slot;
+        self.next_slot += 1;
+        if self.next_slot > self.max_slots {
+            self.max_slots = self.next_slot;
+        }
+        s
+    }
+
+    fn alloc_temp_block(&mut self, n: u32) -> u32 {
+        let base = self.next_slot;
+        self.next_slot += n;
+        if self.next_slot > self.max_slots {
+            self.max_slots = self.next_slot;
+        }
+        base
+    }
+
+    fn save_temps(&self) -> u32 {
+        self.next_slot
+    }
+
+    fn restore_temps(&mut self, mark: u32) {
+        self.next_slot = mark;
+    }
+
+    fn add_i32_local(&mut self) -> u32 {
+        self.body.add_local(JS_PARAM_COUNT, WasmType::I32)
+    }
+
+    fn fresh_jump_id(&mut self) -> i32 {
+        let id = self.next_jump_id;
+        self.next_jump_id += 1;
+        id
+    }
+
+    /// Emits the absolute shadow-stack index `frame_base + rel_slot`.
+    fn emit_abs_slot(&mut self, rel_slot: u32) {
+        self.body.local_get(self.l_frame_base);
+        if rel_slot > 0 {
+            self.body.i32_const(rel_slot as i32);
+            self.body.i32_add();
+        }
+    }
+
+    /// Emits the linear-memory byte address for absolute shadow-stack slot index on stack.
+    fn emit_abs_slot_addr_from_local(&mut self, abs_slot_local: u32) {
+        self.body.local_get(self.l_sbase);
+        self.body.local_get(abs_slot_local);
+        self.body.i32_const(4);
+        self.body.i32_shl();
+        self.body.i32_add();
+    }
+
+    // Inline 16-byte slot operations (zero runtime calls!)
+
+    fn emit_store_undefined(&mut self, rel_slot: u32) {
+        let off = rel_slot * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_UNDEFINED as i32);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_const(0);
+        self.body.i64_store(3, off + 8);
+    }
+
+    fn emit_store_empty(&mut self, rel_slot: u32) {
+        let off = rel_slot * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_EMPTY as i32);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_const(0);
+        self.body.i64_store(3, off + 8);
+    }
+
+    fn emit_store_null(&mut self, rel_slot: u32) {
+        let off = rel_slot * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_NULL as i32);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_const(0);
+        self.body.i64_store(3, off + 8);
+    }
+
+    fn emit_store_bool(&mut self, rel_slot: u32, v: bool) {
+        let off = rel_slot * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_BOOL as i32);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_const(i64::from(v));
+        self.body.i64_store(3, off + 8);
+    }
+
+    fn emit_store_number(&mut self, rel_slot: u32, n: f64) {
+        let off = rel_slot * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_NUMBER as i32);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.f64_const(n);
+        self.body.f64_store(3, off + 8);
+    }
+
+    fn emit_copy_rel_to_rel(&mut self, src: u32, dst: u32) {
+        if src == dst {
+            return;
+        }
+        let s_off = src * 16;
+        let d_off = dst * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, s_off);
+        self.body.i64_store(3, d_off);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, s_off + 8);
+        self.body.i64_store(3, d_off + 8);
+    }
+
+    fn emit_copy_rel_to_abs_param(&mut self, src_rel: u32, dst_abs_param: u32) {
+        let s_off = src_rel * 16;
+        self.emit_abs_slot_addr_from_local(dst_abs_param);
+        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, s_off);
+        self.body.i64_store(3, 0);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, s_off + 8);
+        self.body.i64_store(3, 8);
+    }
+
+    fn emit_copy_abs_param_to_rel(&mut self, src_abs_param: u32, dst_rel: u32) {
+        let d_off = dst_rel * 16;
+        self.emit_abs_slot_addr_from_local(src_abs_param);
+        self.body.local_set(self.l_tmp_i32_a);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i64_load(3, 0);
+        self.body.i64_store(3, d_off);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i64_load(3, 8);
+        self.body.i64_store(3, d_off + 8);
+    }
+
+    fn emit_load_arg_into_rel(&mut self, arg_idx: u32, dst_rel: u32) {
+        self.body.i32_const(arg_idx as i32);
+        self.body.local_get(P_ARGC);
+        self.body.i32_lt_u();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        // abs_slot = P_ARGS + arg_idx
+        self.body.local_get(P_ARGS);
+        if arg_idx > 0 {
+            self.body.i32_const(arg_idx as i32);
+            self.body.i32_add();
+        }
+        self.body.local_set(self.l_tmp_i32_b);
+        self.emit_copy_abs_param_to_rel(self.l_tmp_i32_b, dst_rel);
+        self.body.else_op();
+        self.emit_store_undefined(dst_rel);
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    // -----------------------------------------------------------------------
+    // Control-flow & exception helpers
+    // -----------------------------------------------------------------------
+
+    fn nearest_unwind_depth(&self) -> u32 {
+        for t in self.targets.iter().rev() {
+            match *t {
+                CtrlTarget::TryBody { wasm_depth }
+                | CtrlTarget::CatchBody { wasm_depth }
+                | CtrlTarget::FinallyBody { wasm_depth }
+                | CtrlTarget::FuncExit { wasm_depth } => return wasm_depth,
+                _ => {}
+            }
+        }
+        0
+    }
+
+    /// Checks an `i32` status on top of the WASM stack (`0 = ok`, `!= 0 = throw`).
+    fn emit_check_throw(&mut self) {
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.local_set(self.l_abrupt);
+        let target = self.nearest_unwind_depth();
+        self.body.br(self.wasm_depth - target);
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    /// Inline fast truthiness evaluation pushing `i32` (`0` or `1`) onto WASM stack.
+    fn emit_to_bool_i32(&mut self, src_rel: u32) {
+        let off = src_rel * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, off);
+        self.body.local_tee(self.l_tmp_i32_a);
+        // Fast path: TAG_BOOL
+        self.body.i32_const(TAG_BOOL as i32);
+        self.body.i32_eq();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.local_get(self.l_faddr);
+        self.body.i64_load(3, off + 8);
+        self.body.i64_const(0);
+        self.body.i64_ne();
+        self.body.else_op();
+        // Fast path: TAG_NUMBER -> n != 0.0 && n == n
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(TAG_NUMBER as i32);
+        self.body.i32_eq();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.local_get(self.l_faddr);
+        self.body.f64_load(3, off + 8);
+        self.body.local_tee(self.l_tmp_f64_a);
+        self.body.f64_const(0.0);
+        self.body.f64_ne();
+        self.body.local_get(self.l_tmp_f64_a);
+        self.body.local_get(self.l_tmp_f64_a);
+        self.body.f64_eq();
+        self.body.i32_and();
+        self.body.else_op();
+        // Fast path: TAG_UNDEFINED / TAG_NULL -> 0
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(TAG_NULL as i32);
+        self.body.i32_lt_u(); // TAG_UNDEFINED (0)
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(TAG_NULL as i32);
+        self.body.i32_eq();
+        self.body.i32_or();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.i32_const(0);
+        self.body.else_op();
+        // Slow path: string / object / symbol
+        let f_to_bool = self.mc.import_fn("js_rt_to_bool", 2, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(src_rel);
+        self.body.call(f_to_bool);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    // -----------------------------------------------------------------------
+    // Scope & Binding Management
+    // -----------------------------------------------------------------------
+
+    fn all_envs_snapshot(&self) -> Vec<Vec<EnvVarInfo>> {
+        let mut all = self.outer_envs.clone();
+        all.extend(self.local_envs.iter().cloned());
+        all
+    }
+
+    fn push_scope(&mut self, env_vars: Vec<(String, bool)>) -> Option<(usize, u32)> {
+        if env_vars.is_empty() {
+            self.scopes.push(ScopeFrame {
+                vars: HashMap::new(),
+                env_idx: None,
+                saved_env_local: None,
+                env_root_slot: None,
+            });
+            return None;
+        }
+        let saved_env = self.add_i32_local();
+        self.body.local_get(self.l_cur_env);
+        self.body.local_set(saved_env);
+
+        let root_slot = self.alloc_slot();
+        let n_slots = env_vars.len() as u32;
+        let f_env_new = self.mc.import_fn("js_rt_env_new", 4, true);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_cur_env);
+        self.body.i32_const(n_slots as i32);
+        self.emit_abs_slot(root_slot);
+        self.body.call(f_env_new);
+        self.body.local_set(self.l_cur_env);
+
+        let env_idx = self.outer_envs.len() + self.local_envs.len();
+        let mut infos = Vec::with_capacity(env_vars.len());
+        let mut vars = HashMap::new();
+        for (i, (name, is_const)) in env_vars.into_iter().enumerate() {
+            infos.push(EnvVarInfo {
+                name: name.clone(),
+                slot: i as u32,
+                is_const,
+            });
+            vars.insert(
+                name,
+                VarStorage::Env {
+                    env_idx,
+                    slot: i as u32,
+                    is_const,
+                },
+            );
+        }
+        self.local_envs.push(infos);
+        self.scopes.push(ScopeFrame {
+            vars,
+            env_idx: Some(env_idx),
+            saved_env_local: Some(saved_env),
+            env_root_slot: Some(root_slot),
+        });
+        Some((env_idx, root_slot))
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(frame) = self.scopes.pop() {
+            if frame.env_idx.is_some() {
+                self.local_envs.pop();
+            }
+            if let Some(saved) = frame.saved_env_local {
+                self.body.local_get(saved);
+                self.body.local_set(self.l_cur_env);
+            }
+            if let Some(root_slot) = frame.env_root_slot {
+                self.emit_store_undefined(root_slot);
+            }
+        }
+    }
+
+    fn declare_in_current_scope(&mut self, name: String, storage: VarStorage) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.vars.insert(name, storage);
+        }
+    }
+
+    fn resolve_var(&self, name: &str) -> Option<VarStorage> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(s) = scope.vars.get(name) {
+                return Some(s.clone());
+            }
+        }
+        // Search outer closure environments (innermost first).
+        for (env_idx, layer) in self.outer_envs.iter().enumerate().rev() {
+            if let Some(info) = layer.iter().find(|v| v.name == name) {
+                return Some(VarStorage::Env {
+                    env_idx,
+                    slot: info.slot,
+                    is_const: info.is_const,
+                });
+            }
+        }
+        None
+    }
+
+    fn env_hops(&self, env_idx: usize) -> u32 {
+        let total_envs = self.outer_envs.len() + self.local_envs.len();
+        (total_envs - 1 - env_idx) as u32
+    }
+
+    fn emit_var_init(&mut self, name: &str, src_rel: u32) -> Result<(), String> {
+        let Some(storage) = self.resolve_var(name) else {
+            // Fallback to global var
+            let sym = self.mc.intern_sym(name);
+            let f = self.mc.import_fn("js_rt_global_var_set", 3, true);
+            self.body.local_get(P_RT);
+            self.body.i32_const(sym as i32);
+            self.emit_abs_slot(src_rel);
+            self.body.call(f);
+            self.emit_check_throw();
+            return Ok(());
+        };
+        match storage {
+            VarStorage::Local { slot, .. } => {
+                self.emit_copy_rel_to_rel(src_rel, slot);
+            }
+            VarStorage::Env { env_idx, slot, .. } => {
+                let hops = self.env_hops(env_idx);
+                if hops == 0 {
+                    let f = self.mc.import_fn("js_rt_env_init", 4, false);
+                    self.body.local_get(P_RT);
+                    self.body.local_get(self.l_cur_env);
+                    self.body.i32_const(slot as i32);
+                    self.emit_abs_slot(src_rel);
+                    self.body.call(f);
+                } else {
+                    let f = self.mc.import_fn("js_rt_env_set", 6, true);
+                    self.body.local_get(P_RT);
+                    self.body.local_get(self.l_cur_env);
+                    self.body.i32_const(hops as i32);
+                    self.body.i32_const(slot as i32);
+                    self.emit_abs_slot(src_rel);
+                    self.body.i32_const(0);
+                    self.body.call(f);
+                    self.emit_check_throw();
+                }
+            }
+            VarStorage::GlobalLex { sym, is_const } => {
+                let f = self.mc.import_fn("js_rt_global_lex_init", 4, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(sym as i32);
+                self.emit_abs_slot(src_rel);
+                self.body.i32_const(i32::from(is_const));
+                self.body.call(f);
+            }
+            VarStorage::GlobalVar { sym } => {
+                let f = self.mc.import_fn("js_rt_global_var_set", 3, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(sym as i32);
+                self.emit_abs_slot(src_rel);
+                self.body.call(f);
+                self.emit_check_throw();
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_var_get(&mut self, name: &str, dst_rel: u32) -> Result<(), String> {
+        if let Some(storage) = self.resolve_var(name) {
+            match storage {
+                VarStorage::Local { slot, tdz, .. } => {
+                    if tdz {
+                        self.body.local_get(self.l_faddr);
+                        self.body.i32_load(2, slot * 16);
+                        self.body.i32_const(TAG_EMPTY as i32);
+                        self.body.i32_eq();
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        let sym = self.mc.intern_sym(name);
+                        let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
+                        self.body.local_get(P_RT);
+                        self.body.i32_const(sym as i32);
+                        self.body.call(f);
+                        self.emit_check_throw();
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                    }
+                    self.emit_copy_rel_to_rel(slot, dst_rel);
+                }
+                VarStorage::Env { env_idx, slot, .. } => {
+                    let hops = self.env_hops(env_idx);
+                    let f = self.mc.import_fn("js_rt_env_get", 5, true);
+                    self.body.local_get(P_RT);
+                    self.body.local_get(self.l_cur_env);
+                    self.body.i32_const(hops as i32);
+                    self.body.i32_const(slot as i32);
+                    self.emit_abs_slot(dst_rel);
+                    self.body.call(f);
+                    self.emit_check_throw();
+                }
+                VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
+                    let f = self.mc.import_fn("js_rt_global_get", 3, true);
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(sym as i32);
+                    self.emit_abs_slot(dst_rel);
+                    self.body.call(f);
+                    self.emit_check_throw();
+                }
+            }
+        } else {
+            let sym = self.mc.intern_sym(name);
+            let f = self.mc.import_fn("js_rt_global_get", 3, true);
+            self.body.local_get(P_RT);
+            self.body.i32_const(sym as i32);
+            self.emit_abs_slot(dst_rel);
+            self.body.call(f);
+            self.emit_check_throw();
+        }
+        Ok(())
+    }
+
+    fn emit_var_set(&mut self, name: &str, src_rel: u32) -> Result<(), String> {
+        if let Some(storage) = self.resolve_var(name) {
+            match storage {
+                VarStorage::Local {
+                    slot,
+                    is_const,
+                    tdz,
+                } => {
+                    if tdz {
+                        self.body.local_get(self.l_faddr);
+                        self.body.i32_load(2, slot * 16);
+                        self.body.i32_const(TAG_EMPTY as i32);
+                        self.body.i32_eq();
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        let sym = self.mc.intern_sym(name);
+                        let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
+                        self.body.local_get(P_RT);
+                        self.body.i32_const(sym as i32);
+                        self.body.call(f);
+                        self.emit_check_throw();
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                    }
+                    if is_const {
+                        let f = self.mc.import_fn("js_rt_throw_const", 1, true);
+                        self.body.local_get(P_RT);
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    } else {
+                        self.emit_copy_rel_to_rel(src_rel, slot);
+                    }
+                }
+                VarStorage::Env {
+                    env_idx,
+                    slot,
+                    is_const,
+                } => {
+                    let hops = self.env_hops(env_idx);
+                    let f = self.mc.import_fn("js_rt_env_set", 6, true);
+                    self.body.local_get(P_RT);
+                    self.body.local_get(self.l_cur_env);
+                    self.body.i32_const(hops as i32);
+                    self.body.i32_const(slot as i32);
+                    self.emit_abs_slot(src_rel);
+                    self.body.i32_const(i32::from(is_const));
+                    self.body.call(f);
+                    self.emit_check_throw();
+                }
+                VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
+                    let f = self.mc.import_fn("js_rt_global_set", 4, true);
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(sym as i32);
+                    self.emit_abs_slot(src_rel);
+                    self.body.i32_const(i32::from(self.is_strict));
+                    self.body.call(f);
+                    self.emit_check_throw();
+                }
+            }
+        } else {
+            let sym = self.mc.intern_sym(name);
+            let f = self.mc.import_fn("js_rt_global_set", 4, true);
+            self.body.local_get(P_RT);
+            self.body.i32_const(sym as i32);
+            self.emit_abs_slot(src_rel);
+            self.body.i32_const(i32::from(self.is_strict));
+            self.body.call(f);
+            self.emit_check_throw();
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Function Body Prologue / Epilogue & Compilation
+    // -----------------------------------------------------------------------
+
+    fn compile_body(
+        &mut self,
+        params: &[Pattern],
+        rest: Option<&Pattern>,
+        stmts: &[Stmt],
+        self_expr_name: Option<&str>,
+        uses_arguments: bool,
+        arrow_uses_this: bool,
+    ) -> Result<(), String> {
+        // Reserve the prologue placeholder by compiling the body into `self.body`
+        // and prepending the exact `js_rt_frame_enter(N)` prologue in `finish()`.
+        self.body.local_get(P_ENV);
+        self.body.local_set(self.l_cur_env);
+        self.body.i32_const(ABRUPT_NORMAL);
+        self.body.local_set(self.l_abrupt);
+
+        // Outer function exit block (target of `return` and uncaught `throw`).
+        self.body.block_void();
+        self.wasm_depth += 1;
+        self.targets.push(CtrlTarget::FuncExit {
+            wasm_depth: self.wasm_depth,
+        });
+
+        // Collect all function-scoped variables (params, hoisted `var`, hoisted `function`,
+        // optional `arguments`, optional named-fn-expr self binding, optional captured `$this`).
+        let mut var_names = Vec::new();
+        let mut hoisted_funcs = Vec::new();
+        for p in params {
+            collect_pattern_names(p, &mut var_names);
+        }
+        if let Some(r) = rest {
+            collect_pattern_names(r, &mut var_names);
+        }
+        collect_hoisted_vars_in_stmts(stmts, &mut var_names, &mut hoisted_funcs);
+        if uses_arguments && !var_names.iter().any(|n| n == "arguments") {
+            var_names.push("arguments".to_owned());
+        }
+        if let Some(sn) = self_expr_name
+            && !var_names.iter().any(|n| n == sn)
+        {
+            var_names.push(sn.to_owned());
+        }
+
+        // Deduplicate while preserving order.
+        let mut seen = HashSet::new();
+        var_names.retain(|n| seen.insert(n.clone()));
+
+        // Top-level script lexical declarations (`let`/`const`/`class`) live in `global_lex`
+        // so REPL lines share top-level `let`/`const` state.
+        let top_lex = collect_block_lex_names(stmts);
+
+        // Partition function-scope bindings into captured (JsEnv) vs non-captured (ShadowStack).
+        let mut env_vars: Vec<(String, bool)> = Vec::new();
+        if arrow_uses_this && !self.is_arrow {
+            env_vars.push(("$this".to_owned(), false));
+        }
+        if !self.is_script {
+            for n in &var_names {
+                if self.captured_names.contains(n) {
+                    let is_const = self_expr_name == Some(n.as_str())
+                        && !params.iter().any(|p| {
+                            let mut pn = Vec::new();
+                            collect_pattern_names(p, &mut pn);
+                            pn.contains(n)
+                        });
+                    env_vars.push((n.clone(), is_const));
+                }
+            }
+            for (n, is_const, is_fn) in &top_lex {
+                if !*is_fn
+                    && self.captured_names.contains(n)
+                    && !env_vars.iter().any(|(e, _)| e == n)
+                {
+                    env_vars.push((n.clone(), *is_const));
+                }
+            }
+        }
+
+        self.push_scope(env_vars);
+
+        // Bind captured `$this` if any inner arrow function uses `this`.
+        if arrow_uses_this && !self.is_arrow {
+            let tmp = self.alloc_slot();
+            self.emit_copy_abs_param_to_rel(P_THIS, tmp);
+            self.emit_var_init("$this", tmp)?;
+        }
+
+        // Allocate remaining non-captured function bindings.
+        for n in &var_names {
+            if self.scopes.last().unwrap().vars.contains_key(n) {
+                // Already in JsEnv; initialize `var`/param to `undefined` (not TDZ).
+                let tmp = self.alloc_slot();
+                self.emit_store_undefined(tmp);
+                self.emit_var_init(n, tmp)?;
+                continue;
+            }
+            if self.is_script {
+                let sym = self.mc.intern_sym(n);
+                let f = self.mc.import_fn("js_rt_global_var_decl", 2, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(sym as i32);
+                self.body.call(f);
+                self.declare_in_current_scope(n.clone(), VarStorage::GlobalVar { sym });
+            } else {
+                let slot = self.alloc_slot();
+                self.emit_store_undefined(slot);
+                let is_const = self_expr_name == Some(n.as_str());
+                self.declare_in_current_scope(
+                    n.clone(),
+                    VarStorage::Local {
+                        slot,
+                        is_const,
+                        tdz: false,
+                    },
+                );
+            }
+        }
+
+        // Allocate top-level lexical bindings (`let`/`const`/`class`) in TDZ.
+        let mut lex_seen = HashSet::new();
+        for (n, is_const, is_fn) in &top_lex {
+            if *is_fn {
+                continue;
+            }
+            if !lex_seen.insert(n.clone()) {
+                return Err(format!(
+                    "SyntaxError: Identifier '{n}' has already been declared"
+                ));
+            }
+            if self.is_script {
+                let sym = self.mc.intern_sym(n);
+                let f = self.mc.import_fn("js_rt_global_lex_decl", 3, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(sym as i32);
+                self.body.i32_const(i32::from(*is_const));
+                self.body.call(f);
+                self.emit_check_throw();
+                self.declare_in_current_scope(
+                    n.clone(),
+                    VarStorage::GlobalLex {
+                        sym,
+                        is_const: *is_const,
+                    },
+                );
+            } else if !self.scopes.last().unwrap().vars.contains_key(n) {
+                let slot = self.alloc_slot();
+                self.emit_store_empty(slot);
+                self.declare_in_current_scope(
+                    n.clone(),
+                    VarStorage::Local {
+                        slot,
+                        is_const: *is_const,
+                        tdz: true,
+                    },
+                );
+            }
+        }
+
+        // Initialize named function expression self-binding before params (so params can shadow it).
+        if let Some(sn) = self_expr_name {
+            let tmp = self.alloc_slot();
+            let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+            self.body.local_get(P_RT);
+            self.body.i32_const(self.mc.script_id as i32);
+            self.body.i32_const(self.fn_idx as i32);
+            self.body.local_get(P_ENV);
+            self.emit_abs_slot(tmp);
+            self.body.call(f_mk);
+            self.emit_var_init(sn, tmp)?;
+        }
+
+        // Initialize `arguments` object if referenced.
+        if uses_arguments {
+            let tmp = self.alloc_slot();
+            let f_args = self.mc.import_fn("js_rt_make_arguments", 4, false);
+            self.body.local_get(P_RT);
+            self.body.local_get(P_ARGS);
+            self.body.local_get(P_ARGC);
+            self.emit_abs_slot(tmp);
+            self.body.call(f_args);
+            self.emit_var_init("arguments", tmp)?;
+        }
+
+        // Bind formal parameters and optional rest parameter.
+        let param_tmp = self.alloc_slot();
+        for (idx, pat) in params.iter().enumerate() {
+            self.emit_load_arg_into_rel(idx as u32, param_tmp);
+            self.compile_pattern_bind(pat, param_tmp, true)?;
+        }
+        if let Some(rest_pat) = rest {
+            let f_rest = self.mc.import_fn("js_rt_args_rest", 5, false);
+            self.body.local_get(P_RT);
+            self.body.local_get(P_ARGS);
+            self.body.local_get(P_ARGC);
+            self.body.i32_const(params.len() as i32);
+            self.emit_abs_slot(param_tmp);
+            self.body.call(f_rest);
+            self.compile_pattern_bind(rest_pat, param_tmp, true)?;
+        }
+
+        // Hoist top-level `function` declarations before executing body statements!
+        for hf in &hoisted_funcs {
+            if let Some(name) = &hf.name {
+                let env_snap = self.all_envs_snapshot();
+                let child_idx = self.mc.compile_nested_function(hf, &env_snap, true)?;
+                let tmp = self.alloc_slot();
+                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(child_idx as i32);
+                self.body.local_get(self.l_cur_env);
+                self.emit_abs_slot(tmp);
+                self.body.call(f_mk);
+                self.emit_var_init(name, tmp)?;
+            }
+        }
+
+        // Emit body statements.
+        for s in stmts {
+            self.compile_stmt(s)?;
+        }
+
+        self.pop_scope();
+        self.targets.pop();
+        self.body.end(); // FuncExit block
+        self.wasm_depth -= 1;
+
+        // Epilogue: pop shadow frame and return `abrupt == ABRUPT_THROW ? 1 : 0`.
+        let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_frame_base);
+        self.body.call(f_exit);
+
+        self.body.local_get(self.l_abrupt);
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.i32_eq();
+
+        Ok(())
+    }
+
+    /// Prepends the exact shadow-stack frame prologue using `self.max_slots`.
+    fn finish(self) -> FuncBody {
+        let mut full = FuncBody::new();
+        // Recreate exact same local declarations in identical order!
+        let l_frame_base = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_sbase = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_faddr = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let _l_cur_env = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let _l_abrupt = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let _l_tmp_i32_a = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let _l_tmp_i32_b = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let _l_tmp_f64_a = full.add_local(JS_PARAM_COUNT, WasmType::F64);
+        // Any extra i32 locals added during body compilation:
+        let body_encoded = self.body.encode();
+
+        let f_enter = self.mc.import_fn("js_rt_frame_enter", 2, true);
+        let f_sbase = self.mc.import_fn("js_rt_shadow_base", 1, true);
+
+        // Build prologue instructions:
+        // frame_base = js_rt_frame_enter(rt, max_slots)
+        // if (frame_base < 0) return 1 (RangeError already pending!)
+        // sbase = js_rt_shadow_base(rt)
+        // faddr = sbase + (frame_base << 4)
+        full.local_get(P_RT);
+        full.i32_const(self.max_slots.max(1) as i32);
+        full.call(f_enter);
+        full.local_tee(l_frame_base);
+        full.i32_const(-1);
+        full.i32_eq();
+        full.if_void();
+        full.i32_const(1);
+        full.return_op();
+        full.end();
+
+        full.local_get(P_RT);
+        full.call(f_sbase);
+        full.local_tee(l_sbase);
+        full.local_get(l_frame_base);
+        full.i32_const(4);
+        full.i32_shl();
+        full.i32_add();
+        full.local_set(l_faddr);
+
+        // Splice prologue before `self.body` preserving all extra locals from `self.body`.
+        splice_prologue_and_body(full, body_encoded)
+    }
+
+    // -----------------------------------------------------------------------
+    // Statement Compilation
+    // -----------------------------------------------------------------------
+
+    fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        let mark = self.save_temps();
+        let res = self.compile_stmt_inner(stmt);
+        self.restore_temps(mark);
+        res
+    }
+
+    fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::Empty => Ok(()),
+            Stmt::FuncDecl(_) => {
+                // Already hoisted in function/block prologue!
+                Ok(())
+            }
+            Stmt::Expr(expr) => {
+                let dst = self.alloc_slot();
+                self.compile_expr(expr, dst)?;
+                if self.is_script {
+                    self.emit_copy_rel_to_abs_param(dst, P_RET);
+                }
+                Ok(())
+            }
+            Stmt::Block(stmts) => self.compile_block_stmts(stmts),
+            Stmt::VarDecl { kind, decls } => self.compile_var_decl(*kind, decls),
+            Stmt::If { test, cons, alt } => {
+                let cond = self.alloc_slot();
+                self.compile_expr(test, cond)?;
+                self.emit_to_bool_i32(cond);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.compile_stmt(cons)?;
+                if let Some(alt_stmt) = alt {
+                    self.body.else_op();
+                    self.compile_stmt(alt_stmt)?;
+                }
+                self.body.end();
+                self.wasm_depth -= 1;
+                Ok(())
+            }
+            Stmt::While { test, body } => {
+                let label = self.pending_label.take();
+                let break_id = self.fresh_jump_id();
+                let continue_id = self.fresh_jump_id();
+                self.body.block_void(); // break target
+                self.wasm_depth += 1;
+                let break_depth = self.wasm_depth;
+
+                self.body.loop_void(); // loop header
+                self.wasm_depth += 1;
+                let loop_depth = self.wasm_depth;
+
+                let cond = self.alloc_slot();
+                self.compile_expr(test, cond)?;
+                self.emit_to_bool_i32(cond);
+                self.body.i32_eqz();
+                self.body.br_if(self.wasm_depth - break_depth);
+
+                self.body.block_void(); // continue target
+                self.wasm_depth += 1;
+                let continue_depth = self.wasm_depth;
+                self.targets.push(CtrlTarget::Loop {
+                    label,
+                    break_depth,
+                    continue_depth,
+                    break_id,
+                    continue_id,
+                });
+
+                self.compile_stmt(body)?;
+
+                self.targets.pop();
+                self.body.end(); // continue block
+                self.wasm_depth -= 1;
+
+                self.body.br(self.wasm_depth - loop_depth);
+                self.body.end(); // loop
+                self.wasm_depth -= 1;
+                self.body.end(); // break block
+                self.wasm_depth -= 1;
+                Ok(())
+            }
+            Stmt::DoWhile { body, test } => {
+                let label = self.pending_label.take();
+                let break_id = self.fresh_jump_id();
+                let continue_id = self.fresh_jump_id();
+                self.body.block_void();
+                self.wasm_depth += 1;
+                let break_depth = self.wasm_depth;
+
+                self.body.loop_void();
+                self.wasm_depth += 1;
+                let loop_depth = self.wasm_depth;
+
+                self.body.block_void();
+                self.wasm_depth += 1;
+                let continue_depth = self.wasm_depth;
+                self.targets.push(CtrlTarget::Loop {
+                    label,
+                    break_depth,
+                    continue_depth,
+                    break_id,
+                    continue_id,
+                });
+
+                self.compile_stmt(body)?;
+
+                self.targets.pop();
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                let cond = self.alloc_slot();
+                self.compile_expr(test, cond)?;
+                self.emit_to_bool_i32(cond);
+                self.body.br_if(self.wasm_depth - loop_depth);
+
+                self.body.end();
+                self.wasm_depth -= 1;
+                self.body.end();
+                self.wasm_depth -= 1;
+                Ok(())
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => self.compile_for(init.as_deref(), test.as_deref(), update.as_deref(), body),
+            Stmt::ForIn { left, right, body } => self.compile_for_each(left, right, body, false),
+            Stmt::ForOf { left, right, body } => self.compile_for_each(left, right, body, true),
+            Stmt::Switch { disc, cases } => self.compile_switch(disc, cases),
+            Stmt::Labeled { label, body } => {
+                if matches!(
+                    body.as_ref(),
+                    Stmt::While { .. }
+                        | Stmt::DoWhile { .. }
+                        | Stmt::For { .. }
+                        | Stmt::ForIn { .. }
+                        | Stmt::ForOf { .. }
+                        | Stmt::Switch { .. }
+                ) {
+                    self.pending_label = Some(label.clone());
+                    let res = self.compile_stmt(body);
+                    self.pending_label = None;
+                    res
+                } else {
+                    let break_id = self.fresh_jump_id();
+                    self.body.block_void();
+                    self.wasm_depth += 1;
+                    let break_depth = self.wasm_depth;
+                    self.targets.push(CtrlTarget::LabeledBlock {
+                        label: label.clone(),
+                        break_depth,
+                        break_id,
+                    });
+                    let res = self.compile_stmt(body);
+                    self.targets.pop();
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    res
+                }
+            }
+            Stmt::Break(label) => self.compile_break_continue(label.as_deref(), true),
+            Stmt::Continue(label) => self.compile_break_continue(label.as_deref(), false),
+            Stmt::Return(arg) => {
+                if let Some(expr) = arg {
+                    let tmp = self.alloc_slot();
+                    self.compile_expr(expr, tmp)?;
+                    self.emit_copy_rel_to_abs_param(tmp, P_RET);
+                } else {
+                    let tmp = self.alloc_slot();
+                    self.emit_store_undefined(tmp);
+                    self.emit_copy_rel_to_abs_param(tmp, P_RET);
+                }
+                self.body.i32_const(ABRUPT_RETURN);
+                self.body.local_set(self.l_abrupt);
+                let target = self.nearest_unwind_depth();
+                self.body.br(self.wasm_depth - target);
+                Ok(())
+            }
+            Stmt::Throw(expr) => {
+                let tmp = self.alloc_slot();
+                self.compile_expr(expr, tmp)?;
+                let f = self.mc.import_fn("js_rt_throw", 2, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(tmp);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => self.compile_try(body, catch.as_ref(), finally.as_deref()),
+            Stmt::ClassDecl(class) => {
+                let tmp = self.alloc_slot();
+                self.compile_class(class, tmp)?;
+                if let Some(name) = &class.name {
+                    self.emit_var_init(name, tmp)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_block_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        let lex = collect_block_lex_names(stmts);
+        let mut lex_seen = HashSet::new();
+        let mut env_vars = Vec::new();
+        for (n, is_const, _) in &lex {
+            if !lex_seen.insert(n.clone()) {
+                return Err(format!(
+                    "SyntaxError: Identifier '{n}' has already been declared"
+                ));
+            }
+            if self.captured_names.contains(n) {
+                env_vars.push((n.clone(), *is_const));
+            }
+        }
+        self.push_scope(env_vars);
+
+        for (n, is_const, is_fn) in &lex {
+            if self.scopes.last().unwrap().vars.contains_key(n) {
+                continue;
+            }
+            let slot = self.alloc_slot();
+            if *is_fn {
+                self.emit_store_undefined(slot);
+            } else {
+                self.emit_store_empty(slot);
+            }
+            self.declare_in_current_scope(
+                n.clone(),
+                VarStorage::Local {
+                    slot,
+                    is_const: *is_const,
+                    tdz: !*is_fn,
+                },
+            );
+        }
+
+        // Hoist block-level function declarations inside the block scope.
+        for s in stmts {
+            if let Stmt::FuncDecl(f) = s
+                && let Some(name) = &f.name
+            {
+                let env_snap = self.all_envs_snapshot();
+                let child_idx = self.mc.compile_nested_function(f, &env_snap, true)?;
+                let tmp = self.alloc_slot();
+                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(child_idx as i32);
+                self.body.local_get(self.l_cur_env);
+                self.emit_abs_slot(tmp);
+                self.body.call(f_mk);
+                self.emit_var_init(name, tmp)?;
+            }
+        }
+
+        for s in stmts {
+            self.compile_stmt(s)?;
+        }
+        self.pop_scope();
+        Ok(())
+    }
+
+    fn compile_var_decl(&mut self, kind: VarKind, decls: &[VarDeclarator]) -> Result<(), String> {
+        let tmp = self.alloc_slot();
+        for d in decls {
+            if let Some(init) = &d.init {
+                self.compile_expr(init, tmp)?;
+                self.compile_pattern_bind(&d.pat, tmp, true)?;
+            } else if kind == VarKind::Let {
+                self.emit_store_undefined(tmp);
+                self.compile_pattern_bind(&d.pat, tmp, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_for(
+        &mut self,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+    ) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let continue_id = self.fresh_jump_id();
+
+        let mut env_root_for_clone = None;
+        let has_lex_init = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
+        if let Some(ForInit::Var(kind @ (VarKind::Let | VarKind::Const), decls)) = init {
+            let mut names = Vec::new();
+            for d in decls {
+                collect_pattern_names(&d.pat, &mut names);
+            }
+            let mut env_vars = Vec::new();
+            for n in &names {
+                if self.captured_names.contains(n) {
+                    env_vars.push((n.clone(), *kind == VarKind::Const));
+                }
+            }
+            if let Some((_, root_slot)) = self.push_scope(env_vars) {
+                env_root_for_clone = Some(root_slot);
+            }
+            for n in names {
+                if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                    let slot = self.alloc_slot();
+                    self.emit_store_empty(slot);
+                    self.declare_in_current_scope(
+                        n,
+                        VarStorage::Local {
+                            slot,
+                            is_const: *kind == VarKind::Const,
+                            tdz: true,
+                        },
+                    );
+                }
+            }
+            self.compile_var_decl(*kind, decls)?;
+        } else if let Some(ForInit::Var(VarKind::Var, decls)) = init {
+            self.compile_var_decl(VarKind::Var, decls)?;
+        } else if let Some(ForInit::Expr(e)) = init {
+            let tmp = self.alloc_slot();
+            self.compile_expr(e, tmp)?;
+        }
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let break_depth = self.wasm_depth;
+
+        self.body.loop_void();
+        self.wasm_depth += 1;
+        let loop_depth = self.wasm_depth;
+
+        if let Some(t) = test {
+            let cond = self.alloc_slot();
+            self.compile_expr(t, cond)?;
+            self.emit_to_bool_i32(cond);
+            self.body.i32_eqz();
+            self.body.br_if(self.wasm_depth - break_depth);
+        }
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let continue_depth = self.wasm_depth;
+        self.targets.push(CtrlTarget::Loop {
+            label,
+            break_depth,
+            continue_depth,
+            break_id,
+            continue_id,
+        });
+
+        self.compile_stmt(body)?;
+
+        self.targets.pop();
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // Per-iteration env clone BEFORE update so closures captured during this
+        // iteration keep this iteration's binding values (ES6 14.7.4.3).
+        if let Some(root_slot) = env_root_for_clone {
+            let f_clone = self.mc.import_fn("js_rt_env_clone", 3, true);
+            self.body.local_get(P_RT);
+            self.body.local_get(self.l_cur_env);
+            self.emit_abs_slot(root_slot);
+            self.body.call(f_clone);
+            self.body.local_set(self.l_cur_env);
+        }
+
+        if let Some(u) = update {
+            let tmp = self.alloc_slot();
+            self.compile_expr(u, tmp)?;
+        }
+
+        self.body.br(self.wasm_depth - loop_depth);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        if has_lex_init {
+            self.pop_scope();
+        }
+        Ok(())
+    }
+
+    fn compile_for_each(
+        &mut self,
+        left: &ForEachLeft,
+        right: &Expr,
+        body: &Stmt,
+        is_of: bool,
+    ) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let continue_id = self.fresh_jump_id();
+
+        let rhs_slot = self.alloc_slot();
+        let arr_slot = self.alloc_slot();
+        let item_slot = self.alloc_slot();
+        self.compile_expr(right, rhs_slot)?;
+
+        let helper = if is_of {
+            "js_rt_to_iterable_array"
+        } else {
+            "js_rt_for_in_keys"
+        };
+        let f_iter = self.mc.import_fn(helper, 3, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(arr_slot);
+        self.body.call(f_iter);
+        self.emit_check_throw();
+
+        let l_len = self.add_i32_local();
+        let l_idx = self.add_i32_local();
+        let f_len = self.mc.import_fn("js_rt_array_len", 2, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(arr_slot);
+        self.body.call(f_len);
+        self.body.local_set(l_len);
+        self.body.i32_const(0);
+        self.body.local_set(l_idx);
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let break_depth = self.wasm_depth;
+
+        self.body.loop_void();
+        self.wasm_depth += 1;
+        let loop_depth = self.wasm_depth;
+
+        // if (idx >= len) break;
+        self.body.local_get(l_idx);
+        self.body.local_get(l_len);
+        self.body.i32_lt_u();
+        self.body.i32_eqz();
+        self.body.br_if(self.wasm_depth - break_depth);
+
+        let f_get = self.mc.import_fn("js_rt_array_get_unchecked", 4, false);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(arr_slot);
+        self.body.local_get(l_idx);
+        self.emit_abs_slot(item_slot);
+        self.body.call(f_get);
+
+        // Fresh lexical scope per iteration for `for (let/const x of/in ...)`!
+        let has_lex = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _));
+        if let ForEachLeft::Var(kind @ (VarKind::Let | VarKind::Const), pat) = left {
+            let mut names = Vec::new();
+            collect_pattern_names(pat, &mut names);
+            let mut env_vars = Vec::new();
+            for n in &names {
+                if self.captured_names.contains(n) {
+                    env_vars.push((n.clone(), *kind == VarKind::Const));
+                }
+            }
+            self.push_scope(env_vars);
+            for n in names {
+                if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                    let slot = self.alloc_slot();
+                    self.emit_store_empty(slot);
+                    self.declare_in_current_scope(
+                        n,
+                        VarStorage::Local {
+                            slot,
+                            is_const: *kind == VarKind::Const,
+                            tdz: true,
+                        },
+                    );
+                }
+            }
+            self.compile_pattern_bind(pat, item_slot, true)?;
+        } else if let ForEachLeft::Var(VarKind::Var, pat) = left {
+            self.compile_pattern_bind(pat, item_slot, false)?;
+        } else if let ForEachLeft::Target(target) = left {
+            self.compile_assign_target_store(target, item_slot)?;
+        }
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let continue_depth = self.wasm_depth;
+        self.targets.push(CtrlTarget::Loop {
+            label,
+            break_depth,
+            continue_depth,
+            break_id,
+            continue_id,
+        });
+
+        self.compile_stmt(body)?;
+
+        self.targets.pop();
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        if has_lex {
+            self.pop_scope();
+        }
+
+        self.body.local_get(l_idx);
+        self.body.i32_const(1);
+        self.body.i32_add();
+        self.body.local_set(l_idx);
+        self.body.br(self.wasm_depth - loop_depth);
+
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+        Ok(())
+    }
+
+    fn compile_switch(&mut self, disc: &Expr, cases: &[SwitchCase]) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let disc_slot = self.alloc_slot();
+        self.compile_expr(disc, disc_slot)?;
+
+        // Match flag: 0 = searching, 1 = matched (fallthrough active).
+        let l_matched = self.add_i32_local();
+        let l_default_idx = self.add_i32_local();
+        self.body.i32_const(0);
+        self.body.local_set(l_matched);
+        self.body.i32_const(-1);
+        self.body.local_set(l_default_idx);
+
+        // Two-pass evaluation: first locate matching case index (ECMA-262 evaluates case tests in order,
+        // falling back to `default` only if NO case strictly matched).
+        let l_target_case = self.add_i32_local();
+        let default_pos = cases.iter().position(|c| c.test.is_none());
+        self.body.i32_const(default_pos.map_or(-1, |i| i as i32));
+        self.body.local_set(l_target_case);
+
+        let test_slot = self.alloc_slot();
+        let cmp_slot = self.alloc_slot();
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let find_done = self.wasm_depth;
+        for (i, c) in cases.iter().enumerate() {
+            if let Some(test_expr) = &c.test {
+                self.compile_expr(test_expr, test_slot)?;
+                self.emit_binop(BinOp::StrictEq, disc_slot, test_slot, cmp_slot)?;
+                self.emit_to_bool_i32(cmp_slot);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.body.i32_const(i as i32);
+                self.body.local_set(l_target_case);
+                self.body.br(self.wasm_depth - find_done);
+                self.body.end();
+                self.wasm_depth -= 1;
+            }
+        }
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let break_depth = self.wasm_depth;
+        self.targets.push(CtrlTarget::Switch {
+            label,
+            break_depth,
+            break_id,
+        });
+
+        for (i, c) in cases.iter().enumerate() {
+            self.body.local_get(l_matched);
+            self.body.local_get(l_target_case);
+            self.body.i32_const(i as i32);
+            self.body.i32_eq();
+            self.body.i32_or();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.body.i32_const(1);
+            self.body.local_set(l_matched);
+            for s in &c.body {
+                self.compile_stmt(s)?;
+            }
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+
+        self.targets.pop();
+        self.body.end();
+        self.wasm_depth -= 1;
+        Ok(())
+    }
+
+    fn compile_break_continue(
+        &mut self,
+        label: Option<&str>,
+        is_break: bool,
+    ) -> Result<(), String> {
+        let mut crossed_try_depth: Option<u32> = None;
+        for t in self.targets.iter().rev() {
+            match t {
+                CtrlTarget::TryBody { wasm_depth }
+                | CtrlTarget::CatchBody { wasm_depth }
+                | CtrlTarget::FinallyBody { wasm_depth } => {
+                    if crossed_try_depth.is_none() {
+                        crossed_try_depth = Some(*wasm_depth);
+                    }
+                }
+                CtrlTarget::Loop {
+                    label: tlabel,
+                    break_depth,
+                    continue_depth,
+                    break_id,
+                    continue_id,
+                } => {
+                    if label.is_none() || tlabel.as_deref() == label {
+                        let (depth, id) = if is_break {
+                            (*break_depth, *break_id)
+                        } else {
+                            (*continue_depth, *continue_id)
+                        };
+                        if let Some(try_d) = crossed_try_depth {
+                            self.body.i32_const(id);
+                            self.body.local_set(self.l_abrupt);
+                            self.body.br(self.wasm_depth - try_d);
+                        } else {
+                            self.body.br(self.wasm_depth - depth);
+                        }
+                        return Ok(());
+                    }
+                }
+                CtrlTarget::Switch {
+                    label: tlabel,
+                    break_depth,
+                    break_id,
+                } if is_break => {
+                    if label.is_none() || tlabel.as_deref() == label {
+                        if let Some(try_d) = crossed_try_depth {
+                            self.body.i32_const(*break_id);
+                            self.body.local_set(self.l_abrupt);
+                            self.body.br(self.wasm_depth - try_d);
+                        } else {
+                            self.body.br(self.wasm_depth - *break_depth);
+                        }
+                        return Ok(());
+                    }
+                }
+                CtrlTarget::LabeledBlock {
+                    label: tlabel,
+                    break_depth,
+                    break_id,
+                } if is_break && label == Some(tlabel.as_str()) => {
+                    if let Some(try_d) = crossed_try_depth {
+                        self.body.i32_const(*break_id);
+                        self.body.local_set(self.l_abrupt);
+                        self.body.br(self.wasm_depth - try_d);
+                    } else {
+                        self.body.br(self.wasm_depth - *break_depth);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        Err("SyntaxError: illegal break/continue target".to_owned())
+    }
+
+    fn compile_try(
+        &mut self,
+        try_body: &[Stmt],
+        catch: Option<&(Option<Pattern>, Vec<Stmt>)>,
+        finally: Option<&[Stmt]>,
+    ) -> Result<(), String> {
+        // Save cur_env in case `try` exits abruptly from inside a nested block scope!
+        let saved_env = self.add_i32_local();
+        self.body.local_get(self.l_cur_env);
+        self.body.local_set(saved_env);
+
+        // 1. Try block
+        self.body.block_void();
+        self.wasm_depth += 1;
+        self.targets.push(CtrlTarget::TryBody {
+            wasm_depth: self.wasm_depth,
+        });
+        self.compile_block_stmts(try_body)?;
+        self.targets.pop();
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.body.local_get(saved_env);
+        self.body.local_set(self.l_cur_env);
+
+        // 2. Catch block (if present and `$abrupt == ABRUPT_THROW`)
+        if let Some((pat, cbody)) = catch {
+            self.body.local_get(self.l_abrupt);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+
+            self.body.i32_const(ABRUPT_NORMAL);
+            self.body.local_set(self.l_abrupt);
+
+            let exc_slot = self.alloc_slot();
+            let f_take = self.mc.import_fn("js_rt_take_exception", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(exc_slot);
+            self.body.call(f_take);
+
+            self.body.block_void();
+            self.wasm_depth += 1;
+            self.targets.push(CtrlTarget::CatchBody {
+                wasm_depth: self.wasm_depth,
+            });
+
+            if let Some(p) = pat {
+                let mut names = Vec::new();
+                collect_pattern_names(p, &mut names);
+                let mut env_vars = Vec::new();
+                for n in &names {
+                    if self.captured_names.contains(n) {
+                        env_vars.push((n.clone(), false));
+                    }
+                }
+                self.push_scope(env_vars);
+                for n in names {
+                    if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                        let slot = self.alloc_slot();
+                        self.emit_store_undefined(slot);
+                        self.declare_in_current_scope(
+                            n,
+                            VarStorage::Local {
+                                slot,
+                                is_const: false,
+                                tdz: false,
+                            },
+                        );
+                    }
+                }
+                self.compile_pattern_bind(p, exc_slot, true)?;
+                self.compile_block_stmts(cbody)?;
+                self.pop_scope();
+            } else {
+                self.compile_block_stmts(cbody)?;
+            }
+
+            self.targets.pop();
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.body.local_get(saved_env);
+            self.body.local_set(self.l_cur_env);
+
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+
+        // 3. Finally block
+        if let Some(fbody) = finally {
+            let l_saved_abrupt = self.add_i32_local();
+            let saved_exc_slot = self.alloc_slot();
+            self.body.local_get(self.l_abrupt);
+            self.body.local_set(l_saved_abrupt);
+
+            self.body.local_get(l_saved_abrupt);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            let f_take = self.mc.import_fn("js_rt_take_exception", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(saved_exc_slot);
+            self.body.call(f_take);
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.body.i32_const(ABRUPT_NORMAL);
+            self.body.local_set(self.l_abrupt);
+
+            self.body.block_void();
+            self.wasm_depth += 1;
+            self.targets.push(CtrlTarget::FinallyBody {
+                wasm_depth: self.wasm_depth,
+            });
+            self.compile_block_stmts(fbody)?;
+            self.targets.pop();
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.body.local_get(saved_env);
+            self.body.local_set(self.l_cur_env);
+
+            // If finally completed normally, restore previous abrupt completion.
+            self.body.local_get(self.l_abrupt);
+            self.body.i32_eqz();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.body.local_get(l_saved_abrupt);
+            self.body.local_set(self.l_abrupt);
+            self.body.local_get(l_saved_abrupt);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            let f_restore = self.mc.import_fn("js_rt_restore_exception", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(saved_exc_slot);
+            self.body.call(f_restore);
+            self.body.end();
+            self.wasm_depth -= 1;
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+
+        // 4. Propagate any pending abrupt completion outward!
+        self.body.local_get(self.l_abrupt);
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        // First check if `$abrupt` matches any enclosing Loop/Switch/LabeledBlock before the next Try/FuncExit!
+        let mut outer_unwind = 0u32;
+        let mut direct_jumps: Vec<(i32, u32)> = Vec::new();
+        for t in self.targets.iter().rev() {
+            match *t {
+                CtrlTarget::TryBody { wasm_depth }
+                | CtrlTarget::CatchBody { wasm_depth }
+                | CtrlTarget::FinallyBody { wasm_depth }
+                | CtrlTarget::FuncExit { wasm_depth } => {
+                    outer_unwind = wasm_depth;
+                    break;
+                }
+                CtrlTarget::Loop {
+                    break_depth,
+                    continue_depth,
+                    break_id,
+                    continue_id,
+                    ..
+                } => {
+                    direct_jumps.push((break_id, break_depth));
+                    direct_jumps.push((continue_id, continue_depth));
+                }
+                CtrlTarget::Switch {
+                    break_depth,
+                    break_id,
+                    ..
+                }
+                | CtrlTarget::LabeledBlock {
+                    break_depth,
+                    break_id,
+                    ..
+                } => {
+                    direct_jumps.push((break_id, break_depth));
+                }
+            }
+        }
+        for (jid, jdepth) in direct_jumps {
+            self.body.local_get(self.l_abrupt);
+            self.body.i32_const(jid);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.body.i32_const(ABRUPT_NORMAL);
+            self.body.local_set(self.l_abrupt);
+            self.body.br(self.wasm_depth - jdepth);
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+        self.body.br(self.wasm_depth - outer_unwind);
+        self.body.end();
+        self.wasm_depth -= 1;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Destructuring Pattern Binding
+    // -----------------------------------------------------------------------
+
+    fn compile_pattern_bind(
+        &mut self,
+        pat: &Pattern,
+        val_slot: u32,
+        is_init: bool,
+    ) -> Result<(), String> {
+        match pat {
+            Pattern::Ident(name) => {
+                if is_init {
+                    self.emit_var_init(name, val_slot)
+                } else {
+                    self.emit_var_set(name, val_slot)
+                }
+            }
+            Pattern::Default { pat, default } => {
+                let effective = self.alloc_slot();
+                self.emit_copy_rel_to_rel(val_slot, effective);
+                self.body.local_get(self.l_faddr);
+                self.body.i32_load(2, effective * 16);
+                self.body.i32_const(TAG_UNDEFINED as i32);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.compile_expr(default, effective)?;
+                self.body.end();
+                self.wasm_depth -= 1;
+                self.compile_pattern_bind(pat, effective, is_init)
+            }
+            Pattern::Array { elems, rest } => {
+                let arr_slot = self.alloc_slot();
+                let f_iter = self.mc.import_fn("js_rt_to_iterable_array", 3, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(val_slot);
+                self.emit_abs_slot(arr_slot);
+                self.body.call(f_iter);
+                self.emit_check_throw();
+
+                let elem_slot = self.alloc_slot();
+                let f_get = self.mc.import_fn("js_rt_array_get_unchecked", 4, false);
+                for (i, opt_pat) in elems.iter().enumerate() {
+                    if let Some(sub) = opt_pat {
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(arr_slot);
+                        self.body.i32_const(i as i32);
+                        self.emit_abs_slot(elem_slot);
+                        self.body.call(f_get);
+                        self.compile_pattern_bind(sub, elem_slot, is_init)?;
+                    }
+                }
+                if let Some(rest_pat) = rest {
+                    let f_rest = self.mc.import_fn("js_rt_array_rest", 4, false);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(arr_slot);
+                    self.body.i32_const(elems.len() as i32);
+                    self.emit_abs_slot(elem_slot);
+                    self.body.call(f_rest);
+                    self.compile_pattern_bind(rest_pat, elem_slot, is_init)?;
+                }
+                Ok(())
+            }
+            Pattern::Object { props, rest } => {
+                let excl_slot = if rest.is_some() {
+                    let s = self.alloc_slot();
+                    let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(s);
+                    self.body.call(f_new);
+                    Some(s)
+                } else {
+                    None
+                };
+                let prop_val = self.alloc_slot();
+                let key_slot = self.alloc_slot();
+                for (k, sub) in props {
+                    self.compile_prop_key_to_slot(k, key_slot)?;
+                    if let Some(es) = excl_slot {
+                        let f_push = self.mc.import_fn("js_rt_array_push", 3, false);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(es);
+                        self.emit_abs_slot(key_slot);
+                        self.body.call(f_push);
+                    }
+                    let f_get = self.mc.import_fn("js_rt_get_elem", 4, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(val_slot);
+                    self.emit_abs_slot(key_slot);
+                    self.emit_abs_slot(prop_val);
+                    self.body.call(f_get);
+                    self.emit_check_throw();
+                    self.compile_pattern_bind(sub, prop_val, is_init)?;
+                }
+                if let (Some(rest_pat), Some(es)) = (rest, excl_slot) {
+                    let rest_slot = self.alloc_slot();
+                    let f_rest = self.mc.import_fn("js_rt_object_rest", 4, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(val_slot);
+                    self.emit_abs_slot(es);
+                    self.emit_abs_slot(rest_slot);
+                    self.body.call(f_rest);
+                    self.emit_check_throw();
+                    self.compile_pattern_bind(rest_pat, rest_slot, is_init)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_prop_key_to_slot(&mut self, key: &PropKey, dst: u32) -> Result<(), String> {
+        match key {
+            PropKey::Ident(s) | PropKey::Str(s) => {
+                let idx = self.mc.intern_str_const(s);
+                let f = self.mc.import_fn("js_rt_const_str", 3, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(idx as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                Ok(())
+            }
+            PropKey::Num(n) => {
+                self.emit_store_number(dst, *n);
+                Ok(())
+            }
+            PropKey::Computed(e) => self.compile_expr(e, dst),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Expression Compilation
+    // -----------------------------------------------------------------------
+
+    fn compile_expr(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+        let mark = self.save_temps();
+        let res = self.compile_expr_inner(expr, dst);
+        self.restore_temps(mark);
+        res
+    }
+
+    fn compile_expr_inner(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+        match expr {
+            Expr::Null => {
+                self.emit_store_null(dst);
+                Ok(())
+            }
+            Expr::Bool(b) => {
+                self.emit_store_bool(dst, *b);
+                Ok(())
+            }
+            Expr::Number(n) => {
+                self.emit_store_number(dst, *n);
+                Ok(())
+            }
+            Expr::Str(s) => {
+                let idx = self.mc.intern_str_const(s);
+                let f = self.mc.import_fn("js_rt_const_str", 3, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(idx as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                Ok(())
+            }
+            Expr::This => {
+                if self.is_arrow && self.resolve_var("$this").is_some() {
+                    self.emit_var_get("$this", dst)
+                } else {
+                    self.emit_copy_abs_param_to_rel(P_THIS, dst);
+                    Ok(())
+                }
+            }
+            Expr::Ident(name) => self.emit_var_get(name, dst),
+            Expr::Array(elems) => {
+                let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(dst);
+                self.body.call(f_new);
+                let elem_tmp = self.alloc_slot();
+                for el in elems {
+                    match el {
+                        ArrayElem::Hole => {
+                            let f = self.mc.import_fn("js_rt_array_push_hole", 2, false);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.body.call(f);
+                        }
+                        ArrayElem::Expr(e) => {
+                            self.compile_expr(e, elem_tmp)?;
+                            let f = self.mc.import_fn("js_rt_array_push", 3, false);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.emit_abs_slot(elem_tmp);
+                            self.body.call(f);
+                        }
+                        ArrayElem::Spread(e) => {
+                            self.compile_expr(e, elem_tmp)?;
+                            let f = self.mc.import_fn("js_rt_array_spread", 3, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.emit_abs_slot(elem_tmp);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Object(props) => {
+                let f_new = self.mc.import_fn("js_rt_new_object", 2, false);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(dst);
+                self.body.call(f_new);
+                let key_slot = self.alloc_slot();
+                let val_slot = self.alloc_slot();
+                for p in props {
+                    match p {
+                        ObjProp::Prop(k, v) => {
+                            self.compile_prop_key_to_slot(k, key_slot)?;
+                            self.compile_expr(v, val_slot)?;
+                            let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.emit_abs_slot(key_slot);
+                            self.emit_abs_slot(val_slot);
+                            self.body.i32_const(0);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                        ObjProp::Method(k, func) => {
+                            self.compile_prop_key_to_slot(k, key_slot)?;
+                            let env_snap = self.all_envs_snapshot();
+                            let child = self.mc.compile_nested_function(func, &env_snap, false)?;
+                            let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                            self.body.local_get(P_RT);
+                            self.body.i32_const(self.mc.script_id as i32);
+                            self.body.i32_const(child as i32);
+                            self.body.local_get(self.l_cur_env);
+                            self.emit_abs_slot(val_slot);
+                            self.body.call(f_mk);
+                            let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.emit_abs_slot(key_slot);
+                            self.emit_abs_slot(val_slot);
+                            self.body.i32_const(0);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                        ObjProp::Getter(k, func) | ObjProp::Setter(k, func) => {
+                            let is_get = matches!(p, ObjProp::Getter(_, _));
+                            self.compile_prop_key_to_slot(k, key_slot)?;
+                            let env_snap = self.all_envs_snapshot();
+                            let child = self.mc.compile_nested_function(func, &env_snap, false)?;
+                            let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                            self.body.local_get(P_RT);
+                            self.body.i32_const(self.mc.script_id as i32);
+                            self.body.i32_const(child as i32);
+                            self.body.local_get(self.l_cur_env);
+                            self.emit_abs_slot(val_slot);
+                            self.body.call(f_mk);
+                            let f = self.mc.import_fn("js_rt_define_accessor", 5, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.emit_abs_slot(key_slot);
+                            self.emit_abs_slot(val_slot);
+                            self.body.i32_const(i32::from(is_get));
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                        ObjProp::Spread(e) => {
+                            self.compile_expr(e, val_slot)?;
+                            let f = self.mc.import_fn("js_rt_object_spread", 3, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.emit_abs_slot(val_slot);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Template { quasis, exprs } => {
+                let s0 = self.mc.intern_str_const(&quasis[0]);
+                let f_str = self.mc.import_fn("js_rt_const_str", 3, false);
+                let f_cat = self.mc.import_fn("js_rt_concat_str", 4, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(s0 as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f_str);
+                let tmp = self.alloc_slot();
+                for (i, e) in exprs.iter().enumerate() {
+                    self.compile_expr(e, tmp)?;
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(dst);
+                    self.emit_abs_slot(tmp);
+                    self.emit_abs_slot(dst);
+                    self.body.call(f_cat);
+                    self.emit_check_throw();
+                    if !quasis[i + 1].is_empty() {
+                        let qi = self.mc.intern_str_const(&quasis[i + 1]);
+                        self.body.local_get(P_RT);
+                        self.body.i32_const(qi as i32);
+                        self.emit_abs_slot(tmp);
+                        self.body.call(f_str);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(dst);
+                        self.emit_abs_slot(tmp);
+                        self.emit_abs_slot(dst);
+                        self.body.call(f_cat);
+                        self.emit_check_throw();
+                    }
+                }
+                Ok(())
+            }
+            Expr::Function(func) => {
+                let env_snap = self.all_envs_snapshot();
+                let child = self.mc.compile_nested_function(func, &env_snap, true)?;
+                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(child as i32);
+                self.body.local_get(self.l_cur_env);
+                self.emit_abs_slot(dst);
+                self.body.call(f_mk);
+                Ok(())
+            }
+            Expr::Arrow(func) => {
+                let env_snap = self.all_envs_snapshot();
+                let child = self.mc.compile_nested_function(func, &env_snap, false)?;
+                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(child as i32);
+                self.body.local_get(self.l_cur_env);
+                self.emit_abs_slot(dst);
+                self.body.call(f_mk);
+                Ok(())
+            }
+            Expr::Class(class) => self.compile_class(class, dst),
+            Expr::Unary(op, arg) => self.compile_unary(*op, arg, dst),
+            Expr::Update { op, prefix, target } => self.compile_update(*op, *prefix, target, dst),
+            Expr::Binary(op, lhs, rhs) => {
+                let l = self.alloc_slot();
+                let r = self.alloc_slot();
+                self.compile_expr(lhs, l)?;
+                self.compile_expr(rhs, r)?;
+                self.emit_binop(*op, l, r, dst)
+            }
+            Expr::Logical(op, lhs, rhs) => {
+                self.compile_expr(lhs, dst)?;
+                match op {
+                    LogicOp::And => {
+                        self.emit_to_bool_i32(dst);
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.compile_expr(rhs, dst)?;
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                    }
+                    LogicOp::Or => {
+                        self.emit_to_bool_i32(dst);
+                        self.body.i32_eqz();
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.compile_expr(rhs, dst)?;
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                    }
+                    LogicOp::Nullish => {
+                        // Evaluate rhs iff dst is undefined (0) or null (1).
+                        self.body.local_get(self.l_faddr);
+                        self.body.i32_load(2, dst * 16);
+                        self.body.local_tee(self.l_tmp_i32_a);
+                        self.body.i32_const(TAG_UNDEFINED as i32);
+                        self.body.i32_eq();
+                        self.body.local_get(self.l_tmp_i32_a);
+                        self.body.i32_const(TAG_NULL as i32);
+                        self.body.i32_eq();
+                        self.body.i32_or();
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.compile_expr(rhs, dst)?;
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Assign { op, left, right } => self.compile_assign(*op, left, right, dst),
+            Expr::Conditional { test, cons, alt } => {
+                let c = self.alloc_slot();
+                self.compile_expr(test, c)?;
+                self.emit_to_bool_i32(c);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.compile_expr(cons, dst)?;
+                self.body.else_op();
+                self.compile_expr(alt, dst)?;
+                self.body.end();
+                self.wasm_depth -= 1;
+                Ok(())
+            }
+            Expr::Sequence(list) => {
+                for e in list {
+                    self.compile_expr(e, dst)?;
+                }
+                Ok(())
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional,
+            } => {
+                let obj_slot = self.alloc_slot();
+                self.compile_expr(obj, obj_slot)?;
+                if *optional {
+                    self.body.local_get(self.l_faddr);
+                    self.body.i32_load(2, obj_slot * 16);
+                    self.body.local_tee(self.l_tmp_i32_a);
+                    self.body.i32_const(TAG_UNDEFINED as i32);
+                    self.body.i32_eq();
+                    self.body.local_get(self.l_tmp_i32_a);
+                    self.body.i32_const(TAG_NULL as i32);
+                    self.body.i32_eq();
+                    self.body.i32_or();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.emit_store_undefined(dst);
+                    self.body.else_op();
+                    self.emit_member_get(obj_slot, prop, dst)?;
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    Ok(())
+                } else {
+                    self.emit_member_get(obj_slot, prop, dst)
+                }
+            }
+            Expr::Call {
+                callee,
+                args,
+                optional,
+            } => self.compile_call(callee, args, *optional, dst),
+            Expr::New { callee, args } => self.compile_new(callee, args, dst),
+            Expr::SuperCall(args) => {
+                let sup_slot = self.alloc_slot();
+                self.emit_var_get("$super", sup_slot)?;
+                let this_slot = self.alloc_slot();
+                self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                self.emit_invoke_with_args(sup_slot, this_slot, args, dst, false)?;
+                Ok(())
+            }
+            Expr::SuperMember(prop) => {
+                let sup_slot = self.alloc_slot();
+                self.emit_var_get("$super", sup_slot)?;
+                let key_slot = self.alloc_slot();
+                match prop {
+                    MemberProp::Named(s) => {
+                        let idx = self.mc.intern_str_const(s);
+                        let f = self.mc.import_fn("js_rt_const_str", 3, false);
+                        self.body.local_get(P_RT);
+                        self.body.i32_const(idx as i32);
+                        self.emit_abs_slot(key_slot);
+                        self.body.call(f);
+                    }
+                    MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
+                }
+                let f = self.mc.import_fn("js_rt_get_super_prop", 5, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(sup_slot);
+                self.body.local_get(P_THIS);
+                self.emit_abs_slot(key_slot);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_class(&mut self, class: &ClassNode, dst: u32) -> Result<(), String> {
+        let sup_slot = self.alloc_slot();
+        let has_super = class.super_class.is_some();
+        if let Some(sup) = &class.super_class {
+            self.compile_expr(sup, sup_slot)?;
+        } else {
+            self.emit_store_undefined(sup_slot);
+        }
+
+        // Push a scope binding `$super` if class extends a superclass so methods & ctor can use `super`.
+        if has_super {
+            self.push_scope(vec![("$super".to_owned(), true)]);
+            self.emit_var_init("$super", sup_slot)?;
+        }
+
+        let default_ctor;
+        let ctor_node = if let Some(c) = &class.constructor {
+            c
+        } else {
+            default_ctor = FuncNode {
+                name: class.name.clone(),
+                params: Vec::new(),
+                rest: None,
+                body: if has_super {
+                    vec![Stmt::Expr(Expr::SuperCall(vec![]))]
+                } else {
+                    Vec::new()
+                },
+                is_arrow: false,
+                is_strict: true,
+                is_method: false,
+            };
+            &default_ctor
+        };
+        let env_snap = self.all_envs_snapshot();
+        let ctor_idx = self
+            .mc
+            .compile_nested_function(ctor_node, &env_snap, true)?;
+        let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+        self.body.local_get(P_RT);
+        self.body.i32_const(self.mc.script_id as i32);
+        self.body.i32_const(ctor_idx as i32);
+        self.body.local_get(self.l_cur_env);
+        self.emit_abs_slot(dst);
+        self.body.call(f_mk);
+
+        let f_setup = self.mc.import_fn("js_rt_setup_class", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(dst);
+        self.emit_abs_slot(sup_slot);
+        self.body.i32_const(i32::from(has_super));
+        self.body.call(f_setup);
+        self.emit_check_throw();
+
+        let proto_slot = self.alloc_slot();
+        let sym_proto = self.mc.intern_sym("prototype");
+        let f_get_prop = self.mc.import_fn("js_rt_get_prop", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(dst);
+        self.body.i32_const(sym_proto as i32);
+        self.emit_abs_slot(proto_slot);
+        self.body.call(f_get_prop);
+        self.emit_check_throw();
+
+        let key_slot = self.alloc_slot();
+        let fn_slot = self.alloc_slot();
+        for el in &class.elems {
+            let target_slot = if el.is_static { dst } else { proto_slot };
+            self.compile_prop_key_to_slot(&el.key, key_slot)?;
+            let env_snap = self.all_envs_snapshot();
+            let child = self
+                .mc
+                .compile_nested_function(&el.func, &env_snap, false)?;
+            self.body.local_get(P_RT);
+            self.body.i32_const(self.mc.script_id as i32);
+            self.body.i32_const(child as i32);
+            self.body.local_get(self.l_cur_env);
+            self.emit_abs_slot(fn_slot);
+            self.body.call(f_mk);
+
+            match el.kind {
+                ClassElemKind::Method => {
+                    let f_set = self.mc.import_fn("js_rt_set_elem", 5, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(target_slot);
+                    self.emit_abs_slot(key_slot);
+                    self.emit_abs_slot(fn_slot);
+                    self.body.i32_const(1);
+                    self.body.call(f_set);
+                    self.emit_check_throw();
+                }
+                ClassElemKind::Getter | ClassElemKind::Setter => {
+                    let f_acc = self.mc.import_fn("js_rt_define_accessor", 5, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(target_slot);
+                    self.emit_abs_slot(key_slot);
+                    self.emit_abs_slot(fn_slot);
+                    self.body
+                        .i32_const(i32::from(el.kind == ClassElemKind::Getter));
+                    self.body.call(f_acc);
+                    self.emit_check_throw();
+                }
+            }
+        }
+
+        if has_super {
+            self.pop_scope();
+        }
+        Ok(())
+    }
+
+    fn emit_member_get(
+        &mut self,
+        obj_slot: u32,
+        prop: &MemberProp,
+        dst: u32,
+    ) -> Result<(), String> {
+        match prop {
+            MemberProp::Named(name) => {
+                let sym = self.mc.intern_sym(name);
+                let f = self.mc.import_fn("js_rt_get_prop", 4, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(obj_slot);
+                self.body.i32_const(sym as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
+            MemberProp::Computed(key_expr) => {
+                let key_slot = self.alloc_slot();
+                self.compile_expr(key_expr, key_slot)?;
+                let f = self.mc.import_fn("js_rt_get_elem", 4, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(obj_slot);
+                self.emit_abs_slot(key_slot);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_unary(&mut self, op: UnaryOp, arg: &Expr, dst: u32) -> Result<(), String> {
+        // Special cases: `typeof undeclaredIdent` never throws ReferenceError!
+        if op == UnaryOp::Typeof
+            && let Expr::Ident(name) = arg
+            && self.resolve_var(name).is_none()
+        {
+            let sym = self.mc.intern_sym(name);
+            let f = self.mc.import_fn("js_rt_global_typeof", 3, true);
+            self.body.local_get(P_RT);
+            self.body.i32_const(sym as i32);
+            self.emit_abs_slot(dst);
+            self.body.call(f);
+            self.emit_check_throw();
+            return Ok(());
+        }
+        if op == UnaryOp::Delete {
+            match arg {
+                Expr::Member { obj, prop, .. } => {
+                    let obj_slot = self.alloc_slot();
+                    let key_slot = self.alloc_slot();
+                    self.compile_expr(obj, obj_slot)?;
+                    match prop {
+                        MemberProp::Named(s) => {
+                            let idx = self.mc.intern_str_const(s);
+                            let f = self.mc.import_fn("js_rt_const_str", 3, false);
+                            self.body.local_get(P_RT);
+                            self.body.i32_const(idx as i32);
+                            self.emit_abs_slot(key_slot);
+                            self.body.call(f);
+                        }
+                        MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
+                    }
+                    let f = self.mc.import_fn("js_rt_delete_elem", 5, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(obj_slot);
+                    self.emit_abs_slot(key_slot);
+                    self.emit_abs_slot(dst);
+                    self.body.i32_const(i32::from(self.is_strict));
+                    self.body.call(f);
+                    self.emit_check_throw();
+                    return Ok(());
+                }
+                Expr::Ident(_) => {
+                    self.emit_store_bool(dst, false);
+                    return Ok(());
+                }
+                other => {
+                    let tmp = self.alloc_slot();
+                    self.compile_expr(other, tmp)?;
+                    self.emit_store_bool(dst, true);
+                    return Ok(());
+                }
+            }
+        }
+        if op == UnaryOp::Void {
+            let tmp = self.alloc_slot();
+            self.compile_expr(arg, tmp)?;
+            self.emit_store_undefined(dst);
+            return Ok(());
+        }
+
+        let src = self.alloc_slot();
+        self.compile_expr(arg, src)?;
+        match op {
+            UnaryOp::Not => {
+                let d_off = dst * 16;
+                self.body.local_get(self.l_faddr);
+                self.body.i32_const(TAG_BOOL as i32);
+                self.body.i32_store(2, d_off);
+                self.body.local_get(self.l_faddr);
+                self.emit_to_bool_i32(src);
+                self.body.i32_eqz();
+                self.body.i64_extend_i32_u();
+                self.body.i64_store(3, d_off + 8);
+                Ok(())
+            }
+            UnaryOp::Neg => {
+                let s_off = src * 16;
+                let d_off = dst * 16;
+                self.body.local_get(self.l_faddr);
+                self.body.i32_load(2, s_off);
+                self.body.i32_const(TAG_NUMBER as i32);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.body.local_get(self.l_faddr);
+                self.body.i32_const(TAG_NUMBER as i32);
+                self.body.i32_store(2, d_off);
+                self.body.local_get(self.l_faddr);
+                self.body.local_get(self.l_faddr);
+                self.body.f64_load(3, s_off + 8);
+                self.body.f64_neg();
+                self.body.f64_store(3, d_off + 8);
+                self.body.else_op();
+                let f = self.mc.import_fn("js_rt_unary", 4, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(UNOP_NEG as i32);
+                self.emit_abs_slot(src);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                self.body.end();
+                self.wasm_depth -= 1;
+                Ok(())
+            }
+            _ => {
+                let code = match op {
+                    UnaryOp::Pos => UNOP_POS,
+                    UnaryOp::BitNot => UNOP_BIT_NOT,
+                    UnaryOp::Typeof => UNOP_TYPEOF,
+                    UnaryOp::Void => UNOP_VOID,
+                    UnaryOp::Not => UNOP_NOT,
+                    UnaryOp::Neg => UNOP_NEG,
+                    UnaryOp::Delete => unreachable!(),
+                };
+                let f = self.mc.import_fn("js_rt_unary", 4, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(code as i32);
+                self.emit_abs_slot(src);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
+        }
+    }
+
+    /// Emits binary operation with inline native x86-64 `f64` fast paths when both
+    /// operands have `TAG_NUMBER`, falling back to `js_rt_binop` otherwise.
+    fn emit_binop(&mut self, op: BinOp, lhs: u32, rhs: u32, dst: u32) -> Result<(), String> {
+        let l_off = lhs * 16;
+        let r_off = rhs * 16;
+        let d_off = dst * 16;
+        let code = binop_code(op);
+
+        let fast_num_result = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
+        let fast_cmp_result = matches!(
+            op,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::StrictEq | BinOp::StrictNeq
+        );
+
+        if fast_num_result || fast_cmp_result {
+            // Check (lhs.tag == TAG_NUMBER) & (rhs.tag == TAG_NUMBER)
+            self.body.local_get(self.l_faddr);
+            self.body.i32_load(2, l_off);
+            self.body.i32_const(TAG_NUMBER as i32);
+            self.body.i32_eq();
+            self.body.local_get(self.l_faddr);
+            self.body.i32_load(2, r_off);
+            self.body.i32_const(TAG_NUMBER as i32);
+            self.body.i32_eq();
+            self.body.i32_and();
+            self.body.if_void();
+            self.wasm_depth += 1;
+
+            if fast_num_result {
+                self.body.local_get(self.l_faddr);
+                self.body.i32_const(TAG_NUMBER as i32);
+                self.body.i32_store(2, d_off);
+                self.body.local_get(self.l_faddr);
+                self.body.local_get(self.l_faddr);
+                self.body.f64_load(3, l_off + 8);
+                self.body.local_get(self.l_faddr);
+                self.body.f64_load(3, r_off + 8);
+                match op {
+                    BinOp::Add => self.body.f64_add(),
+                    BinOp::Sub => self.body.f64_sub(),
+                    BinOp::Mul => self.body.f64_mul(),
+                    BinOp::Div => self.body.f64_div(),
+                    _ => unreachable!(),
+                }
+                self.body.f64_store(3, d_off + 8);
+            } else {
+                self.body.local_get(self.l_faddr);
+                self.body.i32_const(TAG_BOOL as i32);
+                self.body.i32_store(2, d_off);
+                self.body.local_get(self.l_faddr);
+                self.body.local_get(self.l_faddr);
+                self.body.f64_load(3, l_off + 8);
+                self.body.local_get(self.l_faddr);
+                self.body.f64_load(3, r_off + 8);
+                match op {
+                    BinOp::Lt => self.body.f64_lt(),
+                    BinOp::Le => self.body.f64_le(),
+                    BinOp::Gt => self.body.f64_gt(),
+                    BinOp::Ge => self.body.f64_ge(),
+                    BinOp::StrictEq => self.body.f64_eq(),
+                    BinOp::StrictNeq => self.body.f64_ne(),
+                    _ => unreachable!(),
+                }
+                self.body.i64_extend_i32_u();
+                self.body.i64_store(3, d_off + 8);
+            }
+
+            self.body.else_op();
+            let f = self.mc.import_fn("js_rt_binop", 5, true);
+            self.body.local_get(P_RT);
+            self.body.i32_const(code as i32);
+            self.emit_abs_slot(lhs);
+            self.emit_abs_slot(rhs);
+            self.emit_abs_slot(dst);
+            self.body.call(f);
+            self.emit_check_throw();
+            self.body.end();
+            self.wasm_depth -= 1;
+        } else {
+            let f = self.mc.import_fn("js_rt_binop", 5, true);
+            self.body.local_get(P_RT);
+            self.body.i32_const(code as i32);
+            self.emit_abs_slot(lhs);
+            self.emit_abs_slot(rhs);
+            self.emit_abs_slot(dst);
+            self.body.call(f);
+            self.emit_check_throw();
+        }
+        Ok(())
+    }
+
+    fn compile_update(
+        &mut self,
+        op: UpdateOp,
+        prefix: bool,
+        target: &AssignTarget,
+        dst: u32,
+    ) -> Result<(), String> {
+        let delta = if op == UpdateOp::Inc { 1.0 } else { -1.0 };
+        let old_num = self.alloc_slot();
+        let new_num = self.alloc_slot();
+
+        match target {
+            AssignTarget::Ident(name) => {
+                self.emit_var_get(name, old_num)?;
+                self.emit_to_number_and_add(old_num, new_num, delta);
+                self.emit_var_set(name, new_num)?;
+                self.emit_copy_rel_to_rel(if prefix { new_num } else { old_num }, dst);
+            }
+            AssignTarget::Member { obj, prop } => {
+                // Evaluate obj and key ONCE (single-eval LHS per ECMA-262).
+                let obj_slot = self.alloc_slot();
+                self.compile_expr(obj, obj_slot)?;
+                match prop {
+                    MemberProp::Named(name) => {
+                        let sym = self.mc.intern_sym(name);
+                        let f_get = self.mc.import_fn("js_rt_get_prop", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.body.i32_const(sym as i32);
+                        self.emit_abs_slot(old_num);
+                        self.body.call(f_get);
+                        self.emit_check_throw();
+
+                        self.emit_to_number_and_add(old_num, new_num, delta);
+
+                        let f_set = self.mc.import_fn("js_rt_set_prop", 5, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.body.i32_const(sym as i32);
+                        self.emit_abs_slot(new_num);
+                        self.body.i32_const(i32::from(self.is_strict));
+                        self.body.call(f_set);
+                        self.emit_check_throw();
+                    }
+                    MemberProp::Computed(key_expr) => {
+                        let key_slot = self.alloc_slot();
+                        self.compile_expr(key_expr, key_slot)?;
+
+                        let f_get = self.mc.import_fn("js_rt_get_elem", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(key_slot);
+                        self.emit_abs_slot(old_num);
+                        self.body.call(f_get);
+                        self.emit_check_throw();
+
+                        self.emit_to_number_and_add(old_num, new_num, delta);
+
+                        let f_set = self.mc.import_fn("js_rt_set_elem", 5, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(key_slot);
+                        self.emit_abs_slot(new_num);
+                        self.body.i32_const(i32::from(self.is_strict));
+                        self.body.call(f_set);
+                        self.emit_check_throw();
+                    }
+                }
+                self.emit_copy_rel_to_rel(if prefix { new_num } else { old_num }, dst);
+            }
+            AssignTarget::Pattern(_) => {
+                return Err("SyntaxError: invalid update target".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_to_number_and_add(&mut self, old_slot: u32, new_slot: u32, delta: f64) {
+        let o_off = old_slot * 16;
+        let n_off = new_slot * 16;
+        // Ensure old_slot is TAG_NUMBER (fast path: already number).
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, o_off);
+        self.body.i32_const(TAG_NUMBER as i32);
+        self.body.i32_ne();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        let f_num = self.mc.import_fn("js_rt_to_number", 3, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(old_slot);
+        self.emit_abs_slot(old_slot);
+        self.body.call(f_num);
+        self.emit_check_throw();
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_NUMBER as i32);
+        self.body.i32_store(2, n_off);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_faddr);
+        self.body.f64_load(3, o_off + 8);
+        self.body.f64_const(delta);
+        self.body.f64_add();
+        self.body.f64_store(3, n_off + 8);
+    }
+
+    fn compile_assign(
+        &mut self,
+        op: AssignOp,
+        left: &AssignTarget,
+        right: &Expr,
+        dst: u32,
+    ) -> Result<(), String> {
+        if op == AssignOp::Assign {
+            match left {
+                AssignTarget::Ident(name) => {
+                    self.compile_expr(right, dst)?;
+                    self.emit_var_set(name, dst)?;
+                }
+                AssignTarget::Pattern(pat) => {
+                    self.compile_expr(right, dst)?;
+                    self.compile_pattern_bind(pat, dst, false)?;
+                }
+                AssignTarget::Member { obj, prop } => {
+                    let obj_slot = self.alloc_slot();
+                    self.compile_expr(obj, obj_slot)?;
+                    match prop {
+                        MemberProp::Named(name) => {
+                            self.compile_expr(right, dst)?;
+                            let sym = self.mc.intern_sym(name);
+                            let f = self.mc.import_fn("js_rt_set_prop", 5, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(obj_slot);
+                            self.body.i32_const(sym as i32);
+                            self.emit_abs_slot(dst);
+                            self.body.i32_const(i32::from(self.is_strict));
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                        MemberProp::Computed(key_expr) => {
+                            let key_slot = self.alloc_slot();
+                            self.compile_expr(key_expr, key_slot)?;
+                            self.compile_expr(right, dst)?;
+                            let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(obj_slot);
+                            self.emit_abs_slot(key_slot);
+                            self.emit_abs_slot(dst);
+                            self.body.i32_const(i32::from(self.is_strict));
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Compound or logical assignment: evaluate LHS once!
+        let cur_slot = self.alloc_slot();
+        let rhs_slot = self.alloc_slot();
+        match left {
+            AssignTarget::Ident(name) => {
+                self.emit_var_get(name, cur_slot)?;
+                self.emit_compound_rhs(op, cur_slot, right, rhs_slot, dst, |this, val_slot| {
+                    this.emit_var_set(name, val_slot)
+                })?;
+            }
+            AssignTarget::Member { obj, prop } => {
+                let obj_slot = self.alloc_slot();
+                self.compile_expr(obj, obj_slot)?;
+                match prop {
+                    MemberProp::Named(name) => {
+                        let sym = self.mc.intern_sym(name);
+                        let f_get = self.mc.import_fn("js_rt_get_prop", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.body.i32_const(sym as i32);
+                        self.emit_abs_slot(cur_slot);
+                        self.body.call(f_get);
+                        self.emit_check_throw();
+
+                        self.emit_compound_rhs(
+                            op,
+                            cur_slot,
+                            right,
+                            rhs_slot,
+                            dst,
+                            |this, val_slot| {
+                                let f_set = this.mc.import_fn("js_rt_set_prop", 5, true);
+                                this.body.local_get(P_RT);
+                                this.emit_abs_slot(obj_slot);
+                                this.body.i32_const(sym as i32);
+                                this.emit_abs_slot(val_slot);
+                                this.body.i32_const(i32::from(this.is_strict));
+                                this.body.call(f_set);
+                                this.emit_check_throw();
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    MemberProp::Computed(key_expr) => {
+                        let key_slot = self.alloc_slot();
+                        self.compile_expr(key_expr, key_slot)?;
+                        let f_get = self.mc.import_fn("js_rt_get_elem", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(key_slot);
+                        self.emit_abs_slot(cur_slot);
+                        self.body.call(f_get);
+                        self.emit_check_throw();
+
+                        self.emit_compound_rhs(
+                            op,
+                            cur_slot,
+                            right,
+                            rhs_slot,
+                            dst,
+                            |this, val_slot| {
+                                let f_set = this.mc.import_fn("js_rt_set_elem", 5, true);
+                                this.body.local_get(P_RT);
+                                this.emit_abs_slot(obj_slot);
+                                this.emit_abs_slot(key_slot);
+                                this.emit_abs_slot(val_slot);
+                                this.body.i32_const(i32::from(this.is_strict));
+                                this.body.call(f_set);
+                                this.emit_check_throw();
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
+            }
+            AssignTarget::Pattern(_) => {
+                return Err("SyntaxError: invalid compound assignment target".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_compound_rhs<F>(
+        &mut self,
+        op: AssignOp,
+        cur_slot: u32,
+        right: &Expr,
+        rhs_slot: u32,
+        dst: u32,
+        mut store: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut Self, u32) -> Result<(), String>,
+    {
+        match op {
+            AssignOp::And => {
+                self.emit_copy_rel_to_rel(cur_slot, dst);
+                self.emit_to_bool_i32(dst);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.compile_expr(right, dst)?;
+                store(self, dst)?;
+                self.body.end();
+                self.wasm_depth -= 1;
+            }
+            AssignOp::Or => {
+                self.emit_copy_rel_to_rel(cur_slot, dst);
+                self.emit_to_bool_i32(dst);
+                self.body.i32_eqz();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.compile_expr(right, dst)?;
+                store(self, dst)?;
+                self.body.end();
+                self.wasm_depth -= 1;
+            }
+            AssignOp::Nullish => {
+                self.emit_copy_rel_to_rel(cur_slot, dst);
+                self.body.local_get(self.l_faddr);
+                self.body.i32_load(2, dst * 16);
+                self.body.local_tee(self.l_tmp_i32_a);
+                self.body.i32_const(TAG_UNDEFINED as i32);
+                self.body.i32_eq();
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(TAG_NULL as i32);
+                self.body.i32_eq();
+                self.body.i32_or();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.compile_expr(right, dst)?;
+                store(self, dst)?;
+                self.body.end();
+                self.wasm_depth -= 1;
+            }
+            other => {
+                let bin = match other {
+                    AssignOp::Add => BinOp::Add,
+                    AssignOp::Sub => BinOp::Sub,
+                    AssignOp::Mul => BinOp::Mul,
+                    AssignOp::Div => BinOp::Div,
+                    AssignOp::Mod => BinOp::Mod,
+                    AssignOp::Pow => BinOp::Pow,
+                    AssignOp::BitAnd => BinOp::BitAnd,
+                    AssignOp::BitOr => BinOp::BitOr,
+                    AssignOp::BitXor => BinOp::BitXor,
+                    AssignOp::Shl => BinOp::Shl,
+                    AssignOp::Shr => BinOp::Shr,
+                    AssignOp::UShr => BinOp::UShr,
+                    _ => unreachable!(),
+                };
+                self.compile_expr(right, rhs_slot)?;
+                self.emit_binop(bin, cur_slot, rhs_slot, dst)?;
+                store(self, dst)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_assign_target_store(
+        &mut self,
+        target: &AssignTarget,
+        src: u32,
+    ) -> Result<(), String> {
+        match target {
+            AssignTarget::Ident(name) => self.emit_var_set(name, src),
+            AssignTarget::Pattern(pat) => self.compile_pattern_bind(pat, src, false),
+            AssignTarget::Member { obj, prop } => {
+                let obj_slot = self.alloc_slot();
+                self.compile_expr(obj, obj_slot)?;
+                match prop {
+                    MemberProp::Named(name) => {
+                        let sym = self.mc.intern_sym(name);
+                        let f = self.mc.import_fn("js_rt_set_prop", 5, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.body.i32_const(sym as i32);
+                        self.emit_abs_slot(src);
+                        self.body.i32_const(i32::from(self.is_strict));
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    }
+                    MemberProp::Computed(key_expr) => {
+                        let key_slot = self.alloc_slot();
+                        self.compile_expr(key_expr, key_slot)?;
+                        let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(key_slot);
+                        self.emit_abs_slot(src);
+                        self.body.i32_const(i32::from(self.is_strict));
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_call(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        optional: bool,
+        dst: u32,
+    ) -> Result<(), String> {
+        let callee_slot = self.alloc_slot();
+        let this_slot = self.alloc_slot();
+
+        // Method call preserves receiver `this`!
+        match callee {
+            Expr::Member {
+                obj,
+                prop,
+                optional: mem_opt,
+            } => {
+                self.compile_expr(obj, this_slot)?;
+                if *mem_opt {
+                    self.body.local_get(self.l_faddr);
+                    self.body.i32_load(2, this_slot * 16);
+                    self.body.local_tee(self.l_tmp_i32_a);
+                    self.body.i32_const(TAG_UNDEFINED as i32);
+                    self.body.i32_eq();
+                    self.body.local_get(self.l_tmp_i32_a);
+                    self.body.i32_const(TAG_NULL as i32);
+                    self.body.i32_eq();
+                    self.body.i32_or();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.emit_store_undefined(dst);
+                    self.body.else_op();
+                    self.emit_member_get(this_slot, prop, callee_slot)?;
+                    self.emit_invoke_maybe_optional(callee_slot, this_slot, args, optional, dst)?;
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    return Ok(());
+                }
+                self.emit_member_get(this_slot, prop, callee_slot)?;
+            }
+            Expr::SuperMember(prop) => {
+                self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                self.compile_expr(&Expr::SuperMember(prop.clone()), callee_slot)?;
+            }
+            other => {
+                self.emit_store_undefined(this_slot);
+                self.compile_expr(other, callee_slot)?;
+            }
+        }
+
+        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, optional, dst)
+    }
+
+    fn emit_invoke_maybe_optional(
+        &mut self,
+        callee_slot: u32,
+        this_slot: u32,
+        args: &[CallArg],
+        optional: bool,
+        dst: u32,
+    ) -> Result<(), String> {
+        if optional {
+            self.body.local_get(self.l_faddr);
+            self.body.i32_load(2, callee_slot * 16);
+            self.body.local_tee(self.l_tmp_i32_a);
+            self.body.i32_const(TAG_UNDEFINED as i32);
+            self.body.i32_eq();
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_const(TAG_NULL as i32);
+            self.body.i32_eq();
+            self.body.i32_or();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_store_undefined(dst);
+            self.body.else_op();
+            self.emit_invoke_with_args(callee_slot, this_slot, args, dst, false)?;
+            self.body.end();
+            self.wasm_depth -= 1;
+            Ok(())
+        } else {
+            self.emit_invoke_with_args(callee_slot, this_slot, args, dst, false)
+        }
+    }
+
+    fn compile_new(&mut self, callee: &Expr, args: &[CallArg], dst: u32) -> Result<(), String> {
+        let callee_slot = self.alloc_slot();
+        self.compile_expr(callee, callee_slot)?;
+        let dummy_this = self.alloc_slot();
+        self.emit_invoke_with_args(callee_slot, dummy_this, args, dst, true)
+    }
+
+    fn emit_invoke_with_args(
+        &mut self,
+        callee_slot: u32,
+        this_slot: u32,
+        args: &[CallArg],
+        dst: u32,
+        is_construct: bool,
+    ) -> Result<(), String> {
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        if has_spread {
+            let arr_slot = self.alloc_slot();
+            let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(arr_slot);
+            self.body.call(f_new);
+            let elem_tmp = self.alloc_slot();
+            for a in args {
+                match a {
+                    CallArg::Expr(e) => {
+                        self.compile_expr(e, elem_tmp)?;
+                        let f = self.mc.import_fn("js_rt_array_push", 3, false);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(arr_slot);
+                        self.emit_abs_slot(elem_tmp);
+                        self.body.call(f);
+                    }
+                    CallArg::Spread(e) => {
+                        self.compile_expr(e, elem_tmp)?;
+                        let f = self.mc.import_fn("js_rt_array_spread", 3, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(arr_slot);
+                        self.emit_abs_slot(elem_tmp);
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    }
+                }
+            }
+            if is_construct {
+                let f = self.mc.import_fn("js_rt_construct_spread", 4, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(callee_slot);
+                self.emit_abs_slot(arr_slot);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+            } else {
+                let f = self.mc.import_fn("js_rt_call_spread", 5, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(callee_slot);
+                self.emit_abs_slot(this_slot);
+                self.emit_abs_slot(arr_slot);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+            }
+            self.emit_check_throw();
+            return Ok(());
+        }
+
+        let argc = args.len() as u32;
+        let args_base = self.alloc_temp_block(argc.max(1));
+        for (i, a) in args.iter().enumerate() {
+            let CallArg::Expr(e) = a else { unreachable!() };
+            self.compile_expr(e, args_base + i as u32)?;
+        }
+        if is_construct {
+            let f = self.mc.import_fn("js_rt_construct", 5, true);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(callee_slot);
+            self.emit_abs_slot(args_base);
+            self.body.i32_const(argc as i32);
+            self.emit_abs_slot(dst);
+            self.body.call(f);
+        } else {
+            let f = self.mc.import_fn("js_rt_call", 6, true);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(callee_slot);
+            self.emit_abs_slot(this_slot);
+            self.emit_abs_slot(args_base);
+            self.body.i32_const(argc as i32);
+            self.emit_abs_slot(dst);
+            self.body.call(f);
+        }
+        self.emit_check_throw();
+        Ok(())
+    }
+}
+
+fn binop_code(op: BinOp) -> u32 {
+    match op {
+        BinOp::Add => BINOP_ADD,
+        BinOp::Sub => BINOP_SUB,
+        BinOp::Mul => BINOP_MUL,
+        BinOp::Div => BINOP_DIV,
+        BinOp::Mod => BINOP_MOD,
+        BinOp::Pow => BINOP_POW,
+        BinOp::Eq => BINOP_EQ,
+        BinOp::Neq => BINOP_NEQ,
+        BinOp::StrictEq => BINOP_STRICT_EQ,
+        BinOp::StrictNeq => BINOP_STRICT_NEQ,
+        BinOp::Lt => BINOP_LT,
+        BinOp::Le => BINOP_LE,
+        BinOp::Gt => BINOP_GT,
+        BinOp::Ge => BINOP_GE,
+        BinOp::BitAnd => BINOP_BIT_AND,
+        BinOp::BitOr => BINOP_BIT_OR,
+        BinOp::BitXor => BINOP_BIT_XOR,
+        BinOp::Shl => BINOP_SHL,
+        BinOp::Shr => BINOP_SHR,
+        BinOp::UShr => BINOP_USHR,
+        BinOp::In => BINOP_IN,
+        BinOp::Instanceof => BINOP_INSTANCEOF,
+    }
+}
+
+/// Splices the encoded prologue instructions before the encoded body instructions
+/// while keeping the full local declarations header from `body_encoded`.
+fn splice_prologue_and_body(prologue_fb: FuncBody, body_encoded: Vec<u8>) -> FuncBody {
+    // Parse local declaration prefix length in both `prologue_encoded` and `body_encoded`.
+    let pro_encoded = prologue_fb.encode();
+    let pro_code_start = skip_locals_prefix(&pro_encoded);
+    let body_code_start = skip_locals_prefix(&body_encoded);
+
+    // Reconstruct a single `FuncBody` carrying the exact local declarations from
+    // `body_encoded` and `pro_code + body_code`.
+    let mut combined = FuncBody::new();
+    // Replay local declarations from `body_encoded` into `combined` so `combined.encode()`
+    // emits the exact same local types.
+    let mut pos = 0usize;
+    let run_count = read_uleb32(&body_encoded, &mut pos);
+    for _ in 0..run_count {
+        let count = read_uleb32(&body_encoded, &mut pos);
+        let ty = match body_encoded[pos] {
+            0x7F => WasmType::I32,
+            0x7E => WasmType::I64,
+            0x7C => WasmType::F64,
+            _ => unreachable!("known local type"),
+        };
+        pos += 1;
+        for _ in 0..count {
+            combined.add_local(JS_PARAM_COUNT, ty);
+        }
+    }
+    // Append prologue instructions (excluding trailing function `0x0B` end byte).
+    for &b in &pro_encoded[pro_code_start..pro_encoded.len() - 1] {
+        combined.op(b);
+    }
+    // Append body instructions (excluding trailing function `0x0B` end byte).
+    for &b in &body_encoded[body_code_start..body_encoded.len() - 1] {
+        combined.op(b);
+    }
+    combined
+}
+
+fn skip_locals_prefix(encoded: &[u8]) -> usize {
+    let mut pos = 0usize;
+    let run_count = read_uleb32(encoded, &mut pos);
+    for _ in 0..run_count {
+        let _ = read_uleb32(encoded, &mut pos);
+        pos += 1;
+    }
+    pos
+}
+
+fn read_uleb32(bytes: &[u8], pos: &mut usize) -> u32 {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let b = bytes[*pos];
+        *pos += 1;
+        result |= u32::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return result;
+        }
+        shift += 7;
+    }
+}

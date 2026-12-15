@@ -212,8 +212,8 @@ pub fn host_module_unload(_mod_id: u32) -> Result<(), i32> {
 }
 
 /// Uniform native ABI signature for every JS-to-WASM compiled function:
-/// `(frame_base, this_slot, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`.
-pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32) -> i32;
+/// `(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`.
+pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32, u32) -> i32;
 
 /// Invokes a dynamically loaded JS-to-WASM function registered in
 /// `__indirect_function_table` at `table_slot` via a single `call_indirect`.
@@ -221,7 +221,8 @@ pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32) -> i32;
 #[inline]
 pub fn call_compiled_js(
     table_slot: u32,
-    frame_base: u32,
+    rt_ptr: u32,
+    ret_slot: u32,
     this_slot: u32,
     args_base: u32,
     argc: u32,
@@ -229,16 +230,17 @@ pub fn call_compiled_js(
 ) -> i32 {
     // SAFETY: On `wasm32-unknown-unknown`, function pointer values are indices
     // into `__indirect_function_table` (table 0), and `OP_MODULE_INSTANTIATE`
-    // registered a validated function with signature `(i32,i32,i32,i32,i32)->i32`
+    // registered a validated function with signature `(i32,i32,i32,i32,i32,i32)->i32`
     // at `table_slot`. Any mismatch or unloaded slot traps cleanly in WASM.
     let f: CompiledJsFn = unsafe { std::mem::transmute(table_slot as usize) };
-    f(frame_base, this_slot, args_base, argc, env_ref)
+    f(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn call_compiled_js(
     _table_slot: u32,
-    _frame_base: u32,
+    _rt_ptr: u32,
+    _ret_slot: u32,
     _this_slot: u32,
     _args_base: u32,
     _argc: u32,

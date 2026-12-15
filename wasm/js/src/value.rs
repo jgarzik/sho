@@ -40,6 +40,8 @@ pub const TAG_SYMBOL: u32 = 6;
 pub const TAG_EMPTY: u32 = 7;
 /// Abrupt completion sentinel indicating `Runtime::pending_exception` is set.
 pub const TAG_THROW: u32 = 8;
+/// Internal GC-rooted closure environment reference stored on `ShadowStack`.
+pub const TAG_ENV: u32 = 9;
 
 /// Aligned 128-bit tagged JavaScript value.
 ///
@@ -147,6 +149,15 @@ impl JsValue {
     }
 
     #[inline]
+    pub const fn from_env(r: GcRef) -> Self {
+        Self {
+            tag: TAG_ENV,
+            aux: 0,
+            payload: r.0 as u64,
+        }
+    }
+
+    #[inline]
     pub const fn is_undefined(self) -> bool {
         self.tag == TAG_UNDEFINED
     }
@@ -216,7 +227,7 @@ impl JsValue {
 
     #[inline]
     pub const fn as_gc_ref(self) -> Option<GcRef> {
-        if self.tag == TAG_STRING || self.tag == TAG_OBJECT {
+        if self.tag == TAG_STRING || self.tag == TAG_OBJECT || self.tag == TAG_ENV {
             Some(GcRef(self.payload as u32))
         } else {
             None

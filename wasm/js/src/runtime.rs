@@ -6,7 +6,7 @@ use crate::gc::{
     Heap, JsEnv, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs, PropertySlot,
     ShadowStack, ShapeTable,
 };
-use crate::host::call_compiled_js;
+use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
     Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_ENUMERABLE, SYM_GET, SYM_LENGTH, SYM_MESSAGE,
     SYM_NAME, SYM_PROTO, SYM_PROTOTYPE, SYM_SET, SYM_SIZE, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
@@ -20,9 +20,27 @@ use crate::value::{
 
 const MAX_CALL_DEPTH: usize = 128;
 
-/// Callback invoked by `eval(...)` and `Function(...)` once Phase 3 wires the
-/// JS-to-WASM compiler into the runtime.
+/// Callback invoked by `eval(...)` and `Function(...)` to compile and execute
+/// JavaScript source dynamically via `sho.ring_enter`.
 pub type EvalCompilerFn = fn(&mut Runtime, &str, bool) -> JsResult<JsValue>;
+
+/// Per-function metadata emitted alongside a compiled JS-to-WASM script module.
+#[derive(Clone, Debug)]
+pub struct CompiledFuncMeta {
+    pub table_slot: u32,
+    pub arity: u32,
+    pub is_arrow: bool,
+    pub is_constructor: bool,
+    pub is_strict: bool,
+    pub name: String,
+}
+
+/// Active dynamically compiled JS-to-WASM script registered in this realm.
+#[derive(Clone, Debug)]
+pub struct CompiledScript {
+    pub mod_id: u32,
+    pub funcs: Vec<CompiledFuncMeta>,
+}
 
 /// Pre-allocated intrinsic prototype references owned by a realm.
 #[derive(Clone, Copy)]
@@ -85,8 +103,10 @@ pub struct Runtime {
     pub const_strings: Vec<GcRef>,
     /// Hook for dynamic `eval()` / `Function()` compilation.
     pub eval_compiler: Option<EvalCompilerFn>,
-    /// Active dynamically loaded module handles (for clean resource tracking).
-    pub loaded_modules: Vec<u32>,
+    /// Active dynamically compiled JS scripts indexed by `script_id`.
+    pub scripts: Vec<Option<CompiledScript>>,
+    /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
+    pub active_scripts: Vec<u32>,
 }
 
 impl Default for Runtime {
@@ -160,7 +180,8 @@ impl Runtime {
             global_lex: Vec::new(),
             const_strings: Vec::new(),
             eval_compiler: None,
-            loaded_modules: Vec::new(),
+            scripts: Vec::new(),
+            active_scripts: Vec::new(),
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -200,7 +221,32 @@ impl Runtime {
             }
         }
         roots.extend_from_slice(&self.const_strings);
-        self.heap.collect(&roots)
+        let freed = self.heap.collect(&roots);
+        self.unload_dead_scripts();
+        freed
+    }
+
+    /// Unloads dynamically compiled script modules that are neither on the active
+    /// call stack nor referenced by any live compiled JS closure.
+    pub fn unload_dead_scripts(&mut self) {
+        if self.scripts.is_empty() {
+            return;
+        }
+        let mut live_ids = Vec::new();
+        self.heap.collect_live_script_ids(&mut live_ids);
+        live_ids.extend_from_slice(&self.active_scripts);
+        live_ids.sort_unstable();
+        live_ids.dedup();
+
+        for (idx, slot) in self.scripts.iter_mut().enumerate() {
+            let sid = idx as u32;
+            if let Some(script) = slot
+                && live_ids.binary_search(&sid).is_err()
+            {
+                let _ = host_module_unload(script.mod_id);
+                *slot = None;
+            }
+        }
     }
 
     pub fn alloc_string(&mut self, s: String) -> JsValue {
@@ -280,22 +326,25 @@ impl Runtime {
         fn_ref
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn alloc_compiled_fn(
         &mut self,
+        script_id: u32,
         table_slot: u32,
         arity: u32,
         env: Option<GcRef>,
         is_arrow: bool,
+        is_constructor: bool,
         is_strict: bool,
         name: &str,
     ) -> GcRef {
         self.maybe_gc();
         let saved_sp = self.shadow.sp();
         let name_sym = self.interner.intern(name);
-        let is_constructor = !is_arrow;
         let fn_ref = self.heap.alloc_object(JsObject::new_function(
             Some(self.intrinsics.function_proto),
             JsFunction::Compiled {
+                script_id,
                 table_slot,
                 arity,
                 env,
@@ -1701,6 +1750,7 @@ impl Runtime {
                 self.call_value(JsValue::from_object(target), bound_this, &combined)
             }
             JsFunction::Compiled {
+                script_id,
                 table_slot,
                 env,
                 is_strict,
@@ -1711,7 +1761,7 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                self.invoke_compiled(table_slot, effective_this, args, env)
+                self.invoke_compiled(script_id, table_slot, effective_this, args, env)
             }
         };
         self.call_depth -= 1;
@@ -1757,13 +1807,14 @@ impl Runtime {
                 self.construct_value(JsValue::from_object(target), &combined)
             }
             JsFunction::Compiled {
+                script_id,
                 table_slot,
                 env,
                 is_constructor,
                 ..
             } => {
                 if !is_constructor {
-                    self.throw_type_error("Arrow function is not a constructor");
+                    self.throw_type_error("Function is not a constructor");
                     Err(JsThrow)
                 } else {
                     let saved_sp = self.shadow.sp();
@@ -1778,7 +1829,7 @@ impl Runtime {
                         self.throw_range_error("Maximum call stack size exceeded");
                         return Err(JsThrow);
                     }
-                    let ret = self.invoke_compiled(table_slot, instance, args, env);
+                    let ret = self.invoke_compiled(script_id, table_slot, instance, args, env);
                     self.shadow.pop_to(saved_sp);
                     match ret {
                         Ok(v) if v.is_object() => Ok(v),
@@ -1796,6 +1847,7 @@ impl Runtime {
     /// with all arguments, `this`, and return slot precisely GC-rooted on `self.shadow`.
     pub fn invoke_compiled(
         &mut self,
+        script_id: u32,
         table_slot: u32,
         this_arg: JsValue,
         args: &[JsValue],
@@ -1820,15 +1872,27 @@ impl Runtime {
                 return Err(JsThrow);
             }
         }
+        // Root the closure environment on the shadow stack as well if present.
+        if let Some(env_gcref) = env
+            && self.shadow.push(JsValue::from_env(env_gcref)).is_none()
+        {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
         let env_ref = env.map_or(u32::MAX, |r| r.0);
+        self.active_scripts.push(script_id);
+        let rt_ptr = (self as *mut Runtime) as usize as u32;
         let status = call_compiled_js(
             table_slot,
+            rt_ptr,
             ret_slot as u32,
             this_slot as u32,
             args_base as u32,
             args.len() as u32,
             env_ref,
         );
+        self.active_scripts.pop();
         let result = self.shadow.get(ret_slot);
         self.shadow.pop_to(saved_sp);
         if status == 0 {
@@ -1876,7 +1940,7 @@ mod tests {
         rt.set_property_sym(b, sym_next, a, true).unwrap();
 
         let env_ref = rt.alloc_env(None, 2);
-        let fn_ref = rt.alloc_compiled_fn(99, 1, Some(env_ref), false, true, "cyclic");
+        let fn_ref = rt.alloc_compiled_fn(0, 99, 1, Some(env_ref), false, true, true, "cyclic");
         rt.heap.get_env_mut(env_ref).slots[0] = JsValue::from_object(fn_ref);
 
         // Build a rooted object chain on the shadow stack that MUST survive GC.

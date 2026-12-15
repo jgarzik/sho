@@ -1,0 +1,470 @@
+//! Compact pure-Rust WebAssembly binary encoder used by the JS-to-WASM
+//! compiler inside `wasm/js`.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WasmType {
+    I32 = 0x7F,
+    I64 = 0x7E,
+    F64 = 0x7C,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuncSig {
+    pub params: Vec<WasmType>,
+    pub results: Vec<WasmType>,
+}
+
+/// Mutable instruction stream builder for a single WebAssembly function body.
+pub struct FuncBody {
+    locals: Vec<WasmType>,
+    code: Vec<u8>,
+}
+
+impl FuncBody {
+    pub fn new() -> Self {
+        Self {
+            locals: Vec::new(),
+            code: Vec::with_capacity(256),
+        }
+    }
+
+    /// Allocates a fresh WASM local variable of `ty` (index = `param_count + local_offset`).
+    pub fn add_local(&mut self, param_count: u32, ty: WasmType) -> u32 {
+        let idx = param_count + self.locals.len() as u32;
+        self.locals.push(ty);
+        idx
+    }
+
+    #[inline]
+    pub fn op(&mut self, b: u8) {
+        self.code.push(b);
+    }
+
+    pub fn unreachable(&mut self) {
+        self.op(0x00);
+    }
+
+    pub fn nop(&mut self) {
+        self.op(0x01);
+    }
+
+    pub fn block_void(&mut self) {
+        self.op(0x02);
+        self.op(0x40);
+    }
+
+    pub fn block_i32(&mut self) {
+        self.op(0x02);
+        self.op(WasmType::I32 as u8);
+    }
+
+    pub fn loop_void(&mut self) {
+        self.op(0x03);
+        self.op(0x40);
+    }
+
+    pub fn if_void(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+    }
+
+    pub fn if_i32(&mut self) {
+        self.op(0x04);
+        self.op(WasmType::I32 as u8);
+    }
+
+    pub fn else_op(&mut self) {
+        self.op(0x05);
+    }
+
+    pub fn end(&mut self) {
+        self.op(0x0B);
+    }
+
+    pub fn br(&mut self, depth: u32) {
+        self.op(0x0C);
+        push_uleb32(&mut self.code, depth);
+    }
+
+    pub fn br_if(&mut self, depth: u32) {
+        self.op(0x0D);
+        push_uleb32(&mut self.code, depth);
+    }
+
+    pub fn return_op(&mut self) {
+        self.op(0x0F);
+    }
+
+    pub fn call(&mut self, func_idx: u32) {
+        self.op(0x10);
+        push_uleb32(&mut self.code, func_idx);
+    }
+
+    pub fn drop_op(&mut self) {
+        self.op(0x1A);
+    }
+
+    pub fn select(&mut self) {
+        self.op(0x1B);
+    }
+
+    pub fn local_get(&mut self, idx: u32) {
+        self.op(0x20);
+        push_uleb32(&mut self.code, idx);
+    }
+
+    pub fn local_set(&mut self, idx: u32) {
+        self.op(0x21);
+        push_uleb32(&mut self.code, idx);
+    }
+
+    pub fn local_tee(&mut self, idx: u32) {
+        self.op(0x22);
+        push_uleb32(&mut self.code, idx);
+    }
+
+    pub fn i32_load(&mut self, align: u32, offset: u32) {
+        self.op(0x28);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i64_load(&mut self, align: u32, offset: u32) {
+        self.op(0x29);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn f64_load(&mut self, align: u32, offset: u32) {
+        self.op(0x2B);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i32_store(&mut self, align: u32, offset: u32) {
+        self.op(0x36);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i64_store(&mut self, align: u32, offset: u32) {
+        self.op(0x37);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn f64_store(&mut self, align: u32, offset: u32) {
+        self.op(0x39);
+        push_uleb32(&mut self.code, align);
+        push_uleb32(&mut self.code, offset);
+    }
+
+    pub fn i32_const(&mut self, v: i32) {
+        self.op(0x41);
+        push_sleb32(&mut self.code, v);
+    }
+
+    pub fn i64_const(&mut self, v: i64) {
+        self.op(0x42);
+        push_sleb64(&mut self.code, v);
+    }
+
+    pub fn f64_const(&mut self, v: f64) {
+        self.op(0x44);
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn i32_eqz(&mut self) {
+        self.op(0x45);
+    }
+
+    pub fn i32_eq(&mut self) {
+        self.op(0x46);
+    }
+
+    pub fn i32_ne(&mut self) {
+        self.op(0x47);
+    }
+
+    pub fn i32_lt_u(&mut self) {
+        self.op(0x49);
+    }
+
+    pub fn i32_add(&mut self) {
+        self.op(0x6A);
+    }
+
+    pub fn i32_sub(&mut self) {
+        self.op(0x6B);
+    }
+
+    pub fn i32_and(&mut self) {
+        self.op(0x71);
+    }
+
+    pub fn i32_or(&mut self) {
+        self.op(0x72);
+    }
+
+    pub fn i32_shl(&mut self) {
+        self.op(0x74);
+    }
+
+    pub fn i64_ne(&mut self) {
+        self.op(0x52);
+    }
+
+    pub fn i64_extend_i32_u(&mut self) {
+        self.op(0xAD);
+    }
+
+    pub fn f64_eq(&mut self) {
+        self.op(0x61);
+    }
+
+    pub fn f64_ne(&mut self) {
+        self.op(0x62);
+    }
+
+    pub fn f64_lt(&mut self) {
+        self.op(0x63);
+    }
+
+    pub fn f64_gt(&mut self) {
+        self.op(0x64);
+    }
+
+    pub fn f64_le(&mut self) {
+        self.op(0x65);
+    }
+
+    pub fn f64_ge(&mut self) {
+        self.op(0x66);
+    }
+
+    pub fn f64_neg(&mut self) {
+        self.op(0x9A);
+    }
+
+    pub fn f64_add(&mut self) {
+        self.op(0xA0);
+    }
+
+    pub fn f64_sub(&mut self) {
+        self.op(0xA1);
+    }
+
+    pub fn f64_mul(&mut self) {
+        self.op(0xA2);
+    }
+
+    pub fn f64_div(&mut self) {
+        self.op(0xA3);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        // Compress contiguous local types into (count, type) runs.
+        let mut runs: Vec<(u32, WasmType)> = Vec::new();
+        for &ty in &self.locals {
+            if let Some(last) = runs.last_mut()
+                && last.1 == ty
+            {
+                last.0 += 1;
+            } else {
+                runs.push((1, ty));
+            }
+        }
+        let mut body = Vec::with_capacity(self.code.len() + 16);
+        push_uleb32(&mut body, runs.len() as u32);
+        for (count, ty) in runs {
+            push_uleb32(&mut body, count);
+            body.push(ty as u8);
+        }
+        body.extend_from_slice(&self.code);
+        body.push(0x0B); // function `end`
+        body
+    }
+}
+
+impl Default for FuncBody {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// WebAssembly binary module builder linking against `"env"` (caller's exports).
+pub struct WasmModuleBuilder {
+    types: Vec<FuncSig>,
+    import_funcs: Vec<(String, u32)>, // (name, type_idx)
+    defined_funcs: Vec<(String, u32, Option<FuncBody>)>, // (export_name, type_idx, body)
+}
+
+impl WasmModuleBuilder {
+    pub fn new() -> Self {
+        Self {
+            types: Vec::new(),
+            import_funcs: Vec::new(),
+            defined_funcs: Vec::new(),
+        }
+    }
+
+    pub fn intern_type(&mut self, sig: FuncSig) -> u32 {
+        if let Some(idx) = self.types.iter().position(|t| t == &sig) {
+            return idx as u32;
+        }
+        let idx = self.types.len() as u32;
+        self.types.push(sig);
+        idx
+    }
+
+    /// Imports `"env".<name>` with `sig`, returning its WASM function index.
+    pub fn import_func(&mut self, name: &str, sig: FuncSig) -> u32 {
+        if let Some(idx) = self.import_funcs.iter().position(|(n, _)| n == name) {
+            return idx as u32;
+        }
+        let type_idx = self.intern_type(sig);
+        let idx = self.import_funcs.len() as u32;
+        self.import_funcs.push((name.to_owned(), type_idx));
+        idx
+    }
+
+    pub fn reserve_defined_func(&mut self, export_name: String, type_idx: u32) -> usize {
+        let idx = self.defined_funcs.len();
+        self.defined_funcs.push((export_name, type_idx, None));
+        idx
+    }
+
+    pub fn set_defined_func_body(&mut self, idx: usize, body: FuncBody) {
+        self.defined_funcs[idx].2 = Some(body);
+    }
+
+    pub fn finish(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4096);
+        // Magic + version 1
+        out.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+
+        // Section 1: Type
+        let mut sec = Vec::new();
+        push_uleb32(&mut sec, self.types.len() as u32);
+        for sig in &self.types {
+            sec.push(0x60);
+            push_uleb32(&mut sec, sig.params.len() as u32);
+            for &p in &sig.params {
+                sec.push(p as u8);
+            }
+            push_uleb32(&mut sec, sig.results.len() as u32);
+            for &r in &sig.results {
+                sec.push(r as u8);
+            }
+        }
+        push_section(&mut out, 1, &sec);
+
+        // Section 2: Import (memory + imported runtime helpers)
+        sec.clear();
+        push_uleb32(&mut sec, (1 + self.import_funcs.len()) as u32);
+        // Import `"env"."memory"` with min = 1 page, unbounded max (matches caller linear memory)
+        push_str(&mut sec, "env");
+        push_str(&mut sec, "memory");
+        sec.push(0x02); // memory import
+        sec.push(0x00); // flags: min only
+        push_uleb32(&mut sec, 1);
+        for (name, type_idx) in &self.import_funcs {
+            push_str(&mut sec, "env");
+            push_str(&mut sec, name);
+            sec.push(0x00); // func import
+            push_uleb32(&mut sec, *type_idx);
+        }
+        push_section(&mut out, 2, &sec);
+
+        // Section 3: Function
+        sec.clear();
+        push_uleb32(&mut sec, self.defined_funcs.len() as u32);
+        for (_, type_idx, _) in &self.defined_funcs {
+            push_uleb32(&mut sec, *type_idx);
+        }
+        push_section(&mut out, 3, &sec);
+
+        // Section 7: Export
+        sec.clear();
+        let base_func_idx = self.import_funcs.len() as u32;
+        push_uleb32(&mut sec, self.defined_funcs.len() as u32);
+        for (i, (name, _, _)) in self.defined_funcs.iter().enumerate() {
+            push_str(&mut sec, name);
+            sec.push(0x00); // func export
+            push_uleb32(&mut sec, base_func_idx + i as u32);
+        }
+        push_section(&mut out, 7, &sec);
+
+        // Section 10: Code
+        sec.clear();
+        push_uleb32(&mut sec, self.defined_funcs.len() as u32);
+        for (_, _, body) in &self.defined_funcs {
+            let encoded = body.as_ref().expect("defined function body set").encode();
+            push_uleb32(&mut sec, encoded.len() as u32);
+            sec.extend_from_slice(&encoded);
+        }
+        push_section(&mut out, 10, &sec);
+
+        out
+    }
+}
+
+impl Default for WasmModuleBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    push_uleb32(out, payload.len() as u32);
+    out.extend_from_slice(payload);
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    push_uleb32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+pub fn push_uleb32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+pub fn push_sleb32(out: &mut Vec<u8>, mut v: i32) {
+    loop {
+        let byte = (v & 0x7F) as u8;
+        v >>= 7;
+        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+        if done {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
+    }
+}
+
+pub fn push_sleb64(out: &mut Vec<u8>, mut v: i64) {
+    loop {
+        let byte = (v & 0x7F) as u8;
+        v >>= 7;
+        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+        if done {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
+    }
+}

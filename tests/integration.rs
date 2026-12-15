@@ -18,8 +18,10 @@ fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
     Arc::clone(JS_MOD.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let manifest = root.join("wasm/js/Cargo.toml");
+        let wasm_dir = root.join("wasm/js");
+        let manifest = wasm_dir.join("Cargo.toml");
         let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
             .args([
                 "build",
                 "--manifest-path",
@@ -55,6 +57,7 @@ fn eval_js_scripts(
 
     let mut caps = CapTable::new();
     caps.set_allow_log(allow_log);
+    caps.set_allow_code_load(true);
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
@@ -114,7 +117,7 @@ fn js_interpreter_in_wasm_evaluates_closures_objects_arrays_and_exceptions() {
     let (outcome, replies) = eval_js_scripts(&kernel, &[script], true, u64::MAX);
     assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
     assert_eq!(outcome.logs, vec!["computed 48 boom-21"]);
-    assert_eq!(replies, vec![r#"{"caught":"boom-21","len":5,"sum":48}"#]);
+    assert_eq!(replies, vec![r#"{"sum":48,"caught":"boom-21","len":5}"#]);
 }
 
 #[test]
@@ -142,6 +145,7 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
     let (bad_in_tx, bad_in_rx) = kernel.create_channel(2, 64 * 1024);
     let (bad_out_tx, _bad_out_rx) = kernel.create_channel(2, 64 * 1024);
     let mut bad_caps = CapTable::new();
+    bad_caps.set_allow_code_load(true);
     let h_bad_in = bad_caps.insert(bad_in_rx).unwrap();
     let h_bad_out = bad_caps.insert(bad_out_tx).unwrap();
     let mut bad_spec = DomainSpec::new(Arc::clone(&compiled), "eval_ipc");
@@ -161,6 +165,7 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
     let (ok_in_tx, ok_in_rx) = kernel.create_channel(2, 64 * 1024);
     let (ok_out_tx, ok_out_rx) = kernel.create_channel(2, 64 * 1024);
     let mut ok_caps = CapTable::new();
+    ok_caps.set_allow_code_load(true);
     let h_ok_in = ok_caps.insert(ok_in_rx).unwrap();
     let h_ok_out = ok_caps.insert(ok_out_tx).unwrap();
     let mut ok_spec = DomainSpec::new(compiled, "eval_ipc");
@@ -207,12 +212,14 @@ fn two_isolated_js_domains_communicate_over_kernel_capability_ipc() {
     let (b_out_tx, b_out_rx) = kernel.create_channel(2, 64 * 1024);
 
     let mut caps_a = CapTable::new();
+    caps_a.set_allow_code_load(true);
     let h_a_in = caps_a.insert(a_in_rx).unwrap();
     let h_a_out = caps_a.insert(a_out_tx).unwrap();
     let h_a_send_b = caps_a.insert(a_to_b_tx).unwrap();
     let h_a_recv_b = caps_a.insert(b_to_a_rx).unwrap();
 
     let mut caps_b = CapTable::new();
+    caps_b.set_allow_code_load(true);
     let h_b_in = caps_b.insert(b_in_rx).unwrap();
     let h_b_out = caps_b.insert(b_out_tx).unwrap();
     let h_b_recv_a = caps_b.insert(a_to_b_rx).unwrap();
@@ -268,6 +275,7 @@ fn smp_parallel_js_domains_spawn_and_teardown_cleanly() {
         let (in_tx, in_rx) = kernel.create_channel(2, 64 * 1024);
         let (out_tx, out_rx) = kernel.create_channel(2, 64 * 1024);
         let mut caps = CapTable::new();
+        caps.set_allow_code_load(true);
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
 
@@ -389,7 +397,7 @@ fn js_control_flow_operators_scoping_and_closures() {
     assert_eq!(
         replies,
         vec![
-            r#"{"c":[11,16],"eqs":[true,false,true,false,true,true,true,true,true,true,true,"undefined","object","boolean","number","string","object","object","function","undefined"],"greeting":"hi, sho","sc":[false,true],"side":0,"sum":16,"updates":[10,12,11,11,6],"x":"outer"}"#
+            r#"{"sum":16,"updates":[10,12,11,11,6],"side":0,"sc":[false,true],"eqs":[true,false,true,false,true,true,true,true,true,true,true,"undefined","object","boolean","number","string","object","object","function","undefined"],"x":"outer","c":[11,16],"greeting":"hi, sho"}"#
         ]
     );
 }
@@ -447,7 +455,7 @@ fn js_builtins_math_array_string_object_json_and_parseint() {
     assert_eq!(
         replies,
         vec![
-            r#"{"arr":[4,4,"1-2-3--99",5],"escaped":"{\"bad\":null,\"q\":\"a\\\"b\\\\c\\nd\\te\"}","keys":["1","four","three","two"],"math":[2,3,7.5,9,-2,9],"parsed":[42,255,null],"str":["Hello","World","World!",7,-1,"hello, world!","e",9]}"#
+            r#"{"math":[2,3,7.5,9,-2,9],"arr":[4,4,"1-2-3--99",5],"str":["Hello","World","World!",7,-1,"hello, world!","e",9],"keys":["1","two","three","four"],"parsed":[42,255,null],"escaped":"{\"q\":\"a\\\"b\\\\c\\nd\\te\",\"bad\":null}"}"#
         ]
     );
 }
@@ -494,12 +502,12 @@ fn js_error_paths_and_invalid_ipc_handles() {
         replies[3]
     );
     assert!(
-        replies[4].starts_with("Error: unterminated string"),
+        replies[4].starts_with("Error: SyntaxError: unterminated string"),
         "got {}",
         replies[4]
     );
     assert!(
-        replies[5].starts_with("Error: unterminated block comment"),
+        replies[5].starts_with("Error: SyntaxError: unterminated block comment"),
         "got {}",
         replies[5]
     );
@@ -534,6 +542,7 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
         let (in_tx, in_rx) = kernel.create_channel(2, 64 * 1024);
         let (out_tx, out_rx) = kernel.create_channel(2, 64 * 1024);
         let mut caps = CapTable::new();
+        caps.set_allow_code_load(true);
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
         let mut spec = DomainSpec::new(Arc::clone(&compiled), "eval_ipc");
@@ -600,6 +609,7 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
         let (in_tx, in_rx) = kernel.create_channel(2, 64 * 1024);
         let (out_tx, out_rx) = kernel.create_channel(2, 64 * 1024);
         let mut caps = CapTable::new();
+        caps.set_allow_code_load(true);
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
 

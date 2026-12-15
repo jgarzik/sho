@@ -386,6 +386,7 @@ pub enum NativeFn {
 pub enum JsFunction {
     /// Compiled JS-to-WASM function registered in `__indirect_function_table`.
     Compiled {
+        script_id: u32,
         table_slot: u32,
         arity: u32,
         env: Option<GcRef>,
@@ -843,5 +844,17 @@ impl Heap {
         self.collections += 1;
         self.gc_threshold = (self.live_count.saturating_mul(2)).max(INITIAL_GC_THRESHOLD);
         freed
+    }
+
+    /// Collects all `script_id`s still referenced by live compiled closures.
+    pub fn collect_live_script_ids(&self, out: &mut Vec<u32>) {
+        out.clear();
+        for slot in self.slots.iter().flatten() {
+            if let HeapObj::Object(obj) = &slot.obj
+                && let ObjectKind::Function(JsFunction::Compiled { script_id, .. }) = &obj.kind
+            {
+                out.push(*script_id);
+            }
+        }
     }
 }

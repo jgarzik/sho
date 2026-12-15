@@ -1,0 +1,421 @@
+//! End-to-end compliance tests for the compiled JS-to-WASM engine (`wasm/js`)
+//! running natively on `sho`'s x86-64-v3 microkernel via capability-gated
+//! dynamic WebAssembly loading (`sho.ring_enter`).
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+
+fn js_wasm_module() -> Arc<Module> {
+    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(JS_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/js");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("build wasm/js");
+        assert!(
+            output.status.success(),
+            "building wasm/js failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_js.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read sho_js.wasm");
+        Engine::new().compile(&bytes).expect("compile sho_js.wasm")
+    }))
+}
+
+fn eval_batch(scripts: &[&str]) -> Vec<String> {
+    let kernel = Kernel::new(1);
+    let compiled = js_wasm_module();
+    let (in_tx, in_rx) = kernel.create_channel(scripts.len().max(1) + 1, 256 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(scripts.len().max(1) + 1, 256 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_log(true);
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut spec = DomainSpec::new(compiled, "eval_ipc");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.config = InstanceConfig {
+        max_memory_pages: 1024,
+        ..InstanceConfig::default()
+    };
+
+    let handle = kernel.spawn(spec).unwrap();
+    for s in scripts {
+        in_tx.send_host(s.as_bytes().to_vec()).unwrap();
+    }
+    drop(in_tx);
+
+    let outcome = handle.join();
+    assert_eq!(
+        outcome.result,
+        Ok(vec![Val::I32(0)]),
+        "domain trapped: {:?}",
+        outcome.result
+    );
+    let mut replies = Vec::new();
+    while let Ok(msg) = out_rx.recv_host() {
+        replies.push(String::from_utf8(msg).unwrap());
+    }
+    replies
+}
+
+fn eval_one(script: &str) -> String {
+    eval_batch(&[script]).into_iter().next().unwrap()
+}
+
+#[test]
+fn es_primitives_coercion_equality_and_operators() {
+    let replies = eval_batch(&[
+        "JSON.stringify([undefined, null, true, false, 42, 3.5, -0, 1/0, -1/0, 0/0])",
+        "JSON.stringify([typeof undefined, typeof null, typeof true, typeof 123, typeof 'a', typeof [], typeof {}, typeof (() => 1), typeof parseInt, typeof neverDeclared])",
+        "JSON.stringify([!undefined, !null, !false, !0, !-0, !(0/0), !'', !'0', !'false', ![], !{}])",
+        "JSON.stringify([+null, +undefined, +true, +false, +' 42 ', +'', 'a' + 1 + 2, 1 + 2 + 'a'])",
+        "const a = {}; const f = () => 1; JSON.stringify([undefined === undefined, null === null, null === undefined, 0 === -0, (0/0) === (0/0), (0/0) !== (0/0), '5' === 5, true === 1, a === a, ({}) === ({}), f === f])",
+        "JSON.stringify([null == undefined, undefined == null, null == false, false == null, undefined == false, null == 0, 0 == null, null == '', '5' == 5, '' == 0, true == 1, false == 0, true == '1', false == '0', (0/0) == (0/0), (0/0) != (0/0)])",
+        "JSON.stringify([2 + 3 * 4, (2 + 3) * 4, 17 % 5, -17 % 5, 2 ** 10, (5 & 3), (5 | 2), (5 ^ 3), (~5), (1 << 4), (-16 >> 2), (-1 >>> 0)])",
+        "const n = null; const u = undefined; JSON.stringify([n ?? 'fb', u ?? 'fb', 0 ?? 'fb', '' ?? 'fb', false ?? 'fb', n?.foo, ({a:{b:7}})?.a?.b, n?.()])",
+    ]);
+
+    assert_eq!(replies[0], "[null,null,true,false,42,3.5,0,null,null,null]");
+    assert_eq!(
+        replies[1],
+        r#"["undefined","object","boolean","number","string","object","object","function","function","undefined"]"#
+    );
+    assert_eq!(
+        replies[2],
+        "[true,true,true,true,true,true,true,false,false,false,false]"
+    );
+    assert_eq!(replies[3], r#"[0,null,1,0,42,0,"a12","3a"]"#);
+    assert_eq!(
+        replies[4],
+        "[true,true,false,true,false,true,false,false,true,false,true]"
+    );
+    assert_eq!(
+        replies[5],
+        "[true,true,false,false,false,false,false,false,true,true,true,true,true,true,false,true]"
+    );
+    assert_eq!(replies[6], "[14,20,2,-2,1024,1,7,6,-6,16,-4,4294967295]");
+    assert_eq!(replies[7], r#"["fb","fb",0,"",false,null,7,null]"#);
+}
+
+#[test]
+fn es_prototypes_descriptors_accessors_and_freeze() {
+    let out = eval_one(
+        r#"
+        const base = { kind: "base", greet() { return "hi:" + this.name; } };
+        const child = Object.create(base);
+        child.name = "sho";
+
+        let backing = 10;
+        Object.defineProperty(child, "val", {
+            get() { return backing * 2; },
+            set(v) { backing = v; },
+            enumerable: true,
+            configurable: true
+        });
+        const v1 = child.val;
+        child.val = 21;
+        const v2 = child.val;
+
+        const frozen = Object.freeze({ x: 1 });
+        let frozeThrow = false;
+        (function() {
+            "use strict";
+            try { frozen.x = 2; } catch (e) { frozeThrow = e instanceof TypeError; }
+        })();
+
+        const d = Object.getOwnPropertyDescriptor(child, "name");
+        const lit = {
+            _n: 5,
+            get n() { return this._n; },
+            set n(v) { this._n = v + 1; }
+        };
+        lit.n = 9;
+
+        JSON.stringify([
+            child.kind,
+            child.greet(),
+            Object.getPrototypeOf(child) === base,
+            "kind" in child,
+            child.hasOwnProperty("kind"),
+            child.hasOwnProperty("name"),
+            v1,
+            v2,
+            frozen.x,
+            frozeThrow,
+            Object.isFrozen(frozen),
+            d.value,
+            d.writable,
+            lit.n
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["base","hi:sho",true,true,false,true,20,42,1,true,true,"sho",true,10]"#
+    );
+}
+
+#[test]
+fn es_classes_inheritance_super_this_call_apply_bind() {
+    let out = eval_one(
+        r#"
+        class Animal {
+            constructor(name) {
+                this.name = name;
+            }
+            speak() {
+                return this.name + " makes a noise";
+            }
+            static species() {
+                return "fauna";
+            }
+        }
+        class Dog extends Animal {
+            constructor(name, breed) {
+                super(name);
+                this.breed = breed;
+            }
+            speak() {
+                return super.speak() + " (woof)";
+            }
+            get label() {
+                return `${this.name}:${this.breed}`;
+            }
+        }
+        const dog = new Dog("Rex", "Lab");
+
+        function add(a, b) { return this.base + a + b; }
+        const ctx = { base: 100 };
+        const bound = add.bind(ctx, 20);
+
+        // Lexical `this` in arrow functions
+        const counter = {
+            n: 5,
+            makeArrow() {
+                return (d) => this.n + d;
+            }
+        };
+        const fnArrow = counter.makeArrow();
+
+        JSON.stringify([
+            dog instanceof Dog,
+            dog instanceof Animal,
+            dog instanceof Object,
+            dog.speak(),
+            dog.label,
+            Dog.species(),
+            add.call(ctx, 1, 2),
+            add.apply(ctx, [3, 4]),
+            bound(5),
+            fnArrow(7)
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,true,true,"Rex makes a noise (woof)","Rex:Lab","fauna",103,107,125,12]"#
+    );
+}
+
+#[test]
+fn es_control_flow_switch_labels_for_in_of_and_try_finally() {
+    let out = eval_one(
+        r#"
+        // Switch with fallthrough & default
+        function sw(x) {
+            let r = "";
+            switch (x) {
+                case 1: r += "a";
+                case 2: r += "b"; break;
+                default: r += "d";
+            }
+            return r;
+        }
+
+        // Labeled break & continue
+        let pairs = 0;
+        outer: for (let i = 0; i < 4; i++) {
+            for (let j = 0; j < 4; j++) {
+                if (j === 2) continue outer;
+                if (i === 3) break outer;
+                pairs++;
+            }
+        }
+
+        // do..while
+        let dw = 0;
+        do { dw++; } while (dw < 3);
+
+        // for..in and for..of
+        const obj = { a: 1, b: 2 };
+        let inKeys = [];
+        for (const k in obj) inKeys.push(k);
+        let ofSum = 0;
+        for (const v of [10, 20, 30]) ofSum += v;
+
+        // Per-iteration `for (let i = ...)` closure capture (ES6 14.7.4.3)
+        const fns = [];
+        for (let i = 0; i < 4; i++) {
+            fns.push(() => i);
+        }
+        const captured = fns.map(f => f());
+
+        // try / catch / finally semantics
+        let finLog = [];
+        function retWithFinally() {
+            try { return 10; } finally { finLog.push("f1"); }
+        }
+        function retOverrideFinally() {
+            try { return 10; } finally { return 99; }
+        }
+        function throwAcrossFinally() {
+            try {
+                try { throw new RangeError("bad"); } finally { finLog.push("f2"); }
+            } catch (e) {
+                return (e instanceof RangeError) && (e instanceof Error) && e.message === "bad";
+            }
+        }
+        let breakFin = 0;
+        for (let k = 0; k < 5; k++) {
+            try { if (k === 2) break; } finally { breakFin++; }
+        }
+
+        JSON.stringify([
+            sw(1), sw(2), sw(9),
+            pairs, dw, inKeys, ofSum, captured,
+            retWithFinally(), retOverrideFinally(), throwAcrossFinally(),
+            finLog, breakFin
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["ab","b","d",6,3,["a","b"],60,[0,1,2,3],10,99,true,["f1","f2"],3]"#
+    );
+}
+
+#[test]
+fn es_destructuring_spread_rest_arguments_map_set_and_json() {
+    let out = eval_one(
+        r#"
+        const [a, , b = 5, ...restArr] = [1, 2, undefined, 4, 5];
+        const { x, y: z = 9, ...restObj } = { x: 10, k: 20, m: 30 };
+        const merged = [0, ...restArr, 6];
+        const mergedObj = { a: 1, ...restObj };
+
+        function sumRest(first, ...others) {
+            let s = first;
+            for (const n of others) s += n;
+            return s + arguments.length;
+        }
+
+        const m = new Map();
+        m.set("k1", 100);
+        m.set("k2", 200);
+        const s = new Set([1, 2, 2, 3]);
+        s.add(4);
+
+        const parsed = JSON.parse('{"arr":[1,true,null,"ok\\u0021"]}');
+        const customJson = JSON.stringify({ toJSON() { return { wrapped: 7 }; } });
+
+        let cycErr = false;
+        const cyc = {};
+        cyc.self = cyc;
+        try { JSON.stringify(cyc); } catch (e) { cycErr = e instanceof TypeError; }
+
+        JSON.stringify([
+            a, b, restArr, x, z, restObj, merged, mergedObj,
+            sumRest(1, ...[2, 3, 4]),
+            m.size, m.get("k2"), s.size, s.has(3),
+            parsed.arr[3], customJson, cycErr
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[1,5,[4,5],10,9,{"k":20,"m":30},[0,4,5,6],{"a":1,"k":20,"m":30},14,2,200,4,true,"ok!","{\"wrapped\":7}",true]"#
+    );
+}
+
+#[test]
+fn es_eval_function_ctor_cyclic_gc_and_repeated_compile_unload() {
+    // 1. Dynamic `eval()` and `new Function()`, plus 120 repeated `eval()` calls
+    // exceeding `DEFAULT_MAX_DYNAMIC_MODULES = 64` to prove `OP_MODULE_UNLOAD`
+    // recycles module handles and table slots cleanly.
+    let out = eval_one(
+        r#"
+        const dynAdd = new Function("a", "b", "return a * 10 + b;");
+        let evalSum = 0;
+        for (let i = 0; i < 120; i++) {
+            evalSum += eval(i + " + 1");
+        }
+        // 2. Allocate 2,000 cyclic object graphs so tracing mark-sweep GC runs
+        // multiple times without leaking or corrupting live roots.
+        let survivor = { tag: "alive", nested: [1, 2, 3] };
+        for (let i = 0; i < 2000; i++) {
+            let a = { id: i };
+            let b = { back: a, arr: [i, i + 1] };
+            a.peer = b;
+        }
+        JSON.stringify([dynAdd(4, 2), evalSum, survivor.tag, survivor.nested.length]);
+        "#,
+    );
+    assert_eq!(out, r#"[42,7260,"alive",3]"#);
+}
+
+#[test]
+fn es_recursion_limit_and_default_deny_code_load() {
+    // 1. Unbounded recursion triggers clean RangeError rather than trap/panic.
+    let rec = eval_one("function r(n) { return r(n + 1); } r(0)");
+    assert!(
+        rec.contains("RangeError"),
+        "expected RangeError on deep recursion, got: {rec}"
+    );
+
+    // 2. A JS domain WITHOUT `Rights::CODE_LOAD` fails safely without crashing.
+    let kernel = Kernel::new(1);
+    let compiled = js_wasm_module();
+    let (in_tx, in_rx) = kernel.create_channel(2, 64 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(2, 64 * 1024);
+
+    let mut caps = CapTable::new();
+    // Intentionally omit `caps.set_allow_code_load(true)`!
+    let h_in = caps.insert(in_rx).unwrap();
+    let h_out = caps.insert(out_tx).unwrap();
+
+    let mut spec = DomainSpec::new(compiled, "eval_ipc");
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+
+    let handle = kernel.spawn(spec).unwrap();
+    in_tx.send_host(b"1 + 2".to_vec()).unwrap();
+    drop(in_tx);
+
+    let outcome = handle.join();
+    assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    let reply = String::from_utf8(out_rx.recv_host().unwrap()).unwrap();
+    assert!(
+        reply.starts_with("Error: RangeError:"),
+        "expected capability denial error, got: {reply}"
+    );
+}

@@ -1,0 +1,1141 @@
+//! Exported C-ABI runtime helpers (`js_rt_*`) imported under `"env"` by
+//! dynamically compiled JS-to-WASM modules, plus the `eval_ipc` guest entrypoint.
+
+use crate::compiler::eval_script_source;
+use crate::gc::{JsEnv, ObjectKind, PropertyAttrs, PropertySlot};
+use crate::host::{host_ipc_recv, host_ipc_send};
+use crate::intern::{SYM_LENGTH, SYM_PROTOTYPE};
+use crate::runtime::Runtime;
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
+
+/// Shared unary operator tags between `compiler.rs` and `abi.rs`.
+pub const UNOP_NEG: u32 = 0;
+pub const UNOP_POS: u32 = 1;
+pub const UNOP_NOT: u32 = 2;
+pub const UNOP_BIT_NOT: u32 = 3;
+pub const UNOP_TYPEOF: u32 = 4;
+pub const UNOP_VOID: u32 = 5;
+
+/// Shared binary operator tags between `compiler.rs` and `abi.rs`.
+pub const BINOP_ADD: u32 = 0;
+pub const BINOP_SUB: u32 = 1;
+pub const BINOP_MUL: u32 = 2;
+pub const BINOP_DIV: u32 = 3;
+pub const BINOP_MOD: u32 = 4;
+pub const BINOP_POW: u32 = 5;
+pub const BINOP_EQ: u32 = 6;
+pub const BINOP_NEQ: u32 = 7;
+pub const BINOP_STRICT_EQ: u32 = 8;
+pub const BINOP_STRICT_NEQ: u32 = 9;
+pub const BINOP_LT: u32 = 10;
+pub const BINOP_LE: u32 = 11;
+pub const BINOP_GT: u32 = 12;
+pub const BINOP_GE: u32 = 13;
+pub const BINOP_BIT_AND: u32 = 14;
+pub const BINOP_BIT_OR: u32 = 15;
+pub const BINOP_BIT_XOR: u32 = 16;
+pub const BINOP_SHL: u32 = 17;
+pub const BINOP_SHR: u32 = 18;
+pub const BINOP_USHR: u32 = 19;
+pub const BINOP_IN: u32 = 20;
+pub const BINOP_INSTANCEOF: u32 = 21;
+
+/// Reborrows `&mut Runtime` from the `rt_ptr` passed through `invoke_compiled`
+/// for the strictly bounded duration of a single ABI callback.
+#[inline]
+fn with_rt<R>(rt_ptr: u32, f: impl FnOnce(&mut Runtime) -> R) -> R {
+    // SAFETY: `rt_ptr` is the linear-memory address of the active `Runtime`
+    // passed by `Runtime::invoke_compiled` into compiled JS code. The outer
+    // `Runtime` reference is dormant while compiled JS executes, so creating a
+    // short-lived child `&mut Runtime` here forms a strict LIFO reborrow chain.
+    let rt = unsafe { &mut *(rt_ptr as usize as *mut Runtime) };
+    f(rt)
+}
+
+#[inline]
+fn to_status(res: JsResult<()>) -> i32 {
+    if res.is_ok() { 0 } else { 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Frame & Shadow Stack
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_frame_enter(rt_ptr: u32, count: u32) -> i32 {
+    with_rt(rt_ptr, |rt| match rt.shadow.push_frame(count as usize) {
+        Some(base) => base as i32,
+        None => {
+            rt.throw_range_error("Maximum call stack size exceeded");
+            -1
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_frame_exit(rt_ptr: u32, frame_base: u32) {
+    with_rt(rt_ptr, |rt| {
+        rt.shadow.pop_to(frame_base as usize);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_shadow_base(rt_ptr: u32) -> u32 {
+    with_rt(rt_ptr, |rt| rt.shadow.base_ptr() as usize as u32)
+}
+
+// ---------------------------------------------------------------------------
+// Environments & Closures
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_new(rt_ptr: u32, parent_env: u32, n_slots: u32, root_slot: u32) -> u32 {
+    with_rt(rt_ptr, |rt| {
+        let parent = if parent_env == u32::MAX {
+            None
+        } else {
+            Some(GcRef(parent_env))
+        };
+        let env_ref = rt.alloc_env(parent, n_slots as usize);
+        rt.shadow
+            .set(root_slot as usize, JsValue::from_env(env_ref));
+        env_ref.0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_clone(rt_ptr: u32, env_ref: u32, root_slot: u32) -> u32 {
+    with_rt(rt_ptr, |rt| {
+        let cloned = rt.heap.get_env(GcRef(env_ref)).clone();
+        rt.maybe_gc();
+        let new_ref = rt.heap.alloc_env(cloned);
+        rt.shadow
+            .set(root_slot as usize, JsValue::from_env(new_ref));
+        new_ref.0
+    })
+}
+
+fn walk_env(rt: &Runtime, mut env_ref: u32, hops: u32) -> &JsEnv {
+    for _ in 0..hops {
+        env_ref = rt
+            .heap
+            .get_env(GcRef(env_ref))
+            .parent
+            .expect("valid outer env chain")
+            .0;
+    }
+    rt.heap.get_env(GcRef(env_ref))
+}
+
+fn walk_env_ref(rt: &Runtime, mut env_ref: u32, hops: u32) -> GcRef {
+    for _ in 0..hops {
+        env_ref = rt
+            .heap
+            .get_env(GcRef(env_ref))
+            .parent
+            .expect("valid outer env chain")
+            .0;
+    }
+    GcRef(env_ref)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_init(rt_ptr: u32, env_ref: u32, slot: u32, src: u32) {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(src as usize);
+        rt.heap.get_env_mut(GcRef(env_ref)).slots[slot as usize] = val;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_get(rt_ptr: u32, env_ref: u32, hops: u32, slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = walk_env(rt, env_ref, hops).slots[slot as usize];
+        if val.is_empty() {
+            rt.throw_reference_error("Cannot access lexical binding before initialization");
+            return 1;
+        }
+        rt.shadow.set(dst as usize, val);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_set(
+    rt_ptr: u32,
+    env_ref: u32,
+    hops: u32,
+    slot: u32,
+    src: u32,
+    is_const: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let target = walk_env_ref(rt, env_ref, hops);
+        let cur = rt.heap.get_env(target).slots[slot as usize];
+        if cur.is_empty() {
+            rt.throw_reference_error("Cannot access lexical binding before initialization");
+            return 1;
+        }
+        if is_const != 0 {
+            rt.throw_type_error("Assignment to constant variable");
+            return 1;
+        }
+        let val = rt.shadow.get(src as usize);
+        rt.heap.get_env_mut(target).slots[slot as usize] = val;
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_make_closure(
+    rt_ptr: u32,
+    script_id: u32,
+    fn_idx: u32,
+    env_ref: u32,
+    dst: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        let meta = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .funcs[fn_idx as usize]
+            .clone();
+        let env = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        let fn_ref = rt.alloc_compiled_fn(
+            script_id,
+            meta.table_slot,
+            meta.arity,
+            env,
+            meta.is_arrow,
+            meta.is_constructor,
+            meta.is_strict,
+            &meta.name,
+        );
+        rt.shadow.set(dst as usize, JsValue::from_object(fn_ref));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Constants & Globals
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_const_str(rt_ptr: u32, str_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let r = rt.const_strings[str_idx as usize];
+        rt.shadow.set(dst as usize, JsValue::from_string(r));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_global_lex_decl(rt_ptr: u32, sym: u32, is_const: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let name = SymId(sym);
+        rt.define_global_lex(name, JsValue::EMPTY, is_const != 0);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_global_lex_init(rt_ptr: u32, sym: u32, src: u32, is_const: u32) {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(src as usize);
+        rt.define_global_lex(SymId(sym), val, is_const != 0);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_global_var_decl(rt_ptr: u32, sym: u32) {
+    with_rt(rt_ptr, |rt| {
+        let key = SymId(sym);
+        if !rt.has_own_property(rt.global_obj, key) {
+            rt.define_own_data_property(
+                rt.global_obj,
+                key,
+                JsValue::UNDEFINED,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_global_var_set(rt_ptr: u32, sym: u32, src: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(src as usize);
+        let global = JsValue::from_object(rt.global_obj);
+        to_status(
+            rt.set_property_sym(global, SymId(sym), val, false)
+                .map(|_| ()),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_global_get(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| match rt.get_global_binding(SymId(sym)) {
+        Ok(v) => {
+            rt.shadow.set(dst as usize, v);
+            0
+        }
+        Err(JsThrow) => 1,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_global_typeof(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let name = SymId(sym);
+        if let Some(&(_, val, _)) = rt.global_lex.iter().find(|(k, _, _)| *k == name) {
+            if val.is_empty() {
+                let s = rt.interner.get(name).to_owned();
+                rt.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
+                return 1;
+            }
+            let t = rt.typeof_str(val).to_owned();
+            let s = rt.alloc_string(t);
+            rt.shadow.set(dst as usize, s);
+            return 0;
+        }
+        let val = if rt.has_property_sym(rt.global_obj, name) {
+            match rt.get_property_sym(JsValue::from_object(rt.global_obj), name) {
+                Ok(v) => v,
+                Err(JsThrow) => return 1,
+            }
+        } else {
+            JsValue::UNDEFINED
+        };
+        let t = rt.typeof_str(val).to_owned();
+        let s = rt.alloc_string(t);
+        rt.shadow.set(dst as usize, s);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_global_set(rt_ptr: u32, sym: u32, src: u32, strict: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(src as usize);
+        to_status(rt.set_global_binding(SymId(sym), val, strict != 0))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Operators & Coercions
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_to_bool(rt_ptr: u32, src: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(src as usize);
+        i32::from(rt.to_boolean(val))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_to_number(rt_ptr: u32, src: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(src as usize);
+        match rt.to_number(val) {
+            Ok(n) => {
+                rt.shadow.set(dst as usize, JsValue::from_number(n));
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_concat_str(rt_ptr: u32, lhs: u32, rhs: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let a = rt.shadow.get(lhs as usize);
+        let b = rt.shadow.get(rhs as usize);
+        let Ok(sa) = rt.to_string_rust(a) else {
+            return 1;
+        };
+        let Ok(sb) = rt.to_string_rust(b) else {
+            return 1;
+        };
+        let mut out = String::with_capacity(sa.len() + sb.len());
+        out.push_str(&sa);
+        out.push_str(&sb);
+        let s = rt.alloc_string(out);
+        rt.shadow.set(dst as usize, s);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_unary(rt_ptr: u32, op: u32, src: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(src as usize);
+        let res: JsResult<JsValue> = match op {
+            UNOP_NEG => rt.to_number(val).map(|n| JsValue::from_number(-n)),
+            UNOP_POS => rt.to_number(val).map(JsValue::from_number),
+            UNOP_NOT => Ok(JsValue::from_bool(!rt.to_boolean(val))),
+            UNOP_BIT_NOT => rt.op_bit_not(val),
+            UNOP_TYPEOF => {
+                let s = rt.typeof_str(val).to_owned();
+                Ok(rt.alloc_string(s))
+            }
+            UNOP_VOID => Ok(JsValue::UNDEFINED),
+            _ => Ok(JsValue::UNDEFINED),
+        };
+        match res {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_binop(rt_ptr: u32, op: u32, lhs: u32, rhs: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let a = rt.shadow.get(lhs as usize);
+        let b = rt.shadow.get(rhs as usize);
+        let res: JsResult<JsValue> = match op {
+            BINOP_ADD => rt.op_add(a, b),
+            BINOP_SUB => rt.op_sub(a, b),
+            BINOP_MUL => rt.op_mul(a, b),
+            BINOP_DIV => rt.op_div(a, b),
+            BINOP_MOD => rt.op_mod(a, b),
+            BINOP_POW => rt.op_pow(a, b),
+            BINOP_EQ => rt.abstract_eq(a, b).map(JsValue::from_bool),
+            BINOP_NEQ => rt.abstract_eq(a, b).map(|v| JsValue::from_bool(!v)),
+            BINOP_STRICT_EQ => Ok(JsValue::from_bool(rt.strict_eq(a, b))),
+            BINOP_STRICT_NEQ => Ok(JsValue::from_bool(!rt.strict_eq(a, b))),
+            BINOP_LT => rt.op_lt(a, b).map(JsValue::from_bool),
+            BINOP_LE => rt.op_le(a, b).map(JsValue::from_bool),
+            BINOP_GT => rt.op_gt(a, b).map(JsValue::from_bool),
+            BINOP_GE => rt.op_ge(a, b).map(JsValue::from_bool),
+            BINOP_BIT_AND => rt.op_bit_and(a, b),
+            BINOP_BIT_OR => rt.op_bit_or(a, b),
+            BINOP_BIT_XOR => rt.op_bit_xor(a, b),
+            BINOP_SHL => rt.op_shl(a, b),
+            BINOP_SHR => rt.op_shr(a, b),
+            BINOP_USHR => rt.op_ushr(a, b),
+            BINOP_IN => rt.in_op(a, b).map(JsValue::from_bool),
+            BINOP_INSTANCEOF => rt.instanceof_op(a, b).map(JsValue::from_bool),
+            _ => Ok(JsValue::UNDEFINED),
+        };
+        match res {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Objects, Arrays, Properties, Classes, Iteration
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_new_object(rt_ptr: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.alloc_ordinary_object();
+        rt.shadow.set(dst as usize, obj);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_new_array(rt_ptr: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.alloc_array(Vec::new());
+        rt.shadow.set(dst as usize, arr);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_push(rt_ptr: u32, arr_slot: u32, val_slot: u32) {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        if let Some(r) = arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
+        {
+            elems.push(val);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        if let Some(r) = arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
+        {
+            elems.push(JsValue::UNDEFINED);
+        }
+    });
+}
+
+fn collect_iterable_values(rt: &mut Runtime, iter_val: JsValue) -> JsResult<Vec<JsValue>> {
+    if let Some(r) = iter_val.as_object_ref() {
+        match &rt.heap.get_object(r).kind {
+            ObjectKind::Array(elems) => return Ok(elems.clone()),
+            ObjectKind::Set(elems) => return Ok(elems.clone()),
+            ObjectKind::Map(entries) => {
+                let pairs = entries.clone();
+                let mut out = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    out.push(rt.alloc_array(vec![k, v]));
+                }
+                return Ok(out);
+            }
+            _ => {}
+        }
+        // Fallback: array-like with numeric `length` (e.g. `arguments`).
+        let len_val = rt.get_property_sym(iter_val, SYM_LENGTH)?;
+        if let Some(len_f) = len_val.as_number()
+            && len_f.is_finite()
+            && len_f >= 0.0
+        {
+            let len = (len_f as usize).min(1_000_000);
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = rt.get_property_val(iter_val, JsValue::from_number(i as f64))?;
+                out.push(v);
+            }
+            return Ok(out);
+        }
+    } else if let Some(sr) = iter_val.as_string_ref() {
+        let chars: Vec<String> = rt
+            .heap
+            .get_string(sr)
+            .chars()
+            .map(|c| c.to_string())
+            .collect();
+        let mut out = Vec::with_capacity(chars.len());
+        for ch in chars {
+            out.push(rt.alloc_string(ch));
+        }
+        return Ok(out);
+    }
+    rt.throw_type_error("Value is not iterable");
+    Err(JsThrow)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_spread(rt_ptr: u32, arr_slot: u32, iter_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        let iter_val = rt.shadow.get(iter_slot as usize);
+        let Ok(items) = collect_iterable_values(rt, iter_val) else {
+            return 1;
+        };
+        if let Some(r) = arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
+        {
+            elems.extend(items);
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_object_spread(rt_ptr: u32, dst_slot: u32, src_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let dst = rt.shadow.get(dst_slot as usize);
+        let src = rt.shadow.get(src_slot as usize);
+        if src.is_nullish() {
+            return 0;
+        }
+        let Some(dst_ref) = dst.as_object_ref() else {
+            return 0;
+        };
+        let Some(src_ref) = src.as_object_ref() else {
+            return 0;
+        };
+        let keys = rt.own_enumerable_keys(src_ref);
+        for key_str in keys {
+            let key = rt.interner.intern(&key_str);
+            let Ok(v) = rt.get_property_sym(src, key) else {
+                return 1;
+            };
+            rt.define_own_data_property(dst_ref, key, v, PropertyAttrs::DATA_DEFAULT);
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_define_accessor(
+    rt_ptr: u32,
+    obj_slot: u32,
+    key_slot: u32,
+    fn_slot: u32,
+    is_getter: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let key_val = rt.shadow.get(key_slot as usize);
+        let fn_val = rt.shadow.get(fn_slot as usize);
+        let Some(obj_ref) = obj.as_object_ref() else {
+            return 0;
+        };
+        let Ok(sym) = rt.to_property_key(key_val) else {
+            return 1;
+        };
+        // Preserve any paired getter/setter already defined on this object.
+        let (mut getter, mut setter) = (JsValue::UNDEFINED, JsValue::UNDEFINED);
+        let shape = rt.heap.get_object(obj_ref).shape;
+        if let Some(prop) = rt.shapes.lookup(shape, sym)
+            && let PropertySlot::Accessor {
+                getter: g,
+                setter: s,
+            } = rt.heap.get_object(obj_ref).slots[prop.slot as usize]
+        {
+            getter = g;
+            setter = s;
+        }
+        if is_getter != 0 {
+            getter = fn_val;
+        } else {
+            setter = fn_val;
+        }
+        rt.define_own_accessor_property(
+            obj_ref,
+            sym,
+            getter,
+            setter,
+            PropertyAttrs::accessor(true, true),
+        );
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_prop(rt_ptr: u32, obj_slot: u32, sym: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        match rt.get_property_sym(obj, SymId(sym)) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_prop(
+    rt_ptr: u32,
+    obj_slot: u32,
+    sym: u32,
+    val_slot: u32,
+    strict: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        to_status(
+            rt.set_property_sym(obj, SymId(sym), val, strict != 0)
+                .map(|_| ()),
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_elem(rt_ptr: u32, obj_slot: u32, key_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let key = rt.shadow.get(key_slot as usize);
+        match rt.get_property_val(obj, key) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_elem(
+    rt_ptr: u32,
+    obj_slot: u32,
+    key_slot: u32,
+    val_slot: u32,
+    strict: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let key = rt.shadow.get(key_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        to_status(rt.set_property_val(obj, key, val, strict != 0).map(|_| ()))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_delete_elem(
+    rt_ptr: u32,
+    obj_slot: u32,
+    key_slot: u32,
+    dst: u32,
+    strict: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let key = rt.shadow.get(key_slot as usize);
+        match rt.delete_property_val(obj, key, strict != 0) {
+            Ok(ok) => {
+                rt.shadow.set(dst as usize, JsValue::from_bool(ok));
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_setup_class(
+    rt_ptr: u32,
+    ctor_slot: u32,
+    super_slot: u32,
+    has_super: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let ctor = rt.shadow.get(ctor_slot as usize);
+        let Some(ctor_ref) = ctor.as_object_ref() else {
+            return 0;
+        };
+        if has_super != 0 {
+            let sup = rt.shadow.get(super_slot as usize);
+            if !sup.is_null() {
+                let Some(sup_ref) = sup.as_object_ref() else {
+                    rt.throw_type_error("Class extends value is not a constructor or null");
+                    return 1;
+                };
+                if !rt.heap.get_object(sup_ref).is_callable() {
+                    rt.throw_type_error("Class extends value is not a constructor or null");
+                    return 1;
+                }
+                let Ok(sup_proto_val) = rt.get_property_sym(sup, SYM_PROTOTYPE) else {
+                    return 1;
+                };
+                let sup_proto_ref = sup_proto_val.as_object_ref();
+                let Ok(ctor_proto_val) = rt.get_property_sym(ctor, SYM_PROTOTYPE) else {
+                    return 1;
+                };
+                if let Some(ctor_proto_ref) = ctor_proto_val.as_object_ref() {
+                    rt.heap.get_object_mut(ctor_proto_ref).proto = sup_proto_ref;
+                }
+                rt.heap.get_object_mut(ctor_ref).proto = Some(sup_ref);
+            } else {
+                let Ok(ctor_proto_val) = rt.get_property_sym(ctor, SYM_PROTOTYPE) else {
+                    return 1;
+                };
+                if let Some(ctor_proto_ref) = ctor_proto_val.as_object_ref() {
+                    rt.heap.get_object_mut(ctor_proto_ref).proto = None;
+                }
+            }
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_super_prop(
+    rt_ptr: u32,
+    super_ctor_slot: u32,
+    this_slot: u32,
+    key_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let sup_ctor = rt.shadow.get(super_ctor_slot as usize);
+        let _this_val = rt.shadow.get(this_slot as usize);
+        let key = rt.shadow.get(key_slot as usize);
+        let Ok(sup_proto) = rt.get_property_sym(sup_ctor, SYM_PROTOTYPE) else {
+            return 1;
+        };
+        match rt.get_property_val(sup_proto, key) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_for_in_keys(rt_ptr: u32, obj_slot: u32, dst_arr: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(obj_slot as usize);
+        let mut keys_out = Vec::new();
+        if let Some(obj_ref) = val.as_object_ref() {
+            let mut seen = Vec::new();
+            let mut cur = Some(obj_ref);
+            let mut hops = 0usize;
+            while let Some(r) = cur {
+                if hops > 512 {
+                    break;
+                }
+                hops += 1;
+                let own = rt.own_enumerable_keys(r);
+                for key_str in own {
+                    if !seen.contains(&key_str) {
+                        seen.push(key_str.clone());
+                        keys_out.push(rt.alloc_string(key_str));
+                    }
+                }
+                cur = rt.heap.get_object(r).proto;
+            }
+        }
+        let arr = rt.alloc_array(keys_out);
+        rt.shadow.set(dst_arr as usize, arr);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_to_iterable_array(rt_ptr: u32, val_slot: u32, dst_arr: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(val_slot as usize);
+        let Ok(items) = collect_iterable_values(rt, val) else {
+            return 1;
+        };
+        let arr = rt.alloc_array(items);
+        rt.shadow.set(dst_arr as usize, arr);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_len(rt_ptr: u32, arr_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        if let Some(r) = arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            return elems.len() as i32;
+        }
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_get_unchecked(rt_ptr: u32, arr_slot: u32, idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        let val = if let Some(r) = arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            elems
+                .get(idx as usize)
+                .copied()
+                .unwrap_or(JsValue::UNDEFINED)
+        } else {
+            JsValue::UNDEFINED
+        };
+        rt.shadow.set(dst as usize, val);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_array_rest(rt_ptr: u32, arr_slot: u32, start_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let arr = rt.shadow.get(arr_slot as usize);
+        let slice = if let Some(r) = arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            elems
+                .get(start_idx as usize..)
+                .map(<[JsValue]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let rest = rt.alloc_array(slice);
+        rt.shadow.set(dst as usize, rest);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_object_rest(
+    rt_ptr: u32,
+    src_slot: u32,
+    excluded_arr_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let src = rt.shadow.get(src_slot as usize);
+        let excl = rt.shadow.get(excluded_arr_slot as usize);
+        if src.is_nullish() {
+            rt.throw_type_error("Cannot destructure null or undefined");
+            return 1;
+        }
+        let mut excluded_syms = Vec::new();
+        if let Some(er) = excl.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(er).kind
+        {
+            let elems_copy = elems.clone();
+            for e in elems_copy {
+                if let Ok(sym) = rt.to_property_key(e) {
+                    excluded_syms.push(sym);
+                }
+            }
+        }
+        let out_obj = rt.alloc_ordinary_object();
+        let out_ref = out_obj.as_object_ref().unwrap();
+        rt.shadow.set(dst as usize, out_obj);
+        if let Some(src_ref) = src.as_object_ref() {
+            let keys = rt.own_enumerable_keys(src_ref);
+            for key_str in keys {
+                let k = rt.interner.intern(&key_str);
+                if excluded_syms.contains(&k) {
+                    continue;
+                }
+                let Ok(v) = rt.get_property_sym(src, k) else {
+                    return 1;
+                };
+                rt.define_own_data_property(out_ref, k, v, PropertyAttrs::DATA_DEFAULT);
+            }
+        }
+        0
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Calls, Constructors, Arguments, Exceptions
+// ---------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_call(
+    rt_ptr: u32,
+    callee_slot: u32,
+    this_slot: u32,
+    args_base: u32,
+    argc: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let this_arg = rt.shadow.get(this_slot as usize);
+        let mut args = Vec::with_capacity(argc as usize);
+        for i in 0..argc {
+            args.push(rt.shadow.get((args_base + i) as usize));
+        }
+        match rt.call_value(callee, this_arg, &args) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_call_spread(
+    rt_ptr: u32,
+    callee_slot: u32,
+    this_slot: u32,
+    args_arr_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let this_arg = rt.shadow.get(this_slot as usize);
+        let args_arr = rt.shadow.get(args_arr_slot as usize);
+        let args = if let Some(r) = args_arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            elems.clone()
+        } else {
+            Vec::new()
+        };
+        match rt.call_value(callee, this_arg, &args) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_construct(
+    rt_ptr: u32,
+    callee_slot: u32,
+    args_base: u32,
+    argc: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let mut args = Vec::with_capacity(argc as usize);
+        for i in 0..argc {
+            args.push(rt.shadow.get((args_base + i) as usize));
+        }
+        match rt.construct_value(callee, &args) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_construct_spread(
+    rt_ptr: u32,
+    callee_slot: u32,
+    args_arr_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let args_arr = rt.shadow.get(args_arr_slot as usize);
+        let args = if let Some(r) = args_arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            elems.clone()
+        } else {
+            Vec::new()
+        };
+        match rt.construct_value(callee, &args) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_args_rest(rt_ptr: u32, args_base: u32, argc: u32, start: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let mut elems = Vec::new();
+        for i in start..argc {
+            elems.push(rt.shadow.get((args_base + i) as usize));
+        }
+        let arr = rt.alloc_array(elems);
+        rt.shadow.set(dst as usize, arr);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_make_arguments(rt_ptr: u32, args_base: u32, argc: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.alloc_ordinary_object();
+        let obj_ref = obj.as_object_ref().unwrap();
+        rt.shadow.set(dst as usize, obj);
+        for i in 0..argc {
+            let val = rt.shadow.get((args_base + i) as usize);
+            let sym = rt.interner.intern(&i.to_string());
+            rt.define_own_data_property(obj_ref, sym, val, PropertyAttrs::DATA_DEFAULT);
+        }
+        rt.define_own_data_property(
+            obj_ref,
+            SYM_LENGTH,
+            JsValue::from_number(f64::from(argc)),
+            PropertyAttrs::METHOD_DEFAULT,
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_throw(rt_ptr: u32, val_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        rt.pending_exception = rt.shadow.get(val_slot as usize);
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_throw_tdz(rt_ptr: u32, sym: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let name = rt.interner.get(SymId(sym)).to_owned();
+        rt.throw_reference_error(&format!("Cannot access '{name}' before initialization"));
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_throw_const(rt_ptr: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        rt.throw_type_error("Assignment to constant variable");
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_take_exception(rt_ptr: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let exc = rt.pending_exception;
+        rt.pending_exception = JsValue::UNDEFINED;
+        rt.shadow.set(dst as usize, exc);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_restore_exception(rt_ptr: u32, src: u32) {
+    with_rt(rt_ptr, |rt| {
+        rt.pending_exception = rt.shadow.get(src as usize);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Guest IPC Entrypoint (`eval_ipc`)
+// ---------------------------------------------------------------------------
+
+/// Realm eval hook registered on `Runtime::eval_compiler` for `eval(...)` and `Function(...)`.
+pub fn runtime_eval_hook(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
+    eval_script_source(rt, src, force_strict)
+}
+
+/// Guest WASM entrypoint invoked by `sho` domains (`sho-cli` and integration tests).
+///
+/// Loops reading UTF-8 JavaScript source messages from `in_handle`, compiling
+/// each script directly to WebAssembly, loading it dynamically through
+/// `sho.ring_enter`, executing natively on `sho`'s x86-64-v3 backend, and
+/// replying with the formatted result or `"Error: ..."` on `out_handle`.
+#[unsafe(no_mangle)]
+pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
+    let mut rt = Box::new(Runtime::new());
+    rt.eval_compiler = Some(runtime_eval_hook);
+    let mut buf = vec![0u8; 4096];
+
+    loop {
+        let n = host_ipc_recv(in_handle, &mut buf);
+        if n < 0 {
+            // Peer closed input channel cleanly -> shutdown domain.
+            return 0;
+        }
+        let script = match std::str::from_utf8(&buf[..n as usize]) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = host_ipc_send(out_handle, b"Error: invalid UTF-8 script");
+                continue;
+            }
+        };
+
+        let reply = match eval_script_source(&mut rt, script, false) {
+            Ok(val) => rt.format_display(val),
+            Err(JsThrow) => {
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                format!("Error: {}", rt.format_display(exc))
+            }
+        };
+        let _ = host_ipc_send(out_handle, reply.as_bytes());
+    }
+}

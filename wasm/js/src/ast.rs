@@ -1,0 +1,316 @@
+//! Abstract syntax tree for the ES6+ JavaScript subset compiled directly to
+//! WebAssembly by `wasm/js`.
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub strict: bool,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VarKind {
+    Var,
+    Let,
+    Const,
+}
+
+#[derive(Clone, Debug)]
+pub struct VarDeclarator {
+    pub pat: Pattern,
+    pub init: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PropKey {
+    Ident(String),
+    Str(String),
+    Num(f64),
+    Computed(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Ident(String),
+    Array {
+        elems: Vec<Option<Pattern>>,
+        rest: Option<Box<Pattern>>,
+    },
+    Object {
+        props: Vec<(PropKey, Pattern)>,
+        rest: Option<Box<Pattern>>,
+    },
+    Default {
+        pat: Box<Pattern>,
+        default: Box<Expr>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum ForInit {
+    Var(VarKind, Vec<VarDeclarator>),
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum ForEachLeft {
+    Var(VarKind, Pattern),
+    Target(AssignTarget),
+}
+
+#[derive(Clone, Debug)]
+pub struct SwitchCase {
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FuncNode {
+    pub name: Option<String>,
+    pub params: Vec<Pattern>,
+    pub rest: Option<Box<Pattern>>,
+    pub body: Vec<Stmt>,
+    pub is_arrow: bool,
+    pub is_strict: bool,
+    pub is_method: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassElemKind {
+    Method,
+    Getter,
+    Setter,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassElem {
+    pub key: PropKey,
+    pub func: FuncNode,
+    pub kind: ClassElemKind,
+    pub is_static: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassNode {
+    pub name: Option<String>,
+    pub super_class: Option<Box<Expr>>,
+    pub constructor: Option<FuncNode>,
+    pub elems: Vec<ClassElem>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Empty,
+    Expr(Expr),
+    Block(Vec<Stmt>),
+    VarDecl {
+        kind: VarKind,
+        decls: Vec<VarDeclarator>,
+    },
+    If {
+        test: Expr,
+        cons: Box<Stmt>,
+        alt: Option<Box<Stmt>>,
+    },
+    While {
+        test: Expr,
+        body: Box<Stmt>,
+    },
+    DoWhile {
+        body: Box<Stmt>,
+        test: Expr,
+    },
+    For {
+        init: Option<Box<ForInit>>,
+        test: Option<Box<Expr>>,
+        update: Option<Box<Expr>>,
+        body: Box<Stmt>,
+    },
+    ForIn {
+        left: ForEachLeft,
+        right: Expr,
+        body: Box<Stmt>,
+    },
+    ForOf {
+        left: ForEachLeft,
+        right: Expr,
+        body: Box<Stmt>,
+    },
+    Switch {
+        disc: Expr,
+        cases: Vec<SwitchCase>,
+    },
+    Labeled {
+        label: String,
+        body: Box<Stmt>,
+    },
+    Break(Option<String>),
+    Continue(Option<String>),
+    Return(Option<Expr>),
+    Throw(Expr),
+    Try {
+        body: Vec<Stmt>,
+        catch: Option<(Option<Pattern>, Vec<Stmt>)>,
+        finally: Option<Vec<Stmt>>,
+    },
+    FuncDecl(FuncNode),
+    ClassDecl(ClassNode),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Pos,
+    Not,
+    BitNot,
+    Typeof,
+    Void,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateOp {
+    Inc,
+    Dec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Eq,
+    Neq,
+    StrictEq,
+    StrictNeq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    In,
+    Instanceof,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicOp {
+    And,
+    Or,
+    Nullish,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    And,
+    Or,
+    Nullish,
+}
+
+#[derive(Clone, Debug)]
+pub enum MemberProp {
+    Named(String),
+    Computed(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum AssignTarget {
+    Ident(String),
+    Member { obj: Box<Expr>, prop: MemberProp },
+    Pattern(Pattern),
+}
+
+#[derive(Clone, Debug)]
+pub enum ArrayElem {
+    Expr(Expr),
+    Spread(Expr),
+    Hole,
+}
+
+#[derive(Clone, Debug)]
+pub enum ObjProp {
+    Prop(PropKey, Expr),
+    Method(PropKey, FuncNode),
+    Getter(PropKey, FuncNode),
+    Setter(PropKey, FuncNode),
+    Spread(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum CallArg {
+    Expr(Expr),
+    Spread(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(String),
+    This,
+    Ident(String),
+    Array(Vec<ArrayElem>),
+    Object(Vec<ObjProp>),
+    Template {
+        quasis: Vec<String>,
+        exprs: Vec<Expr>,
+    },
+    Function(FuncNode),
+    Arrow(FuncNode),
+    Class(ClassNode),
+    Unary(UnaryOp, Box<Expr>),
+    Update {
+        op: UpdateOp,
+        prefix: bool,
+        target: AssignTarget,
+    },
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Logical(LogicOp, Box<Expr>, Box<Expr>),
+    Assign {
+        op: AssignOp,
+        left: AssignTarget,
+        right: Box<Expr>,
+    },
+    Conditional {
+        test: Box<Expr>,
+        cons: Box<Expr>,
+        alt: Box<Expr>,
+    },
+    Sequence(Vec<Expr>),
+    Member {
+        obj: Box<Expr>,
+        prop: MemberProp,
+        optional: bool,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+        optional: bool,
+    },
+    New {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+    },
+    SuperCall(Vec<CallArg>),
+    SuperMember(MemberProp),
+}

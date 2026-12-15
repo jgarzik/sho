@@ -28,10 +28,14 @@ fn main() {
         .expect("canonicalize wasm/js directory");
     let wasm_manifest = wasm_js_dir.join("Cargo.toml");
     let wasm_lock = wasm_js_dir.join("Cargo.lock");
+    let wasm_cargo_config = wasm_js_dir.join(".cargo/config.toml");
 
     println!("cargo:rerun-if-changed={}", wasm_manifest.display());
     if wasm_lock.exists() {
         println!("cargo:rerun-if-changed={}", wasm_lock.display());
+    }
+    if wasm_cargo_config.exists() {
+        println!("cargo:rerun-if-changed={}", wasm_cargo_config.display());
     }
     emit_rerun_for_dir(&wasm_js_dir.join("src"));
 
@@ -41,18 +45,19 @@ fn main() {
     let wasm_target_dir = out_dir.join("wasm_js_target");
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut cmd = Command::new(&cargo);
-    cmd.args([
-        "build",
-        "--manifest-path",
-        wasm_manifest.to_str().expect("UTF-8 manifest path"),
-        "--target",
-        "wasm32-unknown-unknown",
-        "--release",
-        "--locked",
-    ])
-    .env("CARGO_TARGET_DIR", &wasm_target_dir)
-    .env_remove("RUSTFLAGS")
-    .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    cmd.current_dir(&wasm_js_dir)
+        .args([
+            "build",
+            "--manifest-path",
+            wasm_manifest.to_str().expect("UTF-8 manifest path"),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--locked",
+        ])
+        .env("CARGO_TARGET_DIR", &wasm_target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
 
     let status = cmd
         .status()
