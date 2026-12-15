@@ -409,23 +409,31 @@ impl<'a> FuncCompiler<'a> {
     fn compile_function(&mut self, entry: Label, body: &[Instr]) -> Result<(), CompileError> {
         self.asm.bind(entry);
 
-        // Fixed 16-byte-aligned stack frame. Probe every 4 KiB page on large
-        // frames so no guest function can step past the fiber stack guard slab.
+        // Fixed 16-byte-aligned stack frame with explicit stack-limit check.
+        // Comparing `rsp` against `vmctx.stack_limit + frame_bytes` before
+        // adjusting `rsp` prevents both skipping over the `PROT_NONE` guard slab
+        // on large frames and overflowing into the guard inside Rust host calls.
         self.asm.push(Reg::Rbp);
         self.asm.mov_rr64(Reg::Rbp, Reg::Rsp);
         let total_slots = self.layout.num_locals() + self.layout.max_stack();
-        let frame_bytes = ((total_slots * 8) + 15) & !15;
-        if frame_bytes >= 4096 {
-            let mut rem = frame_bytes;
-            while rem >= 4096 {
-                self.asm.sub_ri64(Reg::Rsp, 4096);
-                self.asm.load64(Reg::R10, Reg::Rsp, 0);
-                rem -= 4096;
-            }
-            if rem > 0 {
-                self.asm.sub_ri64(Reg::Rsp, rem as i32);
-            }
-        } else if frame_bytes > 0 {
+        let frame_bytes = total_slots
+            .checked_mul(8)
+            .and_then(|b| b.checked_add(15))
+            .map(|b| b & !15)
+            .ok_or(CompileError::LimitExceeded("stack frame size"))?;
+        if frame_bytes > 64 * 1024 * 1024 {
+            return Err(CompileError::LimitExceeded("stack frame size"));
+        }
+
+        let stack_overflow_lbl = self.asm.label();
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, stack_limit) as i32);
+        if frame_bytes > 0 {
+            self.asm.add_ri64(Reg::R10, frame_bytes as i32);
+        }
+        self.asm.cmp_rr64(Reg::Rsp, Reg::R10);
+        self.asm.jcc(Cc::B, stack_overflow_lbl);
+        if frame_bytes > 0 {
             self.asm.sub_ri64(Reg::Rsp, frame_bytes as i32);
         }
 
@@ -521,6 +529,10 @@ impl<'a> FuncCompiler<'a> {
         self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
         self.asm.pop(Reg::Rbp);
         self.asm.ret();
+
+        // Cold stack-overflow trap path (`rsp` is 16-byte aligned and above host headroom).
+        self.asm.bind(stack_overflow_lbl);
+        self.emit_trap(TrapCode::CallStackExhausted);
         Ok(())
     }
 

@@ -237,7 +237,7 @@ pub struct Kernel {
 impl Kernel {
     /// Starts a kernel with `num_workers` per-core SMP worker threads.
     pub fn new(num_workers: usize) -> Self {
-        install_signal_handler();
+        install_signal_handler().expect("install SIGSEGV trap handler");
         let count = num_workers.max(1);
         let workers = (0..count)
             .map(|_| WorkerQueue {
@@ -294,7 +294,7 @@ impl Kernel {
         let mut instance = Instance::instantiate(spec.module, &imports, spec.config)?;
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
         let (guard_start, guard_end) = stack.guard_range();
-        instance.set_stack_guard(guard_start, guard_end);
+        instance.set_stack_guard(guard_start, guard_end, stack.host_stack_limit());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
 
         let mut exec = Box::new(DomainExec {
@@ -341,7 +341,7 @@ impl Drop for Kernel {
 }
 
 fn worker_loop(worker_id: usize, shared: Arc<KernelShared>) {
-    ensure_thread_alt_stack();
+    ensure_thread_alt_stack().expect("install worker alternate signal stack");
     loop {
         let Some(slot) = shared.pop_or_steal(worker_id) else {
             if shared.shutdown.load(Ordering::SeqCst) {
@@ -900,5 +900,61 @@ mod tests {
 
         assert_eq!(h_rec.join().result, Err(Trap::CallStackExhausted));
         assert_eq!(h_ok.join().result, Ok(vec![Val::I32(99)]));
+    }
+
+    #[test]
+    fn recursive_sho_log_stack_overflow_never_deadlocks_kernel() {
+        // Reproduces Review 1 #1: guest calls sho.log(0, 3000) recursively across
+        // varied frame sizes; prologue stack_limit check must trap in JIT code
+        // before entering Rust so no mutex guard or allocator lock is ever skipped.
+        let kernel = Kernel::new(1);
+        for num_locals in [0usize, 1, 5, 17, 63, 255] {
+            let mut m = Module::default();
+            m.types.push(FuncType {
+                params: vec![ValType::I32, ValType::I32],
+                results: vec![ValType::I32],
+            });
+            m.types.push(FuncType {
+                params: vec![],
+                results: vec![],
+            });
+            m.imports.push(Import {
+                module: "sho".to_owned(),
+                name: "log".to_owned(),
+                desc: ImportDesc::Func(0),
+            });
+            m.memories.push(MemType {
+                limits: Limits {
+                    min: 1,
+                    max: Some(1),
+                },
+            });
+            m.functions.push(1);
+            m.exports.push(Export {
+                name: "run".to_owned(),
+                kind: ExportKind::Func,
+                index: 1,
+            });
+            m.codes.push(FuncBody {
+                locals: vec![ValType::I64; num_locals],
+                body: vec![
+                    Instr::I32Const(0),
+                    Instr::I32Const(3000),
+                    Instr::Call(0),
+                    Instr::Drop,
+                    Instr::Call(1),
+                    Instr::End,
+                ],
+            });
+            let mut spec = DomainSpec::new(compile(m), "run");
+            spec.caps.set_allow_log(true);
+            spec.stack_bytes = 64 * 1024;
+            let outcome = kernel.spawn(spec).unwrap().join();
+            assert_eq!(
+                outcome.result,
+                Err(Trap::CallStackExhausted),
+                "expected clean CallStackExhausted for num_locals={num_locals}"
+            );
+        }
     }
 }

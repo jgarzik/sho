@@ -14,10 +14,11 @@ use crate::binary::{
     PAGE_SIZE, RefType, ValType,
 };
 use crate::compile::CompiledModule;
+use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::memory::{LinearMemory, MemoryError};
 use crate::trap::{
-    Trap, TrapCode, TrapFrame, enter_jit_fn, install_signal_handler, raise_trap,
-    swap_active_trap_frame,
+    Trap, TrapCode, TrapFrame, ensure_thread_alt_stack, enter_jit_fn, install_signal_handler,
+    raise_trap, swap_active_trap_frame,
 };
 
 /// Sentinel value representing a null `funcref` or `externref` in 64-bit slots.
@@ -295,6 +296,8 @@ pub struct InstanceConfig {
     pub max_memories: usize,
     /// Hard cap on total elements across all tables in an instance (default: 65,536).
     pub max_table_elements: u32,
+    /// Usable guest stack size for direct `Instance::call` execution (default: 256 KiB).
+    pub stack_bytes: usize,
     /// Total execution fuel budget (`u64::MAX` for unlimited).
     pub fuel_budget: u64,
     /// Fuel per preemption slice.
@@ -307,6 +310,7 @@ impl Default for InstanceConfig {
             max_memory_pages: 1024,
             max_memories: DEFAULT_MAX_MEMORIES,
             max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
+            stack_bytes: DEFAULT_FIBER_STACK_BYTES,
             fuel_budget: u64::MAX,
             fuel_slice: DEFAULT_FUEL_SLICE,
         }
@@ -343,6 +347,7 @@ pub(crate) struct VmCtx {
     pub yield_user_data: *mut u8,
     pub instance: *mut Instance,
     pub trap_frame: *mut TrapFrame,
+    pub stack_limit: u64,
 }
 
 /// Live WebAssembly module instance with isolated memory, globals, and tables.
@@ -365,6 +370,9 @@ pub struct Instance {
     max_memory_pages: u32,
     total_table_elements: u32,
     max_table_elements: u32,
+    owned_stack: Option<FiberStack>,
+    on_external_fiber: bool,
+    stack_bytes: usize,
 }
 
 // SAFETY: An `Instance` owns all its linear memories, globals, tables, and
@@ -378,7 +386,7 @@ impl Instance {
         imports: &Imports,
         config: InstanceConfig,
     ) -> Result<Box<Self>, LinkError> {
-        install_signal_handler();
+        install_signal_handler().map_err(LinkError::Memory)?;
 
         let vm = compiled.validated();
         let module = vm.module();
@@ -561,6 +569,7 @@ impl Instance {
             yield_user_data: ptr::null_mut(),
             instance: ptr::null_mut(),
             trap_frame: ptr::null_mut(),
+            stack_limit: 0,
         });
 
         let mut instance = Box::new(Self {
@@ -582,6 +591,9 @@ impl Instance {
             max_memory_pages: config.max_memory_pages,
             total_table_elements,
             max_table_elements: config.max_table_elements,
+            owned_stack: None,
+            on_external_fiber: false,
+            stack_bytes: config.stack_bytes,
         });
         instance.sync_ctx_pointers();
 
@@ -604,12 +616,16 @@ impl Instance {
         self.ctx.call_rets = self.call_rets.as_mut_ptr();
         self.ctx.instance = self_ptr;
         self.ctx.trap_frame = &raw mut *self.trap_frame;
+        self.trap_frame.mem_views = self.memory_views.as_ptr();
+        self.trap_frame.mem_count = self.memory_views.len();
     }
 
-    /// Configures stack-guard bounds on this instance's [`TrapFrame`] (used by fiber runner).
-    pub(crate) fn set_stack_guard(&mut self, start: u64, end: u64) {
+    /// Configures stack-guard bounds and host-headroom limit on this instance (used by fiber runner).
+    pub(crate) fn set_stack_guard(&mut self, start: u64, end: u64, stack_limit: u64) {
         self.trap_frame.stack_guard_start = start;
         self.trap_frame.stack_guard_end = end;
+        self.ctx.stack_limit = stack_limit;
+        self.on_external_fiber = true;
     }
 
     /// Installs a fuel-slice preemption hook and opaque user data pointer (used by scheduler).
@@ -701,6 +717,7 @@ impl Instance {
         func_idx: u32,
         args: &[Val],
     ) -> Result<Vec<Val>, Trap> {
+        ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
         self.sync_ctx_pointers();
         self.last_host_error = None;
         for (i, v) in args.iter().enumerate() {
@@ -715,13 +732,46 @@ impl Instance {
         let trap_frame_ptr = &raw mut *self.trap_frame;
         let vmctx_ptr = (&raw mut *self.ctx).cast::<u8>();
 
-        let prev_frame = swap_active_trap_frame(trap_frame_ptr);
-        // SAFETY: `trap_frame_ptr`, `vmctx_ptr`, and `func_ptr` remain live for the duration of
-        // the JIT invocation; `SIGSEGV` handler and `raise_trap` unwind cleanly into `enter_jit`.
-        let code = unsafe {
-            (enter_jit_fn())(trap_frame_ptr, vmctx_ptr, func_ptr, mem0_base, initial_fuel)
+        let code = if self.on_external_fiber {
+            let prev_frame = swap_active_trap_frame(trap_frame_ptr);
+            // SAFETY: Already executing on the kernel's guarded `FiberStack`.
+            let code = unsafe {
+                (enter_jit_fn())(trap_frame_ptr, vmctx_ptr, func_ptr, mem0_base, initial_fuel)
+            };
+            swap_active_trap_frame(prev_frame);
+            code
+        } else {
+            if self.owned_stack.is_none() {
+                let stack = FiberStack::new(self.stack_bytes)
+                    .map_err(|e| Trap::HostError(e.to_string()))?;
+                self.owned_stack = Some(stack);
+            }
+            let stack = self.owned_stack.as_mut().expect("allocated above");
+            let (guard_start, guard_end) = stack.guard_range();
+            let stack_limit = stack.host_stack_limit();
+            self.trap_frame.stack_guard_start = guard_start;
+            self.trap_frame.stack_guard_end = guard_end;
+            self.ctx.stack_limit = stack_limit;
+
+            let mut call_state = DirectCallArgs {
+                caller_rsp: 0,
+                trap_frame: trap_frame_ptr,
+                vmctx: vmctx_ptr,
+                func_ptr,
+                mem0_base,
+                initial_fuel,
+                code: 0,
+            };
+            let fiber_rsp =
+                stack.init_frame(direct_call_fiber_entry, (&raw mut call_state).cast::<u8>());
+
+            let prev_frame = swap_active_trap_frame(trap_frame_ptr);
+            // SAFETY: Switches onto `self.owned_stack` for the duration of the guest call
+            // and returns cleanly to `call_state.caller_rsp` after normal exit or trap.
+            unsafe { fiber_switch(&raw mut call_state.caller_rsp, fiber_rsp) };
+            swap_active_trap_frame(prev_frame);
+            call_state.code
         };
-        swap_active_trap_frame(prev_frame);
 
         if code != 0 {
             let err = self.last_host_error.take();
@@ -735,6 +785,34 @@ impl Instance {
         }
         Ok(results)
     }
+}
+
+struct DirectCallArgs {
+    caller_rsp: usize,
+    trap_frame: *mut TrapFrame,
+    vmctx: *mut u8,
+    func_ptr: *const u8,
+    mem0_base: *mut u8,
+    initial_fuel: u64,
+    code: u64,
+}
+
+extern "C" fn direct_call_fiber_entry(arg: *mut u8) -> ! {
+    // SAFETY: `arg` points to `DirectCallArgs` pinned on the caller's stack while suspended.
+    let state = unsafe { &mut *arg.cast::<DirectCallArgs>() };
+    state.code = unsafe {
+        (enter_jit_fn())(
+            state.trap_frame,
+            state.vmctx,
+            state.func_ptr,
+            state.mem0_base,
+            state.initial_fuel,
+        )
+    };
+    let mut discard_rsp: usize = 0;
+    // SAFETY: Returns directly to caller's suspended stack; zero Rust Drop locals live here.
+    unsafe { fiber_switch(&raw mut discard_rsp, state.caller_rsp) };
+    unreachable!("direct call fiber resumed");
 }
 
 /// Validates a host-supplied [`Val`] against `expected` type and instance bounds.
@@ -1951,6 +2029,125 @@ mod tests {
         assert_eq!(
             tinst.call("get0", &[Val::I32(2)]),
             Ok(vec![Val::ExternRef(Some(102))])
+        );
+    }
+
+    #[test]
+    fn direct_call_recursion_host_headroom_huge_frame_and_moved_thread() {
+        // 1. Plain infinite recursion with NO memory traps CallStackExhausted (not MemoryOutOfBounds).
+        let mut rec = Module::default();
+        rec.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        rec.functions.push(0);
+        rec.exports.push(Export {
+            name: "rec".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        rec.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Call(0),
+                Instr::I32Const(1),
+                Instr::I32Add,
+                Instr::End,
+            ],
+        });
+        let rec_compiled = compile(rec);
+        let mut inst = Instance::instantiate(
+            Arc::clone(&rec_compiled),
+            &Imports::new(),
+            InstanceConfig {
+                stack_bytes: 64 * 1024,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inst.call("rec", &[]),
+            Err(LinkError::Trap(Trap::CallStackExhausted))
+        );
+
+        // 2. Moving a Send Instance to a brand-new OS thread initializes alt stack and traps cleanly.
+        let moved_res = std::thread::spawn(move || inst.call("rec", &[]))
+            .join()
+            .expect("thread did not panic or die");
+        assert_eq!(moved_res, Err(LinkError::Trap(Trap::CallStackExhausted)));
+
+        // 3. Recursion calling a host import with a 16 KiB Rust stack buffer across varied frame sizes.
+        for num_locals in [0usize, 1, 7, 31, 127, 511] {
+            let mut m = Module::default();
+            m.types.push(FuncType {
+                params: vec![],
+                results: vec![],
+            });
+            m.imports.push(Import {
+                module: "host".to_owned(),
+                name: "big_frame".to_owned(),
+                desc: ImportDesc::Func(0),
+            });
+            m.functions.push(0);
+            m.exports.push(Export {
+                name: "go".to_owned(),
+                kind: ExportKind::Func,
+                index: 1,
+            });
+            m.codes.push(FuncBody {
+                locals: vec![ValType::I64; num_locals],
+                body: vec![Instr::Call(0), Instr::Call(1), Instr::End],
+            });
+            let mut imports = Imports::new();
+            imports.add_func("host", "big_frame", vec![], vec![], |_, _| {
+                let buf = std::hint::black_box([0x5au8; 16 * 1024]);
+                let _ = std::hint::black_box(buf[16 * 1024 - 1]);
+                Ok(vec![])
+            });
+            let mut inst = Instance::instantiate(
+                compile(m),
+                &imports,
+                InstanceConfig {
+                    stack_bytes: 64 * 1024,
+                    ..InstanceConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                inst.call("go", &[]),
+                Err(LinkError::Trap(Trap::CallStackExhausted)),
+                "failed for num_locals={num_locals}"
+            );
+        }
+
+        // 4. Single giant frame (50,000 locals = 400 KiB > 64 KiB stack) traps without skipping guard.
+        let mut huge = Module::default();
+        huge.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        huge.functions.push(0);
+        huge.exports.push(Export {
+            name: "huge".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        huge.codes.push(FuncBody {
+            locals: vec![ValType::I64; 50_000],
+            body: vec![Instr::End],
+        });
+        let mut hinst = Instance::instantiate(
+            compile(huge),
+            &Imports::new(),
+            InstanceConfig {
+                stack_bytes: 64 * 1024,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hinst.call("huge", &[]),
+            Err(LinkError::Trap(Trap::CallStackExhausted))
         );
     }
 }

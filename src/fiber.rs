@@ -12,8 +12,12 @@ use std::sync::OnceLock;
 use crate::memory::{CodeArena, MemoryError};
 use crate::x64::{Asm, Reg};
 
-/// Default usable stack size per domain fiber (256 KiB).
+/// Default usable guest stack size per domain fiber (256 KiB).
 pub const DEFAULT_FIBER_STACK_BYTES: usize = 256 * 1024;
+
+/// Guaranteed native stack headroom above the `PROT_NONE` guard page for
+/// Rust runtime helpers and host import callbacks (64 KiB).
+pub const HOST_STACK_HEADROOM_BYTES: usize = 64 * 1024;
 
 /// `PROT_NONE` guard slab below every fiber stack (64 KiB, zero physical RAM).
 const STACK_GUARD_BYTES: usize = 64 * 1024;
@@ -23,6 +27,7 @@ pub struct FiberStack {
     base: NonNull<u8>,
     total_len: usize,
     guard_len: usize,
+    headroom_len: usize,
 }
 
 // SAFETY: A `FiberStack` is exclusively owned by its domain and only active on
@@ -30,12 +35,17 @@ pub struct FiberStack {
 unsafe impl Send for FiberStack {}
 
 impl FiberStack {
-    /// Allocates a fiber stack with `usable_bytes` of RW stack above a `PROT_NONE` guard slab.
+    /// Allocates a fiber stack with `usable_bytes` of guest stack plus
+    /// [`HOST_STACK_HEADROOM_BYTES`] of native headroom above a `PROT_NONE` guard slab.
     pub fn new(usable_bytes: usize) -> Result<Self, MemoryError> {
         let page = crate::host_page_size();
         let guard_len = (STACK_GUARD_BYTES.max(page) + page - 1) & !(page - 1);
+        let headroom_len = (HOST_STACK_HEADROOM_BYTES.max(page) + page - 1) & !(page - 1);
         let aligned_usable = (usable_bytes.max(page) + page - 1) & !(page - 1);
-        let total_len = guard_len + aligned_usable;
+        let total_len = guard_len
+            .checked_add(headroom_len)
+            .and_then(|n| n.checked_add(aligned_usable))
+            .ok_or(MemoryError::LimitExceeded)?;
 
         // SAFETY: Anonymous private RW stack allocation.
         let raw = unsafe {
@@ -75,6 +85,7 @@ impl FiberStack {
             base,
             total_len,
             guard_len,
+            headroom_len,
         })
     }
 
@@ -83,6 +94,13 @@ impl FiberStack {
     pub fn guard_range(&self) -> (u64, u64) {
         let start = self.base.as_ptr() as u64;
         (start, start + self.guard_len as u64)
+    }
+
+    /// Returns the minimum `rsp` allowed for guest JIT frames, preserving
+    /// [`HOST_STACK_HEADROOM_BYTES`] above the `PROT_NONE` guard page for host helpers.
+    #[inline]
+    pub fn host_stack_limit(&self) -> u64 {
+        self.base.as_ptr() as u64 + (self.guard_len + self.headroom_len) as u64
     }
 
     /// Returns the 16-byte-aligned top address of the usable stack.
