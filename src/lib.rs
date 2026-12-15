@@ -40,8 +40,9 @@ pub use kernel::{
     RING_ENOENT, RING_EPERM, RING_OK, RingError, Sqe,
 };
 pub use runtime::{
-    GuestMemoryError, HostCallback, HostCaller, HostError, Imports, Instance, InstanceConfig,
-    LinkError, RawVal, Val,
+    ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller, HostError,
+    Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal, Store,
+    TableHandle, Val,
 };
 pub use trap::Trap;
 

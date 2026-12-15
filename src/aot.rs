@@ -18,7 +18,9 @@ use crate::binary::{
     ValType, decode_module_with_config,
 };
 use crate::compile::{CompileConfig, CompileError, compile_to_pic};
-use crate::runtime::{MemoryView, RawVal, RuntimeHelpers, VmCtx, eval_const_expr};
+use crate::runtime::{
+    MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx, eval_const_expr,
+};
 use crate::validate::validate_module_with_config;
 
 /// Compile-time ABI fingerprint verified when constructing a [`crate::compile::CompiledModule`]
@@ -33,19 +35,29 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 3); // format version
+    h = fnv_mix(h, 4); // format version
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
+    h = fnv_mix(h, size_of::<ResolvedFunc>() as u64);
+    h = fnv_mix(h, offset_of!(ResolvedFunc, entry_ptr) as u64);
+    h = fnv_mix(h, offset_of!(ResolvedFunc, vmctx) as u64);
+    h = fnv_mix(h, offset_of!(ResolvedFunc, mem0_base) as u64);
+    h = fnv_mix(h, offset_of!(ResolvedFunc, func_addr) as u64);
+    h = fnv_mix(h, size_of::<StoreRuntime>() as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, call_args) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, call_rets) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, fuel_remaining) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, stack_limit) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, indirect_target) as u64);
     h = fnv_mix(h, size_of::<VmCtx>() as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, store_rt) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, helpers) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, memories) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, globals) as u64);
-    h = fnv_mix(h, offset_of!(VmCtx, func_ptrs) as u64);
-    h = fnv_mix(h, offset_of!(VmCtx, call_args) as u64);
-    h = fnv_mix(h, offset_of!(VmCtx, call_rets) as u64);
-    h = fnv_mix(h, offset_of!(VmCtx, helpers) as u64);
-    h = fnv_mix(h, offset_of!(VmCtx, fuel_remaining) as u64);
-    h = fnv_mix(h, offset_of!(VmCtx, stack_limit) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, func_addrs) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, import_targets) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, mem0_base) as u64);
     h = fnv_mix(h, size_of::<RuntimeHelpers>() as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, trap) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, fuel_check) as u64);
@@ -338,9 +350,10 @@ pub fn emit_builtin_from_bytes_with_config(
     }
 
     // Constant-fold all global initializers at compile time!
+    let identity_funcs: Vec<u32> = (0..validated.func_types().len() as u32).collect();
     let mut folded_globals: Vec<RawVal> = Vec::with_capacity(module.globals.len());
     for g in &module.globals {
-        let init = eval_const_expr(&g.init, &folded_globals);
+        let init = eval_const_expr(&g.init, &folded_globals, &identity_funcs);
         folded_globals.push(init);
     }
 
@@ -349,7 +362,7 @@ pub fn emit_builtin_from_bytes_with_config(
         .tables
         .iter()
         .map(|td| match &td.init {
-            Some(expr) => eval_const_expr(expr, &[]),
+            Some(expr) => eval_const_expr(expr, &[], &identity_funcs),
             None => RawVal::NULL_REF,
         })
         .collect();
@@ -370,12 +383,12 @@ pub fn emit_builtin_from_bytes_with_config(
             ElemItems::FuncIndices(idxs) => idxs.iter().map(|&i| RawVal(u64::from(i))).collect(),
             ElemItems::Exprs(exprs) => exprs
                 .iter()
-                .map(|e| eval_const_expr(e, &folded_globals))
+                .map(|e| eval_const_expr(e, &folded_globals, &identity_funcs))
                 .collect(),
         };
         match &seg.mode {
             ElemMode::Active { table_idx, offset } => {
-                let off = eval_const_expr(offset, &folded_globals).as_u64() as u32;
+                let off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64() as u32;
                 active_elems.push((*table_idx, off, values));
                 passive_elems.push(None);
             }
@@ -394,7 +407,7 @@ pub fn emit_builtin_from_bytes_with_config(
         data_blob.extend_from_slice(&seg.data);
         match &seg.mode {
             DataMode::Active { mem_idx, offset } => {
-                let off = eval_const_expr(offset, &folded_globals).as_u64() as u32;
+                let off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64() as u32;
                 active_data.push((*mem_idx, off, start, len));
                 passive_data.push(None);
             }

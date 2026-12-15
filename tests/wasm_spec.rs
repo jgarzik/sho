@@ -12,10 +12,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use sho::{
-    CompileConfig, CompileError, DecodeConfig, DecodeError, Engine, Imports, Instance,
-    InstanceConfig, LinkError, Trap, Val, ValType,
+    CompileConfig, CompileError, DecodeConfig, DecodeError, Engine, GlobalType, Imports,
+    InstanceConfig, InstanceId, Limits, LinkError, MemType, Module, RefType, Store, TableType,
+    Trap, Val, ValType,
 };
 use wast::core::{AbstractHeapType, HeapType, NanPattern, WastArgCore, WastRetCore};
 use wast::lexer::Lexer;
@@ -23,8 +25,7 @@ use wast::parser::{self, ParseBuffer};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet};
 
 /// Files that exclusively test deferred Core 3.0 proposals (WasmGC / typed
-/// function references), cross-module non-function imports (imported memories,
-/// tables, or globals), or pure WAT text-lexer grammar rules.
+/// function references / exception handling) or pure WAT text-lexer grammar rules.
 const SKIP_WHOLE_FILES: &[&str] = &[
     // Deferred Core 3.0 WasmGC / typed-function-reference proposal files.
     "br_on_non_null.wast",
@@ -37,20 +38,8 @@ const SKIP_WHOLE_FILES: &[&str] = &[
     "type-canon.wast",
     "type-equivalence.wast",
     "type-rec.wast",
-    // Tests importing memories/tables/globals across modules (`UnsupportedImportKind`).
-    "imports.wast",
-    "linking.wast",
+    // Uses Core 3.0 `tag` + `try_table` (enabled in Exception Handling phase).
     "instance.wast",
-    "multi-memory/imports0.wast",
-    "multi-memory/imports1.wast",
-    "multi-memory/imports2.wast",
-    "multi-memory/imports3.wast",
-    "multi-memory/imports4.wast",
-    "multi-memory/linking0.wast",
-    "multi-memory/linking1.wast",
-    "multi-memory/linking2.wast",
-    "multi-memory/linking3.wast",
-    "multi-memory/memory_size_import.wast",
     // Pure WAT text-format syntax tests (comments/tokens/annotations/obsolete WAT keywords).
     "annotations.wast",
     "comments.wast",
@@ -71,51 +60,87 @@ fn is_deferred_core3_feature(err: &CompileError) -> bool {
     )
 }
 
-fn make_spectest_imports() -> Imports {
+fn make_spectest_imports(store: &mut Store) -> Imports {
     let mut imports = Imports::new();
-    imports.add_func("spectest", "print", vec![], vec![], |_, _, _| Ok(()));
-    imports.add_func(
-        "spectest",
-        "print_i32",
-        vec![ValType::I32],
-        vec![],
-        |_, _, _| Ok(()),
-    );
-    imports.add_func(
-        "spectest",
-        "print_i64",
-        vec![ValType::I64],
-        vec![],
-        |_, _, _| Ok(()),
-    );
-    imports.add_func(
-        "spectest",
-        "print_f32",
-        vec![ValType::F32],
-        vec![],
-        |_, _, _| Ok(()),
-    );
-    imports.add_func(
-        "spectest",
-        "print_f64",
-        vec![ValType::F64],
-        vec![],
-        |_, _, _| Ok(()),
-    );
-    imports.add_func(
-        "spectest",
-        "print_i32_f32",
-        vec![ValType::I32, ValType::F32],
-        vec![],
-        |_, _, _| Ok(()),
-    );
-    imports.add_func(
-        "spectest",
-        "print_f64_f64",
-        vec![ValType::F64, ValType::F64],
-        vec![],
-        |_, _, _| Ok(()),
-    );
+    let p0 = store.new_func(vec![], vec![], |_, _, _| Ok(()));
+    let p_i32 = store.new_func(vec![ValType::I32], vec![], |_, _, _| Ok(()));
+    let p_i64 = store.new_func(vec![ValType::I64], vec![], |_, _, _| Ok(()));
+    let p_f32 = store.new_func(vec![ValType::F32], vec![], |_, _, _| Ok(()));
+    let p_f64 = store.new_func(vec![ValType::F64], vec![], |_, _, _| Ok(()));
+    let p_i32_f32 = store.new_func(vec![ValType::I32, ValType::F32], vec![], |_, _, _| Ok(()));
+    let p_f64_f64 = store.new_func(vec![ValType::F64, ValType::F64], vec![], |_, _, _| Ok(()));
+    imports.add_func_handle("spectest", "print", p0);
+    imports.add_func_handle("spectest", "print_i32", p_i32);
+    imports.add_func_handle("spectest", "print_i64", p_i64);
+    imports.add_func_handle("spectest", "print_f32", p_f32);
+    imports.add_func_handle("spectest", "print_f64", p_f64);
+    imports.add_func_handle("spectest", "print_i32_f32", p_i32_f32);
+    imports.add_func_handle("spectest", "print_f64_f64", p_f64_f64);
+
+    let g_i32 = store
+        .new_global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            Val::I32(666),
+        )
+        .unwrap();
+    let g_i64 = store
+        .new_global(
+            GlobalType {
+                val_type: ValType::I64,
+                mutable: false,
+            },
+            Val::I64(666),
+        )
+        .unwrap();
+    let g_f32 = store
+        .new_global(
+            GlobalType {
+                val_type: ValType::F32,
+                mutable: false,
+            },
+            Val::F32(666.6),
+        )
+        .unwrap();
+    let g_f64 = store
+        .new_global(
+            GlobalType {
+                val_type: ValType::F64,
+                mutable: false,
+            },
+            Val::F64(666.6),
+        )
+        .unwrap();
+    imports.add_global("spectest", "global_i32", g_i32);
+    imports.add_global("spectest", "global_i64", g_i64);
+    imports.add_global("spectest", "global_f32", g_f32);
+    imports.add_global("spectest", "global_f64", g_f64);
+
+    let tab = store
+        .new_table(
+            TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits {
+                    min: 10,
+                    max: Some(20),
+                },
+            },
+            Val::FuncRef(None),
+        )
+        .unwrap();
+    imports.add_table("spectest", "table", tab);
+
+    let mem = store
+        .new_memory(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(2),
+            },
+        })
+        .unwrap();
+    imports.add_memory("spectest", "memory", mem);
     imports
 }
 
@@ -234,46 +259,46 @@ fn spec_instance_config() -> InstanceConfig {
 }
 
 enum ActiveTarget {
-    Unnamed,
-    Named(String),
+    Inst(InstanceId),
     Skipped,
 }
 
 enum ExecResult {
     Ok(Vec<Val>),
     DeferredFeature,
-    UnsupportedImport,
     Err(LinkError),
 }
 
 struct SpecRunner {
     engine: Engine,
+    store: Store,
     imports: Imports,
-    current: Option<Box<Instance>>,
     active: ActiveTarget,
-    named: HashMap<String, Box<Instance>>,
+    named: HashMap<String, InstanceId>,
+    defs: HashMap<String, Arc<Module>>,
     skipped_named: HashSet<String>,
-    registered: HashMap<String, String>,
-    tainted_named: HashSet<String>,
+    skipped_defs: HashSet<String>,
+    skipped_registered: HashSet<String>,
     skipped_deferred_features: usize,
-    skipped_unsupported_imports: usize,
     passed: usize,
     failures: Vec<String>,
 }
 
 impl SpecRunner {
     fn new() -> Self {
+        let mut store = Store::new(spec_instance_config());
+        let imports = make_spectest_imports(&mut store);
         Self {
             engine: spec_engine(),
-            imports: make_spectest_imports(),
-            current: None,
+            store,
+            imports,
             active: ActiveTarget::Skipped,
             named: HashMap::new(),
+            defs: HashMap::new(),
             skipped_named: HashSet::new(),
-            registered: HashMap::new(),
-            tainted_named: HashSet::new(),
+            skipped_defs: HashSet::new(),
+            skipped_registered: HashSet::new(),
             skipped_deferred_features: 0,
-            skipped_unsupported_imports: 0,
             passed: 0,
             failures: Vec::new(),
         }
@@ -281,40 +306,20 @@ impl SpecRunner {
 
     fn is_target_skipped(&self, module: Option<wast::token::Id<'_>>) -> bool {
         match module {
-            Some(id) => {
-                let n = id.name();
-                self.skipped_named.contains(n) || self.tainted_named.contains(n)
-            }
-            None => match &self.active {
-                ActiveTarget::Skipped => true,
-                ActiveTarget::Named(n) => {
-                    self.skipped_named.contains(n) || self.tainted_named.contains(n)
-                }
-                ActiveTarget::Unnamed => false,
-            },
+            Some(id) => self.skipped_named.contains(id.name()),
+            None => matches!(self.active, ActiveTarget::Skipped),
         }
     }
 
-    fn get_instance(
-        &mut self,
-        module: Option<wast::token::Id<'_>>,
-    ) -> Result<&mut Instance, String> {
+    fn get_instance_id(&self, module: Option<wast::token::Id<'_>>) -> Result<InstanceId, String> {
         match module {
             Some(id) => self
                 .named
-                .get_mut(id.name())
-                .map(|b| b.as_mut())
+                .get(id.name())
+                .copied()
                 .ok_or_else(|| format!("unknown module instance `${}`", id.name())),
-            None => match &self.active {
-                ActiveTarget::Named(n) => self
-                    .named
-                    .get_mut(n)
-                    .map(|b| b.as_mut())
-                    .ok_or_else(|| format!("unknown active named instance `${n}`")),
-                ActiveTarget::Unnamed => self
-                    .current
-                    .as_deref_mut()
-                    .ok_or_else(|| "no active module instance".to_owned()),
+            None => match self.active {
+                ActiveTarget::Inst(id) => Ok(id),
                 ActiveTarget::Skipped => Err("active module was skipped".to_owned()),
             },
         }
@@ -329,11 +334,11 @@ impl SpecRunner {
                 Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
             }
         }
-        let inst = match self.get_instance(inv.module) {
+        let inst = match self.get_instance_id(inv.module) {
             Ok(i) => i,
             Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
         };
-        match inst.call(inv.name, &args) {
+        match self.store.call(inst, inv.name, &args) {
             Ok(vals) => ExecResult::Ok(vals),
             Err(e) => ExecResult::Err(e),
         }
@@ -343,11 +348,11 @@ impl SpecRunner {
         match exec {
             WastExecute::Invoke(inv) => self.run_invoke(inv),
             WastExecute::Get { module, global, .. } => {
-                let inst = match self.get_instance(*module) {
+                let inst = match self.get_instance_id(*module) {
                     Ok(i) => i,
                     Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
                 };
-                match inst.get_global(global) {
+                match self.store.get_export_global(inst, global) {
                     Ok(v) => ExecResult::Ok(vec![v]),
                     Err(e) => ExecResult::Err(e),
                 }
@@ -370,10 +375,13 @@ impl SpecRunner {
                         ))));
                     }
                 };
-                match Instance::instantiate(compiled, &self.imports, spec_instance_config()) {
+                match self.store.instantiate(compiled, &self.imports) {
                     Ok(_) => ExecResult::Ok(vec![]),
-                    Err(LinkError::UnsupportedImportKind { .. })
-                    | Err(LinkError::MissingImport { .. }) => ExecResult::UnsupportedImport,
+                    Err(LinkError::MissingImport { module, .. })
+                        if self.skipped_registered.contains(&module) =>
+                    {
+                        ExecResult::DeferredFeature
+                    }
                     Err(e) => ExecResult::Err(e),
                 }
             }
@@ -443,29 +451,23 @@ impl SpecRunner {
                             continue;
                         }
                     };
-                    match Instance::instantiate(compiled, &self.imports, spec_instance_config()) {
+                    match self.store.instantiate(compiled, &self.imports) {
                         Ok(inst) => {
                             if let Some(name) = id_name {
                                 self.skipped_named.remove(&name);
-                                self.tainted_named.remove(&name);
-                                self.named.insert(name.clone(), inst);
-                                self.active = ActiveTarget::Named(name);
-                            } else {
-                                self.current = Some(inst);
-                                self.active = ActiveTarget::Unnamed;
+                                self.named.insert(name, inst);
                             }
+                            self.active = ActiveTarget::Inst(inst);
                             self.passed += 1;
                         }
-                        Err(LinkError::UnsupportedImportKind { module, .. })
-                        | Err(LinkError::MissingImport { module, .. }) => {
-                            if let Some(target_id) = self.registered.get(&module) {
-                                self.tainted_named.insert(target_id.clone());
-                            }
+                        Err(LinkError::MissingImport { module, .. })
+                            if self.skipped_registered.contains(&module) =>
+                        {
                             self.active = ActiveTarget::Skipped;
                             if let Some(name) = id_name {
                                 self.skipped_named.insert(name);
                             }
-                            self.skipped_unsupported_imports += 1;
+                            self.skipped_deferred_features += 1;
                         }
                         Err(e) => {
                             self.failures
@@ -477,24 +479,106 @@ impl SpecRunner {
                         }
                     }
                 }
-                WastDirective::Register { name, module, .. } => {
-                    if let Some(id) = module {
-                        self.registered
-                            .insert(name.to_owned(), id.name().to_owned());
-                    } else if let ActiveTarget::Named(n) = &self.active {
-                        self.registered.insert(name.to_owned(), n.clone());
+                WastDirective::ModuleDefinition(mut qwat) => {
+                    let id_name = match &qwat {
+                        QuoteWat::Wat(wast::Wat::Module(m)) => m.id.map(|id| id.name().to_owned()),
+                        _ => None,
+                    };
+                    let bytes = match qwat.encode() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: module definition encode error: {e}"
+                            ));
+                            continue;
+                        }
+                    };
+                    match self.engine.compile(&bytes) {
+                        Ok(m) => {
+                            if let Some(name) = id_name {
+                                self.skipped_defs.remove(&name);
+                                self.defs.insert(name, m);
+                            }
+                            self.passed += 1;
+                        }
+                        Err(e) if is_deferred_core3_feature(&e) => {
+                            if let Some(name) = id_name {
+                                self.skipped_defs.insert(name);
+                            }
+                            self.skipped_deferred_features += 1;
+                        }
+                        Err(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: module definition compile failed: {e}"
+                            ));
+                        }
                     }
-                    self.skipped_unsupported_imports += 1;
+                }
+                WastDirective::ModuleInstance {
+                    instance, module, ..
+                } => {
+                    let def_name = module.map(|id| id.name().to_owned());
+                    let inst_name = instance.map(|id| id.name().to_owned());
+                    if def_name
+                        .as_deref()
+                        .is_some_and(|n| self.skipped_defs.contains(n))
+                    {
+                        self.active = ActiveTarget::Skipped;
+                        if let Some(name) = inst_name {
+                            self.skipped_named.insert(name);
+                        }
+                        self.skipped_deferred_features += 1;
+                        continue;
+                    }
+                    let Some(compiled) =
+                        def_name.as_deref().and_then(|n| self.defs.get(n)).cloned()
+                    else {
+                        self.failures.push(format!(
+                            "{rel_name}:{line}: unknown module definition `{def_name:?}`"
+                        ));
+                        continue;
+                    };
+                    match self.store.instantiate(compiled, &self.imports) {
+                        Ok(inst) => {
+                            if let Some(name) = inst_name {
+                                self.skipped_named.remove(&name);
+                                self.named.insert(name, inst);
+                            }
+                            self.active = ActiveTarget::Inst(inst);
+                            self.passed += 1;
+                        }
+                        Err(e) => {
+                            self.failures
+                                .push(format!("{rel_name}:{line}: module instance failed: {e}"));
+                        }
+                    }
+                }
+                WastDirective::Register { name, module, .. } => {
+                    if self.is_target_skipped(module) {
+                        self.skipped_registered.insert(name.to_owned());
+                        self.skipped_deferred_features += 1;
+                        continue;
+                    }
+                    match self.get_instance_id(module) {
+                        Ok(inst) => {
+                            self.skipped_registered.remove(name);
+                            self.imports.add_instance(name, &self.store, inst);
+                            self.passed += 1;
+                        }
+                        Err(e) => {
+                            self.failures
+                                .push(format!("{rel_name}:{line}: register `{name}` failed: {e}"));
+                        }
+                    }
                 }
                 WastDirective::Invoke(inv) => {
                     if self.is_target_skipped(inv.module) {
-                        self.skipped_unsupported_imports += 1;
+                        self.skipped_deferred_features += 1;
                         continue;
                     }
                     match self.run_invoke(&inv) {
                         ExecResult::Ok(_) => self.passed += 1,
                         ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
-                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
                         ExecResult::Err(e) => self.failures.push(format!(
                             "{rel_name}:{line}: invoke `{}` failed: {e}",
                             inv.name
@@ -505,7 +589,7 @@ impl SpecRunner {
                     mut exec, results, ..
                 } => {
                     if self.exec_target_skipped(&exec) {
-                        self.skipped_unsupported_imports += 1;
+                        self.skipped_deferred_features += 1;
                         continue;
                     }
                     match self.run_execute(&mut exec) {
@@ -524,7 +608,6 @@ impl SpecRunner {
                             }
                         }
                         ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
-                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
                         ExecResult::Err(e) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_return trapped/failed: {e}"
@@ -536,13 +619,12 @@ impl SpecRunner {
                     mut exec, message, ..
                 } => {
                     if self.exec_target_skipped(&exec) {
-                        self.skipped_unsupported_imports += 1;
+                        self.skipped_deferred_features += 1;
                         continue;
                     }
                     match self.run_execute(&mut exec) {
                         ExecResult::Err(LinkError::Trap(_)) => self.passed += 1,
                         ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
-                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
                         ExecResult::Err(other) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_trap ({message:?}) got non-trap error: {other}"
@@ -557,7 +639,7 @@ impl SpecRunner {
                 }
                 WastDirective::AssertExhaustion { call, message, .. } => {
                     if self.is_target_skipped(call.module) {
-                        self.skipped_unsupported_imports += 1;
+                        self.skipped_deferred_features += 1;
                         continue;
                     }
                     match self.run_invoke(&call) {
@@ -565,7 +647,6 @@ impl SpecRunner {
                             self.passed += 1;
                         }
                         ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
-                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
                         ExecResult::Err(other) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_exhaustion ({message:?}) got {other}"
@@ -639,20 +720,21 @@ impl SpecRunner {
                         }
                     };
                     match self.engine.compile(&bytes) {
-                        Ok(compiled) => {
-                            match Instance::instantiate(
-                                compiled,
-                                &self.imports,
-                                spec_instance_config(),
-                            ) {
-                                Err(_) => self.passed += 1,
-                                Ok(_) => {
-                                    self.failures.push(format!(
-                                        "{rel_name}:{line}: assert_unlinkable ({message:?}) unexpectedly linked!"
-                                    ));
-                                }
+                        Ok(compiled) => match self.store.instantiate(compiled, &self.imports) {
+                            Err(LinkError::MissingImport { .. })
+                            | Err(LinkError::ImportTypeMismatch { .. })
+                            | Err(LinkError::UnsupportedImportKind { .. }) => self.passed += 1,
+                            Err(other) => {
+                                self.failures.push(format!(
+                                    "{rel_name}:{line}: assert_unlinkable ({message:?}) got unexpected error: {other}"
+                                ));
                             }
-                        }
+                            Ok(_) => {
+                                self.failures.push(format!(
+                                    "{rel_name}:{line}: assert_unlinkable ({message:?}) unexpectedly linked!"
+                                ));
+                            }
+                        },
                         Err(e) if is_deferred_core3_feature(&e) => {
                             self.skipped_deferred_features += 1;
                         }
@@ -662,9 +744,6 @@ impl SpecRunner {
                             ));
                         }
                     }
-                }
-                WastDirective::ModuleDefinition(_) | WastDirective::ModuleInstance { .. } => {
-                    self.skipped_unsupported_imports += 1;
                 }
                 other => {
                     self.failures
@@ -758,7 +837,6 @@ fn official_wasm_core3_spec_suite() {
 
     let mut total_passed = 0usize;
     let mut total_deferred = 0usize;
-    let mut total_skipped_imports = 0usize;
     let mut files_run = 0usize;
     let mut all_failures: Vec<String> = Vec::new();
 
@@ -776,12 +854,11 @@ fn official_wasm_core3_spec_suite() {
         runner.run_file(&rel, &path);
         total_passed += runner.passed;
         total_deferred += runner.skipped_deferred_features;
-        total_skipped_imports += runner.skipped_unsupported_imports;
         all_failures.extend(runner.failures);
     }
 
     eprintln!(
-        "WebAssembly Core 3.0 spec summary: {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {total_skipped_imports} unsupported cross-module/non-func imports, {} failures",
+        "WebAssembly Core 3.0 spec summary: {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {} failures",
         all_failures.len()
     );
     if !all_failures.is_empty() {

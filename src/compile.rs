@@ -14,7 +14,7 @@ use crate::binary::{
     decode_module_with_config,
 };
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
-use crate::runtime::{MemoryView, NULL_REF, RuntimeHelpers, VmCtx};
+use crate::runtime::{MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx};
 use crate::trap::TrapCode;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
 use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
@@ -207,21 +207,29 @@ impl CompiledModule {
         }
     }
 
+    /// Returns borrowed `(params, results)` slices for declared `type_idx` if in range.
+    #[inline]
+    pub fn type_slices(&self, type_idx: u32) -> Option<(&[ValType], &[ValType])> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .module()
+                .types
+                .get(type_idx as usize)
+                .map(|ft| (ft.params.as_slice(), ft.results.as_slice())),
+            CompiledBacking::Static(s) => s
+                .types
+                .get(type_idx as usize)
+                .map(|ft| (ft.params, ft.results)),
+        }
+    }
+
     /// Returns the `start` function index if declared by the module.
     #[inline]
     pub fn start(&self) -> Option<u32> {
         match &self.backing {
             CompiledBacking::Dynamic(d) => d.validated.module().start,
             CompiledBacking::Static(s) => s.start,
-        }
-    }
-
-    /// Returns the value type of global `idx`.
-    #[inline]
-    pub(crate) fn global_val_type(&self, idx: usize) -> ValType {
-        match &self.backing {
-            CompiledBacking::Dynamic(d) => d.validated.globals()[idx].val_type,
-            CompiledBacking::Static(s) => s.globals[idx].val_type,
         }
     }
 
@@ -359,7 +367,6 @@ pub(crate) fn compile_to_pic(
         let mut fc = FuncCompiler {
             asm: &mut asm,
             validated,
-            type_canon_ids: &type_canon_ids,
             func_labels: &func_labels,
             sig,
             declared_locals: &body.locals,
@@ -409,26 +416,70 @@ fn emit_call_helper(asm: &mut Asm, helper_offset: usize) {
 
 fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32) {
     asm.bind(label);
-    // Align stack (`rsp % 16 == 0`) for calling `rt_call_host`.
+    let host_lbl = asm.label();
+
+    // Load ResolvedFunc entry for `import_idx` (32 bytes per entry).
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, import_targets) as i32);
+    let base_off = (import_idx as i32) * (size_of::<ResolvedFunc>() as i32);
+    asm.load64(
+        Reg::Rax,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, vmctx) as i32,
+    );
+    asm.test_rr64(Reg::Rax, Reg::Rax);
+    asm.jcc(Cc::E, host_lbl);
+
+    // Imported WASM function: switch VmCtx + MEM0 and tail-jump directly (O(1) stack).
+    asm.load64(
+        Reg::R11,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+    );
+    asm.load64(
+        MEM0,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+    );
+    asm.mov_rr64(VMCTX, Reg::Rax);
+    asm.jmp_r(Reg::R11);
+
+    // Imported Host function: align stack, spill reg args, sync fuel, call `rt_call_host`.
+    asm.bind(host_lbl);
     asm.push(Reg::Rbp);
     asm.mov_rr64(Reg::Rbp, Reg::Rsp);
 
-    // Spill register arguments `rdi..r9` into `vmctx.call_args[0..6]`.
-    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_args) as i32);
+    asm.load32(
+        Reg::Rax,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, func_addr) as i32,
+    );
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+    asm.load64(
+        Reg::R11,
+        Reg::R10,
+        offset_of!(StoreRuntime, call_args) as i32,
+    );
     for (i, &reg) in ARG_REGS.iter().enumerate() {
-        asm.store64(Reg::R10, (i as i32) * 8, reg);
+        asm.store64(Reg::R11, (i as i32) * 8, reg);
     }
 
-    // Sync live slice fuel before entering host code and reload on return so
-    // host imports can meter fuel and traps preserve exact fuel consumption.
-    asm.store64(VMCTX, offset_of!(VmCtx, fuel_remaining) as i32, FUEL);
+    asm.store64(
+        Reg::R10,
+        offset_of!(StoreRuntime, fuel_remaining) as i32,
+        FUEL,
+    );
 
-    // Call `rt_call_host(vmctx, import_idx) -> primary_ret_in_rax`.
+    // Call `rt_call_host(vmctx, func_addr) -> primary_ret_in_rax`.
     asm.mov_rr64(Reg::Rdi, VMCTX);
-    asm.mov_ri32(Reg::Rsi, import_idx);
+    asm.mov_rr64(Reg::Rsi, Reg::Rax);
     emit_call_helper(asm, offset_of!(RuntimeHelpers, call_host));
 
-    asm.load64(FUEL, VMCTX, offset_of!(VmCtx, fuel_remaining) as i32);
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+    asm.load64(
+        FUEL,
+        Reg::R10,
+        offset_of!(StoreRuntime, fuel_remaining) as i32,
+    );
 
     asm.pop(Reg::Rbp);
     asm.ret();
@@ -466,7 +517,6 @@ impl CtrlEntry {
 struct FuncCompiler<'a> {
     asm: &'a mut Asm,
     validated: &'a ValidatedModule,
-    type_canon_ids: &'a [u32],
     func_labels: &'a [Label],
     sig: &'a FuncType,
     declared_locals: &'a [ValType],
@@ -477,14 +527,17 @@ struct FuncCompiler<'a> {
 }
 
 impl<'a> FuncCompiler<'a> {
+    /// Reserved frame slots at `[rbp - 8]` (`VMCTX`) and `[rbp - 16]` (`MEM0`).
+    const SAVED_CTX_SLOTS: usize = 2;
+
     #[inline]
     fn local_off(&self, idx: u32) -> i32 {
-        -8 * (idx as i32 + 1)
+        -8 * ((Self::SAVED_CTX_SLOTS + idx as usize) as i32 + 1)
     }
 
     #[inline]
     fn stack_off(&self, slot: usize) -> i32 {
-        -8 * ((self.layout.num_locals() + slot) as i32 + 1)
+        -8 * ((Self::SAVED_CTX_SLOTS + self.layout.num_locals() + slot) as i32 + 1)
     }
 
     #[inline]
@@ -516,13 +569,23 @@ impl<'a> FuncCompiler<'a> {
     #[inline]
     fn emit_sync_fuel_to_ctx(&mut self) {
         self.asm
-            .store64(VMCTX, offset_of!(VmCtx, fuel_remaining) as i32, FUEL);
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.store64(
+            Reg::R10,
+            offset_of!(StoreRuntime, fuel_remaining) as i32,
+            FUEL,
+        );
     }
 
     #[inline]
     fn emit_reload_fuel_from_ctx(&mut self) {
         self.asm
-            .load64(FUEL, VMCTX, offset_of!(VmCtx, fuel_remaining) as i32);
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            FUEL,
+            Reg::R10,
+            offset_of!(StoreRuntime, fuel_remaining) as i32,
+        );
     }
 
     fn emit_trap(&mut self, code: TrapCode) {
@@ -588,7 +651,8 @@ impl<'a> FuncCompiler<'a> {
         // on large frames and overflowing into the guard inside Rust host calls.
         self.asm.push(Reg::Rbp);
         self.asm.mov_rr64(Reg::Rbp, Reg::Rsp);
-        let total_slots = self.layout.num_locals() + self.layout.max_stack();
+        let total_slots =
+            Self::SAVED_CTX_SLOTS + self.layout.num_locals() + self.layout.max_stack();
         let frame_bytes = total_slots
             .checked_mul(8)
             .and_then(|b| b.checked_add(15))
@@ -600,7 +664,12 @@ impl<'a> FuncCompiler<'a> {
 
         let stack_overflow_lbl = self.asm.label();
         self.asm
-            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, stack_limit) as i32);
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            Reg::R10,
+            Reg::R10,
+            offset_of!(StoreRuntime, stack_limit) as i32,
+        );
         if frame_bytes > 0 {
             self.asm.add_ri64(Reg::R10, frame_bytes as i32);
         }
@@ -609,6 +678,10 @@ impl<'a> FuncCompiler<'a> {
         if frame_bytes > 0 {
             self.asm.sub_ri64(Reg::Rsp, frame_bytes as i32);
         }
+        // Save this function's own `VMCTX` and `MEM0` in fixed frame slots so
+        // any callee that tail-calls across instances restores our context on return.
+        self.asm.store64(Reg::Rbp, -8, VMCTX);
+        self.asm.store64(Reg::Rbp, -16, MEM0);
 
         // Save incoming parameters into local slots.
         for (i, &reg) in ARG_REGS.iter().enumerate().take(self.layout.num_params()) {
@@ -616,7 +689,12 @@ impl<'a> FuncCompiler<'a> {
         }
         if self.layout.num_params() > ARG_REGS.len() {
             self.asm
-                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_args) as i32);
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+            self.asm.load64(
+                Reg::R10,
+                Reg::R10,
+                offset_of!(StoreRuntime, call_args) as i32,
+            );
             for i in ARG_REGS.len()..self.layout.num_params() {
                 self.asm.load64(Reg::Rax, Reg::R10, (i as i32) * 8);
                 self.asm
@@ -645,7 +723,7 @@ impl<'a> FuncCompiler<'a> {
                 }
                 if run_len >= 4 {
                     let last_idx = (self.layout.num_params() + k - 1) as u32;
-                    let low_bytes = (last_idx as i32 + 1) * 8;
+                    let low_bytes = -self.local_off(last_idx);
                     self.asm.mov_rr64(Reg::R10, Reg::Rbp);
                     self.asm.sub_ri64(Reg::R10, low_bytes);
                     self.asm.mov_ri32(Reg::R11, run_len as u32);
@@ -693,7 +771,12 @@ impl<'a> FuncCompiler<'a> {
         }
         if num_results > 1 {
             self.asm
-                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_rets) as i32);
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+            self.asm.load64(
+                Reg::R10,
+                Reg::R10,
+                offset_of!(StoreRuntime, call_rets) as i32,
+            );
             for k in 1..num_results {
                 self.asm.load64(Reg::Rcx, Reg::Rbp, self.stack_off(k));
                 self.asm.store64(Reg::R10, (k as i32) * 8, Reg::Rcx);
@@ -873,7 +956,9 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::RefFunc(idx) => {
-                self.asm.mov_ri32(Reg::Rax, idx);
+                self.asm
+                    .load64(Reg::R10, VMCTX, offset_of!(VmCtx, func_addrs) as i32);
+                self.asm.load32(Reg::Rax, Reg::R10, (idx as i32) * 4);
                 self.push_slot(Reg::Rax);
             }
 
@@ -907,14 +992,16 @@ impl<'a> FuncCompiler<'a> {
             Instr::GlobalGet(idx) => {
                 self.asm
                     .load64(Reg::R10, VMCTX, offset_of!(VmCtx, globals) as i32);
-                self.asm.load64(Reg::Rax, Reg::R10, (idx as i32) * 8);
+                self.asm.load64(Reg::R10, Reg::R10, (idx as i32) * 8);
+                self.asm.load64(Reg::Rax, Reg::R10, 0);
                 self.push_slot(Reg::Rax);
             }
             Instr::GlobalSet(idx) => {
                 self.pop_slot64(Reg::Rax);
                 self.asm
                     .load64(Reg::R10, VMCTX, offset_of!(VmCtx, globals) as i32);
-                self.asm.store64(Reg::R10, (idx as i32) * 8, Reg::Rax);
+                self.asm.load64(Reg::R10, Reg::R10, (idx as i32) * 8);
+                self.asm.store64(Reg::R10, 0, Reg::Rax);
             }
 
             // Tables
@@ -1511,12 +1598,9 @@ impl<'a> FuncCompiler<'a> {
         } else {
             self.asm
                 .load64(Reg::R10, VMCTX, offset_of!(VmCtx, memories) as i32);
-            let view_off = (ma.mem_idx as usize) * size_of::<MemoryView>();
-            self.asm.load64(
-                Reg::R10,
-                Reg::R10,
-                (view_off + offset_of!(MemoryView, base)) as i32,
-            );
+            self.asm.load64(Reg::R10, Reg::R10, (ma.mem_idx as i32) * 8);
+            self.asm
+                .load64(Reg::R10, Reg::R10, offset_of!(MemoryView, base) as i32);
             Reg::R10
         }
     }
@@ -1562,11 +1646,15 @@ impl<'a> FuncCompiler<'a> {
         }
     }
 
-    fn load_call_args(&mut self, num_params: usize) {
-        let base = self.stack_height - num_params;
+    fn load_call_args_from(&mut self, base: usize, num_params: usize) {
         if num_params > ARG_REGS.len() {
             self.asm
-                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_args) as i32);
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+            self.asm.load64(
+                Reg::R10,
+                Reg::R10,
+                offset_of!(StoreRuntime, call_args) as i32,
+            );
             for i in ARG_REGS.len()..num_params {
                 self.asm
                     .load64(Reg::Rax, Reg::Rbp, self.stack_off(base + i));
@@ -1576,6 +1664,11 @@ impl<'a> FuncCompiler<'a> {
         for (i, &reg) in ARG_REGS.iter().enumerate().take(num_params) {
             self.asm.load64(reg, Reg::Rbp, self.stack_off(base + i));
         }
+    }
+
+    fn load_call_args(&mut self, num_params: usize) {
+        let base = self.stack_height - num_params;
+        self.load_call_args_from(base, num_params);
         self.stack_height = base;
     }
 
@@ -1585,7 +1678,12 @@ impl<'a> FuncCompiler<'a> {
         }
         if num_results > 1 {
             self.asm
-                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_rets) as i32);
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+            self.asm.load64(
+                Reg::R10,
+                Reg::R10,
+                offset_of!(StoreRuntime, call_rets) as i32,
+            );
             for k in 1..num_results {
                 self.asm.load64(Reg::Rax, Reg::R10, (k as i32) * 8);
                 self.push_slot(Reg::Rax);
@@ -1599,6 +1697,10 @@ impl<'a> FuncCompiler<'a> {
         let num_results = callee.results.len();
         self.load_call_args(num_params);
         self.asm.call_label(self.func_labels[func_idx as usize]);
+        // Restore this function's own `VMCTX` and `MEM0` in case the callee
+        // (or a tail-callee) executed in another instance.
+        self.asm.load64(VMCTX, Reg::Rbp, -8);
+        self.asm.load64(MEM0, Reg::Rbp, -16);
         self.push_call_results(num_results);
     }
 
@@ -1606,18 +1708,83 @@ impl<'a> FuncCompiler<'a> {
         let callee = &self.validated.module().types[type_idx as usize];
         let num_params = callee.params.len();
         let num_results = callee.results.len();
-        let canon = self.type_canon_ids[type_idx as usize];
 
         self.emit_sync_fuel_to_ctx();
         self.pop_slot32(Reg::Rdx); // elem_idx
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
-        self.asm.mov_ri32(Reg::Rcx, canon);
+        self.asm.mov_ri32(Reg::Rcx, type_idx);
         emit_call_helper(self.asm, offset_of!(RuntimeHelpers, resolve_indirect));
-        self.asm.mov_rr64(Reg::R11, Reg::Rax);
 
-        self.load_call_args(num_params);
+        let base = self.stack_height - num_params;
+        let host_lbl = self.asm.label();
+        let done_lbl = self.asm.label();
+        let it_off = offset_of!(StoreRuntime, indirect_target) as i32;
+
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            Reg::Rax,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+        );
+        self.asm.test_rr64(Reg::Rax, Reg::Rax);
+        self.asm.jcc(Cc::E, host_lbl);
+
+        // WASM target: load args, switch to callee VmCtx + MEM0, call directly.
+        self.load_call_args_from(base, num_params);
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            Reg::R11,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+        );
+        self.asm.load64(
+            MEM0,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+        );
+        self.asm.load64(
+            VMCTX,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+        );
         self.asm.call_r(Reg::R11);
+        self.asm.load64(VMCTX, Reg::Rbp, -8);
+        self.asm.load64(MEM0, Reg::Rbp, -16);
+        self.asm.jmp(done_lbl);
+
+        // Host target stored in table: spill all args to `store_rt.call_args`, call `rt_call_host`.
+        self.asm.bind(host_lbl);
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            Reg::R11,
+            Reg::R10,
+            offset_of!(StoreRuntime, call_args) as i32,
+        );
+        for i in 0..num_params {
+            self.asm
+                .load64(Reg::Rax, Reg::Rbp, self.stack_off(base + i));
+            self.asm.store64(Reg::R11, (i as i32) * 8, Reg::Rax);
+        }
+        self.asm.store64(
+            Reg::R10,
+            offset_of!(StoreRuntime, fuel_remaining) as i32,
+            FUEL,
+        );
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.load32(
+            Reg::Rsi,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, func_addr) as i32,
+        );
+        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, call_host));
+        self.emit_reload_fuel_from_ctx();
+
+        self.asm.bind(done_lbl);
+        self.stack_height = base;
         self.push_call_results(num_results);
     }
 
@@ -1633,20 +1800,83 @@ impl<'a> FuncCompiler<'a> {
         let num_params = self.validated.module().types[type_idx as usize]
             .params
             .len();
-        let canon = self.type_canon_ids[type_idx as usize];
 
         self.emit_sync_fuel_to_ctx();
         self.pop_slot32(Reg::Rdx); // elem_idx
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
-        self.asm.mov_ri32(Reg::Rcx, canon);
+        self.asm.mov_ri32(Reg::Rcx, type_idx);
         emit_call_helper(self.asm, offset_of!(RuntimeHelpers, resolve_indirect));
-        self.asm.mov_rr64(Reg::R11, Reg::Rax);
 
-        self.load_call_args(num_params);
+        let base = self.stack_height - num_params;
+        let host_lbl = self.asm.label();
+        let it_off = offset_of!(StoreRuntime, indirect_target) as i32;
+
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            Reg::Rax,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+        );
+        self.asm.test_rr64(Reg::Rax, Reg::Rax);
+        self.asm.jcc(Cc::E, host_lbl);
+
+        // WASM target: O(1) tail-call across any instance!
+        self.load_call_args_from(base, num_params);
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            Reg::R11,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+        );
+        self.asm.load64(
+            MEM0,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+        );
+        self.asm.load64(
+            VMCTX,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, vmctx) as i32,
+        );
         self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
         self.asm.pop(Reg::Rbp);
         self.asm.jmp_r(Reg::R11);
+
+        // Host target: spill all args, invoke host, then return directly to caller.
+        self.asm.bind(host_lbl);
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+        self.asm.load64(
+            Reg::R11,
+            Reg::R10,
+            offset_of!(StoreRuntime, call_args) as i32,
+        );
+        for i in 0..num_params {
+            self.asm
+                .load64(Reg::Rax, Reg::Rbp, self.stack_off(base + i));
+            self.asm.store64(Reg::R11, (i as i32) * 8, Reg::Rax);
+        }
+        self.asm.store64(
+            Reg::R10,
+            offset_of!(StoreRuntime, fuel_remaining) as i32,
+            FUEL,
+        );
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.load32(
+            Reg::Rsi,
+            Reg::R10,
+            it_off + offset_of!(ResolvedFunc, func_addr) as i32,
+        );
+        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, call_host));
+        self.emit_reload_fuel_from_ctx();
+        self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
+        self.asm.pop(Reg::Rbp);
+        self.asm.ret();
+
+        self.stack_height = base;
     }
 
     fn emit_cmp32(&mut self, cc: Cc) {

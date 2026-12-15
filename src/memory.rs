@@ -395,6 +395,12 @@ impl LinearMemory {
         self.region.as_ptr()
     }
 
+    /// Total reserved virtual address slab length in bytes (committed + guard pages).
+    #[inline]
+    pub fn slab_len(&self) -> usize {
+        self.region.len()
+    }
+
     #[inline]
     pub fn pages(&self) -> u32 {
         self.pages
