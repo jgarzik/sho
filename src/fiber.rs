@@ -15,6 +15,9 @@ use crate::x64::{Asm, Reg};
 /// Default usable stack size per domain fiber (256 KiB).
 pub const DEFAULT_FIBER_STACK_BYTES: usize = 256 * 1024;
 
+/// `PROT_NONE` guard slab below every fiber stack (64 KiB, zero physical RAM).
+const STACK_GUARD_BYTES: usize = 64 * 1024;
+
 /// Guard-page-protected stack for one preemptible domain fiber.
 pub struct FiberStack {
     base: NonNull<u8>,
@@ -27,10 +30,10 @@ pub struct FiberStack {
 unsafe impl Send for FiberStack {}
 
 impl FiberStack {
-    /// Allocates a fiber stack with `usable_bytes` of RW stack above one `PROT_NONE` guard page.
+    /// Allocates a fiber stack with `usable_bytes` of RW stack above a `PROT_NONE` guard slab.
     pub fn new(usable_bytes: usize) -> Result<Self, MemoryError> {
         let page = crate::host_page_size();
-        let guard_len = page;
+        let guard_len = (STACK_GUARD_BYTES.max(page) + page - 1) & !(page - 1);
         let aligned_usable = (usable_bytes.max(page) + page - 1) & !(page - 1);
         let total_len = guard_len + aligned_usable;
 

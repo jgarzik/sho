@@ -296,12 +296,23 @@ impl<'a> FuncCompiler<'a> {
     fn compile_function(&mut self, entry: Label, body: &[Instr]) {
         self.asm.bind(entry);
 
-        // Fixed 16-byte-aligned stack frame.
+        // Fixed 16-byte-aligned stack frame. Probe every 4 KiB page on large
+        // frames so no guest function can step past the fiber stack guard slab.
         self.asm.push(Reg::Rbp);
         self.asm.mov_rr64(Reg::Rbp, Reg::Rsp);
         let total_slots = self.layout.num_locals + self.layout.max_stack;
         let frame_bytes = ((total_slots * 8) + 15) & !15;
-        if frame_bytes > 0 {
+        if frame_bytes >= 4096 {
+            let mut rem = frame_bytes;
+            while rem >= 4096 {
+                self.asm.sub_ri64(Reg::Rsp, 4096);
+                self.asm.load64(Reg::R10, Reg::Rsp, 0);
+                rem -= 4096;
+            }
+            if rem > 0 {
+                self.asm.sub_ri64(Reg::Rsp, rem as i32);
+            }
+        } else if frame_bytes > 0 {
             self.asm.sub_ri64(Reg::Rsp, frame_bytes as i32);
         }
 
@@ -2102,5 +2113,150 @@ mod tests {
             inst.call("spin", &[Val::I32(0)]),
             Err(LinkError::Trap(Trap::OutOfFuel))
         );
+    }
+
+    #[test]
+    fn jit_multi_memory_bulk_memory_and_passive_data_drop() {
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(2),
+            },
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(2),
+            },
+        });
+        m.data_count = Some(1);
+        m.data.push(DataSegment {
+            mode: DataMode::Passive,
+            data: b"ABCD".to_vec(),
+        });
+        m.functions.push(0);
+        m.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        // Initialize mem 0 from passive data 0, copy mem 0 -> mem 1, fill mem 0
+        // with 0xFF, drop data 0, then load little-endian u32 from mem 1!
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::I32Const(0),
+                Instr::I32Const(4),
+                Instr::MemoryInit {
+                    data_idx: 0,
+                    mem_idx: 0,
+                },
+                Instr::I32Const(8),
+                Instr::I32Const(0),
+                Instr::I32Const(4),
+                Instr::MemoryCopy { dst: 1, src: 0 },
+                Instr::I32Const(0),
+                Instr::I32Const(0xff),
+                Instr::I32Const(4),
+                Instr::MemoryFill(0),
+                Instr::DataDrop(0),
+                Instr::I32Const(8),
+                Instr::I32Load(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 1,
+                }),
+                Instr::End,
+            ],
+        });
+
+        let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
+        let expected = i32::from_le_bytes(*b"ABCD");
+        assert_eq!(inst.call("run", &[]).unwrap(), vec![Val::I32(expected)]);
+        assert_eq!(&inst.memory(0).unwrap()[0..4], &[0xff; 4]);
+    }
+
+    #[test]
+    fn jit_reference_types_tables_and_trunc_sat_conversions() {
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::F64],
+            results: vec![ValType::I32],
+        });
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        m.tables.push(TableType {
+            elem_type: RefType::FuncRef,
+            limits: Limits {
+                min: 1,
+                max: Some(4),
+            },
+        });
+        m.functions.extend([0, 0, 1]);
+        for (i, name) in ["trunc_s", "trunc_sat_s", "table_ops"]
+            .into_iter()
+            .enumerate()
+        {
+            m.exports.push(Export {
+                name: name.to_owned(),
+                kind: ExportKind::Func,
+                index: i as u32,
+            });
+        }
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::I32TruncF64S, Instr::End],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::I32TruncSatF64S, Instr::End],
+        });
+        // Grow table by 2 with ref.func 2, check ref.is_null on slot 0 (true=1) and slot 1 (false=0).
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::RefFunc(2),
+                Instr::I32Const(2),
+                Instr::TableGrow(0),
+                Instr::Drop,
+                Instr::I32Const(0),
+                Instr::TableGet(0),
+                Instr::RefIsNull,
+                Instr::I32Const(1),
+                Instr::TableGet(0),
+                Instr::RefIsNull,
+                Instr::I32Sub, // 1 - 0 == 1
+                Instr::TableSize(0),
+                Instr::I32Add, // 1 + 3 == 4
+                Instr::End,
+            ],
+        });
+
+        let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
+        assert_eq!(
+            inst.call("trunc_s", &[Val::F64(f64::NAN)]),
+            Err(LinkError::Trap(Trap::InvalidConversionToInteger))
+        );
+        assert_eq!(
+            inst.call("trunc_s", &[Val::F64(1e20)]),
+            Err(LinkError::Trap(Trap::IntegerOverflow))
+        );
+        assert_eq!(
+            inst.call("trunc_sat_s", &[Val::F64(f64::NAN)]).unwrap(),
+            vec![Val::I32(0)]
+        );
+        assert_eq!(
+            inst.call("trunc_sat_s", &[Val::F64(1e20)]).unwrap(),
+            vec![Val::I32(i32::MAX)]
+        );
+        assert_eq!(inst.call("table_ops", &[]).unwrap(), vec![Val::I32(4)]);
     }
 }
