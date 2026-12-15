@@ -36,10 +36,12 @@ pub use binary::{
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
 pub use kernel::{
-    CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, GuestCqe, GuestSqe,
-    Kernel, LogSink, OP_CANCEL, OP_IPC_RECV, OP_IPC_SEND, OP_LOG, OP_TIMEOUT,
-    RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_ELIMIT,
-    RING_ENOENT, RING_EPERM, RING_OK, RingError, Sqe,
+    CompletionRing, Cqe, CqeResult, DEFAULT_MAX_DYNAMIC_CODE_BYTES,
+    DEFAULT_MAX_DYNAMIC_MODULE_BYTES, DEFAULT_MAX_DYNAMIC_MODULES, DomainHandle, DomainOutcome,
+    DomainSpec, GuestCqe, GuestSqe, Kernel, LogSink, OP_CANCEL, OP_IPC_RECV, OP_IPC_SEND, OP_LOG,
+    OP_MODULE_COMPILE, OP_MODULE_INSTANTIATE, OP_MODULE_UNLOAD, OP_TIMEOUT, RING_EBUFFER_TOO_SMALL,
+    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM,
+    RING_OK, RingError, Sqe,
 };
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,

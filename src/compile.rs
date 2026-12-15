@@ -304,6 +304,25 @@ impl CompiledModule {
         }
     }
 
+    /// Returns the number of exported functions declared by this module.
+    #[inline]
+    pub(crate) fn exported_func_count(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .module()
+                .exports
+                .iter()
+                .filter(|e| e.kind == ExportKind::Func)
+                .count(),
+            CompiledBacking::Static(s) => s
+                .exports
+                .iter()
+                .filter(|e| e.kind == ExportKind::Func)
+                .count(),
+        }
+    }
+
     /// Returns the PC-indexed `try_table` entries (ordered innermost first).
     #[inline]
     pub(crate) fn try_tables(&self) -> &[TryTableEntry] {
