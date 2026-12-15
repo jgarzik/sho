@@ -6,12 +6,17 @@ Read [DESIGN.md](DESIGN.md) before changing architecture and
 
 Rules that are easy to miss:
 
-- The host is x86-64-v3 Linux only. Add no portability layers.
-- The core runtime is pure Rust with minimal dependencies (`libc` only). Add
-  no C, C++, native-build crates, or external Rust WASM crates.
+- The host is x86-64-v3 Linux 6.1+ only. Add no portability layers.
+- The core runtime and build pipeline (`[dependencies]` and
+  `[build-dependencies]`) are pure Rust with minimal dependencies (`libc`
+  only). Add no C, C++, native-build crates, or external Rust WASM crates to
+  runtime or build dependencies. Test-only harnesses (such as `wast` for
+  official `.wast` spec compliance) are permitted strictly in
+  `[dev-dependencies]`.
 - Pin Cargo dependencies to major versions only.
 - Do not hyper-split the core engine into many small crates. Keep native
-  kernel code in `sho` and guest WASM services under `wasm/<name>`.
+  kernel/WasmKit code in `sho`, the thin CLI binary in `sho-cli`, and guest
+  WASM services under `wasm/<name>`.
 - An unimplemented WebAssembly instruction or proposal must fail explicitly,
   never act as a no-op.
 - Every semantic change carries a unit or integration test run by
