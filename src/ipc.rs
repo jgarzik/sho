@@ -1,0 +1,469 @@
+//! Capability tables and bounded IPC channels.
+//!
+//! Domains hold zero ambient authority. Every external resource or peer channel
+//! is referenced through a generation-checked [`CapHandle`] carrying explicit
+//! [`Rights`]. Channels expose one uniform transport abstraction
+//! ([`ChannelTransport`]) so future Linux cross-process (`socketpair`/`memfd`)
+//! transports plug in without changing guest WASM code.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+/// Unique identifier for a scheduled domain inside a kernel instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DomainId(pub u64);
+
+/// Explicit capability permission bitmask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rights(u32);
+
+impl Rights {
+    pub const NONE: Self = Self(0);
+    pub const SEND: Self = Self(1 << 0);
+    pub const RECV: Self = Self(1 << 1);
+    pub const LOG: Self = Self(1 << 2);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+}
+
+/// Generation-checked capability handle exposed to 32-bit WASM guests.
+///
+/// Layout: bits `0..16` store the table slot index; bits `16..31` store a
+/// non-zero generation counter (keeping the value positive as an `i32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CapHandle(u32);
+
+impl CapHandle {
+    pub const fn from_parts(slot: u16, generation: u16) -> Self {
+        let g = (generation & 0x7fff) as u32;
+        Self((g << 16) | (slot as u32))
+    }
+
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub const fn slot(self) -> usize {
+        (self.0 & 0xffff) as usize
+    }
+
+    pub const fn generation(self) -> u16 {
+        ((self.0 >> 16) & 0x7fff) as u16
+    }
+}
+
+/// Errors returned by capability table validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapError {
+    InvalidHandle,
+    StaleHandle,
+    InsufficientRights,
+    TableFull,
+}
+
+impl fmt::Display for CapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandle => write!(f, "invalid capability handle"),
+            Self::StaleHandle => write!(f, "stale or revoked capability handle"),
+            Self::InsufficientRights => write!(f, "insufficient capability rights"),
+            Self::TableFull => write!(f, "capability table full"),
+        }
+    }
+}
+
+impl std::error::Error for CapError {}
+
+/// Errors returned by bounded channel operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelError {
+    Empty,
+    Full,
+    Closed,
+    MessageTooLarge,
+}
+
+/// Callback invoked by a channel to wake a parked domain onto the SMP scheduler.
+pub type WakeFn = Arc<dyn Fn(DomainId) + Send + Sync>;
+
+struct ChannelInner {
+    queue: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    max_messages: usize,
+    max_bytes: usize,
+    open_senders: usize,
+    open_receivers: usize,
+    waiting_senders: VecDeque<(DomainId, WakeFn)>,
+    waiting_receivers: VecDeque<(DomainId, WakeFn)>,
+}
+
+/// In-process bounded message channel with backpressure and waiter wakeup.
+pub struct InProcessChannel {
+    inner: Mutex<ChannelInner>,
+}
+
+impl InProcessChannel {
+    fn new(max_messages: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ChannelInner {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                max_messages: max_messages.max(1),
+                max_bytes: max_bytes.max(1),
+                open_senders: 1,
+                open_receivers: 1,
+                waiting_senders: VecDeque::new(),
+                waiting_receivers: VecDeque::new(),
+            }),
+        })
+    }
+
+    /// Attempts to enqueue `msg` without blocking.
+    ///
+    /// If the queue is full and `waiter` is `Some`, registers the waiter while
+    /// holding the channel lock so no wakeup can be lost before the caller parks.
+    pub fn try_send(
+        &self,
+        msg: Vec<u8>,
+        waiter: Option<(DomainId, WakeFn)>,
+    ) -> Result<(), (ChannelError, Vec<u8>)> {
+        let wake_target = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.open_receivers == 0 {
+                return Err((ChannelError::Closed, msg));
+            }
+            if msg.len() > inner.max_bytes {
+                return Err((ChannelError::MessageTooLarge, msg));
+            }
+            if inner.queue.len() >= inner.max_messages
+                || inner.queued_bytes + msg.len() > inner.max_bytes
+            {
+                if let Some(w) = waiter {
+                    inner.waiting_senders.push_back(w);
+                }
+                return Err((ChannelError::Full, msg));
+            }
+            inner.queued_bytes += msg.len();
+            inner.queue.push_back(msg);
+            inner.waiting_receivers.pop_front()
+        };
+        if let Some((dom, wake)) = wake_target {
+            wake(dom);
+        }
+        Ok(())
+    }
+
+    /// Attempts to dequeue one message without blocking.
+    ///
+    /// If the queue is empty and `waiter` is `Some`, registers the waiter under
+    /// the channel lock so no wakeup can be lost before the caller parks.
+    pub fn try_recv(&self, waiter: Option<(DomainId, WakeFn)>) -> Result<Vec<u8>, ChannelError> {
+        let (msg, wake_target) = {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(msg) = inner.queue.pop_front() {
+                inner.queued_bytes -= msg.len();
+                let w = inner.waiting_senders.pop_front();
+                (Ok(msg), w)
+            } else if inner.open_senders == 0 {
+                (Err(ChannelError::Closed), None)
+            } else {
+                if let Some(w) = waiter {
+                    inner.waiting_receivers.push_back(w);
+                }
+                (Err(ChannelError::Empty), None)
+            }
+        };
+        if let Some((dom, wake)) = wake_target {
+            wake(dom);
+        }
+        msg
+    }
+
+    fn close_sender(&self) {
+        let wakes: Vec<(DomainId, WakeFn)> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.open_senders = inner.open_senders.saturating_sub(1);
+            if inner.open_senders == 0 {
+                inner.waiting_receivers.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for (dom, wake) in wakes {
+            wake(dom);
+        }
+    }
+
+    fn close_receiver(&self) {
+        let wakes: Vec<(DomainId, WakeFn)> = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.open_receivers = inner.open_receivers.saturating_sub(1);
+            if inner.open_receivers == 0 {
+                inner.waiting_senders.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for (dom, wake) in wakes {
+            wake(dom);
+        }
+    }
+}
+
+/// Transport backing a capability-addressed IPC channel.
+///
+/// Future OS-process isolation plugs a Linux `socketpair` / `memfd` variant
+/// here while keeping the guest `sho.ipc_*` ABI unchanged.
+#[derive(Clone)]
+pub enum ChannelTransport {
+    InProcess(Arc<InProcessChannel>),
+}
+
+/// Directional endpoint for a bounded IPC channel.
+pub struct ChannelEndpoint {
+    transport: ChannelTransport,
+    rights: Rights,
+    closed: bool,
+}
+
+impl ChannelEndpoint {
+    /// Creates a connected `(sender, receiver)` pair with bounded capacity.
+    pub fn pair(max_messages: usize, max_bytes: usize) -> (Self, Self) {
+        let ch = InProcessChannel::new(max_messages, max_bytes);
+        let tx = Self {
+            transport: ChannelTransport::InProcess(Arc::clone(&ch)),
+            rights: Rights::SEND,
+            closed: false,
+        };
+        let rx = Self {
+            transport: ChannelTransport::InProcess(ch),
+            rights: Rights::RECV,
+            closed: false,
+        };
+        (tx, rx)
+    }
+
+    #[inline]
+    pub const fn rights(&self) -> Rights {
+        self.rights
+    }
+
+    #[inline]
+    pub fn transport(&self) -> &ChannelTransport {
+        &self.transport
+    }
+
+    /// Sends a message directly from host code (non-blocking).
+    pub fn send_host(&self, msg: Vec<u8>) -> Result<(), ChannelError> {
+        if !self.rights.contains(Rights::SEND) {
+            return Err(ChannelError::Closed);
+        }
+        match &self.transport {
+            ChannelTransport::InProcess(ch) => ch.try_send(msg, None).map_err(|(e, _)| e),
+        }
+    }
+
+    /// Receives a message directly from host code (non-blocking).
+    pub fn recv_host(&self) -> Result<Vec<u8>, ChannelError> {
+        if !self.rights.contains(Rights::RECV) {
+            return Err(ChannelError::Closed);
+        }
+        match &self.transport {
+            ChannelTransport::InProcess(ch) => ch.try_recv(None),
+        }
+    }
+
+    /// Explicitly closes this endpoint, waking any peer blocked on the channel.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        match &self.transport {
+            ChannelTransport::InProcess(ch) => {
+                if self.rights.contains(Rights::SEND) {
+                    ch.close_sender();
+                }
+                if self.rights.contains(Rights::RECV) {
+                    ch.close_receiver();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChannelEndpoint {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct CapSlot {
+    generation: u16,
+    rights: Rights,
+    endpoint: Option<ChannelEndpoint>,
+}
+
+/// Per-domain capability table mapping [`CapHandle`]s to bounded IPC endpoints.
+#[derive(Default)]
+pub struct CapTable {
+    slots: Vec<CapSlot>,
+    allow_log: bool,
+}
+
+impl CapTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Grants or revokes permission for the domain to call `sho.log`.
+    pub fn set_allow_log(&mut self, allow: bool) {
+        self.allow_log = allow;
+    }
+
+    #[inline]
+    pub fn allows_log(&self) -> bool {
+        self.allow_log
+    }
+
+    /// Inserts `endpoint` into the table and returns its unforgeable [`CapHandle`].
+    pub fn insert(&mut self, endpoint: ChannelEndpoint) -> Result<CapHandle, CapError> {
+        let rights = endpoint.rights();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.endpoint.is_none() {
+                slot.rights = rights;
+                slot.endpoint = Some(endpoint);
+                return Ok(CapHandle::from_parts(idx as u16, slot.generation));
+            }
+        }
+        if self.slots.len() >= u16::MAX as usize {
+            return Err(CapError::TableFull);
+        }
+        let idx = self.slots.len() as u16;
+        let generation = 1u16;
+        self.slots.push(CapSlot {
+            generation,
+            rights,
+            endpoint: Some(endpoint),
+        });
+        Ok(CapHandle::from_parts(idx, generation))
+    }
+
+    /// Validates `handle` against slot bounds, generation counter, and `required` rights.
+    pub fn get(&self, handle: CapHandle, required: Rights) -> Result<&ChannelEndpoint, CapError> {
+        let slot = self
+            .slots
+            .get(handle.slot())
+            .ok_or(CapError::InvalidHandle)?;
+        if slot.generation != handle.generation() || slot.endpoint.is_none() {
+            return Err(CapError::StaleHandle);
+        }
+        if !slot.rights.contains(required) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(slot.endpoint.as_ref().expect("checked present"))
+    }
+
+    /// Revokes `handle`, closing its endpoint and advancing the slot generation.
+    pub fn revoke(&mut self, handle: CapHandle) -> Result<(), CapError> {
+        let slot = self
+            .slots
+            .get_mut(handle.slot())
+            .ok_or(CapError::InvalidHandle)?;
+        if slot.generation != handle.generation() || slot.endpoint.is_none() {
+            return Err(CapError::StaleHandle);
+        }
+        slot.endpoint = None;
+        slot.rights = Rights::NONE;
+        // Advance generation in 1..=32767 so stale handles never alias.
+        slot.generation = if slot.generation >= 0x7fff {
+            1
+        } else {
+            slot.generation + 1
+        };
+        Ok(())
+    }
+
+    /// Closes all owned endpoints (invoked on domain exit or trap).
+    pub fn close_all(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(mut ep) = slot.endpoint.take() {
+                ep.close();
+            }
+            slot.rights = Rights::NONE;
+            slot.generation = if slot.generation >= 0x7fff {
+                1
+            } else {
+                slot.generation + 1
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_table_enforces_rights_and_stale_generation_revocation() {
+        let (tx, rx) = ChannelEndpoint::pair(4, 1024);
+        let mut table = CapTable::new();
+        let h_tx = table.insert(tx).unwrap();
+        let h_rx = table.insert(rx).unwrap();
+
+        assert!(table.get(h_tx, Rights::SEND).is_ok());
+        assert_eq!(
+            table.get(h_tx, Rights::RECV).err(),
+            Some(CapError::InsufficientRights)
+        );
+        assert!(table.get(h_rx, Rights::RECV).is_ok());
+
+        table.revoke(h_tx).unwrap();
+        assert_eq!(
+            table.get(h_tx, Rights::SEND).err(),
+            Some(CapError::StaleHandle)
+        );
+
+        // Reusing the vacated slot must yield a new generation so old handle stays invalid.
+        let (tx2, _rx2) = ChannelEndpoint::pair(4, 1024);
+        let h_tx2 = table.insert(tx2).unwrap();
+        assert_eq!(h_tx2.slot(), h_tx.slot());
+        assert_ne!(h_tx2.generation(), h_tx.generation());
+        assert_eq!(
+            table.get(h_tx, Rights::SEND).err(),
+            Some(CapError::StaleHandle)
+        );
+        assert!(table.get(h_tx2, Rights::SEND).is_ok());
+    }
+
+    #[test]
+    fn channel_backpressure_and_peer_close_semantics() {
+        let (mut tx, rx) = ChannelEndpoint::pair(2, 16);
+        tx.send_host(b"hello".to_vec()).unwrap();
+        tx.send_host(b"world".to_vec()).unwrap();
+        // Queue full (2 messages max).
+        assert_eq!(tx.send_host(b"!".to_vec()), Err(ChannelError::Full));
+        assert_eq!(rx.recv_host().unwrap(), b"hello");
+        // Oversized single message rejected.
+        assert_eq!(
+            tx.send_host(vec![0u8; 32]),
+            Err(ChannelError::MessageTooLarge)
+        );
+        tx.close();
+        assert_eq!(rx.recv_host().unwrap(), b"world");
+        assert_eq!(rx.recv_host(), Err(ChannelError::Closed));
+    }
+}
