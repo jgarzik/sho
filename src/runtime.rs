@@ -15,11 +15,11 @@ use crate::binary::{
     PAGE_SIZE, RefType, ValType,
 };
 use crate::compile::CompiledModule;
-use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
+use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_switch};
 use crate::memory::{LinearMemory, MemoryError};
 use crate::trap::{
-    Trap, TrapCode, TrapFrame, ensure_thread_alt_stack, enter_jit_fn, install_signal_handler,
-    raise_trap, swap_active_trap_frame,
+    Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, enter_jit_fn,
+    install_signal_handler, raise_trap,
 };
 
 /// Sentinel value representing a null `funcref` or `externref` in 64-bit slots.
@@ -388,6 +388,27 @@ impl VmCtx {
     fn is_cancelled(&self) -> bool {
         !self.cancelled.is_null() && unsafe { (*self.cancelled).load(Ordering::Acquire) }
     }
+
+    /// # Safety
+    /// `ctx` must point to a live [`VmCtx`] with exclusive access.
+    #[inline]
+    unsafe fn as_mut<'a>(ctx: *mut Self) -> &'a mut Self {
+        unsafe { &mut *ctx }
+    }
+
+    /// # Safety
+    /// `ctx` must point to a live [`VmCtx`] whose `instance` has no conflicting `&mut`.
+    #[inline]
+    unsafe fn instance<'a>(ctx: *mut Self) -> &'a Instance {
+        unsafe { &*(*ctx).instance }
+    }
+
+    /// # Safety
+    /// `ctx` must point to a live [`VmCtx`] with exclusive access to its [`Instance`].
+    #[inline]
+    unsafe fn instance_mut<'a>(ctx: *mut Self) -> &'a mut Instance {
+        unsafe { &mut *(*ctx).instance }
+    }
 }
 
 /// Live WebAssembly module instance with isolated memory, globals, and tables.
@@ -689,11 +710,16 @@ impl Instance {
         self.trap_frame.mem_count = self.memory_views.len();
     }
 
+    #[inline]
+    fn apply_stack_bounds(&mut self, bounds: StackBounds) {
+        self.trap_frame.stack_guard_start = bounds.guard_start;
+        self.trap_frame.stack_guard_end = bounds.guard_end;
+        self.ctx.stack_limit = bounds.host_limit;
+    }
+
     /// Configures stack-guard bounds and host-headroom limit on this instance (used by fiber runner).
-    pub(crate) fn set_stack_guard(&mut self, start: u64, end: u64, stack_limit: u64) {
-        self.trap_frame.stack_guard_start = start;
-        self.trap_frame.stack_guard_end = end;
-        self.ctx.stack_limit = stack_limit;
+    pub(crate) fn set_stack_bounds(&mut self, bounds: StackBounds) {
+        self.apply_stack_bounds(bounds);
         self.on_external_fiber = true;
     }
 
@@ -805,25 +831,20 @@ impl Instance {
         let vmctx_ptr = (&raw mut *self.ctx).cast::<u8>();
 
         let code = if self.on_external_fiber {
-            let prev_frame = swap_active_trap_frame(trap_frame_ptr);
+            let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
             // SAFETY: Already executing on the kernel's guarded `FiberStack`.
-            let code = unsafe {
+            unsafe {
                 (enter_jit_fn())(trap_frame_ptr, vmctx_ptr, func_ptr, mem0_base, initial_fuel)
-            };
-            swap_active_trap_frame(prev_frame);
-            code
+            }
         } else {
             if self.owned_stack.is_none() {
                 let stack = FiberStack::new(self.stack_bytes)
                     .map_err(|e| Trap::HostError(e.to_string()))?;
                 self.owned_stack = Some(stack);
             }
+            let bounds = self.owned_stack.as_ref().expect("allocated above").bounds();
+            self.apply_stack_bounds(bounds);
             let stack = self.owned_stack.as_mut().expect("allocated above");
-            let (guard_start, guard_end) = stack.guard_range();
-            let stack_limit = stack.host_stack_limit();
-            self.trap_frame.stack_guard_start = guard_start;
-            self.trap_frame.stack_guard_end = guard_end;
-            self.ctx.stack_limit = stack_limit;
 
             let mut call_state = DirectCallArgs {
                 caller_rsp: 0,
@@ -837,11 +858,12 @@ impl Instance {
             let fiber_rsp =
                 stack.init_frame(direct_call_fiber_entry, (&raw mut call_state).cast::<u8>());
 
-            let prev_frame = swap_active_trap_frame(trap_frame_ptr);
-            // SAFETY: Switches onto `self.owned_stack` for the duration of the guest call
-            // and returns cleanly to `call_state.caller_rsp` after normal exit or trap.
-            unsafe { fiber_switch(&raw mut call_state.caller_rsp, fiber_rsp) };
-            swap_active_trap_frame(prev_frame);
+            {
+                let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
+                // SAFETY: Switches onto `self.owned_stack` for the duration of the guest call
+                // and returns cleanly to `call_state.caller_rsp` after normal exit or trap.
+                unsafe { fiber_switch(&raw mut call_state.caller_rsp, fiber_rsp) };
+            }
             call_state.code
         };
 
@@ -981,6 +1003,19 @@ unsafe fn trap_now(ctx: *mut VmCtx, code: TrapCode) -> ! {
     unsafe { raise_trap((*ctx).trap_frame, code) }
 }
 
+/// Runs `body` in a dedicated scope so all owned locals drop before any
+/// nonlocal trap unwind via [`trap_now`].
+///
+/// # Safety
+/// `ctx` must point to the active thread's `VmCtx` with a live `TrapFrame`.
+#[inline]
+unsafe fn run_or_trap<T>(ctx: *mut VmCtx, body: impl FnOnce() -> Result<T, TrapCode>) -> T {
+    match body() {
+        Ok(val) => val,
+        Err(code) => unsafe { trap_now(ctx, code) },
+    }
+}
+
 pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
     unsafe { trap_now(ctx, TrapCode::from_u64(code)) }
 }
@@ -990,7 +1025,7 @@ pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
 /// hosting kernel cancelled the domain, or `Err(TrapCode::OutOfFuel)` when
 /// exhausted.
 unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
-    let c = unsafe { &mut *ctx };
+    let c = unsafe { VmCtx::as_mut(ctx) };
     c.fuel_remaining = 0;
     if c.is_cancelled() {
         return Err(TrapCode::Cancelled);
@@ -1003,7 +1038,7 @@ unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
         unsafe { hook(ctx) };
     }
     // Re-acquire reference after potential fiber switch across worker threads.
-    let c = unsafe { &mut *ctx };
+    let c = unsafe { VmCtx::as_mut(ctx) };
     if c.is_cancelled() {
         c.fuel_remaining = 0;
         return Err(TrapCode::Cancelled);
@@ -1045,13 +1080,13 @@ unsafe fn consume_fuel_units(ctx: *mut VmCtx, mut units: u64) -> Result<(), Trap
 /// charges 1 unit for the check that triggered this refill, and returns the
 /// remaining slice count in `rax`.
 pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
-    match unsafe { refill_fuel_slice(ctx) } {
-        Ok(grant) => {
+    unsafe {
+        run_or_trap(ctx, || {
+            let grant = refill_fuel_slice(ctx)?;
             let after = grant - 1;
-            unsafe { (*ctx).fuel_remaining = after };
-            after
-        }
-        Err(code) => unsafe { trap_now(ctx, code) },
+            (*ctx).fuel_remaining = after;
+            Ok(after)
+        })
     }
 }
 
@@ -1060,37 +1095,38 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
 /// Arguments are already placed in `ctx.call_args[0..num_params]`.
 /// Writes results to `ctx.call_rets[0..num_results]` and returns `call_rets[0]`.
 pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -> u64 {
-    let result_or_trap: Result<u64, TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
-        let compiled = Arc::clone(&inst.compiled);
-        let sig = compiled.validated().func_type(import_idx);
-        let cb = Arc::clone(&inst.host_funcs[import_idx as usize].1);
-        let total_funcs = inst.func_ptrs.len();
-        inst.pending_trap = None;
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst = VmCtx::instance_mut(ctx);
+            let compiled = Arc::clone(&inst.compiled);
+            let sig = compiled.validated().func_type(import_idx);
+            let cb = Arc::clone(&inst.host_funcs[import_idx as usize].1);
+            let total_funcs = inst.func_ptrs.len();
+            inst.pending_trap = None;
 
-        let mut stack_args = [Val::I32(0); 8];
-        let mut heap_args: Vec<Val> = Vec::new();
-        let args: &[Val] = if sig.params.len() <= stack_args.len() {
-            for (i, &ty) in sig.params.iter().enumerate() {
-                stack_args[i] = Val::from_raw(ty, inst.call_args[i]);
+            let mut stack_args = [Val::I32(0); 8];
+            let mut heap_args: Vec<Val> = Vec::new();
+            let args: &[Val] = if sig.params.len() <= stack_args.len() {
+                for (i, &ty) in sig.params.iter().enumerate() {
+                    stack_args[i] = Val::from_raw(ty, inst.call_args[i]);
+                }
+                &stack_args[..sig.params.len()]
+            } else {
+                heap_args.reserve_exact(sig.params.len());
+                for (i, &ty) in sig.params.iter().enumerate() {
+                    heap_args.push(Val::from_raw(ty, inst.call_args[i]));
+                }
+                &heap_args
+            };
+
+            let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut caller = HostCaller { instance: inst };
+                cb(&mut caller, args)
+            }));
+
+            if let Some(code) = inst.pending_trap.take() {
+                return Err(code);
             }
-            &stack_args[..sig.params.len()]
-        } else {
-            heap_args.reserve_exact(sig.params.len());
-            for (i, &ty) in sig.params.iter().enumerate() {
-                heap_args.push(Val::from_raw(ty, inst.call_args[i]));
-            }
-            &heap_args
-        };
-
-        let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut caller = HostCaller { instance: inst };
-            cb(&mut caller, args)
-        }));
-
-        if let Some(code) = inst.pending_trap.take() {
-            Err(code)
-        } else {
             match call_outcome {
                 Ok(Ok(rets)) => {
                     if rets.len() != sig.results.len() {
@@ -1099,28 +1135,19 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
                             rets.len(),
                             sig.results.len()
                         ));
-                        Err(TrapCode::HostError)
-                    } else {
-                        let mut validation_err: Option<LinkError> = None;
-                        for (i, (&val, &expected)) in
-                            rets.iter().zip(sig.results.iter()).enumerate()
-                        {
-                            if let Err(err) = validate_host_val(i, val, expected, total_funcs) {
-                                validation_err = Some(err);
-                                break;
-                            }
-                        }
-                        if let Some(err) = validation_err {
+                        return Err(TrapCode::HostError);
+                    }
+                    for (i, (&val, &expected)) in rets.iter().zip(sig.results.iter()).enumerate() {
+                        if let Err(err) = validate_host_val(i, val, expected, total_funcs) {
                             inst.last_host_error =
                                 Some(format!("host import invalid return: {err}"));
-                            Err(TrapCode::HostError)
-                        } else {
-                            for (i, v) in rets.iter().enumerate() {
-                                inst.call_rets[i] = v.to_raw();
-                            }
-                            Ok(rets.first().map_or(0, |v| v.to_raw()))
+                            return Err(TrapCode::HostError);
                         }
                     }
+                    for (i, v) in rets.iter().enumerate() {
+                        inst.call_rets[i] = v.to_raw();
+                    }
+                    Ok(rets.first().map_or(0, |v| v.to_raw()))
                 }
                 Ok(Err(msg)) => {
                     inst.last_host_error = Some(msg);
@@ -1138,12 +1165,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
                     Err(TrapCode::HostError)
                 }
             }
-        }
-    };
-
-    match result_or_trap {
-        Ok(primary) => primary,
-        Err(code) => unsafe { trap_now(ctx, code) },
+        })
     }
 }
 
@@ -1154,33 +1176,31 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
     elem_idx: u32,
     expected_canon_type: u32,
 ) -> *const u8 {
-    let res: Result<*const u8, TrapCode> = {
-        let inst = unsafe { &*(*ctx).instance };
-        let tab = &inst.tables[table_idx as usize];
-        match tab.elems.get(elem_idx as usize).copied() {
-            None => Err(TrapCode::UndefinedElement),
-            Some(NULL_REF) => Err(TrapCode::UninitializedElement),
-            Some(func_idx) => {
-                let fi = func_idx as usize;
-                match (
-                    inst.compiled.func_canon_types().get(fi).copied(),
-                    inst.func_ptrs.get(fi).copied(),
-                ) {
-                    (Some(got_canon), Some(ptr)) => {
-                        if got_canon != expected_canon_type {
-                            Err(TrapCode::IndirectCallTypeMismatch)
-                        } else {
-                            Ok(ptr)
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst = VmCtx::instance(ctx);
+            let tab = &inst.tables[table_idx as usize];
+            match tab.elems.get(elem_idx as usize).copied() {
+                None => Err(TrapCode::UndefinedElement),
+                Some(NULL_REF) => Err(TrapCode::UninitializedElement),
+                Some(func_idx) => {
+                    let fi = func_idx as usize;
+                    match (
+                        inst.compiled.func_canon_types().get(fi).copied(),
+                        inst.func_ptrs.get(fi).copied(),
+                    ) {
+                        (Some(got_canon), Some(ptr)) => {
+                            if got_canon != expected_canon_type {
+                                Err(TrapCode::IndirectCallTypeMismatch)
+                            } else {
+                                Ok(ptr)
+                            }
                         }
+                        _ => Err(TrapCode::UndefinedElement),
                     }
-                    _ => Err(TrapCode::UndefinedElement),
                 }
             }
-        }
-    };
-    match res {
-        Ok(ptr) => ptr,
-        Err(code) => unsafe { trap_now(ctx, code) },
+        })
     }
 }
 
@@ -1189,12 +1209,12 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) -> u32 {
-    let inst = unsafe { &*(*ctx).instance };
+    let inst = unsafe { VmCtx::instance(ctx) };
     inst.memories[mem_idx as usize].pages()
 }
 
 pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u32) -> i32 {
-    let inst = unsafe { &mut *(*ctx).instance };
+    let inst = unsafe { VmCtx::instance_mut(ctx) };
     let idx = mem_idx as usize;
     let Some(new_total) = inst.total_memory_pages.checked_add(delta) else {
         return -1;
@@ -1241,84 +1261,76 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
     src_off: u32,
     len: u32,
 ) {
-    let res: Result<(), TrapCode> = {
-        let d_start = dst_off as usize;
-        let s_start = src_off as usize;
-        let count = len as usize;
-        let bounds_ok = {
-            let inst = unsafe { &*(*ctx).instance };
-            let d_len = inst.memories[dst_mem as usize].byte_len();
-            let s_len = inst.memories[src_mem as usize].byte_len();
-            matches!(
-                (d_start.checked_add(count), s_start.checked_add(count)),
-                (Some(de), Some(se)) if de <= d_len && se <= s_len
-            )
-        };
-        if !bounds_ok {
-            Err(TrapCode::MemoryOutOfBounds)
-        } else if count == 0 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let d_start = dst_off as usize;
+            let s_start = src_off as usize;
+            let count = len as usize;
+            let d_idx = dst_mem as usize;
+            let s_idx = src_mem as usize;
+            {
+                let inst = VmCtx::instance(ctx);
+                let d_len = inst.memories[d_idx].byte_len();
+                let s_len = inst.memories[s_idx].byte_len();
+                let ok = matches!(
+                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (Some(de), Some(se)) if de <= d_len && se <= s_len
+                );
+                if !ok {
+                    return Err(TrapCode::MemoryOutOfBounds);
+                }
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            if d_idx == s_idx && d_start > s_start {
+                let mut rem = count;
+                while rem > 0 {
+                    let chunk = take_bulk_chunk(ctx, rem, FUEL_BYTES_PER_UNIT)?;
+                    let off = rem - chunk;
+                    let inst = VmCtx::instance_mut(ctx);
+                    if !inst.memories[d_idx].copy_within_bytes(s_start + off, d_start + off, chunk)
+                    {
+                        return Err(TrapCode::MemoryOutOfBounds);
+                    }
+                    rem = off;
+                }
+            } else {
+                let mut done = 0usize;
+                while done < count {
+                    let chunk = take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT)?;
+                    let inst = VmCtx::instance_mut(ctx);
+                    let ok = if d_idx == s_idx {
+                        inst.memories[d_idx].copy_within_bytes(
+                            s_start + done,
+                            d_start + done,
+                            chunk,
+                        )
+                    } else if d_idx < s_idx {
+                        let (left, right) = inst.memories.split_at_mut(s_idx);
+                        left[d_idx].copy_from_memory(
+                            &right[0],
+                            s_start + done,
+                            d_start + done,
+                            chunk,
+                        )
+                    } else {
+                        let (left, right) = inst.memories.split_at_mut(d_idx);
+                        right[0].copy_from_memory(
+                            &left[s_idx],
+                            s_start + done,
+                            d_start + done,
+                            chunk,
+                        )
+                    };
+                    if !ok {
+                        return Err(TrapCode::MemoryOutOfBounds);
+                    }
+                    done += chunk;
+                }
+            }
             Ok(())
-        } else if dst_mem == src_mem && d_start > s_start {
-            let mut rem = count;
-            let mut out = Ok(());
-            while rem > 0 {
-                match unsafe { take_bulk_chunk(ctx, rem, FUEL_BYTES_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let off = rem - chunk;
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        let dst_ptr = unsafe {
-                            inst.memories[dst_mem as usize]
-                                .base_ptr()
-                                .add(d_start + off)
-                        };
-                        let src_ptr = unsafe {
-                            inst.memories[src_mem as usize]
-                                .base_ptr()
-                                .add(s_start + off)
-                        };
-                        // SAFETY: Bounds verified above; copying high-to-low preserves forward overlap.
-                        unsafe { ptr::copy(src_ptr, dst_ptr, chunk) };
-                        rem = off;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
-                }
-            }
-            out
-        } else {
-            let mut done = 0usize;
-            let mut out = Ok(());
-            while done < count {
-                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        let dst_ptr = unsafe {
-                            inst.memories[dst_mem as usize]
-                                .base_ptr()
-                                .add(d_start + done)
-                        };
-                        let src_ptr = unsafe {
-                            inst.memories[src_mem as usize]
-                                .base_ptr()
-                                .add(s_start + done)
-                        };
-                        // SAFETY: Bounds verified above; copying low-to-high preserves disjoint/backward overlap.
-                        unsafe { ptr::copy(src_ptr, dst_ptr, chunk) };
-                        done += chunk;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
-                }
-            }
-            out
-        }
-    };
-    if let Err(code) = res {
-        unsafe { trap_now(ctx, code) };
+        });
     }
 }
 
@@ -1329,38 +1341,27 @@ pub(crate) unsafe extern "C" fn rt_memory_fill(
     val: u32,
     len: u32,
 ) {
-    let res: Result<(), TrapCode> = {
-        let start = dst_off as usize;
-        let count = len as usize;
-        let bounds_ok = {
-            let inst = unsafe { &*(*ctx).instance };
-            let mem_len = inst.memories[mem_idx as usize].byte_len();
-            matches!(start.checked_add(count), Some(end) if end <= mem_len)
-        };
-        if !bounds_ok {
-            Err(TrapCode::MemoryOutOfBounds)
-        } else {
-            let mut done = 0usize;
-            let mut out = Ok(());
-            while done < count {
-                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        let mem = &mut inst.memories[mem_idx as usize];
-                        mem.as_mut_slice()[start + done..start + done + chunk].fill(val as u8);
-                        done += chunk;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
+    unsafe {
+        run_or_trap(ctx, || {
+            let start = dst_off as usize;
+            let count = len as usize;
+            {
+                let inst = VmCtx::instance(ctx);
+                let mem_len = inst.memories[mem_idx as usize].byte_len();
+                if !matches!(start.checked_add(count), Some(end) if end <= mem_len) {
+                    return Err(TrapCode::MemoryOutOfBounds);
                 }
             }
-            out
-        }
-    };
-    if let Err(code) = res {
-        unsafe { trap_now(ctx, code) };
+            let mut done = 0usize;
+            while done < count {
+                let chunk = take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT)?;
+                let inst = VmCtx::instance_mut(ctx);
+                let mem = &mut inst.memories[mem_idx as usize];
+                mem.as_mut_slice()[start + done..start + done + chunk].fill(val as u8);
+                done += chunk;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1372,58 +1373,44 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
     src_off: u32,
     len: u32,
 ) {
-    let res: Result<(), TrapCode> = {
-        let d_start = dst_off as usize;
-        let s_start = src_off as usize;
-        let count = len as usize;
-        let bounds_ok = {
-            let inst = unsafe { &*(*ctx).instance };
-            let seg_len = inst.data_segments[data_idx as usize]
-                .as_deref()
-                .map_or(0, <[u8]>::len);
-            let mem_len = inst.memories[mem_idx as usize].byte_len();
-            matches!(
-                (d_start.checked_add(count), s_start.checked_add(count)),
-                (Some(de), Some(se)) if de <= mem_len && se <= seg_len
-            )
-        };
-        if !bounds_ok {
-            Err(TrapCode::MemoryOutOfBounds)
-        } else {
-            let mut done = 0usize;
-            let mut out = Ok(());
-            while done < count {
-                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        let seg_slice: &[u8] = inst.data_segments[data_idx as usize]
-                            .as_deref()
-                            .unwrap_or(&[]);
-                        let src_ptr = unsafe { seg_slice.as_ptr().add(s_start + done) };
-                        let dst_ptr = unsafe {
-                            inst.memories[mem_idx as usize]
-                                .base_ptr()
-                                .add(d_start + done)
-                        };
-                        unsafe { ptr::copy_nonoverlapping(src_ptr, dst_ptr, chunk) };
-                        done += chunk;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
+    unsafe {
+        run_or_trap(ctx, || {
+            let d_start = dst_off as usize;
+            let s_start = src_off as usize;
+            let count = len as usize;
+            {
+                let inst = VmCtx::instance(ctx);
+                let seg_len = inst.data_segments[data_idx as usize]
+                    .as_deref()
+                    .map_or(0, <[u8]>::len);
+                let mem_len = inst.memories[mem_idx as usize].byte_len();
+                let ok = matches!(
+                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (Some(de), Some(se)) if de <= mem_len && se <= seg_len
+                );
+                if !ok {
+                    return Err(TrapCode::MemoryOutOfBounds);
                 }
             }
-            out
-        }
-    };
-    if let Err(code) = res {
-        unsafe { trap_now(ctx, code) };
+            let mut done = 0usize;
+            while done < count {
+                let chunk = take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT)?;
+                let inst = VmCtx::instance_mut(ctx);
+                let seg: &[u8] = inst.data_segments[data_idx as usize]
+                    .as_deref()
+                    .unwrap_or(&[]);
+                let mem = &mut inst.memories[mem_idx as usize];
+                mem.as_mut_slice()[d_start + done..d_start + done + chunk]
+                    .copy_from_slice(&seg[s_start + done..s_start + done + chunk]);
+                done += chunk;
+            }
+            Ok(())
+        });
     }
 }
 
 pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
-    let inst = unsafe { &mut *(*ctx).instance };
+    let inst = unsafe { VmCtx::instance_mut(ctx) };
     inst.data_segments[data_idx as usize] = None;
 }
 
@@ -1432,38 +1419,35 @@ pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, idx: u32) -> u64 {
-    let res: Result<u64, TrapCode> = {
-        let inst = unsafe { &*(*ctx).instance };
-        inst.tables[table_idx as usize]
-            .elems
-            .get(idx as usize)
-            .copied()
-            .ok_or(TrapCode::UndefinedElement)
-    };
-    match res {
-        Ok(v) => v,
-        Err(code) => unsafe { trap_now(ctx, code) },
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst = VmCtx::instance(ctx);
+            inst.tables[table_idx as usize]
+                .elems
+                .get(idx as usize)
+                .copied()
+                .ok_or(TrapCode::UndefinedElement)
+        })
     }
 }
 
 pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, idx: u32, val: u64) {
-    let res: Result<(), TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
-        match inst.tables[table_idx as usize].elems.get_mut(idx as usize) {
-            Some(slot) => {
-                *slot = val;
-                Ok(())
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst = VmCtx::instance_mut(ctx);
+            match inst.tables[table_idx as usize].elems.get_mut(idx as usize) {
+                Some(slot) => {
+                    *slot = val;
+                    Ok(())
+                }
+                None => Err(TrapCode::UndefinedElement),
             }
-            None => Err(TrapCode::UndefinedElement),
-        }
-    };
-    if let Err(code) = res {
-        unsafe { trap_now(ctx, code) };
+        });
     }
 }
 
 pub(crate) unsafe extern "C" fn rt_table_size(ctx: *mut VmCtx, table_idx: u32) -> u32 {
-    let inst = unsafe { &*(*ctx).instance };
+    let inst = unsafe { VmCtx::instance(ctx) };
     inst.tables[table_idx as usize].elems.len() as u32
 }
 
@@ -1473,49 +1457,42 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
     init_val: u64,
     delta: u32,
 ) -> i32 {
-    let res: Result<i32, TrapCode> = {
-        let (old, new_len, new_total) = {
-            let inst = unsafe { &*(*ctx).instance };
-            let tab = &inst.tables[table_idx as usize];
-            let old = tab.elems.len() as u32;
-            if delta == 0 {
-                return old as i32;
-            }
-            let Some(new_len) = old.checked_add(delta) else {
-                return -1;
-            };
-            if let Some(declared_max) = tab.max
-                && new_len > declared_max
-            {
-                return -1;
-            }
-            let Some(new_total) = inst.total_table_elements.checked_add(delta) else {
-                return -1;
-            };
-            if new_total > inst.max_table_elements {
-                return -1;
-            }
-            (old, new_len, new_total)
-        };
-        let fuel_units = (delta as usize).div_ceil(FUEL_ELEMS_PER_UNIT) as u64;
-        match unsafe { consume_fuel_units(ctx, fuel_units) } {
-            Ok(()) => {
-                let inst = unsafe { &mut *(*ctx).instance };
-                let tab = &mut inst.tables[table_idx as usize];
-                if tab.elems.try_reserve_exact(delta as usize).is_err() {
-                    Ok(-1)
-                } else {
-                    tab.elems.resize(new_len as usize, init_val);
-                    inst.total_table_elements = new_total;
-                    Ok(old as i32)
+    unsafe {
+        run_or_trap(ctx, || {
+            let (old, new_len, new_total) = {
+                let inst = VmCtx::instance(ctx);
+                let tab = &inst.tables[table_idx as usize];
+                let old = tab.elems.len() as u32;
+                if delta == 0 {
+                    return Ok(old as i32);
                 }
+                let Some(new_len) = old.checked_add(delta) else {
+                    return Ok(-1);
+                };
+                if let Some(declared_max) = tab.max
+                    && new_len > declared_max
+                {
+                    return Ok(-1);
+                }
+                let Some(new_total) = inst.total_table_elements.checked_add(delta) else {
+                    return Ok(-1);
+                };
+                if new_total > inst.max_table_elements {
+                    return Ok(-1);
+                }
+                (old, new_len, new_total)
+            };
+            let fuel_units = (delta as usize).div_ceil(FUEL_ELEMS_PER_UNIT) as u64;
+            consume_fuel_units(ctx, fuel_units)?;
+            let inst = VmCtx::instance_mut(ctx);
+            let tab = &mut inst.tables[table_idx as usize];
+            if tab.elems.try_reserve_exact(delta as usize).is_err() {
+                return Ok(-1);
             }
-            Err(code) => Err(code),
-        }
-    };
-    match res {
-        Ok(old) => old,
-        Err(code) => unsafe { trap_now(ctx, code) },
+            tab.elems.resize(new_len as usize, init_val);
+            inst.total_table_elements = new_total;
+            Ok(old as i32)
+        })
     }
 }
 
@@ -1526,38 +1503,27 @@ pub(crate) unsafe extern "C" fn rt_table_fill(
     val: u64,
     len: u32,
 ) {
-    let res: Result<(), TrapCode> = {
-        let start = dst as usize;
-        let count = len as usize;
-        let bounds_ok = {
-            let inst = unsafe { &*(*ctx).instance };
-            let tab_len = inst.tables[table_idx as usize].elems.len();
-            matches!(start.checked_add(count), Some(end) if end <= tab_len)
-        };
-        if !bounds_ok {
-            Err(TrapCode::UndefinedElement)
-        } else {
-            let mut done = 0usize;
-            let mut out = Ok(());
-            while done < count {
-                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        let tab = &mut inst.tables[table_idx as usize];
-                        tab.elems[start + done..start + done + chunk].fill(val);
-                        done += chunk;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
+    unsafe {
+        run_or_trap(ctx, || {
+            let start = dst as usize;
+            let count = len as usize;
+            {
+                let inst = VmCtx::instance(ctx);
+                let tab_len = inst.tables[table_idx as usize].elems.len();
+                if !matches!(start.checked_add(count), Some(end) if end <= tab_len) {
+                    return Err(TrapCode::UndefinedElement);
                 }
             }
-            out
-        }
-    };
-    if let Err(code) = res {
-        unsafe { trap_now(ctx, code) };
+            let mut done = 0usize;
+            while done < count {
+                let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
+                let inst = VmCtx::instance_mut(ctx);
+                let tab = &mut inst.tables[table_idx as usize];
+                tab.elems[start + done..start + done + chunk].fill(val);
+                done += chunk;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1569,78 +1535,62 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
     src: u32,
     len: u32,
 ) {
-    let res: Result<(), TrapCode> = {
-        let d_start = dst as usize;
-        let s_start = src as usize;
-        let count = len as usize;
-        let d_idx = dst_tab as usize;
-        let s_idx = src_tab as usize;
-        let bounds_ok = {
-            let inst = unsafe { &*(*ctx).instance };
-            let d_len = inst.tables[d_idx].elems.len();
-            let s_len = inst.tables[s_idx].elems.len();
-            matches!(
-                (d_start.checked_add(count), s_start.checked_add(count)),
-                (Some(de), Some(se)) if de <= d_len && se <= s_len
-            )
-        };
-        if !bounds_ok {
-            Err(TrapCode::UndefinedElement)
-        } else if count == 0 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let d_start = dst as usize;
+            let s_start = src as usize;
+            let count = len as usize;
+            let d_idx = dst_tab as usize;
+            let s_idx = src_tab as usize;
+            {
+                let inst = VmCtx::instance(ctx);
+                let d_len = inst.tables[d_idx].elems.len();
+                let s_len = inst.tables[s_idx].elems.len();
+                let ok = matches!(
+                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (Some(de), Some(se)) if de <= d_len && se <= s_len
+                );
+                if !ok {
+                    return Err(TrapCode::UndefinedElement);
+                }
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            if d_idx == s_idx && d_start > s_start {
+                let mut rem = count;
+                while rem > 0 {
+                    let chunk = take_bulk_chunk(ctx, rem, FUEL_ELEMS_PER_UNIT)?;
+                    let off = rem - chunk;
+                    let inst = VmCtx::instance_mut(ctx);
+                    inst.tables[d_idx]
+                        .elems
+                        .copy_within(s_start + off..s_start + rem, d_start + off);
+                    rem = off;
+                }
+            } else {
+                let mut done = 0usize;
+                while done < count {
+                    let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
+                    let inst = VmCtx::instance_mut(ctx);
+                    let ds = d_start + done;
+                    let de = ds + chunk;
+                    let ss = s_start + done;
+                    let se = ss + chunk;
+                    if d_idx == s_idx {
+                        inst.tables[d_idx].elems.copy_within(ss..se, ds);
+                    } else if d_idx < s_idx {
+                        let (left, right) = inst.tables.split_at_mut(s_idx);
+                        left[d_idx].elems[ds..de].copy_from_slice(&right[0].elems[ss..se]);
+                    } else {
+                        let (left, right) = inst.tables.split_at_mut(d_idx);
+                        right[0].elems[ds..de].copy_from_slice(&left[s_idx].elems[ss..se]);
+                    }
+                    done += chunk;
+                }
+            }
             Ok(())
-        } else if d_idx == s_idx && d_start > s_start {
-            let mut rem = count;
-            let mut out = Ok(());
-            while rem > 0 {
-                match unsafe { take_bulk_chunk(ctx, rem, FUEL_ELEMS_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let off = rem - chunk;
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        inst.tables[d_idx]
-                            .elems
-                            .copy_within(s_start + off..s_start + rem, d_start + off);
-                        rem = off;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
-                }
-            }
-            out
-        } else {
-            let mut done = 0usize;
-            let mut out = Ok(());
-            while done < count {
-                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        let ds = d_start + done;
-                        let de = ds + chunk;
-                        let ss = s_start + done;
-                        let se = ss + chunk;
-                        if d_idx == s_idx {
-                            inst.tables[d_idx].elems.copy_within(ss..se, ds);
-                        } else if d_idx < s_idx {
-                            let (left, right) = inst.tables.split_at_mut(s_idx);
-                            left[d_idx].elems[ds..de].copy_from_slice(&right[0].elems[ss..se]);
-                        } else {
-                            let (left, right) = inst.tables.split_at_mut(d_idx);
-                            right[0].elems[ds..de].copy_from_slice(&left[s_idx].elems[ss..se]);
-                        }
-                        done += chunk;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
-                }
-            }
-            out
-        }
-    };
-    if let Err(code) = res {
-        unsafe { trap_now(ctx, code) };
+        });
     }
 }
 
@@ -1652,54 +1602,44 @@ pub(crate) unsafe extern "C" fn rt_table_init(
     src: u32,
     len: u32,
 ) {
-    let res: Result<(), TrapCode> = {
-        let d_start = dst as usize;
-        let s_start = src as usize;
-        let count = len as usize;
-        let bounds_ok = {
-            let inst = unsafe { &*(*ctx).instance };
-            let seg_len = inst.elem_segments[elem_idx as usize]
-                .as_deref()
-                .map_or(0, <[u64]>::len);
-            let d_len = inst.tables[table_idx as usize].elems.len();
-            matches!(
-                (d_start.checked_add(count), s_start.checked_add(count)),
-                (Some(de), Some(se)) if de <= d_len && se <= seg_len
-            )
-        };
-        if !bounds_ok {
-            Err(TrapCode::UndefinedElement)
-        } else {
-            let mut done = 0usize;
-            let mut out = Ok(());
-            while done < count {
-                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT) } {
-                    Ok(chunk) => {
-                        let inst = unsafe { &mut *(*ctx).instance };
-                        let seg: &[u64] = inst.elem_segments[elem_idx as usize]
-                            .as_deref()
-                            .unwrap_or(&[]);
-                        let tab = &mut inst.tables[table_idx as usize];
-                        tab.elems[d_start + done..d_start + done + chunk]
-                            .copy_from_slice(&seg[s_start + done..s_start + done + chunk]);
-                        done += chunk;
-                    }
-                    Err(code) => {
-                        out = Err(code);
-                        break;
-                    }
+    unsafe {
+        run_or_trap(ctx, || {
+            let d_start = dst as usize;
+            let s_start = src as usize;
+            let count = len as usize;
+            {
+                let inst = VmCtx::instance(ctx);
+                let seg_len = inst.elem_segments[elem_idx as usize]
+                    .as_deref()
+                    .map_or(0, <[u64]>::len);
+                let d_len = inst.tables[table_idx as usize].elems.len();
+                let ok = matches!(
+                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (Some(de), Some(se)) if de <= d_len && se <= seg_len
+                );
+                if !ok {
+                    return Err(TrapCode::UndefinedElement);
                 }
             }
-            out
-        }
-    };
-    if let Err(code) = res {
-        unsafe { trap_now(ctx, code) };
+            let mut done = 0usize;
+            while done < count {
+                let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
+                let inst = VmCtx::instance_mut(ctx);
+                let seg: &[u64] = inst.elem_segments[elem_idx as usize]
+                    .as_deref()
+                    .unwrap_or(&[]);
+                let tab = &mut inst.tables[table_idx as usize];
+                tab.elems[d_start + done..d_start + done + chunk]
+                    .copy_from_slice(&seg[s_start + done..s_start + done + chunk]);
+                done += chunk;
+            }
+            Ok(())
+        });
     }
 }
 
 pub(crate) unsafe extern "C" fn rt_elem_drop(ctx: *mut VmCtx, elem_idx: u32) {
-    let inst = unsafe { &mut *(*ctx).instance };
+    let inst = unsafe { VmCtx::instance_mut(ctx) };
     inst.elem_segments[elem_idx as usize] = None;
 }
 
@@ -1784,91 +1724,123 @@ pub(crate) extern "C" fn rt_f64_max(a_bits: u64, b_bits: u64) -> u64 {
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -> u32 {
-    let x = f32::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f32::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if !(-2_147_483_648.0_f32..2_147_483_648.0_f32).contains(&x) {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok((x.trunc() as i32) as u32)
+        })
     }
-    if !(-2_147_483_648.0_f32..2_147_483_648.0_f32).contains(&x) {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    (x.trunc() as i32) as u32
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -> u32 {
-    let x = f32::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f32::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if x <= -1.0_f32 || x >= 4_294_967_296.0_f32 {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok(x.trunc() as u32)
+        })
     }
-    if x <= -1.0_f32 || x >= 4_294_967_296.0_f32 {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    x.trunc() as u32
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -> u32 {
-    let x = f64::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f64::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if x <= -2_147_483_649.0_f64 || x >= 2_147_483_648.0_f64 {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok((x.trunc() as i32) as u32)
+        })
     }
-    if x <= -2_147_483_649.0_f64 || x >= 2_147_483_648.0_f64 {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    (x.trunc() as i32) as u32
 }
 
 pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_u(ctx: *mut VmCtx, bits: u64) -> u32 {
-    let x = f64::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f64::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if x <= -1.0_f64 || x >= 4_294_967_296.0_f64 {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok(x.trunc() as u32)
+        })
     }
-    if x <= -1.0_f64 || x >= 4_294_967_296.0_f64 {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    x.trunc() as u32
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -> u64 {
-    let x = f32::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f32::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if !(-9_223_372_036_854_775_808.0_f32..9_223_372_036_854_775_808.0_f32).contains(&x) {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok((x.trunc() as i64) as u64)
+        })
     }
-    if !(-9_223_372_036_854_775_808.0_f32..9_223_372_036_854_775_808.0_f32).contains(&x) {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    (x.trunc() as i64) as u64
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -> u64 {
-    let x = f32::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f32::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if x <= -1.0_f32 || x >= 18_446_744_073_709_551_616.0_f32 {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok(x.trunc() as u64)
+        })
     }
-    if x <= -1.0_f32 || x >= 18_446_744_073_709_551_616.0_f32 {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    x.trunc() as u64
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -> u64 {
-    let x = f64::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f64::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if !(-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64).contains(&x) {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok((x.trunc() as i64) as u64)
+        })
     }
-    if !(-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64).contains(&x) {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    (x.trunc() as i64) as u64
 }
 
 pub(crate) unsafe extern "C" fn rt_i64_trunc_f64_u(ctx: *mut VmCtx, bits: u64) -> u64 {
-    let x = f64::from_bits(bits);
-    if x.is_nan() {
-        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    unsafe {
+        run_or_trap(ctx, || {
+            let x = f64::from_bits(bits);
+            if x.is_nan() {
+                return Err(TrapCode::InvalidConversionToInteger);
+            }
+            if x <= -1.0_f64 || x >= 18_446_744_073_709_551_616.0_f64 {
+                return Err(TrapCode::IntegerOverflow);
+            }
+            Ok(x.trunc() as u64)
+        })
     }
-    if x <= -1.0_f64 || x >= 18_446_744_073_709_551_616.0_f64 {
-        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
-    }
-    x.trunc() as u64
 }
 
 pub(crate) extern "C" fn rt_i32_trunc_sat_f32_s(bits: u32) -> u32 {

@@ -169,11 +169,37 @@ impl Default for TrapFrame {
 
 /// Previous `SIGSEGV` action saved when our handler is installed so unrelated
 /// host faults chain cleanly to the embedder or Rust's stack-overflow handler.
-static mut PREV_SIGACTION: libc::sigaction = unsafe { std::mem::zeroed() };
+struct PrevSigAction(UnsafeCell<libc::sigaction>);
+
+// SAFETY: Written once inside `install_signal_handler`'s `OnceLock` before
+// `segv_handler` can read it, and only read (by copy) thereafter.
+unsafe impl Sync for PrevSigAction {}
+
+impl PrevSigAction {
+    const fn zeroed() -> Self {
+        // SAFETY: `libc::sigaction` is a plain C POD struct where all-zeros is valid.
+        Self(UnsafeCell::new(unsafe { std::mem::zeroed() }))
+    }
+
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut libc::sigaction {
+        self.0.get()
+    }
+
+    #[inline]
+    unsafe fn load(&self) -> libc::sigaction {
+        // SAFETY: Initialized once during `sigaction` installation before `segv_handler` runs.
+        unsafe { *self.0.get() }
+    }
+}
+
+static PREV_SIGACTION: PrevSigAction = PrevSigAction::zeroed();
 
 thread_local! {
     /// Pointer to the currently executing domain/fiber's [`TrapFrame`] on this OS thread.
     static ACTIVE_TRAP_FRAME: UnsafeCell<*mut TrapFrame> = const { UnsafeCell::new(ptr::null_mut()) };
+    /// Fast-path flag indicating whether this OS thread already installed its alt stack.
+    static ALT_STACK_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Per-thread alternate signal stack so stack-guard `SIGSEGV` faults can always be handled.
     static ALT_STACK: UnsafeCell<Option<AltSignalStack>> = const { UnsafeCell::new(None) };
 }
@@ -198,11 +224,22 @@ impl Drop for AltSignalStack {
 }
 
 /// Installs an alternate signal stack on the calling OS thread once.
+#[inline]
 pub fn ensure_thread_alt_stack() -> Result<(), MemoryError> {
+    if ALT_STACK_READY.with(std::cell::Cell::get) {
+        return Ok(());
+    }
+    ensure_thread_alt_stack_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_thread_alt_stack_slow() -> Result<(), MemoryError> {
     ALT_STACK.with(|cell| {
         // SAFETY: Thread-local access; initialized at most once per thread.
         let slot = unsafe { &mut *cell.get() };
         if slot.is_some() {
+            ALT_STACK_READY.with(|f| f.set(true));
             return Ok(());
         }
         let len = 64 * 1024;
@@ -217,6 +254,7 @@ pub fn ensure_thread_alt_stack() -> Result<(), MemoryError> {
         let rc = unsafe { libc::sigaltstack(&ss, ptr::null_mut()) };
         if rc == 0 {
             *slot = Some(AltSignalStack { _region: region });
+            ALT_STACK_READY.with(|f| f.set(true));
             Ok(())
         } else {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -227,7 +265,7 @@ pub fn ensure_thread_alt_stack() -> Result<(), MemoryError> {
 
 /// Swaps the calling thread's active [`TrapFrame`] pointer and returns the previous one.
 #[inline(never)]
-pub(crate) fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFrame {
+fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFrame {
     ACTIVE_TRAP_FRAME.with(|cell| {
         compiler_fence(Ordering::SeqCst);
         // SAFETY: Thread-local pointer read/write.
@@ -237,6 +275,28 @@ pub(crate) fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFram
         compiler_fence(Ordering::SeqCst);
         prev
     })
+}
+
+/// RAII guard that activates a [`TrapFrame`] on the current OS thread and
+/// unconditionally restores the previous frame on [`Drop`].
+pub(crate) struct TrapFrameGuard {
+    prev: *mut TrapFrame,
+}
+
+impl TrapFrameGuard {
+    #[inline(never)]
+    pub(crate) fn activate(new_frame: *mut TrapFrame) -> Self {
+        Self {
+            prev: swap_active_trap_frame(new_frame),
+        }
+    }
+}
+
+impl Drop for TrapFrameGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        let _ = swap_active_trap_frame(self.prev);
+    }
 }
 
 /// Installs the process-wide `SIGSEGV` trap handler once and ensures the calling
@@ -251,7 +311,7 @@ pub fn install_signal_handler() -> Result<(), MemoryError> {
         // stores the previous disposition in `PREV_SIGACTION`.
         unsafe {
             libc::sigemptyset(&mut sa.sa_mask);
-            let rc = libc::sigaction(libc::SIGSEGV, &sa, &raw mut PREV_SIGACTION);
+            let rc = libc::sigaction(libc::SIGSEGV, &sa, PREV_SIGACTION.as_mut_ptr());
             if rc == 0 {
                 Ok(())
             } else {
@@ -337,7 +397,7 @@ unsafe extern "C" fn segv_handler(
     // (preserving embedder handlers and Rust's stack-overflow reporting), or
     // restore default disposition and re-raise so host bugs never go masked.
     unsafe {
-        let old = PREV_SIGACTION;
+        let old = PREV_SIGACTION.load();
         let handler_addr = old.sa_sigaction;
         if (old.sa_flags & libc::SA_SIGINFO) != 0 && handler_addr != 0 {
             let prev: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
@@ -521,4 +581,37 @@ pub(crate) fn enter_jit_fn() -> EnterJitFn {
 pub(crate) unsafe fn raise_trap(trap_frame: *mut TrapFrame, code: TrapCode) -> ! {
     // SAFETY: Caller guarantees `trap_frame` is active on the current stack.
     unsafe { (trampolines().raise)(trap_frame, code as u64) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn current_active_trap_frame() -> *mut TrapFrame {
+        ACTIVE_TRAP_FRAME.with(|cell| unsafe { *cell.get() })
+    }
+
+    #[test]
+    fn trap_frame_guard_restores_nested_and_unwound_frames() {
+        let before = current_active_trap_frame();
+        let mut outer = TrapFrame::default();
+        let mut inner = TrapFrame::default();
+        let outer_ptr = &raw mut outer;
+        let inner_ptr = &raw mut inner;
+
+        {
+            let _g1 = TrapFrameGuard::activate(outer_ptr);
+            assert_eq!(current_active_trap_frame(), outer_ptr);
+
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _g2 = TrapFrameGuard::activate(inner_ptr);
+                assert_eq!(current_active_trap_frame(), inner_ptr);
+                panic!("unwind inner guard");
+            }));
+            assert!(caught.is_err());
+            assert_eq!(current_active_trap_frame(), outer_ptr);
+        }
+
+        assert_eq!(current_active_trap_frame(), before);
+    }
 }

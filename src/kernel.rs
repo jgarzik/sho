@@ -19,7 +19,7 @@ use crate::ipc::{
 use crate::runtime::{
     FUEL_BYTES_PER_UNIT, HostCaller, Imports, Instance, InstanceConfig, LinkError, Val, VmCtx,
 };
-use crate::trap::{Trap, ensure_thread_alt_stack, install_signal_handler, swap_active_trap_frame};
+use crate::trap::{Trap, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler};
 
 /// Default maximum byte length of one `sho.log` message (64 KiB).
 pub const DEFAULT_MAX_LOG_MESSAGE_BYTES: usize = 64 * 1024;
@@ -249,18 +249,28 @@ thread_local! {
     static ACTIVE_FIBER: std::cell::RefCell<Option<ActiveFiberCtx>> = const { std::cell::RefCell::new(None) };
 }
 
-#[inline(never)]
-fn set_active_fiber(ctx: ActiveFiberCtx) {
-    ACTIVE_FIBER.with(|cell| {
-        *cell.borrow_mut() = Some(ctx);
-    });
+/// RAII guard that binds an active [`ActiveFiberCtx`] to the calling worker
+/// thread and restores any previous context on [`Drop`].
+struct ActiveFiberGuard {
+    prev: Option<ActiveFiberCtx>,
 }
 
-#[inline(never)]
-fn clear_active_fiber() {
-    ACTIVE_FIBER.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
+impl ActiveFiberGuard {
+    #[inline(never)]
+    fn activate(ctx: ActiveFiberCtx) -> Self {
+        let prev = ACTIVE_FIBER.with(|cell| cell.borrow_mut().replace(ctx));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveFiberGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_FIBER.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
 }
 
 #[inline(never)]
@@ -383,9 +393,8 @@ impl Kernel {
 
         let mut instance = Instance::instantiate_unstarted(spec.module, &imports, spec.config)?;
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
-        let (guard_start, guard_end) = stack.guard_range();
         let cancelled = Arc::new(AtomicBool::new(false));
-        instance.set_stack_guard(guard_start, guard_end, stack.host_stack_limit());
+        instance.set_stack_bounds(stack.bounds());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
         instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
 
@@ -536,20 +545,18 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
 
     let exec_ptr: *mut DomainExec = &raw mut *exec;
     let trap_frame_ptr = exec.instance.trap_frame_ptr();
-    let prev_trap = swap_active_trap_frame(trap_frame_ptr);
+    {
+        let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
+        let _fiber_guard = ActiveFiberGuard::activate(ActiveFiberCtx {
+            exec_ptr,
+            slot: Arc::clone(&slot),
+            shared: Arc::clone(shared),
+        });
 
-    set_active_fiber(ActiveFiberCtx {
-        exec_ptr,
-        slot: Arc::clone(&slot),
-        shared: Arc::clone(shared),
-    });
-
-    // SAFETY: `exec` is pinned in its `Box` for the entire slice; switches into the fiber
-    // stack and returns when the fiber yields, blocks, or finishes.
-    unsafe { fiber_switch(&raw mut exec.worker_sched_rsp, exec.saved_rsp) };
-
-    clear_active_fiber();
-    swap_active_trap_frame(prev_trap);
+        // SAFETY: `exec` is pinned in its `Box` for the entire slice; switches into the fiber
+        // stack and returns when the fiber yields, blocks, or finishes.
+        unsafe { fiber_switch(&raw mut exec.worker_sched_rsp, exec.saved_rsp) };
+    }
 
     let reason = exec.yield_reason;
     match reason {
@@ -756,8 +763,11 @@ fn register_kernel_abi(
                             Err(_) => return Ok(vec![Val::I32(-1)]),
                         }
                     };
-                    let (waiter, dom_id) = match prepare_block_waiter() {
-                        BlockPrep::Ready(id, wake) => (Some((id, wake)), Some(id)),
+                    let (mut block_guard, waiter) = match prepare_block_waiter() {
+                        BlockPrep::Ready(guard, wake) => {
+                            let id = guard.dom_id();
+                            (Some(guard), Some((id, wake)))
+                        }
                         BlockPrep::Cancelled => {
                             caller.mark_cancelled();
                             return Ok(vec![Val::I32(-2)]);
@@ -766,18 +776,16 @@ fn register_kernel_abi(
                     };
                     let ChannelTransport::InProcess(ch) = transport;
                     match ch.try_send(payload, waiter) {
-                        Ok(()) => {
-                            cancel_block_state();
-                            return Ok(vec![Val::I32(0)]);
-                        }
+                        Ok(()) => return Ok(vec![Val::I32(0)]),
                         Err((ChannelError::Full, returned)) => {
                             payload = returned;
-                            let Some(id) = dom_id else {
+                            let Some(guard) = block_guard.take() else {
                                 return Err(
                                     "blocking ipc_send requires an active kernel fiber".to_owned()
                                 );
                             };
-                            if !current_fiber_yield(YieldReason::Blocked) {
+                            let id = guard.dom_id();
+                            if !guard.commit_and_yield() {
                                 ch.remove_waiter(id);
                                 return Err(
                                     "blocking ipc_send requires an active kernel fiber".to_owned()
@@ -789,19 +797,13 @@ fn register_kernel_abi(
                                 return Ok(vec![Val::I32(-2)]);
                             }
                         }
-                        Err((ChannelError::Closed, _)) => {
-                            cancel_block_state();
-                            return Ok(vec![Val::I32(-2)]);
-                        }
+                        Err((ChannelError::Closed, _)) => return Ok(vec![Val::I32(-2)]),
                         Err((
                             ChannelError::MessageTooLarge
                             | ChannelError::Empty
                             | ChannelError::BufferTooSmall(_),
                             _,
-                        )) => {
-                            cancel_block_state();
-                            return Ok(vec![Val::I32(-3)]);
-                        }
+                        )) => return Ok(vec![Val::I32(-3)]),
                     }
                 }
             },
@@ -854,8 +856,11 @@ fn register_kernel_abi(
                             Err(_) => return Ok(vec![Val::I32(-1)]),
                         }
                     };
-                    let (waiter, dom_id) = match prepare_block_waiter() {
-                        BlockPrep::Ready(id, wake) => (Some((id, wake)), Some(id)),
+                    let (mut block_guard, waiter) = match prepare_block_waiter() {
+                        BlockPrep::Ready(guard, wake) => {
+                            let id = guard.dom_id();
+                            (Some(guard), Some((id, wake)))
+                        }
                         BlockPrep::Cancelled => {
                             caller.mark_cancelled();
                             return Ok(vec![Val::I32(-2)]);
@@ -865,7 +870,8 @@ fn register_kernel_abi(
                     let ChannelTransport::InProcess(ch) = transport;
                     match ch.try_recv_bounded(buf_cap as usize, waiter) {
                         Ok(msg) => {
-                            cancel_block_state();
+                            // Restore `SchedState::Running` before `consume_fuel` may yield.
+                            drop(block_guard);
                             let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
                             if caller.consume_fuel(fuel_units).is_err() {
                                 return Ok(vec![Val::I32(-2)]);
@@ -883,7 +889,7 @@ fn register_kernel_abi(
                             return Ok(vec![Val::I32(msg.len() as i32)]);
                         }
                         Err(ChannelError::BufferTooSmall(needed)) => {
-                            cancel_block_state();
+                            drop(block_guard);
                             if out_len_ptr != 0
                                 && caller
                                     .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
@@ -894,12 +900,13 @@ fn register_kernel_abi(
                             return Ok(vec![Val::I32(-5)]);
                         }
                         Err(ChannelError::Empty) => {
-                            let Some(id) = dom_id else {
+                            let Some(guard) = block_guard.take() else {
                                 return Err(
                                     "blocking ipc_recv requires an active kernel fiber".to_owned()
                                 );
                             };
-                            if !current_fiber_yield(YieldReason::Blocked) {
+                            let id = guard.dom_id();
+                            if !guard.commit_and_yield() {
                                 ch.remove_waiter(id);
                                 return Err(
                                     "blocking ipc_recv requires an active kernel fiber".to_owned()
@@ -911,14 +918,8 @@ fn register_kernel_abi(
                                 return Ok(vec![Val::I32(-2)]);
                             }
                         }
-                        Err(ChannelError::Closed) => {
-                            cancel_block_state();
-                            return Ok(vec![Val::I32(-2)]);
-                        }
-                        Err(_) => {
-                            cancel_block_state();
-                            return Ok(vec![Val::I32(-3)]);
-                        }
+                        Err(ChannelError::Closed) => return Ok(vec![Val::I32(-2)]),
+                        Err(_) => return Ok(vec![Val::I32(-3)]),
                     }
                 }
             },
@@ -988,8 +989,43 @@ fn register_kernel_abi(
     }
 }
 
+/// RAII guard for the `Running -> Blocking` transition around a channel wait.
+///
+/// Unless consumed via [`Self::commit_and_yield`], dropping this guard
+/// unconditionally restores the active fiber's state to `SchedState::Running`.
+struct BlockWaiterGuard {
+    dom_id: DomainId,
+    armed: bool,
+}
+
+impl BlockWaiterGuard {
+    #[inline]
+    const fn dom_id(&self) -> DomainId {
+        self.dom_id
+    }
+
+    #[inline(never)]
+    fn commit_and_yield(mut self) -> bool {
+        self.armed = false;
+        current_fiber_yield(YieldReason::Blocked)
+    }
+}
+
+impl Drop for BlockWaiterGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if self.armed {
+            ACTIVE_FIBER.with(|cell| {
+                if let Some(ctx) = cell.borrow().as_ref() {
+                    *ctx.slot.state.lock().unwrap() = SchedState::Running;
+                }
+            });
+        }
+    }
+}
+
 enum BlockPrep {
-    Ready(DomainId, WakeFn),
+    Ready(BlockWaiterGuard, WakeFn),
     Cancelled,
     NoActiveFiber,
 }
@@ -1016,17 +1052,14 @@ fn prepare_block_waiter() -> BlockPrep {
                 shared.wake_domain(&slot);
             }
         });
-        BlockPrep::Ready(dom_id, wake)
+        BlockPrep::Ready(
+            BlockWaiterGuard {
+                dom_id,
+                armed: true,
+            },
+            wake,
+        )
     })
-}
-
-#[inline(never)]
-fn cancel_block_state() {
-    ACTIVE_FIBER.with(|cell| {
-        if let Some(ctx) = cell.borrow().as_ref() {
-            *ctx.slot.state.lock().unwrap() = SchedState::Running;
-        }
-    });
 }
 
 #[cfg(test)]
