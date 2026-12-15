@@ -1,11 +1,11 @@
 //! Build-time AOT compilation of WebAssembly modules directly into ELF
 //! `.text`, `.data.rel.ro`, and `.rodata` sections.
 //!
-//! Downstream Rust binaries (including `sho-cli` and future browser wrappers)
-//! add `sho` to both `[dependencies]` and `[build-dependencies]`, invoke
-//! [`emit_builtin`] inside `build.rs`, and include the generated static module
-//! with [`crate::include_builtin!`]. At runtime the compiled module starts in
-//! O(1) with zero decode, validation, JIT compilation, `mmap`, or `HashMap`
+//! Downstream Rust binaries (such as `sho-cli`) add `sho` to both
+//! `[dependencies]` and `[build-dependencies]`, invoke [`emit_builtin`] inside
+//! `build.rs`, and include the generated static module with
+//! [`crate::include_builtin!`]. At runtime the compiled module starts in O(1)
+//! with zero decode, validation, JIT compilation, `mmap`, or `HashMap`
 //! construction.
 
 use std::fmt::{self, Write as _};

@@ -20,6 +20,6 @@ Rules that are easy to miss:
 - An unimplemented WebAssembly instruction or proposal must fail explicitly,
   never act as a no-op.
 - Every semantic change carries a unit or integration test run by
-  `cargo test`.
+  `cargo test --workspace`.
 - Commit sequentially to `updates`; never amend commits; never create
   changelog files.

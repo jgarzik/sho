@@ -1,14 +1,14 @@
 # Contributing to sho
 
 Welcome to `sho`. This project values small, idiomatic Rust, strict
-semantics, explicit failure on unimplemented features, and zero unnecessary
+semantics, explicit failure on unimplemented features, and minimal
 abstractions.
 
 ## Prerequisites
 
-- Linux 6.1 or newer (for `io_uring` `SINGLE_ISSUER`, `DEFER_TASKRUN`, and
-  `IORING_OP_MSG_RING`) on an `x86-64-v3` CPU (AVX2, BMI1, BMI2, LZCNT,
-  TZCNT, POPCNT).
+- Linux 6.1 or newer (for `io_uring` `SINGLE_ISSUER`, `DEFER_TASKRUN`,
+  `TASKRUN_FLAG`, and `IORING_OP_MSG_RING`) on an `x86-64-v3` CPU (AVX2,
+  BMI1, BMI2, LZCNT, TZCNT, POPCNT).
 - Rust 1.96 or newer with the `wasm32-unknown-unknown` target installed:
 
 ```bash
@@ -33,18 +33,15 @@ nice cargo build --workspace --release --locked
 
 `cargo test --workspace` runs:
 
-- Unit tests across `sho` (LEB128, decoder, validator, x86-64 instruction
-  encoding, PIC codegen and AOT, `io_uring`, memory/trap guards,
-  runtime/fuel/host contracts, capability tables, `CompletionRing`, and
-  `sho.ring_enter` SMP scheduling) and `sho-cli` (compiled-in ELF `.text`
-  `wasm/js` execution).
+- Unit tests across `sho` (decoder, validator, x86-64 emitter, PIC/AOT,
+  `io_uring`, memory/traps, runtime, IPC, and SMP kernel) and `sho-cli`.
 - Compile-fail encapsulation doctests.
 - Exhaustive instruction tests (`tests/wasm_ops.rs`).
 - Official WebAssembly Core 3.0 `.wast` specification tests
-  (`tests/wasm_spec.rs`, 26,206 assertions across 113 files from
-  `WebAssembly/spec` `main`).
+  (`tests/wasm_spec.rs`).
 - End-to-end integration and SMP `io_uring`/`CompletionRing` stress tests
-  (`tests/integration.rs`).
+  (`tests/integration.rs`), plus `sho` binary CLI tests
+  (`sho-cli/tests/cli.rs`).
 
 `cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
 ECMAScript subset compliance and adversarial unit tests for `wasm/js`.
@@ -63,11 +60,10 @@ ECMAScript subset compliance and adversarial unit tests for `wasm/js`.
 - **Fail fast on missing features.** An unimplemented WebAssembly opcode or
   proposal must return an explicit error, never act as a no-op.
 - **Test every semantic change.** Pure functions get focused unit tests;
-  runtime, trap, IPC, `io_uring`, SMP, and guest behaviors get integration
-  tests under `tests/`.
-- **Keep docs current.** Update affected documentation in the same commit
-  as the code change. Follow 78–80 column wrapping and sentence-case
-  headings.
+  runtime, trap, IPC, `io_uring`, SMP, CLI, and guest behaviors get
+  integration tests under `tests/`.
+- **Keep docs current.** Update affected documentation in the same commit as
+  the code change. Wrap prose at 78–80 columns and use sentence-case headings.
 - **Commit cleanly on `updates`.** Use small, logical, bisectable commits
   that each build and pass all checks. Never amend commits. Never create
   changelog files; git history is the changelog.

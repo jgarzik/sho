@@ -6,7 +6,7 @@
 //!
 //! Explicitly deferred Core 3.0 proposals (WasmGC / typed references, v128 SIMD,
 //! Memory64, Exception Handling) fail fast with `DecodeError::UnsupportedFeature`
-//! and are counted separately as skipped pending Milestone 2.
+//! and are counted separately as skipped until implemented.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,7 +25,7 @@ use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, Wast
 /// function references), cross-module non-function imports (imported memories,
 /// tables, or globals), or pure WAT text-lexer grammar rules.
 const SKIP_WHOLE_FILES: &[&str] = &[
-    // Deferred Core 3.0 WasmGC / typed-function-reference proposal files (Milestone 2).
+    // Deferred Core 3.0 WasmGC / typed-function-reference proposal files.
     "br_on_non_null.wast",
     "br_on_null.wast",
     "call_ref.wast",

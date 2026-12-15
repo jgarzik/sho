@@ -3,8 +3,7 @@
 //! Domains hold zero ambient authority. Every external resource or peer channel
 //! is referenced through a generation-checked [`CapHandle`] carrying explicit
 //! [`Rights`]. Channels expose one uniform transport abstraction
-//! ([`ChannelTransport`]) so future Linux cross-process (`socketpair`/`memfd`)
-//! transports plug in without changing guest WASM code.
+//! ([`ChannelTransport`]) behind `sho.ring_enter`.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -299,10 +298,7 @@ impl InProcessChannel {
     }
 }
 
-/// Transport backing a capability-addressed IPC channel.
-///
-/// Future OS-process isolation plugs a Linux `socketpair` / `memfd` variant
-/// here while keeping the guest `sho.ipc_*` ABI unchanged.
+/// Transport backing a capability-addressed IPC channel behind `sho.ring_enter`.
 #[derive(Clone)]
 pub enum ChannelTransport {
     InProcess(Arc<InProcessChannel>),
@@ -496,7 +492,7 @@ impl CapTable {
         Self::default()
     }
 
-    /// Grants or revokes permission for the domain to call `sho.log`.
+    /// Grants or revokes permission for the domain to emit `OP_LOG` via `sho.ring_enter`.
     pub fn set_allow_log(&mut self, allow: bool) {
         self.allow_log = allow;
     }
