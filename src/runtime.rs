@@ -1,0 +1,1321 @@
+//! WebAssembly runtime state (`VmCtx`, `Instance`, host imports, and helpers).
+//!
+//! Each [`Instance`] owns isolated linear memories, globals, tables, and
+//! passive data/element segments while sharing immutable compiled machine code
+//! via `Arc<CompiledModule>`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::ptr;
+use std::sync::Arc;
+
+use crate::binary::{
+    DataMode, ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr, MAX_MEM32_PAGES,
+    PAGE_SIZE, RefType, ValType,
+};
+use crate::compile::CompiledModule;
+use crate::memory::{LinearMemory, MemoryError};
+use crate::trap::{
+    Trap, TrapCode, TrapFrame, enter_jit_fn, install_signal_handler, raise_trap,
+    swap_active_trap_frame,
+};
+
+/// Sentinel value representing a null `funcref` or `externref` in 64-bit slots.
+pub const NULL_REF: u64 = u64::MAX;
+
+/// Default per-slice fuel before invoking the preemption hook (if installed).
+pub const DEFAULT_FUEL_SLICE: u64 = 10_000;
+
+/// Typed WebAssembly runtime value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Val {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    FuncRef(Option<u32>),
+    ExternRef(Option<u64>),
+}
+
+impl Val {
+    pub const fn val_type(self) -> ValType {
+        match self {
+            Self::I32(_) => ValType::I32,
+            Self::I64(_) => ValType::I64,
+            Self::F32(_) => ValType::F32,
+            Self::F64(_) => ValType::F64,
+            Self::FuncRef(_) => ValType::FuncRef,
+            Self::ExternRef(_) => ValType::ExternRef,
+        }
+    }
+
+    pub fn to_raw(self) -> u64 {
+        match self {
+            Self::I32(v) => u64::from(v as u32),
+            Self::I64(v) => v as u64,
+            Self::F32(v) => u64::from(v.to_bits()),
+            Self::F64(v) => v.to_bits(),
+            Self::FuncRef(Some(idx)) => u64::from(idx),
+            Self::FuncRef(None) | Self::ExternRef(None) => NULL_REF,
+            Self::ExternRef(Some(v)) => v,
+        }
+    }
+
+    pub fn from_raw(ty: ValType, raw: u64) -> Self {
+        match ty {
+            ValType::I32 => Self::I32(raw as i32),
+            ValType::I64 => Self::I64(raw as i64),
+            ValType::F32 => Self::F32(f32::from_bits(raw as u32)),
+            ValType::F64 => Self::F64(f64::from_bits(raw)),
+            ValType::FuncRef => {
+                if raw == NULL_REF {
+                    Self::FuncRef(None)
+                } else {
+                    Self::FuncRef(Some(raw as u32))
+                }
+            }
+            ValType::ExternRef => {
+                if raw == NULL_REF {
+                    Self::ExternRef(None)
+                } else {
+                    Self::ExternRef(Some(raw))
+                }
+            }
+        }
+    }
+
+    pub fn as_i32(self) -> Option<i32> {
+        match self {
+            Self::I32(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::I64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(self) -> Option<f32> {
+        match self {
+            Self::F32(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::F64(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// Errors returned during module linking and instantiation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    MissingImport {
+        module: String,
+        name: String,
+    },
+    ImportTypeMismatch {
+        module: String,
+        name: String,
+    },
+    UnsupportedImportKind {
+        module: String,
+        name: String,
+    },
+    ExportNotFound(String),
+    ArgumentMismatch {
+        expected: usize,
+        found: usize,
+    },
+    ArgumentTypeMismatch {
+        index: usize,
+        expected: ValType,
+        found: ValType,
+    },
+    Memory(MemoryError),
+    Trap(Trap),
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingImport { module, name } => {
+                write!(f, "missing import `{module}.{name}`")
+            }
+            Self::ImportTypeMismatch { module, name } => {
+                write!(f, "import `{module}.{name}` signature mismatch")
+            }
+            Self::UnsupportedImportKind { module, name } => {
+                write!(f, "unsupported import kind for `{module}.{name}`")
+            }
+            Self::ExportNotFound(name) => write!(f, "export `{name}` not found"),
+            Self::ArgumentMismatch { expected, found } => {
+                write!(f, "expected {expected} arguments, got {found}")
+            }
+            Self::ArgumentTypeMismatch {
+                index,
+                expected,
+                found,
+            } => write!(
+                f,
+                "argument {index} type mismatch: expected {expected:?}, got {found:?}"
+            ),
+            Self::Memory(e) => write!(f, "{e}"),
+            Self::Trap(t) => write!(f, "{t}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+/// Safe view handed to registered host functions when invoked by guest WASM.
+pub struct HostCaller<'a> {
+    instance: &'a mut Instance,
+}
+
+impl<'a> HostCaller<'a> {
+    /// Immutable slice over committed bytes of linear memory `mem_idx`.
+    pub fn memory(&self, mem_idx: usize) -> Option<&[u8]> {
+        self.instance
+            .memories
+            .get(mem_idx)
+            .map(LinearMemory::as_slice)
+    }
+
+    /// Mutable slice over committed bytes of linear memory `mem_idx`.
+    pub fn memory_mut(&mut self, mem_idx: usize) -> Option<&mut [u8]> {
+        self.instance
+            .memories
+            .get_mut(mem_idx)
+            .map(LinearMemory::as_mut_slice)
+    }
+
+    /// Reads a UTF-8 slice from linear memory `0`.
+    pub fn read_str(&self, ptr: u32, len: u32) -> Result<&str, String> {
+        let mem = self
+            .memory(0)
+            .ok_or_else(|| "no linear memory 0".to_owned())?;
+        let start = ptr as usize;
+        let end = start
+            .checked_add(len as usize)
+            .ok_or_else(|| "pointer overflow".to_owned())?;
+        let bytes = mem
+            .get(start..end)
+            .ok_or_else(|| "guest memory slice out of bounds".to_owned())?;
+        std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 from guest".to_owned())
+    }
+
+    /// Writes `data` into linear memory `0` at `ptr`, checking bounds.
+    pub fn write_bytes(&mut self, ptr: u32, data: &[u8]) -> Result<(), String> {
+        let mem = self
+            .memory_mut(0)
+            .ok_or_else(|| "no linear memory 0".to_owned())?;
+        let start = ptr as usize;
+        let end = start
+            .checked_add(data.len())
+            .ok_or_else(|| "pointer overflow".to_owned())?;
+        let dst = mem
+            .get_mut(start..end)
+            .ok_or_else(|| "guest memory write out of bounds".to_owned())?;
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+}
+
+/// Host callback invoked by guest WASM imports.
+pub type HostCallback =
+    Arc<dyn Fn(&mut HostCaller<'_>, &[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
+
+/// Default-deny import table explicitly granted to a sandboxed instance.
+#[derive(Clone, Default)]
+pub struct Imports {
+    funcs: HashMap<(String, String), (FuncType, HostCallback)>,
+}
+
+impl Imports {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a typed host function under `(module, name)`.
+    pub fn add_func<F>(
+        &mut self,
+        module: impl Into<String>,
+        name: impl Into<String>,
+        params: Vec<ValType>,
+        results: Vec<ValType>,
+        func: F,
+    ) where
+        F: Fn(&mut HostCaller<'_>, &[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
+    {
+        self.funcs.insert(
+            (module.into(), name.into()),
+            (FuncType { params, results }, Arc::new(func)),
+        );
+    }
+}
+
+/// Configuration bounds for a sandboxed [`Instance`].
+#[derive(Clone, Copy, Debug)]
+pub struct InstanceConfig {
+    /// Hard cap on pages per linear memory (default: 1024 pages = 64 MiB).
+    pub max_memory_pages: u32,
+    /// Total execution fuel budget (`u64::MAX` for unlimited).
+    pub fuel_budget: u64,
+    /// Fuel per preemption slice.
+    pub fuel_slice: u64,
+}
+
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            max_memory_pages: 1024,
+            fuel_budget: u64::MAX,
+            fuel_slice: DEFAULT_FUEL_SLICE,
+        }
+    }
+}
+
+/// Runtime table storage for a single WebAssembly table.
+pub struct Table {
+    pub elem_type: RefType,
+    pub max: Option<u32>,
+    pub elems: Vec<u64>,
+}
+
+/// ABI-stable per-memory pointer/size descriptor exposed to JIT code.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryView {
+    pub base: *mut u8,
+    pub byte_len: usize,
+}
+
+/// ABI-stable execution context passed to JIT code in pinned register `rbx`.
+#[repr(C)]
+pub struct VmCtx {
+    pub memories: *mut MemoryView,
+    pub globals: *mut u64,
+    pub func_ptrs: *const *const u8,
+    pub call_args: *mut u64,
+    pub call_rets: *mut u64,
+    pub fuel_remaining: u64,
+    pub fuel_budget: u64,
+    pub fuel_slice: u64,
+    pub fuel_yield_hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
+    pub yield_user_data: *mut u8,
+    pub instance: *mut Instance,
+    pub trap_frame: *mut TrapFrame,
+}
+
+/// Live WebAssembly module instance with isolated memory, globals, and tables.
+pub struct Instance {
+    compiled: Arc<CompiledModule>,
+    memories: Vec<LinearMemory>,
+    memory_views: Vec<MemoryView>,
+    globals: Vec<u64>,
+    tables: Vec<Table>,
+    data_segments: Vec<Option<Vec<u8>>>,
+    elem_segments: Vec<Option<Vec<u64>>>,
+    func_ptrs: Vec<*const u8>,
+    host_funcs: Vec<(FuncType, HostCallback)>,
+    call_args: Vec<u64>,
+    call_rets: Vec<u64>,
+    ctx: Box<VmCtx>,
+    trap_frame: Box<TrapFrame>,
+    last_host_error: Option<String>,
+}
+
+// SAFETY: An `Instance` owns all its linear memories, globals, tables, and
+// contexts exclusively; it is moved between worker threads only when paused.
+unsafe impl Send for Instance {}
+
+impl Instance {
+    /// Instantiates a compiled module with explicit default-deny `imports` and `config`.
+    pub fn instantiate(
+        compiled: Arc<CompiledModule>,
+        imports: &Imports,
+        config: InstanceConfig,
+    ) -> Result<Box<Self>, LinkError> {
+        install_signal_handler();
+
+        let vm = &compiled.validated;
+        let module = &vm.module;
+
+        // 1. Resolve imports (default-deny).
+        let mut host_funcs = Vec::new();
+        for imp in &module.imports {
+            match imp.desc {
+                ImportDesc::Func(ty_idx) => {
+                    let expected = &module.types[ty_idx as usize];
+                    let Some((got_ty, cb)) =
+                        imports.funcs.get(&(imp.module.clone(), imp.name.clone()))
+                    else {
+                        return Err(LinkError::MissingImport {
+                            module: imp.module.clone(),
+                            name: imp.name.clone(),
+                        });
+                    };
+                    if got_ty != expected {
+                        return Err(LinkError::ImportTypeMismatch {
+                            module: imp.module.clone(),
+                            name: imp.name.clone(),
+                        });
+                    }
+                    host_funcs.push((expected.clone(), Arc::clone(cb)));
+                }
+                _ => {
+                    return Err(LinkError::UnsupportedImportKind {
+                        module: imp.module.clone(),
+                        name: imp.name.clone(),
+                    });
+                }
+            }
+        }
+
+        // 2. Allocate isolated 8 GiB guard-page linear memories.
+        let mut memories = Vec::with_capacity(module.memories.len());
+        let mut memory_views = Vec::with_capacity(module.memories.len());
+        for mt in &module.memories {
+            let mem = LinearMemory::new(mt.limits.min, mt.limits.max, config.max_memory_pages)
+                .map_err(LinkError::Memory)?;
+            memory_views.push(MemoryView {
+                base: mem.base_ptr(),
+                byte_len: mem.byte_len(),
+            });
+            memories.push(mem);
+        }
+
+        // 3. Evaluate global initializers.
+        let mut globals = Vec::with_capacity(module.globals.len());
+        for g in &module.globals {
+            let val = eval_const_expr(&g.init, &globals);
+            globals.push(val);
+        }
+
+        // 4. Allocate tables initialized to NULL_REF.
+        let mut tables = Vec::with_capacity(module.tables.len());
+        for tt in &module.tables {
+            let len = tt.limits.min as usize;
+            tables.push(Table {
+                elem_type: tt.elem_type,
+                max: tt.limits.max,
+                elems: vec![NULL_REF; len],
+            });
+        }
+
+        // 5. Prepare element segments and apply active ones.
+        let mut elem_segments = Vec::with_capacity(module.elements.len());
+        for seg in &module.elements {
+            let values: Vec<u64> = match &seg.items {
+                ElemItems::FuncIndices(idxs) => idxs.iter().map(|&i| u64::from(i)).collect(),
+                ElemItems::Exprs(exprs) => {
+                    exprs.iter().map(|e| eval_const_expr(e, &globals)).collect()
+                }
+            };
+            match &seg.mode {
+                ElemMode::Active { table_idx, offset } => {
+                    let off = eval_const_expr(offset, &globals) as u32 as usize;
+                    let tab = &mut tables[*table_idx as usize];
+                    let end = off
+                        .checked_add(values.len())
+                        .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
+                    if end > tab.elems.len() {
+                        return Err(LinkError::Trap(Trap::UndefinedElement));
+                    }
+                    tab.elems[off..end].copy_from_slice(&values);
+                    elem_segments.push(None);
+                }
+                ElemMode::Passive => elem_segments.push(Some(values)),
+                ElemMode::Declarative => elem_segments.push(None),
+            }
+        }
+
+        // 6. Prepare data segments and copy active ones into linear memory.
+        let mut data_segments = Vec::with_capacity(module.data.len());
+        for seg in &module.data {
+            match &seg.mode {
+                DataMode::Active { mem_idx, offset } => {
+                    let off = eval_const_expr(offset, &globals) as u32 as usize;
+                    let mem = &mut memories[*mem_idx as usize];
+                    let end = off
+                        .checked_add(seg.data.len())
+                        .ok_or(LinkError::Trap(Trap::MemoryOutOfBounds))?;
+                    if end > mem.byte_len() {
+                        return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
+                    }
+                    mem.as_mut_slice()[off..end].copy_from_slice(&seg.data);
+                    data_segments.push(None);
+                }
+                DataMode::Passive => data_segments.push(Some(seg.data.clone())),
+            }
+        }
+
+        // 7. Build function pointer table (import stubs + compiled local functions).
+        let func_ptrs = compiled.func_ptrs();
+
+        // Determine scratch call_args / call_rets buffer sizes (at least 6 for rdi..r9).
+        let max_params = module
+            .types
+            .iter()
+            .map(|t| t.params.len())
+            .max()
+            .unwrap_or(0)
+            .max(6);
+        let max_results = module
+            .types
+            .iter()
+            .map(|t| t.results.len())
+            .max()
+            .unwrap_or(0)
+            .max(4);
+        let call_args = vec![0u64; max_params];
+        let call_rets = vec![0u64; max_results];
+
+        let mut trap_frame = Box::new(TrapFrame::default());
+        trap_frame.code_start = compiled.arena.base() as u64;
+        trap_frame.code_end = compiled.arena.end() as u64;
+
+        let initial_slice = config.fuel_budget.min(config.fuel_slice.max(1));
+        let remaining_budget = if config.fuel_budget == u64::MAX {
+            u64::MAX
+        } else {
+            config.fuel_budget - initial_slice
+        };
+
+        let ctx = Box::new(VmCtx {
+            memories: ptr::null_mut(),
+            globals: ptr::null_mut(),
+            func_ptrs: ptr::null(),
+            call_args: ptr::null_mut(),
+            call_rets: ptr::null_mut(),
+            fuel_remaining: initial_slice,
+            fuel_budget: remaining_budget,
+            fuel_slice: config.fuel_slice.max(1),
+            fuel_yield_hook: None,
+            yield_user_data: ptr::null_mut(),
+            instance: ptr::null_mut(),
+            trap_frame: ptr::null_mut(),
+        });
+
+        let mut instance = Box::new(Self {
+            compiled,
+            memories,
+            memory_views,
+            globals,
+            tables,
+            data_segments,
+            elem_segments,
+            func_ptrs,
+            host_funcs,
+            call_args,
+            call_rets,
+            ctx,
+            trap_frame,
+            last_host_error: None,
+        });
+        instance.sync_ctx_pointers();
+
+        // 8. Run `start` function if declared.
+        if let Some(start_idx) = instance.compiled.validated.module.start {
+            instance
+                .call_func_idx(start_idx, &[])
+                .map_err(LinkError::Trap)?;
+        }
+
+        Ok(instance)
+    }
+
+    fn sync_ctx_pointers(&mut self) {
+        let self_ptr: *mut Self = &raw mut *self;
+        self.ctx.memories = self.memory_views.as_mut_ptr();
+        self.ctx.globals = self.globals.as_mut_ptr();
+        self.ctx.func_ptrs = self.func_ptrs.as_ptr();
+        self.ctx.call_args = self.call_args.as_mut_ptr();
+        self.ctx.call_rets = self.call_rets.as_mut_ptr();
+        self.ctx.instance = self_ptr;
+        self.ctx.trap_frame = &raw mut *self.trap_frame;
+    }
+
+    /// Configures stack-guard bounds on this instance's [`TrapFrame`] (used by fiber runner).
+    pub fn set_stack_guard(&mut self, start: u64, end: u64) {
+        self.trap_frame.stack_guard_start = start;
+        self.trap_frame.stack_guard_end = end;
+    }
+
+    /// Installs a fuel-slice preemption hook and opaque user data pointer (used by scheduler).
+    pub fn set_fuel_yield_hook(
+        &mut self,
+        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
+        user_data: *mut u8,
+    ) {
+        self.ctx.fuel_yield_hook = hook;
+        self.ctx.yield_user_data = user_data;
+    }
+
+    /// Returns a raw pointer to this instance's [`TrapFrame`].
+    pub fn trap_frame_ptr(&mut self) -> *mut TrapFrame {
+        &raw mut *self.trap_frame
+    }
+
+    /// Returns remaining total fuel (current slice + banked budget).
+    pub fn fuel_remaining(&self) -> u64 {
+        if self.ctx.fuel_budget == u64::MAX {
+            u64::MAX
+        } else {
+            self.ctx.fuel_budget.saturating_add(self.ctx.fuel_remaining)
+        }
+    }
+
+    /// Reads linear memory `idx` bytes.
+    pub fn memory(&self, idx: usize) -> Option<&[u8]> {
+        self.memories.get(idx).map(LinearMemory::as_slice)
+    }
+
+    /// Mutably accesses linear memory `idx` bytes.
+    pub fn memory_mut(&mut self, idx: usize) -> Option<&mut [u8]> {
+        self.memories.get_mut(idx).map(LinearMemory::as_mut_slice)
+    }
+
+    /// Reads a global variable by export name.
+    pub fn get_global(&self, export_name: &str) -> Result<Val, LinkError> {
+        let exp = self
+            .compiled
+            .validated
+            .module
+            .exports
+            .iter()
+            .find(|e| e.name == export_name && e.kind == ExportKind::Global)
+            .ok_or_else(|| LinkError::ExportNotFound(export_name.to_owned()))?;
+        let ty = self.compiled.validated.globals[exp.index as usize].val_type;
+        Ok(Val::from_raw(ty, self.globals[exp.index as usize]))
+    }
+
+    /// Invokes an exported function by name.
+    pub fn call(&mut self, export_name: &str, args: &[Val]) -> Result<Vec<Val>, LinkError> {
+        let exp = self
+            .compiled
+            .validated
+            .module
+            .exports
+            .iter()
+            .find(|e| e.name == export_name && e.kind == ExportKind::Func)
+            .ok_or_else(|| LinkError::ExportNotFound(export_name.to_owned()))?;
+        let func_idx = exp.index;
+        let sig = self.compiled.validated.func_type(func_idx).clone();
+        if args.len() != sig.params.len() {
+            return Err(LinkError::ArgumentMismatch {
+                expected: sig.params.len(),
+                found: args.len(),
+            });
+        }
+        for (i, (arg, &expected)) in args.iter().zip(sig.params.iter()).enumerate() {
+            if arg.val_type() != expected {
+                return Err(LinkError::ArgumentTypeMismatch {
+                    index: i,
+                    expected,
+                    found: arg.val_type(),
+                });
+            }
+        }
+        self.call_func_idx(func_idx, args).map_err(LinkError::Trap)
+    }
+
+    /// Invokes any function by index (already type-checked by caller).
+    pub fn call_func_idx(&mut self, func_idx: u32, args: &[Val]) -> Result<Vec<Val>, Trap> {
+        self.sync_ctx_pointers();
+        self.last_host_error = None;
+        for (i, v) in args.iter().enumerate() {
+            self.call_args[i] = v.to_raw();
+        }
+        let func_ptr = self.func_ptrs[func_idx as usize];
+        let mem0_base = self
+            .memory_views
+            .first()
+            .map_or(ptr::null_mut(), |m| m.base);
+        let initial_fuel = self.ctx.fuel_remaining;
+        let trap_frame_ptr = &raw mut *self.trap_frame;
+        let vmctx_ptr = (&raw mut *self.ctx).cast::<u8>();
+
+        let prev_frame = swap_active_trap_frame(trap_frame_ptr);
+        // SAFETY: `trap_frame_ptr`, `vmctx_ptr`, and `func_ptr` remain live for the duration of
+        // the JIT invocation; `SIGSEGV` handler and `raise_trap` unwind cleanly into `enter_jit`.
+        let code = unsafe {
+            (enter_jit_fn())(trap_frame_ptr, vmctx_ptr, func_ptr, mem0_base, initial_fuel)
+        };
+        swap_active_trap_frame(prev_frame);
+
+        if code != 0 {
+            let err = self.last_host_error.take();
+            return Err(TrapCode::from_u64(code).into_trap(err));
+        }
+
+        let sig = self.compiled.validated.func_type(func_idx);
+        let mut results = Vec::with_capacity(sig.results.len());
+        for (i, &ty) in sig.results.iter().enumerate() {
+            results.push(Val::from_raw(ty, self.call_rets[i]));
+        }
+        Ok(results)
+    }
+}
+
+/// Evaluates a validated constant initializer expression into a raw 64-bit slot.
+pub fn eval_const_expr(instrs: &[Instr], globals: &[u64]) -> u64 {
+    let mut stack: Vec<u64> = Vec::new();
+    for instr in instrs {
+        match *instr {
+            Instr::I32Const(v) => stack.push(u64::from(v as u32)),
+            Instr::I64Const(v) => stack.push(v as u64),
+            Instr::F32Const(v) => stack.push(u64::from(v.to_bits())),
+            Instr::F64Const(v) => stack.push(v.to_bits()),
+            Instr::RefNull(_) => stack.push(NULL_REF),
+            Instr::RefFunc(idx) => stack.push(u64::from(idx)),
+            Instr::GlobalGet(idx) => stack.push(globals[idx as usize]),
+            Instr::I32Add => {
+                let b = stack.pop().unwrap() as u32;
+                let a = stack.pop().unwrap() as u32;
+                stack.push(u64::from(a.wrapping_add(b)));
+            }
+            Instr::I32Sub => {
+                let b = stack.pop().unwrap() as u32;
+                let a = stack.pop().unwrap() as u32;
+                stack.push(u64::from(a.wrapping_sub(b)));
+            }
+            Instr::I32Mul => {
+                let b = stack.pop().unwrap() as u32;
+                let a = stack.pop().unwrap() as u32;
+                stack.push(u64::from(a.wrapping_mul(b)));
+            }
+            Instr::I64Add => {
+                let b = stack.pop().unwrap();
+                let a = stack.pop().unwrap();
+                stack.push(a.wrapping_add(b));
+            }
+            Instr::I64Sub => {
+                let b = stack.pop().unwrap();
+                let a = stack.pop().unwrap();
+                stack.push(a.wrapping_sub(b));
+            }
+            Instr::I64Mul => {
+                let b = stack.pop().unwrap();
+                let a = stack.pop().unwrap();
+                stack.push(a.wrapping_mul(b));
+            }
+            Instr::End => break,
+            _ => unreachable!("validated const expr"),
+        }
+    }
+    stack.pop().unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Extern "C" runtime helpers invoked directly by JIT-compiled code.
+//
+// SAFETY INVARIANT: Every helper that may call `raise_trap` MUST ensure zero
+// owned Rust values (`Vec`, `String`, `Box`, locks) remain live on the stack
+// when `raise_trap` is invoked.
+// ---------------------------------------------------------------------------
+
+#[inline]
+unsafe fn trap_now(ctx: *mut VmCtx, code: TrapCode) -> ! {
+    // SAFETY: `ctx.trap_frame` points to the active thread's `TrapFrame`.
+    unsafe { raise_trap((*ctx).trap_frame, code) }
+}
+
+pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
+    unsafe { trap_now(ctx, TrapCode::from_u64(code)) }
+}
+
+/// Called when the register fuel counter `r13` reaches zero.
+///
+/// Deducts from `fuel_budget`, invokes the optional scheduler yield hook, and
+/// returns the refilled slice fuel count in `rax`.
+pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
+    let c = unsafe { &mut *ctx };
+    if c.fuel_budget == 0 {
+        c.fuel_remaining = 0;
+        unsafe { trap_now(ctx, TrapCode::OutOfFuel) };
+    }
+    if let Some(hook) = c.fuel_yield_hook {
+        // Yield back to the per-core SMP scheduler so sibling domains run fairly.
+        unsafe { hook(ctx) };
+    }
+    // Re-check budget after returning from yield (domain may have been cancelled).
+    if c.fuel_budget == 0 {
+        c.fuel_remaining = 0;
+        unsafe { trap_now(ctx, TrapCode::OutOfFuel) };
+    }
+    let slice = c.fuel_slice.max(1);
+    let next = if c.fuel_budget == u64::MAX {
+        slice
+    } else {
+        let grant = c.fuel_budget.min(slice);
+        c.fuel_budget -= grant;
+        grant
+    };
+    c.fuel_remaining = next;
+    next
+}
+
+/// Dispatches an imported host function call.
+///
+/// Arguments are already placed in `ctx.call_args[0..num_params]`.
+/// Writes results to `ctx.call_rets[0..num_results]` and returns `call_rets[0]`.
+pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -> u64 {
+    let result_or_trap: Result<u64, TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        let (sig, cb) = {
+            let (ty, f) = &inst.host_funcs[import_idx as usize];
+            (ty.clone(), Arc::clone(f))
+        };
+        let mut args = Vec::with_capacity(sig.params.len());
+        for (i, &ty) in sig.params.iter().enumerate() {
+            args.push(Val::from_raw(ty, inst.call_args[i]));
+        }
+        let mut caller = HostCaller { instance: inst };
+        match cb(&mut caller, &args) {
+            Ok(rets) => {
+                if rets.len() != sig.results.len() {
+                    inst.last_host_error = Some(format!(
+                        "host import returned {} values, expected {}",
+                        rets.len(),
+                        sig.results.len()
+                    ));
+                    Err(TrapCode::HostError)
+                } else {
+                    for (i, v) in rets.iter().enumerate() {
+                        inst.call_rets[i] = v.to_raw();
+                    }
+                    Ok(rets.first().map_or(0, |v| v.to_raw()))
+                }
+            }
+            Err(msg) => {
+                inst.last_host_error = Some(msg);
+                Err(TrapCode::HostError)
+            }
+        }
+    };
+
+    match result_or_trap {
+        Ok(primary) => primary,
+        Err(code) => unsafe { trap_now(ctx, code) },
+    }
+}
+
+/// Resolves an indirect call target and verifies its canonical function signature.
+pub(crate) unsafe extern "C" fn rt_resolve_indirect(
+    ctx: *mut VmCtx,
+    table_idx: u32,
+    elem_idx: u32,
+    expected_canon_type: u32,
+) -> *const u8 {
+    let res: Result<*const u8, TrapCode> = {
+        let inst = unsafe { &*(*ctx).instance };
+        let tab = &inst.tables[table_idx as usize];
+        match tab.elems.get(elem_idx as usize).copied() {
+            None => Err(TrapCode::UndefinedElement),
+            Some(NULL_REF) => Err(TrapCode::UninitializedElement),
+            Some(func_idx) => {
+                let fi = func_idx as usize;
+                let got_canon = inst.compiled.func_canon_types[fi];
+                if got_canon != expected_canon_type {
+                    Err(TrapCode::IndirectCallTypeMismatch)
+                } else {
+                    Ok(inst.func_ptrs[fi])
+                }
+            }
+        }
+    };
+    match res {
+        Ok(ptr) => ptr,
+        Err(code) => unsafe { trap_now(ctx, code) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) -> u32 {
+    let inst = unsafe { &*(*ctx).instance };
+    inst.memories[mem_idx as usize].pages()
+}
+
+pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u32) -> i32 {
+    let inst = unsafe { &mut *(*ctx).instance };
+    let idx = mem_idx as usize;
+    match inst.memories[idx].grow(delta) {
+        Some(old) => {
+            inst.memory_views[idx].byte_len = inst.memories[idx].byte_len();
+            old as i32
+        }
+        None => -1,
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_memory_copy(
+    ctx: *mut VmCtx,
+    dst_mem: u32,
+    src_mem: u32,
+    dst_off: u32,
+    src_off: u32,
+    len: u32,
+) {
+    let res: Result<(), TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        let d_start = dst_off as usize;
+        let s_start = src_off as usize;
+        let count = len as usize;
+        let d_end = d_start.checked_add(count);
+        let s_end = s_start.checked_add(count);
+        let d_len = inst.memories[dst_mem as usize].byte_len();
+        let s_len = inst.memories[src_mem as usize].byte_len();
+        match (d_end, s_end) {
+            (Some(de), Some(se)) if de <= d_len && se <= s_len => {
+                if count > 0 {
+                    let dst_ptr =
+                        unsafe { inst.memories[dst_mem as usize].base_ptr().add(d_start) };
+                    let src_ptr =
+                        unsafe { inst.memories[src_mem as usize].base_ptr().add(s_start) };
+                    // SAFETY: Bounds verified above; `ptr::copy` handles overlap when dst_mem == src_mem.
+                    unsafe { ptr::copy(src_ptr, dst_ptr, count) };
+                }
+                Ok(())
+            }
+            _ => Err(TrapCode::MemoryOutOfBounds),
+        }
+    };
+    if let Err(code) = res {
+        unsafe { trap_now(ctx, code) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_memory_fill(
+    ctx: *mut VmCtx,
+    mem_idx: u32,
+    dst_off: u32,
+    val: u32,
+    len: u32,
+) {
+    let res: Result<(), TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        let mem = &mut inst.memories[mem_idx as usize];
+        let start = dst_off as usize;
+        let count = len as usize;
+        match start.checked_add(count) {
+            Some(end) if end <= mem.byte_len() => {
+                mem.as_mut_slice()[start..end].fill(val as u8);
+                Ok(())
+            }
+            _ => Err(TrapCode::MemoryOutOfBounds),
+        }
+    };
+    if let Err(code) = res {
+        unsafe { trap_now(ctx, code) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_memory_init(
+    ctx: *mut VmCtx,
+    data_idx: u32,
+    mem_idx: u32,
+    dst_off: u32,
+    src_off: u32,
+    len: u32,
+) {
+    let res: Result<(), TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        let seg_slice: &[u8] = inst.data_segments[data_idx as usize]
+            .as_deref()
+            .unwrap_or(&[]);
+        let d_start = dst_off as usize;
+        let s_start = src_off as usize;
+        let count = len as usize;
+        let mem_len = inst.memories[mem_idx as usize].byte_len();
+        match (d_start.checked_add(count), s_start.checked_add(count)) {
+            (Some(de), Some(se)) if de <= mem_len && se <= seg_slice.len() => {
+                if count > 0 {
+                    let src_ptr = unsafe { seg_slice.as_ptr().add(s_start) };
+                    let dst_ptr =
+                        unsafe { inst.memories[mem_idx as usize].base_ptr().add(d_start) };
+                    unsafe { ptr::copy_nonoverlapping(src_ptr, dst_ptr, count) };
+                }
+                Ok(())
+            }
+            _ => Err(TrapCode::MemoryOutOfBounds),
+        }
+    };
+    if let Err(code) = res {
+        unsafe { trap_now(ctx, code) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
+    let inst = unsafe { &mut *(*ctx).instance };
+    inst.data_segments[data_idx as usize] = None;
+}
+
+// ---------------------------------------------------------------------------
+// Table helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, idx: u32) -> u64 {
+    let res: Result<u64, TrapCode> = {
+        let inst = unsafe { &*(*ctx).instance };
+        inst.tables[table_idx as usize]
+            .elems
+            .get(idx as usize)
+            .copied()
+            .ok_or(TrapCode::UndefinedElement)
+    };
+    match res {
+        Ok(v) => v,
+        Err(code) => unsafe { trap_now(ctx, code) },
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, idx: u32, val: u64) {
+    let res: Result<(), TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        match inst.tables[table_idx as usize].elems.get_mut(idx as usize) {
+            Some(slot) => {
+                *slot = val;
+                Ok(())
+            }
+            None => Err(TrapCode::UndefinedElement),
+        }
+    };
+    if let Err(code) = res {
+        unsafe { trap_now(ctx, code) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_table_size(ctx: *mut VmCtx, table_idx: u32) -> u32 {
+    let inst = unsafe { &*(*ctx).instance };
+    inst.tables[table_idx as usize].elems.len() as u32
+}
+
+pub(crate) unsafe extern "C" fn rt_table_grow(
+    ctx: *mut VmCtx,
+    table_idx: u32,
+    init_val: u64,
+    delta: u32,
+) -> i32 {
+    let inst = unsafe { &mut *(*ctx).instance };
+    let tab = &mut inst.tables[table_idx as usize];
+    let old = tab.elems.len() as u32;
+    let max = tab.max.unwrap_or(MAX_MEM32_PAGES);
+    let Some(new_len) = old.checked_add(delta) else {
+        return -1;
+    };
+    if new_len > max {
+        return -1;
+    }
+    tab.elems.resize(new_len as usize, init_val);
+    old as i32
+}
+
+pub(crate) unsafe extern "C" fn rt_table_fill(
+    ctx: *mut VmCtx,
+    table_idx: u32,
+    dst: u32,
+    val: u64,
+    len: u32,
+) {
+    let res: Result<(), TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        let tab = &mut inst.tables[table_idx as usize];
+        let start = dst as usize;
+        let count = len as usize;
+        match start.checked_add(count) {
+            Some(end) if end <= tab.elems.len() => {
+                tab.elems[start..end].fill(val);
+                Ok(())
+            }
+            _ => Err(TrapCode::UndefinedElement),
+        }
+    };
+    if let Err(code) = res {
+        unsafe { trap_now(ctx, code) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_table_copy(
+    ctx: *mut VmCtx,
+    dst_tab: u32,
+    src_tab: u32,
+    dst: u32,
+    src: u32,
+    len: u32,
+) {
+    let res: Result<(), TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        let d_start = dst as usize;
+        let s_start = src as usize;
+        let count = len as usize;
+        let d_len = inst.tables[dst_tab as usize].elems.len();
+        let s_len = inst.tables[src_tab as usize].elems.len();
+        match (d_start.checked_add(count), s_start.checked_add(count)) {
+            (Some(de), Some(se)) if de <= d_len && se <= s_len => {
+                if count > 0 {
+                    let src_vals = inst.tables[src_tab as usize].elems[s_start..se].to_vec();
+                    inst.tables[dst_tab as usize].elems[d_start..de].copy_from_slice(&src_vals);
+                }
+                Ok(())
+            }
+            _ => Err(TrapCode::UndefinedElement),
+        }
+    };
+    if let Err(code) = res {
+        unsafe { trap_now(ctx, code) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_table_init(
+    ctx: *mut VmCtx,
+    elem_idx: u32,
+    table_idx: u32,
+    dst: u32,
+    src: u32,
+    len: u32,
+) {
+    let res: Result<(), TrapCode> = {
+        let inst = unsafe { &mut *(*ctx).instance };
+        let seg: &[u64] = inst.elem_segments[elem_idx as usize]
+            .as_deref()
+            .unwrap_or(&[]);
+        let d_start = dst as usize;
+        let s_start = src as usize;
+        let count = len as usize;
+        let d_len = inst.tables[table_idx as usize].elems.len();
+        match (d_start.checked_add(count), s_start.checked_add(count)) {
+            (Some(de), Some(se)) if de <= d_len && se <= seg.len() => {
+                if count > 0 {
+                    let slice = seg[s_start..se].to_vec();
+                    inst.tables[table_idx as usize].elems[d_start..de].copy_from_slice(&slice);
+                }
+                Ok(())
+            }
+            _ => Err(TrapCode::UndefinedElement),
+        }
+    };
+    if let Err(code) = res {
+        unsafe { trap_now(ctx, code) };
+    }
+}
+
+pub(crate) unsafe extern "C" fn rt_elem_drop(ctx: *mut VmCtx, elem_idx: u32) {
+    let inst = unsafe { &mut *(*ctx).instance };
+    inst.elem_segments[elem_idx as usize] = None;
+}
+
+// ---------------------------------------------------------------------------
+// Exact IEEE-754 / WebAssembly floating-point helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) extern "C" fn rt_f32_min(a_bits: u32, b_bits: u32) -> u32 {
+    let a = f32::from_bits(a_bits);
+    let b = f32::from_bits(b_bits);
+    let res = if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
+    } else if a < b {
+        a
+    } else {
+        b
+    };
+    res.to_bits()
+}
+
+pub(crate) extern "C" fn rt_f32_max(a_bits: u32, b_bits: u32) -> u32 {
+    let a = f32::from_bits(a_bits);
+    let b = f32::from_bits(b_bits);
+    let res = if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() {
+            0.0
+        } else {
+            -0.0
+        }
+    } else if a > b {
+        a
+    } else {
+        b
+    };
+    res.to_bits()
+}
+
+pub(crate) extern "C" fn rt_f64_min(a_bits: u64, b_bits: u64) -> u64 {
+    let a = f64::from_bits(a_bits);
+    let b = f64::from_bits(b_bits);
+    let res = if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
+    } else if a < b {
+        a
+    } else {
+        b
+    };
+    res.to_bits()
+}
+
+pub(crate) extern "C" fn rt_f64_max(a_bits: u64, b_bits: u64) -> u64 {
+    let a = f64::from_bits(a_bits);
+    let b = f64::from_bits(b_bits);
+    let res = if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() {
+            0.0
+        } else {
+            -0.0
+        }
+    } else if a > b {
+        a
+    } else {
+        b
+    };
+    res.to_bits()
+}
+
+pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -> u32 {
+    let x = f32::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if !(-2_147_483_648.0_f32..2_147_483_648.0_f32).contains(&x) {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    (x.trunc() as i32) as u32
+}
+
+pub(crate) unsafe extern "C" fn rt_i32_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -> u32 {
+    let x = f32::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if x <= -1.0_f32 || x >= 4_294_967_296.0_f32 {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    x.trunc() as u32
+}
+
+pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -> u32 {
+    let x = f64::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if x <= -2_147_483_649.0_f64 || x >= 2_147_483_648.0_f64 {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    (x.trunc() as i32) as u32
+}
+
+pub(crate) unsafe extern "C" fn rt_i32_trunc_f64_u(ctx: *mut VmCtx, bits: u64) -> u32 {
+    let x = f64::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if x <= -1.0_f64 || x >= 4_294_967_296.0_f64 {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    x.trunc() as u32
+}
+
+pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_s(ctx: *mut VmCtx, bits: u32) -> u64 {
+    let x = f32::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if !(-9_223_372_036_854_775_808.0_f32..9_223_372_036_854_775_808.0_f32).contains(&x) {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    (x.trunc() as i64) as u64
+}
+
+pub(crate) unsafe extern "C" fn rt_i64_trunc_f32_u(ctx: *mut VmCtx, bits: u32) -> u64 {
+    let x = f32::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if x <= -1.0_f32 || x >= 18_446_744_073_709_551_616.0_f32 {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    x.trunc() as u64
+}
+
+pub(crate) unsafe extern "C" fn rt_i64_trunc_f64_s(ctx: *mut VmCtx, bits: u64) -> u64 {
+    let x = f64::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if !(-9_223_372_036_854_775_808.0_f64..9_223_372_036_854_775_808.0_f64).contains(&x) {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    (x.trunc() as i64) as u64
+}
+
+pub(crate) unsafe extern "C" fn rt_i64_trunc_f64_u(ctx: *mut VmCtx, bits: u64) -> u64 {
+    let x = f64::from_bits(bits);
+    if x.is_nan() {
+        unsafe { trap_now(ctx, TrapCode::InvalidConversionToInteger) };
+    }
+    if x <= -1.0_f64 || x >= 18_446_744_073_709_551_616.0_f64 {
+        unsafe { trap_now(ctx, TrapCode::IntegerOverflow) };
+    }
+    x.trunc() as u64
+}
+
+pub(crate) extern "C" fn rt_i32_trunc_sat_f32_s(bits: u32) -> u32 {
+    (f32::from_bits(bits) as i32) as u32
+}
+pub(crate) extern "C" fn rt_i32_trunc_sat_f32_u(bits: u32) -> u32 {
+    f32::from_bits(bits) as u32
+}
+pub(crate) extern "C" fn rt_i32_trunc_sat_f64_s(bits: u64) -> u32 {
+    (f64::from_bits(bits) as i32) as u32
+}
+pub(crate) extern "C" fn rt_i32_trunc_sat_f64_u(bits: u64) -> u32 {
+    f64::from_bits(bits) as u32
+}
+pub(crate) extern "C" fn rt_i64_trunc_sat_f32_s(bits: u32) -> u64 {
+    (f32::from_bits(bits) as i64) as u64
+}
+pub(crate) extern "C" fn rt_i64_trunc_sat_f32_u(bits: u32) -> u64 {
+    f32::from_bits(bits) as u64
+}
+pub(crate) extern "C" fn rt_i64_trunc_sat_f64_s(bits: u64) -> u64 {
+    (f64::from_bits(bits) as i64) as u64
+}
+pub(crate) extern "C" fn rt_i64_trunc_sat_f64_u(bits: u64) -> u64 {
+    f64::from_bits(bits) as u64
+}
+
+pub(crate) extern "C" fn rt_f32_convert_i64_u(v: u64) -> u32 {
+    (v as f32).to_bits()
+}
+pub(crate) extern "C" fn rt_f64_convert_i64_u(v: u64) -> u64 {
+    (v as f64).to_bits()
+}
+
+/// Convenience helper: bytes in `pages` WebAssembly pages.
+pub const fn pages_to_bytes(pages: u32) -> usize {
+    (pages as usize) * (PAGE_SIZE as usize)
+}

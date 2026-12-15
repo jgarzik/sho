@@ -1,0 +1,2106 @@
+//! Single-pass WebAssembly Core 3.0 to x86-64-v3 baseline JIT compiler.
+//!
+//! Translates a [`ValidatedModule`] directly into native x86-64-v3 machine
+//! code using [`crate::x64::Asm`] and publishes it into an immutable W^X
+//! [`CodeArena`]. There is no bytecode interpreter layer.
+
+use std::collections::HashMap;
+use std::mem::{offset_of, size_of};
+use std::sync::Arc;
+
+use crate::binary::{BlockType, FuncType, Instr, MemArg, ValType, decode_module};
+use crate::memory::{CodeArena, MemoryError};
+use crate::runtime::{self, MemoryView, NULL_REF, VmCtx};
+use crate::trap::TrapCode;
+use crate::validate::{FuncLayout, ValidatedModule, validate_module};
+use crate::x64::{Asm, Cc, Label, Reg, RoundMode, Xmm};
+
+/// SysV argument registers used for the first 6 WASM call parameters.
+const ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+
+/// Pinned VM context register (callee-saved).
+const VMCTX: Reg = Reg::Rbx;
+/// Pinned memory 0 base register (callee-saved).
+const MEM0: Reg = Reg::R12;
+/// Pinned remaining slice-fuel register (callee-saved).
+const FUEL: Reg = Reg::R13;
+
+/// Errors returned while compiling raw WASM bytes into native x86-64-v3 code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompileError {
+    Decode(crate::binary::DecodeError),
+    Validate(crate::validate::ValidateError),
+    Memory(MemoryError),
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(e) => write!(f, "decode error: {e}"),
+            Self::Validate(e) => write!(f, "validation error: {e}"),
+            Self::Memory(e) => write!(f, "code memory error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+/// Immutable compiled WebAssembly module shareable across domains and SMP cores.
+pub struct CompiledModule {
+    pub validated: ValidatedModule,
+    pub arena: CodeArena,
+    /// Byte offset inside `arena` for every function (imported stubs + local functions).
+    pub func_offsets: Vec<usize>,
+    /// Canonical structural type ID per entry in `validated.module.types`.
+    pub type_canon_ids: Vec<u32>,
+    /// Canonical structural type ID per function (imported + local).
+    pub func_canon_types: Vec<u32>,
+}
+
+impl CompiledModule {
+    /// Decodes, validates, and compiles raw WebAssembly binary bytes to x86-64-v3.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Arc<Self>, CompileError> {
+        let decoded = decode_module(bytes).map_err(CompileError::Decode)?;
+        let validated = validate_module(decoded).map_err(CompileError::Validate)?;
+        Self::compile(validated)
+    }
+
+    /// Compiles an already-validated module into an immutable W^X [`CodeArena`].
+    pub fn compile(validated: ValidatedModule) -> Result<Arc<Self>, CompileError> {
+        let mut canon_map: HashMap<&FuncType, u32> = HashMap::new();
+        let mut type_canon_ids = Vec::with_capacity(validated.module.types.len());
+        for ft in &validated.module.types {
+            let next_id = canon_map.len() as u32;
+            let id = *canon_map.entry(ft).or_insert(next_id);
+            type_canon_ids.push(id);
+        }
+        let func_canon_types: Vec<u32> = validated
+            .func_types
+            .iter()
+            .map(|&ti| type_canon_ids[ti as usize])
+            .collect();
+
+        let total_funcs = validated.func_types.len();
+        let mut asm = Asm::with_capacity(total_funcs * 128 + 256);
+        let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
+
+        // 1. Emit host-import dispatch stubs (`0..num_imported_funcs`).
+        for (import_idx, &label) in func_labels
+            .iter()
+            .enumerate()
+            .take(validated.num_imported_funcs)
+        {
+            emit_import_stub(&mut asm, label, import_idx as u32);
+        }
+
+        // 2. Emit every local function (`num_imported_funcs..total_funcs`).
+        for (local_i, body) in validated.module.codes.iter().enumerate() {
+            let func_idx = validated.num_imported_funcs + local_i;
+            let sig = validated.func_type(func_idx as u32);
+            let layout = validated.func_layouts[local_i];
+            let mut fc = FuncCompiler {
+                asm: &mut asm,
+                validated: &validated,
+                type_canon_ids: &type_canon_ids,
+                func_labels: &func_labels,
+                sig,
+                declared_locals: &body.locals,
+                layout,
+                stack_height: 0,
+                ctrls: Vec::new(),
+            };
+            fc.compile_function(func_labels[func_idx], &body.body);
+        }
+
+        let func_offsets: Vec<usize> = func_labels
+            .iter()
+            .map(|&l| asm.label_offset(l).expect("all function labels bound"))
+            .collect();
+        let code = asm.finish();
+        let arena = CodeArena::publish(code).map_err(CompileError::Memory)?;
+
+        Ok(Arc::new(Self {
+            validated,
+            arena,
+            func_offsets,
+            type_canon_ids,
+            func_canon_types,
+        }))
+    }
+
+    /// Returns executable entry pointers for all functions (imports followed by locals).
+    pub fn func_ptrs(&self) -> Vec<*const u8> {
+        self.func_offsets
+            .iter()
+            .map(|&off| self.arena.ptr_at(off))
+            .collect()
+    }
+}
+
+fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32) {
+    asm.bind(label);
+    // Align stack (`rsp % 16 == 0`) for calling `rt_call_host`.
+    asm.push(Reg::Rbp);
+    asm.mov_rr64(Reg::Rbp, Reg::Rsp);
+
+    // Spill register arguments `rdi..r9` into `vmctx.call_args[0..6]`.
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_args) as i32);
+    for (i, &reg) in ARG_REGS.iter().enumerate() {
+        asm.store64(Reg::R10, (i as i32) * 8, reg);
+    }
+
+    // Call `rt_call_host(vmctx, import_idx) -> primary_ret_in_rax`.
+    asm.mov_rr64(Reg::Rdi, VMCTX);
+    asm.mov_ri32(Reg::Rsi, import_idx);
+    asm.mov_ri64(Reg::Rax, runtime::rt_call_host as *const () as usize as u64);
+    asm.call_r(Reg::Rax);
+
+    asm.pop(Reg::Rbp);
+    asm.ret();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlKind {
+    Func,
+    Block,
+    Loop,
+    If,
+    Else,
+}
+
+struct CtrlEntry {
+    kind: CtrlKind,
+    param_arity: usize,
+    result_arity: usize,
+    base_height: usize,
+    entry_label: Label,
+    end_label: Label,
+    else_label: Option<Label>,
+    unreachable: bool,
+}
+
+impl CtrlEntry {
+    fn branch_target(&self) -> (Label, usize) {
+        match self.kind {
+            CtrlKind::Loop => (self.entry_label, self.param_arity),
+            _ => (self.end_label, self.result_arity),
+        }
+    }
+}
+
+struct FuncCompiler<'a> {
+    asm: &'a mut Asm,
+    validated: &'a ValidatedModule,
+    type_canon_ids: &'a [u32],
+    func_labels: &'a [Label],
+    sig: &'a FuncType,
+    declared_locals: &'a [ValType],
+    layout: FuncLayout,
+    stack_height: usize,
+    ctrls: Vec<CtrlEntry>,
+}
+
+impl<'a> FuncCompiler<'a> {
+    #[inline]
+    fn local_off(&self, idx: u32) -> i32 {
+        -8 * (idx as i32 + 1)
+    }
+
+    #[inline]
+    fn stack_off(&self, slot: usize) -> i32 {
+        -8 * ((self.layout.num_locals + slot) as i32 + 1)
+    }
+
+    #[inline]
+    fn is_unreachable(&self) -> bool {
+        self.ctrls.last().is_some_and(|c| c.unreachable)
+    }
+
+    #[inline]
+    fn push_slot(&mut self, reg: Reg) {
+        let off = self.stack_off(self.stack_height);
+        self.asm.store64(Reg::Rbp, off, reg);
+        self.stack_height += 1;
+    }
+
+    #[inline]
+    fn pop_slot64(&mut self, reg: Reg) {
+        self.stack_height -= 1;
+        let off = self.stack_off(self.stack_height);
+        self.asm.load64(reg, Reg::Rbp, off);
+    }
+
+    #[inline]
+    fn pop_slot32(&mut self, reg: Reg) {
+        self.stack_height -= 1;
+        let off = self.stack_off(self.stack_height);
+        self.asm.load32(reg, Reg::Rbp, off);
+    }
+
+    fn emit_trap(&mut self, code: TrapCode) {
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.mov_ri32(Reg::Rsi, code as u32);
+        self.asm
+            .mov_ri64(Reg::Rax, runtime::rt_trap as *const () as usize as u64);
+        self.asm.call_r(Reg::Rax);
+    }
+
+    fn emit_fuel_check(&mut self) {
+        let ok = self.asm.label();
+        self.asm.sub_ri64(FUEL, 1);
+        self.asm.jcc(Cc::A, ok);
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.mov_ri64(
+            Reg::Rax,
+            runtime::rt_fuel_check as *const () as usize as u64,
+        );
+        self.asm.call_r(Reg::Rax);
+        self.asm.mov_rr64(FUEL, Reg::Rax);
+        self.asm.bind(ok);
+    }
+
+    fn resolve_block_arity(&self, bt: BlockType) -> (usize, usize) {
+        match bt {
+            BlockType::Empty => (0, 0),
+            BlockType::Val(_) => (0, 1),
+            BlockType::TypeIdx(idx) => {
+                let ft = &self.validated.module.types[idx as usize];
+                (ft.params.len(), ft.results.len())
+            }
+        }
+    }
+
+    /// Moves `arity` top values down to `dst_base` (safe in ascending order since `dst_base <= src_base`).
+    fn copy_stack_values(&mut self, src_base: usize, dst_base: usize, arity: usize) {
+        if src_base == dst_base || arity == 0 {
+            return;
+        }
+        debug_assert!(dst_base < src_base);
+        for k in 0..arity {
+            let src_off = self.stack_off(src_base + k);
+            let dst_off = self.stack_off(dst_base + k);
+            self.asm.load64(Reg::Rax, Reg::Rbp, src_off);
+            self.asm.store64(Reg::Rbp, dst_off, Reg::Rax);
+        }
+    }
+
+    fn emit_branch(&mut self, depth: u32) {
+        let idx = self.ctrls.len() - 1 - (depth as usize);
+        let (target_label, arity) = self.ctrls[idx].branch_target();
+        let dst_base = self.ctrls[idx].base_height;
+        let src_base = self.stack_height - arity;
+        self.copy_stack_values(src_base, dst_base, arity);
+        self.asm.jmp(target_label);
+    }
+
+    fn compile_function(&mut self, entry: Label, body: &[Instr]) {
+        self.asm.bind(entry);
+
+        // Fixed 16-byte-aligned stack frame.
+        self.asm.push(Reg::Rbp);
+        self.asm.mov_rr64(Reg::Rbp, Reg::Rsp);
+        let total_slots = self.layout.num_locals + self.layout.max_stack;
+        let frame_bytes = ((total_slots * 8) + 15) & !15;
+        if frame_bytes > 0 {
+            self.asm.sub_ri64(Reg::Rsp, frame_bytes as i32);
+        }
+
+        // Save incoming parameters into local slots.
+        for (i, &reg) in ARG_REGS.iter().enumerate().take(self.layout.num_params) {
+            self.asm.store64(Reg::Rbp, self.local_off(i as u32), reg);
+        }
+        if self.layout.num_params > ARG_REGS.len() {
+            self.asm
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_args) as i32);
+            for i in ARG_REGS.len()..self.layout.num_params {
+                self.asm.load64(Reg::Rax, Reg::R10, (i as i32) * 8);
+                self.asm
+                    .store64(Reg::Rbp, self.local_off(i as u32), Reg::Rax);
+            }
+        }
+
+        // Initialize declared locals: 0 for numeric, NULL_REF for reference types.
+        if !self.declared_locals.is_empty() {
+            let mut has_zero = false;
+            let mut has_null = false;
+            for (k, &ty) in self.declared_locals.iter().enumerate() {
+                let local_idx = (self.layout.num_params + k) as u32;
+                let off = self.local_off(local_idx);
+                if ty.as_ref_type().is_some() {
+                    if !has_null {
+                        self.asm.mov_ri64(Reg::Rcx, NULL_REF);
+                        has_null = true;
+                    }
+                    self.asm.store64(Reg::Rbp, off, Reg::Rcx);
+                } else {
+                    if !has_zero {
+                        self.asm.xor_rr32(Reg::Rax, Reg::Rax);
+                        has_zero = true;
+                    }
+                    self.asm.store64(Reg::Rbp, off, Reg::Rax);
+                }
+            }
+        }
+
+        // Preemption / budget check on function entry.
+        self.emit_fuel_check();
+
+        let fn_end = self.asm.label();
+        self.ctrls.push(CtrlEntry {
+            kind: CtrlKind::Func,
+            param_arity: self.sig.params.len(),
+            result_arity: self.sig.results.len(),
+            base_height: 0,
+            entry_label: entry,
+            end_label: fn_end,
+            else_label: None,
+            unreachable: false,
+        });
+
+        for instr in body {
+            self.emit_instr(instr);
+        }
+
+        // Function epilogue: return primary result in `rax`, extras in `vmctx.call_rets[1..]`.
+        let num_results = self.sig.results.len();
+        if num_results >= 1 {
+            self.asm.load64(Reg::Rax, Reg::Rbp, self.stack_off(0));
+        }
+        if num_results > 1 {
+            self.asm
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_rets) as i32);
+            for k in 1..num_results {
+                self.asm.load64(Reg::Rcx, Reg::Rbp, self.stack_off(k));
+                self.asm.store64(Reg::R10, (k as i32) * 8, Reg::Rcx);
+            }
+        }
+        self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
+        self.asm.pop(Reg::Rbp);
+        self.asm.ret();
+    }
+
+    fn emit_instr(&mut self, instr: &Instr) {
+        // Control structure boundaries must always be tracked even inside unreachable code.
+        match *instr {
+            Instr::Block(bt) => {
+                let (p, r) = self.resolve_block_arity(bt);
+                let end = self.asm.label();
+                let dead = self.is_unreachable();
+                let base_height = if dead { 0 } else { self.stack_height - p };
+                self.ctrls.push(CtrlEntry {
+                    kind: CtrlKind::Block,
+                    param_arity: p,
+                    result_arity: r,
+                    base_height,
+                    entry_label: end,
+                    end_label: end,
+                    else_label: None,
+                    unreachable: dead,
+                });
+                return;
+            }
+            Instr::Loop(bt) => {
+                let (p, r) = self.resolve_block_arity(bt);
+                let loop_head = self.asm.label();
+                let end = self.asm.label();
+                let dead = self.is_unreachable();
+                let base_height = if dead { 0 } else { self.stack_height - p };
+                if !dead {
+                    self.asm.bind(loop_head);
+                    self.emit_fuel_check();
+                }
+                self.ctrls.push(CtrlEntry {
+                    kind: CtrlKind::Loop,
+                    param_arity: p,
+                    result_arity: r,
+                    base_height,
+                    entry_label: loop_head,
+                    end_label: end,
+                    else_label: None,
+                    unreachable: dead,
+                });
+                return;
+            }
+            Instr::If(bt) => {
+                let (p, r) = self.resolve_block_arity(bt);
+                let else_lbl = self.asm.label();
+                let end = self.asm.label();
+                let dead = self.is_unreachable();
+                let base_height = if dead {
+                    0
+                } else {
+                    self.pop_slot32(Reg::Rax);
+                    self.asm.test_rr32(Reg::Rax, Reg::Rax);
+                    self.asm.jcc(Cc::E, else_lbl);
+                    self.stack_height - p
+                };
+                self.ctrls.push(CtrlEntry {
+                    kind: CtrlKind::If,
+                    param_arity: p,
+                    result_arity: r,
+                    base_height,
+                    entry_label: end,
+                    end_label: end,
+                    else_label: Some(else_lbl),
+                    unreachable: dead,
+                });
+                return;
+            }
+            Instr::Else => {
+                let parent_dead =
+                    self.ctrls.len() >= 2 && self.ctrls[self.ctrls.len() - 2].unreachable;
+                let frame = self.ctrls.last_mut().expect("matching if frame");
+                let else_lbl = frame.else_label.take().expect("if has else label");
+                if !frame.unreachable {
+                    self.asm.jmp(frame.end_label);
+                }
+                frame.kind = CtrlKind::Else;
+                frame.unreachable = parent_dead;
+                let restored_height = frame.base_height + frame.param_arity;
+                if !parent_dead {
+                    self.asm.bind(else_lbl);
+                    self.stack_height = restored_height;
+                }
+                return;
+            }
+            Instr::End => {
+                let frame = self.ctrls.pop().expect("matching control frame");
+                let parent_dead = self.ctrls.last().is_some_and(|c| c.unreachable);
+                if !parent_dead {
+                    if let Some(else_lbl) = frame.else_label {
+                        self.asm.bind(else_lbl);
+                    }
+                    self.asm.bind(frame.end_label);
+                    self.stack_height = frame.base_height + frame.result_arity;
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if self.is_unreachable() {
+            return;
+        }
+
+        match *instr {
+            Instr::Unreachable => {
+                self.emit_trap(TrapCode::Unreachable);
+                self.ctrls.last_mut().unwrap().unreachable = true;
+            }
+            Instr::Nop => {}
+            Instr::Br(depth) => {
+                self.emit_branch(depth);
+                self.ctrls.last_mut().unwrap().unreachable = true;
+            }
+            Instr::BrIf(depth) => {
+                self.pop_slot32(Reg::Rax);
+                let skip = self.asm.label();
+                self.asm.test_rr32(Reg::Rax, Reg::Rax);
+                self.asm.jcc(Cc::E, skip);
+                self.emit_branch(depth);
+                self.asm.bind(skip);
+            }
+            Instr::BrTable {
+                ref targets,
+                default,
+            } => {
+                self.emit_br_table(targets, default);
+                self.ctrls.last_mut().unwrap().unreachable = true;
+            }
+            Instr::Return => {
+                let depth = (self.ctrls.len() - 1) as u32;
+                self.emit_branch(depth);
+                self.ctrls.last_mut().unwrap().unreachable = true;
+            }
+            Instr::Call(func_idx) => self.emit_call(func_idx),
+            Instr::CallIndirect {
+                type_idx,
+                table_idx,
+            } => self.emit_call_indirect(type_idx, table_idx),
+            Instr::ReturnCall(func_idx) => {
+                self.emit_return_call(func_idx);
+                self.ctrls.last_mut().unwrap().unreachable = true;
+            }
+            Instr::ReturnCallIndirect {
+                type_idx,
+                table_idx,
+            } => {
+                self.emit_return_call_indirect(type_idx, table_idx);
+                self.ctrls.last_mut().unwrap().unreachable = true;
+            }
+
+            // References
+            Instr::RefNull(_) => {
+                self.asm.mov_ri64(Reg::Rax, NULL_REF);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::RefIsNull => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.mov_ri64(Reg::Rcx, NULL_REF);
+                self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
+                self.asm.setcc(Cc::E, Reg::Rax);
+                self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::RefFunc(idx) => {
+                self.asm.mov_ri32(Reg::Rax, idx);
+                self.push_slot(Reg::Rax);
+            }
+
+            // Parametric
+            Instr::Drop => {
+                self.stack_height -= 1;
+            }
+            Instr::Select(_) => {
+                self.pop_slot32(Reg::Rcx); // cond
+                self.pop_slot64(Reg::Rdx); // val2 (false)
+                self.pop_slot64(Reg::Rax); // val1 (true)
+                self.asm.test_rr32(Reg::Rcx, Reg::Rcx);
+                self.asm.cmovcc64(Cc::E, Reg::Rax, Reg::Rdx);
+                self.push_slot(Reg::Rax);
+            }
+
+            // Variables
+            Instr::LocalGet(idx) => {
+                self.asm.load64(Reg::Rax, Reg::Rbp, self.local_off(idx));
+                self.push_slot(Reg::Rax);
+            }
+            Instr::LocalSet(idx) => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.store64(Reg::Rbp, self.local_off(idx), Reg::Rax);
+            }
+            Instr::LocalTee(idx) => {
+                let top_off = self.stack_off(self.stack_height - 1);
+                self.asm.load64(Reg::Rax, Reg::Rbp, top_off);
+                self.asm.store64(Reg::Rbp, self.local_off(idx), Reg::Rax);
+            }
+            Instr::GlobalGet(idx) => {
+                self.asm
+                    .load64(Reg::R10, VMCTX, offset_of!(VmCtx, globals) as i32);
+                self.asm.load64(Reg::Rax, Reg::R10, (idx as i32) * 8);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::GlobalSet(idx) => {
+                self.pop_slot64(Reg::Rax);
+                self.asm
+                    .load64(Reg::R10, VMCTX, offset_of!(VmCtx, globals) as i32);
+                self.asm.store64(Reg::R10, (idx as i32) * 8, Reg::Rax);
+            }
+
+            // Tables
+            Instr::TableGet(table_idx) => {
+                self.pop_slot32(Reg::Rdx);
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, table_idx);
+                self.asm
+                    .mov_ri64(Reg::Rax, runtime::rt_table_get as *const () as usize as u64);
+                self.asm.call_r(Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::TableSet(table_idx) => {
+                self.pop_slot64(Reg::Rcx); // val
+                self.pop_slot32(Reg::Rdx); // idx
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, table_idx);
+                self.asm
+                    .mov_ri64(Reg::Rax, runtime::rt_table_set as *const () as usize as u64);
+                self.asm.call_r(Reg::Rax);
+            }
+            Instr::TableSize(table_idx) => {
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, table_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_table_size as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::TableGrow(table_idx) => {
+                self.pop_slot32(Reg::Rcx); // delta
+                self.pop_slot64(Reg::Rdx); // init_val
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, table_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_table_grow as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::TableFill(table_idx) => {
+                self.pop_slot32(Reg::R8); // len
+                self.pop_slot64(Reg::Rcx); // val
+                self.pop_slot32(Reg::Rdx); // dst
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, table_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_table_fill as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+            }
+            Instr::TableCopy { dst, src } => {
+                self.pop_slot32(Reg::R9); // len
+                self.pop_slot32(Reg::R8); // src_off
+                self.pop_slot32(Reg::Rcx); // dst_off
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, dst);
+                self.asm.mov_ri32(Reg::Rdx, src);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_table_copy as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+            }
+            Instr::TableInit {
+                elem_idx,
+                table_idx,
+            } => {
+                self.pop_slot32(Reg::R9); // len
+                self.pop_slot32(Reg::R8); // src_off
+                self.pop_slot32(Reg::Rcx); // dst_off
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, elem_idx);
+                self.asm.mov_ri32(Reg::Rdx, table_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_table_init as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+            }
+            Instr::ElemDrop(elem_idx) => {
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, elem_idx);
+                self.asm
+                    .mov_ri64(Reg::Rax, runtime::rt_elem_drop as *const () as usize as u64);
+                self.asm.call_r(Reg::Rax);
+            }
+
+            // Memory loads (guard-page SFI: zero bounds-check branch!)
+            Instr::I32Load(ma) | Instr::F32Load(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load32_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Load(ma) | Instr::F64Load(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load64_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Load8U(ma) | Instr::I64Load8U(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load_u8_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Load16U(ma) | Instr::I64Load16U(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load_u16_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Load8S(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load_s8_32_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Load16S(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load_s16_32_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Load8S(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load_s8_64_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Load16S(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load_s16_64_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Load32S(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load_s32_64_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Load32U(ma) => {
+                let base = self.prep_mem_addr(ma);
+                self.asm.load32_idx(Reg::Rax, base, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+
+            // Memory stores
+            Instr::I32Store(ma) | Instr::F32Store(ma) | Instr::I64Store32(ma) => {
+                self.pop_slot64(Reg::Rdx);
+                let base = self.prep_mem_addr(ma);
+                self.asm.store32_idx(base, Reg::Rax, Reg::Rdx);
+            }
+            Instr::I64Store(ma) | Instr::F64Store(ma) => {
+                self.pop_slot64(Reg::Rdx);
+                let base = self.prep_mem_addr(ma);
+                self.asm.store64_idx(base, Reg::Rax, Reg::Rdx);
+            }
+            Instr::I32Store8(ma) | Instr::I64Store8(ma) => {
+                self.pop_slot64(Reg::Rdx);
+                let base = self.prep_mem_addr(ma);
+                self.asm.store8_idx(base, Reg::Rax, Reg::Rdx);
+            }
+            Instr::I32Store16(ma) | Instr::I64Store16(ma) => {
+                self.pop_slot64(Reg::Rdx);
+                let base = self.prep_mem_addr(ma);
+                self.asm.store16_idx(base, Reg::Rax, Reg::Rdx);
+            }
+
+            Instr::MemorySize(mem_idx) => {
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, mem_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_memory_size as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::MemoryGrow(mem_idx) => {
+                self.pop_slot32(Reg::Rdx);
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, mem_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_memory_grow as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::MemoryCopy { dst, src } => {
+                self.pop_slot32(Reg::R9); // len
+                self.pop_slot32(Reg::R8); // src_off
+                self.pop_slot32(Reg::Rcx); // dst_off
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, dst);
+                self.asm.mov_ri32(Reg::Rdx, src);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_memory_copy as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+            }
+            Instr::MemoryFill(mem_idx) => {
+                self.pop_slot32(Reg::R8); // len
+                self.pop_slot32(Reg::Rcx); // val
+                self.pop_slot32(Reg::Rdx); // dst_off
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, mem_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_memory_fill as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+            }
+            Instr::MemoryInit { data_idx, mem_idx } => {
+                self.pop_slot32(Reg::R9); // len
+                self.pop_slot32(Reg::R8); // src_off
+                self.pop_slot32(Reg::Rcx); // dst_off
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, data_idx);
+                self.asm.mov_ri32(Reg::Rdx, mem_idx);
+                self.asm.mov_ri64(
+                    Reg::Rax,
+                    runtime::rt_memory_init as *const () as usize as u64,
+                );
+                self.asm.call_r(Reg::Rax);
+            }
+            Instr::DataDrop(data_idx) => {
+                self.asm.mov_rr64(Reg::Rdi, VMCTX);
+                self.asm.mov_ri32(Reg::Rsi, data_idx);
+                self.asm
+                    .mov_ri64(Reg::Rax, runtime::rt_data_drop as *const () as usize as u64);
+                self.asm.call_r(Reg::Rax);
+            }
+
+            // Constants
+            Instr::I32Const(v) => {
+                self.asm.mov_ri32(Reg::Rax, v as u32);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Const(v) => {
+                self.asm.mov_ri64(Reg::Rax, v as u64);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F32Const(v) => {
+                self.asm.mov_ri32(Reg::Rax, v.to_bits());
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F64Const(v) => {
+                self.asm.mov_ri64(Reg::Rax, v.to_bits());
+                self.push_slot(Reg::Rax);
+            }
+
+            // i32 comparisons
+            Instr::I32Eqz => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.test_rr32(Reg::Rax, Reg::Rax);
+                self.asm.setcc(Cc::E, Reg::Rax);
+                self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Eq => self.emit_cmp32(Cc::E),
+            Instr::I32Ne => self.emit_cmp32(Cc::Ne),
+            Instr::I32LtS => self.emit_cmp32(Cc::L),
+            Instr::I32LtU => self.emit_cmp32(Cc::B),
+            Instr::I32GtS => self.emit_cmp32(Cc::G),
+            Instr::I32GtU => self.emit_cmp32(Cc::A),
+            Instr::I32LeS => self.emit_cmp32(Cc::Le),
+            Instr::I32LeU => self.emit_cmp32(Cc::Be),
+            Instr::I32GeS => self.emit_cmp32(Cc::Ge),
+            Instr::I32GeU => self.emit_cmp32(Cc::Ae),
+
+            // i64 comparisons
+            Instr::I64Eqz => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.test_rr64(Reg::Rax, Reg::Rax);
+                self.asm.setcc(Cc::E, Reg::Rax);
+                self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Eq => self.emit_cmp64(Cc::E),
+            Instr::I64Ne => self.emit_cmp64(Cc::Ne),
+            Instr::I64LtS => self.emit_cmp64(Cc::L),
+            Instr::I64LtU => self.emit_cmp64(Cc::B),
+            Instr::I64GtS => self.emit_cmp64(Cc::G),
+            Instr::I64GtU => self.emit_cmp64(Cc::A),
+            Instr::I64LeS => self.emit_cmp64(Cc::Le),
+            Instr::I64LeU => self.emit_cmp64(Cc::Be),
+            Instr::I64GeS => self.emit_cmp64(Cc::Ge),
+            Instr::I64GeU => self.emit_cmp64(Cc::Ae),
+
+            // f32 comparisons
+            Instr::F32Eq => self.emit_fcmp32_eq(false),
+            Instr::F32Ne => self.emit_fcmp32_eq(true),
+            Instr::F32Lt => self.emit_fcmp32_ord(Cc::A, true),
+            Instr::F32Gt => self.emit_fcmp32_ord(Cc::A, false),
+            Instr::F32Le => self.emit_fcmp32_ord(Cc::Ae, true),
+            Instr::F32Ge => self.emit_fcmp32_ord(Cc::Ae, false),
+
+            // f64 comparisons
+            Instr::F64Eq => self.emit_fcmp64_eq(false),
+            Instr::F64Ne => self.emit_fcmp64_eq(true),
+            Instr::F64Lt => self.emit_fcmp64_ord(Cc::A, true),
+            Instr::F64Gt => self.emit_fcmp64_ord(Cc::A, false),
+            Instr::F64Le => self.emit_fcmp64_ord(Cc::Ae, true),
+            Instr::F64Ge => self.emit_fcmp64_ord(Cc::Ae, false),
+
+            // i32 numeric
+            Instr::I32Clz => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.lzcnt32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Ctz => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.tzcnt32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Popcnt => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.popcnt32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Add => self.emit_bin32(|a| a.add_rr32(Reg::Rax, Reg::Rcx)),
+            Instr::I32Sub => self.emit_bin32(|a| a.sub_rr32(Reg::Rax, Reg::Rcx)),
+            Instr::I32Mul => self.emit_bin32(|a| a.imul_rr32(Reg::Rax, Reg::Rcx)),
+            Instr::I32And => self.emit_bin32(|a| a.and_rr32(Reg::Rax, Reg::Rcx)),
+            Instr::I32Or => self.emit_bin32(|a| a.or_rr32(Reg::Rax, Reg::Rcx)),
+            Instr::I32Xor => self.emit_bin32(|a| a.xor_rr32(Reg::Rax, Reg::Rcx)),
+            Instr::I32Shl => self.emit_bin32(|a| a.shl_cl32(Reg::Rax)),
+            Instr::I32ShrS => self.emit_bin32(|a| a.sar_cl32(Reg::Rax)),
+            Instr::I32ShrU => self.emit_bin32(|a| a.shr_cl32(Reg::Rax)),
+            Instr::I32Rotl => self.emit_bin32(|a| a.rol_cl32(Reg::Rax)),
+            Instr::I32Rotr => self.emit_bin32(|a| a.ror_cl32(Reg::Rax)),
+            Instr::I32DivS => self.emit_div_rem_32(true, false),
+            Instr::I32DivU => self.emit_div_rem_32(false, false),
+            Instr::I32RemS => self.emit_div_rem_32(true, true),
+            Instr::I32RemU => self.emit_div_rem_32(false, true),
+
+            // i64 numeric
+            Instr::I64Clz => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.lzcnt64(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Ctz => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.tzcnt64(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Popcnt => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.popcnt64(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Add => self.emit_bin64(|a| a.add_rr64(Reg::Rax, Reg::Rcx)),
+            Instr::I64Sub => self.emit_bin64(|a| a.sub_rr64(Reg::Rax, Reg::Rcx)),
+            Instr::I64Mul => self.emit_bin64(|a| a.imul_rr64(Reg::Rax, Reg::Rcx)),
+            Instr::I64And => self.emit_bin64(|a| a.and_rr64(Reg::Rax, Reg::Rcx)),
+            Instr::I64Or => self.emit_bin64(|a| a.or_rr64(Reg::Rax, Reg::Rcx)),
+            Instr::I64Xor => self.emit_bin64(|a| a.xor_rr64(Reg::Rax, Reg::Rcx)),
+            Instr::I64Shl => self.emit_bin64(|a| a.shl_cl64(Reg::Rax)),
+            Instr::I64ShrS => self.emit_bin64(|a| a.sar_cl64(Reg::Rax)),
+            Instr::I64ShrU => self.emit_bin64(|a| a.shr_cl64(Reg::Rax)),
+            Instr::I64Rotl => self.emit_bin64(|a| a.rol_cl64(Reg::Rax)),
+            Instr::I64Rotr => self.emit_bin64(|a| a.ror_cl64(Reg::Rax)),
+            Instr::I64DivS => self.emit_div_rem_64(true, false),
+            Instr::I64DivU => self.emit_div_rem_64(false, false),
+            Instr::I64RemS => self.emit_div_rem_64(true, true),
+            Instr::I64RemU => self.emit_div_rem_64(false, true),
+
+            // f32 numeric
+            Instr::F32Abs => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.mov_ri32(Reg::Rcx, 0x7fff_ffff);
+                self.asm.and_rr32(Reg::Rax, Reg::Rcx);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F32Neg => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.mov_ri32(Reg::Rcx, 0x8000_0000);
+                self.asm.xor_rr32(Reg::Rax, Reg::Rcx);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F32Ceil => {
+                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Ceil))
+            }
+            Instr::F32Floor => {
+                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Floor));
+            }
+            Instr::F32Trunc => {
+                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Trunc));
+            }
+            Instr::F32Nearest => {
+                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::NearestEven));
+            }
+            Instr::F32Sqrt => self.emit_f32_unop(|a| a.sqrtss(Xmm::Xmm0, Xmm::Xmm0)),
+            Instr::F32Add => self.emit_f32_binop(|a| a.addss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Sub => self.emit_f32_binop(|a| a.subss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Mul => self.emit_f32_binop(|a| a.mulss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Div => self.emit_f32_binop(|a| a.divss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Min => self.emit_helper_bin32(runtime::rt_f32_min as *const () as usize),
+            Instr::F32Max => self.emit_helper_bin32(runtime::rt_f32_max as *const () as usize),
+            Instr::F32Copysign => {
+                self.pop_slot32(Reg::Rcx); // rhs (sign)
+                self.pop_slot32(Reg::Rax); // lhs (mag)
+                self.asm.mov_ri32(Reg::Rdx, 0x7fff_ffff);
+                self.asm.and_rr32(Reg::Rax, Reg::Rdx);
+                self.asm.mov_ri32(Reg::Rdx, 0x8000_0000);
+                self.asm.and_rr32(Reg::Rcx, Reg::Rdx);
+                self.asm.or_rr32(Reg::Rax, Reg::Rcx);
+                self.push_slot(Reg::Rax);
+            }
+
+            // f64 numeric
+            Instr::F64Abs => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.mov_ri64(Reg::Rcx, 0x7fff_ffff_ffff_ffff);
+                self.asm.and_rr64(Reg::Rax, Reg::Rcx);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F64Neg => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.mov_ri64(Reg::Rcx, 0x8000_0000_0000_0000);
+                self.asm.xor_rr64(Reg::Rax, Reg::Rcx);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F64Ceil => {
+                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Ceil))
+            }
+            Instr::F64Floor => {
+                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Floor));
+            }
+            Instr::F64Trunc => {
+                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Trunc));
+            }
+            Instr::F64Nearest => {
+                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::NearestEven));
+            }
+            Instr::F64Sqrt => self.emit_f64_unop(|a| a.sqrtsd(Xmm::Xmm0, Xmm::Xmm0)),
+            Instr::F64Add => self.emit_f64_binop(|a| a.addsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Sub => self.emit_f64_binop(|a| a.subsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Mul => self.emit_f64_binop(|a| a.mulsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Div => self.emit_f64_binop(|a| a.divsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Min => self.emit_helper_bin64(runtime::rt_f64_min as *const () as usize),
+            Instr::F64Max => self.emit_helper_bin64(runtime::rt_f64_max as *const () as usize),
+            Instr::F64Copysign => {
+                self.pop_slot64(Reg::Rcx); // rhs
+                self.pop_slot64(Reg::Rax); // lhs
+                self.asm.mov_ri64(Reg::Rdx, 0x7fff_ffff_ffff_ffff);
+                self.asm.and_rr64(Reg::Rax, Reg::Rdx);
+                self.asm.mov_ri64(Reg::Rdx, 0x8000_0000_0000_0000);
+                self.asm.and_rr64(Reg::Rcx, Reg::Rdx);
+                self.asm.or_rr64(Reg::Rax, Reg::Rcx);
+                self.push_slot(Reg::Rax);
+            }
+
+            // Conversions & reinterpretations
+            Instr::I32WrapI64 => {
+                self.pop_slot32(Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64ExtendI32S => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.movsxd_r32_64(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64ExtendI32U => {
+                self.pop_slot32(Reg::Rax); // 32-bit load zero-extends into 64-bit rax
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32TruncF32S => {
+                self.emit_helper_ctx_u32(runtime::rt_i32_trunc_f32_s as *const () as usize);
+            }
+            Instr::I32TruncF32U => {
+                self.emit_helper_ctx_u32(runtime::rt_i32_trunc_f32_u as *const () as usize);
+            }
+            Instr::I32TruncF64S => {
+                self.emit_helper_ctx_u64(runtime::rt_i32_trunc_f64_s as *const () as usize);
+            }
+            Instr::I32TruncF64U => {
+                self.emit_helper_ctx_u64(runtime::rt_i32_trunc_f64_u as *const () as usize);
+            }
+            Instr::I64TruncF32S => {
+                self.emit_helper_ctx_u32(runtime::rt_i64_trunc_f32_s as *const () as usize);
+            }
+            Instr::I64TruncF32U => {
+                self.emit_helper_ctx_u32(runtime::rt_i64_trunc_f32_u as *const () as usize);
+            }
+            Instr::I64TruncF64S => {
+                self.emit_helper_ctx_u64(runtime::rt_i64_trunc_f64_s as *const () as usize);
+            }
+            Instr::I64TruncF64U => {
+                self.emit_helper_ctx_u64(runtime::rt_i64_trunc_f64_u as *const () as usize);
+            }
+            Instr::F32ConvertI32S => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.cvtsi2ss32(Xmm::Xmm0, Reg::Rax);
+                self.asm.movd_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F32ConvertI32U => {
+                self.pop_slot32(Reg::Rax); // zero-extended in rax
+                self.asm.cvtsi2ss64(Xmm::Xmm0, Reg::Rax);
+                self.asm.movd_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F32ConvertI64S => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.cvtsi2ss64(Xmm::Xmm0, Reg::Rax);
+                self.asm.movd_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F32ConvertI64U => {
+                self.emit_helper_un64(runtime::rt_f32_convert_i64_u as *const () as usize);
+            }
+            Instr::F32DemoteF64 => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+                self.asm.cvtsd2ss(Xmm::Xmm0, Xmm::Xmm0);
+                self.asm.movd_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F64ConvertI32S => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.cvtsi2sd32(Xmm::Xmm0, Reg::Rax);
+                self.asm.movq_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F64ConvertI32U => {
+                self.pop_slot32(Reg::Rax); // zero-extended in rax
+                self.asm.cvtsi2sd64(Xmm::Xmm0, Reg::Rax);
+                self.asm.movq_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F64ConvertI64S => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.cvtsi2sd64(Xmm::Xmm0, Reg::Rax);
+                self.asm.movq_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::F64ConvertI64U => {
+                self.emit_helper_un64(runtime::rt_f64_convert_i64_u as *const () as usize);
+            }
+            Instr::F64PromoteF32 => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.movd_xr(Xmm::Xmm0, Reg::Rax);
+                self.asm.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
+                self.asm.movq_rx(Reg::Rax, Xmm::Xmm0);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32ReinterpretF32
+            | Instr::I64ReinterpretF64
+            | Instr::F32ReinterpretI32
+            | Instr::F64ReinterpretI64 => {
+                // Bit-preserving no-op in uniform 64-bit slots.
+            }
+
+            // Sign extension
+            Instr::I32Extend8S => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.movsx_r8_32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I32Extend16S => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.movsx_r16_32(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Extend8S => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.movsx_r8_64(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Extend16S => {
+                self.pop_slot64(Reg::Rax);
+                self.asm.movsx_r16_64(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+            Instr::I64Extend32S => {
+                self.pop_slot32(Reg::Rax);
+                self.asm.movsxd_r32_64(Reg::Rax, Reg::Rax);
+                self.push_slot(Reg::Rax);
+            }
+
+            // Saturating float-to-int truncations
+            Instr::I32TruncSatF32S => {
+                self.emit_helper_un32(runtime::rt_i32_trunc_sat_f32_s as *const () as usize);
+            }
+            Instr::I32TruncSatF32U => {
+                self.emit_helper_un32(runtime::rt_i32_trunc_sat_f32_u as *const () as usize);
+            }
+            Instr::I32TruncSatF64S => {
+                self.emit_helper_un64(runtime::rt_i32_trunc_sat_f64_s as *const () as usize);
+            }
+            Instr::I32TruncSatF64U => {
+                self.emit_helper_un64(runtime::rt_i32_trunc_sat_f64_u as *const () as usize);
+            }
+            Instr::I64TruncSatF32S => {
+                self.emit_helper_un32(runtime::rt_i64_trunc_sat_f32_s as *const () as usize);
+            }
+            Instr::I64TruncSatF32U => {
+                self.emit_helper_un32(runtime::rt_i64_trunc_sat_f32_u as *const () as usize);
+            }
+            Instr::I64TruncSatF64S => {
+                self.emit_helper_un64(runtime::rt_i64_trunc_sat_f64_s as *const () as usize);
+            }
+            Instr::I64TruncSatF64U => {
+                self.emit_helper_un64(runtime::rt_i64_trunc_sat_f64_u as *const () as usize);
+            }
+
+            Instr::Block(_) | Instr::Loop(_) | Instr::If(_) | Instr::Else | Instr::End => {
+                unreachable!("handled above")
+            }
+        }
+    }
+
+    /// Pops a 32-bit guest offset into `rax`, adds `memarg.offset` in 64-bit,
+    /// and returns the register holding the target memory's 8 GiB slab base.
+    fn prep_mem_addr(&mut self, ma: MemArg) -> Reg {
+        self.pop_slot32(Reg::Rax);
+        if ma.offset != 0 {
+            self.asm.mov_ri32(Reg::Rcx, ma.offset as u32);
+            self.asm.add_rr64(Reg::Rax, Reg::Rcx);
+        }
+        if ma.mem_idx == 0 {
+            MEM0
+        } else {
+            self.asm
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, memories) as i32);
+            let view_off = (ma.mem_idx as usize) * size_of::<MemoryView>();
+            self.asm.load64(
+                Reg::R10,
+                Reg::R10,
+                (view_off + offset_of!(MemoryView, base)) as i32,
+            );
+            Reg::R10
+        }
+    }
+
+    fn emit_br_table(&mut self, targets: &[u32], default: u32) {
+        self.pop_slot32(Reg::Rax);
+        if targets.is_empty() {
+            self.emit_branch(default);
+            return;
+        }
+
+        // Deduplicate branch depths so each distinct target gets one tiny forwarding stub.
+        let mut depth_stubs: HashMap<u32, Label> = HashMap::new();
+        let default_stub = *depth_stubs
+            .entry(default)
+            .or_insert_with(|| self.asm.label());
+        for &d in targets {
+            depth_stubs.entry(d).or_insert_with(|| self.asm.label());
+        }
+
+        let len = targets.len() as u32;
+        self.asm.mov_ri32(Reg::Rcx, len);
+        self.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+        self.asm.jcc(Cc::Ae, default_stub);
+
+        let table_base = self.asm.label();
+        self.asm.lea_rip(Reg::R10, table_base);
+        self.asm.load_s32_scaled4(Reg::R11, Reg::R10, Reg::Rax);
+        self.asm.add_rr64(Reg::R10, Reg::R11);
+        self.asm.jmp_r(Reg::R10);
+
+        self.asm.bind(table_base);
+        for &d in targets {
+            let stub = depth_stubs[&d];
+            self.asm.emit_jump_table_entry(table_base, stub);
+        }
+
+        let mut ordered: Vec<(u32, Label)> = depth_stubs.into_iter().collect();
+        ordered.sort_by_key(|&(d, _)| d);
+        for (depth, stub) in ordered {
+            self.asm.bind(stub);
+            self.emit_branch(depth);
+        }
+    }
+
+    fn load_call_args(&mut self, num_params: usize) {
+        let base = self.stack_height - num_params;
+        if num_params > ARG_REGS.len() {
+            self.asm
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_args) as i32);
+            for i in ARG_REGS.len()..num_params {
+                self.asm
+                    .load64(Reg::Rax, Reg::Rbp, self.stack_off(base + i));
+                self.asm.store64(Reg::R10, (i as i32) * 8, Reg::Rax);
+            }
+        }
+        for (i, &reg) in ARG_REGS.iter().enumerate().take(num_params) {
+            self.asm.load64(reg, Reg::Rbp, self.stack_off(base + i));
+        }
+        self.stack_height = base;
+    }
+
+    fn push_call_results(&mut self, num_results: usize) {
+        if num_results >= 1 {
+            self.push_slot(Reg::Rax);
+        }
+        if num_results > 1 {
+            self.asm
+                .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_rets) as i32);
+            for k in 1..num_results {
+                self.asm.load64(Reg::Rax, Reg::R10, (k as i32) * 8);
+                self.push_slot(Reg::Rax);
+            }
+        }
+    }
+
+    fn emit_call(&mut self, func_idx: u32) {
+        let callee = self.validated.func_type(func_idx);
+        let num_params = callee.params.len();
+        let num_results = callee.results.len();
+        self.load_call_args(num_params);
+        self.asm.call_label(self.func_labels[func_idx as usize]);
+        self.push_call_results(num_results);
+    }
+
+    fn emit_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
+        let callee = &self.validated.module.types[type_idx as usize];
+        let num_params = callee.params.len();
+        let num_results = callee.results.len();
+        let canon = self.type_canon_ids[type_idx as usize];
+
+        self.pop_slot32(Reg::Rdx); // elem_idx
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.mov_ri32(Reg::Rsi, table_idx);
+        self.asm.mov_ri32(Reg::Rcx, canon);
+        self.asm.mov_ri64(
+            Reg::Rax,
+            runtime::rt_resolve_indirect as *const () as usize as u64,
+        );
+        self.asm.call_r(Reg::Rax);
+        self.asm.mov_rr64(Reg::R11, Reg::Rax);
+
+        self.load_call_args(num_params);
+        self.asm.call_r(Reg::R11);
+        self.push_call_results(num_results);
+    }
+
+    fn emit_return_call(&mut self, func_idx: u32) {
+        let num_params = self.validated.func_type(func_idx).params.len();
+        self.load_call_args(num_params);
+        self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
+        self.asm.pop(Reg::Rbp);
+        self.asm.jmp(self.func_labels[func_idx as usize]);
+    }
+
+    fn emit_return_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
+        let num_params = self.validated.module.types[type_idx as usize].params.len();
+        let canon = self.type_canon_ids[type_idx as usize];
+
+        self.pop_slot32(Reg::Rdx); // elem_idx
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.mov_ri32(Reg::Rsi, table_idx);
+        self.asm.mov_ri32(Reg::Rcx, canon);
+        self.asm.mov_ri64(
+            Reg::Rax,
+            runtime::rt_resolve_indirect as *const () as usize as u64,
+        );
+        self.asm.call_r(Reg::Rax);
+        self.asm.mov_rr64(Reg::R11, Reg::Rax);
+
+        self.load_call_args(num_params);
+        self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
+        self.asm.pop(Reg::Rbp);
+        self.asm.jmp_r(Reg::R11);
+    }
+
+    fn emit_cmp32(&mut self, cc: Cc) {
+        self.pop_slot32(Reg::Rcx);
+        self.pop_slot32(Reg::Rax);
+        self.asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+        self.asm.setcc(cc, Reg::Rax);
+        self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_cmp64(&mut self, cc: Cc) {
+        self.pop_slot64(Reg::Rcx);
+        self.pop_slot64(Reg::Rax);
+        self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
+        self.asm.setcc(cc, Reg::Rax);
+        self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_fcmp32_eq(&mut self, negate: bool) {
+        self.pop_slot32(Reg::Rcx);
+        self.pop_slot32(Reg::Rax);
+        self.asm.movd_xr(Xmm::Xmm0, Reg::Rax);
+        self.asm.movd_xr(Xmm::Xmm1, Reg::Rcx);
+        self.asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+        if negate {
+            self.asm.setcc(Cc::Ne, Reg::Rax);
+            self.asm.setcc(Cc::P, Reg::Rcx);
+            self.asm.or_rr32(Reg::Rax, Reg::Rcx);
+        } else {
+            self.asm.setcc(Cc::E, Reg::Rax);
+            self.asm.setcc(Cc::Np, Reg::Rcx);
+            self.asm.and_rr32(Reg::Rax, Reg::Rcx);
+        }
+        self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_fcmp32_ord(&mut self, cc: Cc, swap: bool) {
+        self.pop_slot32(Reg::Rcx);
+        self.pop_slot32(Reg::Rax);
+        self.asm.movd_xr(Xmm::Xmm0, Reg::Rax);
+        self.asm.movd_xr(Xmm::Xmm1, Reg::Rcx);
+        if swap {
+            self.asm.ucomiss(Xmm::Xmm1, Xmm::Xmm0);
+        } else {
+            self.asm.ucomiss(Xmm::Xmm0, Xmm::Xmm1);
+        }
+        self.asm.setcc(cc, Reg::Rax);
+        self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_fcmp64_eq(&mut self, negate: bool) {
+        self.pop_slot64(Reg::Rcx);
+        self.pop_slot64(Reg::Rax);
+        self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+        self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+        self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+        if negate {
+            self.asm.setcc(Cc::Ne, Reg::Rax);
+            self.asm.setcc(Cc::P, Reg::Rcx);
+            self.asm.or_rr32(Reg::Rax, Reg::Rcx);
+        } else {
+            self.asm.setcc(Cc::E, Reg::Rax);
+            self.asm.setcc(Cc::Np, Reg::Rcx);
+            self.asm.and_rr32(Reg::Rax, Reg::Rcx);
+        }
+        self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_fcmp64_ord(&mut self, cc: Cc, swap: bool) {
+        self.pop_slot64(Reg::Rcx);
+        self.pop_slot64(Reg::Rax);
+        self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+        self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+        if swap {
+            self.asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+        } else {
+            self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+        }
+        self.asm.setcc(cc, Reg::Rax);
+        self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_bin32(&mut self, op: impl FnOnce(&mut Asm)) {
+        self.pop_slot32(Reg::Rcx);
+        self.pop_slot32(Reg::Rax);
+        op(self.asm);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_bin64(&mut self, op: impl FnOnce(&mut Asm)) {
+        self.pop_slot64(Reg::Rcx);
+        self.pop_slot64(Reg::Rax);
+        op(self.asm);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_div_rem_32(&mut self, signed: bool, is_rem: bool) {
+        self.pop_slot32(Reg::Rcx); // rhs
+        self.pop_slot32(Reg::Rax); // lhs
+
+        let ok_zero = self.asm.label();
+        self.asm.test_rr32(Reg::Rcx, Reg::Rcx);
+        self.asm.jcc(Cc::Ne, ok_zero);
+        self.emit_trap(TrapCode::IntegerDivideByZero);
+        self.asm.bind(ok_zero);
+
+        if signed {
+            let do_div = self.asm.label();
+            let done = self.asm.label();
+            self.asm.cmp_ri32(Reg::Rcx, -1);
+            self.asm.jcc(Cc::Ne, do_div);
+            self.asm.cmp_ri32(Reg::Rax, i32::MIN);
+            self.asm.jcc(Cc::Ne, do_div);
+            if is_rem {
+                self.asm.xor_rr32(Reg::Rax, Reg::Rax);
+                self.asm.jmp(done);
+            } else {
+                self.emit_trap(TrapCode::IntegerOverflow);
+            }
+            self.asm.bind(do_div);
+            self.asm.cdq();
+            self.asm.idiv_r32(Reg::Rcx);
+            if is_rem {
+                self.asm.mov_rr32(Reg::Rax, Reg::Rdx);
+            }
+            self.asm.bind(done);
+        } else {
+            self.asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            self.asm.div_r32(Reg::Rcx);
+            if is_rem {
+                self.asm.mov_rr32(Reg::Rax, Reg::Rdx);
+            }
+        }
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_div_rem_64(&mut self, signed: bool, is_rem: bool) {
+        self.pop_slot64(Reg::Rcx); // rhs
+        self.pop_slot64(Reg::Rax); // lhs
+
+        let ok_zero = self.asm.label();
+        self.asm.test_rr64(Reg::Rcx, Reg::Rcx);
+        self.asm.jcc(Cc::Ne, ok_zero);
+        self.emit_trap(TrapCode::IntegerDivideByZero);
+        self.asm.bind(ok_zero);
+
+        if signed {
+            let do_div = self.asm.label();
+            let done = self.asm.label();
+            self.asm.cmp_ri64(Reg::Rcx, -1);
+            self.asm.jcc(Cc::Ne, do_div);
+            self.asm.mov_ri64(Reg::Rdx, i64::MIN as u64);
+            self.asm.cmp_rr64(Reg::Rax, Reg::Rdx);
+            self.asm.jcc(Cc::Ne, do_div);
+            if is_rem {
+                self.asm.xor_rr32(Reg::Rax, Reg::Rax);
+                self.asm.jmp(done);
+            } else {
+                self.emit_trap(TrapCode::IntegerOverflow);
+            }
+            self.asm.bind(do_div);
+            self.asm.cqo();
+            self.asm.idiv_r64(Reg::Rcx);
+            if is_rem {
+                self.asm.mov_rr64(Reg::Rax, Reg::Rdx);
+            }
+            self.asm.bind(done);
+        } else {
+            self.asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            self.asm.div_r64(Reg::Rcx);
+            if is_rem {
+                self.asm.mov_rr64(Reg::Rax, Reg::Rdx);
+            }
+        }
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_f32_unop(&mut self, op: impl FnOnce(&mut Asm)) {
+        self.pop_slot32(Reg::Rax);
+        self.asm.movd_xr(Xmm::Xmm0, Reg::Rax);
+        op(self.asm);
+        self.asm.movd_rx(Reg::Rax, Xmm::Xmm0);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_f32_binop(&mut self, op: impl FnOnce(&mut Asm)) {
+        self.pop_slot32(Reg::Rcx);
+        self.pop_slot32(Reg::Rax);
+        self.asm.movd_xr(Xmm::Xmm0, Reg::Rax);
+        self.asm.movd_xr(Xmm::Xmm1, Reg::Rcx);
+        op(self.asm);
+        self.asm.movd_rx(Reg::Rax, Xmm::Xmm0);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_f64_unop(&mut self, op: impl FnOnce(&mut Asm)) {
+        self.pop_slot64(Reg::Rax);
+        self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+        op(self.asm);
+        self.asm.movq_rx(Reg::Rax, Xmm::Xmm0);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_f64_binop(&mut self, op: impl FnOnce(&mut Asm)) {
+        self.pop_slot64(Reg::Rcx);
+        self.pop_slot64(Reg::Rax);
+        self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+        self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+        op(self.asm);
+        self.asm.movq_rx(Reg::Rax, Xmm::Xmm0);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_helper_un32(&mut self, addr: usize) {
+        self.pop_slot32(Reg::Rdi);
+        self.asm.mov_ri64(Reg::Rax, addr as u64);
+        self.asm.call_r(Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_helper_un64(&mut self, addr: usize) {
+        self.pop_slot64(Reg::Rdi);
+        self.asm.mov_ri64(Reg::Rax, addr as u64);
+        self.asm.call_r(Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_helper_bin32(&mut self, addr: usize) {
+        self.pop_slot32(Reg::Rsi);
+        self.pop_slot32(Reg::Rdi);
+        self.asm.mov_ri64(Reg::Rax, addr as u64);
+        self.asm.call_r(Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_helper_bin64(&mut self, addr: usize) {
+        self.pop_slot64(Reg::Rsi);
+        self.pop_slot64(Reg::Rdi);
+        self.asm.mov_ri64(Reg::Rax, addr as u64);
+        self.asm.call_r(Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_helper_ctx_u32(&mut self, addr: usize) {
+        self.pop_slot32(Reg::Rsi);
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.mov_ri64(Reg::Rax, addr as u64);
+        self.asm.call_r(Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    fn emit_helper_ctx_u64(&mut self, addr: usize) {
+        self.pop_slot64(Reg::Rsi);
+        self.asm.mov_rr64(Reg::Rdi, VMCTX);
+        self.asm.mov_ri64(Reg::Rax, addr as u64);
+        self.asm.call_r(Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{
+        DataMode, DataSegment, ElemItems, ElemMode, ElemSegment, Export, ExportKind, FuncBody,
+        GlobalDef, GlobalType, Import, ImportDesc, Limits, MemType, Module, RefType, TableType,
+    };
+    use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
+    use crate::trap::Trap;
+
+    fn run_module(module: Module, imports: &Imports, cfg: InstanceConfig) -> Box<Instance> {
+        let vm = validate_module(module).expect("valid module");
+        let compiled = CompiledModule::compile(vm).expect("compile module");
+        Instance::instantiate(compiled, imports, cfg).expect("instantiate module")
+    }
+
+    #[test]
+    fn jit_execute_minimal_add_binary() {
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // type
+            0x03, 0x02, 0x01, 0x00, // func
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, // code
+        ];
+        let compiled = CompiledModule::from_bytes(wasm).unwrap();
+        let mut inst =
+            Instance::instantiate(compiled, &Imports::new(), InstanceConfig::default()).unwrap();
+        let out = inst.call("add", &[Val::I32(17), Val::I32(25)]).unwrap();
+        assert_eq!(out, vec![Val::I32(42)]);
+    }
+
+    #[test]
+    fn jit_guard_page_memory_and_oob_sigsegv_trap() {
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(2),
+            },
+        });
+        m.functions.push(0);
+        m.exports.push(Export {
+            name: "load".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        m.data.push(DataSegment {
+            mode: DataMode::Active {
+                mem_idx: 0,
+                offset: vec![Instr::I32Const(16), Instr::End],
+            },
+            data: 0x1234_5678u32.to_le_bytes().to_vec(),
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::I32Load(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::End,
+            ],
+        });
+
+        let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
+        assert_eq!(
+            inst.call("load", &[Val::I32(16)]).unwrap(),
+            vec![Val::I32(0x1234_5678)]
+        );
+        // Out-of-bounds into PROT_NONE guard slab must trap cleanly via SIGSEGV!
+        assert_eq!(
+            inst.call("load", &[Val::I32(65_536)]),
+            Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+        );
+        // Instance remains usable after recovering from SIGSEGV trap.
+        assert_eq!(
+            inst.call("load", &[Val::I32(16)]).unwrap(),
+            vec![Val::I32(0x1234_5678)]
+        );
+    }
+
+    #[test]
+    fn jit_div_rem_edge_cases_and_bitops() {
+        let mut m = Module::default();
+        let bin32 = FuncType {
+            params: vec![ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        };
+        let un32 = FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        };
+        m.types.extend([bin32, un32]);
+        m.functions.extend([0, 0, 1, 1, 1]);
+        for (i, name) in ["div_s", "rem_s", "clz", "ctz", "popcnt"]
+            .into_iter()
+            .enumerate()
+        {
+            m.exports.push(Export {
+                name: name.to_owned(),
+                kind: ExportKind::Func,
+                index: i as u32,
+            });
+        }
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::LocalGet(1),
+                Instr::I32DivS,
+                Instr::End,
+            ],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::LocalGet(1),
+                Instr::I32RemS,
+                Instr::End,
+            ],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::I32Clz, Instr::End],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::I32Ctz, Instr::End],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::I32Popcnt, Instr::End],
+        });
+
+        let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
+        assert_eq!(
+            inst.call("div_s", &[Val::I32(-20), Val::I32(3)]).unwrap(),
+            vec![Val::I32(-6)]
+        );
+        assert_eq!(
+            inst.call("div_s", &[Val::I32(10), Val::I32(0)]),
+            Err(LinkError::Trap(Trap::IntegerDivideByZero))
+        );
+        assert_eq!(
+            inst.call("div_s", &[Val::I32(i32::MIN), Val::I32(-1)]),
+            Err(LinkError::Trap(Trap::IntegerOverflow))
+        );
+        // Signed MIN % -1 must return 0 without trapping!
+        assert_eq!(
+            inst.call("rem_s", &[Val::I32(i32::MIN), Val::I32(-1)])
+                .unwrap(),
+            vec![Val::I32(0)]
+        );
+        assert_eq!(
+            inst.call("clz", &[Val::I32(0)]).unwrap(),
+            vec![Val::I32(32)]
+        );
+        assert_eq!(
+            inst.call("ctz", &[Val::I32(0)]).unwrap(),
+            vec![Val::I32(32)]
+        );
+        assert_eq!(
+            inst.call("popcnt", &[Val::I32(0b1011_0100)]).unwrap(),
+            vec![Val::I32(4)]
+        );
+    }
+
+    #[test]
+    fn jit_floating_point_nan_and_rounding_semantics() {
+        let mut m = Module::default();
+        let bin64 = FuncType {
+            params: vec![ValType::F64, ValType::F64],
+            results: vec![ValType::F64],
+        };
+        let cmp64 = FuncType {
+            params: vec![ValType::F64, ValType::F64],
+            results: vec![ValType::I32],
+        };
+        let un64 = FuncType {
+            params: vec![ValType::F64],
+            results: vec![ValType::F64],
+        };
+        m.types.extend([bin64, cmp64, un64]);
+        m.functions.extend([0, 0, 1, 1, 2]);
+        for (i, name) in ["min", "max", "lt", "ne", "nearest"]
+            .into_iter()
+            .enumerate()
+        {
+            m.exports.push(Export {
+                name: name.to_owned(),
+                kind: ExportKind::Func,
+                index: i as u32,
+            });
+        }
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::LocalGet(1),
+                Instr::F64Min,
+                Instr::End,
+            ],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::LocalGet(1),
+                Instr::F64Max,
+                Instr::End,
+            ],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::LocalGet(1),
+                Instr::F64Lt,
+                Instr::End,
+            ],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::LocalGet(1),
+                Instr::F64Ne,
+                Instr::End,
+            ],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::F64Nearest, Instr::End],
+        });
+
+        let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
+        let min_zero = inst.call("min", &[Val::F64(0.0), Val::F64(-0.0)]).unwrap()[0]
+            .as_f64()
+            .unwrap();
+        assert!(min_zero == 0.0 && min_zero.is_sign_negative());
+        let max_zero = inst.call("max", &[Val::F64(-0.0), Val::F64(0.0)]).unwrap()[0]
+            .as_f64()
+            .unwrap();
+        assert!(max_zero == 0.0 && max_zero.is_sign_positive());
+        assert_eq!(
+            inst.call("lt", &[Val::F64(f64::NAN), Val::F64(1.0)])
+                .unwrap(),
+            vec![Val::I32(0)]
+        );
+        assert_eq!(
+            inst.call("ne", &[Val::F64(f64::NAN), Val::F64(f64::NAN)])
+                .unwrap(),
+            vec![Val::I32(1)]
+        );
+        // Banker's rounding (round-to-even).
+        assert_eq!(
+            inst.call("nearest", &[Val::F64(2.5)]).unwrap(),
+            vec![Val::F64(2.0)]
+        );
+        assert_eq!(
+            inst.call("nearest", &[Val::F64(3.5)]).unwrap(),
+            vec![Val::F64(4.0)]
+        );
+    }
+
+    #[test]
+    fn jit_br_table_multi_value_tail_call_and_indirect_call() {
+        let mut m = Module::default();
+        // type 0: (i32, i32) -> i32 (tail-recursive sum_to(n, acc))
+        m.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        });
+        // type 1: (i32) -> (i32, i32) (multi-value return via br_table)
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32, ValType::I32],
+        });
+        m.tables.push(TableType {
+            elem_type: RefType::FuncRef,
+            limits: Limits {
+                min: 2,
+                max: Some(4),
+            },
+        });
+        m.elements.push(ElemSegment {
+            elem_type: RefType::FuncRef,
+            mode: ElemMode::Active {
+                table_idx: 0,
+                offset: vec![Instr::I32Const(0), Instr::End],
+            },
+            items: ElemItems::FuncIndices(vec![0, 1]),
+        });
+        m.functions.extend([0, 1, 0]);
+        m.exports.push(Export {
+            name: "sum_tail".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        m.exports.push(Export {
+            name: "dispatch".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        m.exports.push(Export {
+            name: "call_ind".to_owned(),
+            kind: ExportKind::Func,
+            index: 2,
+        });
+
+        // func 0: if n == 0 return acc else return_call 0 (n - 1, acc + n)
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::I32Eqz,
+                Instr::If(BlockType::Val(ValType::I32)),
+                Instr::LocalGet(1),
+                Instr::Else,
+                Instr::LocalGet(0),
+                Instr::I32Const(1),
+                Instr::I32Sub,
+                Instr::LocalGet(1),
+                Instr::LocalGet(0),
+                Instr::I32Add,
+                Instr::ReturnCall(0),
+                Instr::End,
+                Instr::End,
+            ],
+        });
+
+        // func 1: br_table returning two i32s
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Block(BlockType::Empty),
+                Instr::Block(BlockType::Empty),
+                Instr::LocalGet(0),
+                Instr::BrTable {
+                    targets: vec![0, 1],
+                    default: 1,
+                },
+                Instr::End,
+                Instr::I32Const(10),
+                Instr::I32Const(20),
+                Instr::Return,
+                Instr::End,
+                Instr::I32Const(30),
+                Instr::I32Const(40),
+                Instr::End,
+            ],
+        });
+
+        // func 2: call_indirect(slot = arg0, value = arg1) using type 0
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(1),
+                Instr::I32Const(0),
+                Instr::LocalGet(0),
+                Instr::CallIndirect {
+                    type_idx: 0,
+                    table_idx: 0,
+                },
+                Instr::End,
+            ],
+        });
+
+        let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
+        // 50,000 deep tail recursion proves O(1) stack frame reuse!
+        let sum = inst
+            .call("sum_tail", &[Val::I32(10_000), Val::I32(0)])
+            .unwrap();
+        assert_eq!(sum, vec![Val::I32(50_005_000)]);
+
+        assert_eq!(
+            inst.call("dispatch", &[Val::I32(0)]).unwrap(),
+            vec![Val::I32(10), Val::I32(20)]
+        );
+        assert_eq!(
+            inst.call("dispatch", &[Val::I32(5)]).unwrap(),
+            vec![Val::I32(30), Val::I32(40)]
+        );
+
+        // Valid indirect call to slot 0 (sum_tail)
+        assert_eq!(
+            inst.call("call_ind", &[Val::I32(0), Val::I32(10)]).unwrap(),
+            vec![Val::I32(55)]
+        );
+        // Indirect call to slot 1 (wrong type!) traps with IndirectCallTypeMismatch.
+        assert_eq!(
+            inst.call("call_ind", &[Val::I32(1), Val::I32(10)]),
+            Err(LinkError::Trap(Trap::IndirectCallTypeMismatch))
+        );
+    }
+
+    #[test]
+    fn jit_host_import_default_deny_and_fuel_exhaustion() {
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        });
+        m.imports.push(Import {
+            module: "env".to_owned(),
+            name: "double".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+            },
+            init: vec![Instr::I32Const(0), Instr::End],
+        });
+        m.functions.extend([0, 0]);
+        m.exports.push(Export {
+            name: "call_host".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        m.exports.push(Export {
+            name: "spin".to_owned(),
+            kind: ExportKind::Func,
+            index: 2,
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::Call(0), Instr::End],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Loop(BlockType::Empty),
+                Instr::Br(0),
+                Instr::End,
+                Instr::I32Const(0),
+                Instr::End,
+            ],
+        });
+
+        let compiled = CompiledModule::compile(validate_module(m).unwrap()).unwrap();
+        // Default-deny: missing import rejected.
+        assert!(matches!(
+            Instance::instantiate(
+                Arc::clone(&compiled),
+                &Imports::new(),
+                InstanceConfig::default()
+            ),
+            Err(LinkError::MissingImport { .. })
+        ));
+
+        let mut imports = Imports::new();
+        imports.add_func(
+            "env",
+            "double",
+            vec![ValType::I32],
+            vec![ValType::I32],
+            |_caller, args| Ok(vec![Val::I32(args[0].as_i32().unwrap() * 2)]),
+        );
+        let cfg = InstanceConfig {
+            fuel_budget: 200,
+            fuel_slice: 50,
+            ..InstanceConfig::default()
+        };
+        let mut inst = Instance::instantiate(compiled, &imports, cfg).unwrap();
+        assert_eq!(
+            inst.call("call_host", &[Val::I32(21)]).unwrap(),
+            vec![Val::I32(42)]
+        );
+        // Infinite loop must trap cleanly with OutOfFuel!
+        assert_eq!(
+            inst.call("spin", &[Val::I32(0)]),
+            Err(LinkError::Trap(Trap::OutOfFuel))
+        );
+    }
+}

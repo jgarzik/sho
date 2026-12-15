@@ -4,6 +4,10 @@
 compile_error!("sho targets x86-64-v3 Linux hosts only");
 
 pub mod binary;
+pub mod compile;
+pub mod memory;
+pub mod runtime;
+pub mod trap;
 pub mod validate;
 pub mod x64;
 
