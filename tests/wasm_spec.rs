@@ -346,6 +346,27 @@ enum ExecResult {
     Ok(Vec<Val>),
     DeferredFeature,
     Err(LinkError),
+    HarnessError(String),
+}
+
+fn trap_matches_message(trap: &Trap, message: &str) -> bool {
+    match trap {
+        Trap::Unreachable => message.contains("unreachable"),
+        Trap::IntegerDivideByZero => message.contains("integer divide by zero"),
+        Trap::IntegerOverflow => message.contains("integer overflow"),
+        Trap::InvalidConversionToInteger => message.contains("invalid conversion to integer"),
+        Trap::MemoryOutOfBounds => message.contains("out of bounds memory access"),
+        Trap::UndefinedElement => {
+            message.contains("undefined element") || message.contains("out of bounds table access")
+        }
+        Trap::UninitializedElement => message.contains("uninitialized element"),
+        Trap::IndirectCallTypeMismatch => message.contains("indirect call type mismatch"),
+        Trap::CallStackExhausted => message.contains("call stack exhausted"),
+        Trap::NullExnReference => message.contains("null exception reference"),
+        Trap::OutOfFuel | Trap::HostError(_) | Trap::Cancelled | Trap::UncaughtException(_) => {
+            false
+        }
+    }
 }
 
 struct SpecRunner {
@@ -410,12 +431,12 @@ impl SpecRunner {
             match convert_arg(a) {
                 Ok(v) => args.push(v),
                 Err(e) if e.starts_with("deferred_feature:") => return ExecResult::DeferredFeature,
-                Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
+                Err(e) => return ExecResult::HarnessError(e),
             }
         }
         let inst = match self.get_instance_id(inv.module) {
             Ok(i) => i,
-            Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
+            Err(e) => return ExecResult::HarnessError(e),
         };
         match self.store.call(inst, inv.name, &args) {
             Ok(vals) => ExecResult::Ok(vals),
@@ -429,7 +450,7 @@ impl SpecRunner {
             WastExecute::Get { module, global, .. } => {
                 let inst = match self.get_instance_id(*module) {
                     Ok(i) => i,
-                    Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
+                    Err(e) => return ExecResult::HarnessError(e),
                 };
                 match self.store.get_export_global(inst, global) {
                     Ok(v) => ExecResult::Ok(vec![v]),
@@ -439,20 +460,12 @@ impl SpecRunner {
             WastExecute::Wat(wat) => {
                 let bytes = match wat.encode() {
                     Ok(b) => b,
-                    Err(e) => {
-                        return ExecResult::Err(LinkError::Trap(Trap::HostError(format!(
-                            "wat encode: {e}"
-                        ))));
-                    }
+                    Err(e) => return ExecResult::HarnessError(format!("wat encode: {e}")),
                 };
                 let compiled = match self.engine.compile(&bytes) {
                     Ok(m) => m,
                     Err(e) if is_deferred_core3_feature(&e) => return ExecResult::DeferredFeature,
-                    Err(e) => {
-                        return ExecResult::Err(LinkError::Trap(Trap::HostError(format!(
-                            "compile: {e}"
-                        ))));
-                    }
+                    Err(e) => return ExecResult::HarnessError(format!("compile: {e}")),
                 };
                 match self.store.instantiate(compiled, &self.imports) {
                     Ok(_) => ExecResult::Ok(vec![]),
@@ -662,6 +675,10 @@ impl SpecRunner {
                             "{rel_name}:{line}: invoke `{}` failed: {e}",
                             inv.name
                         )),
+                        ExecResult::HarnessError(e) => self.failures.push(format!(
+                            "{rel_name}:{line}: invoke `{}` harness error: {e}",
+                            inv.name
+                        )),
                     }
                 }
                 WastDirective::AssertReturn {
@@ -692,6 +709,11 @@ impl SpecRunner {
                                 "{rel_name}:{line}: assert_return trapped/failed: {e}"
                             ));
                         }
+                        ExecResult::HarnessError(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_return harness error: {e}"
+                            ));
+                        }
                     }
                 }
                 WastDirective::AssertTrap {
@@ -702,15 +724,25 @@ impl SpecRunner {
                         continue;
                     }
                     match self.run_execute(&mut exec) {
-                        ExecResult::Err(LinkError::Trap(t))
-                            if !matches!(t, Trap::UncaughtException(_)) =>
+                        ExecResult::Err(LinkError::Trap(ref t))
+                            if trap_matches_message(t, message) =>
                         {
                             self.passed += 1;
+                        }
+                        ExecResult::Err(LinkError::Trap(t)) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_trap expected {message:?}, got {t:?}"
+                            ));
                         }
                         ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
                         ExecResult::Err(other) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_trap ({message:?}) got non-trap error: {other}"
+                            ));
+                        }
+                        ExecResult::HarnessError(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_trap ({message:?}) harness error: {e}"
                             ));
                         }
                         ExecResult::Ok(vals) => {
@@ -735,6 +767,11 @@ impl SpecRunner {
                                 "{rel_name}:{line}: assert_exception got non-exception error: {other}"
                             ));
                         }
+                        ExecResult::HarnessError(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_exception harness error: {e}"
+                            ));
+                        }
                         ExecResult::Ok(vals) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_exception unexpectedly succeeded with {vals:?}"
@@ -755,6 +792,11 @@ impl SpecRunner {
                         ExecResult::Err(other) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_exhaustion ({message:?}) got {other}"
+                            ));
+                        }
+                        ExecResult::HarnessError(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_exhaustion ({message:?}) harness error: {e}"
                             ));
                         }
                         ExecResult::Ok(vals) => {
