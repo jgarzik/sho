@@ -523,7 +523,7 @@ pub fn emit_builtin_from_bytes_with_config(
     for (g, init) in module.globals.iter().zip(folded_globals.iter()) {
         writeln!(
             src,
-            "    ::sho::aot::StaticGlobal {{ val_type: {}, mutable: {}, init: ::sho::runtime::RawVal({:#x}u64) }},",
+            "    ::sho::aot::StaticGlobal {{ val_type: {}, mutable: {}, init: ::sho::RawVal({:#x}u64) }},",
             fmt_val_type(g.ty.val_type),
             g.ty.mutable,
             init.as_u64()
@@ -544,7 +544,7 @@ pub fn emit_builtin_from_bytes_with_config(
         )
         .unwrap();
         for v in vals {
-            write!(src, "::sho::runtime::RawVal({:#x}u64), ", v.as_u64()).unwrap();
+            write!(src, "::sho::RawVal({:#x}u64), ", v.as_u64()).unwrap();
         }
         writeln!(src, "] }},").unwrap();
     }
@@ -552,7 +552,7 @@ pub fn emit_builtin_from_bytes_with_config(
 
     writeln!(
         src,
-        "static PASSIVE_ELEMS: &[Option<&'static [::sho::runtime::RawVal]>] = &["
+        "static PASSIVE_ELEMS: &[Option<&'static [::sho::RawVal]>] = &["
     )
     .unwrap();
     for opt in &passive_elems {
@@ -561,7 +561,7 @@ pub fn emit_builtin_from_bytes_with_config(
             Some(vals) => {
                 write!(src, "    Some(&[").unwrap();
                 for v in vals {
-                    write!(src, "::sho::runtime::RawVal({:#x}u64), ", v.as_u64()).unwrap();
+                    write!(src, "::sho::RawVal({:#x}u64), ", v.as_u64()).unwrap();
                 }
                 writeln!(src, "]),").unwrap();
             }
@@ -635,17 +635,17 @@ pub fn emit_builtin_from_bytes_with_config(
 
     writeln!(
         src,
-        "/// Returns the compiled-in [`::sho::compile::CompiledModule`] with zero cold-start compilation."
+        "/// Returns the compiled-in [`::sho::Module`] with zero cold-start compilation."
     )
     .unwrap();
     writeln!(
         src,
-        "pub fn compiled_module() -> ::std::sync::Arc<::sho::compile::CompiledModule> {{"
+        "pub fn compiled_module() -> ::std::sync::Arc<::sho::Module> {{"
     )
     .unwrap();
     writeln!(
         src,
-        "    static CACHED: ::std::sync::OnceLock<::std::sync::Arc<::sho::compile::CompiledModule>> = ::std::sync::OnceLock::new();"
+        "    static CACHED: ::std::sync::OnceLock<::std::sync::Arc<::sho::Module>> = ::std::sync::OnceLock::new();"
     )
     .unwrap();
     writeln!(src, "    ::std::sync::Arc::clone(CACHED.get_or_init(|| {{").unwrap();
@@ -656,7 +656,7 @@ pub fn emit_builtin_from_bytes_with_config(
     .unwrap();
     writeln!(
         src,
-        "        unsafe {{ ::sho::compile::CompiledModule::from_static(&STATIC_MODULE) }}"
+        "        unsafe {{ ::sho::Module::from_static(&STATIC_MODULE) }}"
     )
     .unwrap();
     writeln!(

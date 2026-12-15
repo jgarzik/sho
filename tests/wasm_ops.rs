@@ -4,26 +4,23 @@
 
 use sho::binary::{
     BlockType, ElemItems, ElemMode, ElemSegment, Export, ExportKind, FuncBody, FuncType, GlobalDef,
-    GlobalType, Instr, Limits, MemArg, MemType, Module, RefType, TableType, ValType,
+    GlobalType, Instr, Limits, MemArg, MemType, Module as AstModule, RefType, TableType, ValType,
 };
-use sho::compile::CompiledModule;
-use sho::kernel::{DomainSpec, Kernel};
-use sho::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
-use sho::trap::Trap;
 use sho::validate::validate_module;
+use sho::{DomainSpec, Engine, Imports, Instance, InstanceConfig, Kernel, LinkError, Trap, Val};
 
-fn instantiate(module: Module) -> Box<Instance> {
+fn instantiate(module: AstModule) -> Box<Instance> {
     instantiate_with_cfg(module, InstanceConfig::default())
 }
 
-fn instantiate_with_cfg(module: Module, cfg: InstanceConfig) -> Box<Instance> {
+fn instantiate_with_cfg(module: AstModule, cfg: InstanceConfig) -> Box<Instance> {
     let vm = validate_module(module).expect("valid module");
-    let compiled = CompiledModule::compile(vm).expect("compile module");
+    let compiled = Engine::new().compile_validated(vm).expect("compile module");
     Instance::instantiate(compiled, &Imports::new(), cfg).expect("instantiate module")
 }
 
 fn single_fn(sig: FuncType, locals: Vec<ValType>, body: Vec<Instr>) -> Box<Instance> {
-    let mut m = Module::default();
+    let mut m = AstModule::default();
     m.types.push(sig);
     m.functions.push(0);
     m.exports.push(Export {
@@ -1473,7 +1470,7 @@ fn all_conversions_reinterpretations_and_trapping_vs_saturating_truncs() {
 
 #[test]
 fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
-    let mut m = Module::default();
+    let mut m = AstModule::default();
     m.memories.push(MemType {
         limits: Limits {
             min: 1,
@@ -1643,7 +1640,7 @@ fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
 
 #[test]
 fn tables_references_return_call_indirect_and_externref() {
-    let mut m = Module::default();
+    let mut m = AstModule::default();
     // type 0: (i32, i32) -> i32
     m.types.push(FuncType {
         params: vec![ValType::I32, ValType::I32],
@@ -1788,7 +1785,7 @@ fn tables_references_return_call_indirect_and_externref() {
 
 #[test]
 fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe() {
-    let mut m = Module::default();
+    let mut m = AstModule::default();
     // type 0: () -> () (start func)
     m.types.push(FuncType {
         params: vec![],
@@ -1918,7 +1915,7 @@ fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe()
 
     // Large-frame (> 8 KiB) recursive function proves prologue stack probing
     // always hits the fiber PROT_NONE guard slab cleanly!
-    let mut big = Module::default();
+    let mut big = AstModule::default();
     big.types.push(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
@@ -1941,7 +1938,9 @@ fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe()
             Instr::End,
         ],
     });
-    let compiled = CompiledModule::compile(validate_module(big).unwrap()).unwrap();
+    let compiled = Engine::new()
+        .compile_validated(validate_module(big).unwrap())
+        .unwrap();
     let kernel = Kernel::new(1);
     let mut spec = DomainSpec::new(compiled, "deep");
     spec.args = vec![Val::I32(0)];

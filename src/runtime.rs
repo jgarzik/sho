@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::binary::{
     DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr,
-    MemType, PAGE_SIZE, RefType, TableType, ValType,
+    MemType, TableType, ValType,
 };
 use crate::compile::{CompiledBacking, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_switch};
@@ -476,7 +476,6 @@ impl Default for InstanceConfig {
 
 /// Runtime table storage for a single WebAssembly table.
 pub struct Table {
-    pub elem_type: RefType,
     pub max: Option<u32>,
     pub elems: Vec<RawVal>,
 }
@@ -1257,7 +1256,6 @@ fn alloc_tables(
         elems.resize(len, RawVal::NULL_REF);
         total_table_elements = new_total;
         tables.push(Table {
-            elem_type: tt.elem_type,
             max: tt.limits.max,
             elems,
         });
@@ -2303,15 +2301,10 @@ pub(crate) extern "C" fn rt_f64_convert_i64_u(v: u64) -> u64 {
     (v as f64).to_bits()
 }
 
-/// Convenience helper: bytes in `pages` WebAssembly pages.
-pub const fn pages_to_bytes(pages: u32) -> usize {
-    (pages as usize) * (PAGE_SIZE as usize)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::{Export, FuncBody, Import, Limits, Module, TableType};
+    use crate::binary::{Export, FuncBody, Import, Limits, Module, RefType, TableType};
     use crate::validate::validate_module;
 
     fn compile(m: Module) -> Arc<CompiledModule> {

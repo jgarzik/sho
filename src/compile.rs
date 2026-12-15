@@ -104,10 +104,10 @@ pub(crate) enum CompiledBacking {
 /// or offsets after compilation:
 ///
 /// ```compile_fail
-/// use sho::binary::Module;
-/// use sho::compile::CompiledModule;
+/// use sho::binary::Module as AstModule;
 /// use sho::validate::validate_module;
-/// let compiled = CompiledModule::compile(validate_module(Module::default()).unwrap()).unwrap();
+/// use sho::Module;
+/// let compiled = Module::compile(validate_module(AstModule::default()).unwrap()).unwrap();
 /// let _ = compiled.func_offsets;
 /// ```
 pub struct CompiledModule {

@@ -3,10 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sho::compile::CompiledModule;
-use sho::ipc::CapTable;
-use sho::kernel::{DomainSpec, Kernel};
-use sho::runtime::{InstanceConfig, Val};
+use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Val};
 
 sho::include_builtin!(js);
 
@@ -89,7 +86,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     let bytes = fs::read(path).map_err(|e| format!("failed to read `{path}`: {e}"))?;
-    let compiled = CompiledModule::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    let compiled = Engine::new().compile(&bytes).map_err(|e| e.to_string())?;
 
     let kernel = Kernel::new(workers);
     let mut spec = DomainSpec::new(compiled, export);
@@ -160,7 +157,7 @@ fn cmd_js(args: &[String]) -> Result<(), String> {
         Some(path) => {
             let bytes =
                 fs::read(&path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-            CompiledModule::from_bytes(&bytes).map_err(|e| e.to_string())?
+            Engine::new().compile(&bytes).map_err(|e| e.to_string())?
         }
         None => js::compiled_module(),
     };

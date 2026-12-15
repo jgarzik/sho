@@ -5,16 +5,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use sho::compile::CompiledModule;
-use sho::ipc::CapTable;
-use sho::kernel::{DomainOutcome, DomainSpec, Kernel};
-use sho::runtime::{InstanceConfig, Val};
-use sho::trap::Trap;
+use sho::{CapTable, DomainOutcome, DomainSpec, Engine, InstanceConfig, Kernel, Module, Trap, Val};
 
 /// Compiles `wasm/js` to `wasm32-unknown-unknown` once per test binary and
 /// returns the compiled native x86-64-v3 module.
-fn js_wasm_module() -> Arc<CompiledModule> {
-    static JS_MOD: OnceLock<Arc<CompiledModule>> = OnceLock::new();
+fn js_wasm_module() -> Arc<Module> {
+    static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
     Arc::clone(JS_MOD.get_or_init(|| {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let manifest = root.join("wasm/js/Cargo.toml");
@@ -36,7 +32,8 @@ fn js_wasm_module() -> Arc<CompiledModule> {
         );
         let wasm_path = root.join("wasm/js/target/wasm32-unknown-unknown/release/sho_js.wasm");
         let bytes = std::fs::read(&wasm_path).expect("read compiled sho_js.wasm");
-        CompiledModule::from_bytes(&bytes)
+        Engine::new()
+            .compile(&bytes)
             .expect("decode, validate, and x64-JIT compile sho_js.wasm")
     }))
 }

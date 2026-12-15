@@ -371,11 +371,6 @@ impl LinearMemory {
     }
 
     #[inline]
-    pub fn max_pages(&self) -> u32 {
-        self.max_pages
-    }
-
-    #[inline]
     pub fn byte_len(&self) -> usize {
         (self.pages as usize) * (PAGE_SIZE as usize)
     }

@@ -44,6 +44,7 @@ impl Reg {
 }
 
 /// x86-64 XMM register encoding (`0..=15`).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Xmm {
@@ -78,6 +79,7 @@ impl Xmm {
 }
 
 /// x86-64 condition code (`0x0..=0xf`).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Cc {
@@ -226,12 +228,6 @@ impl Asm {
         self.try_finish().expect("valid x64 label fixups")
     }
 
-    /// Consumes the assembler, resolves fixups, and returns the owned code bytes.
-    pub fn into_bytes(mut self) -> Vec<u8> {
-        let _ = self.finish();
-        self.buf
-    }
-
     #[inline]
     fn u8(&mut self, b: u8) {
         self.buf.push(b);
@@ -321,10 +317,6 @@ impl Asm {
     // -----------------------------------------------------------------------
     // Basic stack & control
     // -----------------------------------------------------------------------
-
-    pub fn nop(&mut self) {
-        self.u8(0x90);
-    }
 
     pub fn ret(&mut self) {
         self.u8(0xc3);
@@ -438,13 +430,6 @@ impl Asm {
         self.u64(imm);
     }
 
-    /// `lea dst, [base + disp]`
-    pub fn lea(&mut self, dst: Reg, base: Reg, disp: i32) {
-        self.rex(true, dst.hi(), 0, base.hi());
-        self.u8(0x8d);
-        self.modrm_mem(dst.lo(), base, disp);
-    }
-
     /// `mov dst, qword ptr [base + disp]`
     pub fn load64(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(true, dst.hi(), 0, base.hi());
@@ -466,25 +451,11 @@ impl Asm {
         self.modrm_mem(src.lo(), base, disp);
     }
 
-    /// `mov dword ptr [base + disp], src32`
-    pub fn store32(&mut self, base: Reg, disp: i32, src: Reg) {
-        self.rex(false, src.hi(), 0, base.hi());
-        self.u8(0x89);
-        self.modrm_mem(src.lo(), base, disp);
-    }
-
     /// `movsxd dst, dword ptr [base + index*4]` (for jump-table lookup).
     pub fn load_s32_scaled4(&mut self, dst: Reg, base: Reg, index: Reg) {
         self.rex(true, dst.hi(), index.hi(), base.hi());
         self.u8(0x63);
         self.modrm_sib(dst.lo(), base, index, 4, 0);
-    }
-
-    /// `mov dst, qword ptr [base + index*8]`
-    pub fn load64_scaled8(&mut self, dst: Reg, base: Reg, index: Reg) {
-        self.rex(true, dst.hi(), index.hi(), base.hi());
-        self.u8(0x8b);
-        self.modrm_sib(dst.lo(), base, index, 8, 0);
     }
 
     // Indexed linear-memory loads/stores `[base + index]`
@@ -697,14 +668,8 @@ impl Asm {
         self.alu_rr(true, 0x85, a, b);
     }
 
-    pub fn add_ri32(&mut self, dst: Reg, imm: i32) {
-        self.alu_ri(false, 0, dst, imm);
-    }
     pub fn add_ri64(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(true, 0, dst, imm);
-    }
-    pub fn sub_ri32(&mut self, dst: Reg, imm: i32) {
-        self.alu_ri(false, 5, dst, imm);
     }
     pub fn sub_ri64(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(true, 5, dst, imm);
@@ -714,9 +679,6 @@ impl Asm {
     }
     pub fn cmp_ri64(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(true, 7, dst, imm);
-    }
-    pub fn and_ri64(&mut self, dst: Reg, imm: i32) {
-        self.alu_ri(true, 4, dst, imm);
     }
 
     pub fn imul_rr32(&mut self, dst: Reg, src: Reg) {

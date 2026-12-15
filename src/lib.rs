@@ -1,23 +1,90 @@
 //! `sho`: x86-64-v3 WebAssembly microkernel and sandboxed browser substrate.
+//!
+//! This crate exposes a curated WasmKit embedding facade at the crate root
+//! ([`Engine`], [`Module`], [`Imports`], [`Instance`], [`Kernel`],
+//! [`DomainSpec`], [`CapTable`], [`ChannelEndpoint`], [`Val`], [`Trap`]) plus
+//! build-time AOT compilation in [`aot`]. Low-level codegen, fiber, guard-page
+//! memory, and signal-trap machinery remain crate-private.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 compile_error!("sho targets x86-64-v3 Linux hosts only");
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub mod aot;
 pub mod binary;
-pub mod compile;
-pub mod fiber;
-pub mod ipc;
-pub mod kernel;
-pub mod memory;
-pub mod runtime;
-pub mod trap;
 pub mod validate;
-pub mod x64;
+
+pub(crate) mod compile;
+pub(crate) mod fiber;
+pub(crate) mod ipc;
+pub(crate) mod kernel;
+pub(crate) mod memory;
+pub(crate) mod runtime;
+pub(crate) mod trap;
+pub(crate) mod x64;
+
+pub use binary::{
+    DecodeConfig, DecodeError, ExportKind, Limits, MemType, RefType, TableType, ValType,
+};
+pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
+pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
+pub use kernel::{DomainHandle, DomainOutcome, DomainSpec, Kernel};
+pub use runtime::{
+    GuestMemoryError, HostCallback, HostCaller, HostError, Imports, Instance, InstanceConfig,
+    LinkError, RawVal, Val,
+};
+pub use trap::Trap;
+
+/// Reusable WebAssembly compilation engine holding decode and compile limits.
+#[derive(Clone, Debug, Default)]
+pub struct Engine {
+    config: CompileConfig,
+}
+
+impl Engine {
+    /// Creates a new engine with default decode and compile limits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a new engine with explicit decode and compile limits.
+    pub fn with_config(config: CompileConfig) -> Self {
+        Self { config }
+    }
+
+    /// Returns the configured decode and JIT compilation limits.
+    pub fn config(&self) -> CompileConfig {
+        self.config
+    }
+
+    /// Decodes, validates, and JIT-compiles a WebAssembly binary.
+    pub fn compile(&self, wasm: &[u8]) -> Result<Arc<Module>, CompileError> {
+        Module::from_bytes_with_config(wasm, self.config)
+    }
+
+    /// JIT-compiles a pre-validated WebAssembly module.
+    pub fn compile_validated(
+        &self,
+        module: validate::ValidatedModule,
+    ) -> Result<Arc<Module>, CompileError> {
+        Module::compile_with_config(module, self.config)
+    }
+
+    /// Loads an AOT-compiled static module emitted by [`aot::emit_builtin`].
+    ///
+    /// # Safety
+    /// `data` must satisfy the invariants documented on [`Module::from_static`].
+    pub unsafe fn load_static(
+        &self,
+        data: &'static aot::StaticModuleData,
+    ) -> Result<Arc<Module>, CompileError> {
+        // SAFETY: Preconditions forwarded to `Module::from_static`.
+        unsafe { Module::from_static(data) }
+    }
+}
 
 /// Returns the crate version string.
 pub fn version() -> &'static str {
@@ -48,5 +115,24 @@ mod tests {
     fn host_page_size_is_power_of_two() {
         let page = host_page_size();
         assert!(page >= 4096 && page.is_power_of_two());
+    }
+
+    #[test]
+    fn engine_compiles_and_runs_module() {
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // (i32, i32) -> i32
+            0x03, 0x02, 0x01, 0x00, // func 0
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export "add"
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ];
+        let engine = Engine::new();
+        let module = engine.compile(wasm).expect("compile add module");
+        let mut inst =
+            Instance::instantiate(module, &Imports::new(), InstanceConfig::default()).unwrap();
+        assert_eq!(
+            inst.call("add", &[Val::I32(20), Val::I32(22)]),
+            Ok(vec![Val::I32(42)])
+        );
     }
 }

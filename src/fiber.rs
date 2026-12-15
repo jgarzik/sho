@@ -72,20 +72,6 @@ impl FiberStack {
         }
     }
 
-    /// Returns `(start, end)` addresses of the `PROT_NONE` stack guard page.
-    #[inline]
-    pub fn guard_range(&self) -> (u64, u64) {
-        let b = self.bounds();
-        (b.guard_start, b.guard_end)
-    }
-
-    /// Returns the minimum `rsp` allowed for guest JIT frames, preserving
-    /// [`HOST_STACK_HEADROOM_BYTES`] above the `PROT_NONE` guard page for host helpers.
-    #[inline]
-    pub fn host_stack_limit(&self) -> u64 {
-        self.bounds().host_limit
-    }
-
     /// Returns the 16-byte-aligned top address of the usable stack.
     #[inline]
     pub fn top(&self) -> usize {
