@@ -49,7 +49,7 @@ impl FiberStack {
             .and_then(|n| n.checked_add(aligned_usable))
             .ok_or(MemoryError::LimitExceeded)?;
 
-        let region = MmapRegion::new(total_len, Prot::ReadWrite, MapKind::PrivateAnon)?;
+        let mut region = MmapRegion::new(total_len, Prot::ReadWrite, MapKind::PrivateAnon)?;
         // Mark lowest pages `PROT_NONE` so stack overflow faults deterministically.
         // If `protect` fails, `region` automatically unmaps on drop.
         region.protect(0, guard_len, Prot::None)?;

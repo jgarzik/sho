@@ -68,11 +68,12 @@ impl MapKind {
     }
 }
 
-/// Errors returned by virtual-memory allocation and protection operations.
+/// Errors returned by virtual-memory allocation, protection, and signal setup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MemoryError {
     MmapFailed(i32),
     MprotectFailed(i32),
+    SignalSetupFailed(i32),
     LimitExceeded,
 }
 
@@ -81,7 +82,10 @@ impl fmt::Display for MemoryError {
         match self {
             Self::MmapFailed(e) => write!(f, "mmap failed (errno {e})"),
             Self::MprotectFailed(e) => write!(f, "mprotect failed (errno {e})"),
-            Self::LimitExceeded => write!(f, "linear memory size exceeds configured limit"),
+            Self::SignalSetupFailed(e) => {
+                write!(f, "signal handler/stack setup failed (errno {e})")
+            }
+            Self::LimitExceeded => write!(f, "memory or resource limit exceeded"),
         }
     }
 }
@@ -130,7 +134,14 @@ impl MmapRegion {
     }
 
     /// Updates page protections on `[offset, offset + len)` after bounds checking.
-    pub(crate) fn protect(&self, offset: usize, len: usize, prot: Prot) -> Result<(), MemoryError> {
+    ///
+    /// Takes `&mut self` so permissions cannot be revoked while `&[u8]` slices exist.
+    pub(crate) fn protect(
+        &mut self,
+        offset: usize,
+        len: usize,
+        prot: Prot,
+    ) -> Result<(), MemoryError> {
         let end = offset.checked_add(len).ok_or(MemoryError::LimitExceeded)?;
         if end > self.len {
             return Err(MemoryError::LimitExceeded);
@@ -241,10 +252,10 @@ impl CodeArena {
         self.region.as_ptr()
     }
 
-    /// Exclusive end address of the mapped code region.
+    /// Exclusive end address of the published machine code (`base + code_len`).
     #[inline]
     pub fn end(&self) -> usize {
-        self.region.end()
+        self.region.as_ptr() as usize + self.code_len
     }
 
     /// Byte length of the published machine code.
@@ -256,16 +267,16 @@ impl CodeArena {
     /// Returns a pointer to the instruction at `offset` bytes from the base.
     ///
     /// # Panics
-    /// Panics if `offset` lies outside the mapped executable region.
+    /// Panics if `offset` lies outside the published code (`offset >= code_len`).
     #[inline]
     pub fn ptr_at(&self, offset: CodeOffset) -> *const u8 {
         assert!(
-            offset.0 < self.region.len(),
-            "code offset {} out of bounds for arena length {}",
+            offset.0 < self.code_len,
+            "code offset {} out of bounds for code length {}",
             offset.0,
-            self.region.len()
+            self.code_len
         );
-        // SAFETY: Bounds checked above against `self.region.len()`.
+        // SAFETY: Bounds checked above against `self.code_len <= self.region.len()`.
         unsafe { self.region.as_ptr().add(offset.0) }
     }
 
@@ -309,7 +320,8 @@ impl LinearMemory {
             return Err(MemoryError::LimitExceeded);
         }
 
-        let region = MmapRegion::new(GUARD_SLAB_BYTES, Prot::None, MapKind::PrivateAnonNoReserve)?;
+        let mut region =
+            MmapRegion::new(GUARD_SLAB_BYTES, Prot::None, MapKind::PrivateAnonNoReserve)?;
         if initial_pages > 0 {
             let bytes = (initial_pages as usize) * (PAGE_SIZE as usize);
             region.protect(0, bytes, Prot::ReadWrite)?;
@@ -455,7 +467,8 @@ mod tests {
         let mut asm = Asm::default();
         asm.ret();
         let arena = CodeArena::publish(asm.finish()).expect("publish W^X code");
-        let _ = arena.ptr_at(CodeOffset(arena.end() - arena.base() as usize));
+        assert_eq!(arena.end(), arena.base() as usize + arena.code_len());
+        let _ = arena.ptr_at(CodeOffset(arena.code_len()));
     }
 
     #[test]
@@ -464,7 +477,7 @@ mod tests {
             MmapRegion::new(0, Prot::ReadWrite, MapKind::PrivateAnon).err(),
             Some(MemoryError::LimitExceeded)
         );
-        let r = MmapRegion::new(
+        let mut r = MmapRegion::new(
             crate::host_page_size(),
             Prot::ReadWrite,
             MapKind::PrivateAnon,

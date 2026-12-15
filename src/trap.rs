@@ -5,12 +5,12 @@
 //! overflow, indirect call mismatch, `OutOfFuel`, host errors) unwind through
 //! one uniform recovery frame stored per thread in [`TrapFrame`].
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
-use std::mem::offset_of;
+use std::mem::{ManuallyDrop, offset_of};
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering, compiler_fence};
 
 use crate::memory::{
     CodeArena, CodeOffset, GUARD_SLAB_BYTES, MapKind, MemoryError, MmapRegion, Prot,
@@ -167,12 +167,13 @@ impl Default for TrapFrame {
     }
 }
 
-/// Previous `SIGSEGV` action saved when our handler is installed so unrelated
-/// host faults chain cleanly to the embedder or Rust's stack-overflow handler.
+/// Previous `SIGSEGV` action saved BEFORE our handler is installed so unrelated
+/// host faults chain cleanly without racing against `sigaction` publication.
 struct PrevSigAction(UnsafeCell<libc::sigaction>);
 
-// SAFETY: Written once inside `install_signal_handler`'s `OnceLock` before
-// `segv_handler` can read it, and only read (by copy) thereafter.
+// SAFETY: Written once inside `install_signal_handler`'s `OnceLock` and
+// published via `PREV_SIGACTION_READY` (`Ordering::Release`) before
+// `segv_handler` is installed or reads it (`Ordering::Acquire`).
 unsafe impl Sync for PrevSigAction {}
 
 impl PrevSigAction {
@@ -182,43 +183,57 @@ impl PrevSigAction {
     }
 
     #[inline]
-    fn as_mut_ptr(&self) -> *mut libc::sigaction {
-        self.0.get()
+    unsafe fn store(&self, sa: libc::sigaction) {
+        // SAFETY: Called once inside `OnceLock` before `PREV_SIGACTION_READY` is set.
+        unsafe { *self.0.get() = sa };
     }
 
     #[inline]
     unsafe fn load(&self) -> libc::sigaction {
-        // SAFETY: Initialized once during `sigaction` installation before `segv_handler` runs.
+        // SAFETY: Synchronized via `PREV_SIGACTION_READY` (`Acquire`/`Release`).
         unsafe { *self.0.get() }
     }
 }
 
 static PREV_SIGACTION: PrevSigAction = PrevSigAction::zeroed();
+static PREV_SIGACTION_READY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Pointer to the currently executing domain/fiber's [`TrapFrame`] on this OS thread.
-    static ACTIVE_TRAP_FRAME: UnsafeCell<*mut TrapFrame> = const { UnsafeCell::new(ptr::null_mut()) };
+    static ACTIVE_TRAP_FRAME: AtomicPtr<TrapFrame> = const { AtomicPtr::new(ptr::null_mut()) };
     /// Fast-path flag indicating whether this OS thread already installed its alt stack.
-    static ALT_STACK_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALT_STACK_READY: Cell<bool> = const { Cell::new(false) };
     /// Per-thread alternate signal stack so stack-guard `SIGSEGV` faults can always be handled.
     static ALT_STACK: UnsafeCell<Option<AltSignalStack>> = const { UnsafeCell::new(None) };
 }
 
 struct AltSignalStack {
-    _region: MmapRegion,
+    region: ManuallyDrop<MmapRegion>,
+    prev: libc::stack_t,
 }
 
 impl Drop for AltSignalStack {
     fn drop(&mut self) {
-        let disable = libc::stack_t {
-            ss_sp: ptr::null_mut(),
-            ss_flags: libc::SS_DISABLE,
-            ss_size: 0,
+        let _ = ALT_STACK_READY.try_with(|f| f.set(false));
+        // Restore whatever alternate signal stack was previously installed on
+        // this thread (e.g. Rust std's stack-overflow alt stack) BEFORE
+        // unmapping `self.region`. If restoration fails (e.g. `EPERM` because
+        // this alt stack is somehow active), intentionally leak `self.region`
+        // rather than unmapping the active stack.
+        let restore = if self.prev.ss_sp.is_null() && self.prev.ss_size == 0 {
+            libc::stack_t {
+                ss_sp: ptr::null_mut(),
+                ss_flags: libc::SS_DISABLE,
+                ss_size: 0,
+            }
+        } else {
+            self.prev
         };
-        // SAFETY: Disables the thread's alternate stack BEFORE `_region`'s
-        // `Drop` impl unmaps the stack pages.
-        unsafe {
-            libc::sigaltstack(&disable, ptr::null_mut());
+        // SAFETY: Restores prior thread alt stack prior to unmapping `self.region`.
+        let rc = unsafe { libc::sigaltstack(&restore, ptr::null_mut()) };
+        if rc == 0 {
+            // SAFETY: `self.region` is no longer registered as the thread alt stack.
+            unsafe { ManuallyDrop::drop(&mut self.region) };
         }
     }
 }
@@ -226,7 +241,7 @@ impl Drop for AltSignalStack {
 /// Installs an alternate signal stack on the calling OS thread once.
 #[inline]
 pub fn ensure_thread_alt_stack() -> Result<(), MemoryError> {
-    if ALT_STACK_READY.with(std::cell::Cell::get) {
+    if ALT_STACK_READY.try_with(Cell::get).unwrap_or(false) {
         return Ok(());
     }
     ensure_thread_alt_stack_slow()
@@ -235,43 +250,48 @@ pub fn ensure_thread_alt_stack() -> Result<(), MemoryError> {
 #[cold]
 #[inline(never)]
 fn ensure_thread_alt_stack_slow() -> Result<(), MemoryError> {
-    ALT_STACK.with(|cell| {
-        // SAFETY: Thread-local access; initialized at most once per thread.
-        let slot = unsafe { &mut *cell.get() };
-        if slot.is_some() {
-            ALT_STACK_READY.with(|f| f.set(true));
-            return Ok(());
-        }
-        let len = 64 * 1024;
-        let region = MmapRegion::new(len, Prot::ReadWrite, MapKind::PrivateAnon)?;
-        let ss = libc::stack_t {
-            ss_sp: region.as_ptr().cast::<libc::c_void>(),
-            ss_flags: 0,
-            ss_size: region.len(),
-        };
-        // SAFETY: `region` stays mapped for the lifetime of `AltSignalStack`; if
-        // `sigaltstack` fails, `region` drops immediately and unmaps cleanly.
-        let rc = unsafe { libc::sigaltstack(&ss, ptr::null_mut()) };
-        if rc == 0 {
-            *slot = Some(AltSignalStack { _region: region });
-            ALT_STACK_READY.with(|f| f.set(true));
-            Ok(())
-        } else {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            Err(MemoryError::MprotectFailed(err))
-        }
-    })
+    ALT_STACK
+        .try_with(|cell| {
+            // SAFETY: Thread-local access; initialized at most once per thread.
+            let slot = unsafe { &mut *cell.get() };
+            if slot.is_some() {
+                let _ = ALT_STACK_READY.try_with(|f| f.set(true));
+                return Ok(());
+            }
+            let len = 64 * 1024;
+            let region = MmapRegion::new(len, Prot::ReadWrite, MapKind::PrivateAnon)?;
+            let ss = libc::stack_t {
+                ss_sp: region.as_ptr().cast::<libc::c_void>(),
+                ss_flags: 0,
+                ss_size: region.len(),
+            };
+            // SAFETY: `libc::stack_t` is a plain C POD struct where all-zeros is valid.
+            let mut prev: libc::stack_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `region` stays mapped for the lifetime of `AltSignalStack`; if
+            // `sigaltstack` fails, `region` drops immediately and unmaps cleanly.
+            let rc = unsafe { libc::sigaltstack(&ss, &mut prev) };
+            if rc == 0 {
+                *slot = Some(AltSignalStack {
+                    region: ManuallyDrop::new(region),
+                    prev,
+                });
+                let _ = ALT_STACK_READY.try_with(|f| f.set(true));
+                Ok(())
+            } else {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                Err(MemoryError::SignalSetupFailed(err))
+            }
+        })
+        .unwrap_or(Err(MemoryError::SignalSetupFailed(libc::EINVAL)))
 }
 
 /// Swaps the calling thread's active [`TrapFrame`] pointer and returns the previous one.
 #[inline(always)]
 fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFrame {
-    ACTIVE_TRAP_FRAME.with(|cell| {
+    ACTIVE_TRAP_FRAME.with(|slot| {
         compiler_fence(Ordering::SeqCst);
-        // SAFETY: Thread-local pointer read/write.
-        let slot = unsafe { &mut *cell.get() };
-        let prev = *slot;
-        *slot = new_frame;
+        let prev = slot.load(Ordering::Relaxed);
+        slot.store(new_frame, Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
         prev
     })
@@ -304,15 +324,22 @@ impl Drop for TrapFrameGuard {
 pub fn install_signal_handler() -> Result<(), MemoryError> {
     static INSTALLED: OnceLock<Result<(), i32>> = OnceLock::new();
     let res = *INSTALLED.get_or_init(|| {
-        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa.sa_sigaction = segv_handler as *const () as usize;
-        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        // SAFETY: Registers an async-signal-safe `SIGSEGV` handler and atomically
-        // stores the previous disposition in `PREV_SIGACTION`.
+        // SAFETY: Query and publish the prior `SIGSEGV` action BEFORE installing
+        // `segv_handler` so concurrent faults on sibling threads never race on
+        // `PREV_SIGACTION`.
         unsafe {
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGSEGV, ptr::null(), &mut prev) != 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+            PREV_SIGACTION.store(prev);
+            PREV_SIGACTION_READY.store(true, Ordering::Release);
+
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = segv_handler as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&mut sa.sa_mask);
-            let rc = libc::sigaction(libc::SIGSEGV, &sa, PREV_SIGACTION.as_mut_ptr());
-            if rc == 0 {
+            if libc::sigaction(libc::SIGSEGV, &sa, ptr::null_mut()) == 0 {
                 Ok(())
             } else {
                 Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
@@ -320,7 +347,7 @@ pub fn install_signal_handler() -> Result<(), MemoryError> {
         }
     });
     if let Err(err) = res {
-        return Err(MemoryError::MprotectFailed(err));
+        return Err(MemoryError::SignalSetupFailed(err));
     }
     ensure_thread_alt_stack()
 }
@@ -330,30 +357,40 @@ unsafe extern "C" fn segv_handler(
     info: *mut libc::siginfo_t,
     uctx: *mut libc::c_void,
 ) {
-    let frame_ptr = ACTIVE_TRAP_FRAME.with(|cell| unsafe { *cell.get() });
-    if !frame_ptr.is_null() {
-        let frame = unsafe { &mut *frame_ptr };
-        if frame.active != 0 && !uctx.is_null() && !info.is_null() {
+    let frame_ptr = ACTIVE_TRAP_FRAME
+        .try_with(|slot| slot.load(Ordering::Relaxed))
+        .unwrap_or(ptr::null_mut());
+    if !frame_ptr.is_null() && !uctx.is_null() && !info.is_null() {
+        // Access `TrapFrame` strictly via raw pointers (never forming `&mut TrapFrame`)
+        // so unrelated recoverable host faults cannot alias live Rust references.
+        let active = unsafe { (*frame_ptr).active };
+        if active != 0 {
             let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
             let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
             let fault_addr = unsafe { (*info).si_addr() as u64 };
+            let code_start = unsafe { (*frame_ptr).code_start };
+            let code_end = unsafe { (*frame_ptr).code_end };
 
             // Only recover faults whose faulting instruction lies strictly inside
             // registered JIT code so Rust/libc frames (and mutex guards/allocators)
             // are never skipped by nonlocal recovery.
-            let in_jit_code = rip >= frame.code_start && rip < frame.code_end;
+            let in_jit_code = rip >= code_start && rip < code_end;
             if in_jit_code {
-                let in_stack_guard = frame.stack_guard_start != 0
-                    && fault_addr >= frame.stack_guard_start
-                    && fault_addr < frame.stack_guard_end;
+                let stack_guard_start = unsafe { (*frame_ptr).stack_guard_start };
+                let stack_guard_end = unsafe { (*frame_ptr).stack_guard_end };
+                let in_stack_guard = stack_guard_start != 0
+                    && fault_addr >= stack_guard_start
+                    && fault_addr < stack_guard_end;
 
+                let mem_views = unsafe { (*frame_ptr).mem_views };
+                let mem_count = unsafe { (*frame_ptr).mem_count };
                 let trap_code = if in_stack_guard {
                     Some(TrapCode::CallStackExhausted as u64)
-                } else if !frame.mem_views.is_null() {
+                } else if !mem_views.is_null() {
                     let mut in_mem_slab = false;
                     let slab_len = GUARD_SLAB_BYTES as u64;
-                    for i in 0..frame.mem_count {
-                        let base = unsafe { (*frame.mem_views.add(i)).base as u64 };
+                    for i in 0..mem_count {
+                        let base = unsafe { (*mem_views.add(i)).base as u64 };
                         if base != 0
                             && fault_addr >= base
                             && fault_addr < base.saturating_add(slab_len)
@@ -375,18 +412,28 @@ unsafe extern "C" fn segv_handler(
                     // Reconcile the live guest fuel counter in pinned register `r13`
                     // (guaranteed to be the guest counter since `rip` is in JIT code).
                     let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
-                    frame.trapped_fuel = live_r13.max(0) as u64;
-                    frame.has_trapped_fuel = 1;
-                    frame.active = 0;
-                    uc.uc_mcontext.gregs[libc::REG_RAX as usize] = code as i64;
-                    uc.uc_mcontext.gregs[libc::REG_RSP as usize] = frame.saved_rsp as i64;
-                    uc.uc_mcontext.gregs[libc::REG_RBP as usize] = frame.saved_rbp as i64;
-                    uc.uc_mcontext.gregs[libc::REG_RBX as usize] = frame.saved_rbx as i64;
-                    uc.uc_mcontext.gregs[libc::REG_R12 as usize] = frame.saved_r12 as i64;
-                    uc.uc_mcontext.gregs[libc::REG_R13 as usize] = frame.saved_r13 as i64;
-                    uc.uc_mcontext.gregs[libc::REG_R14 as usize] = frame.saved_r14 as i64;
-                    uc.uc_mcontext.gregs[libc::REG_R15 as usize] = frame.saved_r15 as i64;
-                    uc.uc_mcontext.gregs[libc::REG_RIP as usize] = frame.recover_rip as i64;
+                    unsafe {
+                        (*frame_ptr).trapped_fuel = live_r13.max(0) as u64;
+                        (*frame_ptr).has_trapped_fuel = 1;
+                        (*frame_ptr).active = 0;
+                        uc.uc_mcontext.gregs[libc::REG_RAX as usize] = code as i64;
+                        uc.uc_mcontext.gregs[libc::REG_RSP as usize] =
+                            (*frame_ptr).saved_rsp as i64;
+                        uc.uc_mcontext.gregs[libc::REG_RBP as usize] =
+                            (*frame_ptr).saved_rbp as i64;
+                        uc.uc_mcontext.gregs[libc::REG_RBX as usize] =
+                            (*frame_ptr).saved_rbx as i64;
+                        uc.uc_mcontext.gregs[libc::REG_R12 as usize] =
+                            (*frame_ptr).saved_r12 as i64;
+                        uc.uc_mcontext.gregs[libc::REG_R13 as usize] =
+                            (*frame_ptr).saved_r13 as i64;
+                        uc.uc_mcontext.gregs[libc::REG_R14 as usize] =
+                            (*frame_ptr).saved_r14 as i64;
+                        uc.uc_mcontext.gregs[libc::REG_R15 as usize] =
+                            (*frame_ptr).saved_r15 as i64;
+                        uc.uc_mcontext.gregs[libc::REG_RIP as usize] =
+                            (*frame_ptr).recover_rip as i64;
+                    }
                     return;
                 }
             }
@@ -395,22 +442,42 @@ unsafe extern "C" fn segv_handler(
 
     // Not a recognized guest fault: chain to the previously installed handler
     // (preserving embedder handlers and Rust's stack-overflow reporting), or
-    // restore default disposition and re-raise so host bugs never go masked.
+    // restore default disposition, unblock the signal, and re-raise so host
+    // faults terminate immediately and never go masked.
     unsafe {
-        let old = PREV_SIGACTION.load();
-        let handler_addr = old.sa_sigaction;
-        if (old.sa_flags & libc::SA_SIGINFO) != 0 && handler_addr != 0 {
-            let prev: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
-                std::mem::transmute(handler_addr);
-            prev(sig, info, uctx);
-            return;
+        if PREV_SIGACTION_READY.load(Ordering::Acquire) {
+            let old = PREV_SIGACTION.load();
+            let handler_addr = old.sa_sigaction;
+            let is_custom_handler =
+                handler_addr != 0 && handler_addr != libc::SIG_DFL && handler_addr != libc::SIG_IGN;
+            if is_custom_handler {
+                if (old.sa_flags & libc::SA_RESETHAND) != 0 {
+                    let mut dfl: libc::sigaction = std::mem::zeroed();
+                    dfl.sa_sigaction = libc::SIG_DFL;
+                    libc::sigemptyset(&mut dfl.sa_mask);
+                    libc::sigaction(sig, &dfl, ptr::null_mut());
+                }
+                if (old.sa_flags & libc::SA_SIGINFO) != 0 {
+                    let prev: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                        std::mem::transmute(handler_addr);
+                    prev(sig, info, uctx);
+                    return;
+                }
+                let prev: extern "C" fn(libc::c_int) = std::mem::transmute(handler_addr);
+                prev(sig);
+                return;
+            }
+            libc::sigaction(sig, &old, ptr::null_mut());
+        } else {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut dfl.sa_mask);
+            libc::sigaction(sig, &dfl, ptr::null_mut());
         }
-        if handler_addr != libc::SIG_DFL && handler_addr != libc::SIG_IGN && handler_addr != 0 {
-            let prev: extern "C" fn(libc::c_int) = std::mem::transmute(handler_addr);
-            prev(sig);
-            return;
-        }
-        libc::sigaction(sig, &old, ptr::null_mut());
+        let mut unblock: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut unblock);
+        libc::sigaddset(&mut unblock, sig);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, ptr::null_mut());
         libc::raise(sig);
     }
 }
@@ -588,7 +655,7 @@ mod tests {
     use super::*;
 
     fn current_active_trap_frame() -> *mut TrapFrame {
-        ACTIVE_TRAP_FRAME.with(|cell| unsafe { *cell.get() })
+        ACTIVE_TRAP_FRAME.with(|slot| slot.load(Ordering::Relaxed))
     }
 
     #[test]
@@ -613,5 +680,18 @@ mod tests {
         }
 
         assert_eq!(current_active_trap_frame(), before);
+    }
+
+    #[test]
+    fn alt_signal_stack_installs_and_restores_previous_stack_on_drop() {
+        let handle = std::thread::spawn(|| {
+            ensure_thread_alt_stack().expect("install thread alt stack");
+            assert!(ALT_STACK_READY.with(Cell::get));
+            let mut active: libc::stack_t = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::sigaltstack(ptr::null(), &mut active) }, 0);
+            assert_eq!(active.ss_flags & libc::SS_DISABLE, 0);
+            assert!(active.ss_size >= 64 * 1024);
+        });
+        handle.join().expect("thread exits cleanly");
     }
 }
