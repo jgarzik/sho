@@ -71,7 +71,7 @@ baseline emitter with no interpreter:
   `Import`, `Function`, `Table`, `Memory`, `Tag`, `Global`, `Export`, `Start`,
   `Element`, `DataCount`, `Code`, `Data`). Validation enforces operand/control
   stack types, stack-polymorphic unreachable code (including `br_table`
-  bottom-type meeting), Core 2.0 constant-expression global rules, alignment
+  bottom-type meeting), Core 3.0 constant-expression global rules, alignment
   limits, and index bounds before code emission. Unimplemented Core 3.0
   proposals fail fast at decode/validate time.
 - **100% PIC codegen via `VmCtx.helpers`.** All internal branches, calls, and

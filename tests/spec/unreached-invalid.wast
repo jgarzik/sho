@@ -535,6 +535,20 @@
   ))
   "type mismatch"
 )
+(assert_invalid
+  (module (func $type-br_table-num-vs-label-num-after-unreachable
+    (block (result f64)
+      (block (result f32)
+        (unreachable)
+        (br_table 0 1 1 (f32.const 0) (i32.const 1))
+      )
+      (drop)
+      (f64.const 0)
+    )
+    (drop)
+  ))
+  "type mismatch"
+)
 
 (assert_invalid
   (module (func $type-block-value-nested-unreachable-num-vs-void
@@ -686,12 +700,75 @@
 (assert_invalid 
   (module
     (func $type-br_if-after-unreachable (result i64)
-      unreachable
-      br_if 0
-      i64.extend_i32_u
+      (unreachable)
+      (br_if 0)
+      (i64.extend_i32_u)
     )
   )
  "type mismatch"
+)
+
+(assert_invalid
+  (module
+    (func $type-after-ref.as_non_null
+      (unreachable)
+      (ref.as_non_null)
+      (f32.abs)
+    )
+  )
+  "type mismatch"
+)
+
+(assert_invalid
+  (module
+    (func $type-num-after-ref.as_non_null (result i32)
+      (unreachable)
+      (ref.as_non_null)
+      (i32.eqz)
+    )
+  )
+  "type mismatch"
+)
+
+(assert_invalid
+  (module
+    (func $type-num-after-br_on_null (result i32)
+      (block
+        (unreachable)
+        (br_on_null 0)
+        (i32.eqz)
+        (return)
+      )
+      (i32.const 0)
+    )
+  )
+  "type mismatch"
+)
+
+(assert_invalid
+  (module
+    (func $type-select-ref-after-ref.as_non_null
+      (unreachable)
+      (ref.as_non_null)
+      (i32.const 0)
+      (select)
+      (drop)
+    )
+  )
+  "type mismatch"
+)
+
+(assert_invalid
+  (module
+    (func $type-select-ref-vs-num-after-ref.as_non_null (result i32)
+      (unreachable)
+      (ref.as_non_null)
+      (i32.const 1)
+      (i32.const 0)
+      (select)
+    )
+  )
+  "type mismatch"
 )
 
 ;; The first two operands should have the same type as each other
@@ -748,3 +825,24 @@
   "type mismatch"
 )
 
+
+(assert_invalid
+  (module
+    (type $t (func (param i32) (result i64)))
+    (func (result i32)
+      (unreachable)
+      (call_ref $t)
+    )
+  )
+  "type mismatch"
+)
+(assert_invalid
+  (module
+    (type $t (func (param i32) (result i32 i32)))
+    (func (result i32)
+      (unreachable)
+      (call_ref $t)
+    )
+  )
+  "type mismatch"
+)

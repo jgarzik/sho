@@ -40,9 +40,9 @@ nice cargo build --workspace --release --locked
   `wasm/js` execution).
 - Compile-fail encapsulation doctests.
 - Exhaustive instruction tests (`tests/wasm_ops.rs`).
-- Official pinned WebAssembly Core 2.0, Tail-Call, and Multi-Memory `.wast`
-  specification tests (`tests/wasm_spec.rs`, 26,301 assertions across 113
-  files).
+- Official WebAssembly Core 3.0 `.wast` specification tests
+  (`tests/wasm_spec.rs`, 26,206 assertions across 113 files from
+  `WebAssembly/spec` `main`).
 - End-to-end integration and SMP `io_uring`/`CompletionRing` stress tests
   (`tests/integration.rs`).
 

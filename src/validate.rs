@@ -384,11 +384,10 @@ pub fn validate_module_with_config(
         }
     }
 
-    // Validate local global initializers against imported immutable globals only
-    // (WebAssembly Core 2.0 constant-expression rule).
-    let imported_globals = globals.clone();
+    // Validate local global initializers against globals declared so far
+    // (WebAssembly Core 3.0 allows referencing any prior immutable global).
     for g in &module.globals {
-        validate_const_expr(&g.init, g.ty.val_type, &imported_globals, func_types.len())?;
+        validate_const_expr(&g.init, g.ty.val_type, &globals, func_types.len())?;
         globals.push(g.ty);
     }
 
@@ -429,7 +428,7 @@ pub fn validate_module_with_config(
                     found: elem.elem_type,
                 });
             }
-            validate_const_expr(offset, ValType::I32, &imported_globals, func_types.len())?;
+            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
         }
         match &elem.items {
             ElemItems::FuncIndices(idxs) => {
@@ -446,7 +445,7 @@ pub fn validate_module_with_config(
             ElemItems::Exprs(exprs) => {
                 let target_ty = ValType::from_ref_type(elem.elem_type);
                 for expr in exprs {
-                    validate_const_expr(expr, target_ty, &imported_globals, func_types.len())?;
+                    validate_const_expr(expr, target_ty, &globals, func_types.len())?;
                 }
             }
         }
@@ -464,7 +463,7 @@ pub fn validate_module_with_config(
     for seg in &module.data {
         if let DataMode::Active { mem_idx, offset } = &seg.mode {
             check_mem_idx(memories.len(), *mem_idx)?;
-            validate_const_expr(offset, ValType::I32, &imported_globals, func_types.len())?;
+            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
         }
     }
 
@@ -1955,29 +1954,7 @@ mod tests {
         });
         validate_module(m).expect("extended const expr valid");
 
-        // Mutable imported global cannot be read in a constant expression.
-        let mut m = Module::default();
-        m.imports.push(crate::binary::Import {
-            module: "env".to_owned(),
-            name: "g".to_owned(),
-            desc: ImportDesc::Global(GlobalType {
-                val_type: ValType::I32,
-                mutable: true,
-            }),
-        });
-        m.globals.push(GlobalDef {
-            ty: GlobalType {
-                val_type: ValType::I32,
-                mutable: false,
-            },
-            init: vec![Instr::GlobalGet(0), Instr::End],
-        });
-        assert!(matches!(
-            validate_module(m),
-            Err(ValidateError::InvalidConstExpr(_))
-        ));
-
-        // Module-defined (non-imported) immutable global is out of scope for Core 2.0 const exprs.
+        // Core 3.0 allows referencing a prior immutable local global in a constant expression.
         let mut m = Module::default();
         m.globals.push(GlobalDef {
             ty: GlobalType {
@@ -1993,9 +1970,48 @@ mod tests {
             },
             init: vec![Instr::GlobalGet(0), Instr::End],
         });
+        validate_module(m).expect("Core 3.0 prior immutable global in const expr is valid");
+
+        // Mutable global (local or imported) cannot be read in a constant expression.
+        let mut m = Module::default();
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+            },
+            init: vec![Instr::I32Const(1), Instr::End],
+        });
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![Instr::GlobalGet(0), Instr::End],
+        });
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::InvalidConstExpr(_))
+        ));
+
+        // Forward reference to a later local global is out of bounds.
+        let mut m = Module::default();
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![Instr::GlobalGet(1), Instr::End],
+        });
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![Instr::I32Const(1), Instr::End],
+        });
         assert_eq!(
             validate_module(m),
-            Err(ValidateError::GlobalIndexOutOfBounds(0))
+            Err(ValidateError::GlobalIndexOutOfBounds(1))
         );
     }
 

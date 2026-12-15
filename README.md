@@ -26,8 +26,8 @@ hardware instructions and modern Linux kernel primitives directly:
   persistent guest kernel ABI (`sho.ring_enter`) supporting logging, bounded
   IPC, monotonic timers, and cancellation.
 - WebAssembly Core 3.0 binary grammar and section model, verified against
-  26,301 assertions across 113 official `.wast` specification files (Core 2.0,
-  Tail-Call, and Multi-Memory), failing fast on unimplemented proposals.
+  26,206 assertions across 113 official Core 3.0 `.wast` specification files
+  (`WebAssembly/spec` `main`), failing fast on deferred Core 3.0 proposals.
 
 ## Goals
 

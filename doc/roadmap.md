@@ -3,9 +3,9 @@
 Remaining work in priority build order, nearest first. Each milestone builds
 on the previous one and keeps `cargo test --workspace` green at every step.
 Completed architecture (including WasmKit facade, 100% PIC AOT `sho::aot`,
-Linux 6.1+ `io_uring`, `CompletionRing`, `sho.ring_enter`, and the 26,301-
-assertion official WebAssembly Core 2.0 / Tail-Call / Multi-Memory `.wast`
-suite) lives in [DESIGN.md](../DESIGN.md).
+Linux 6.1+ `io_uring`, `CompletionRing`, `sho.ring_enter`, and the 26,206-
+assertion official WebAssembly Core 3.0 `.wast` suite) lives in
+[DESIGN.md](../DESIGN.md).
 
 ## 1. Production JavaScript engine and ECMAScript compliance (next priority)
 
