@@ -14,7 +14,7 @@ or JavaScript; those live as isolated WebAssembly components under `wasm/`.
   |                                                             |
   |  +-------------------------------------------------------+  |
   |  | WASM userspace components (micro isolation: SFI)      |  |
-  |  |   js.wasm   |  future: html/dom/css/decoders/workers  |  |
+  |  |   sho_js.wasm | future: html/dom/css/decoders/workers |  |
   |  +-------------------------------------------------------+  |
   |                             |                               |
   |           Capability-checked Channel IPC ABI                |
@@ -77,11 +77,21 @@ baseline emitter with no interpreter:
   stack slots). `rsp` stays constant throughout the body, preserving SysV
   alignment for every call and making multi-value branches and O(1)-stack
   tail calls (`return_call`, `return_call_indirect`) straightforward.
-- **W^X code publication.** Machine code is assembled into a safe `Vec<u8>`,
-  copied into an anonymous `PROT_READ | PROT_WRITE` mapping, and switched to
-  `PROT_READ | PROT_EXEC` before execution. Code pages are never writable
-  and executable simultaneously. Compiled modules (`Arc<CompiledModule>`) are
-  immutable and shared safely across domains and CPU cores.
+- **W^X code publication and RAII memory.** All `mmap`, `mprotect`, and
+  `munmap` syscalls are centralized behind an RAII `MmapRegion` with a
+  compile-time W^X `Prot` enum (no `RWX` variant) under
+  `#![deny(unsafe_op_in_unsafe_fn)]`. Machine code is assembled into a safe
+  `Vec<u8>`, copied into an anonymous `PROT_READ | PROT_WRITE` mapping, and
+  switched to `PROT_READ | PROT_EXEC` before execution. `CompiledModule`
+  (`Arc<CompiledModule>`) is immutable, precomputes its function-pointer
+  table and O(1) export index once, and is shared safely across domains and
+  CPU cores.
+- **Zero-allocation host ABI.** Host import callbacks (`HostCallback`) write
+  typed return values into pre-sized stack slices (`&mut [Val]`) through a
+  disjoint-borrow `HostCaller`, avoiding per-call `Vec` allocations and
+  cross-core `Arc` contention. Direct callers can likewise use
+  `Instance::call_into` / `Instance::call_func_idx_into` for zero-allocation
+  invocation.
 
 ## Guard-page linear memory and traps
 
@@ -107,10 +117,13 @@ and thread-local `TrapFrame`:
   skip past the guard. Direct `Instance::call` invocations also run on an
   owned `FiberStack`.
 - `SIGSEGV` recovery applies strictly when `rip` is inside the active JIT
-  `CodeArena` and `si_addr` lies inside either one of the instance's
-  registered linear-memory slabs or its fiber stack guard. Unrelated faults
-  chain to the previously installed `sigaction` (never masking host or
-  compiler bugs).
+  `CodeArena` (`[base, base + code_len)`) and `si_addr` lies inside either
+  one of the instance's registered linear-memory slabs or its fiber stack
+  guard. Per-thread alternate signal stacks save and restore any prior
+  `sigaltstack`, and thread-local recovery frames use RAII `TrapFrameGuard`.
+  Unrelated faults chain to the previously installed `sigaction` (unblocking
+  `SIGSEGV` before re-raising default dispositions so host or compiler bugs
+  never go masked).
 - Valid guest faults capture live `r13` fuel, record the `Trap` kind, and
   redirect `ucontext` directly to the recovery trampoline, unwinding cleanly
   to Rust.
@@ -147,17 +160,19 @@ slab and 64 KiB native host headroom:
 ## Capabilities and component layout
 
 Domains start with zero ambient authority. Host imports and IPC channels are
-explicitly granted via a per-domain capability table with rights bits
-(`SEND`, `RECV`, `LOG`) and non-aliasing 15-bit generation counters (slots
-retire permanently on generation exhaustion and raw handles with bit 31 set
-are rejected). `sho.log` enforces configurable per-message and per-domain
-total byte quotas (returning `-4` when exceeded) and proportional fuel.
+explicitly granted via a per-domain capability table with O(1) free-list
+slot reuse, rights bits (`SEND`, `RECV`, `LOG`), and non-aliasing 15-bit
+generation counters (slots retire permanently on generation exhaustion and
+raw handles with bit 31 set are rejected). `sho.log` enforces configurable
+per-message byte, per-domain total byte, and per-domain entry-count quotas
+(returning `-4` when exceeded) alongside proportional fuel.
 
 Repository layout avoids hyper-splitting the native engine while leaving a
 clean home for first-party WASM services:
 
 - Root crate `sho`: complete native WASM decoder, validator, x86-64-v3
   emitter, JIT compiler, trap/memory layer, fiber SMP kernel, IPC, and CLI.
-- `wasm/js`: first guest component (`js.wasm`), a pure-Rust JavaScript
-  interpreter compiled to `wasm32-unknown-unknown`. Future browser services
-  (`wasm/html`, `wasm/dom`, `wasm/css`, `wasm/net`) sit alongside it.
+- `wasm/js`: first guest component (`sho_js.wasm`), a pure-Rust JavaScript
+  interpreter compiled to `wasm32-unknown-unknown` with an ECMAScript subset
+  compliance unit test suite. Future browser services (`wasm/html`,
+  `wasm/dom`, `wasm/css`, `wasm/net`) sit alongside it.

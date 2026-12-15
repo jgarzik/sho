@@ -40,8 +40,8 @@ changing guest WASM code:
 
 ## 3. Optimizing compilation tier and code cache
 
-- **Tier-2 optimizing compiler.** Add an SSA optimizing tier (Cranelift or
-  custom x86-64-v3 register allocator + constant folding + redundant check
+- **Tier-2 optimizing compiler.** Add a pure-Rust SSA optimizing tier
+  (x86-64-v3 register allocator, constant folding, and redundant check
   elimination) for hot guest functions and offline AOT compilation of
   first-party browser components (`wasm/*.wasm`).
 - **Authenticated code cache.** Key cached native artifacts by module hash,

@@ -21,6 +21,7 @@ Use `nice` for local builds and tests so interactive work stays responsive:
 nice cargo fmt --check
 nice cargo fmt --manifest-path wasm/js/Cargo.toml --check
 nice cargo clippy --release --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo test --manifest-path wasm/js/Cargo.toml --locked
 nice cargo test --locked
@@ -28,10 +29,13 @@ nice cargo test --release --locked
 nice cargo build --release --locked
 ```
 
-`cargo test` runs pure-function unit tests (LEB128, decoder, validator,
-x86-64 instruction encoding, capability tables) and end-to-end integration
-tests that compile `wasm/js` to `wasm32-unknown-unknown` and execute
-JavaScript inside the JIT sandbox.
+`cargo test` runs unit tests (LEB128, decoder, validator, x86-64 instruction
+encoding, memory/trap guards, runtime/fuel/host contracts, capability tables,
+and SMP kernel scheduling), compile-fail encapsulation doctests, and
+end-to-end integration tests that compile `wasm/js` to
+`wasm32-unknown-unknown` and execute JavaScript inside the JIT sandbox.
+`cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
+ECMAScript subset compliance unit tests for `wasm/js`.
 
 ## Engineering rules
 

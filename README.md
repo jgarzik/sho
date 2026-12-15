@@ -4,8 +4,8 @@
 substrate for a WASM-native headless web browser. The core engine compiles
 WebAssembly directly to native x86-64-v3 machine code with zero external
 WASM or compiler crates, hosting isolated guest components (starting with
-`js.wasm`, a pure-Rust JavaScript interpreter) on a preemptive, per-core SMP
-scheduler.
+`sho_js.wasm`, a pure-Rust JavaScript interpreter) on a preemptive, per-core
+SMP scheduler.
 
 By specializing for one host ISA (`x86-64-v3` Linux), `sho` uses hardware
 instructions and Linux virtual memory directly:
@@ -26,7 +26,7 @@ instructions and Linux virtual memory directly:
 
 - Build a small, auditable, pure-Rust WebAssembly sandbox kernel with
   minimal dependencies (`libc` only in the core runtime).
-- Run first-party browser subsystems (`js.wasm`, and later HTML, DOM, CSS,
+- Run first-party browser subsystems (`sho_js.wasm`, and later HTML, DOM, CSS,
   network, and decoders) as isolated WebAssembly components under one
   capability-checked kernel ABI.
 - Scale cleanly on modern multicore x86-64 hardware with per-core runqueues,
@@ -60,11 +60,13 @@ target/release/sho js -e 'const sq = x => x * x; console.log("hi"); sq(7)'
 ```
 
 For development checks, run formatting, lints, and both debug (overflow
-checks enabled) and release test suites:
+checks enabled) and release test suites (see [CONTRIBUTING.md](CONTRIBUTING.md)
+for the full `wasm/js` check commands):
 
 ```bash
 cargo fmt --check
 cargo clippy --release --locked --all-targets -- -D warnings
+cargo test --manifest-path wasm/js/Cargo.toml --locked
 cargo test --locked
 cargo test --release --locked
 ```
@@ -73,10 +75,10 @@ cargo test --release --locked
 
 | Reader | Start here |
 |---|---|
-| Architects | [DESIGN.md](DESIGN.md): isolation model, JIT ABI, SMP scheduler |
-| Developers and agents | [CONTRIBUTING.md](CONTRIBUTING.md): setup, tests, rules |
-| Planning | [doc/roadmap.md](doc/roadmap.md): Core 3.0 and browser sequence |
-| Agent quick rules | [AGENTS.md](AGENTS.md): non-negotiable repository invariants |
+| Architects | [DESIGN.md](DESIGN.md): isolation, JIT ABI, SMP scheduler |
+| Contributors | [CONTRIBUTING.md](CONTRIBUTING.md): setup, tests, rules |
+| Planning | [doc/roadmap.md](doc/roadmap.md): Core 3.0 & browser plan |
+| Agents | [AGENTS.md](AGENTS.md): non-negotiable repo invariants |
 
 ## License
 
