@@ -264,7 +264,7 @@ fn ensure_thread_alt_stack_slow() -> Result<(), MemoryError> {
 }
 
 /// Swaps the calling thread's active [`TrapFrame`] pointer and returns the previous one.
-#[inline(never)]
+#[inline(always)]
 fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFrame {
     ACTIVE_TRAP_FRAME.with(|cell| {
         compiler_fence(Ordering::SeqCst);

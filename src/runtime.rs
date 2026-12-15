@@ -925,15 +925,10 @@ impl Instance {
 
     /// Invokes a function by index after verifying index, arity, types, and reference handles.
     pub fn call_func_idx(&mut self, func_idx: u32, args: &[Val]) -> Result<Vec<Val>, LinkError> {
-        let num_results = self
-            .compiled
-            .validated()
-            .func_type_opt(func_idx)
-            .ok_or(LinkError::InvalidFuncIndex(func_idx))?
-            .results
-            .len();
+        let num_results = self.validate_call_args(func_idx, args)?;
         let mut results = vec![Val::I32(0); num_results];
-        self.call_func_idx_into(func_idx, args, &mut results)?;
+        self.exec_func_idx_unchecked(func_idx, args, &mut results)
+            .map_err(LinkError::Trap)?;
         Ok(results)
     }
 
@@ -945,6 +940,19 @@ impl Instance {
         args: &[Val],
         results: &mut [Val],
     ) -> Result<(), LinkError> {
+        let expected_results = self.validate_call_args(func_idx, args)?;
+        if results.len() != expected_results {
+            return Err(LinkError::ResultMismatch {
+                expected: expected_results,
+                found: results.len(),
+            });
+        }
+        self.exec_func_idx_unchecked(func_idx, args, results)
+            .map_err(LinkError::Trap)
+    }
+
+    #[inline]
+    fn validate_call_args(&self, func_idx: u32, args: &[Val]) -> Result<usize, LinkError> {
         let total_funcs = self.compiled.func_ptrs().len();
         let sig = self
             .compiled
@@ -957,17 +965,10 @@ impl Instance {
                 found: args.len(),
             });
         }
-        if results.len() != sig.results.len() {
-            return Err(LinkError::ResultMismatch {
-                expected: sig.results.len(),
-                found: results.len(),
-            });
-        }
         for (i, (&arg, &expected)) in args.iter().zip(sig.params.iter()).enumerate() {
             validate_host_val(i, arg, expected, total_funcs)?;
         }
-        self.exec_func_idx_unchecked(func_idx, args, results)
-            .map_err(LinkError::Trap)
+        Ok(sig.results.len())
     }
 
     /// Internal unchecked function invocation (caller has verified `func_idx`, `args`, and `results`).
