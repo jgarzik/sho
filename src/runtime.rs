@@ -4,6 +4,7 @@
 //! passive data/element segments while sharing immutable compiled machine code
 //! via `Arc<CompiledModule>`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::ptr;
@@ -22,8 +23,32 @@ use crate::trap::{
     install_signal_handler, raise_trap,
 };
 
+/// Strongly-typed raw 64-bit WebAssembly ABI slot value shared between Rust
+/// runtime tables/globals/buffers and x86-64 JIT code.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RawVal(pub u64);
+
+impl RawVal {
+    /// Zero-initialized numeric slot.
+    pub const ZERO: Self = Self(0);
+
+    /// Sentinel value representing a null `funcref` or `externref` in 64-bit slots.
+    pub const NULL_REF: Self = Self(u64::MAX);
+
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_null_ref(self) -> bool {
+        self.0 == Self::NULL_REF.0
+    }
+}
+
 /// Sentinel value representing a null `funcref` or `externref` in 64-bit slots.
-pub const NULL_REF: u64 = u64::MAX;
+pub const NULL_REF: u64 = RawVal::NULL_REF.as_u64();
 
 /// Default per-slice fuel before invoking the preemption hook (if installed).
 pub const DEFAULT_FUEL_SLICE: u64 = 10_000;
@@ -46,6 +71,19 @@ pub enum Val {
 }
 
 impl Val {
+    /// Returns the WebAssembly default zero/null value for `ty`.
+    #[inline]
+    pub const fn default_for(ty: ValType) -> Self {
+        match ty {
+            ValType::I32 => Self::I32(0),
+            ValType::I64 => Self::I64(0),
+            ValType::F32 => Self::F32(0.0),
+            ValType::F64 => Self::F64(0.0),
+            ValType::FuncRef => Self::FuncRef(None),
+            ValType::ExternRef => Self::ExternRef(None),
+        }
+    }
+
     pub const fn val_type(self) -> ValType {
         match self {
             Self::I32(_) => ValType::I32,
@@ -57,36 +95,39 @@ impl Val {
         }
     }
 
-    pub fn to_raw(self) -> u64 {
-        match self {
+    #[inline]
+    pub fn to_raw(self) -> RawVal {
+        RawVal(match self {
             Self::I32(v) => u64::from(v as u32),
             Self::I64(v) => v as u64,
             Self::F32(v) => u64::from(v.to_bits()),
             Self::F64(v) => v.to_bits(),
             Self::FuncRef(Some(idx)) => u64::from(idx),
-            Self::FuncRef(None) | Self::ExternRef(None) => NULL_REF,
+            Self::FuncRef(None) | Self::ExternRef(None) => RawVal::NULL_REF.as_u64(),
             Self::ExternRef(Some(v)) => v,
-        }
+        })
     }
 
-    pub fn from_raw(ty: ValType, raw: u64) -> Self {
+    #[inline]
+    pub fn from_raw(ty: ValType, raw: RawVal) -> Self {
+        let bits = raw.as_u64();
         match ty {
-            ValType::I32 => Self::I32(raw as i32),
-            ValType::I64 => Self::I64(raw as i64),
-            ValType::F32 => Self::F32(f32::from_bits(raw as u32)),
-            ValType::F64 => Self::F64(f64::from_bits(raw)),
+            ValType::I32 => Self::I32(bits as i32),
+            ValType::I64 => Self::I64(bits as i64),
+            ValType::F32 => Self::F32(f32::from_bits(bits as u32)),
+            ValType::F64 => Self::F64(f64::from_bits(bits)),
             ValType::FuncRef => {
-                if raw == NULL_REF {
+                if raw.is_null_ref() {
                     Self::FuncRef(None)
                 } else {
-                    Self::FuncRef(Some(raw as u32))
+                    Self::FuncRef(Some(bits as u32))
                 }
             }
             ValType::ExternRef => {
-                if raw == NULL_REF {
+                if raw.is_null_ref() {
                     Self::ExternRef(None)
                 } else {
-                    Self::ExternRef(Some(raw))
+                    Self::ExternRef(Some(bits))
                 }
             }
         }
@@ -142,6 +183,10 @@ pub enum LinkError {
         expected: usize,
         found: usize,
     },
+    ResultMismatch {
+        expected: usize,
+        found: usize,
+    },
     ArgumentTypeMismatch {
         index: usize,
         expected: ValType,
@@ -176,6 +221,9 @@ impl fmt::Display for LinkError {
             Self::ArgumentMismatch { expected, found } => {
                 write!(f, "expected {expected} arguments, got {found}")
             }
+            Self::ResultMismatch { expected, found } => {
+                write!(f, "expected {expected} result slots, got {found}")
+            }
             Self::ArgumentTypeMismatch {
                 index,
                 expected,
@@ -204,55 +252,120 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
+/// Typed errors returned by [`HostCaller`] guest linear-memory helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestMemoryError {
+    MissingMemory,
+    PointerOverflow,
+    OutOfBounds,
+    InvalidUtf8,
+}
+
+impl fmt::Display for GuestMemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingMemory => write!(f, "no linear memory 0"),
+            Self::PointerOverflow => write!(f, "guest pointer arithmetic overflow"),
+            Self::OutOfBounds => write!(f, "guest memory access out of bounds"),
+            Self::InvalidUtf8 => write!(f, "invalid UTF-8 from guest"),
+        }
+    }
+}
+
+impl std::error::Error for GuestMemoryError {}
+
+/// Typed error returned by a host import callback to trap the guest with
+/// [`Trap::HostError`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostError(Cow<'static, str>);
+
+impl HostError {
+    pub fn new(message: impl Into<Cow<'static, str>>) -> Self {
+        Self(message.into())
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0.into_owned()
+    }
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HostError {}
+
+impl From<&'static str> for HostError {
+    fn from(msg: &'static str) -> Self {
+        Self(Cow::Borrowed(msg))
+    }
+}
+
+impl From<String> for HostError {
+    fn from(msg: String) -> Self {
+        Self(Cow::Owned(msg))
+    }
+}
+
+impl From<GuestMemoryError> for HostError {
+    fn from(err: GuestMemoryError) -> Self {
+        Self(Cow::Owned(err.to_string()))
+    }
+}
+
 /// Safe view handed to registered host functions when invoked by guest WASM.
+///
+/// Borrows only the disjoint instance fields a host callback may touch
+/// (`memories`, `ctx`, `pending_trap`) so `rt_call_host` invokes the callback
+/// directly without cloning `Arc`s or aliasing `Instance`.
 pub struct HostCaller<'a> {
-    instance: &'a mut Instance,
+    memories: &'a mut [LinearMemory],
+    ctx: &'a mut VmCtx,
+    pending_trap: &'a mut Option<TrapCode>,
 }
 
 impl<'a> HostCaller<'a> {
     /// Immutable slice over committed bytes of linear memory `mem_idx`.
+    #[inline]
     pub fn memory(&self, mem_idx: usize) -> Option<&[u8]> {
-        self.instance
-            .memories
-            .get(mem_idx)
-            .map(LinearMemory::as_slice)
+        self.memories.get(mem_idx).map(LinearMemory::as_slice)
     }
 
     /// Mutable slice over committed bytes of linear memory `mem_idx`.
+    #[inline]
     pub fn memory_mut(&mut self, mem_idx: usize) -> Option<&mut [u8]> {
-        self.instance
-            .memories
+        self.memories
             .get_mut(mem_idx)
             .map(LinearMemory::as_mut_slice)
     }
 
     /// Reads a UTF-8 slice from linear memory `0`.
-    pub fn read_str(&self, ptr: u32, len: u32) -> Result<&str, String> {
-        let mem = self
-            .memory(0)
-            .ok_or_else(|| "no linear memory 0".to_owned())?;
+    pub fn read_str(&self, ptr: u32, len: u32) -> Result<&str, GuestMemoryError> {
+        let mem = self.memory(0).ok_or(GuestMemoryError::MissingMemory)?;
         let start = ptr as usize;
         let end = start
             .checked_add(len as usize)
-            .ok_or_else(|| "pointer overflow".to_owned())?;
-        let bytes = mem
-            .get(start..end)
-            .ok_or_else(|| "guest memory slice out of bounds".to_owned())?;
-        std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 from guest".to_owned())
+            .ok_or(GuestMemoryError::PointerOverflow)?;
+        let bytes = mem.get(start..end).ok_or(GuestMemoryError::OutOfBounds)?;
+        std::str::from_utf8(bytes).map_err(|_| GuestMemoryError::InvalidUtf8)
     }
 
     /// Writes `data` into linear memory `0` at `ptr`, checking bounds.
-    pub fn write_bytes(&mut self, ptr: u32, data: &[u8]) -> Result<(), String> {
-        let mem = self
-            .memory_mut(0)
-            .ok_or_else(|| "no linear memory 0".to_owned())?;
+    pub fn write_bytes(&mut self, ptr: u32, data: &[u8]) -> Result<(), GuestMemoryError> {
+        let mem = self.memory_mut(0).ok_or(GuestMemoryError::MissingMemory)?;
         let start = ptr as usize;
         let end = start
             .checked_add(data.len())
-            .ok_or_else(|| "pointer overflow".to_owned())?;
+            .ok_or(GuestMemoryError::PointerOverflow)?;
         let dst = mem
             .get_mut(start..end)
-            .ok_or_else(|| "guest memory write out of bounds".to_owned())?;
+            .ok_or(GuestMemoryError::OutOfBounds)?;
         dst.copy_from_slice(data);
         Ok(())
     }
@@ -260,13 +373,13 @@ impl<'a> HostCaller<'a> {
     /// Charges `units` of execution fuel from the running instance, yielding on
     /// slice exhaustion and trapping with [`Trap::OutOfFuel`] if the budget runs dry.
     pub fn consume_fuel(&mut self, units: u64) -> Result<(), Trap> {
-        let ctx_ptr: *mut VmCtx = &raw mut *self.instance.ctx;
+        let ctx_ptr: *mut VmCtx = &raw mut *self.ctx;
         // SAFETY: `ctx_ptr` belongs to the active instance whose live `r13` was
         // synced to `ctx.fuel_remaining` before entering `rt_call_host`.
         match unsafe { consume_fuel_units(ctx_ptr, units) } {
             Ok(()) => Ok(()),
             Err(code) => {
-                self.instance.pending_trap = Some(code);
+                *self.pending_trap = Some(code);
                 Err(code.into_trap(None))
             }
         }
@@ -274,18 +387,22 @@ impl<'a> HostCaller<'a> {
 
     /// Returns true if the hosting kernel has requested cancellation of this domain.
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.instance.ctx.is_cancelled()
+        self.ctx.is_cancelled()
     }
 
     /// Records a clean `Trap::Cancelled` unwind once this host callback returns.
     pub(crate) fn mark_cancelled(&mut self) {
-        self.instance.pending_trap = Some(TrapCode::Cancelled);
+        *self.pending_trap = Some(TrapCode::Cancelled);
     }
 }
 
-/// Host callback invoked by guest WASM imports.
+/// Zero-allocation host callback invoked by guest WASM imports.
+///
+/// Arguments are passed in `args` and results are written directly into the
+/// pre-sized `results` slice (initialized to the WebAssembly default values
+/// matching the declared result types).
 pub type HostCallback =
-    Arc<dyn Fn(&mut HostCaller<'_>, &[Val]) -> Result<Vec<Val>, String> + Send + Sync>;
+    Arc<dyn Fn(&mut HostCaller<'_>, &[Val], &mut [Val]) -> Result<(), HostError> + Send + Sync>;
 
 /// Default-deny import table explicitly granted to a sandboxed instance.
 #[derive(Clone, Default)]
@@ -307,7 +424,10 @@ impl Imports {
         results: Vec<ValType>,
         func: F,
     ) where
-        F: Fn(&mut HostCaller<'_>, &[Val]) -> Result<Vec<Val>, String> + Send + Sync + 'static,
+        F: Fn(&mut HostCaller<'_>, &[Val], &mut [Val]) -> Result<(), HostError>
+            + Send
+            + Sync
+            + 'static,
     {
         self.funcs.insert(
             (module.into(), name.into()),
@@ -353,7 +473,7 @@ impl Default for InstanceConfig {
 pub struct Table {
     pub elem_type: RefType,
     pub max: Option<u32>,
-    pub elems: Vec<u64>,
+    pub elems: Vec<RawVal>,
 }
 
 /// ABI-stable per-memory pointer/size descriptor exposed to JIT code.
@@ -368,10 +488,10 @@ pub(crate) struct MemoryView {
 #[repr(C)]
 pub(crate) struct VmCtx {
     pub memories: *mut MemoryView,
-    pub globals: *mut u64,
+    pub globals: *mut RawVal,
     pub func_ptrs: *const *const u8,
-    pub call_args: *mut u64,
-    pub call_rets: *mut u64,
+    pub call_args: *mut RawVal,
+    pub call_rets: *mut RawVal,
     pub fuel_remaining: u64,
     pub fuel_budget: u64,
     pub fuel_slice: u64,
@@ -411,19 +531,25 @@ impl VmCtx {
     }
 }
 
+struct HostFuncEntry {
+    params: Box<[ValType]>,
+    results: Box<[ValType]>,
+    callback: HostCallback,
+}
+
 /// Live WebAssembly module instance with isolated memory, globals, and tables.
 pub struct Instance {
     compiled: Arc<CompiledModule>,
     memories: Vec<LinearMemory>,
     memory_views: Vec<MemoryView>,
-    globals: Vec<u64>,
+    globals: Vec<RawVal>,
     tables: Vec<Table>,
     data_segments: Vec<Option<Vec<u8>>>,
-    elem_segments: Vec<Option<Vec<u64>>>,
+    elem_segments: Vec<Option<Vec<RawVal>>>,
     func_ptrs: Vec<*const u8>,
-    host_funcs: Vec<(FuncType, HostCallback)>,
-    call_args: Vec<u64>,
-    call_rets: Vec<u64>,
+    host_funcs: Box<[HostFuncEntry]>,
+    call_args: Vec<RawVal>,
+    call_rets: Vec<RawVal>,
     ctx: Box<VmCtx>,
     trap_frame: Box<TrapFrame>,
     last_host_error: Option<String>,
@@ -488,7 +614,11 @@ impl Instance {
                             name: imp.name.clone(),
                         });
                     }
-                    host_funcs.push((expected.clone(), Arc::clone(cb)));
+                    host_funcs.push(HostFuncEntry {
+                        params: expected.params.clone().into_boxed_slice(),
+                        results: expected.results.clone().into_boxed_slice(),
+                        callback: Arc::clone(cb),
+                    });
                 }
                 _ => {
                     return Err(LinkError::UnsupportedImportKind {
@@ -545,7 +675,7 @@ impl Instance {
             elems
                 .try_reserve_exact(len)
                 .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-            elems.resize(len, NULL_REF);
+            elems.resize(len, RawVal::NULL_REF);
             total_table_elements = new_total;
             tables.push(Table {
                 elem_type: tt.elem_type,
@@ -557,15 +687,17 @@ impl Instance {
         // 5. Prepare element segments and apply active ones.
         let mut elem_segments = Vec::with_capacity(module.elements.len());
         for seg in &module.elements {
-            let values: Vec<u64> = match &seg.items {
-                ElemItems::FuncIndices(idxs) => idxs.iter().map(|&i| u64::from(i)).collect(),
+            let values: Vec<RawVal> = match &seg.items {
+                ElemItems::FuncIndices(idxs) => {
+                    idxs.iter().map(|&i| RawVal(u64::from(i))).collect()
+                }
                 ElemItems::Exprs(exprs) => {
                     exprs.iter().map(|e| eval_const_expr(e, &globals)).collect()
                 }
             };
             match &seg.mode {
                 ElemMode::Active { table_idx, offset } => {
-                    let off = eval_const_expr(offset, &globals) as u32 as usize;
+                    let off = eval_const_expr(offset, &globals).as_u64() as u32 as usize;
                     let tab = &mut tables[*table_idx as usize];
                     let end = off
                         .checked_add(values.len())
@@ -586,7 +718,7 @@ impl Instance {
         for seg in &module.data {
             match &seg.mode {
                 DataMode::Active { mem_idx, offset } => {
-                    let off = eval_const_expr(offset, &globals) as u32 as usize;
+                    let off = eval_const_expr(offset, &globals).as_u64() as u32 as usize;
                     let mem = &mut memories[*mem_idx as usize];
                     let end = off
                         .checked_add(seg.data.len())
@@ -619,8 +751,8 @@ impl Instance {
             .max()
             .unwrap_or(0)
             .max(4);
-        let call_args = vec![0u64; max_params];
-        let call_rets = vec![0u64; max_results];
+        let call_args = vec![RawVal::ZERO; max_params];
+        let call_rets = vec![RawVal::ZERO; max_results];
 
         let mut trap_frame = Box::new(TrapFrame::default());
         trap_frame.code_start = compiled.arena().base() as u64;
@@ -660,7 +792,7 @@ impl Instance {
             data_segments,
             elem_segments,
             func_ptrs,
-            host_funcs,
+            host_funcs: host_funcs.into_boxed_slice(),
             call_args,
             call_rets,
             ctx,
@@ -687,7 +819,7 @@ impl Instance {
         }
         self.start_executed = true;
         if let Some(start_idx) = self.compiled.validated().module().start {
-            self.call_func_idx_unchecked(start_idx, &[])?;
+            self.exec_func_idx_unchecked(start_idx, &[], &mut [])?;
         }
         Ok(())
     }
@@ -771,22 +903,57 @@ impl Instance {
         Ok(Val::from_raw(ty, self.globals[exp.index as usize]))
     }
 
-    /// Invokes an exported function by name.
+    /// Invokes an exported function by name, allocating a result `Vec`.
     pub fn call(&mut self, export_name: &str, args: &[Val]) -> Result<Vec<Val>, LinkError> {
-        let func_idx = self
-            .compiled
+        let func_idx = self.resolve_export_func(export_name)?;
+        self.call_func_idx(func_idx, args)
+    }
+
+    /// Invokes an exported function by name, writing results into caller-provided `results`
+    /// with zero heap allocation.
+    pub fn call_into(
+        &mut self,
+        export_name: &str,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), LinkError> {
+        let func_idx = self.resolve_export_func(export_name)?;
+        self.call_func_idx_into(func_idx, args, results)
+    }
+
+    fn resolve_export_func(&self, export_name: &str) -> Result<u32, LinkError> {
+        self.compiled
             .validated()
             .module()
             .exports
             .iter()
             .find(|e| e.name == export_name && e.kind == ExportKind::Func)
-            .ok_or_else(|| LinkError::ExportNotFound(export_name.to_owned()))?
-            .index;
-        self.call_func_idx(func_idx, args)
+            .map(|e| e.index)
+            .ok_or_else(|| LinkError::ExportNotFound(export_name.to_owned()))
     }
 
     /// Invokes a function by index after verifying index, arity, types, and reference handles.
     pub fn call_func_idx(&mut self, func_idx: u32, args: &[Val]) -> Result<Vec<Val>, LinkError> {
+        let num_results = self
+            .compiled
+            .validated()
+            .func_type_opt(func_idx)
+            .ok_or(LinkError::InvalidFuncIndex(func_idx))?
+            .results
+            .len();
+        let mut results = vec![Val::I32(0); num_results];
+        self.call_func_idx_into(func_idx, args, &mut results)?;
+        Ok(results)
+    }
+
+    /// Invokes a function by index and writes typed return values into `results`
+    /// with zero heap allocation.
+    pub fn call_func_idx_into(
+        &mut self,
+        func_idx: u32,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), LinkError> {
         let total_funcs = self.func_ptrs.len();
         let sig = self
             .compiled
@@ -799,19 +966,26 @@ impl Instance {
                 found: args.len(),
             });
         }
+        if results.len() != sig.results.len() {
+            return Err(LinkError::ResultMismatch {
+                expected: sig.results.len(),
+                found: results.len(),
+            });
+        }
         for (i, (&arg, &expected)) in args.iter().zip(sig.params.iter()).enumerate() {
             validate_host_val(i, arg, expected, total_funcs)?;
         }
-        self.call_func_idx_unchecked(func_idx, args)
+        self.exec_func_idx_unchecked(func_idx, args, results)
             .map_err(LinkError::Trap)
     }
 
-    /// Internal unchecked function invocation (caller has verified `func_idx` and `args`).
-    pub(crate) fn call_func_idx_unchecked(
+    /// Internal unchecked function invocation (caller has verified `func_idx`, `args`, and `results`).
+    pub(crate) fn exec_func_idx_unchecked(
         &mut self,
         func_idx: u32,
         args: &[Val],
-    ) -> Result<Vec<Val>, Trap> {
+        results: &mut [Val],
+    ) -> Result<(), Trap> {
         ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
         self.sync_ctx_pointers();
         self.last_host_error = None;
@@ -877,11 +1051,14 @@ impl Instance {
         }
 
         let sig = self.compiled.validated().func_type(func_idx);
-        let mut results = Vec::with_capacity(sig.results.len());
-        for (i, &ty) in sig.results.iter().enumerate() {
-            results.push(Val::from_raw(ty, self.call_rets[i]));
+        for ((slot, &ty), &raw) in results
+            .iter_mut()
+            .zip(sig.results.iter())
+            .zip(self.call_rets.iter())
+        {
+            *slot = Val::from_raw(ty, raw);
         }
-        Ok(results)
+        Ok(())
     }
 }
 
@@ -941,7 +1118,7 @@ fn validate_host_val(
 }
 
 /// Evaluates a validated constant initializer expression into a raw 64-bit slot.
-pub fn eval_const_expr(instrs: &[Instr], globals: &[u64]) -> u64 {
+pub fn eval_const_expr(instrs: &[Instr], globals: &[RawVal]) -> RawVal {
     let mut stack: Vec<u64> = Vec::new();
     for instr in instrs {
         match *instr {
@@ -949,9 +1126,9 @@ pub fn eval_const_expr(instrs: &[Instr], globals: &[u64]) -> u64 {
             Instr::I64Const(v) => stack.push(v as u64),
             Instr::F32Const(v) => stack.push(u64::from(v.to_bits())),
             Instr::F64Const(v) => stack.push(v.to_bits()),
-            Instr::RefNull(_) => stack.push(NULL_REF),
+            Instr::RefNull(_) => stack.push(RawVal::NULL_REF.as_u64()),
             Instr::RefFunc(idx) => stack.push(u64::from(idx)),
-            Instr::GlobalGet(idx) => stack.push(globals[idx as usize]),
+            Instr::GlobalGet(idx) => stack.push(globals[idx as usize].as_u64()),
             Instr::I32Add => {
                 let b = stack.pop().unwrap() as u32;
                 let a = stack.pop().unwrap() as u32;
@@ -986,7 +1163,7 @@ pub fn eval_const_expr(instrs: &[Instr], globals: &[u64]) -> u64 {
             _ => unreachable!("validated const expr"),
         }
     }
-    stack.pop().unwrap_or(0)
+    RawVal(stack.pop().unwrap_or(0))
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,7 +1267,8 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
     }
 }
 
-/// Dispatches an imported host function call.
+/// Dispatches an imported host function call with zero heap allocations and
+/// zero `Arc` clones on the common (`<= 8` args / `<= 8` results) path.
 ///
 /// Arguments are already placed in `ctx.call_args[0..num_params]`.
 /// Writes results to `ctx.call_rets[0..num_results]` and returns `call_rets[0]`.
@@ -1098,59 +1276,74 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
     unsafe {
         run_or_trap(ctx, || {
             let inst = VmCtx::instance_mut(ctx);
-            let compiled = Arc::clone(&inst.compiled);
-            let sig = compiled.validated().func_type(import_idx);
-            let cb = Arc::clone(&inst.host_funcs[import_idx as usize].1);
             let total_funcs = inst.func_ptrs.len();
             inst.pending_trap = None;
 
+            // Disjoint borrows: `entry` borrows `inst.host_funcs` immutably while
+            // `HostCaller` borrows only `memories`, `ctx`, and `pending_trap` mutably.
+            let entry = &inst.host_funcs[import_idx as usize];
+            let num_params = entry.params.len();
+            let num_results = entry.results.len();
+
             let mut stack_args = [Val::I32(0); 8];
             let mut heap_args: Vec<Val> = Vec::new();
-            let args: &[Val] = if sig.params.len() <= stack_args.len() {
-                for (i, &ty) in sig.params.iter().enumerate() {
+            let args: &[Val] = if num_params <= stack_args.len() {
+                for (i, &ty) in entry.params.iter().enumerate() {
                     stack_args[i] = Val::from_raw(ty, inst.call_args[i]);
                 }
-                &stack_args[..sig.params.len()]
+                &stack_args[..num_params]
             } else {
-                heap_args.reserve_exact(sig.params.len());
-                for (i, &ty) in sig.params.iter().enumerate() {
+                heap_args.reserve_exact(num_params);
+                for (i, &ty) in entry.params.iter().enumerate() {
                     heap_args.push(Val::from_raw(ty, inst.call_args[i]));
                 }
                 &heap_args
             };
 
+            let mut stack_rets = [Val::I32(0); 8];
+            let mut heap_rets: Vec<Val> = Vec::new();
+            let rets: &mut [Val] = if num_results <= stack_rets.len() {
+                for (i, &ty) in entry.results.iter().enumerate() {
+                    stack_rets[i] = Val::default_for(ty);
+                }
+                &mut stack_rets[..num_results]
+            } else {
+                heap_rets.reserve_exact(num_results);
+                for &ty in entry.results.iter() {
+                    heap_rets.push(Val::default_for(ty));
+                }
+                &mut heap_rets
+            };
+
             let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut caller = HostCaller { instance: inst };
-                cb(&mut caller, args)
+                let mut caller = HostCaller {
+                    memories: &mut inst.memories,
+                    ctx: &mut inst.ctx,
+                    pending_trap: &mut inst.pending_trap,
+                };
+                (entry.callback)(&mut caller, args, rets)
             }));
 
             if let Some(code) = inst.pending_trap.take() {
                 return Err(code);
             }
             match call_outcome {
-                Ok(Ok(rets)) => {
-                    if rets.len() != sig.results.len() {
-                        inst.last_host_error = Some(format!(
-                            "host import returned {} values, expected {}",
-                            rets.len(),
-                            sig.results.len()
-                        ));
-                        return Err(TrapCode::HostError);
-                    }
-                    for (i, (&val, &expected)) in rets.iter().zip(sig.results.iter()).enumerate() {
+                Ok(Ok(())) => {
+                    for (i, (&val, &expected)) in rets.iter().zip(entry.results.iter()).enumerate()
+                    {
                         if let Err(err) = validate_host_val(i, val, expected, total_funcs) {
                             inst.last_host_error =
                                 Some(format!("host import invalid return: {err}"));
                             return Err(TrapCode::HostError);
                         }
                     }
-                    for (i, v) in rets.iter().enumerate() {
+                    for (i, &v) in rets.iter().enumerate() {
                         inst.call_rets[i] = v.to_raw();
                     }
-                    Ok(rets.first().map_or(0, |v| v.to_raw()))
+                    Ok(rets.first().map_or(0, |v| v.to_raw().as_u64()))
                 }
-                Ok(Err(msg)) => {
-                    inst.last_host_error = Some(msg);
+                Ok(Err(err)) => {
+                    inst.last_host_error = Some(err.into_string());
                     Err(TrapCode::HostError)
                 }
                 Err(payload) => {
@@ -1182,9 +1375,9 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
             let tab = &inst.tables[table_idx as usize];
             match tab.elems.get(elem_idx as usize).copied() {
                 None => Err(TrapCode::UndefinedElement),
-                Some(NULL_REF) => Err(TrapCode::UninitializedElement),
+                Some(raw) if raw.is_null_ref() => Err(TrapCode::UninitializedElement),
                 Some(func_idx) => {
-                    let fi = func_idx as usize;
+                    let fi = func_idx.as_u64() as usize;
                     match (
                         inst.compiled.func_canon_types().get(fi).copied(),
                         inst.func_ptrs.get(fi).copied(),
@@ -1425,7 +1618,7 @@ pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, id
             inst.tables[table_idx as usize]
                 .elems
                 .get(idx as usize)
-                .copied()
+                .map(|v| v.as_u64())
                 .ok_or(TrapCode::UndefinedElement)
         })
     }
@@ -1437,7 +1630,7 @@ pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, id
             let inst = VmCtx::instance_mut(ctx);
             match inst.tables[table_idx as usize].elems.get_mut(idx as usize) {
                 Some(slot) => {
-                    *slot = val;
+                    *slot = RawVal(val);
                     Ok(())
                 }
                 None => Err(TrapCode::UndefinedElement),
@@ -1489,7 +1682,7 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
             if tab.elems.try_reserve_exact(delta as usize).is_err() {
                 return Ok(-1);
             }
-            tab.elems.resize(new_len as usize, init_val);
+            tab.elems.resize(new_len as usize, RawVal(init_val));
             inst.total_table_elements = new_total;
             Ok(old as i32)
         })
@@ -1519,7 +1712,7 @@ pub(crate) unsafe extern "C" fn rt_table_fill(
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
                 let inst = VmCtx::instance_mut(ctx);
                 let tab = &mut inst.tables[table_idx as usize];
-                tab.elems[start + done..start + done + chunk].fill(val);
+                tab.elems[start + done..start + done + chunk].fill(RawVal(val));
                 done += chunk;
             }
             Ok(())
@@ -1611,7 +1804,7 @@ pub(crate) unsafe extern "C" fn rt_table_init(
                 let inst = VmCtx::instance(ctx);
                 let seg_len = inst.elem_segments[elem_idx as usize]
                     .as_deref()
-                    .map_or(0, <[u64]>::len);
+                    .map_or(0, <[RawVal]>::len);
                 let d_len = inst.tables[table_idx as usize].elems.len();
                 let ok = matches!(
                     (d_start.checked_add(count), s_start.checked_add(count)),
@@ -1625,7 +1818,7 @@ pub(crate) unsafe extern "C" fn rt_table_init(
             while done < count {
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
                 let inst = VmCtx::instance_mut(ctx);
-                let seg: &[u64] = inst.elem_segments[elem_idx as usize]
+                let seg: &[RawVal] = inst.elem_segments[elem_idx as usize]
                     .as_deref()
                     .unwrap_or(&[]);
                 let tab = &mut inst.tables[table_idx as usize];
@@ -2044,30 +2237,58 @@ mod tests {
 
         let compiled = compile(m);
         let mut imports = Imports::new();
-        imports.add_func("host", "bad_ret", vec![], vec![ValType::I32], |_, _| {
-            Ok(vec![Val::I64(123)])
-        });
-        imports.add_func("host", "bad_ref", vec![], vec![ValType::FuncRef], |_, _| {
-            Ok(vec![Val::FuncRef(Some(9999))])
-        });
+        imports.add_func(
+            "host",
+            "bad_ret",
+            vec![],
+            vec![ValType::I32],
+            |_, _, rets| {
+                rets[0] = Val::I64(123);
+                Ok(())
+            },
+        );
+        imports.add_func(
+            "host",
+            "bad_ref",
+            vec![],
+            vec![ValType::FuncRef],
+            |_, _, rets| {
+                rets[0] = Val::FuncRef(Some(9999));
+                Ok(())
+            },
+        );
         imports.add_func(
             "host",
             "bad_ext",
             vec![],
             vec![ValType::ExternRef],
-            |_, _| Ok(vec![Val::ExternRef(Some(u64::MAX))]),
+            |_, _, rets| {
+                rets[0] = Val::ExternRef(Some(u64::MAX));
+                Ok(())
+            },
         );
-        imports.add_func("host", "panics", vec![], vec![ValType::I32], |_, _| {
+        imports.add_func("host", "panics", vec![], vec![ValType::I32], |_, _, _| {
             panic!("boom from callback")
         });
 
         let mut inst = Instance::instantiate(compiled, &imports, InstanceConfig::default())
             .expect("instantiate");
 
-        // Consecutive indexed calls with different arg counts & invalid index.
+        // Consecutive indexed calls with different arg counts, call_into, & invalid index.
         assert_eq!(
             inst.call_func_idx(4, &[Val::I32(10), Val::I32(32)]),
             Ok(vec![Val::I32(42)])
+        );
+        let mut out = [Val::I32(0)];
+        inst.call_into("f0", &[Val::I32(20), Val::I32(22)], &mut out)
+            .expect("call_into");
+        assert_eq!(out, [Val::I32(42)]);
+        assert_eq!(
+            inst.call_into("f0", &[Val::I32(1), Val::I32(2)], &mut []),
+            Err(LinkError::ResultMismatch {
+                expected: 1,
+                found: 0
+            })
         );
         assert_eq!(
             inst.call_func_idx(4, &[Val::I32(10)]),
@@ -2404,10 +2625,10 @@ mod tests {
                 body: vec![Instr::Call(0), Instr::Call(1), Instr::End],
             });
             let mut imports = Imports::new();
-            imports.add_func("host", "big_frame", vec![], vec![], |_, _| {
+            imports.add_func("host", "big_frame", vec![], vec![], |_, _, _| {
                 let buf = std::hint::black_box([0x5au8; 16 * 1024]);
                 let _ = std::hint::black_box(buf[16 * 1024 - 1]);
-                Ok(vec![])
+                Ok(())
             });
             let mut inst = Instance::instantiate(
                 compile(m),

@@ -17,7 +17,8 @@ use crate::ipc::{
     CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId, Rights, WakeFn,
 };
 use crate::runtime::{
-    FUEL_BYTES_PER_UNIT, HostCaller, Imports, Instance, InstanceConfig, LinkError, Val, VmCtx,
+    FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Instance, InstanceConfig, LinkError, Val,
+    VmCtx,
 };
 use crate::trap::{Trap, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler};
 
@@ -639,9 +640,10 @@ fn register_kernel_abi(
             "log",
             vec![ValType::I32, ValType::I32],
             vec![ValType::I32],
-            move |caller, args| {
+            move |caller, args, rets| {
                 if !caps.lock().unwrap().allows_log() {
-                    return Ok(vec![Val::I32(-1)]);
+                    rets[0] = Val::I32(-1);
+                    return Ok(());
                 }
                 let ptr = args[0].as_i32().unwrap() as u32;
                 let len = args[1].as_i32().unwrap() as u32;
@@ -654,28 +656,36 @@ fn register_kernel_abi(
                             .checked_add(byte_len)
                             .is_none_or(|t| t > buf.max_total_bytes)
                     {
-                        return Ok(vec![Val::I32(-4)]);
+                        rets[0] = Val::I32(-4);
+                        return Ok(());
                     }
                 }
                 // Validate guest slice bounds before charging fuel.
                 {
                     let Some(mem) = caller.memory(0) else {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     };
                     let Some(end) = (ptr as usize).checked_add(byte_len) else {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     };
                     if end > mem.len() {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     }
                 }
                 let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
                 if caller.consume_fuel(fuel_units).is_err() {
-                    return Ok(vec![Val::I32(-4)]);
+                    rets[0] = Val::I32(-4);
+                    return Ok(());
                 }
                 let owned = match caller.read_str(ptr, len) {
                     Ok(msg) => msg.to_owned(),
-                    Err(_) => return Ok(vec![Val::I32(-3)]),
+                    Err(_) => {
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
+                    }
                 };
                 let mut buf = logs.lock().unwrap();
                 if buf
@@ -683,11 +693,13 @@ fn register_kernel_abi(
                     .checked_add(owned.len())
                     .is_none_or(|t| t > buf.max_total_bytes)
                 {
-                    return Ok(vec![Val::I32(-4)]);
+                    rets[0] = Val::I32(-4);
+                    return Ok(());
                 }
                 buf.total_bytes += owned.len();
                 buf.entries.push(owned);
-                Ok(vec![Val::I32(0)])
+                rets[0] = Val::I32(0);
+                Ok(())
             },
         );
     }
@@ -701,7 +713,7 @@ fn register_kernel_abi(
             "ipc_send",
             vec![ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
-            move |caller, args| {
+            move |caller, args, rets| {
                 let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
                 let ptr = args[1].as_i32().unwrap() as u32;
                 let len = args[2].as_i32().unwrap() as u32;
@@ -712,41 +724,52 @@ fn register_kernel_abi(
                     let table = caps.lock().unwrap();
                     match table.get(handle, Rights::SEND) {
                         Ok(ep) => ep.transport().clone(),
-                        Err(_) => return Ok(vec![Val::I32(-1)]),
+                        Err(_) => {
+                            rets[0] = Val::I32(-1);
+                            return Ok(());
+                        }
                     }
                 };
                 let ChannelTransport::InProcess(initial_ch) = initial_transport;
                 if byte_len > initial_ch.max_bytes() {
-                    return Ok(vec![Val::I32(-3)]);
+                    rets[0] = Val::I32(-3);
+                    return Ok(());
                 }
 
                 // Validate guest memory range before charging fuel or allocating.
                 {
                     let Some(mem) = caller.memory(0) else {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     };
                     let Some(end) = (ptr as usize).checked_add(byte_len) else {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     };
                     if end > mem.len() {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     }
                 }
                 let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
                 if caller.consume_fuel(fuel_units).is_err() {
-                    return Ok(vec![Val::I32(-2)]);
+                    rets[0] = Val::I32(-2);
+                    return Ok(());
                 }
 
                 let mut payload = {
                     let Some(mem) = caller.memory(0) else {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     };
                     let start = ptr as usize;
                     let Some(end) = start.checked_add(byte_len) else {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     };
                     let Some(slice) = mem.get(start..end) else {
-                        return Ok(vec![Val::I32(-3)]);
+                        rets[0] = Val::I32(-3);
+                        return Ok(());
                     };
                     slice.to_vec()
                 };
@@ -754,13 +777,17 @@ fn register_kernel_abi(
                 loop {
                     if caller.is_cancelled() {
                         caller.mark_cancelled();
-                        return Ok(vec![Val::I32(-2)]);
+                        rets[0] = Val::I32(-2);
+                        return Ok(());
                     }
                     let transport = {
                         let table = caps.lock().unwrap();
                         match table.get(handle, Rights::SEND) {
                             Ok(ep) => ep.transport().clone(),
-                            Err(_) => return Ok(vec![Val::I32(-1)]),
+                            Err(_) => {
+                                rets[0] = Val::I32(-1);
+                                return Ok(());
+                            }
                         }
                     };
                     let (mut block_guard, waiter) = match prepare_block_waiter() {
@@ -770,40 +797,51 @@ fn register_kernel_abi(
                         }
                         BlockPrep::Cancelled => {
                             caller.mark_cancelled();
-                            return Ok(vec![Val::I32(-2)]);
+                            rets[0] = Val::I32(-2);
+                            return Ok(());
                         }
                         BlockPrep::NoActiveFiber => (None, None),
                     };
                     let ChannelTransport::InProcess(ch) = transport;
                     match ch.try_send(payload, waiter) {
-                        Ok(()) => return Ok(vec![Val::I32(0)]),
+                        Ok(()) => {
+                            rets[0] = Val::I32(0);
+                            return Ok(());
+                        }
                         Err((ChannelError::Full, returned)) => {
                             payload = returned;
                             let Some(guard) = block_guard.take() else {
-                                return Err(
-                                    "blocking ipc_send requires an active kernel fiber".to_owned()
-                                );
+                                return Err(HostError::from(
+                                    "blocking ipc_send requires an active kernel fiber",
+                                ));
                             };
                             let id = guard.dom_id();
                             if !guard.commit_and_yield() {
                                 ch.remove_waiter(id);
-                                return Err(
-                                    "blocking ipc_send requires an active kernel fiber".to_owned()
-                                );
+                                return Err(HostError::from(
+                                    "blocking ipc_send requires an active kernel fiber",
+                                ));
                             }
                             if caller.is_cancelled() {
                                 ch.remove_waiter(id);
                                 caller.mark_cancelled();
-                                return Ok(vec![Val::I32(-2)]);
+                                rets[0] = Val::I32(-2);
+                                return Ok(());
                             }
                         }
-                        Err((ChannelError::Closed, _)) => return Ok(vec![Val::I32(-2)]),
+                        Err((ChannelError::Closed, _)) => {
+                            rets[0] = Val::I32(-2);
+                            return Ok(());
+                        }
                         Err((
                             ChannelError::MessageTooLarge
                             | ChannelError::Empty
                             | ChannelError::BufferTooSmall(_),
                             _,
-                        )) => return Ok(vec![Val::I32(-3)]),
+                        )) => {
+                            rets[0] = Val::I32(-3);
+                            return Ok(());
+                        }
                     }
                 }
             },
@@ -825,7 +863,7 @@ fn register_kernel_abi(
             "ipc_recv",
             vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
-            move |caller, args| {
+            move |caller, args, rets| {
                 let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
                 let buf_ptr = args[1].as_i32().unwrap() as u32;
                 let buf_cap = args[2].as_i32().unwrap() as u32;
@@ -835,25 +873,31 @@ fn register_kernel_abi(
                 {
                     let table = caps.lock().unwrap();
                     if table.get(handle, Rights::RECV).is_err() {
-                        return Ok(vec![Val::I32(-1)]);
+                        rets[0] = Val::I32(-1);
+                        return Ok(());
                     }
                 }
 
                 // Validate guest buffer and out_len_ptr bounds BEFORE touching channel queue.
                 if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
-                    return Ok(vec![Val::I32(-3)]);
+                    rets[0] = Val::I32(-3);
+                    return Ok(());
                 }
 
                 loop {
                     if caller.is_cancelled() {
                         caller.mark_cancelled();
-                        return Ok(vec![Val::I32(-2)]);
+                        rets[0] = Val::I32(-2);
+                        return Ok(());
                     }
                     let transport = {
                         let table = caps.lock().unwrap();
                         match table.get(handle, Rights::RECV) {
                             Ok(ep) => ep.transport().clone(),
-                            Err(_) => return Ok(vec![Val::I32(-1)]),
+                            Err(_) => {
+                                rets[0] = Val::I32(-1);
+                                return Ok(());
+                            }
                         }
                     };
                     let (mut block_guard, waiter) = match prepare_block_waiter() {
@@ -863,7 +907,8 @@ fn register_kernel_abi(
                         }
                         BlockPrep::Cancelled => {
                             caller.mark_cancelled();
-                            return Ok(vec![Val::I32(-2)]);
+                            rets[0] = Val::I32(-2);
+                            return Ok(());
                         }
                         BlockPrep::NoActiveFiber => (None, None),
                     };
@@ -874,19 +919,23 @@ fn register_kernel_abi(
                             drop(block_guard);
                             let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
                             if caller.consume_fuel(fuel_units).is_err() {
-                                return Ok(vec![Val::I32(-2)]);
+                                rets[0] = Val::I32(-2);
+                                return Ok(());
                             }
                             if caller.write_bytes(buf_ptr, &msg).is_err() {
-                                return Ok(vec![Val::I32(-3)]);
+                                rets[0] = Val::I32(-3);
+                                return Ok(());
                             }
                             if out_len_ptr != 0
                                 && caller
                                     .write_bytes(out_len_ptr, &(msg.len() as u32).to_le_bytes())
                                     .is_err()
                             {
-                                return Ok(vec![Val::I32(-3)]);
+                                rets[0] = Val::I32(-3);
+                                return Ok(());
                             }
-                            return Ok(vec![Val::I32(msg.len() as i32)]);
+                            rets[0] = Val::I32(msg.len() as i32);
+                            return Ok(());
                         }
                         Err(ChannelError::BufferTooSmall(needed)) => {
                             drop(block_guard);
@@ -895,31 +944,40 @@ fn register_kernel_abi(
                                     .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
                                     .is_err()
                             {
-                                return Ok(vec![Val::I32(-3)]);
+                                rets[0] = Val::I32(-3);
+                                return Ok(());
                             }
-                            return Ok(vec![Val::I32(-5)]);
+                            rets[0] = Val::I32(-5);
+                            return Ok(());
                         }
                         Err(ChannelError::Empty) => {
                             let Some(guard) = block_guard.take() else {
-                                return Err(
-                                    "blocking ipc_recv requires an active kernel fiber".to_owned()
-                                );
+                                return Err(HostError::from(
+                                    "blocking ipc_recv requires an active kernel fiber",
+                                ));
                             };
                             let id = guard.dom_id();
                             if !guard.commit_and_yield() {
                                 ch.remove_waiter(id);
-                                return Err(
-                                    "blocking ipc_recv requires an active kernel fiber".to_owned()
-                                );
+                                return Err(HostError::from(
+                                    "blocking ipc_recv requires an active kernel fiber",
+                                ));
                             }
                             if caller.is_cancelled() {
                                 ch.remove_waiter(id);
                                 caller.mark_cancelled();
-                                return Ok(vec![Val::I32(-2)]);
+                                rets[0] = Val::I32(-2);
+                                return Ok(());
                             }
                         }
-                        Err(ChannelError::Closed) => return Ok(vec![Val::I32(-2)]),
-                        Err(_) => return Ok(vec![Val::I32(-3)]),
+                        Err(ChannelError::Closed) => {
+                            rets[0] = Val::I32(-2);
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            rets[0] = Val::I32(-3);
+                            return Ok(());
+                        }
                     }
                 }
             },
@@ -934,7 +992,7 @@ fn register_kernel_abi(
             "ipc_try_recv",
             vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
-            move |caller, args| {
+            move |caller, args, rets| {
                 let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
                 let buf_ptr = args[1].as_i32().unwrap() as u32;
                 let buf_cap = args[2].as_i32().unwrap() as u32;
@@ -944,31 +1002,33 @@ fn register_kernel_abi(
                     let table = caps.lock().unwrap();
                     match table.get(handle, Rights::RECV) {
                         Ok(ep) => ep.transport().clone(),
-                        Err(_) => return Ok(vec![Val::I32(-1)]),
+                        Err(_) => {
+                            rets[0] = Val::I32(-1);
+                            return Ok(());
+                        }
                     }
                 };
 
                 if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
-                    return Ok(vec![Val::I32(-3)]);
+                    rets[0] = Val::I32(-3);
+                    return Ok(());
                 }
                 let ChannelTransport::InProcess(ch) = transport;
-                match ch.try_recv_bounded(buf_cap as usize, None) {
+                let rc = match ch.try_recv_bounded(buf_cap as usize, None) {
                     Ok(msg) => {
                         let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
                         if caller.consume_fuel(fuel_units).is_err() {
-                            return Ok(vec![Val::I32(-2)]);
-                        }
-                        if caller.write_bytes(buf_ptr, &msg).is_err() {
-                            return Ok(vec![Val::I32(-3)]);
-                        }
-                        if out_len_ptr != 0
-                            && caller
-                                .write_bytes(out_len_ptr, &(msg.len() as u32).to_le_bytes())
-                                .is_err()
+                            -2
+                        } else if caller.write_bytes(buf_ptr, &msg).is_err()
+                            || (out_len_ptr != 0
+                                && caller
+                                    .write_bytes(out_len_ptr, &(msg.len() as u32).to_le_bytes())
+                                    .is_err())
                         {
-                            return Ok(vec![Val::I32(-3)]);
+                            -3
+                        } else {
+                            msg.len() as i32
                         }
-                        Ok(vec![Val::I32(msg.len() as i32)])
                     }
                     Err(ChannelError::BufferTooSmall(needed)) => {
                         if out_len_ptr != 0
@@ -976,14 +1036,17 @@ fn register_kernel_abi(
                                 .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
                                 .is_err()
                         {
-                            return Ok(vec![Val::I32(-3)]);
+                            -3
+                        } else {
+                            -5
                         }
-                        Ok(vec![Val::I32(-5)])
                     }
-                    Err(ChannelError::Empty) => Ok(vec![Val::I32(-4)]),
-                    Err(ChannelError::Closed) => Ok(vec![Val::I32(-2)]),
-                    Err(_) => Ok(vec![Val::I32(-3)]),
-                }
+                    Err(ChannelError::Empty) => -4,
+                    Err(ChannelError::Closed) => -2,
+                    Err(_) => -3,
+                };
+                rets[0] = Val::I32(rc);
+                Ok(())
             },
         );
     }

@@ -2287,7 +2287,10 @@ mod tests {
             "double",
             vec![ValType::I32],
             vec![ValType::I32],
-            |_caller, args| Ok(vec![Val::I32(args[0].as_i32().unwrap() * 2)]),
+            |_caller, args, rets| {
+                rets[0] = Val::I32(args[0].as_i32().unwrap() * 2);
+                Ok(())
+            },
         );
         let cfg = InstanceConfig {
             fuel_budget: 200,
