@@ -28,7 +28,8 @@ pub(crate) mod uring;
 pub(crate) mod x64;
 
 pub use binary::{
-    DecodeConfig, DecodeError, ExportKind, Limits, MemType, RefType, TableType, ValType,
+    DecodeConfig, DecodeError, ExportKind, GlobalType, Limits, MemType, RefType, TableDef,
+    TableType, ValType,
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};

@@ -243,6 +243,19 @@ pub struct TableType {
     pub limits: Limits,
 }
 
+/// Locally defined table (type + optional Core 3.0 initializer expression).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableDef {
+    pub ty: TableType,
+    pub init: Option<Vec<Instr>>,
+}
+
+impl From<TableType> for TableDef {
+    fn from(ty: TableType) -> Self {
+        Self { ty, init: None }
+    }
+}
+
 /// Global variable type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlobalType {
@@ -355,7 +368,7 @@ pub struct Module {
     pub imports: Vec<Import>,
     /// Type indices of locally defined functions (aligned with `codes`).
     pub functions: Vec<u32>,
-    pub tables: Vec<TableType>,
+    pub tables: Vec<TableDef>,
     pub memories: Vec<MemType>,
     pub globals: Vec<GlobalDef>,
     pub exports: Vec<Export>,
@@ -908,16 +921,30 @@ impl<'a> Reader<'a> {
     }
 
     fn read_table_type(&mut self) -> Result<TableType, DecodeError> {
-        // Core 3.0 allows `0x40 0x00` prefix for table with default init expr.
-        let peek = *self.bytes.get(self.pos).ok_or(DecodeError::UnexpectedEof)?;
-        if peek == 0x40 {
-            return Err(DecodeError::UnsupportedFeature(
-                "table initializer expression",
-            ));
-        }
         let elem_type = self.read_ref_type()?;
         let limits = self.read_limits()?;
         Ok(TableType { elem_type, limits })
+    }
+
+    fn read_table_def(&mut self) -> Result<TableDef, DecodeError> {
+        // Core 3.0 allows `0x40 0x00 <tabletype> <expr>` for tables with an explicit initializer.
+        let peek = *self.bytes.get(self.pos).ok_or(DecodeError::UnexpectedEof)?;
+        if peek == 0x40 {
+            self.pos += 1;
+            let reserved = self.read_u8()?;
+            if reserved != 0x00 {
+                return Err(DecodeError::InvalidReservedByte(reserved));
+            }
+            let ty = self.read_table_type()?;
+            let init = self.read_expr()?;
+            Ok(TableDef {
+                ty,
+                init: Some(init),
+            })
+        } else {
+            let ty = self.read_table_type()?;
+            Ok(TableDef { ty, init: None })
+        }
     }
 
     fn read_mem_type(&mut self) -> Result<MemType, DecodeError> {
@@ -1391,7 +1418,7 @@ pub fn decode_module_with_config(
             3 => module.functions = sr.read_vec(Reader::read_u32)?,
             4 => {
                 module.tables =
-                    sr.read_vec_bounded(config.max_tables, "tables", Reader::read_table_type)?;
+                    sr.read_vec_bounded(config.max_tables, "tables", Reader::read_table_def)?;
             }
             5 => {
                 module.memories =
@@ -2031,5 +2058,37 @@ mod tests {
             decode_module_with_config(wasm, tiny_mod),
             Err(DecodeError::LimitExceeded("module size"))
         );
+    }
+
+    #[test]
+    fn decode_table_initializer_expression() {
+        // Core 3.0 table with `0x40 0x00` init expr: `(table 4 funcref (ref.func 0))`.
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type () -> ()
+            0x03, 0x02, 0x01, 0x00, // func 0
+            // table section: 1 table, 0x40 0x00, funcref (0x70), limits(0x00, min=4), ref.func 0 (0xd2 0x00), end (0x0b)
+            0x04, 0x09, 0x01, 0x40, 0x00, 0x70, 0x00, 0x04, 0xd2, 0x00, 0x0b, 0x0a, 0x04, 0x01,
+            0x02, 0x00, 0x0b, // code: empty func 0
+        ];
+        let m = decode_module(wasm).expect("valid Core 3.0 table init");
+        assert_eq!(m.tables.len(), 1);
+        assert_eq!(
+            m.tables[0],
+            TableDef {
+                ty: TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits { min: 4, max: None },
+                },
+                init: Some(vec![Instr::RefFunc(0), Instr::End]),
+            }
+        );
+
+        // Non-zero reserved byte after 0x40 must fail cleanly.
+        let bad: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x04, 0x09, 0x01, 0x40, 0x01, 0x70, 0x00, 0x04, 0xd0, 0x70, 0x0b,
+        ];
+        assert_eq!(decode_module(bad), Err(DecodeError::InvalidReservedByte(1)));
     }
 }

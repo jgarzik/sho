@@ -336,9 +336,9 @@ pub fn validate_module_with_config(
         check_type_idx(&module, ty_idx)?;
         func_types.push(ty_idx);
     }
-    for &tt in &module.tables {
-        check_limits(tt.limits)?;
-        tables.push(tt);
+    for td in &module.tables {
+        check_limits(td.ty.limits)?;
+        tables.push(td.ty);
     }
     for &mt in &module.memories {
         check_mem_limits(mt.limits)?;
@@ -381,6 +381,28 @@ pub fn validate_module_with_config(
             if let Instr::RefFunc(idx) = *instr {
                 declared_funcs.insert(idx);
             }
+        }
+    }
+    for td in &module.tables {
+        if let Some(init) = &td.init {
+            for instr in init {
+                if let Instr::RefFunc(idx) = *instr {
+                    declared_funcs.insert(idx);
+                }
+            }
+        }
+    }
+
+    // Validate local table initializer expressions (Core 3.0: only imported
+    // immutable globals are in scope when tables are validated).
+    for td in &module.tables {
+        if let Some(init) = &td.init {
+            validate_const_expr(
+                init,
+                ValType::from_ref_type(td.ty.elem_type),
+                &globals[..num_imported_globals],
+                func_types.len(),
+            )?;
         }
     }
 
@@ -1899,14 +1921,20 @@ mod tests {
                 Instr::End,
             ],
         );
-        m.tables.push(TableType {
-            elem_type: RefType::FuncRef,
-            limits: Limits { min: 1, max: None },
-        });
-        m.tables.push(TableType {
-            elem_type: RefType::ExternRef,
-            limits: Limits { min: 1, max: None },
-        });
+        m.tables.push(
+            TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits { min: 1, max: None },
+            }
+            .into(),
+        );
+        m.tables.push(
+            TableType {
+                elem_type: RefType::ExternRef,
+                limits: Limits { min: 1, max: None },
+            }
+            .into(),
+        );
         assert_eq!(
             validate_module(m),
             Err(ValidateError::TableTypeMismatch {

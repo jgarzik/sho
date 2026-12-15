@@ -746,8 +746,19 @@ impl Instance {
                     globals.push(val);
                 }
 
-                // 4. Allocate tables initialized to NULL_REF within aggregate element budget.
-                let (mut tables, total_table_elements) = alloc_tables(&module.tables, config)?;
+                // 4. Allocate tables (using explicit Core 3.0 table init exprs or NULL_REF).
+                let table_inits: Vec<(TableType, RawVal)> = module
+                    .tables
+                    .iter()
+                    .map(|td| {
+                        let init = match &td.init {
+                            Some(expr) => eval_const_expr(expr, &globals),
+                            None => RawVal::NULL_REF,
+                        };
+                        (td.ty, init)
+                    })
+                    .collect();
+                let (mut tables, total_table_elements) = alloc_tables(&table_inits, config)?;
 
                 // 5. Prepare element segments and apply active ones.
                 let mut elem_segments = Vec::with_capacity(module.elements.len());
@@ -846,8 +857,10 @@ impl Instance {
                 // 3. Copy compile-time constant-folded globals (zero const-expr eval!).
                 let globals: Vec<RawVal> = s.globals.iter().map(|g| g.init).collect();
 
-                // 4. Allocate tables.
-                let (mut tables, total_table_elements) = alloc_tables(s.tables, config)?;
+                // 4. Allocate tables with pre-folded initializers.
+                let table_inits: Vec<(TableType, RawVal)> =
+                    s.tables.iter().map(|t| (t.ty, t.init)).collect();
+                let (mut tables, total_table_elements) = alloc_tables(&table_inits, config)?;
 
                 // 5. Apply pre-folded active element segments and borrow passive ones from `.rodata`.
                 for seg in s.active_elems {
@@ -1236,12 +1249,12 @@ fn alloc_memories(
 }
 
 fn alloc_tables(
-    table_types: &[TableType],
+    tables_spec: &[(TableType, RawVal)],
     config: InstanceConfig,
 ) -> Result<(Vec<Table>, u32), LinkError> {
-    let mut tables = Vec::with_capacity(table_types.len());
+    let mut tables = Vec::with_capacity(tables_spec.len());
     let mut total_table_elements: u32 = 0;
-    for tt in table_types {
+    for &(tt, init_val) in tables_spec {
         let new_total = total_table_elements
             .checked_add(tt.limits.min)
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
@@ -1253,7 +1266,7 @@ fn alloc_tables(
         elems
             .try_reserve_exact(len)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-        elems.resize(len, RawVal::NULL_REF);
+        elems.resize(len, init_val);
         total_table_elements = new_total;
         tables.push(Table {
             max: tt.limits.max,
@@ -2365,10 +2378,13 @@ mod tests {
                 desc: ImportDesc::Func(ty),
             });
         }
-        m.tables.push(TableType {
-            elem_type: RefType::FuncRef,
-            limits: Limits { min: 1, max: None },
-        });
+        m.tables.push(
+            TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits { min: 1, max: None },
+            }
+            .into(),
+        );
         m.functions.extend([3, 4, 5, 6, 0, 1, 2, 0]);
         m.exports.extend([
             Export {
@@ -2638,13 +2654,16 @@ mod tests {
 
         // 2. Huge table min = u32::MAX returns LimitExceeded without aborting.
         let mut huge_tab = Module::default();
-        huge_tab.tables.push(TableType {
-            elem_type: RefType::FuncRef,
-            limits: Limits {
-                min: u32::MAX,
-                max: None,
-            },
-        });
+        huge_tab.tables.push(
+            TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits {
+                    min: u32::MAX,
+                    max: None,
+                },
+            }
+            .into(),
+        );
         let huge_compiled = compile(huge_tab);
         assert!(matches!(
             Instance::instantiate(huge_compiled, &Imports::new(), InstanceConfig::default()),
@@ -2669,14 +2688,20 @@ mod tests {
             params: vec![ValType::I32],
             results: vec![ValType::ExternRef],
         }); // 3: get0(idx) -> val
-        tm.tables.push(TableType {
-            elem_type: RefType::ExternRef,
-            limits: Limits { min: 4, max: None },
-        });
-        tm.tables.push(TableType {
-            elem_type: RefType::ExternRef,
-            limits: Limits { min: 4, max: None },
-        });
+        tm.tables.push(
+            TableType {
+                elem_type: RefType::ExternRef,
+                limits: Limits { min: 4, max: None },
+            }
+            .into(),
+        );
+        tm.tables.push(
+            TableType {
+                elem_type: RefType::ExternRef,
+                limits: Limits { min: 4, max: None },
+            }
+            .into(),
+        );
         tm.functions.extend([0, 1, 2, 3]);
         tm.exports.extend([
             Export {
@@ -3195,5 +3220,83 @@ mod tests {
             .call("copy", &[Val::I32(10), Val::I32(50), Val::I32(300)])
             .unwrap();
         assert_eq!(&oinst.memory(0).unwrap()[10..310], expected_src.as_slice());
+    }
+
+    #[test]
+    fn table_initializer_expression_fills_and_calls_indirect() {
+        // Module: func 0 returns 77; table 0 has 5 slots initialized with `(ref.func 0)`;
+        // export `call_slot(idx)` runs `call_indirect (type 0) idx`.
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        }); // 0: () -> i32
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        }); // 1: (i32) -> i32
+        m.functions.extend([0, 1]);
+        m.tables.push(crate::binary::TableDef {
+            ty: TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits {
+                    min: 5,
+                    max: Some(8),
+                },
+            },
+            init: Some(vec![Instr::RefFunc(0), Instr::End]),
+        });
+        m.exports.push(Export {
+            name: "call_slot".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::I32Const(77), Instr::End],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::CallIndirect {
+                    type_idx: 0,
+                    table_idx: 0,
+                },
+                Instr::End,
+            ],
+        });
+
+        let compiled = compile(m);
+        let mut inst =
+            Instance::instantiate(compiled, &Imports::new(), InstanceConfig::default()).unwrap();
+        for slot in 0..5 {
+            assert_eq!(
+                inst.call("call_slot", &[Val::I32(slot)]),
+                Ok(vec![Val::I32(77)])
+            );
+        }
+        assert_eq!(
+            inst.call("call_slot", &[Val::I32(5)]),
+            Err(LinkError::Trap(Trap::UndefinedElement))
+        );
+
+        // Local (non-imported) global in a table init expression must fail validation.
+        let mut bad = Module::default();
+        bad.globals.push(crate::binary::GlobalDef {
+            ty: crate::binary::GlobalType {
+                val_type: ValType::FuncRef,
+                mutable: false,
+            },
+            init: vec![Instr::RefNull(RefType::FuncRef), Instr::End],
+        });
+        bad.tables.push(crate::binary::TableDef {
+            ty: TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits { min: 1, max: None },
+            },
+            init: Some(vec![Instr::GlobalGet(0), Instr::End]),
+        });
+        assert!(crate::validate::validate_module(bad).is_err());
     }
 }

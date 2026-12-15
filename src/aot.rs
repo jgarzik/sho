@@ -33,7 +33,7 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 2); // format version
+    h = fnv_mix(h, 3); // format version
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
@@ -163,6 +163,14 @@ pub struct StaticGlobal {
     pub init: RawVal,
 }
 
+/// Static `.rodata` representation of a WebAssembly table with its
+/// compile-time constant-folded element initializer value.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticTable {
+    pub ty: TableType,
+    pub init: RawVal,
+}
+
 /// Static `.rodata` representation of an active element segment with its
 /// compile-time constant-folded table offset and values.
 #[derive(Clone, Copy, Debug)]
@@ -204,7 +212,7 @@ pub struct StaticModuleData {
     /// Strictly sorted by `name` at compile time for zero-alloc binary search.
     pub exports: &'static [StaticExport],
     pub memories: &'static [MemType],
-    pub tables: &'static [TableType],
+    pub tables: &'static [StaticTable],
     pub globals: &'static [StaticGlobal],
     pub active_elems: &'static [StaticActiveElem],
     pub passive_elems: &'static [Option<&'static [RawVal]>],
@@ -335,6 +343,16 @@ pub fn emit_builtin_from_bytes_with_config(
         let init = eval_const_expr(&g.init, &folded_globals);
         folded_globals.push(init);
     }
+
+    // Constant-fold table initializers (Core 3.0 `0x40 0x00` table init exprs).
+    let folded_tables: Vec<RawVal> = module
+        .tables
+        .iter()
+        .map(|td| match &td.init {
+            Some(expr) => eval_const_expr(expr, &[]),
+            None => RawVal::NULL_REF,
+        })
+        .collect();
 
     // Sort exports by name at compile time for zero-alloc binary search in `.rodata`.
     let mut sorted_exports: Vec<(&str, ExportKind, u32)> = module
@@ -553,14 +571,15 @@ pub fn emit_builtin_from_bytes_with_config(
     }
     writeln!(src, "];").unwrap();
 
-    writeln!(src, "static TABLES: &[::sho::binary::TableType] = &[").unwrap();
-    for tt in &module.tables {
+    writeln!(src, "static TABLES: &[::sho::aot::StaticTable] = &[").unwrap();
+    for (td, init) in module.tables.iter().zip(folded_tables.iter()) {
         writeln!(
             src,
-            "    ::sho::binary::TableType {{ elem_type: {}, limits: ::sho::binary::Limits {{ min: {}, max: {:?} }} }},",
-            fmt_ref_type(tt.elem_type),
-            tt.limits.min,
-            tt.limits.max
+            "    ::sho::aot::StaticTable {{ ty: ::sho::binary::TableType {{ elem_type: {}, limits: ::sho::binary::Limits {{ min: {}, max: {:?} }} }}, init: ::sho::RawVal({:#x}u64) }},",
+            fmt_ref_type(td.ty.elem_type),
+            td.ty.limits.min,
+            td.ty.limits.max,
+            init.as_u64()
         )
         .unwrap();
     }

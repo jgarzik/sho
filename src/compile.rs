@@ -2196,13 +2196,16 @@ mod tests {
             params: vec![ValType::I32],
             results: vec![ValType::I32, ValType::I32],
         });
-        m.tables.push(TableType {
-            elem_type: RefType::FuncRef,
-            limits: Limits {
-                min: 2,
-                max: Some(4),
-            },
-        });
+        m.tables.push(
+            TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits {
+                    min: 2,
+                    max: Some(4),
+                },
+            }
+            .into(),
+        );
         m.elements.push(ElemSegment {
             elem_type: RefType::FuncRef,
             mode: ElemMode::Active {
@@ -2476,13 +2479,16 @@ mod tests {
             params: vec![],
             results: vec![ValType::I32],
         });
-        m.tables.push(TableType {
-            elem_type: RefType::FuncRef,
-            limits: Limits {
-                min: 1,
-                max: Some(4),
-            },
-        });
+        m.tables.push(
+            TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits {
+                    min: 1,
+                    max: Some(4),
+                },
+            }
+            .into(),
+        );
         m.functions.extend([0, 0, 1]);
         for (i, name) in ["trunc_s", "trunc_sat_s", "table_ops"]
             .into_iter()
