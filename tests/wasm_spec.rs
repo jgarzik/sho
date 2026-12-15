@@ -1,30 +1,45 @@
-//! Official WebAssembly Core specification `.wast` compliance test suite.
+//! Official WebAssembly Core 3.0 specification `.wast` compliance test suite.
 //!
-//! Executes the pinned upstream WebAssembly Core 2.0 + Tail-Call + Multi-Memory
-//! `.wast` corpus under `tests/spec/` directly on `sho`'s decoder, validator,
-//! x86-64-v3 JIT, and runtime.
+//! Executes the upstream WebAssembly Core 3.0 `.wast` corpus (`WebAssembly/spec`
+//! `main`: `test/core`, `test/core/bulk-memory`, `test/core/multi-memory`)
+//! directly on `sho`'s decoder, validator, x86-64-v3 JIT, and runtime.
+//!
+//! Explicitly deferred Core 3.0 proposals (WasmGC / typed references, v128 SIMD,
+//! Memory64, Exception Handling) fail fast with `DecodeError::UnsupportedFeature`
+//! and are counted separately as skipped until implemented.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use sho::{
-    CompileConfig, DecodeConfig, Engine, Imports, Instance, InstanceConfig, LinkError, Trap, Val,
-    ValType,
+    CompileConfig, CompileError, DecodeConfig, DecodeError, Engine, Imports, Instance,
+    InstanceConfig, LinkError, Trap, Val, ValType,
 };
 use wast::core::{AbstractHeapType, HeapType, NanPattern, WastArgCore, WastRetCore};
 use wast::lexer::Lexer;
 use wast::parser::{self, ParseBuffer};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet};
 
-/// Files that test cross-module non-function imports (imported memories, tables,
-/// or globals) which `sho`'s shared-nothing single-instance sandbox explicitly
-/// does not support (`LinkError::UnsupportedImportKind`), or purely WAT lexer
-/// grammar rules tested by `wast` itself rather than binary execution.
+/// Files that exclusively test deferred Core 3.0 proposals (WasmGC / typed
+/// function references), cross-module non-function imports (imported memories,
+/// tables, or globals), or pure WAT text-lexer grammar rules.
 const SKIP_WHOLE_FILES: &[&str] = &[
+    // Deferred Core 3.0 WasmGC / typed-function-reference proposal files.
+    "br_on_non_null.wast",
+    "br_on_null.wast",
+    "call_ref.wast",
+    "local_init.wast",
+    "ref.wast",
+    "ref_as_non_null.wast",
+    "return_call_ref.wast",
+    "type-canon.wast",
+    "type-equivalence.wast",
+    "type-rec.wast",
     // Tests importing memories/tables/globals across modules (`UnsupportedImportKind`).
     "imports.wast",
     "linking.wast",
+    "instance.wast",
     "multi-memory/imports0.wast",
     "multi-memory/imports1.wast",
     "multi-memory/imports2.wast",
@@ -35,7 +50,8 @@ const SKIP_WHOLE_FILES: &[&str] = &[
     "multi-memory/linking2.wast",
     "multi-memory/linking3.wast",
     "multi-memory/memory_size_import.wast",
-    // Pure WAT text-format syntax tests (comments/tokens/obsolete WAT keywords/inline text).
+    // Pure WAT text-format syntax tests (comments/tokens/annotations/obsolete WAT keywords).
+    "annotations.wast",
     "comments.wast",
     "id.wast",
     "inline-module.wast",
@@ -46,6 +62,13 @@ const SKIP_WHOLE_FILES: &[&str] = &[
     "utf8-import-module.wast",
     "utf8-invalid-encoding.wast",
 ];
+
+fn is_deferred_core3_feature(err: &CompileError) -> bool {
+    matches!(
+        err,
+        CompileError::Decode(DecodeError::UnsupportedFeature(_))
+    )
+}
 
 fn make_spectest_imports() -> Imports {
     let mut imports = Imports::new();
@@ -113,10 +136,10 @@ fn convert_arg(arg: &WastArg<'_>) -> Result<Val, String> {
                 ty: AbstractHeapType::Extern,
                 ..
             } => Ok(Val::ExternRef(None)),
-            other => Err(format!("unsupported ref.null heap type: {other:?}")),
+            other => Err(format!("deferred_feature: ref.null {other:?}")),
         },
         WastArgCore::RefExtern(id) => Ok(Val::ExternRef(Some(u64::from(*id) + 1))),
-        other => Err(format!("unsupported arg: {other:?}")),
+        other => Err(format!("deferred_feature: arg {other:?}")),
     }
 }
 
@@ -215,6 +238,13 @@ enum ActiveTarget {
     Skipped,
 }
 
+enum ExecResult {
+    Ok(Vec<Val>),
+    DeferredFeature,
+    UnsupportedImport,
+    Err(LinkError),
+}
+
 struct SpecRunner {
     engine: Engine,
     imports: Imports,
@@ -222,11 +252,9 @@ struct SpecRunner {
     active: ActiveTarget,
     named: HashMap<String, Box<Instance>>,
     skipped_named: HashSet<String>,
-    /// Maps registered export module name -> instance `$id` so if a later module
-    /// fails instantiation due to importing a shared table/memory from it, we know
-    /// assertions expecting cross-module mutation on that instance are skipped.
     registered: HashMap<String, String>,
     tainted_named: HashSet<String>,
+    skipped_deferred_features: usize,
     skipped_unsupported_imports: usize,
     passed: usize,
     failures: Vec<String>,
@@ -243,6 +271,7 @@ impl SpecRunner {
             skipped_named: HashSet::new(),
             registered: HashMap::new(),
             tainted_named: HashSet::new(),
+            skipped_deferred_features: 0,
             skipped_unsupported_imports: 0,
             passed: 0,
             failures: Vec::new(),
@@ -290,36 +319,62 @@ impl SpecRunner {
         }
     }
 
-    fn run_invoke(&mut self, inv: &WastInvoke<'_>) -> Result<Vec<Val>, LinkError> {
+    fn run_invoke(&mut self, inv: &WastInvoke<'_>) -> ExecResult {
         let mut args = Vec::with_capacity(inv.args.len());
         for a in &inv.args {
-            args.push(convert_arg(a).map_err(|e| LinkError::Trap(Trap::HostError(e)))?);
+            match convert_arg(a) {
+                Ok(v) => args.push(v),
+                Err(e) if e.starts_with("deferred_feature:") => return ExecResult::DeferredFeature,
+                Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
+            }
         }
-        let inst = self
-            .get_instance(inv.module)
-            .map_err(|e| LinkError::Trap(Trap::HostError(e)))?;
-        inst.call(inv.name, &args)
+        let inst = match self.get_instance(inv.module) {
+            Ok(i) => i,
+            Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
+        };
+        match inst.call(inv.name, &args) {
+            Ok(vals) => ExecResult::Ok(vals),
+            Err(e) => ExecResult::Err(e),
+        }
     }
 
-    fn run_execute(&mut self, exec: &mut WastExecute<'_>) -> Result<Vec<Val>, LinkError> {
+    fn run_execute(&mut self, exec: &mut WastExecute<'_>) -> ExecResult {
         match exec {
             WastExecute::Invoke(inv) => self.run_invoke(inv),
             WastExecute::Get { module, global, .. } => {
-                let inst = self
-                    .get_instance(*module)
-                    .map_err(|e| LinkError::Trap(Trap::HostError(e)))?;
-                inst.get_global(global).map(|v| vec![v])
+                let inst = match self.get_instance(*module) {
+                    Ok(i) => i,
+                    Err(e) => return ExecResult::Err(LinkError::Trap(Trap::HostError(e))),
+                };
+                match inst.get_global(global) {
+                    Ok(v) => ExecResult::Ok(vec![v]),
+                    Err(e) => ExecResult::Err(e),
+                }
             }
             WastExecute::Wat(wat) => {
-                let bytes = wat
-                    .encode()
-                    .map_err(|e| LinkError::Trap(Trap::HostError(format!("wat encode: {e}"))))?;
-                let compiled = self
-                    .engine
-                    .compile(&bytes)
-                    .map_err(|e| LinkError::Trap(Trap::HostError(format!("compile: {e}"))))?;
-                let _inst = Instance::instantiate(compiled, &self.imports, spec_instance_config())?;
-                Ok(vec![])
+                let bytes = match wat.encode() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return ExecResult::Err(LinkError::Trap(Trap::HostError(format!(
+                            "wat encode: {e}"
+                        ))));
+                    }
+                };
+                let compiled = match self.engine.compile(&bytes) {
+                    Ok(m) => m,
+                    Err(e) if is_deferred_core3_feature(&e) => return ExecResult::DeferredFeature,
+                    Err(e) => {
+                        return ExecResult::Err(LinkError::Trap(Trap::HostError(format!(
+                            "compile: {e}"
+                        ))));
+                    }
+                };
+                match Instance::instantiate(compiled, &self.imports, spec_instance_config()) {
+                    Ok(_) => ExecResult::Ok(vec![]),
+                    Err(LinkError::UnsupportedImportKind { .. })
+                    | Err(LinkError::MissingImport { .. }) => ExecResult::UnsupportedImport,
+                    Err(e) => ExecResult::Err(e),
+                }
             }
         }
     }
@@ -369,6 +424,14 @@ impl SpecRunner {
                     };
                     let compiled = match self.engine.compile(&bytes) {
                         Ok(m) => m,
+                        Err(e) if is_deferred_core3_feature(&e) => {
+                            self.active = ActiveTarget::Skipped;
+                            if let Some(name) = id_name {
+                                self.skipped_named.insert(name);
+                            }
+                            self.skipped_deferred_features += 1;
+                            continue;
+                        }
                         Err(e) => {
                             self.failures
                                 .push(format!("{rel_name}:{line}: module compile failed: {e}"));
@@ -394,9 +457,6 @@ impl SpecRunner {
                         }
                         Err(LinkError::UnsupportedImportKind { module, .. })
                         | Err(LinkError::MissingImport { module, .. }) => {
-                            // If this skipped module imported a shared table/memory from a
-                            // previously registered named instance, mark that instance tainted
-                            // because active elem/data segments from this module were not applied.
                             if let Some(target_id) = self.registered.get(&module) {
                                 self.tainted_named.insert(target_id.clone());
                             }
@@ -430,13 +490,14 @@ impl SpecRunner {
                         self.skipped_unsupported_imports += 1;
                         continue;
                     }
-                    if let Err(e) = self.run_invoke(&inv) {
-                        self.failures.push(format!(
+                    match self.run_invoke(&inv) {
+                        ExecResult::Ok(_) => self.passed += 1,
+                        ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
+                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
+                        ExecResult::Err(e) => self.failures.push(format!(
                             "{rel_name}:{line}: invoke `{}` failed: {e}",
                             inv.name
-                        ));
-                    } else {
-                        self.passed += 1;
+                        )),
                     }
                 }
                 WastDirective::AssertReturn {
@@ -447,7 +508,7 @@ impl SpecRunner {
                         continue;
                     }
                     match self.run_execute(&mut exec) {
-                        Ok(actual) => {
+                        ExecResult::Ok(actual) => {
                             let ok = actual.len() == results.len()
                                 && actual
                                     .iter()
@@ -461,11 +522,9 @@ impl SpecRunner {
                                 ));
                             }
                         }
-                        Err(LinkError::UnsupportedImportKind { .. })
-                        | Err(LinkError::MissingImport { .. }) => {
-                            self.skipped_unsupported_imports += 1;
-                        }
-                        Err(e) => {
+                        ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
+                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
+                        ExecResult::Err(e) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_return trapped/failed: {e}"
                             ));
@@ -480,17 +539,15 @@ impl SpecRunner {
                         continue;
                     }
                     match self.run_execute(&mut exec) {
-                        Err(LinkError::Trap(_)) => self.passed += 1,
-                        Err(LinkError::UnsupportedImportKind { .. })
-                        | Err(LinkError::MissingImport { .. }) => {
-                            self.skipped_unsupported_imports += 1;
-                        }
-                        Err(other) => {
+                        ExecResult::Err(LinkError::Trap(_)) => self.passed += 1,
+                        ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
+                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
+                        ExecResult::Err(other) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_trap ({message:?}) got non-trap error: {other}"
                             ));
                         }
-                        Ok(vals) => {
+                        ExecResult::Ok(vals) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_trap ({message:?}) unexpectedly succeeded with {vals:?}"
                             ));
@@ -503,13 +560,17 @@ impl SpecRunner {
                         continue;
                     }
                     match self.run_invoke(&call) {
-                        Err(LinkError::Trap(Trap::CallStackExhausted)) => self.passed += 1,
-                        Err(other) => {
+                        ExecResult::Err(LinkError::Trap(Trap::CallStackExhausted)) => {
+                            self.passed += 1;
+                        }
+                        ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
+                        ExecResult::UnsupportedImport => self.skipped_unsupported_imports += 1,
+                        ExecResult::Err(other) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_exhaustion ({message:?}) got {other}"
                             ));
                         }
-                        Ok(vals) => {
+                        ExecResult::Ok(vals) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_exhaustion ({message:?}) succeeded with {vals:?}"
                             ));
@@ -521,12 +582,6 @@ impl SpecRunner {
                     message,
                     ..
                 } => {
-                    // Core 2.0 `memory.wast` asserts multiple memories are invalid,
-                    // whereas `sho` implements Core 3.0 multi-memory.
-                    if rel_name == "memory.wast" && message == "multiple memories" {
-                        self.passed += 1;
-                        continue;
-                    }
                     let bytes = match module.encode() {
                         Ok(b) => b,
                         Err(_) => {
@@ -549,16 +604,6 @@ impl SpecRunner {
                     ..
                 } => {
                     if matches!(module, QuoteWat::QuoteModule(_, _)) {
-                        self.passed += 1;
-                        continue;
-                    }
-                    // Core 2.0 `binary.wast` rejects multi-byte LEB128 zero `memidx` on
-                    // `memory.size`/`memory.grow` (lines 145..=219 and 242..=312); Core 3.0
-                    // multi-memory legitimately encodes `memidx` as a `u32` LEB128.
-                    if rel_name == "binary.wast"
-                        && message == "zero byte expected"
-                        && matches!(line, 145..=219 | 242..=312)
-                    {
                         self.passed += 1;
                         continue;
                     }
@@ -607,12 +652,18 @@ impl SpecRunner {
                                 }
                             }
                         }
+                        Err(e) if is_deferred_core3_feature(&e) => {
+                            self.skipped_deferred_features += 1;
+                        }
                         Err(e) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_unlinkable failed to compile: {e}"
                             ));
                         }
                     }
+                }
+                WastDirective::ModuleDefinition(_) | WastDirective::ModuleInstance { .. } => {
+                    self.skipped_unsupported_imports += 1;
                 }
                 other => {
                     self.failures
@@ -640,7 +691,7 @@ fn collect_wast_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
 }
 
 #[test]
-fn official_wasm_core_spec_suite() {
+fn official_wasm_core3_spec_suite() {
     let spec_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/spec");
     let mut files = Vec::new();
     collect_wast_files(&spec_dir, &spec_dir, &mut files);
@@ -648,7 +699,8 @@ fn official_wasm_core_spec_suite() {
     assert!(!files.is_empty(), "expected .wast files in tests/spec");
 
     let mut total_passed = 0usize;
-    let mut total_skipped = 0usize;
+    let mut total_deferred = 0usize;
+    let mut total_skipped_imports = 0usize;
     let mut files_run = 0usize;
     let mut all_failures: Vec<String> = Vec::new();
 
@@ -660,12 +712,13 @@ fn official_wasm_core_spec_suite() {
         let mut runner = SpecRunner::new();
         runner.run_file(&rel, &path);
         total_passed += runner.passed;
-        total_skipped += runner.skipped_unsupported_imports;
+        total_deferred += runner.skipped_deferred_features;
+        total_skipped_imports += runner.skipped_unsupported_imports;
         all_failures.extend(runner.failures);
     }
 
     eprintln!(
-        "WebAssembly spec summary: {files_run} files, {total_passed} passed, {total_skipped} skipped (unsupported cross-module/non-func imports), {} failures",
+        "WebAssembly Core 3.0 spec summary: {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {total_skipped_imports} unsupported cross-module/non-func imports, {} failures",
         all_failures.len()
     );
     if !all_failures.is_empty() {

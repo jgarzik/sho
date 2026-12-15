@@ -14,6 +14,8 @@ jobs:
           if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
           cargo tree --workspace --edges normal,build --locked --prefix none > "$RUNNER_TEMP/deps"
           if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
+          cargo tree -p sho --edges normal,build --locked --prefix none > "$RUNNER_TEMP/sho-deps"
+          if grep -Ev '^(sho |libc )' "$RUNNER_TEMP/sho-deps"; then exit 1; fi
       - run: cargo fmt --all --check
       - run: cargo fmt --manifest-path wasm/js/Cargo.toml --check
       - run: cargo clippy --workspace --release --locked --all-targets -- -D warnings

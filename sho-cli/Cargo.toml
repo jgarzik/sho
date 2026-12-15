@@ -12,6 +12,7 @@ name = "sho"
 path = "src/main.rs"
 
 [dependencies]
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 sho = { path = ".." }
 
 [build-dependencies]

@@ -154,6 +154,9 @@ const HOST_TIMER_TAG_BASE: u64 = 1u64 << 62;
 // Domain metadata & handle
 // ---------------------------------------------------------------------------
 
+/// Optional live streaming callback for accepted `OP_LOG` messages.
+pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Final outcome of a completed or trapped domain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DomainOutcome {
@@ -177,6 +180,10 @@ pub struct DomainSpec {
     pub max_log_total_bytes: usize,
     /// Maximum number of retained `OP_LOG` entries (default: 4,096).
     pub max_log_entries: usize,
+    /// Optional live streaming callback invoked for every accepted `OP_LOG`
+    /// message (still subject to log byte/entry quotas). When `Some`, messages
+    /// are streamed immediately instead of buffered into [`DomainOutcome::logs`].
+    pub log_sink: Option<LogSink>,
 }
 
 impl DomainSpec {
@@ -192,26 +199,36 @@ impl DomainSpec {
             max_log_message_bytes: DEFAULT_MAX_LOG_MESSAGE_BYTES,
             max_log_total_bytes: DEFAULT_MAX_LOG_TOTAL_BYTES,
             max_log_entries: DEFAULT_MAX_LOG_ENTRIES,
+            log_sink: None,
         }
     }
 }
 
 struct LogBuffer {
     entries: Vec<String>,
+    entry_count: usize,
     total_bytes: usize,
     max_message_bytes: usize,
     max_total_bytes: usize,
     max_entries: usize,
+    sink: Option<LogSink>,
 }
 
 impl LogBuffer {
-    fn new(max_message_bytes: usize, max_total_bytes: usize, max_entries: usize) -> Self {
+    fn new(
+        max_message_bytes: usize,
+        max_total_bytes: usize,
+        max_entries: usize,
+        sink: Option<LogSink>,
+    ) -> Self {
         Self {
             entries: Vec::new(),
+            entry_count: 0,
             total_bytes: 0,
             max_message_bytes,
             max_total_bytes,
             max_entries,
+            sink,
         }
     }
 }
@@ -773,6 +790,7 @@ impl Kernel {
             spec.max_log_message_bytes,
             spec.max_log_total_bytes,
             spec.max_log_entries,
+            spec.log_sink,
         )));
         let ring_state = Arc::new(Mutex::new(DomainRingState::default()));
 
@@ -1117,7 +1135,7 @@ fn handle_guest_log(
     let byte_len = sqe.len as usize;
     {
         let buf = logs.lock().unwrap();
-        if buf.entries.len() >= buf.max_entries
+        if buf.entry_count >= buf.max_entries
             || byte_len > buf.max_message_bytes
             || buf
                 .total_bytes
@@ -1150,21 +1168,32 @@ fn handle_guest_log(
             });
         }
     };
-    let mut buf = logs.lock().unwrap();
-    if buf.entries.len() >= buf.max_entries
-        || buf
-            .total_bytes
-            .checked_add(owned.len())
-            .is_none_or(|t| t > buf.max_total_bytes)
-    {
-        return Ok(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_ELIMIT,
-            aux: 0,
-        });
+    let maybe_sink = {
+        let mut buf = logs.lock().unwrap();
+        if buf.entry_count >= buf.max_entries
+            || buf
+                .total_bytes
+                .checked_add(owned.len())
+                .is_none_or(|t| t > buf.max_total_bytes)
+        {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        buf.entry_count += 1;
+        buf.total_bytes += owned.len();
+        if let Some(sink) = &buf.sink {
+            Some((Arc::clone(sink), owned))
+        } else {
+            buf.entries.push(owned);
+            None
+        }
+    };
+    if let Some((sink, msg)) = maybe_sink {
+        sink(&msg);
     }
-    buf.total_bytes += owned.len();
-    buf.entries.push(owned);
     Ok(GuestCqe {
         user_data: sqe.user_data,
         status: RING_OK,
@@ -3868,5 +3897,70 @@ mod tests {
             .unwrap();
         let out = h.join_timeout(Duration::MAX).expect("join_timeout MAX");
         assert_eq!(out.result, Ok(vec![Val::I32(123)]));
+    }
+
+    #[test]
+    fn domain_log_sink_streams_live_and_enforces_quotas() {
+        let kernel = Kernel::new(1);
+        let mut m = Module::default();
+        add_ring_enter_import(&mut m);
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32, ValType::I32],
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        m.functions.push(1);
+        m.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        let mut body = vec![
+            Instr::I32Const(0),
+            Instr::I32Const(b'x' as i32),
+            Instr::I32Const(3),
+            Instr::MemoryFill(0),
+        ];
+        push_sqe_instrs(&mut body, 64, OP_LOG, Instr::I32Const(0), 0, 3, 0, 1);
+        push_sqe_instrs(&mut body, 96, OP_LOG, Instr::I32Const(0), 0, 3, 0, 2);
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(2),
+            Instr::I32Const(256),
+            Instr::I32Const(2),
+            Instr::I32Const(2),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(272),
+            Instr::I32Load(ma(8)),
+            Instr::End,
+        ]);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body,
+        });
+
+        let streamed = Arc::new(Mutex::new(Vec::new()));
+        let streamed_cb = Arc::clone(&streamed);
+        let mut spec = DomainSpec::new(compile(m), "run");
+        spec.caps.set_allow_log(true);
+        spec.max_log_entries = 1;
+        spec.log_sink = Some(Arc::new(move |line: &str| {
+            streamed_cb.lock().unwrap().push(line.to_owned());
+        }));
+        let out = kernel.spawn(spec).unwrap().join();
+        assert_eq!(
+            out.result,
+            Ok(vec![Val::I32(RING_OK), Val::I32(RING_ELIMIT)])
+        );
+        assert!(out.logs.is_empty(), "streamed logs must not double-buffer");
+        assert_eq!(*streamed.lock().unwrap(), vec!["xxx".to_owned()]);
     }
 }
