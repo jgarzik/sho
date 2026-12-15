@@ -8,12 +8,14 @@ use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 
-use crate::binary::{BlockType, FuncType, Instr, MemArg, ValType, decode_module};
+use crate::binary::{
+    BlockType, DecodeConfig, FuncType, Instr, MemArg, ValType, decode_module_with_config,
+};
 use crate::memory::{CodeArena, MemoryError};
 use crate::runtime::{self, MemoryView, NULL_REF, VmCtx};
 use crate::trap::TrapCode;
-use crate::validate::{FuncLayout, ValidatedModule, validate_module};
-use crate::x64::{Asm, Cc, Label, Reg, RoundMode, Xmm};
+use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
+use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
 
 /// SysV argument registers used for the first 6 WASM call parameters.
 const ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
@@ -25,11 +27,37 @@ const MEM0: Reg = Reg::R12;
 /// Pinned remaining slice-fuel register (callee-saved).
 const FUEL: Reg = Reg::R13;
 
+/// Default hard cap on emitted x86-64 machine code per compiled module (64 MiB).
+pub const DEFAULT_MAX_CODE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default hard cap on pending branch/table fixups per compiled module.
+pub const DEFAULT_MAX_FIXUPS: usize = 1_000_000;
+
+/// Resource limits applied across decoding, validation, and x86-64 emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileConfig {
+    pub decode: DecodeConfig,
+    pub max_code_bytes: usize,
+    pub max_fixups: usize,
+}
+
+impl Default for CompileConfig {
+    fn default() -> Self {
+        Self {
+            decode: DecodeConfig::default(),
+            max_code_bytes: DEFAULT_MAX_CODE_BYTES,
+            max_fixups: DEFAULT_MAX_FIXUPS,
+        }
+    }
+}
+
 /// Errors returned while compiling raw WASM bytes into native x86-64-v3 code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompileError {
     Decode(crate::binary::DecodeError),
     Validate(crate::validate::ValidateError),
+    Assemble(AsmError),
+    LimitExceeded(&'static str),
     Memory(MemoryError),
 }
 
@@ -38,6 +66,8 @@ impl std::fmt::Display for CompileError {
         match self {
             Self::Decode(e) => write!(f, "decode error: {e}"),
             Self::Validate(e) => write!(f, "validation error: {e}"),
+            Self::Assemble(e) => write!(f, "assembly error: {e}"),
+            Self::LimitExceeded(what) => write!(f, "compile resource limit exceeded: {what}"),
             Self::Memory(e) => write!(f, "code memory error: {e}"),
         }
     }
@@ -99,15 +129,36 @@ impl CompiledModule {
         &self.func_canon_types
     }
 
-    /// Decodes, validates, and compiles raw WebAssembly binary bytes to x86-64-v3.
+    /// Decodes, validates, and compiles raw WebAssembly binary bytes to x86-64-v3
+    /// using [`CompileConfig::default`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Arc<Self>, CompileError> {
-        let decoded = decode_module(bytes).map_err(CompileError::Decode)?;
-        let validated = validate_module(decoded).map_err(CompileError::Validate)?;
-        Self::compile(validated)
+        Self::from_bytes_with_config(bytes, CompileConfig::default())
     }
 
-    /// Compiles an already-validated module into an immutable W^X [`CodeArena`].
+    /// Decodes, validates, and compiles raw WebAssembly binary bytes under `config`.
+    pub fn from_bytes_with_config(
+        bytes: &[u8],
+        config: CompileConfig,
+    ) -> Result<Arc<Self>, CompileError> {
+        let decoded =
+            decode_module_with_config(bytes, config.decode).map_err(CompileError::Decode)?;
+        let validated =
+            validate_module_with_config(decoded, config.decode).map_err(CompileError::Validate)?;
+        Self::compile_with_config(validated, config)
+    }
+
+    /// Compiles an already-validated module into an immutable W^X [`CodeArena`]
+    /// using [`CompileConfig::default`].
     pub fn compile(validated: ValidatedModule) -> Result<Arc<Self>, CompileError> {
+        Self::compile_with_config(validated, CompileConfig::default())
+    }
+
+    /// Compiles an already-validated module into an immutable W^X [`CodeArena`]
+    /// while enforcing `config` code-size and fixup budgets.
+    pub fn compile_with_config(
+        validated: ValidatedModule,
+        config: CompileConfig,
+    ) -> Result<Arc<Self>, CompileError> {
         let mut canon_map: HashMap<&FuncType, u32> = HashMap::new();
         let mut type_canon_ids = Vec::with_capacity(validated.module().types.len());
         for ft in &validated.module().types {
@@ -122,7 +173,11 @@ impl CompiledModule {
             .collect();
 
         let total_funcs = validated.func_types().len();
-        let mut asm = Asm::with_capacity(total_funcs * 128 + 256);
+        let init_cap = total_funcs
+            .saturating_mul(128)
+            .saturating_add(256)
+            .min(config.max_code_bytes.max(256));
+        let mut asm = Asm::with_capacity(init_cap);
         let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
 
         // 1. Emit host-import dispatch stubs (`0..num_imported_funcs`).
@@ -132,6 +187,7 @@ impl CompiledModule {
             .take(validated.num_imported_funcs())
         {
             emit_import_stub(&mut asm, label, import_idx as u32);
+            check_compile_budget(&asm, config)?;
         }
 
         // 2. Emit every local function (`num_imported_funcs..total_funcs`).
@@ -149,15 +205,20 @@ impl CompiledModule {
                 layout,
                 stack_height: 0,
                 ctrls: Vec::new(),
+                config,
             };
-            fc.compile_function(func_labels[func_idx], &body.body);
+            fc.compile_function(func_labels[func_idx], &body.body)?;
         }
 
-        let func_offsets: Vec<usize> = func_labels
-            .iter()
-            .map(|&l| asm.label_offset(l).expect("all function labels bound"))
-            .collect();
-        let code = asm.finish();
+        check_compile_budget(&asm, config)?;
+        let mut func_offsets = Vec::with_capacity(func_labels.len());
+        for &l in &func_labels {
+            let off = asm
+                .label_offset(l)
+                .ok_or(CompileError::Assemble(AsmError::UnboundLabel))?;
+            func_offsets.push(off);
+        }
+        let code = asm.try_finish().map_err(CompileError::Assemble)?;
         let arena = CodeArena::publish(code).map_err(CompileError::Memory)?;
 
         Ok(Arc::new(Self {
@@ -176,6 +237,16 @@ impl CompiledModule {
             .map(|&off| self.arena.ptr_at(off))
             .collect()
     }
+}
+
+fn check_compile_budget(asm: &Asm, config: CompileConfig) -> Result<(), CompileError> {
+    if asm.pos() > config.max_code_bytes {
+        return Err(CompileError::LimitExceeded("emitted code size"));
+    }
+    if asm.fixup_count() > config.max_fixups {
+        return Err(CompileError::LimitExceeded("branch fixups"));
+    }
+    Ok(())
 }
 
 fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32) {
@@ -239,6 +310,7 @@ struct FuncCompiler<'a> {
     layout: FuncLayout,
     stack_height: usize,
     ctrls: Vec<CtrlEntry>,
+    config: CompileConfig,
 }
 
 impl<'a> FuncCompiler<'a> {
@@ -334,7 +406,7 @@ impl<'a> FuncCompiler<'a> {
         self.asm.jmp(target_label);
     }
 
-    fn compile_function(&mut self, entry: Label, body: &[Instr]) {
+    fn compile_function(&mut self, entry: Label, body: &[Instr]) -> Result<(), CompileError> {
         self.asm.bind(entry);
 
         // Fixed 16-byte-aligned stack frame. Probe every 4 KiB page on large
@@ -372,27 +444,46 @@ impl<'a> FuncCompiler<'a> {
         }
 
         // Initialize declared locals: 0 for numeric, NULL_REF for reference types.
+        // Emit a compact loop for runs of >= 4 identical initializers so large
+        // local declarations cannot amplify emitted machine code size.
         if !self.declared_locals.is_empty() {
-            let mut has_zero = false;
-            let mut has_null = false;
-            for (k, &ty) in self.declared_locals.iter().enumerate() {
-                let local_idx = (self.layout.num_params() + k) as u32;
-                let off = self.local_off(local_idx);
-                if ty.as_ref_type().is_some() {
-                    if !has_null {
-                        self.asm.mov_ri64(Reg::Rcx, NULL_REF);
-                        has_null = true;
-                    }
-                    self.asm.store64(Reg::Rbp, off, Reg::Rcx);
+            let mut k = 0usize;
+            while k < self.declared_locals.len() {
+                let is_ref = self.declared_locals[k].as_ref_type().is_some();
+                let start = k;
+                while k < self.declared_locals.len()
+                    && (self.declared_locals[k].as_ref_type().is_some() == is_ref)
+                {
+                    k += 1;
+                }
+                let run_len = k - start;
+                if is_ref {
+                    self.asm.mov_ri64(Reg::Rax, NULL_REF);
                 } else {
-                    if !has_zero {
-                        self.asm.xor_rr32(Reg::Rax, Reg::Rax);
-                        has_zero = true;
+                    self.asm.xor_rr32(Reg::Rax, Reg::Rax);
+                }
+                if run_len >= 4 {
+                    let last_idx = (self.layout.num_params() + k - 1) as u32;
+                    let low_bytes = (last_idx as i32 + 1) * 8;
+                    self.asm.mov_rr64(Reg::R10, Reg::Rbp);
+                    self.asm.sub_ri64(Reg::R10, low_bytes);
+                    self.asm.mov_ri32(Reg::R11, run_len as u32);
+                    let loop_lbl = self.asm.label();
+                    self.asm.bind(loop_lbl);
+                    self.asm.store64(Reg::R10, 0, Reg::Rax);
+                    self.asm.add_ri64(Reg::R10, 8);
+                    self.asm.sub_ri64(Reg::R11, 1);
+                    self.asm.jcc(Cc::Ne, loop_lbl);
+                } else {
+                    for idx in start..k {
+                        let local_idx = (self.layout.num_params() + idx) as u32;
+                        let off = self.local_off(local_idx);
+                        self.asm.store64(Reg::Rbp, off, Reg::Rax);
                     }
-                    self.asm.store64(Reg::Rbp, off, Reg::Rax);
                 }
             }
         }
+        check_compile_budget(self.asm, self.config)?;
 
         // Preemption / budget check on function entry.
         self.emit_fuel_check();
@@ -411,6 +502,7 @@ impl<'a> FuncCompiler<'a> {
 
         for instr in body {
             self.emit_instr(instr);
+            check_compile_budget(self.asm, self.config)?;
         }
 
         // Function epilogue: return primary result in `rax`, extras in `vmctx.call_rets[1..]`.
@@ -429,6 +521,7 @@ impl<'a> FuncCompiler<'a> {
         self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
         self.asm.pop(Reg::Rbp);
         self.asm.ret();
+        Ok(())
     }
 
     fn emit_instr(&mut self, instr: &Instr) {
@@ -1682,6 +1775,7 @@ mod tests {
     };
     use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val};
     use crate::trap::Trap;
+    use crate::validate::validate_module;
 
     fn run_module(module: Module, imports: &Imports, cfg: InstanceConfig) -> Box<Instance> {
         let vm = validate_module(module).expect("valid module");
@@ -2301,5 +2395,66 @@ mod tests {
             vec![Val::I32(i32::MAX)]
         );
         assert_eq!(inst.call("table_ops", &[]).unwrap(), vec![Val::I32(4)]);
+    }
+
+    #[test]
+    fn compact_local_zeroing_and_compile_code_size_limit() {
+        // Function with 500 numeric + 500 funcref locals must zero-init accurately
+        // and emit compact loop code rather than 7+ KB of linear stores.
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        });
+        m.functions.push(0);
+        m.exports.push(Export {
+            name: "check_locals".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        let mut locals = vec![ValType::I32; 500];
+        locals.extend(std::iter::repeat_n(ValType::FuncRef, 500));
+        m.codes.push(FuncBody {
+            locals,
+            body: vec![
+                // param 0 + local 1 (0) + local 500 (0) + ref.is_null(local 501) (1) + ref.is_null(local 1000) (1)
+                Instr::LocalGet(0),
+                Instr::LocalGet(1),
+                Instr::I32Add,
+                Instr::LocalGet(500),
+                Instr::I32Add,
+                Instr::LocalGet(501),
+                Instr::RefIsNull,
+                Instr::I32Add,
+                Instr::LocalGet(1000),
+                Instr::RefIsNull,
+                Instr::I32Add,
+                Instr::End,
+            ],
+        });
+
+        let compiled = CompiledModule::compile(validate_module(m.clone()).unwrap()).unwrap();
+        assert!(
+            compiled.arena().code_len() < 1024,
+            "expected compact loop local init, got {} bytes",
+            compiled.arena().code_len()
+        );
+        let mut inst = Instance::instantiate(compiled, &Imports::new(), InstanceConfig::default())
+            .expect("instantiate");
+        assert_eq!(
+            inst.call("check_locals", &[Val::I32(40)]).unwrap(),
+            vec![Val::I32(42)]
+        );
+
+        // Enforcing a tiny code-size cap must fail cleanly with LimitExceeded.
+        let tiny_cfg = CompileConfig {
+            max_code_bytes: 32,
+            ..CompileConfig::default()
+        };
+        let res = CompiledModule::compile_with_config(validate_module(m).unwrap(), tiny_cfg);
+        assert!(matches!(
+            res,
+            Err(CompileError::LimitExceeded("emitted code size"))
+        ));
     }
 }

@@ -10,8 +10,9 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::binary::{
-    BlockType, DataMode, ElemItems, ElemMode, ExportKind, FuncType, GlobalType, ImportDesc, Instr,
-    Limits, MAX_MEM32_PAGES, MemArg, MemType, Module, RefType, TableType, ValType,
+    BlockType, DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, FuncType, GlobalType,
+    ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MemArg, MemType, Module, RefType, TableType,
+    ValType,
 };
 
 /// Errors returned while validating a decoded WebAssembly [`Module`].
@@ -45,6 +46,7 @@ pub enum ValidateError {
     InvalidMemOffset,
     FunctionBodyCountMismatch { functions: usize, codes: usize },
     TrailingInstructions,
+    LimitExceeded(&'static str),
 }
 
 impl fmt::Display for ValidateError {
@@ -114,6 +116,7 @@ impl fmt::Display for ValidateError {
             Self::TrailingInstructions => {
                 write!(f, "trailing instructions after function body end")
             }
+            Self::LimitExceeded(what) => write!(f, "validation resource limit exceeded: {what}"),
         }
     }
 }
@@ -264,13 +267,31 @@ impl ValidatedModule {
     }
 }
 
-/// Validates a decoded [`Module`] and computes per-function frame metadata.
+/// Validates a decoded [`Module`] using [`DecodeConfig::default`] resource bounds.
 pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
+    validate_module_with_config(module, DecodeConfig::default())
+}
+
+/// Validates a decoded [`Module`] under explicit resource `config` bounds and
+/// computes per-function frame metadata.
+pub fn validate_module_with_config(
+    module: Module,
+    config: DecodeConfig,
+) -> Result<ValidatedModule, ValidateError> {
     if module.functions.len() != module.codes.len() {
         return Err(ValidateError::FunctionBodyCountMismatch {
             functions: module.functions.len(),
             codes: module.codes.len(),
         });
+    }
+
+    for ft in &module.types {
+        if ft.params.len() > config.max_params {
+            return Err(ValidateError::LimitExceeded("function params"));
+        }
+        if ft.results.len() > config.max_results {
+            return Err(ValidateError::LimitExceeded("function results"));
+        }
     }
 
     let mut func_types = Vec::new();
@@ -314,6 +335,12 @@ pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError>
     for &mt in &module.memories {
         check_mem_limits(mt.limits)?;
         memories.push(mt);
+    }
+    if memories.len() > config.max_memories {
+        return Err(ValidateError::LimitExceeded("memories"));
+    }
+    if tables.len() > config.max_tables {
+        return Err(ValidateError::LimitExceeded("tables"));
     }
 
     // Collect functions declared in globals, elements, and exports for `ref.func` checks.
@@ -439,10 +466,21 @@ pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError>
         data_count: module.data_count,
         num_data: module.data.len(),
         declared_funcs: &declared_funcs,
+        config,
     };
 
+    let mut total_module_locals: usize = 0;
     let mut func_layouts = Vec::with_capacity(module.codes.len());
     for (i, body) in module.codes.iter().enumerate() {
+        if body.locals.len() > config.max_func_locals {
+            return Err(ValidateError::LimitExceeded("function locals"));
+        }
+        total_module_locals = total_module_locals
+            .checked_add(body.locals.len())
+            .ok_or(ValidateError::LimitExceeded("module locals"))?;
+        if total_module_locals > config.max_total_locals {
+            return Err(ValidateError::LimitExceeded("module locals"));
+        }
         let ty_idx = module.functions[i] as usize;
         let sig = &module.types[ty_idx];
         let layout = validate_func_body(&ctx, sig, &body.locals, &body.body)?;
@@ -612,6 +650,7 @@ struct ModuleContext<'a> {
     data_count: Option<u32>,
     num_data: usize,
     declared_funcs: &'a HashSet<u32>,
+    config: DecodeConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,13 +829,41 @@ impl<'a> FuncValidator<'a> {
         }
     }
 
-    fn label_types(&self, depth: u32) -> Result<Vec<ValType>, ValidateError> {
+    fn label_types_slice(&self, depth: u32) -> Result<&[ValType], ValidateError> {
         let idx = self
             .ctrls
             .len()
             .checked_sub(1 + depth as usize)
             .ok_or(ValidateError::LabelIndexOutOfBounds(depth))?;
-        Ok(self.ctrls[idx].label_types().to_vec())
+        Ok(self.ctrls[idx].label_types())
+    }
+
+    fn label_types(&self, depth: u32) -> Result<Vec<ValType>, ValidateError> {
+        Ok(self.label_types_slice(depth)?.to_vec())
+    }
+
+    /// Validates that the top of the operand stack matches `expected` without
+    /// mutating or cloning `self.vals`, respecting frame floor and unreachable polymorphism.
+    fn check_stack_top_matches(&self, expected: &[ValType]) -> Result<(), ValidateError> {
+        let ctrl = self.current_ctrl();
+        let avail = self.vals.len() - ctrl.height;
+        for (offset, &exp_ty) in expected.iter().rev().enumerate() {
+            if offset < avail {
+                match self.vals[self.vals.len() - 1 - offset] {
+                    StackVal::Unknown => {}
+                    StackVal::Known(t) if t == exp_ty => {}
+                    StackVal::Known(t) => {
+                        return Err(ValidateError::TypeMismatch {
+                            expected: format!("{exp_ty:?}"),
+                            found: format!("{t:?}"),
+                        });
+                    }
+                }
+            } else if !ctrl.unreachable {
+                return Err(ValidateError::StackUnderflow);
+            }
+        }
+        Ok(())
     }
 
     fn check_memarg(&self, ma: MemArg, natural_align: u32) -> Result<(), ValidateError> {
@@ -912,23 +979,30 @@ impl<'a> FuncValidator<'a> {
                 ref targets,
                 default,
             } => {
+                if targets.len() > self.ctx.config.max_br_table_targets {
+                    return Err(ValidateError::LimitExceeded("br_table targets"));
+                }
                 self.pop_expect(ValType::I32)?;
-                let default_tys = self.label_types(default)?;
+                let default_tys = self.label_types_slice(default)?;
                 let arity = default_tys.len();
+
+                let mut seen = HashSet::new();
                 for &t in targets {
-                    let target_tys = self.label_types(t)?;
+                    if !seen.insert(t) {
+                        continue;
+                    }
+                    let target_tys = self.label_types_slice(t)?;
                     if target_tys.len() != arity {
                         return Err(ValidateError::TypeMismatch {
                             expected: format!("arity {arity}"),
                             found: format!("arity {}", target_tys.len()),
                         });
                     }
-                    // Validate stack compatibility against every target label without mutating stack.
-                    let saved = self.vals.clone();
-                    self.pop_expect_many(&target_tys)?;
-                    self.vals = saved;
+                    self.check_stack_top_matches(target_tys)?;
                 }
-                self.pop_expect_many(&default_tys)?;
+                if seen.insert(default) {
+                    self.check_stack_top_matches(default_tys)?;
+                }
                 self.mark_unreachable();
             }
             Instr::Return => {
@@ -1917,5 +1991,75 @@ mod tests {
         assert_eq!(vm.func_layouts()[0].max_stack(), 1);
         assert!(vm.func_type_opt(0).is_some());
         assert!(vm.func_type_opt(99).is_none());
+    }
+
+    #[test]
+    fn br_table_large_stack_validates_linearly_and_enforces_limits() {
+        // 10,000 stack entries + 10,000 br_table targets validates quickly without O(T*H) cloning.
+        let mut body = Vec::with_capacity(10_010);
+        for _ in 0..10_000 {
+            body.push(Instr::I32Const(1));
+        }
+        body.push(Instr::I32Const(0)); // selector
+        body.push(Instr::BrTable {
+            targets: vec![0; 10_000],
+            default: 0,
+        });
+        body.push(Instr::End);
+        let m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+            body,
+        );
+        let vm = validate_module(m).expect("10k stack + 10k br_table must validate fast");
+        assert_eq!(vm.func_layouts()[0].max_stack(), 10_001);
+
+        // Exceeding br_table target limit fails explicitly.
+        let m_too_big = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            vec![
+                Instr::I32Const(0),
+                Instr::BrTable {
+                    targets: vec![0; 10_001],
+                    default: 0,
+                },
+                Instr::End,
+            ],
+        );
+        assert_eq!(
+            validate_module(m_too_big),
+            Err(ValidateError::LimitExceeded("br_table targets"))
+        );
+
+        // Cumulative local limit across multiple functions enforced.
+        let small_cfg = DecodeConfig {
+            max_total_locals: 5,
+            ..DecodeConfig::default()
+        };
+        let mut m_locals = Module::default();
+        m_locals.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        m_locals.functions.extend([0, 0]);
+        m_locals.codes.extend([
+            FuncBody {
+                locals: vec![ValType::I32; 3],
+                body: vec![Instr::End],
+            },
+            FuncBody {
+                locals: vec![ValType::I32; 3],
+                body: vec![Instr::End],
+            },
+        ]);
+        assert_eq!(
+            validate_module_with_config(m_locals, small_cfg),
+            Err(ValidateError::LimitExceeded("module locals"))
+        );
     }
 }

@@ -63,6 +63,7 @@ fn eval_js_scripts(
         fuel_budget,
         fuel_slice: 20_000,
         max_memory_pages: 512,
+        ..InstanceConfig::default()
     };
 
     let handle = kernel.spawn(spec).unwrap();
@@ -151,6 +152,7 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
         fuel_budget: 150_000,
         fuel_slice: 10_000,
         max_memory_pages: 512,
+        ..InstanceConfig::default()
     };
 
     // Healthy peer domain.

@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use crate::binary::{
-    DataMode, ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr, MAX_MEM32_PAGES,
+    DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr,
     PAGE_SIZE, RefType, ValType,
 };
 use crate::compile::CompiledModule;
@@ -283,11 +283,18 @@ impl Imports {
     }
 }
 
+/// Default hard cap on total elements across all tables in one [`Instance`].
+pub const DEFAULT_MAX_TABLE_ELEMENTS: u32 = 65_536;
+
 /// Configuration bounds for a sandboxed [`Instance`].
 #[derive(Clone, Copy, Debug)]
 pub struct InstanceConfig {
-    /// Hard cap on pages per linear memory (default: 1024 pages = 64 MiB).
+    /// Hard cap on total pages across all linear memories in an instance (default: 1024 = 64 MiB).
     pub max_memory_pages: u32,
+    /// Hard cap on the number of linear memories in an instance (default: 16).
+    pub max_memories: usize,
+    /// Hard cap on total elements across all tables in an instance (default: 65,536).
+    pub max_table_elements: u32,
     /// Total execution fuel budget (`u64::MAX` for unlimited).
     pub fuel_budget: u64,
     /// Fuel per preemption slice.
@@ -298,6 +305,8 @@ impl Default for InstanceConfig {
     fn default() -> Self {
         Self {
             max_memory_pages: 1024,
+            max_memories: DEFAULT_MAX_MEMORIES,
+            max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
             fuel_budget: u64::MAX,
             fuel_slice: DEFAULT_FUEL_SLICE,
         }
@@ -352,6 +361,10 @@ pub struct Instance {
     ctx: Box<VmCtx>,
     trap_frame: Box<TrapFrame>,
     last_host_error: Option<String>,
+    total_memory_pages: u32,
+    max_memory_pages: u32,
+    total_table_elements: u32,
+    max_table_elements: u32,
 }
 
 // SAFETY: An `Instance` owns all its linear memories, globals, tables, and
@@ -401,12 +414,23 @@ impl Instance {
             }
         }
 
-        // 2. Allocate isolated 8 GiB guard-page linear memories.
+        // 2. Allocate isolated 8 GiB guard-page linear memories within aggregate budget.
+        if module.memories.len() > config.max_memories {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
         let mut memories = Vec::with_capacity(module.memories.len());
         let mut memory_views = Vec::with_capacity(module.memories.len());
+        let mut total_memory_pages: u32 = 0;
         for mt in &module.memories {
+            let new_total = total_memory_pages
+                .checked_add(mt.limits.min)
+                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+            if new_total > config.max_memory_pages {
+                return Err(LinkError::Memory(MemoryError::LimitExceeded));
+            }
             let mem = LinearMemory::new(mt.limits.min, mt.limits.max, config.max_memory_pages)
                 .map_err(LinkError::Memory)?;
+            total_memory_pages = new_total;
             memory_views.push(MemoryView {
                 base: mem.base_ptr(),
                 byte_len: mem.byte_len(),
@@ -421,14 +445,27 @@ impl Instance {
             globals.push(val);
         }
 
-        // 4. Allocate tables initialized to NULL_REF.
+        // 4. Allocate tables initialized to NULL_REF within aggregate element budget.
         let mut tables = Vec::with_capacity(module.tables.len());
+        let mut total_table_elements: u32 = 0;
         for tt in &module.tables {
+            let new_total = total_table_elements
+                .checked_add(tt.limits.min)
+                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+            if new_total > config.max_table_elements {
+                return Err(LinkError::Memory(MemoryError::LimitExceeded));
+            }
             let len = tt.limits.min as usize;
+            let mut elems = Vec::new();
+            elems
+                .try_reserve_exact(len)
+                .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+            elems.resize(len, NULL_REF);
+            total_table_elements = new_total;
             tables.push(Table {
                 elem_type: tt.elem_type,
                 max: tt.limits.max,
-                elems: vec![NULL_REF; len],
+                elems,
             });
         }
 
@@ -541,6 +578,10 @@ impl Instance {
             ctx,
             trap_frame,
             last_host_error: None,
+            total_memory_pages,
+            max_memory_pages: config.max_memory_pages,
+            total_table_elements,
+            max_table_elements: config.max_table_elements,
         });
         instance.sync_ctx_pointers();
 
@@ -954,8 +995,15 @@ pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) ->
 pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u32) -> i32 {
     let inst = unsafe { &mut *(*ctx).instance };
     let idx = mem_idx as usize;
+    let Some(new_total) = inst.total_memory_pages.checked_add(delta) else {
+        return -1;
+    };
+    if new_total > inst.max_memory_pages {
+        return -1;
+    }
     match inst.memories[idx].grow(delta) {
         Some(old) => {
+            inst.total_memory_pages = new_total;
             inst.memory_views[idx].byte_len = inst.memories[idx].byte_len();
             old as i32
         }
@@ -1114,14 +1162,28 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
     let inst = unsafe { &mut *(*ctx).instance };
     let tab = &mut inst.tables[table_idx as usize];
     let old = tab.elems.len() as u32;
-    let max = tab.max.unwrap_or(MAX_MEM32_PAGES);
+    if delta == 0 {
+        return old as i32;
+    }
     let Some(new_len) = old.checked_add(delta) else {
         return -1;
     };
-    if new_len > max {
+    if let Some(declared_max) = tab.max
+        && new_len > declared_max
+    {
+        return -1;
+    }
+    let Some(new_total) = inst.total_table_elements.checked_add(delta) else {
+        return -1;
+    };
+    if new_total > inst.max_table_elements {
+        return -1;
+    }
+    if tab.elems.try_reserve_exact(delta as usize).is_err() {
         return -1;
     }
     tab.elems.resize(new_len as usize, init_val);
+    inst.total_table_elements = new_total;
     old as i32
 }
 
@@ -1163,13 +1225,24 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
         let d_start = dst as usize;
         let s_start = src as usize;
         let count = len as usize;
-        let d_len = inst.tables[dst_tab as usize].elems.len();
-        let s_len = inst.tables[src_tab as usize].elems.len();
+        let d_idx = dst_tab as usize;
+        let s_idx = src_tab as usize;
+        let d_len = inst.tables[d_idx].elems.len();
+        let s_len = inst.tables[s_idx].elems.len();
         match (d_start.checked_add(count), s_start.checked_add(count)) {
             (Some(de), Some(se)) if de <= d_len && se <= s_len => {
                 if count > 0 {
-                    let src_vals = inst.tables[src_tab as usize].elems[s_start..se].to_vec();
-                    inst.tables[dst_tab as usize].elems[d_start..de].copy_from_slice(&src_vals);
+                    if d_idx == s_idx {
+                        inst.tables[d_idx].elems.copy_within(s_start..se, d_start);
+                    } else if d_idx < s_idx {
+                        let (left, right) = inst.tables.split_at_mut(s_idx);
+                        left[d_idx].elems[d_start..de]
+                            .copy_from_slice(&right[0].elems[s_start..se]);
+                    } else {
+                        let (left, right) = inst.tables.split_at_mut(d_idx);
+                        right[0].elems[d_start..de]
+                            .copy_from_slice(&left[s_idx].elems[s_start..se]);
+                    }
                 }
                 Ok(())
             }
@@ -1197,12 +1270,12 @@ pub(crate) unsafe extern "C" fn rt_table_init(
         let d_start = dst as usize;
         let s_start = src as usize;
         let count = len as usize;
-        let d_len = inst.tables[table_idx as usize].elems.len();
+        let tab = &mut inst.tables[table_idx as usize];
+        let d_len = tab.elems.len();
         match (d_start.checked_add(count), s_start.checked_add(count)) {
             (Some(de), Some(se)) if de <= d_len && se <= seg.len() => {
                 if count > 0 {
-                    let slice = seg[s_start..se].to_vec();
-                    inst.tables[table_idx as usize].elems[d_start..de].copy_from_slice(&slice);
+                    tab.elems[d_start..de].copy_from_slice(&seg[s_start..se]);
                 }
                 Ok(())
             }
@@ -1666,5 +1739,218 @@ mod tests {
             }
             other => panic!("expected HostError trap on callback panic, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn aggregate_memory_and_table_limits_and_overlap_table_copy() {
+        use crate::binary::MemType;
+
+        // 1. Aggregate memory page cap across multiple memories.
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 2,
+                max: Some(10),
+            },
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 2,
+                max: Some(10),
+            },
+        });
+        m.functions.push(0);
+        m.exports.push(Export {
+            name: "grow0".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::LocalGet(0), Instr::MemoryGrow(0), Instr::End],
+        });
+        let compiled = compile(m);
+
+        // Total initial = 4 pages > cap 3 -> rejected at instantiation.
+        let tight = InstanceConfig {
+            max_memory_pages: 3,
+            ..InstanceConfig::default()
+        };
+        assert!(matches!(
+            Instance::instantiate(Arc::clone(&compiled), &Imports::new(), tight),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+
+        // Cap 1 memory -> rejected at instantiation.
+        let one_mem = InstanceConfig {
+            max_memories: 1,
+            ..InstanceConfig::default()
+        };
+        assert!(matches!(
+            Instance::instantiate(Arc::clone(&compiled), &Imports::new(), one_mem),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+
+        // Cap 5 pages -> instantiates (4 pages), grow(1) succeeds (-> 5), grow(1) returns -1.
+        let cap5 = InstanceConfig {
+            max_memory_pages: 5,
+            ..InstanceConfig::default()
+        };
+        let mut inst = Instance::instantiate(compiled, &Imports::new(), cap5).unwrap();
+        assert_eq!(inst.call("grow0", &[Val::I32(1)]), Ok(vec![Val::I32(2)]));
+        assert_eq!(inst.call("grow0", &[Val::I32(1)]), Ok(vec![Val::I32(-1)]));
+
+        // 2. Huge table min = u32::MAX returns LimitExceeded without aborting.
+        let mut huge_tab = Module::default();
+        huge_tab.tables.push(TableType {
+            elem_type: RefType::FuncRef,
+            limits: Limits {
+                min: u32::MAX,
+                max: None,
+            },
+        });
+        let huge_compiled = compile(huge_tab);
+        assert!(matches!(
+            Instance::instantiate(huge_compiled, &Imports::new(), InstanceConfig::default()),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+
+        // 3. Aggregate table limit, table.grow(0) above 65536, and overlapping table.copy.
+        let mut tm = Module::default();
+        tm.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        }); // 0: grow0(delta) -> old
+        tm.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32, ValType::I32],
+            results: vec![],
+        }); // 1: copy0(dst, src, len)
+        tm.types.push(FuncType {
+            params: vec![ValType::I32, ValType::ExternRef],
+            results: vec![],
+        }); // 2: set0(idx, val)
+        tm.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::ExternRef],
+        }); // 3: get0(idx) -> val
+        tm.tables.push(TableType {
+            elem_type: RefType::ExternRef,
+            limits: Limits { min: 4, max: None },
+        });
+        tm.tables.push(TableType {
+            elem_type: RefType::ExternRef,
+            limits: Limits { min: 4, max: None },
+        });
+        tm.functions.extend([0, 1, 2, 3]);
+        tm.exports.extend([
+            Export {
+                name: "grow0".to_owned(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+            Export {
+                name: "copy0".to_owned(),
+                kind: ExportKind::Func,
+                index: 1,
+            },
+            Export {
+                name: "set0".to_owned(),
+                kind: ExportKind::Func,
+                index: 2,
+            },
+            Export {
+                name: "get0".to_owned(),
+                kind: ExportKind::Func,
+                index: 3,
+            },
+        ]);
+        tm.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::RefNull(RefType::ExternRef),
+                    Instr::LocalGet(0),
+                    Instr::TableGrow(0),
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::LocalGet(0),
+                    Instr::LocalGet(1),
+                    Instr::LocalGet(2),
+                    Instr::TableCopy { dst: 0, src: 0 },
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::LocalGet(0),
+                    Instr::LocalGet(1),
+                    Instr::TableSet(0),
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::LocalGet(0), Instr::TableGet(0), Instr::End],
+            },
+        ]);
+        let tm_compiled = compile(tm);
+        // Aggregate initial = 8 > cap 7 -> rejected.
+        assert!(matches!(
+            Instance::instantiate(
+                Arc::clone(&tm_compiled),
+                &Imports::new(),
+                InstanceConfig {
+                    max_table_elements: 7,
+                    ..InstanceConfig::default()
+                }
+            ),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+        let mut tinst = Instance::instantiate(
+            tm_compiled,
+            &Imports::new(),
+            InstanceConfig {
+                max_table_elements: 10,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tinst.call("grow0", &[Val::I32(0)]), Ok(vec![Val::I32(4)]));
+        assert_eq!(tinst.call("grow0", &[Val::I32(2)]), Ok(vec![Val::I32(4)]));
+        // Total now 10 == max_table_elements; growing by 1 fails, growing by 0 succeeds.
+        assert_eq!(tinst.call("grow0", &[Val::I32(1)]), Ok(vec![Val::I32(-1)]));
+        assert_eq!(tinst.call("grow0", &[Val::I32(0)]), Ok(vec![Val::I32(6)]));
+
+        // Verify overlapping table.copy in both directions.
+        for i in 0..4u64 {
+            tinst
+                .call("set0", &[Val::I32(i as i32), Val::ExternRef(Some(100 + i))])
+                .unwrap();
+        }
+        // Forward overlap: dst=1, src=0, len=3 -> [100, 100, 101, 102]
+        tinst
+            .call("copy0", &[Val::I32(1), Val::I32(0), Val::I32(3)])
+            .unwrap();
+        assert_eq!(
+            tinst.call("get0", &[Val::I32(3)]),
+            Ok(vec![Val::ExternRef(Some(102))])
+        );
+        // Backward overlap: dst=0, src=1, len=3 -> [100, 101, 102, 102]
+        tinst
+            .call("copy0", &[Val::I32(0), Val::I32(1), Val::I32(3)])
+            .unwrap();
+        assert_eq!(
+            tinst.call("get0", &[Val::I32(2)]),
+            Ok(vec![Val::ExternRef(Some(102))])
+        );
     }
 }

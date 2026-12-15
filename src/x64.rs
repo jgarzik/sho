@@ -126,6 +126,24 @@ enum Fixup {
     },
 }
 
+/// Errors returned when finalizing x86-64 machine code fixups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmError {
+    UnboundLabel,
+    BranchOutOfRange,
+}
+
+impl std::fmt::Display for AsmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnboundLabel => write!(f, "unbound x86-64 branch label"),
+            Self::BranchOutOfRange => write!(f, "x86-64 branch target out of rel32 range"),
+        }
+    }
+}
+
+impl std::error::Error for AsmError {}
+
 /// Pure-Rust x86-64-v3 machine-code assembler buffer.
 #[derive(Default)]
 pub struct Asm {
@@ -149,6 +167,11 @@ impl Asm {
     }
 
     #[inline]
+    pub fn fixup_count(&self) -> usize {
+        self.fixups.len()
+    }
+
+    #[inline]
     pub fn label(&mut self) -> Label {
         let id = self.labels.len();
         self.labels.push(None);
@@ -167,15 +190,16 @@ impl Asm {
         self.labels[label.0]
     }
 
-    /// Resolves all pending label fixups and returns the assembled machine code.
-    pub fn finish(&mut self) -> &[u8] {
+    /// Resolves all pending label fixups and returns the assembled machine code,
+    /// returning [`AsmError`] instead of panicking on unbound labels or `rel32` overflow.
+    pub fn try_finish(&mut self) -> Result<&[u8], AsmError> {
         for fixup in self.fixups.drain(..) {
             match fixup {
                 Fixup::Rel32 { patch_pos, target } => {
-                    let target_pos = self.labels[target.0].expect("unbound x64 label");
+                    let target_pos = self.labels[target.0].ok_or(AsmError::UnboundLabel)?;
                     let next_rip = patch_pos + 4;
                     let disp = (target_pos as isize) - (next_rip as isize);
-                    let rel = i32::try_from(disp).expect("branch target out of rel32 range");
+                    let rel = i32::try_from(disp).map_err(|_| AsmError::BranchOutOfRange)?;
                     self.buf[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
                 }
                 Fixup::TableEntry {
@@ -183,15 +207,23 @@ impl Asm {
                     base,
                     target,
                 } => {
-                    let base_pos = self.labels[base.0].expect("unbound jump-table base");
-                    let target_pos = self.labels[target.0].expect("unbound jump-table target");
+                    let base_pos = self.labels[base.0].ok_or(AsmError::UnboundLabel)?;
+                    let target_pos = self.labels[target.0].ok_or(AsmError::UnboundLabel)?;
                     let disp = (target_pos as isize) - (base_pos as isize);
-                    let rel = i32::try_from(disp).expect("jump-table target out of rel32 range");
+                    let rel = i32::try_from(disp).map_err(|_| AsmError::BranchOutOfRange)?;
                     self.buf[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
                 }
             }
         }
-        &self.buf
+        Ok(&self.buf)
+    }
+
+    /// Resolves all pending label fixups and returns the assembled machine code.
+    ///
+    /// # Panics
+    /// Panics if a label is unbound or a displacement overflows `i32`.
+    pub fn finish(&mut self) -> &[u8] {
+        self.try_finish().expect("valid x64 label fixups")
     }
 
     /// Consumes the assembler, resolves fixups, and returns the owned code bytes.
@@ -1086,5 +1118,13 @@ mod tests {
                 0x40, 0x0f, 0x95, 0xc7, // setne dil
             ]
         );
+    }
+
+    #[test]
+    fn try_finish_reports_unbound_label_without_panicking() {
+        let mut a = Asm::default();
+        let unbound = a.label();
+        a.jmp(unbound);
+        assert_eq!(a.try_finish(), Err(AsmError::UnboundLabel));
     }
 }

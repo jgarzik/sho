@@ -20,11 +20,67 @@ pub const PAGE_SIZE: u32 = 65_536;
 /// Maximum 32-bit linear memory pages (4 GiB / 64 KiB).
 pub const MAX_MEM32_PAGES: u32 = 65_536;
 
-/// Defensive cap on elements in a decoded vector to prevent OOM on malformed inputs.
-const MAX_VEC_LEN: usize = 1_000_000;
+/// Default defensive cap on raw module binary size (32 MiB).
+pub const DEFAULT_MAX_MODULE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Defensive cap on total locals per function.
-const MAX_FUNC_LOCALS: usize = 50_000;
+/// Default defensive cap on elements in a decoded vector.
+pub const DEFAULT_MAX_VEC_LEN: usize = 1_000_000;
+
+/// Default defensive cap on total locals per function.
+pub const DEFAULT_MAX_FUNC_LOCALS: usize = 50_000;
+
+/// Default cumulative cap on expanded locals across an entire module.
+pub const DEFAULT_MAX_TOTAL_LOCALS: usize = 100_000;
+
+/// Default cap on parameters per function signature.
+pub const DEFAULT_MAX_PARAMS: usize = 1_000;
+
+/// Default cap on results per function signature.
+pub const DEFAULT_MAX_RESULTS: usize = 1_000;
+
+/// Default cap on target entries per `br_table` instruction.
+pub const DEFAULT_MAX_BR_TABLE_TARGETS: usize = 10_000;
+
+/// Default cap on linear memories per module (each reserves an 8 GiB virtual slab).
+pub const DEFAULT_MAX_MEMORIES: usize = 16;
+
+/// Default cap on tables per module.
+pub const DEFAULT_MAX_TABLES: usize = 16;
+
+/// Default cap on structured control nesting depth.
+pub const DEFAULT_MAX_NESTING: usize = 1_024;
+
+/// Configurable resource limits enforced during decoding and validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeConfig {
+    pub max_module_bytes: usize,
+    pub max_vec_len: usize,
+    pub max_func_locals: usize,
+    pub max_total_locals: usize,
+    pub max_params: usize,
+    pub max_results: usize,
+    pub max_br_table_targets: usize,
+    pub max_memories: usize,
+    pub max_tables: usize,
+    pub max_nesting: usize,
+}
+
+impl Default for DecodeConfig {
+    fn default() -> Self {
+        Self {
+            max_module_bytes: DEFAULT_MAX_MODULE_BYTES,
+            max_vec_len: DEFAULT_MAX_VEC_LEN,
+            max_func_locals: DEFAULT_MAX_FUNC_LOCALS,
+            max_total_locals: DEFAULT_MAX_TOTAL_LOCALS,
+            max_params: DEFAULT_MAX_PARAMS,
+            max_results: DEFAULT_MAX_RESULTS,
+            max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
+            max_memories: DEFAULT_MAX_MEMORIES,
+            max_tables: DEFAULT_MAX_TABLES,
+            max_nesting: DEFAULT_MAX_NESTING,
+        }
+    }
+}
 
 /// Errors returned while decoding a WebAssembly binary module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -556,11 +612,34 @@ pub enum Instr {
 pub struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    config: DecodeConfig,
 }
 
 impl<'a> Reader<'a> {
     pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self::with_config(
+            bytes,
+            DecodeConfig {
+                max_module_bytes: DEFAULT_MAX_MODULE_BYTES,
+                max_vec_len: DEFAULT_MAX_VEC_LEN,
+                max_func_locals: DEFAULT_MAX_FUNC_LOCALS,
+                max_total_locals: DEFAULT_MAX_TOTAL_LOCALS,
+                max_params: DEFAULT_MAX_PARAMS,
+                max_results: DEFAULT_MAX_RESULTS,
+                max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
+                max_memories: DEFAULT_MAX_MEMORIES,
+                max_tables: DEFAULT_MAX_TABLES,
+                max_nesting: DEFAULT_MAX_NESTING,
+            },
+        )
+    }
+
+    pub const fn with_config(bytes: &'a [u8], config: DecodeConfig) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            config,
+        }
     }
 
     #[inline]
@@ -738,10 +817,27 @@ impl<'a> Reader<'a> {
 
     fn read_vec_len(&mut self) -> Result<usize, DecodeError> {
         let len = self.read_u32()? as usize;
-        if len > MAX_VEC_LEN {
+        if len > self.config.max_vec_len {
             return Err(DecodeError::LimitExceeded("vector length"));
         }
         Ok(len)
+    }
+
+    fn read_vec_bounded<T>(
+        &mut self,
+        limit: usize,
+        limit_name: &'static str,
+        mut f: impl FnMut(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<Vec<T>, DecodeError> {
+        let len = self.read_vec_len()?;
+        if len > limit {
+            return Err(DecodeError::LimitExceeded(limit_name));
+        }
+        let mut out = Vec::with_capacity(len.min(self.remaining()));
+        for _ in 0..len {
+            out.push(f(self)?);
+        }
+        Ok(out)
     }
 
     fn read_vec<T>(
@@ -874,6 +970,9 @@ impl<'a> Reader<'a> {
                     depth = depth
                         .checked_add(1)
                         .ok_or(DecodeError::LimitExceeded("control nesting depth"))?;
+                    if depth > self.config.max_nesting {
+                        return Err(DecodeError::LimitExceeded("control nesting depth"));
+                    }
                 }
                 Instr::End => {
                     depth -= 1;
@@ -901,7 +1000,11 @@ impl<'a> Reader<'a> {
             0x0c => Instr::Br(self.read_u32()?),
             0x0d => Instr::BrIf(self.read_u32()?),
             0x0e => {
-                let targets = self.read_vec(Self::read_u32)?;
+                let targets = self.read_vec_bounded(
+                    self.config.max_br_table_targets,
+                    "br_table targets",
+                    Self::read_u32,
+                )?;
                 let default = self.read_u32()?;
                 Instr::BrTable { targets, default }
             }
@@ -1227,9 +1330,20 @@ pub const fn section_order_rank(id: u8) -> Option<u8> {
     }
 }
 
-/// Decodes a complete WebAssembly binary module.
+/// Decodes a complete WebAssembly binary module using [`DecodeConfig::default`].
 pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
-    let mut r = Reader::new(bytes);
+    decode_module_with_config(bytes, DecodeConfig::default())
+}
+
+/// Decodes a complete WebAssembly binary module under explicit resource `config`.
+pub fn decode_module_with_config(
+    bytes: &[u8],
+    config: DecodeConfig,
+) -> Result<Module, DecodeError> {
+    if bytes.len() > config.max_module_bytes {
+        return Err(DecodeError::LimitExceeded("module size"));
+    }
+    let mut r = Reader::with_config(bytes, config);
 
     let magic = r.read_bytes(4)?;
     if magic != WASM_MAGIC {
@@ -1256,7 +1370,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
 
         if id == 0 {
             // Custom section: validate its leading UTF-8 name, ignore payload.
-            let mut sr = Reader::new(payload);
+            let mut sr = Reader::with_config(payload, config);
             let _name = sr.read_name()?;
             continue;
         }
@@ -1270,13 +1384,19 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
         }
         last_rank = rank;
 
-        let mut sr = Reader::new(payload);
+        let mut sr = Reader::with_config(payload, config);
         match id {
             1 => module.types = decode_type_section(&mut sr)?,
             2 => module.imports = decode_import_section(&mut sr)?,
             3 => module.functions = sr.read_vec(Reader::read_u32)?,
-            4 => module.tables = sr.read_vec(Reader::read_table_type)?,
-            5 => module.memories = sr.read_vec(Reader::read_mem_type)?,
+            4 => {
+                module.tables =
+                    sr.read_vec_bounded(config.max_tables, "tables", Reader::read_table_type)?;
+            }
+            5 => {
+                module.memories =
+                    sr.read_vec_bounded(config.max_memories, "memories", Reader::read_mem_type)?;
+            }
             13 => {
                 return Err(DecodeError::UnsupportedFeature(
                     "exception handling (tag section)",
@@ -1301,6 +1421,23 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
         }
     }
 
+    let imported_memories = module
+        .imports
+        .iter()
+        .filter(|i| matches!(i.desc, ImportDesc::Memory(_)))
+        .count();
+    if imported_memories + module.memories.len() > config.max_memories {
+        return Err(DecodeError::LimitExceeded("memories"));
+    }
+    let imported_tables = module
+        .imports
+        .iter()
+        .filter(|i| matches!(i.desc, ImportDesc::Table(_)))
+        .count();
+    if imported_tables + module.tables.len() > config.max_tables {
+        return Err(DecodeError::LimitExceeded("tables"));
+    }
+
     if module.functions.len() != module.codes.len() {
         return Err(DecodeError::FunctionCodeCountMismatch {
             functions: module.functions.len(),
@@ -1312,12 +1449,16 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
 }
 
 fn decode_type_section(r: &mut Reader<'_>) -> Result<Vec<FuncType>, DecodeError> {
+    let max_params = r.config.max_params;
+    let max_results = r.config.max_results;
     r.read_vec(|r| {
         let form = r.read_u8()?;
         match form {
             0x60 => {
-                let params = r.read_vec(Reader::read_val_type)?;
-                let results = r.read_vec(Reader::read_val_type)?;
+                let params =
+                    r.read_vec_bounded(max_params, "function params", Reader::read_val_type)?;
+                let results =
+                    r.read_vec_bounded(max_results, "function results", Reader::read_val_type)?;
                 Ok(FuncType { params, results })
             }
             0x4e | 0x4f | 0x50 | 0x5e | 0x5f => Err(DecodeError::UnsupportedFeature(
@@ -1477,10 +1618,12 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
 }
 
 fn decode_code_section(r: &mut Reader<'_>) -> Result<Vec<FuncBody>, DecodeError> {
+    let config = r.config;
+    let mut total_module_locals: usize = 0;
     r.read_vec(|r| {
         let body_len = r.read_u32()? as usize;
         let body_bytes = r.read_bytes(body_len)?;
-        let mut br = Reader::new(body_bytes);
+        let mut br = Reader::with_config(body_bytes, config);
 
         let group_count = br.read_vec_len()?;
         let mut locals = Vec::new();
@@ -1490,10 +1633,17 @@ fn decode_code_section(r: &mut Reader<'_>) -> Result<Vec<FuncBody>, DecodeError>
             if locals
                 .len()
                 .checked_add(count)
-                .is_none_or(|total| total > MAX_FUNC_LOCALS)
+                .is_none_or(|total| total > config.max_func_locals)
             {
                 return Err(DecodeError::LimitExceeded("function locals"));
             }
+            let new_module_locals = total_module_locals
+                .checked_add(count)
+                .ok_or(DecodeError::LimitExceeded("module locals"))?;
+            if new_module_locals > config.max_total_locals {
+                return Err(DecodeError::LimitExceeded("module locals"));
+            }
+            total_module_locals = new_module_locals;
             locals.resize(locals.len() + count, ty);
         }
 
@@ -1846,6 +1996,40 @@ mod tests {
         assert_eq!(
             Reader::new(&[0x28, 0x80, 0x01, 0x00]).read_instr(),
             Err(DecodeError::InvalidMemArgAlign(128))
+        );
+    }
+
+    #[test]
+    fn decode_enforces_cumulative_locals_and_module_limits() {
+        // Two functions each declaring 50 locals (valid per-function, exceeds cumulative cap of 80).
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type () -> ()
+            0x03, 0x03, 0x02, 0x00, 0x00, // 2 funcs
+            // code section: 2 bodies, each: size=4, 1 local group of (50, i32), end
+            0x0a, 0x0b, 0x02, 0x04, 0x01, 50, 0x7f, 0x0b, 0x04, 0x01, 50, 0x7f, 0x0b,
+        ];
+        let tight = DecodeConfig {
+            max_total_locals: 80,
+            ..DecodeConfig::default()
+        };
+        assert_eq!(
+            decode_module_with_config(wasm, tight),
+            Err(DecodeError::LimitExceeded("module locals"))
+        );
+        // Succeeds under default config.
+        let m = decode_module(wasm).expect("valid under default config");
+        assert_eq!(m.codes.len(), 2);
+        assert_eq!(m.codes[0].locals.len(), 50);
+
+        // Module size cap enforced before decoding.
+        let tiny_mod = DecodeConfig {
+            max_module_bytes: 8,
+            ..DecodeConfig::default()
+        };
+        assert_eq!(
+            decode_module_with_config(wasm, tiny_mod),
+            Err(DecodeError::LimitExceeded("module size"))
         );
     }
 }
