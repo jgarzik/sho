@@ -576,7 +576,8 @@ impl Default for InstanceConfig {
 /// Runtime table storage for a single WebAssembly table.
 pub struct Table {
     pub elem_type: RefType,
-    pub max: Option<u32>,
+    pub is_64: bool,
+    pub max: Option<u64>,
     pub elems: Vec<RawVal>,
 }
 
@@ -594,7 +595,8 @@ pub(crate) struct MemoryView {
 struct MemoryEntity {
     view: MemoryView,
     mem: LinearMemory,
-    declared_max: Option<u32>,
+    is_64: bool,
+    declared_max: Option<u64>,
 }
 
 /// Store-owned global variable at a stable heap address so `*mut RawVal`
@@ -638,20 +640,20 @@ pub(crate) struct RuntimeHelpers {
     pub trap: unsafe extern "C" fn(*mut VmCtx, u64) -> !,
     pub fuel_check: unsafe extern "C" fn(*mut VmCtx) -> u64,
     pub call_host: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
-    pub resolve_indirect: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32),
-    pub memory_size: unsafe extern "C" fn(*mut VmCtx, u32) -> u32,
-    pub memory_grow: unsafe extern "C" fn(*mut VmCtx, u32, u32) -> i32,
-    pub memory_copy: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32, u32, u32),
-    pub memory_fill: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32, u32),
-    pub memory_init: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32, u32, u32),
+    pub resolve_indirect: unsafe extern "C" fn(*mut VmCtx, u32, u64, u32),
+    pub memory_size: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
+    pub memory_grow: unsafe extern "C" fn(*mut VmCtx, u32, u64) -> i64,
+    pub memory_copy: unsafe extern "C" fn(*mut VmCtx, u32, u32, u64, u64, u64),
+    pub memory_fill: unsafe extern "C" fn(*mut VmCtx, u32, u64, u32, u64),
+    pub memory_init: unsafe extern "C" fn(*mut VmCtx, u32, u32, u64, u32, u32),
     pub data_drop: unsafe extern "C" fn(*mut VmCtx, u32),
-    pub table_get: unsafe extern "C" fn(*mut VmCtx, u32, u32) -> u64,
-    pub table_set: unsafe extern "C" fn(*mut VmCtx, u32, u32, u64),
-    pub table_size: unsafe extern "C" fn(*mut VmCtx, u32) -> u32,
-    pub table_grow: unsafe extern "C" fn(*mut VmCtx, u32, u64, u32) -> i32,
-    pub table_fill: unsafe extern "C" fn(*mut VmCtx, u32, u32, u64, u32),
-    pub table_copy: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32, u32, u32),
-    pub table_init: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32, u32, u32),
+    pub table_get: unsafe extern "C" fn(*mut VmCtx, u32, u64) -> u64,
+    pub table_set: unsafe extern "C" fn(*mut VmCtx, u32, u64, u64),
+    pub table_size: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
+    pub table_grow: unsafe extern "C" fn(*mut VmCtx, u32, u64, u64) -> i64,
+    pub table_fill: unsafe extern "C" fn(*mut VmCtx, u32, u64, u64, u64),
+    pub table_copy: unsafe extern "C" fn(*mut VmCtx, u32, u32, u64, u64, u64),
+    pub table_init: unsafe extern "C" fn(*mut VmCtx, u32, u32, u64, u32, u32),
     pub elem_drop: unsafe extern "C" fn(*mut VmCtx, u32),
     pub f32_min: extern "C" fn(u32, u32) -> u32,
     pub f32_max: extern "C" fn(u32, u32) -> u32,
@@ -927,15 +929,22 @@ impl Store {
 
     /// Allocates a standalone linear memory in this store within aggregate limits.
     pub fn new_memory(&mut self, ty: MemType) -> Result<MemoryHandle, LinkError> {
+        let min_pages = u32::try_from(ty.limits.min)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
         let new_total = self
             .total_memory_pages
-            .checked_add(ty.limits.min)
+            .checked_add(min_pages)
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
         if new_total > self.max_memory_pages {
             return Err(LinkError::Memory(MemoryError::LimitExceeded));
         }
-        let mem = LinearMemory::new(ty.limits.min, ty.limits.max, self.max_memory_pages)
-            .map_err(LinkError::Memory)?;
+        let mem = LinearMemory::new_with_mode(
+            ty.limits.is_64,
+            ty.limits.min,
+            ty.limits.max,
+            self.max_memory_pages,
+        )
+        .map_err(LinkError::Memory)?;
         let view = MemoryView {
             base: mem.base_ptr(),
             byte_len: mem.byte_len(),
@@ -946,6 +955,7 @@ impl Store {
         self.memories.push(Box::new(MemoryEntity {
             view,
             mem,
+            is_64: ty.limits.is_64,
             declared_max: ty.limits.max,
         }));
         self.mem_slabs.push(MemSlab {
@@ -964,14 +974,16 @@ impl Store {
             ValType::from_ref_type(ty.elem_type),
             self.funcs.len(),
         )?;
+        let min_elems = u32::try_from(ty.limits.min)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
         let new_total = self
             .total_table_elements
-            .checked_add(ty.limits.min)
+            .checked_add(min_elems)
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
         if new_total > self.max_table_elements {
             return Err(LinkError::Memory(MemoryError::LimitExceeded));
         }
-        let len = ty.limits.min as usize;
+        let len = min_elems as usize;
         let mut elems = Vec::new();
         elems
             .try_reserve_exact(len)
@@ -980,6 +992,7 @@ impl Store {
         let addr = self.tables.len() as u32;
         self.tables.push(Table {
             elem_type: ty.elem_type,
+            is_64: ty.limits.is_64,
             max: ty.limits.max,
             elems,
         });
@@ -1087,8 +1100,12 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 };
-                                if !limits_match(m.mem.pages(), m.declared_max, expected_mt.limits)
-                                {
+                                if !limits_match(
+                                    m.is_64,
+                                    m.mem.pages(),
+                                    m.declared_max,
+                                    expected_mt.limits,
+                                ) {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1113,7 +1130,8 @@ impl Store {
                                 };
                                 if t.elem_type != expected_tt.elem_type
                                     || !limits_match(
-                                        t.elems.len() as u32,
+                                        t.is_64,
+                                        t.elems.len() as u64,
                                         t.max,
                                         expected_tt.limits,
                                     )
@@ -1214,8 +1232,10 @@ impl Store {
                 let m = d.validated.module();
                 let mut sum: u32 = 0;
                 for td in &m.tables {
+                    let min = u32::try_from(td.ty.limits.min)
+                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
                     sum = sum
-                        .checked_add(td.ty.limits.min)
+                        .checked_add(min)
                         .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
                 }
                 (m.memories.as_slice(), m.tables.len(), sum)
@@ -1223,8 +1243,10 @@ impl Store {
             CompiledBacking::Static(s) => {
                 let mut sum: u32 = 0;
                 for td in s.tables {
+                    let min = u32::try_from(td.ty.limits.min)
+                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
                     sum = sum
-                        .checked_add(td.ty.limits.min)
+                        .checked_add(min)
                         .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
                 }
                 (s.memories, s.tables.len(), sum)
@@ -1236,8 +1258,10 @@ impl Store {
         }
         let mut new_total_mem_pages = self.total_memory_pages;
         for mt in local_mem_types {
+            let min = u32::try_from(mt.limits.min)
+                .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
             new_total_mem_pages = new_total_mem_pages
-                .checked_add(mt.limits.min)
+                .checked_add(min)
                 .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
             if new_total_mem_pages > self.max_memory_pages {
                 return Err(LinkError::Memory(MemoryError::LimitExceeded));
@@ -1253,8 +1277,13 @@ impl Store {
 
         let mut new_memories: Vec<Box<MemoryEntity>> = Vec::with_capacity(local_mem_types.len());
         for mt in local_mem_types {
-            let mem = LinearMemory::new(mt.limits.min, mt.limits.max, self.max_memory_pages)
-                .map_err(LinkError::Memory)?;
+            let mem = LinearMemory::new_with_mode(
+                mt.limits.is_64,
+                mt.limits.min,
+                mt.limits.max,
+                self.max_memory_pages,
+            )
+            .map_err(LinkError::Memory)?;
             let view = MemoryView {
                 base: mem.base_ptr(),
                 byte_len: mem.byte_len(),
@@ -1262,6 +1291,7 @@ impl Store {
             new_memories.push(Box::new(MemoryEntity {
                 view,
                 mem,
+                is_64: mt.limits.is_64,
                 declared_max: mt.limits.max,
             }));
         }
@@ -1380,8 +1410,8 @@ impl Store {
         let mut table_ids: Vec<u32> = Vec::with_capacity(imported_tables.len() + local_table_count);
         table_ids.extend_from_slice(&imported_tables);
 
-        let mut active_elems_to_apply: Vec<(usize, usize, Vec<RawVal>)> = Vec::new();
-        let mut active_data_to_apply: Vec<(usize, usize, Cow<'static, [u8]>)> = Vec::new();
+        let mut active_elems_to_apply: Vec<(usize, u64, Vec<RawVal>)> = Vec::new();
+        let mut active_data_to_apply: Vec<(usize, u64, Cow<'static, [u8]>)> = Vec::new();
         let elem_segments: Vec<Option<Cow<'static, [RawVal]>>>;
         let data_segments: Vec<Option<Cow<'static, [u8]>>>;
         let max_params: usize;
@@ -1417,6 +1447,7 @@ impl Store {
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table {
                         elem_type: td.ty.elem_type,
+                        is_64: td.ty.limits.is_64,
                         max: td.ty.limits.max,
                         elems,
                     });
@@ -1438,9 +1469,14 @@ impl Store {
                     };
                     match &seg.mode {
                         ElemMode::Active { table_idx, offset } => {
-                            let off = eval_const_expr(offset, &init_global_vals, &func_addrs)
-                                .as_u64() as u32 as usize;
                             let t_addr = table_ids[*table_idx as usize] as usize;
+                            let raw_off =
+                                eval_const_expr(offset, &init_global_vals, &func_addrs).as_u64();
+                            let off = if self.tables[t_addr].is_64 {
+                                raw_off
+                            } else {
+                                u64::from(raw_off as u32)
+                            };
                             active_elems_to_apply.push((t_addr, off, values));
                             segs.push(None);
                         }
@@ -1454,9 +1490,14 @@ impl Store {
                 for seg in &module.data {
                     match &seg.mode {
                         DataMode::Active { mem_idx, offset } => {
-                            let off = eval_const_expr(offset, &init_global_vals, &func_addrs)
-                                .as_u64() as u32 as usize;
                             let m_addr = memory_ids[*mem_idx as usize] as usize;
+                            let raw_off =
+                                eval_const_expr(offset, &init_global_vals, &func_addrs).as_u64();
+                            let off = if self.memories[m_addr].is_64 {
+                                raw_off
+                            } else {
+                                u64::from(raw_off as u32)
+                            };
                             active_data_to_apply.push((m_addr, off, Cow::Owned(seg.data.clone())));
                             dsegs.push(None);
                         }
@@ -1522,6 +1563,7 @@ impl Store {
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table {
                         elem_type: td.ty.elem_type,
+                        is_64: td.ty.limits.is_64,
                         max: td.ty.limits.max,
                         elems,
                     });
@@ -1537,7 +1579,7 @@ impl Store {
                     } else {
                         seg.values.to_vec()
                     };
-                    active_elems_to_apply.push((t_addr, seg.offset as usize, values));
+                    active_elems_to_apply.push((t_addr, seg.offset, values));
                 }
                 elem_segments = s
                     .passive_elems
@@ -1557,7 +1599,7 @@ impl Store {
                     let m_addr = memory_ids[seg.mem_idx as usize] as usize;
                     active_data_to_apply.push((
                         m_addr,
-                        seg.offset as usize,
+                        seg.offset,
                         Cow::Borrowed(s.data_slice(seg.range)),
                     ));
                 }
@@ -2168,8 +2210,13 @@ impl Instance {
 }
 
 #[inline]
-fn limits_match(actual_min: u32, actual_max: Option<u32>, expected: Limits) -> bool {
-    if actual_min < expected.min {
+fn limits_match(
+    actual_is_64: bool,
+    actual_min: u64,
+    actual_max: Option<u64>,
+    expected: Limits,
+) -> bool {
+    if actual_is_64 != expected.is_64 || actual_min < expected.min {
         return false;
     }
     match (actual_max, expected.max) {
@@ -2189,7 +2236,8 @@ fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn apply_active_elem(tab: &mut Table, off: usize, values: &[RawVal]) -> Result<(), LinkError> {
+fn apply_active_elem(tab: &mut Table, off: u64, values: &[RawVal]) -> Result<(), LinkError> {
+    let off = usize::try_from(off).map_err(|_| LinkError::Trap(Trap::UndefinedElement))?;
     let end = off
         .checked_add(values.len())
         .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
@@ -2200,7 +2248,8 @@ fn apply_active_elem(tab: &mut Table, off: usize, values: &[RawVal]) -> Result<(
     Ok(())
 }
 
-fn apply_active_data(mem: &mut LinearMemory, off: usize, data: &[u8]) -> Result<(), LinkError> {
+fn apply_active_data(mem: &mut LinearMemory, off: u64, data: &[u8]) -> Result<(), LinkError> {
+    let off = usize::try_from(off).map_err(|_| LinkError::Trap(Trap::MemoryOutOfBounds))?;
     let end = off
         .checked_add(data.len())
         .ok_or(LinkError::Trap(Trap::MemoryOutOfBounds))?;
@@ -2525,7 +2574,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, func_addr: u32) ->
 pub(crate) unsafe extern "C" fn rt_resolve_indirect(
     ctx: *mut VmCtx,
     table_idx: u32,
-    elem_idx: u32,
+    elem_idx: u64,
     expected_type_idx: u32,
 ) {
     unsafe {
@@ -2536,7 +2585,10 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
             let caller_inst = &store.instances[caller_inst_id as usize];
             let t_addr = caller_inst.table_ids[table_idx as usize] as usize;
             let tab = &store.tables[t_addr];
-            match tab.elems.get(elem_idx as usize).copied() {
+            let slot = usize::try_from(elem_idx)
+                .ok()
+                .and_then(|i| tab.elems.get(i).copied());
+            match slot {
                 None => Err(TrapCode::UndefinedElement),
                 Some(raw) if raw.is_null_ref() => Err(TrapCode::UninitializedElement),
                 Some(raw_addr) => {
@@ -2584,18 +2636,21 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
 // Memory helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) -> u32 {
+pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) -> u64 {
     let store = unsafe { VmCtx::store(ctx) };
     let inst = &store.instances[unsafe { (*ctx).instance_id as usize }];
     let m_addr = inst.memory_ids[mem_idx as usize] as usize;
     store.memories[m_addr].mem.pages()
 }
 
-pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u32) -> i32 {
+pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u64) -> i64 {
     let store = unsafe { VmCtx::store_mut(ctx) };
     let inst_id = unsafe { (*ctx).instance_id as usize };
     let m_addr = store.instances[inst_id].memory_ids[mem_idx as usize] as usize;
-    let Some(new_total) = store.total_memory_pages.checked_add(delta) else {
+    let Ok(delta_u32) = u32::try_from(delta) else {
+        return -1;
+    };
+    let Some(new_total) = store.total_memory_pages.checked_add(delta_u32) else {
         return -1;
     };
     if new_total > store.max_memory_pages {
@@ -2608,7 +2663,7 @@ pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, de
             // Update `MemoryView::byte_len` inside the stable `Box<MemoryEntity>`
             // so every linked instance sharing this memory observes the new length.
             entity.view.byte_len = entity.mem.byte_len();
-            old as i32
+            old as i64
         }
         None => -1,
     }
@@ -2639,24 +2694,21 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
     ctx: *mut VmCtx,
     dst_mem: u32,
     src_mem: u32,
-    dst_off: u32,
-    src_off: u32,
-    len: u32,
+    dst_off: u64,
+    src_off: u64,
+    len: u64,
 ) {
     unsafe {
         run_or_trap(ctx, || {
-            let d_start = dst_off as usize;
-            let s_start = src_off as usize;
-            let count = len as usize;
             let (d_addr, s_addr) = {
                 let store = VmCtx::store(ctx);
                 let inst = &store.instances[(*ctx).instance_id as usize];
                 let d_addr = inst.memory_ids[dst_mem as usize] as usize;
                 let s_addr = inst.memory_ids[src_mem as usize] as usize;
-                let d_len = store.memories[d_addr].mem.byte_len();
-                let s_len = store.memories[s_addr].mem.byte_len();
+                let d_len = store.memories[d_addr].mem.byte_len() as u64;
+                let s_len = store.memories[s_addr].mem.byte_len() as u64;
                 let ok = matches!(
-                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (dst_off.checked_add(len), src_off.checked_add(len)),
                     (Some(de), Some(se)) if de <= d_len && se <= s_len
                 );
                 if !ok {
@@ -2664,6 +2716,9 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
                 }
                 (d_addr, s_addr)
             };
+            let d_start = dst_off as usize;
+            let s_start = src_off as usize;
+            let count = len as usize;
             if count == 0 {
                 return Ok(());
             }
@@ -2724,24 +2779,24 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
 pub(crate) unsafe extern "C" fn rt_memory_fill(
     ctx: *mut VmCtx,
     mem_idx: u32,
-    dst_off: u32,
+    dst_off: u64,
     val: u32,
-    len: u32,
+    len: u64,
 ) {
     unsafe {
         run_or_trap(ctx, || {
-            let start = dst_off as usize;
-            let count = len as usize;
             let m_addr = {
                 let store = VmCtx::store(ctx);
                 let inst = &store.instances[(*ctx).instance_id as usize];
                 let m_addr = inst.memory_ids[mem_idx as usize] as usize;
-                let mem_len = store.memories[m_addr].mem.byte_len();
-                if !matches!(start.checked_add(count), Some(end) if end <= mem_len) {
+                let mem_len = store.memories[m_addr].mem.byte_len() as u64;
+                if !matches!(dst_off.checked_add(len), Some(end) if end <= mem_len) {
                     return Err(TrapCode::MemoryOutOfBounds);
                 }
                 m_addr
             };
+            let start = dst_off as usize;
+            let count = len as usize;
             let mut done = 0usize;
             while done < count {
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT)?;
@@ -2759,26 +2814,25 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
     ctx: *mut VmCtx,
     data_idx: u32,
     mem_idx: u32,
-    dst_off: u32,
+    dst_off: u64,
     src_off: u32,
     len: u32,
 ) {
     unsafe {
         run_or_trap(ctx, || {
-            let d_start = dst_off as usize;
-            let s_start = src_off as usize;
-            let count = len as usize;
             let inst_id = (*ctx).instance_id as usize;
+            let len_u64 = u64::from(len);
+            let src_u64 = u64::from(src_off);
             let m_addr = {
                 let store = VmCtx::store(ctx);
                 let inst = &store.instances[inst_id];
                 let seg_len = inst.data_segments[data_idx as usize]
                     .as_deref()
-                    .map_or(0, <[u8]>::len);
+                    .map_or(0, <[u8]>::len) as u64;
                 let m_addr = inst.memory_ids[mem_idx as usize] as usize;
-                let mem_len = store.memories[m_addr].mem.byte_len();
+                let mem_len = store.memories[m_addr].mem.byte_len() as u64;
                 let ok = matches!(
-                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (dst_off.checked_add(len_u64), src_u64.checked_add(len_u64)),
                     (Some(de), Some(se)) if de <= mem_len && se <= seg_len
                 );
                 if !ok {
@@ -2786,6 +2840,9 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
                 }
                 m_addr
             };
+            let d_start = dst_off as usize;
+            let s_start = src_off as usize;
+            let count = len as usize;
             let mut done = 0usize;
             while done < count {
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT)?;
@@ -2813,28 +2870,31 @@ pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
 // Table helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, idx: u32) -> u64 {
+pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, idx: u64) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
             let store = VmCtx::store(ctx);
             let t_addr =
                 store.instances[(*ctx).instance_id as usize].table_ids[table_idx as usize] as usize;
-            store.tables[t_addr]
-                .elems
-                .get(idx as usize)
+            usize::try_from(idx)
+                .ok()
+                .and_then(|i| store.tables[t_addr].elems.get(i))
                 .map(|v| v.as_u64())
                 .ok_or(TrapCode::UndefinedElement)
         })
     }
 }
 
-pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, idx: u32, val: u64) {
+pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, idx: u64, val: u64) {
     unsafe {
         run_or_trap(ctx, || {
             let store = VmCtx::store_mut(ctx);
             let t_addr =
                 store.instances[(*ctx).instance_id as usize].table_ids[table_idx as usize] as usize;
-            match store.tables[t_addr].elems.get_mut(idx as usize) {
+            match usize::try_from(idx)
+                .ok()
+                .and_then(|i| store.tables[t_addr].elems.get_mut(i))
+            {
                 Some(slot) => {
                     *slot = RawVal(val);
                     Ok(())
@@ -2845,19 +2905,19 @@ pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, id
     }
 }
 
-pub(crate) unsafe extern "C" fn rt_table_size(ctx: *mut VmCtx, table_idx: u32) -> u32 {
+pub(crate) unsafe extern "C" fn rt_table_size(ctx: *mut VmCtx, table_idx: u32) -> u64 {
     let store = unsafe { VmCtx::store(ctx) };
     let t_addr = store.instances[unsafe { (*ctx).instance_id as usize }].table_ids
         [table_idx as usize] as usize;
-    store.tables[t_addr].elems.len() as u32
+    store.tables[t_addr].elems.len() as u64
 }
 
 pub(crate) unsafe extern "C" fn rt_table_grow(
     ctx: *mut VmCtx,
     table_idx: u32,
     init_val: u64,
-    delta: u32,
-) -> i32 {
+    delta: u64,
+) -> i64 {
     unsafe {
         run_or_trap(ctx, || {
             let (t_addr, old, new_len, new_total) = {
@@ -2865,19 +2925,25 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
                 let t_addr = store.instances[(*ctx).instance_id as usize].table_ids
                     [table_idx as usize] as usize;
                 let tab = &store.tables[t_addr];
-                let old = tab.elems.len() as u32;
+                let old = tab.elems.len() as u64;
                 if delta == 0 {
-                    return Ok(old as i32);
+                    return Ok(old as i64);
                 }
                 let Some(new_len) = old.checked_add(delta) else {
                     return Ok(-1);
                 };
+                if !tab.is_64 && new_len > u64::from(u32::MAX) {
+                    return Ok(-1);
+                }
                 if let Some(declared_max) = tab.max
                     && new_len > declared_max
                 {
                     return Ok(-1);
                 }
-                let Some(new_total) = store.total_table_elements.checked_add(delta) else {
+                let Ok(delta_u32) = u32::try_from(delta) else {
+                    return Ok(-1);
+                };
+                let Some(new_total) = store.total_table_elements.checked_add(delta_u32) else {
                     return Ok(-1);
                 };
                 if new_total > store.max_table_elements {
@@ -2894,7 +2960,7 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
             }
             tab.elems.resize(new_len as usize, RawVal(init_val));
             store.total_table_elements = new_total;
-            Ok(old as i32)
+            Ok(old as i64)
         })
     }
 }
@@ -2902,24 +2968,24 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
 pub(crate) unsafe extern "C" fn rt_table_fill(
     ctx: *mut VmCtx,
     table_idx: u32,
-    dst: u32,
+    dst: u64,
     val: u64,
-    len: u32,
+    len: u64,
 ) {
     unsafe {
         run_or_trap(ctx, || {
-            let start = dst as usize;
-            let count = len as usize;
             let t_addr = {
                 let store = VmCtx::store(ctx);
                 let t_addr = store.instances[(*ctx).instance_id as usize].table_ids
                     [table_idx as usize] as usize;
-                let tab_len = store.tables[t_addr].elems.len();
-                if !matches!(start.checked_add(count), Some(end) if end <= tab_len) {
+                let tab_len = store.tables[t_addr].elems.len() as u64;
+                if !matches!(dst.checked_add(len), Some(end) if end <= tab_len) {
                     return Err(TrapCode::UndefinedElement);
                 }
                 t_addr
             };
+            let start = dst as usize;
+            let count = len as usize;
             let mut done = 0usize;
             while done < count {
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
@@ -2937,24 +3003,21 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
     ctx: *mut VmCtx,
     dst_tab: u32,
     src_tab: u32,
-    dst: u32,
-    src: u32,
-    len: u32,
+    dst: u64,
+    src: u64,
+    len: u64,
 ) {
     unsafe {
         run_or_trap(ctx, || {
-            let d_start = dst as usize;
-            let s_start = src as usize;
-            let count = len as usize;
             let (d_addr, s_addr) = {
                 let store = VmCtx::store(ctx);
                 let inst = &store.instances[(*ctx).instance_id as usize];
                 let d_addr = inst.table_ids[dst_tab as usize] as usize;
                 let s_addr = inst.table_ids[src_tab as usize] as usize;
-                let d_len = store.tables[d_addr].elems.len();
-                let s_len = store.tables[s_addr].elems.len();
+                let d_len = store.tables[d_addr].elems.len() as u64;
+                let s_len = store.tables[s_addr].elems.len() as u64;
                 let ok = matches!(
-                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (dst.checked_add(len), src.checked_add(len)),
                     (Some(de), Some(se)) if de <= d_len && se <= s_len
                 );
                 if !ok {
@@ -2962,6 +3025,9 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
                 }
                 (d_addr, s_addr)
             };
+            let d_start = dst as usize;
+            let s_start = src as usize;
+            let count = len as usize;
             if count == 0 {
                 return Ok(());
             }
@@ -3006,26 +3072,25 @@ pub(crate) unsafe extern "C" fn rt_table_init(
     ctx: *mut VmCtx,
     elem_idx: u32,
     table_idx: u32,
-    dst: u32,
+    dst: u64,
     src: u32,
     len: u32,
 ) {
     unsafe {
         run_or_trap(ctx, || {
-            let d_start = dst as usize;
-            let s_start = src as usize;
-            let count = len as usize;
             let inst_id = (*ctx).instance_id as usize;
+            let len_u64 = u64::from(len);
+            let src_u64 = u64::from(src);
             let t_addr = {
                 let store = VmCtx::store(ctx);
                 let inst = &store.instances[inst_id];
                 let seg_len = inst.elem_segments[elem_idx as usize]
                     .as_deref()
-                    .map_or(0, <[RawVal]>::len);
+                    .map_or(0, <[RawVal]>::len) as u64;
                 let t_addr = inst.table_ids[table_idx as usize] as usize;
-                let d_len = store.tables[t_addr].elems.len();
+                let d_len = store.tables[t_addr].elems.len() as u64;
                 let ok = matches!(
-                    (d_start.checked_add(count), s_start.checked_add(count)),
+                    (dst.checked_add(len_u64), src_u64.checked_add(len_u64)),
                     (Some(de), Some(se)) if de <= d_len && se <= seg_len
                 );
                 if !ok {
@@ -3033,6 +3098,9 @@ pub(crate) unsafe extern "C" fn rt_table_init(
                 }
                 t_addr
             };
+            let d_start = dst as usize;
+            let s_start = src as usize;
+            let count = len as usize;
             let mut done = 0usize;
             while done < count {
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
@@ -3358,7 +3426,11 @@ mod tests {
         m.tables.push(
             TableType {
                 elem_type: RefType::FuncRef,
-                limits: Limits { min: 1, max: None },
+                limits: Limits {
+                    is_64: false,
+                    min: 1,
+                    max: None,
+                },
             }
             .into(),
         );
@@ -3578,12 +3650,14 @@ mod tests {
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 2,
                 max: Some(10),
             },
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 2,
                 max: Some(10),
             },
@@ -3635,7 +3709,8 @@ mod tests {
             TableType {
                 elem_type: RefType::FuncRef,
                 limits: Limits {
-                    min: u32::MAX,
+                    is_64: false,
+                    min: u64::from(u32::MAX),
                     max: None,
                 },
             }
@@ -3668,14 +3743,22 @@ mod tests {
         tm.tables.push(
             TableType {
                 elem_type: RefType::ExternRef,
-                limits: Limits { min: 4, max: None },
+                limits: Limits {
+                    is_64: false,
+                    min: 4,
+                    max: None,
+                },
             }
             .into(),
         );
         tm.tables.push(
             TableType {
                 elem_type: RefType::ExternRef,
-                limits: Limits { min: 4, max: None },
+                limits: Limits {
+                    is_64: false,
+                    min: 4,
+                    max: None,
+                },
             }
             .into(),
         );
@@ -4029,6 +4112,7 @@ mod tests {
         });
         trap_mod.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -4108,6 +4192,7 @@ mod tests {
         });
         bulk.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -4217,6 +4302,7 @@ mod tests {
             ty: TableType {
                 elem_type: RefType::FuncRef,
                 limits: Limits {
+                    is_64: false,
                     min: 5,
                     max: Some(8),
                 },
@@ -4270,7 +4356,11 @@ mod tests {
         bad.tables.push(crate::binary::TableDef {
             ty: TableType {
                 elem_type: RefType::FuncRef,
-                limits: Limits { min: 1, max: None },
+                limits: Limits {
+                    is_64: false,
+                    min: 1,
+                    max: None,
+                },
             },
             init: Some(vec![Instr::GlobalGet(0), Instr::End]),
         });
@@ -4297,6 +4387,7 @@ mod tests {
         let shared_mem = store
             .new_memory(MemType {
                 limits: Limits {
+                    is_64: false,
                     min: 1,
                     max: Some(4),
                 },
@@ -4316,6 +4407,7 @@ mod tests {
                 TableType {
                     elem_type: RefType::FuncRef,
                     limits: Limits {
+                        is_64: false,
                         min: 4,
                         max: Some(8),
                     },
@@ -4351,6 +4443,7 @@ mod tests {
                 name: "mem0".into(),
                 desc: ImportDesc::Memory(MemType {
                     limits: Limits {
+                        is_64: false,
                         min: 1,
                         max: Some(4),
                     },
@@ -4361,6 +4454,7 @@ mod tests {
                 name: "mem1".into(),
                 desc: ImportDesc::Memory(MemType {
                     limits: Limits {
+                        is_64: false,
                         min: 1,
                         max: Some(4),
                     },
@@ -4372,6 +4466,7 @@ mod tests {
                 desc: ImportDesc::Table(TableType {
                     elem_type: RefType::FuncRef,
                     limits: Limits {
+                        is_64: false,
                         min: 4,
                         max: Some(8),
                     },
@@ -4383,6 +4478,7 @@ mod tests {
                 desc: ImportDesc::Table(TableType {
                     elem_type: RefType::FuncRef,
                     limits: Limits {
+                        is_64: false,
                         min: 4,
                         max: Some(8),
                     },
@@ -4542,6 +4638,7 @@ mod tests {
                 name: "mem".into(),
                 desc: ImportDesc::Memory(MemType {
                     limits: Limits {
+                        is_64: false,
                         min: 1,
                         max: Some(4),
                     },
@@ -4553,6 +4650,7 @@ mod tests {
                 desc: ImportDesc::Table(TableType {
                     elem_type: RefType::FuncRef,
                     limits: Limits {
+                        is_64: false,
                         min: 4,
                         max: Some(8),
                     },
@@ -4668,6 +4766,216 @@ mod tests {
         assert_eq!(
             store.call(inst_a, "mem_size_and_glob", &[]),
             Ok(vec![Val::I32(2), Val::I32(15)])
+        );
+    }
+
+    #[test]
+    fn memory64_and_table64_security_and_mixed_copy() {
+        // Verify Memory64 allocates a bounded reservation + 64 KiB guard tail (not 8 GiB).
+        let m64 = LinearMemory::new_with_mode(true, 0, Some(4), 64).unwrap();
+        assert_eq!(m64.slab_len(), 5 * 65_536);
+        assert_eq!(m64.pages(), 0);
+        drop(m64);
+
+        let mut m = Module::default();
+        // Type 0: (i64) -> (i32)
+        // Type 1: () -> (i64)
+        // Type 2: (i64, i32) -> ()
+        // Type 3: () -> (i32)
+        m.types.extend([
+            FuncType {
+                params: vec![ValType::I64],
+                results: vec![ValType::I32],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I64],
+            },
+            FuncType {
+                params: vec![ValType::I64, ValType::I32],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+        ]);
+        // mem 0: 64-bit starting at 0 pages, max 4
+        // mem 1: 32-bit starting at 1 page, max 2
+        m.memories.extend([
+            MemType {
+                limits: Limits::new64(0, Some(4)),
+            },
+            MemType {
+                limits: Limits::new(1, Some(2)),
+            },
+        ]);
+        // table 0: 64-bit funcref min 2 max 4
+        // table 1: 32-bit funcref min 2 max 4
+        m.tables.extend([
+            crate::binary::TableDef {
+                ty: TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits::new64(2, Some(4)),
+                },
+                init: None,
+            },
+            crate::binary::TableDef {
+                ty: TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits::new(2, Some(4)),
+                },
+                init: None,
+            },
+        ]);
+        // Functions:
+        // 0: load64_offset8(addr: i64) -> i32  (i32.load mem0 offset=8)
+        // 1: grow_m64() -> i64                 (memory.grow 0 (i64.const 1))
+        // 2: store64(addr: i64, v: i32)        (i32.store mem0)
+        // 3: copy_64_to_32() -> i32            (memory.copy dst=1 src=0, i32.load mem1 0)
+        // 4: callee_42() -> i32                (i32.const 42)
+        // 5: call_tab64(idx: i64) -> i32       (table.copy dst=0 src=1; call_indirect tab0 type 3)
+        m.functions.extend([0, 1, 2, 3, 3, 0]);
+        m.elements.push(ElemSegment {
+            elem_type: RefType::FuncRef,
+            mode: ElemMode::Active {
+                table_idx: 1,
+                offset: vec![Instr::I32Const(1), Instr::End],
+            },
+            items: ElemItems::FuncIndices(vec![4]),
+        });
+        m.exports.extend([
+            Export {
+                name: "load64_offset8".into(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+            Export {
+                name: "grow_m64".into(),
+                kind: ExportKind::Func,
+                index: 1,
+            },
+            Export {
+                name: "store64".into(),
+                kind: ExportKind::Func,
+                index: 2,
+            },
+            Export {
+                name: "copy_64_to_32".into(),
+                kind: ExportKind::Func,
+                index: 3,
+            },
+            Export {
+                name: "call_tab64".into(),
+                kind: ExportKind::Func,
+                index: 5,
+            },
+        ]);
+        m.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::LocalGet(0),
+                    Instr::I32Load(MemArg {
+                        align: 2,
+                        offset: 8,
+                        mem_idx: 0,
+                    }),
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::I64Const(1), Instr::MemoryGrow(0), Instr::End],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::LocalGet(0),
+                    Instr::LocalGet(1),
+                    Instr::I32Store(MemArg {
+                        align: 2,
+                        offset: 0,
+                        mem_idx: 0,
+                    }),
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    // dst=mem1 (i32), src=mem0 (i64), len=(i32 because mixed!)
+                    Instr::I32Const(0),
+                    Instr::I64Const(16),
+                    Instr::I32Const(4),
+                    Instr::MemoryCopy { dst: 1, src: 0 },
+                    Instr::I32Const(0),
+                    Instr::I32Load(MemArg {
+                        align: 2,
+                        offset: 0,
+                        mem_idx: 1,
+                    }),
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::I32Const(42), Instr::End],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    // table.copy dst=tab0 (i64), src=tab1 (i32), len=(i32 because mixed!)
+                    Instr::I64Const(0),
+                    Instr::I32Const(1),
+                    Instr::I32Const(1),
+                    Instr::TableCopy { dst: 0, src: 1 },
+                    Instr::LocalGet(0),
+                    Instr::CallIndirect {
+                        type_idx: 3,
+                        table_idx: 0,
+                    },
+                    Instr::End,
+                ],
+            },
+        ]);
+
+        let mut inst =
+            Instance::instantiate(compile(m), &Imports::new(), InstanceConfig::default()).unwrap();
+        // 0-page Memory64 load must trap cleanly (no underflow in byte_len - width).
+        assert_eq!(
+            inst.call("load64_offset8", &[Val::I64(0)]),
+            Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+        );
+        // Grow Memory64 to 1 page and write sentinel at offset 16.
+        assert_eq!(inst.call("grow_m64", &[]), Ok(vec![Val::I64(0)]));
+        assert_eq!(
+            inst.call("store64", &[Val::I64(16), Val::I32(0x1234_5678)]),
+            Ok(vec![])
+        );
+        // Valid offset-added load succeeds.
+        assert_eq!(
+            inst.call("load64_offset8", &[Val::I64(8)]),
+            Ok(vec![Val::I32(0x1234_5678)])
+        );
+        // u64 wrap-around (u64::MAX - 4 + 8 == 3) MUST trap, never wrap into low memory!
+        assert_eq!(
+            inst.call("load64_offset8", &[Val::I64(-5i64)]),
+            Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+        );
+        // Mixed 64 -> 32 memory.copy succeeds.
+        assert_eq!(
+            inst.call("copy_64_to_32", &[]),
+            Ok(vec![Val::I32(0x1234_5678)])
+        );
+        // Mixed 32 -> 64 table.copy + 64-bit call_indirect succeeds, and huge i64 idx traps.
+        assert_eq!(
+            inst.call("call_tab64", &[Val::I64(0)]),
+            Ok(vec![Val::I32(42)])
+        );
+        assert_eq!(
+            inst.call("call_tab64", &[Val::I64(i64::MAX)]),
+            Err(LinkError::Trap(Trap::UndefinedElement))
         );
     }
 }

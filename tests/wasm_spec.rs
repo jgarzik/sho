@@ -122,22 +122,27 @@ fn make_spectest_imports(store: &mut Store) -> Imports {
         .new_table(
             TableType {
                 elem_type: RefType::FuncRef,
-                limits: Limits {
-                    min: 10,
-                    max: Some(20),
-                },
+                limits: Limits::new(10, Some(20)),
             },
             Val::FuncRef(None),
         )
         .unwrap();
     imports.add_table("spectest", "table", tab);
 
+    let tab64 = store
+        .new_table(
+            TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits::new64(10, Some(20)),
+            },
+            Val::FuncRef(None),
+        )
+        .unwrap();
+    imports.add_table("spectest", "table64", tab64);
+
     let mem = store
         .new_memory(MemType {
-            limits: Limits {
-                min: 1,
-                max: Some(2),
-            },
+            limits: Limits::new(1, Some(2)),
         })
         .unwrap();
     imports.add_memory("spectest", "memory", mem);
@@ -773,7 +778,7 @@ fn collect_wast_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
 /// Subdirectories of the pinned Core 3.0 `test/core/` corpus that belong to
 /// proposals not yet implemented. Each directory is removed here as its phase
 /// lands.
-const DEFERRED_SUBDIRS: &[&str] = &["gc", "memory64", "exceptions", "simd", "relaxed-simd"];
+const DEFERRED_SUBDIRS: &[&str] = &["gc", "exceptions", "simd", "relaxed-simd"];
 
 fn resolve_cached_spec_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/spec");

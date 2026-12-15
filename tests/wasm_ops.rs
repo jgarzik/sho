@@ -1473,6 +1473,7 @@ fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
     let mut m = AstModule::default();
     m.memories.push(MemType {
         limits: Limits {
+            is_64: false,
             min: 1,
             max: Some(2),
         },
@@ -1661,6 +1662,7 @@ fn tables_references_return_call_indirect_and_externref() {
         TableType {
             elem_type: RefType::FuncRef,
             limits: Limits {
+                is_64: false,
                 min: 2,
                 max: Some(4),
             },
@@ -1672,6 +1674,7 @@ fn tables_references_return_call_indirect_and_externref() {
         TableType {
             elem_type: RefType::ExternRef,
             limits: Limits {
+                is_64: false,
                 min: 2,
                 max: Some(2),
             },

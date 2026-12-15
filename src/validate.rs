@@ -11,9 +11,14 @@ use std::fmt;
 
 use crate::binary::{
     BlockType, DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, FuncType, GlobalType,
-    ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MemArg, MemType, Module, RefType, TableType,
-    ValType,
+    ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemArg, MemType, Module, RefType,
+    TableType, ValType,
 };
+
+#[inline]
+const fn addr_ty(is_64: bool) -> ValType {
+    if is_64 { ValType::I64 } else { ValType::I32 }
+}
 
 /// Errors returned while validating a decoded WebAssembly [`Module`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,8 +32,8 @@ pub enum ValidateError {
     ElemIndexOutOfBounds(u32),
     DataIndexOutOfBounds(u32),
     LabelIndexOutOfBounds(u32),
-    InvalidLimits { min: u32, max: u32 },
-    MemorySizeExceedsLimit(u32),
+    InvalidLimits { min: u64, max: u64 },
+    MemorySizeExceedsLimit(u64),
     DuplicateExport(String),
     InvalidStartSignature,
     DataCountMismatch { declared: u32, actual: usize },
@@ -63,10 +68,7 @@ impl fmt::Display for ValidateError {
             Self::LabelIndexOutOfBounds(i) => write!(f, "branch label depth {i} out of bounds"),
             Self::InvalidLimits { min, max } => write!(f, "limits min ({min}) > max ({max})"),
             Self::MemorySizeExceedsLimit(p) => {
-                write!(
-                    f,
-                    "memory size {p} pages exceeds 32-bit limit ({MAX_MEM32_PAGES})"
-                )
+                write!(f, "memory size {p} pages exceeds address-space limit")
             }
             Self::DuplicateExport(name) => write!(f, "duplicate export name `{name}`"),
             Self::InvalidStartSignature => write!(f, "start function must have type [] -> []"),
@@ -450,7 +452,8 @@ pub fn validate_module_with_config(
                     found: elem.elem_type,
                 });
             }
-            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
+            let off_ty = addr_ty(tables[*table_idx as usize].limits.is_64);
+            validate_const_expr(offset, off_ty, &globals, func_types.len())?;
         }
         match &elem.items {
             ElemItems::FuncIndices(idxs) => {
@@ -485,7 +488,8 @@ pub fn validate_module_with_config(
     for seg in &module.data {
         if let DataMode::Active { mem_idx, offset } = &seg.mode {
             check_mem_idx(memories.len(), *mem_idx)?;
-            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
+            let off_ty = addr_ty(memories[*mem_idx as usize].limits.is_64);
+            validate_const_expr(offset, off_ty, &globals, func_types.len())?;
         }
     }
 
@@ -573,6 +577,20 @@ fn check_global_idx(len: usize, idx: u32) -> Result<(), ValidateError> {
 }
 
 fn check_limits(limits: Limits) -> Result<(), ValidateError> {
+    if !limits.is_64 {
+        let cap = u64::from(u32::MAX);
+        if limits.min > cap {
+            return Err(ValidateError::InvalidLimits {
+                min: limits.min,
+                max: cap,
+            });
+        }
+        if let Some(max) = limits.max
+            && max > cap
+        {
+            return Err(ValidateError::InvalidLimits { min: max, max: cap });
+        }
+    }
     if let Some(max) = limits.max
         && limits.min > max
     {
@@ -586,11 +604,16 @@ fn check_limits(limits: Limits) -> Result<(), ValidateError> {
 
 fn check_mem_limits(limits: Limits) -> Result<(), ValidateError> {
     check_limits(limits)?;
-    if limits.min > MAX_MEM32_PAGES {
+    let cap = if limits.is_64 {
+        MAX_MEM64_PAGES
+    } else {
+        u64::from(MAX_MEM32_PAGES)
+    };
+    if limits.min > cap {
         return Err(ValidateError::MemorySizeExceedsLimit(limits.min));
     }
     if let Some(max) = limits.max
-        && max > MAX_MEM32_PAGES
+        && max > cap
     {
         return Err(ValidateError::MemorySizeExceedsLimit(max));
     }
@@ -957,7 +980,7 @@ impl<'a> FuncValidator<'a> {
         Ok(())
     }
 
-    fn check_memarg(&self, ma: MemArg, natural_align: u32) -> Result<(), ValidateError> {
+    fn check_memarg(&self, ma: MemArg, natural_align: u32) -> Result<ValType, ValidateError> {
         check_mem_idx(self.ctx.memories.len(), ma.mem_idx)?;
         if ma.align > natural_align {
             return Err(ValidateError::AlignmentTooLarge {
@@ -965,10 +988,11 @@ impl<'a> FuncValidator<'a> {
                 natural: natural_align,
             });
         }
-        if ma.offset > u64::from(u32::MAX) {
+        let is_64 = self.ctx.memories[ma.mem_idx as usize].limits.is_64;
+        if !is_64 && ma.offset > u64::from(u32::MAX) {
             return Err(ValidateError::InvalidMemOffset);
         }
-        Ok(())
+        Ok(addr_ty(is_64))
     }
 
     fn check_load(
@@ -977,8 +1001,8 @@ impl<'a> FuncValidator<'a> {
         natural_align: u32,
         res: ValType,
     ) -> Result<(), ValidateError> {
-        self.check_memarg(ma, natural_align)?;
-        self.pop_expect(ValType::I32)?;
+        let idx_ty = self.check_memarg(ma, natural_align)?;
+        self.pop_expect(idx_ty)?;
         self.push_val(res);
         Ok(())
     }
@@ -989,9 +1013,9 @@ impl<'a> FuncValidator<'a> {
         natural_align: u32,
         val: ValType,
     ) -> Result<(), ValidateError> {
-        self.check_memarg(ma, natural_align)?;
+        let idx_ty = self.check_memarg(ma, natural_align)?;
         self.pop_expect(val)?;
-        self.pop_expect(ValType::I32)?;
+        self.pop_expect(idx_ty)?;
         Ok(())
     }
 
@@ -1110,11 +1134,11 @@ impl<'a> FuncValidator<'a> {
                 table_idx,
             } => {
                 check_table_idx(self.ctx.tables.len(), table_idx)?;
-                let elem = self.ctx.tables[table_idx as usize].elem_type;
-                if elem != RefType::FuncRef {
+                let tab = self.ctx.tables[table_idx as usize];
+                if tab.elem_type != RefType::FuncRef {
                     return Err(ValidateError::TableTypeMismatch {
                         expected: RefType::FuncRef,
-                        found: elem,
+                        found: tab.elem_type,
                     });
                 }
                 let sig = self
@@ -1122,7 +1146,7 @@ impl<'a> FuncValidator<'a> {
                     .types
                     .get(type_idx as usize)
                     .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?;
-                self.pop_expect(ValType::I32)?;
+                self.pop_expect(addr_ty(tab.limits.is_64))?;
                 self.pop_expect_many(&sig.params)?;
                 self.push_vals(&sig.results);
             }
@@ -1144,11 +1168,11 @@ impl<'a> FuncValidator<'a> {
                 table_idx,
             } => {
                 check_table_idx(self.ctx.tables.len(), table_idx)?;
-                let elem = self.ctx.tables[table_idx as usize].elem_type;
-                if elem != RefType::FuncRef {
+                let tab = self.ctx.tables[table_idx as usize];
+                if tab.elem_type != RefType::FuncRef {
                     return Err(ValidateError::TableTypeMismatch {
                         expected: RefType::FuncRef,
-                        found: elem,
+                        found: tab.elem_type,
                     });
                 }
                 let sig = self
@@ -1163,7 +1187,7 @@ impl<'a> FuncValidator<'a> {
                         found: format!("{:?}", sig.results),
                     });
                 }
-                self.pop_expect(ValType::I32)?;
+                self.pop_expect(addr_ty(tab.limits.is_64))?;
                 self.pop_expect_many(&sig.params)?;
                 self.mark_unreachable();
             }
@@ -1275,15 +1299,17 @@ impl<'a> FuncValidator<'a> {
             // Tables
             Instr::TableGet(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
-                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
-                self.pop_expect(ValType::I32)?;
+                let tab = self.ctx.tables[idx as usize];
+                let ty = ValType::from_ref_type(tab.elem_type);
+                self.pop_expect(addr_ty(tab.limits.is_64))?;
                 self.push_val(ty);
             }
             Instr::TableSet(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
-                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
+                let tab = self.ctx.tables[idx as usize];
+                let ty = ValType::from_ref_type(tab.elem_type);
                 self.pop_expect(ty)?;
-                self.pop_expect(ValType::I32)?;
+                self.pop_expect(addr_ty(tab.limits.is_64))?;
             }
             Instr::TableInit {
                 elem_idx,
@@ -1295,16 +1321,16 @@ impl<'a> FuncValidator<'a> {
                     .elements
                     .get(elem_idx as usize)
                     .ok_or(ValidateError::ElemIndexOutOfBounds(elem_idx))?;
-                let tab_ty = self.ctx.tables[table_idx as usize].elem_type;
-                if elem.elem_type != tab_ty {
+                let tab = self.ctx.tables[table_idx as usize];
+                if elem.elem_type != tab.elem_type {
                     return Err(ValidateError::TableTypeMismatch {
-                        expected: tab_ty,
+                        expected: tab.elem_type,
                         found: elem.elem_type,
                     });
                 }
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?; // len (always i32)
+                self.pop_expect(ValType::I32)?; // src in elem segment (always i32)
+                self.pop_expect(addr_ty(tab.limits.is_64))?; // dst in table
             }
             Instr::ElemDrop(elem_idx) => {
                 if (elem_idx as usize) >= self.ctx.elements.len() {
@@ -1314,35 +1340,41 @@ impl<'a> FuncValidator<'a> {
             Instr::TableCopy { dst, src } => {
                 check_table_idx(self.ctx.tables.len(), dst)?;
                 check_table_idx(self.ctx.tables.len(), src)?;
-                let dst_ty = self.ctx.tables[dst as usize].elem_type;
-                let src_ty = self.ctx.tables[src as usize].elem_type;
-                if dst_ty != src_ty {
+                let dst_tab = self.ctx.tables[dst as usize];
+                let src_tab = self.ctx.tables[src as usize];
+                if dst_tab.elem_type != src_tab.elem_type {
                     return Err(ValidateError::TableTypeMismatch {
-                        expected: dst_ty,
-                        found: src_ty,
+                        expected: dst_tab.elem_type,
+                        found: src_tab.elem_type,
                     });
                 }
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
+                // Core 3.0: copy length is i64 only if BOTH tables are 64-bit.
+                let len_ty = addr_ty(dst_tab.limits.is_64 && src_tab.limits.is_64);
+                self.pop_expect(len_ty)?;
+                self.pop_expect(addr_ty(src_tab.limits.is_64))?;
+                self.pop_expect(addr_ty(dst_tab.limits.is_64))?;
             }
             Instr::TableGrow(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
-                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
-                self.pop_expect(ValType::I32)?;
+                let tab = self.ctx.tables[idx as usize];
+                let ty = ValType::from_ref_type(tab.elem_type);
+                let idx_ty = addr_ty(tab.limits.is_64);
+                self.pop_expect(idx_ty)?;
                 self.pop_expect(ty)?;
-                self.push_val(ValType::I32);
+                self.push_val(idx_ty);
             }
             Instr::TableSize(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
-                self.push_val(ValType::I32);
+                self.push_val(addr_ty(self.ctx.tables[idx as usize].limits.is_64));
             }
             Instr::TableFill(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
-                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
-                self.pop_expect(ValType::I32)?;
+                let tab = self.ctx.tables[idx as usize];
+                let ty = ValType::from_ref_type(tab.elem_type);
+                let idx_ty = addr_ty(tab.limits.is_64);
+                self.pop_expect(idx_ty)?;
                 self.pop_expect(ty)?;
-                self.pop_expect(ValType::I32)?;
+                self.pop_expect(idx_ty)?;
             }
 
             // Memory loads & stores
@@ -1373,12 +1405,13 @@ impl<'a> FuncValidator<'a> {
 
             Instr::MemorySize(m) => {
                 check_mem_idx(self.ctx.memories.len(), m)?;
-                self.push_val(ValType::I32);
+                self.push_val(addr_ty(self.ctx.memories[m as usize].limits.is_64));
             }
             Instr::MemoryGrow(m) => {
                 check_mem_idx(self.ctx.memories.len(), m)?;
-                self.pop_expect(ValType::I32)?;
-                self.push_val(ValType::I32);
+                let idx_ty = addr_ty(self.ctx.memories[m as usize].limits.is_64);
+                self.pop_expect(idx_ty)?;
+                self.push_val(idx_ty);
             }
             Instr::MemoryInit { data_idx, mem_idx } => {
                 if self.ctx.data_count.is_none() {
@@ -1388,9 +1421,9 @@ impl<'a> FuncValidator<'a> {
                 if (data_idx as usize) >= self.ctx.num_data {
                     return Err(ValidateError::DataIndexOutOfBounds(data_idx));
                 }
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?; // len (always i32)
+                self.pop_expect(ValType::I32)?; // src in data segment (always i32)
+                self.pop_expect(addr_ty(self.ctx.memories[mem_idx as usize].limits.is_64))?;
             }
             Instr::DataDrop(data_idx) => {
                 if self.ctx.data_count.is_none() {
@@ -1403,15 +1436,19 @@ impl<'a> FuncValidator<'a> {
             Instr::MemoryCopy { dst, src } => {
                 check_mem_idx(self.ctx.memories.len(), dst)?;
                 check_mem_idx(self.ctx.memories.len(), src)?;
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
+                let dst64 = self.ctx.memories[dst as usize].limits.is_64;
+                let src64 = self.ctx.memories[src as usize].limits.is_64;
+                // Core 3.0: copy length is i64 only if BOTH memories are 64-bit.
+                self.pop_expect(addr_ty(dst64 && src64))?;
+                self.pop_expect(addr_ty(src64))?;
+                self.pop_expect(addr_ty(dst64))?;
             }
             Instr::MemoryFill(m) => {
                 check_mem_idx(self.ctx.memories.len(), m)?;
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
-                self.pop_expect(ValType::I32)?;
+                let idx_ty = addr_ty(self.ctx.memories[m as usize].limits.is_64);
+                self.pop_expect(idx_ty)?; // len
+                self.pop_expect(ValType::I32)?; // val (always i32)
+                self.pop_expect(idx_ty)?; // dst
             }
 
             // Constants
@@ -1703,7 +1740,11 @@ mod tests {
             ],
         );
         m.memories.push(MemType {
-            limits: Limits { min: 1, max: None },
+            limits: Limits {
+                is_64: false,
+                min: 1,
+                max: None,
+            },
         });
         assert_eq!(
             validate_module(m),
@@ -1800,7 +1841,11 @@ mod tests {
             ],
         );
         m.memories.push(MemType {
-            limits: Limits { min: 1, max: None },
+            limits: Limits {
+                is_64: false,
+                min: 1,
+                max: None,
+            },
         });
         m.data.push(crate::binary::DataSegment {
             mode: DataMode::Passive,
@@ -1862,6 +1907,7 @@ mod tests {
         let mut m = Module::default();
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 4,
                 max: Some(2),
             },
@@ -1873,13 +1919,16 @@ mod tests {
         let mut m = Module::default();
         m.memories.push(MemType {
             limits: Limits {
-                min: MAX_MEM32_PAGES + 1,
+                is_64: false,
+                min: u64::from(MAX_MEM32_PAGES) + 1,
                 max: None,
             },
         });
         assert_eq!(
             validate_module(m),
-            Err(ValidateError::MemorySizeExceedsLimit(MAX_MEM32_PAGES + 1))
+            Err(ValidateError::MemorySizeExceedsLimit(
+                u64::from(MAX_MEM32_PAGES) + 1
+            ))
         );
 
         // 6. Undeclared ref.func must fail; untyped select on funcref must fail.
@@ -1924,14 +1973,22 @@ mod tests {
         m.tables.push(
             TableType {
                 elem_type: RefType::FuncRef,
-                limits: Limits { min: 1, max: None },
+                limits: Limits {
+                    is_64: false,
+                    min: 1,
+                    max: None,
+                },
             }
             .into(),
         );
         m.tables.push(
             TableType {
                 elem_type: RefType::ExternRef,
-                limits: Limits { min: 1, max: None },
+                limits: Limits {
+                    is_64: false,
+                    min: 1,
+                    max: None,
+                },
             }
             .into(),
         );

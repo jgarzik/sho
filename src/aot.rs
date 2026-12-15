@@ -35,7 +35,7 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 4); // format version
+    h = fnv_mix(h, 5); // format version
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
@@ -188,7 +188,7 @@ pub struct StaticTable {
 #[derive(Clone, Copy, Debug)]
 pub struct StaticActiveElem {
     pub table_idx: u32,
-    pub offset: u32,
+    pub offset: u64,
     pub values: &'static [RawVal],
 }
 
@@ -203,7 +203,7 @@ pub struct StaticDataRange {
 #[derive(Clone, Copy, Debug)]
 pub struct StaticActiveData {
     pub mem_idx: u32,
-    pub offset: u32,
+    pub offset: u64,
     pub range: StaticDataRange,
 }
 
@@ -376,7 +376,7 @@ pub fn emit_builtin_from_bytes_with_config(
     sorted_exports.sort_unstable_by_key(|(n, _, _)| *n);
 
     // Pre-fold element segments (active offsets/values + passive value arrays).
-    let mut active_elems: Vec<(u32, u32, Vec<RawVal>)> = Vec::new();
+    let mut active_elems: Vec<(u32, u64, Vec<RawVal>)> = Vec::new();
     let mut passive_elems: Vec<Option<Vec<RawVal>>> = Vec::with_capacity(module.elements.len());
     for seg in &module.elements {
         let values: Vec<RawVal> = match &seg.items {
@@ -388,7 +388,12 @@ pub fn emit_builtin_from_bytes_with_config(
         };
         match &seg.mode {
             ElemMode::Active { table_idx, offset } => {
-                let off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64() as u32;
+                let raw_off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64();
+                let off = if validated.tables()[*table_idx as usize].limits.is_64 {
+                    raw_off
+                } else {
+                    u64::from(raw_off as u32)
+                };
                 active_elems.push((*table_idx, off, values));
                 passive_elems.push(None);
             }
@@ -399,7 +404,7 @@ pub fn emit_builtin_from_bytes_with_config(
 
     // Pack all active + passive data segments into one contiguous binary `.rodata` blob.
     let mut data_blob: Vec<u8> = Vec::new();
-    let mut active_data: Vec<(u32, u32, usize, usize)> = Vec::new();
+    let mut active_data: Vec<(u32, u64, usize, usize)> = Vec::new();
     let mut passive_data: Vec<Option<(usize, usize)>> = Vec::with_capacity(module.data.len());
     for seg in &module.data {
         let start = data_blob.len();
@@ -407,7 +412,12 @@ pub fn emit_builtin_from_bytes_with_config(
         data_blob.extend_from_slice(&seg.data);
         match &seg.mode {
             DataMode::Active { mem_idx, offset } => {
-                let off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64() as u32;
+                let raw_off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64();
+                let off = if validated.memories()[*mem_idx as usize].limits.is_64 {
+                    raw_off
+                } else {
+                    u64::from(raw_off as u32)
+                };
                 active_data.push((*mem_idx, off, start, len));
                 passive_data.push(None);
             }
@@ -577,8 +587,8 @@ pub fn emit_builtin_from_bytes_with_config(
     for mt in &module.memories {
         writeln!(
             src,
-            "    ::sho::binary::MemType {{ limits: ::sho::binary::Limits {{ min: {}, max: {:?} }} }},",
-            mt.limits.min, mt.limits.max
+            "    ::sho::binary::MemType {{ limits: ::sho::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }},",
+            mt.limits.is_64, mt.limits.min, mt.limits.max
         )
         .unwrap();
     }
@@ -588,8 +598,9 @@ pub fn emit_builtin_from_bytes_with_config(
     for (td, init) in module.tables.iter().zip(folded_tables.iter()) {
         writeln!(
             src,
-            "    ::sho::aot::StaticTable {{ ty: ::sho::binary::TableType {{ elem_type: {}, limits: ::sho::binary::Limits {{ min: {}, max: {:?} }} }}, init: ::sho::RawVal({:#x}u64) }},",
+            "    ::sho::aot::StaticTable {{ ty: ::sho::binary::TableType {{ elem_type: {}, limits: ::sho::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }}, init: ::sho::RawVal({:#x}u64) }},",
             fmt_ref_type(td.ty.elem_type),
+            td.ty.limits.is_64,
             td.ty.limits.min,
             td.ty.limits.max,
             init.as_u64()

@@ -2599,6 +2599,7 @@ mod tests {
         });
         sender_mod.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -2641,6 +2642,7 @@ mod tests {
         });
         recv_mod.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -2757,6 +2759,7 @@ mod tests {
             });
             m.memories.push(MemType {
                 limits: Limits {
+                    is_64: false,
                     min: 1,
                     max: Some(1),
                 },
@@ -2807,6 +2810,7 @@ mod tests {
         });
         bully.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 64,
                 max: Some(64),
             },
@@ -2884,6 +2888,7 @@ mod tests {
         });
         start_ipc.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3044,6 +3049,7 @@ mod tests {
             });
             recv_mod.memories.push(MemType {
                 limits: Limits {
+                    is_64: false,
                     min: 1,
                     max: Some(1),
                 },
@@ -3141,6 +3147,7 @@ mod tests {
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3244,6 +3251,7 @@ mod tests {
         });
         log_mod.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3312,6 +3320,7 @@ mod tests {
         });
         fuel_log.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3356,6 +3365,7 @@ mod tests {
         });
         send_mod.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3422,6 +3432,7 @@ mod tests {
         });
         empty_log_mod.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3496,6 +3507,7 @@ mod tests {
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3598,6 +3610,7 @@ mod tests {
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3738,6 +3751,7 @@ mod tests {
         });
         flood.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3787,6 +3801,7 @@ mod tests {
         });
         mid_fuel.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },
@@ -3910,6 +3925,7 @@ mod tests {
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(1),
             },

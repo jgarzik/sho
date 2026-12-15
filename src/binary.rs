@@ -20,6 +20,9 @@ pub const PAGE_SIZE: u32 = 65_536;
 /// Maximum 32-bit linear memory pages (4 GiB / 64 KiB).
 pub const MAX_MEM32_PAGES: u32 = 65_536;
 
+/// Maximum 64-bit linear memory pages (2^64 / 64 KiB = 2^48).
+pub const MAX_MEM64_PAGES: u64 = 1u64 << 48;
+
 /// Default defensive cap on raw module binary size (32 MiB).
 pub const DEFAULT_MAX_MODULE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -223,11 +226,37 @@ pub enum BlockType {
     TypeIdx(u32),
 }
 
-/// Memory or table size limits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Memory or table size limits (32-bit or Core 3.0 64-bit `memory64`/`table64`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
-    pub min: u32,
-    pub max: Option<u32>,
+    pub is_64: bool,
+    pub min: u64,
+    pub max: Option<u64>,
+}
+
+impl Limits {
+    /// Constructs 32-bit limits (`is_64 = false`).
+    #[inline]
+    pub const fn new(min: u32, max: Option<u32>) -> Self {
+        Self {
+            is_64: false,
+            min: min as u64,
+            max: match max {
+                Some(m) => Some(m as u64),
+                None => None,
+            },
+        }
+    }
+
+    /// Constructs 64-bit limits (`is_64 = true`) for Memory64 / Table64.
+    #[inline]
+    pub const fn new64(min: u64, max: Option<u64>) -> Self {
+        Self {
+            is_64: true,
+            min,
+            max,
+        }
+    }
 }
 
 /// Linear memory descriptor.
@@ -905,19 +934,29 @@ impl<'a> Reader<'a> {
         if (flags & 0x02) != 0 {
             return Err(DecodeError::UnsupportedFeature("threads / shared memory"));
         }
-        if (flags & 0x04) != 0 {
-            return Err(DecodeError::UnsupportedFeature("memory64"));
-        }
-        if flags > 0x01 {
+        if (flags & !0x05) != 0 {
             return Err(DecodeError::InvalidLimitsFlags(flags));
         }
-        let min = self.read_u32()?;
-        let max = if (flags & 0x01) != 0 {
-            Some(self.read_u32()?)
+        let has_max = (flags & 0x01) != 0;
+        let is_64 = (flags & 0x04) != 0;
+        let (min, max) = if is_64 {
+            let min = self.read_u64()?;
+            let max = if has_max {
+                Some(self.read_u64()?)
+            } else {
+                None
+            };
+            (min, max)
         } else {
-            None
+            let min = u64::from(self.read_u32()?);
+            let max = if has_max {
+                Some(u64::from(self.read_u32()?))
+            } else {
+                None
+            };
+            (min, max)
         };
-        Ok(Limits { min, max })
+        Ok(Limits { is_64, min, max })
     }
 
     fn read_table_type(&mut self) -> Result<TableType, DecodeError> {
@@ -1854,15 +1893,14 @@ mod tests {
             Err(DecodeError::UnsupportedFeature(_))
         ));
 
-        // Memory64 flag (bit 2 = 0x04) fails explicitly.
+        // Memory64 flag (bit 2 = 0x04) decodes as 64-bit limits.
         let mem64 = &[
             0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
-            0x05, 0x03, 0x01, 0x04, 0x01, // memory section with flag 0x04
+            0x05, 0x03, 0x01, 0x04, 0x01, // memory section with flag 0x04, min=1
         ];
-        assert!(matches!(
-            decode_module(mem64),
-            Err(DecodeError::UnsupportedFeature("memory64"))
-        ));
+        let decoded64 = decode_module(mem64).expect("memory64 decodes");
+        assert_eq!(decoded64.memories.len(), 1);
+        assert_eq!(decoded64.memories[0].limits, Limits::new64(1, None));
 
         // SIMD prefix (0xFD) fails explicitly inside function body.
         let simd_fn = &[
@@ -2078,7 +2116,7 @@ mod tests {
             TableDef {
                 ty: TableType {
                     elem_type: RefType::FuncRef,
-                    limits: Limits { min: 4, max: None },
+                    limits: Limits::new(4, None),
                 },
                 init: Some(vec![Instr::RefFunc(0), Instr::End]),
             }

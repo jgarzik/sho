@@ -373,6 +373,7 @@ pub(crate) fn compile_to_pic(
             layout,
             stack_height: 0,
             ctrls: Vec::new(),
+            oob_trap_lbl: None,
             config,
         };
         fc.compile_function(func_labels[func_idx], &body.body)?;
@@ -523,10 +524,41 @@ struct FuncCompiler<'a> {
     layout: FuncLayout,
     stack_height: usize,
     ctrls: Vec<CtrlEntry>,
+    oob_trap_lbl: Option<Label>,
     config: CompileConfig,
 }
 
 impl<'a> FuncCompiler<'a> {
+    #[inline]
+    fn mem_is_64(&self, mem_idx: u32) -> bool {
+        self.validated.memories()[mem_idx as usize].limits.is_64
+    }
+
+    #[inline]
+    fn table_is_64(&self, table_idx: u32) -> bool {
+        self.validated.tables()[table_idx as usize].limits.is_64
+    }
+
+    #[inline]
+    fn pop_slot_addr(&mut self, is_64: bool, reg: Reg) {
+        if is_64 {
+            self.pop_slot64(reg);
+        } else {
+            self.pop_slot32(reg);
+        }
+    }
+
+    #[inline]
+    fn oob_trap_label(&mut self) -> Label {
+        match self.oob_trap_lbl {
+            Some(lbl) => lbl,
+            None => {
+                let lbl = self.asm.label();
+                self.oob_trap_lbl = Some(lbl);
+                lbl
+            }
+        }
+    }
     /// Reserved frame slots at `[rbp - 8]` (`VMCTX`) and `[rbp - 16]` (`MEM0`).
     const SAVED_CTX_SLOTS: usize = 2;
 
@@ -789,6 +821,11 @@ impl<'a> FuncCompiler<'a> {
         // Cold stack-overflow trap path (`rsp` is 16-byte aligned and above host headroom).
         self.asm.bind(stack_overflow_lbl);
         self.emit_trap(TrapCode::CallStackExhausted);
+        // Shared cold out-of-bounds memory trap path for Memory64 loads/stores.
+        if let Some(oob_lbl) = self.oob_trap_lbl {
+            self.asm.bind(oob_lbl);
+            self.emit_trap(TrapCode::MemoryOutOfBounds);
+        }
         Ok(())
     }
 
@@ -1006,17 +1043,19 @@ impl<'a> FuncCompiler<'a> {
 
             // Tables
             Instr::TableGet(table_idx) => {
+                let is_64 = self.table_is_64(table_idx);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::Rdx);
+                self.pop_slot_addr(is_64, Reg::Rdx);
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_get));
                 self.push_slot(Reg::Rax);
             }
             Instr::TableSet(table_idx) => {
+                let is_64 = self.table_is_64(table_idx);
                 self.emit_sync_fuel_to_ctx();
                 self.pop_slot64(Reg::Rcx); // val
-                self.pop_slot32(Reg::Rdx); // idx
+                self.pop_slot_addr(is_64, Reg::Rdx); // idx
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_set));
@@ -1028,8 +1067,9 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::TableGrow(table_idx) => {
+                let is_64 = self.table_is_64(table_idx);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::Rcx); // delta
+                self.pop_slot_addr(is_64, Reg::Rcx); // delta
                 self.pop_slot64(Reg::Rdx); // init_val
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
@@ -1038,20 +1078,23 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::TableFill(table_idx) => {
+                let is_64 = self.table_is_64(table_idx);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::R8); // len
+                self.pop_slot_addr(is_64, Reg::R8); // len
                 self.pop_slot64(Reg::Rcx); // val
-                self.pop_slot32(Reg::Rdx); // dst
+                self.pop_slot_addr(is_64, Reg::Rdx); // dst
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_fill));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::TableCopy { dst, src } => {
+                let dst64 = self.table_is_64(dst);
+                let src64 = self.table_is_64(src);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::R9); // len
-                self.pop_slot32(Reg::R8); // src_off
-                self.pop_slot32(Reg::Rcx); // dst_off
+                self.pop_slot_addr(dst64 && src64, Reg::R9); // len
+                self.pop_slot_addr(src64, Reg::R8); // src_off
+                self.pop_slot_addr(dst64, Reg::Rcx); // dst_off
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, dst);
                 self.asm.mov_ri32(Reg::Rdx, src);
@@ -1062,10 +1105,11 @@ impl<'a> FuncCompiler<'a> {
                 elem_idx,
                 table_idx,
             } => {
+                let is_64 = self.table_is_64(table_idx);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::R9); // len
-                self.pop_slot32(Reg::R8); // src_off
-                self.pop_slot32(Reg::Rcx); // dst_off
+                self.pop_slot32(Reg::R9); // len (always i32)
+                self.pop_slot32(Reg::R8); // src_off (always i32)
+                self.pop_slot_addr(is_64, Reg::Rcx); // dst_off
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, elem_idx);
                 self.asm.mov_ri32(Reg::Rdx, table_idx);
@@ -1078,54 +1122,54 @@ impl<'a> FuncCompiler<'a> {
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, elem_drop));
             }
 
-            // Memory loads (guard-page SFI: zero bounds-check branch!)
+            // Memory loads (32-bit: zero-branch guard-page SFI; 64-bit: Spectre-clamped bounds check)
             Instr::I32Load(ma) | Instr::F32Load(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 4);
                 self.asm.load32_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I64Load(ma) | Instr::F64Load(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 8);
                 self.asm.load64_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I32Load8U(ma) | Instr::I64Load8U(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 1);
                 self.asm.load_u8_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I32Load16U(ma) | Instr::I64Load16U(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 2);
                 self.asm.load_u16_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I32Load8S(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 1);
                 self.asm.load_s8_32_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I32Load16S(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 2);
                 self.asm.load_s16_32_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I64Load8S(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 1);
                 self.asm.load_s8_64_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I64Load16S(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 2);
                 self.asm.load_s16_64_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I64Load32S(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 4);
                 self.asm.load_s32_64_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
             Instr::I64Load32U(ma) => {
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 4);
                 self.asm.load32_idx(Reg::Rax, base, Reg::Rax);
                 self.push_slot(Reg::Rax);
             }
@@ -1133,22 +1177,22 @@ impl<'a> FuncCompiler<'a> {
             // Memory stores
             Instr::I32Store(ma) | Instr::F32Store(ma) | Instr::I64Store32(ma) => {
                 self.pop_slot64(Reg::Rdx);
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 4);
                 self.asm.store32_idx(base, Reg::Rax, Reg::Rdx);
             }
             Instr::I64Store(ma) | Instr::F64Store(ma) => {
                 self.pop_slot64(Reg::Rdx);
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 8);
                 self.asm.store64_idx(base, Reg::Rax, Reg::Rdx);
             }
             Instr::I32Store8(ma) | Instr::I64Store8(ma) => {
                 self.pop_slot64(Reg::Rdx);
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 1);
                 self.asm.store8_idx(base, Reg::Rax, Reg::Rdx);
             }
             Instr::I32Store16(ma) | Instr::I64Store16(ma) => {
                 self.pop_slot64(Reg::Rdx);
-                let base = self.prep_mem_addr(ma);
+                let base = self.prep_mem_addr(ma, 2);
                 self.asm.store16_idx(base, Reg::Rax, Reg::Rdx);
             }
 
@@ -1159,17 +1203,20 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::MemoryGrow(mem_idx) => {
-                self.pop_slot32(Reg::Rdx);
+                let is_64 = self.mem_is_64(mem_idx);
+                self.pop_slot_addr(is_64, Reg::Rdx);
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, mem_idx);
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, memory_grow));
                 self.push_slot(Reg::Rax);
             }
             Instr::MemoryCopy { dst, src } => {
+                let dst64 = self.mem_is_64(dst);
+                let src64 = self.mem_is_64(src);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::R9); // len
-                self.pop_slot32(Reg::R8); // src_off
-                self.pop_slot32(Reg::Rcx); // dst_off
+                self.pop_slot_addr(dst64 && src64, Reg::R9); // len
+                self.pop_slot_addr(src64, Reg::R8); // src_off
+                self.pop_slot_addr(dst64, Reg::Rcx); // dst_off
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, dst);
                 self.asm.mov_ri32(Reg::Rdx, src);
@@ -1177,20 +1224,22 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::MemoryFill(mem_idx) => {
+                let is_64 = self.mem_is_64(mem_idx);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::R8); // len
-                self.pop_slot32(Reg::Rcx); // val
-                self.pop_slot32(Reg::Rdx); // dst_off
+                self.pop_slot_addr(is_64, Reg::R8); // len
+                self.pop_slot32(Reg::Rcx); // val (always i32)
+                self.pop_slot_addr(is_64, Reg::Rdx); // dst_off
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, mem_idx);
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, memory_fill));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::MemoryInit { data_idx, mem_idx } => {
+                let is_64 = self.mem_is_64(mem_idx);
                 self.emit_sync_fuel_to_ctx();
-                self.pop_slot32(Reg::R9); // len
-                self.pop_slot32(Reg::R8); // src_off
-                self.pop_slot32(Reg::Rcx); // dst_off
+                self.pop_slot32(Reg::R9); // len (always i32)
+                self.pop_slot32(Reg::R8); // src_off (always i32)
+                self.pop_slot_addr(is_64, Reg::Rcx); // dst_off
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, data_idx);
                 self.asm.mov_ri32(Reg::Rdx, mem_idx);
@@ -1585,20 +1634,63 @@ impl<'a> FuncCompiler<'a> {
         }
     }
 
-    /// Pops a 32-bit guest offset into `rax`, adds `memarg.offset` in 64-bit,
-    /// and returns the register holding the target memory's 8 GiB slab base.
-    fn prep_mem_addr(&mut self, ma: MemArg) -> Reg {
-        self.pop_slot32(Reg::Rax);
-        if ma.offset != 0 {
-            self.asm.mov_ri32(Reg::Rcx, ma.offset as u32);
-            self.asm.add_rr64(Reg::Rax, Reg::Rcx);
-        }
-        if ma.mem_idx == 0 {
-            MEM0
-        } else {
+    /// Pops the dynamic guest offset into `rax`, adds `memarg.offset`, and
+    /// returns the register holding the target linear memory's base pointer.
+    ///
+    /// - 32-bit memories: zero-branch guard-page SFI (`u32 + u32 < 8 GiB`).
+    /// - 64-bit memories (`Memory64`): overflow-safe software bounds check plus
+    ///   Spectre v1 `cmov` index clamping confining speculative accesses strictly
+    ///   to `[base, base + max(byte_len, width))` (where `base + byte_len..` is `PROT_NONE`).
+    ///
+    /// Preserves `rdx` (used by store instructions to hold the store value).
+    fn prep_mem_addr(&mut self, ma: MemArg, width: u32) -> Reg {
+        if !self.mem_is_64(ma.mem_idx) {
+            self.pop_slot32(Reg::Rax);
+            if ma.offset != 0 {
+                self.asm.mov_ri32(Reg::Rcx, ma.offset as u32);
+                self.asm.add_rr64(Reg::Rax, Reg::Rcx);
+            }
+            if ma.mem_idx == 0 {
+                return MEM0;
+            }
             self.asm
                 .load64(Reg::R10, VMCTX, offset_of!(VmCtx, memories) as i32);
             self.asm.load64(Reg::R10, Reg::R10, (ma.mem_idx as i32) * 8);
+            self.asm
+                .load64(Reg::R10, Reg::R10, offset_of!(MemoryView, base) as i32);
+            return Reg::R10;
+        }
+
+        // Memory64 path: full 64-bit address + overflow check + Spectre v1 `cmov` clamp.
+        let oob_lbl = self.oob_trap_label();
+        self.pop_slot64(Reg::Rax);
+        if ma.offset != 0 {
+            self.asm.mov_ri64(Reg::Rcx, ma.offset);
+            self.asm.add_rr64(Reg::Rax, Reg::Rcx);
+            self.asm.jcc(Cc::B, oob_lbl); // CF=1 on u64 wrap-around
+        }
+
+        // Load `MemoryView*` into `r10`, `byte_len` into `r11`.
+        self.asm
+            .load64(Reg::R10, VMCTX, offset_of!(VmCtx, memories) as i32);
+        self.asm.load64(Reg::R10, Reg::R10, (ma.mem_idx as i32) * 8);
+        self.asm
+            .load64(Reg::R11, Reg::R10, offset_of!(MemoryView, byte_len) as i32);
+
+        // Compute `r11 = byte_len - width`, clamping underflow to 0 without altering flags.
+        self.asm.xor_rr32(Reg::Rcx, Reg::Rcx);
+        self.asm.sub_ri64(Reg::R11, width as i32);
+        self.asm.cmovcc64(Cc::B, Reg::R11, Reg::Rcx);
+        self.asm.jcc(Cc::B, oob_lbl);
+
+        // Check `ea <= byte_len - width`, clamping speculative OOB `ea` to 0 (`cmova` preserves flags).
+        self.asm.cmp_rr64(Reg::Rax, Reg::R11);
+        self.asm.cmovcc64(Cc::A, Reg::Rax, Reg::Rcx);
+        self.asm.jcc(Cc::A, oob_lbl);
+
+        if ma.mem_idx == 0 {
+            MEM0
+        } else {
             self.asm
                 .load64(Reg::R10, Reg::R10, offset_of!(MemoryView, base) as i32);
             Reg::R10
@@ -1709,8 +1801,9 @@ impl<'a> FuncCompiler<'a> {
         let num_params = callee.params.len();
         let num_results = callee.results.len();
 
+        let tab64 = self.table_is_64(table_idx);
         self.emit_sync_fuel_to_ctx();
-        self.pop_slot32(Reg::Rdx); // elem_idx
+        self.pop_slot_addr(tab64, Reg::Rdx); // elem_idx
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
         self.asm.mov_ri32(Reg::Rcx, type_idx);
@@ -1801,8 +1894,9 @@ impl<'a> FuncCompiler<'a> {
             .params
             .len();
 
+        let tab64 = self.table_is_64(table_idx);
         self.emit_sync_fuel_to_ctx();
-        self.pop_slot32(Reg::Rdx); // elem_idx
+        self.pop_slot_addr(tab64, Reg::Rdx); // elem_idx
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
         self.asm.mov_ri32(Reg::Rcx, type_idx);
@@ -2181,6 +2275,7 @@ mod tests {
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(2),
             },
@@ -2430,6 +2525,7 @@ mod tests {
             TableType {
                 elem_type: RefType::FuncRef,
                 limits: Limits {
+                    is_64: false,
                     min: 2,
                     max: Some(4),
                 },
@@ -2640,12 +2736,14 @@ mod tests {
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(2),
             },
         });
         m.memories.push(MemType {
             limits: Limits {
+                is_64: false,
                 min: 1,
                 max: Some(2),
             },
@@ -2713,6 +2811,7 @@ mod tests {
             TableType {
                 elem_type: RefType::FuncRef,
                 limits: Limits {
+                    is_64: false,
                     min: 1,
                     max: Some(4),
                 },
@@ -2853,7 +2952,11 @@ mod tests {
             desc: ImportDesc::Func(0),
         });
         m.memories.push(MemType {
-            limits: Limits { min: 1, max: None },
+            limits: Limits {
+                is_64: false,
+                min: 1,
+                max: None,
+            },
         });
         m.functions.push(0);
         m.exports.push(Export {
