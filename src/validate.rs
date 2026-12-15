@@ -851,6 +851,9 @@ impl<'a> FuncValidator<'a> {
         params: &'a [ValType],
         results: &'a [ValType],
     ) -> Result<(), ValidateError> {
+        if self.ctrls.len() >= self.ctx.config.max_nesting {
+            return Err(ValidateError::LimitExceeded("control nesting depth"));
+        }
         self.pop_expect_many(params)?;
         let height = self.vals.len();
         self.ctrls.push(CtrlFrame {
@@ -1049,7 +1052,6 @@ impl<'a> FuncValidator<'a> {
                 }
                 self.pop_expect(ValType::I32)?;
                 let default_tys = self.label_types(default)?;
-                let arity = default_tys.len();
 
                 self.br_table_seen.clear();
                 for &t in targets {
@@ -1057,17 +1059,14 @@ impl<'a> FuncValidator<'a> {
                         continue;
                     }
                     let target_tys = self.label_types(t)?;
-                    if target_tys.len() != arity {
+                    if target_tys != default_tys {
                         return Err(ValidateError::TypeMismatch {
-                            expected: format!("arity {arity}"),
-                            found: format!("arity {}", target_tys.len()),
+                            expected: format!("{default_tys:?}"),
+                            found: format!("{target_tys:?}"),
                         });
                     }
-                    self.check_stack_top_matches(target_tys)?;
                 }
-                if self.br_table_seen.insert(default) {
-                    self.check_stack_top_matches(default_tys)?;
-                }
+                self.check_stack_top_matches(default_tys)?;
                 self.mark_unreachable();
             }
             Instr::Return => {
@@ -2104,6 +2103,60 @@ mod tests {
         assert_eq!(
             validate_module_with_config(m_locals, small_cfg),
             Err(ValidateError::LimitExceeded("module locals"))
+        );
+    }
+
+    #[test]
+    fn br_table_rejects_mismatched_target_types_even_when_unreachable_and_enforces_max_nesting() {
+        // Target 0 expects [f32] while default 1 expects [i32]: must fail even after `unreachable`.
+        let m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+            vec![
+                Instr::Block(BlockType::Val(ValType::I32)),
+                Instr::Block(BlockType::Val(ValType::F32)),
+                Instr::Unreachable,
+                Instr::BrTable {
+                    targets: vec![0],
+                    default: 1,
+                },
+                Instr::End,
+                Instr::Drop,
+                Instr::I32Const(0),
+                Instr::End,
+                Instr::End,
+            ],
+        );
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::TypeMismatch { .. })
+        ));
+
+        // Programmatically constructed module exceeding `max_nesting` fails validation.
+        let mut body = Vec::new();
+        for _ in 0..5 {
+            body.push(Instr::Block(BlockType::Empty));
+        }
+        for _ in 0..5 {
+            body.push(Instr::End);
+        }
+        body.push(Instr::End);
+        let nested = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            body,
+        );
+        let cfg = DecodeConfig {
+            max_nesting: 4,
+            ..DecodeConfig::default()
+        };
+        assert_eq!(
+            validate_module_with_config(nested, cfg),
+            Err(ValidateError::LimitExceeded("control nesting depth"))
         );
     }
 }
