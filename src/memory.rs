@@ -133,6 +133,36 @@ impl MmapRegion {
         Ok(Self { base, len })
     }
 
+    /// Maps `len` bytes (`len > 0`) from an open file descriptor (`MAP_SHARED | MAP_POPULATE`),
+    /// such as a Linux `io_uring` ring buffer at `IORING_OFF_*`.
+    pub(crate) fn map_shared_fd(
+        fd: std::os::fd::RawFd,
+        offset: libc::off_t,
+        len: usize,
+        prot: Prot,
+    ) -> Result<Self, MemoryError> {
+        if len == 0 {
+            return Err(MemoryError::LimitExceeded);
+        }
+        // SAFETY: Validated non-zero length, typed `Prot`, and `MAP_SHARED | MAP_POPULATE`
+        // over caller-provided open kernel file descriptor `fd`.
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                prot.to_libc(),
+                libc::MAP_SHARED | libc::MAP_POPULATE,
+                fd,
+                offset,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(MemoryError::MmapFailed(last_errno()));
+        }
+        let base = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
+        Ok(Self { base, len })
+    }
+
     /// Updates page protections on `[offset, offset + len)` after bounds checking.
     ///
     /// Takes `&mut self` so permissions cannot be revoked while `&[u8]` slices exist.

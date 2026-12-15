@@ -8,7 +8,15 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Allocates a synthetic [`DomainId`] in the host-reserved upper bit range
+/// (`bit 63 = 1`) for host blocking calls and [`crate::CompletionRing`] waiters.
+pub(crate) fn alloc_host_waiter_id() -> DomainId {
+    static NEXT_HOST_WAITER: AtomicU64 = AtomicU64::new(1u64 << 63);
+    DomainId(NEXT_HOST_WAITER.fetch_add(1, Ordering::Relaxed))
+}
 
 /// Unique identifier for a scheduled domain inside a kernel instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -159,8 +167,14 @@ impl InProcessChannel {
             if inner.queue.len() >= inner.max_messages
                 || inner.queued_bytes + msg.len() > inner.max_bytes
             {
-                if let Some(w) = waiter {
-                    inner.waiting_senders.push_back(w);
+                if let Some((dom, wake)) = waiter {
+                    if let Some(existing) =
+                        inner.waiting_senders.iter_mut().find(|(id, _)| *id == dom)
+                    {
+                        existing.1 = wake;
+                    } else {
+                        inner.waiting_senders.push_back((dom, wake));
+                    }
                 }
                 return Err((ChannelError::Full, msg));
             }
@@ -206,8 +220,16 @@ impl InProcessChannel {
             } else if inner.open_senders == 0 {
                 (Err(ChannelError::Closed), None)
             } else {
-                if let Some(w) = waiter {
-                    inner.waiting_receivers.push_back(w);
+                if let Some((dom, wake)) = waiter {
+                    if let Some(existing) = inner
+                        .waiting_receivers
+                        .iter_mut()
+                        .find(|(id, _)| *id == dom)
+                    {
+                        existing.1 = wake;
+                    } else {
+                        inner.waiting_receivers.push_back((dom, wake));
+                    }
                 }
                 (Err(ChannelError::Empty), None)
             }
@@ -223,6 +245,23 @@ impl InProcessChannel {
         let mut inner = self.inner.lock().unwrap();
         inner.waiting_senders.retain(|(id, _)| *id != dom_id);
         inner.waiting_receivers.retain(|(id, _)| *id != dom_id);
+    }
+
+    fn clone_endpoint_counts(&self, rights: Rights) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if rights.contains(Rights::SEND) && inner.open_senders == 0 {
+            return false;
+        }
+        if rights.contains(Rights::RECV) && inner.open_receivers == 0 {
+            return false;
+        }
+        if rights.contains(Rights::SEND) {
+            inner.open_senders += 1;
+        }
+        if rights.contains(Rights::RECV) {
+            inner.open_receivers += 1;
+        }
+        true
     }
 
     fn close_sender(&self) {
@@ -299,9 +338,29 @@ impl ChannelEndpoint {
         &self.transport
     }
 
+    /// Clones this endpoint (incrementing the underlying open sender/receiver
+    /// reference count) if it has not been closed yet.
+    pub fn try_clone(&self) -> Option<Self> {
+        if self.closed {
+            return None;
+        }
+        match &self.transport {
+            ChannelTransport::InProcess(ch) => {
+                if !ch.clone_endpoint_counts(self.rights) {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            transport: self.transport.clone(),
+            rights: self.rights,
+            closed: false,
+        })
+    }
+
     /// Sends a message directly from host code (non-blocking).
     pub fn send_host(&self, msg: Vec<u8>) -> Result<(), ChannelError> {
-        if !self.rights.contains(Rights::SEND) {
+        if self.closed || !self.rights.contains(Rights::SEND) {
             return Err(ChannelError::Closed);
         }
         match &self.transport {
@@ -309,13 +368,76 @@ impl ChannelEndpoint {
         }
     }
 
+    /// Sends a message from host code, blocking until queue space is available
+    /// or the peer closes.
+    pub fn send_blocking(&self, mut msg: Vec<u8>) -> Result<(), ChannelError> {
+        if self.closed || !self.rights.contains(Rights::SEND) {
+            return Err(ChannelError::Closed);
+        }
+        let ChannelTransport::InProcess(ch) = &self.transport;
+        let waiter_id = alloc_host_waiter_id();
+        let notify = Arc::new((Mutex::new(false), Condvar::new()));
+        let notify_wake = Arc::clone(&notify);
+        let wake: WakeFn = Arc::new(move |_| {
+            let (lock, cv) = &*notify_wake;
+            *lock.lock().unwrap() = true;
+            cv.notify_one();
+        });
+        loop {
+            *notify.0.lock().unwrap() = false;
+            match ch.try_send(msg, Some((waiter_id, Arc::clone(&wake)))) {
+                Ok(()) => return Ok(()),
+                Err((ChannelError::Full, returned)) => {
+                    msg = returned;
+                    let (lock, cv) = &*notify;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        ready = cv.wait(ready).unwrap();
+                    }
+                }
+                Err((err, _)) => return Err(err),
+            }
+        }
+    }
+
     /// Receives a message directly from host code (non-blocking).
     pub fn recv_host(&self) -> Result<Vec<u8>, ChannelError> {
-        if !self.rights.contains(Rights::RECV) {
+        if self.closed || !self.rights.contains(Rights::RECV) {
             return Err(ChannelError::Closed);
         }
         match &self.transport {
             ChannelTransport::InProcess(ch) => ch.try_recv(None),
+        }
+    }
+
+    /// Receives a message from host code, blocking until a message arrives or
+    /// all senders close.
+    pub fn recv_blocking(&self) -> Result<Vec<u8>, ChannelError> {
+        if self.closed || !self.rights.contains(Rights::RECV) {
+            return Err(ChannelError::Closed);
+        }
+        let ChannelTransport::InProcess(ch) = &self.transport;
+        let waiter_id = alloc_host_waiter_id();
+        let notify = Arc::new((Mutex::new(false), Condvar::new()));
+        let notify_wake = Arc::clone(&notify);
+        let wake: WakeFn = Arc::new(move |_| {
+            let (lock, cv) = &*notify_wake;
+            *lock.lock().unwrap() = true;
+            cv.notify_one();
+        });
+        loop {
+            *notify.0.lock().unwrap() = false;
+            match ch.try_recv(Some((waiter_id, Arc::clone(&wake)))) {
+                Ok(msg) => return Ok(msg),
+                Err(ChannelError::Empty) => {
+                    let (lock, cv) = &*notify;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        ready = cv.wait(ready).unwrap();
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 

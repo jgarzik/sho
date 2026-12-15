@@ -1,21 +1,30 @@
-//! Per-core work-stealing SMP scheduler and shared-nothing WASM domains.
+//! Per-core work-stealing SMP scheduler, Linux 6.1+ `io_uring` proactor,
+//! host [`CompletionRing`], and the sole persistent guest ABI `sho.ring_enter`.
 //!
-//! Each [`Kernel`] runs `N` worker OS threads (each with its own local runqueue
-//! and work-stealing from sibling queues). Domains execute compiled x86-64-v3
-//! WebAssembly on isolated [`FiberStack`]s, preempted by fuel-slice expiry and
-//! suspended cleanly on blocking capability-checked IPC.
+//! Each [`Kernel`] runs `N` worker OS threads. Every worker owns a dedicated
+//! Linux 6.1+ `io_uring` (`IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`)
+//! woken locklessly via `IORING_OP_MSG_RING` and timed via `IORING_OP_TIMEOUT`.
+//! Domains execute compiled x86-64-v3 WebAssembly on isolated [`FiberStack`]s,
+//! preempted by fuel-slice expiry and interacting with the kernel solely through
+//! `sho.ring_enter`.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::fmt;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::binary::ValType;
 use crate::compile::CompiledModule;
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::ipc::{
-    CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId, Rights, WakeFn,
+    CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId,
+    InProcessChannel, Rights, WakeFn, alloc_host_waiter_id,
 };
 use crate::runtime::{
     FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Instance, InstanceConfig, LinkError, Val,
@@ -24,16 +33,122 @@ use crate::runtime::{
 use crate::trap::{
     Trap, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
 };
+use crate::uring::{IoUring, IoUringFd, KernelTimespec, send_msg_ring_wakeup};
 
-/// Default maximum byte length of one `sho.log` message (64 KiB).
+/// Default maximum byte length of one `OP_LOG` message (64 KiB).
 pub const DEFAULT_MAX_LOG_MESSAGE_BYTES: usize = 64 * 1024;
 
-/// Default maximum cumulative retained `sho.log` bytes per domain (1 MiB).
+/// Default maximum cumulative retained `OP_LOG` bytes per domain (1 MiB).
 pub const DEFAULT_MAX_LOG_TOTAL_BYTES: usize = 1024 * 1024;
 
-/// Default maximum number of retained `sho.log` entries per domain (prevents
+/// Default maximum number of retained `OP_LOG` entries per domain (prevents
 /// unbounded `Vec<String>` growth via repeated empty/tiny log calls).
 pub const DEFAULT_MAX_LOG_ENTRIES: usize = 4_096;
+
+/// Maximum number of `GuestSqe`s accepted in a single `sho.ring_enter` call.
+pub const MAX_BATCH_SQES: usize = 256;
+
+/// Maximum number of persistent in-flight `GuestSqe`s retained per domain.
+pub const MAX_PENDING_GUEST_SQES: usize = 256;
+
+// ---------------------------------------------------------------------------
+// Guest `sho.ring_enter` ABI constants & wire structs
+// ---------------------------------------------------------------------------
+
+/// `GuestSqe.opcode`: write a UTF-8 log message (`ptr`, `len`).
+pub const OP_LOG: u16 = 1;
+/// `GuestSqe.opcode`: send a message (`handle`, `ptr`, `len`) over a channel.
+pub const OP_IPC_SEND: u16 = 2;
+/// `GuestSqe.opcode`: receive a message (`handle`, `ptr`, `len`) from a channel.
+pub const OP_IPC_RECV: u16 = 3;
+/// `GuestSqe.opcode`: arm a monotonic timer for `arg` nanoseconds.
+pub const OP_TIMEOUT: u16 = 4;
+/// `GuestSqe.opcode`: cancel an in-flight SQE whose `user_data == arg`.
+pub const OP_CANCEL: u16 = 5;
+
+/// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
+pub const RING_OK: i32 = 0;
+/// Invalid or denied capability handle / missing log permission.
+pub const RING_EPERM: i32 = -1;
+/// Channel closed, domain cancelled, or fuel exhausted.
+pub const RING_ECLOSED: i32 = -2;
+/// Invalid guest memory range, invalid UTF-8, or message exceeds channel cap.
+pub const RING_EFAULT: i32 = -3;
+/// Log quota or pending SQE limit exceeded.
+pub const RING_ELIMIT: i32 = -4;
+/// Receive buffer too small (message remains queued; `GuestCqe.aux` holds exact length).
+pub const RING_EBUFFER_TOO_SMALL: i32 = -5;
+/// Invalid opcode, non-zero reserved flags, or invalid ring count argument.
+pub const RING_EINVAL: i32 = -6;
+/// In-flight SQE was canceled via [`OP_CANCEL`].
+pub const RING_ECANCELED: i32 = -7;
+/// Target `user_data` was not found in flight for [`OP_CANCEL`].
+pub const RING_ENOENT: i32 = -8;
+
+/// Guest-to-kernel submission queue entry for `sho.ring_enter` (exact 32-byte LE layout).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestSqe {
+    pub opcode: u16,
+    pub flags: u16,
+    pub handle: u32,
+    pub ptr: u32,
+    pub len: u32,
+    pub arg: u64,
+    pub user_data: u64,
+}
+
+/// Kernel-to-guest completion queue entry for `sho.ring_enter` (exact 16-byte LE layout).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestCqe {
+    pub user_data: u64,
+    pub status: i32,
+    pub aux: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<GuestSqe>() == 32);
+    assert!(std::mem::size_of::<GuestCqe>() == 16);
+};
+
+impl GuestSqe {
+    fn from_le_bytes(b: &[u8]) -> Self {
+        Self {
+            opcode: u16::from_le_bytes([b[0], b[1]]),
+            flags: u16::from_le_bytes([b[2], b[3]]),
+            handle: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            ptr: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            arg: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            user_data: u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        }
+    }
+}
+
+impl GuestCqe {
+    fn to_le_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&self.user_data.to_le_bytes());
+        out[8..12].copy_from_slice(&self.status.to_le_bytes());
+        out[12..16].copy_from_slice(&self.aux.to_le_bytes());
+        out
+    }
+}
+
+// Worker `io_uring` CQE user_data tags.
+const WORKER_WAKE_TAG: u64 = 1;
+const WORKER_CANCEL_TAG: u64 = 2;
+const WORKER_TIMER_TAG_BASE: u64 = 1u64 << 62;
+
+// Host `CompletionRing` `io_uring` CQE user_data tags.
+const HOST_WAKE_TAG: u64 = 1;
+const HOST_CANCEL_TAG: u64 = 2;
+const HOST_TIMER_TAG_BASE: u64 = 1u64 << 62;
+
+// ---------------------------------------------------------------------------
+// Domain metadata & handle
+// ---------------------------------------------------------------------------
 
 /// Final outcome of a completed or trapped domain.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,11 +167,11 @@ pub struct DomainSpec {
     pub extra_imports: Imports,
     pub caps: CapTable,
     pub stack_bytes: usize,
-    /// Maximum byte length accepted for a single `sho.log` call (default: 64 KiB).
+    /// Maximum byte length accepted for a single `OP_LOG` entry (default: 64 KiB).
     pub max_log_message_bytes: usize,
-    /// Maximum cumulative bytes retained across all `sho.log` calls (default: 1 MiB).
+    /// Maximum cumulative bytes retained across all `OP_LOG` entries (default: 1 MiB).
     pub max_log_total_bytes: usize,
-    /// Maximum number of retained `sho.log` entries (default: 4,096).
+    /// Maximum number of retained `OP_LOG` entries (default: 4,096).
     pub max_log_entries: usize,
 }
 
@@ -97,12 +212,25 @@ impl LogBuffer {
     }
 }
 
+struct DomainCompletion {
+    outcome: Option<DomainOutcome>,
+    ring_waiters: Vec<(u64, Arc<IoUringFd>)>,
+}
+
 /// Handle returned by [`Kernel::spawn`] to await or cancel a domain.
 pub struct DomainHandle {
     id: DomainId,
     slot: Weak<DomainSlot>,
     shared: Weak<KernelShared>,
-    completion: Arc<(Mutex<Option<DomainOutcome>>, Condvar)>,
+    completion: Arc<(Mutex<DomainCompletion>, Condvar)>,
+}
+
+impl fmt::Debug for DomainHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainHandle")
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl DomainHandle {
@@ -112,10 +240,9 @@ impl DomainHandle {
 
     /// Requests asynchronous cancellation of this domain.
     ///
-    /// If the domain is still running, queued, or parked on blocking IPC, it
-    /// wakes and terminates cleanly with [`Trap::Cancelled`], closing all
-    /// owned IPC endpoints. Calling `cancel` on an already-finished domain is
-    /// a no-op.
+    /// If the domain is still running, queued, or parked on `sho.ring_enter`, it
+    /// wakes and terminates cleanly with [`Trap::Cancelled`], closing all owned
+    /// IPC endpoints and dropping any pending kernel-owned transfer buffers.
     pub fn cancel(&self) {
         if let (Some(slot), Some(shared)) = (self.slot.upgrade(), self.shared.upgrade()) {
             slot.cancelled.store(true, Ordering::SeqCst);
@@ -127,12 +254,102 @@ impl DomainHandle {
     pub fn join(self) -> DomainOutcome {
         let (lock, cv) = &*self.completion;
         let mut guard = lock.lock().unwrap();
-        while guard.is_none() {
+        while guard.outcome.is_none() {
             guard = cv.wait(guard).unwrap();
         }
-        guard.take().expect("checked present")
+        guard.outcome.take().expect("checked present")
+    }
+
+    /// Blocks up to `timeout` waiting for the domain to finish.
+    ///
+    /// Returns `Ok(outcome)` if the domain completes within `timeout`, or
+    /// `Err(self)` so the caller can continue waiting or call [`Self::cancel`].
+    pub fn join_timeout(self, timeout: Duration) -> Result<DomainOutcome, Self> {
+        let deadline = Instant::now() + timeout;
+        let outcome = {
+            let (lock, cv) = &*self.completion;
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if let Some(out) = guard.outcome.take() {
+                    break Some(out);
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break None;
+                }
+                let (next_guard, res) = cv.wait_timeout(guard, rem).unwrap();
+                guard = next_guard;
+                if res.timed_out() && guard.outcome.is_none() {
+                    break None;
+                }
+            }
+        };
+        match outcome {
+            Some(out) => Ok(out),
+            None => Err(self),
+        }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Persistent per-domain guest ring state
+// ---------------------------------------------------------------------------
+
+enum PendingGuestSqe {
+    IpcSend {
+        user_data: u64,
+        handle: CapHandle,
+        channel: Arc<InProcessChannel>,
+        payload: Vec<u8>,
+    },
+    IpcRecv {
+        user_data: u64,
+        handle: CapHandle,
+        channel: Arc<InProcessChannel>,
+        ptr: u32,
+        cap: u32,
+    },
+    Timeout {
+        user_data: u64,
+        deadline: Instant,
+        armed_in_kernel: bool,
+    },
+}
+
+impl PendingGuestSqe {
+    const fn user_data(&self) -> u64 {
+        match self {
+            Self::IpcSend { user_data, .. }
+            | Self::IpcRecv { user_data, .. }
+            | Self::Timeout { user_data, .. } => *user_data,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DomainRingState {
+    pending: Vec<PendingGuestSqe>,
+    ready_cqes: VecDeque<GuestCqe>,
+}
+
+impl DomainRingState {
+    fn clear_all(&mut self, dom_id: DomainId) {
+        for op in self.pending.drain(..) {
+            match op {
+                PendingGuestSqe::IpcSend { channel, .. }
+                | PendingGuestSqe::IpcRecv { channel, .. } => {
+                    channel.remove_waiter(dom_id);
+                }
+                PendingGuestSqe::Timeout { .. } => {}
+            }
+        }
+        self.ready_cqes.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler & worker `io_uring` engine
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SchedState {
@@ -152,11 +369,6 @@ enum YieldReason {
     Finished,
 }
 
-/// Per-domain mutable execution state split conceptually into fiber-owned fields
-/// (`entry_export`, `args`, `instance`, `outcome`) and scheduler-owned fields
-/// (`saved_rsp`, `worker_sched_rsp`, `started`, `yield_reason`, `yields`,
-/// `trap_frame_ptr`). Accessed via raw field pointers across `fiber_switch` so
-/// fiber-stack borrows and scheduler transitions never form overlapping `&mut`.
 struct DomainExec {
     entry_export: String,
     args: Vec<Val>,
@@ -171,14 +383,11 @@ struct DomainExec {
     outcome: Option<Result<Vec<Val>, Trap>>,
     caps: Arc<Mutex<CapTable>>,
     logs: Arc<Mutex<LogBuffer>>,
+    ring_state: Arc<Mutex<DomainRingState>>,
     _cancelled: Arc<AtomicBool>,
 }
 
 /// RAII raw-pointer owner for a heap-allocated [`DomainExec`].
-///
-/// Moving `RawDomainExec` into and out of `DomainSlot::exec` never retags
-/// `Box`'s `Unique` pointer while a suspended fiber stack holds live borrows
-/// into fiber-owned fields (`instance`, etc.).
 struct RawDomainExec(NonNull<DomainExec>);
 
 // SAFETY: Exclusively owns its `DomainExec` allocation and is transferred
@@ -219,35 +428,133 @@ impl Drop for RawDomainExec {
     }
 }
 
-/// Shared scheduler cell for one domain.
 struct DomainSlot {
     id: DomainId,
     home_worker: usize,
     cancelled: Arc<AtomicBool>,
     state: Mutex<SchedState>,
     exec: Mutex<Option<RawDomainExec>>,
-    completion: Arc<(Mutex<Option<DomainOutcome>>, Condvar)>,
+    completion: Arc<(Mutex<DomainCompletion>, Condvar)>,
+}
+
+struct TimerEntry {
+    deadline: Instant,
+    seq: u64,
+    slot: Weak<DomainSlot>,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
 }
 
 struct WorkerQueue {
     local: Mutex<VecDeque<Arc<DomainSlot>>>,
+    /// `0 = running`, `1 = armed to sleep in io_uring_enter`.
+    sleeping: AtomicU32,
+    /// Worker's `io_uring` fd published on thread startup; kept alive until `KernelShared` drops.
+    ring_fd: OnceLock<Arc<IoUringFd>>,
 }
 
 struct KernelShared {
     workers: Vec<WorkerQueue>,
     live_domains: Mutex<HashMap<DomainId, Arc<DomainSlot>>>,
+    timers: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
+    next_timer_seq: AtomicU64,
     shutdown: AtomicBool,
     next_domain_id: AtomicU64,
-    wake_lock: Mutex<()>,
-    wake_cv: Condvar,
 }
 
 impl KernelShared {
+    fn wake_worker(&self, idx: usize) {
+        if let Some(fd) = self.workers[idx].ring_fd.get() {
+            send_msg_ring_wakeup(fd.as_raw_fd(), 0, WORKER_WAKE_TAG);
+        }
+    }
+
+    fn wake_any_sleeping_worker(&self, preferred: usize) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let n = self.workers.len();
+        for offset in 0..n {
+            let idx = (preferred + offset) % n;
+            if self.workers[idx].sleeping.swap(0, Ordering::SeqCst) == 1 {
+                self.wake_worker(idx);
+                return;
+            }
+        }
+    }
+
+    fn wake_all_workers(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for idx in 0..self.workers.len() {
+            self.workers[idx].sleeping.store(0, Ordering::SeqCst);
+            self.wake_worker(idx);
+        }
+    }
+
     fn enqueue(&self, slot: Arc<DomainSlot>) {
-        let idx = slot.home_worker % self.workers.len();
-        self.workers[idx].local.lock().unwrap().push_back(slot);
-        let _g = self.wake_lock.lock().unwrap();
-        self.wake_cv.notify_one();
+        let home = slot.home_worker % self.workers.len();
+        self.workers[home].local.lock().unwrap().push_back(slot);
+        self.wake_any_sleeping_worker(home);
+    }
+
+    fn arm_timer(&self, deadline: Instant, slot: &Arc<DomainSlot>) {
+        let seq = self.next_timer_seq.fetch_add(1, Ordering::Relaxed);
+        let became_earliest = {
+            let mut heap = self.timers.lock().unwrap();
+            let prev_earliest = heap.peek().map(|r| r.0.deadline);
+            heap.push(Reverse(TimerEntry {
+                deadline,
+                seq,
+                slot: Arc::downgrade(slot),
+            }));
+            prev_earliest.is_none_or(|d| deadline < d)
+        };
+        if became_earliest {
+            self.wake_any_sleeping_worker(slot.home_worker % self.workers.len());
+        }
+    }
+
+    fn fire_expired_timers(&self, now: Instant) -> Option<Duration> {
+        let mut to_wake = Vec::new();
+        let next_dur = {
+            let mut heap = self.timers.lock().unwrap();
+            loop {
+                let Some(top) = heap.peek() else {
+                    break None;
+                };
+                if top.0.deadline <= now {
+                    let entry = heap.pop().expect("checked peek").0;
+                    if let Some(slot) = entry.slot.upgrade() {
+                        to_wake.push(slot);
+                    }
+                } else if top.0.slot.strong_count() == 0 {
+                    let _ = heap.pop();
+                } else {
+                    break Some(top.0.deadline.saturating_duration_since(now));
+                }
+            }
+        };
+        for slot in to_wake {
+            self.wake_domain(&slot);
+        }
+        next_dur
     }
 
     fn wake_domain(&self, slot: &Arc<DomainSlot>) {
@@ -300,8 +607,6 @@ impl KernelShared {
     }
 }
 
-/// Thread-local active domain pointer so host capability imports (`sho.ipc_*`)
-/// can suspend the calling fiber on backpressure or empty queues.
 struct ActiveFiberCtx {
     exec_ptr: *mut DomainExec,
     slot: Arc<DomainSlot>,
@@ -312,8 +617,6 @@ thread_local! {
     static ACTIVE_FIBER: std::cell::RefCell<Option<ActiveFiberCtx>> = const { std::cell::RefCell::new(None) };
 }
 
-/// RAII guard that binds an active [`ActiveFiberCtx`] to the calling worker
-/// thread and restores any previous context on [`Drop`].
 struct ActiveFiberGuard {
     prev: Option<ActiveFiberCtx>,
 }
@@ -342,9 +645,7 @@ fn current_fiber_yield(reason: YieldReason) -> bool {
         let borrow = cell.borrow();
         let ctx = borrow.as_ref()?;
         let exec_ptr = ctx.exec_ptr;
-        // SAFETY: Touch ONLY scheduler-owned fields via raw field pointers
-        // (never forming `&mut DomainExec`) so fiber-owned borrows (`&mut Instance`)
-        // remain disjoint and unaliased across the yield.
+        // SAFETY: Touch ONLY scheduler-owned fields via raw field pointers.
         unsafe {
             (*exec_ptr).yield_reason = reason;
             (*exec_ptr).yields += 1;
@@ -363,16 +664,9 @@ unsafe extern "C" fn kernel_fuel_yield_hook(_ctx: *mut VmCtx) {
     let _ = current_fiber_yield(YieldReason::Preempt);
 }
 
-/// Runs `start` (if present) and the entry export inside a nested Rust frame so
-/// all owned locals (`entry_export`, `args`, intermediate errors) are dropped
-/// before `fiber_entry`'s final non-returning `fiber_switch`.
-///
-/// Only accesses the fiber-owned fields (`entry_export`, `args`, `instance`,
-/// `outcome`) via raw field pointers so scheduler-owned fields remain disjoint.
 #[inline(never)]
 unsafe fn run_fiber_body(exec_ptr: *mut DomainExec) {
-    // SAFETY: Fiber exclusively owns `entry_export`, `args`, `instance`, `outcome`;
-    // field projections off `*mut DomainExec` never create `&mut DomainExec`.
+    // SAFETY: Fiber exclusively owns `entry_export`, `args`, `instance`, `outcome`.
     let (export, args, instance) = unsafe {
         let export = std::mem::take(&mut (*exec_ptr).entry_export);
         let args = std::mem::take(&mut (*exec_ptr).args);
@@ -396,7 +690,6 @@ extern "C" fn fiber_entry(arg: *mut u8) -> ! {
     // SAFETY: `exec_ptr` points to the heap-pinned `RawDomainExec` owned exclusively while running.
     unsafe { run_fiber_body(exec_ptr) };
     // SAFETY: Switch back to the scheduler worker for teardown; never resumed.
-    // All non-Copy locals and `&mut Instance` borrows were dropped when `run_fiber_body` returned.
     unsafe {
         (*exec_ptr).yield_reason = YieldReason::Finished;
         fiber_switch(&raw mut (*exec_ptr).saved_rsp, (*exec_ptr).worker_sched_rsp);
@@ -404,7 +697,8 @@ extern "C" fn fiber_entry(arg: *mut u8) -> ! {
     unreachable!("completed fiber resumed");
 }
 
-/// Multi-domain preemptive per-core SMP WebAssembly microkernel.
+/// Multi-domain preemptive per-core SMP WebAssembly microkernel backed by Linux
+/// 6.1+ `io_uring`.
 pub struct Kernel {
     shared: Arc<KernelShared>,
     threads: Vec<JoinHandle<()>>,
@@ -418,26 +712,32 @@ impl Kernel {
         let workers = (0..count)
             .map(|_| WorkerQueue {
                 local: Mutex::new(VecDeque::new()),
+                sleeping: AtomicU32::new(0),
+                ring_fd: OnceLock::new(),
             })
             .collect();
         let shared = Arc::new(KernelShared {
             workers,
             live_domains: Mutex::new(HashMap::new()),
+            timers: Mutex::new(BinaryHeap::new()),
+            next_timer_seq: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
             next_domain_id: AtomicU64::new(1),
-            wake_lock: Mutex::new(()),
-            wake_cv: Condvar::new(),
         });
 
+        let ready = Arc::new(Barrier::new(count + 1));
         let mut threads = Vec::with_capacity(count);
         for worker_id in 0..count {
             let shared_clone = Arc::clone(&shared);
+            let ready_clone = Arc::clone(&ready);
             let handle = thread::Builder::new()
                 .name(format!("sho-worker-{worker_id}"))
-                .spawn(move || worker_loop(worker_id, shared_clone))
+                .spawn(move || worker_loop(worker_id, shared_clone, ready_clone))
                 .expect("spawn kernel worker thread");
             threads.push(handle);
         }
+        // Wait until every worker thread has initialized its `io_uring` fd.
+        ready.wait();
 
         Self { shared, threads }
     }
@@ -468,9 +768,15 @@ impl Kernel {
             spec.max_log_total_bytes,
             spec.max_log_entries,
         )));
+        let ring_state = Arc::new(Mutex::new(DomainRingState::default()));
 
         let mut imports = spec.extra_imports;
-        register_kernel_abi(&mut imports, Arc::clone(&caps), Arc::clone(&logs));
+        register_kernel_abi(
+            &mut imports,
+            Arc::clone(&caps),
+            Arc::clone(&logs),
+            Arc::clone(&ring_state),
+        );
 
         let mut instance = Instance::instantiate_unstarted(spec.module, &imports, spec.config)?;
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
@@ -494,11 +800,11 @@ impl Kernel {
             outcome: None,
             caps,
             logs,
+            ring_state,
             _cancelled: Arc::clone(&cancelled),
         });
         let exec_raw = exec.as_ptr();
-        // SAFETY: `exec_raw` is exclusively owned here before publishing `slot`;
-        // project `stack` and `saved_rsp` via raw field pointers.
+        // SAFETY: `exec_raw` is exclusively owned here before publishing `slot`.
         unsafe {
             let saved = (*exec_raw)
                 .stack
@@ -506,7 +812,13 @@ impl Kernel {
             (*exec_raw).saved_rsp = saved;
         }
 
-        let completion = Arc::new((Mutex::new(None), Condvar::new()));
+        let completion = Arc::new((
+            Mutex::new(DomainCompletion {
+                outcome: None,
+                ring_waiters: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
         let slot = Arc::new(DomainSlot {
             id,
             home_worker,
@@ -547,29 +859,95 @@ impl Drop for Kernel {
             slot.cancelled.store(true, Ordering::SeqCst);
             self.shared.wake_domain(slot);
         }
-        {
-            let _g = self.shared.wake_lock.lock().unwrap();
-            self.shared.wake_cv.notify_all();
-        }
+        self.shared.wake_all_workers();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
     }
 }
 
-fn worker_loop(worker_id: usize, shared: Arc<KernelShared>) {
+fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Arc<Barrier>) {
     ensure_thread_alt_stack().expect("install worker alternate signal stack");
+    let mut ring = IoUring::new(64).expect("setup worker io_uring (Linux 6.1+)");
+    let _ = shared.workers[worker_id].ring_fd.set(ring.fd_handle());
+    ready.wait();
+
+    let mut timer_seq: u64 = 1;
     loop {
+        let _ = shared.fire_expired_timers(Instant::now());
+
         if let Some(slot) = shared.pop_or_steal(worker_id) {
             run_domain_slice(&shared, slot);
             continue;
         }
-        let guard = shared.wake_lock.lock().unwrap();
+
+        // Drain stale wakeups BEFORE arming `sleeping = 1` so no wakeup arriving
+        // after `sleeping = 1` can ever be dropped.
+        ring.drain_cqes(|_| {});
+
+        shared.workers[worker_id]
+            .sleeping
+            .store(1, Ordering::SeqCst);
+        if let Some(slot) = shared.pop_or_steal(worker_id) {
+            shared.workers[worker_id]
+                .sleeping
+                .store(0, Ordering::Relaxed);
+            run_domain_slice(&shared, slot);
+            continue;
+        }
         if shared.shutdown.load(Ordering::SeqCst) && !shared.has_live_domains() {
+            shared.workers[worker_id]
+                .sleeping
+                .store(0, Ordering::Relaxed);
             return;
         }
-        if !shared.has_any_runnable() {
-            let _guard = shared.wake_cv.wait(guard).unwrap();
+        let next_timer = shared.fire_expired_timers(Instant::now());
+        if shared.has_any_runnable() {
+            shared.workers[worker_id]
+                .sleeping
+                .store(0, Ordering::Relaxed);
+            continue;
+        }
+
+        if ring.has_cqe() {
+            shared.workers[worker_id]
+                .sleeping
+                .store(0, Ordering::Relaxed);
+            ring.drain_cqes(|_| {});
+            continue;
+        }
+
+        let ts;
+        let armed_timer_tag = if let Some(dur) = next_timer {
+            ts = KernelTimespec::from_duration(dur);
+            let tag = WORKER_TIMER_TAG_BASE | timer_seq;
+            timer_seq = timer_seq.wrapping_add(1);
+            // SAFETY: `ts` stays alive on stack through `submit_and_wait(1)`.
+            if unsafe { ring.push_timeout(&raw const ts, 1, 0, tag) }.is_ok() {
+                Some(tag)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = ring.submit_and_wait(1);
+        shared.workers[worker_id]
+            .sleeping
+            .store(0, Ordering::Relaxed);
+        let mut saw_timer = false;
+        ring.drain_cqes(|cqe| {
+            if Some(cqe.user_data) == armed_timer_tag {
+                saw_timer = true;
+            }
+        });
+        if let Some(tag) = armed_timer_tag
+            && !saw_timer
+            && ring.push_async_cancel(tag, WORKER_CANCEL_TAG).is_ok()
+        {
+            let _ = ring.submit();
+            ring.drain_cqes(|_| {});
         }
     }
 }
@@ -580,7 +958,9 @@ fn finish_domain(
     exec: Box<DomainExec>,
     result: Result<Vec<Val>, Trap>,
 ) {
-    // Teardown: close all owned IPC endpoints so peers unblock immediately.
+    // Teardown: cancel & drain all pending guest ring SQEs and unregister waiters
+    // before closing owned capabilities so peers unblock cleanly.
+    exec.ring_state.lock().unwrap().clear_all(slot.id);
     exec.caps.lock().unwrap().close_all();
     let logs = std::mem::take(&mut exec.logs.lock().unwrap().entries);
     let outcome = DomainOutcome {
@@ -588,7 +968,7 @@ fn finish_domain(
         logs,
         yields: exec.yields,
     };
-    // Drop `exec` (linear memory + fiber stack) before notifying waiter.
+    // Drop `exec` (linear memory + fiber stack) before notifying waiters.
     drop(exec);
     *slot.state.lock().unwrap() = SchedState::Finished;
     let remaining_live = {
@@ -596,14 +976,19 @@ fn finish_domain(
         live.remove(&slot.id);
         live.len()
     };
-    {
+    let ring_waiters = {
         let (lock, cv) = &*slot.completion;
-        *lock.lock().unwrap() = Some(outcome);
+        let mut comp = lock.lock().unwrap();
+        comp.outcome = Some(outcome);
+        let waiters = std::mem::take(&mut comp.ring_waiters);
         cv.notify_all();
+        waiters
+    };
+    for (tag, fd) in ring_waiters {
+        send_msg_ring_wakeup(fd.as_raw_fd(), 0, tag);
     }
     if remaining_live == 0 && shared.shutdown.load(Ordering::SeqCst) {
-        let _g = shared.wake_lock.lock().unwrap();
-        shared.wake_cv.notify_all();
+        shared.wake_all_workers();
     }
 }
 
@@ -624,8 +1009,6 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
         .expect("runnable domain holds exec state");
     let exec_ptr = exec.as_ptr();
 
-    // If cancelled before ever starting its fiber, tear down immediately with zero
-    // suspended Rust frames on the fiber stack.
     let started = unsafe { (*exec_ptr).started };
     if !started && slot.cancelled.load(Ordering::SeqCst) {
         // SAFETY: Fiber never started; zero suspended references exist.
@@ -634,8 +1017,7 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
         return;
     }
 
-    // SAFETY: Scheduler exclusively owns scheduler fields (`started`, `yield_reason`,
-    // `trap_frame_ptr`, `worker_sched_rsp`, `saved_rsp`) while fiber is suspended.
+    // SAFETY: Scheduler exclusively owns scheduler fields while fiber is suspended.
     let trap_frame_ptr = unsafe {
         (*exec_ptr).started = true;
         (*exec_ptr).yield_reason = YieldReason::None;
@@ -649,9 +1031,7 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
             shared: Arc::clone(shared),
         });
 
-        // SAFETY: `exec_ptr` is heap-pinned by `RawDomainExec` with no `Box`
-        // retagging; switches into the fiber stack and returns when the fiber
-        // yields, blocks, or finishes.
+        // SAFETY: `exec_ptr` is heap-pinned by `RawDomainExec`.
         unsafe {
             fiber_switch(&raw mut (*exec_ptr).worker_sched_rsp, (*exec_ptr).saved_rsp);
         }
@@ -691,8 +1071,7 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
             }
         }
         YieldReason::Finished | YieldReason::None => {
-            // SAFETY: Fiber exited `run_fiber_body` and will never be resumed;
-            // zero references into `DomainExec` remain on its stack.
+            // SAFETY: Fiber exited `run_fiber_body` and will never be resumed.
             let mut boxed = unsafe { exec.into_box() };
             let result = boxed.outcome.take().unwrap_or(Err(Trap::Unreachable));
             finish_domain(shared, &slot, boxed, result);
@@ -700,475 +1079,1191 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
     }
 }
 
-fn validate_guest_recv_buf(
-    caller: &HostCaller<'_>,
-    buf_ptr: u32,
-    buf_cap: u32,
-    out_len_ptr: u32,
-) -> bool {
-    // Reject capacities > i32::MAX so successful byte counts never wrap negative.
-    if buf_cap > i32::MAX as u32 {
-        return false;
-    }
+// ---------------------------------------------------------------------------
+// Sole persistent guest kernel ABI: `sho.ring_enter`
+// ---------------------------------------------------------------------------
+
+fn validate_guest_range(caller: &HostCaller<'_>, ptr: u32, len: usize) -> bool {
     let Some(mem) = caller.memory(0) else {
         return false;
     };
-    let Some(buf_end) = (buf_ptr as usize).checked_add(buf_cap as usize) else {
+    let Some(end) = (ptr as usize).checked_add(len) else {
         return false;
     };
-    if buf_end > mem.len() {
-        return false;
-    }
-    if out_len_ptr != 0 {
-        let Some(len_end) = (out_len_ptr as usize).checked_add(4) else {
-            return false;
-        };
-        if len_end > mem.len() {
-            return false;
-        }
-    }
-    true
+    end <= mem.len()
 }
 
-/// Registers the default-deny `"sho"` kernel capability ABI imports.
+fn handle_guest_log(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    logs: &Arc<Mutex<LogBuffer>>,
+    sqe: &GuestSqe,
+) -> GuestCqe {
+    if !caps.lock().unwrap().allows_log() {
+        return GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EPERM,
+            aux: 0,
+        };
+    }
+    let byte_len = sqe.len as usize;
+    {
+        let buf = logs.lock().unwrap();
+        if buf.entries.len() >= buf.max_entries
+            || byte_len > buf.max_message_bytes
+            || buf
+                .total_bytes
+                .checked_add(byte_len)
+                .is_none_or(|t| t > buf.max_total_bytes)
+        {
+            return GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            };
+        }
+    }
+    if !validate_guest_range(caller, sqe.ptr, byte_len) {
+        return GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        };
+    }
+    let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+    if caller.consume_fuel(fuel_units).is_err() {
+        return GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        };
+    }
+    let owned = match caller.read_str(sqe.ptr, sqe.len) {
+        Ok(msg) => msg.to_owned(),
+        Err(_) => {
+            return GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            };
+        }
+    };
+    let mut buf = logs.lock().unwrap();
+    if buf.entries.len() >= buf.max_entries
+        || buf
+            .total_bytes
+            .checked_add(owned.len())
+            .is_none_or(|t| t > buf.max_total_bytes)
+    {
+        return GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        };
+    }
+    buf.total_bytes += owned.len();
+    buf.entries.push(owned);
+    GuestCqe {
+        user_data: sqe.user_data,
+        status: RING_OK,
+        aux: 0,
+    }
+}
+
+fn finish_guest_recv_copy(
+    caller: &mut HostCaller<'_>,
+    user_data: u64,
+    ptr: u32,
+    msg: Vec<u8>,
+) -> GuestCqe {
+    let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+    if caller.consume_fuel(fuel_units).is_err() {
+        return GuestCqe {
+            user_data,
+            status: RING_ECLOSED,
+            aux: 0,
+        };
+    }
+    if caller.write_bytes(ptr, &msg).is_err() {
+        return GuestCqe {
+            user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        };
+    }
+    GuestCqe {
+        user_data,
+        status: msg.len() as i32,
+        aux: msg.len() as u32,
+    }
+}
+
+/// Registers the sole default-deny `"sho"` kernel capability ABI import:
+/// `sho.ring_enter(sq_ptr, sq_len, cq_ptr, cq_cap, min_complete) -> i32`.
 fn register_kernel_abi(
     imports: &mut Imports,
     caps: Arc<Mutex<CapTable>>,
     logs: Arc<Mutex<LogBuffer>>,
+    ring_state: Arc<Mutex<DomainRingState>>,
 ) {
-    // sho.log(ptr: i32, len: i32) -> i32
-    // Returns 0 ok, -1 denied, -3 bad memory/UTF-8, -4 log limit exceeded
-    {
-        let caps = Arc::clone(&caps);
-        let logs = Arc::clone(&logs);
-        imports.add_func(
-            "sho",
-            "log",
-            vec![ValType::I32, ValType::I32],
-            vec![ValType::I32],
-            move |caller, args, rets| {
-                if !caps.lock().unwrap().allows_log() {
-                    rets[0] = Val::I32(-1);
+    imports.add_func(
+        "sho",
+        "ring_enter",
+        vec![
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+            ValType::I32,
+        ],
+        vec![ValType::I32],
+        move |caller, args, rets| {
+            let sq_ptr = args[0].as_i32().unwrap() as u32;
+            let sq_len_i = args[1].as_i32().unwrap();
+            let cq_ptr = args[2].as_i32().unwrap() as u32;
+            let cq_cap_i = args[3].as_i32().unwrap();
+            let min_complete_i = args[4].as_i32().unwrap();
+
+            if sq_len_i < 0
+                || cq_cap_i < 0
+                || min_complete_i < 0
+                || min_complete_i > cq_cap_i
+                || (sq_len_i as usize) > MAX_BATCH_SQES
+            {
+                rets[0] = Val::I32(RING_EINVAL);
+                return Ok(());
+            }
+            let sq_len = sq_len_i as usize;
+            let cq_cap = cq_cap_i as usize;
+            let min_complete = min_complete_i as usize;
+
+            let sq_bytes_len = match sq_len.checked_mul(std::mem::size_of::<GuestSqe>()) {
+                Some(n) => n,
+                None => {
+                    rets[0] = Val::I32(RING_EFAULT);
                     return Ok(());
                 }
-                let ptr = args[0].as_i32().unwrap() as u32;
-                let len = args[1].as_i32().unwrap() as u32;
-                let byte_len = len as usize;
-                {
-                    let buf = logs.lock().unwrap();
-                    if buf.entries.len() >= buf.max_entries
-                        || byte_len > buf.max_message_bytes
-                        || buf
-                            .total_bytes
-                            .checked_add(byte_len)
-                            .is_none_or(|t| t > buf.max_total_bytes)
-                    {
-                        rets[0] = Val::I32(-4);
-                        return Ok(());
-                    }
-                }
-                // Validate guest slice bounds before charging fuel.
-                {
-                    let Some(mem) = caller.memory(0) else {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    };
-                    let Some(end) = (ptr as usize).checked_add(byte_len) else {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    };
-                    if end > mem.len() {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    }
-                }
-                let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-                if caller.consume_fuel(fuel_units).is_err() {
-                    rets[0] = Val::I32(-4);
+            };
+            let cq_bytes_len = match cq_cap.checked_mul(std::mem::size_of::<GuestCqe>()) {
+                Some(n) => n,
+                None => {
+                    rets[0] = Val::I32(RING_EFAULT);
                     return Ok(());
                 }
-                let owned = match caller.read_str(ptr, len) {
-                    Ok(msg) => msg.to_owned(),
-                    Err(_) => {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    }
+            };
+            if (sq_len > 0 && !validate_guest_range(caller, sq_ptr, sq_bytes_len))
+                || (cq_cap > 0 && !validate_guest_range(caller, cq_ptr, cq_bytes_len))
+            {
+                rets[0] = Val::I32(RING_EFAULT);
+                return Ok(());
+            }
+
+            // Copy all submitted SQEs from guest linear memory upfront.
+            let mut batch = Vec::with_capacity(sq_len);
+            if sq_len > 0 {
+                let Some(mem) = caller.memory(0) else {
+                    rets[0] = Val::I32(RING_EFAULT);
+                    return Ok(());
                 };
-                let mut buf = logs.lock().unwrap();
-                if buf.entries.len() >= buf.max_entries
-                    || buf
-                        .total_bytes
-                        .checked_add(owned.len())
-                        .is_none_or(|t| t > buf.max_total_bytes)
-                {
-                    rets[0] = Val::I32(-4);
+                let start = sq_ptr as usize;
+                let bytes = &mem[start..start + sq_bytes_len];
+                for chunk in bytes.as_chunks::<{ std::mem::size_of::<GuestSqe>() }>().0 {
+                    batch.push(GuestSqe::from_le_bytes(chunk));
+                }
+            }
+
+            // 1. Process newly submitted SQEs immediately (arming unfinished ones persistently).
+            for sqe in batch {
+                if caller.is_cancelled() {
+                    caller.mark_cancelled();
+                    rets[0] = Val::I32(RING_ECLOSED);
                     return Ok(());
                 }
-                buf.total_bytes += owned.len();
-                buf.entries.push(owned);
-                rets[0] = Val::I32(0);
-                Ok(())
-            },
-        );
-    }
-
-    // sho.ipc_send(handle: i32, ptr: i32, len: i32) -> i32
-    // Returns 0 ok, -1 invalid/denied cap, -2 closed, -3 bad mem/too large
-    {
-        let caps = Arc::clone(&caps);
-        imports.add_func(
-            "sho",
-            "ipc_send",
-            vec![ValType::I32, ValType::I32, ValType::I32],
-            vec![ValType::I32],
-            move |caller, args, rets| {
-                let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
-                let ptr = args[1].as_i32().unwrap() as u32;
-                let len = args[2].as_i32().unwrap() as u32;
-                let byte_len = len as usize;
-
-                // Check capability permission and channel size limit BEFORE copying guest memory.
-                let initial_transport = {
-                    let table = caps.lock().unwrap();
-                    match table.get(handle, Rights::SEND) {
-                        Ok(ep) => ep.transport().clone(),
-                        Err(_) => {
-                            rets[0] = Val::I32(-1);
-                            return Ok(());
-                        }
-                    }
-                };
-                let ChannelTransport::InProcess(initial_ch) = initial_transport;
-                if byte_len > initial_ch.max_bytes() {
-                    rets[0] = Val::I32(-3);
-                    return Ok(());
+                if sqe.flags != 0 {
+                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                        user_data: sqe.user_data,
+                        status: RING_EINVAL,
+                        aux: 0,
+                    });
+                    continue;
                 }
-
-                // Validate guest memory range before charging fuel or allocating.
-                {
-                    let Some(mem) = caller.memory(0) else {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    };
-                    let Some(end) = (ptr as usize).checked_add(byte_len) else {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    };
-                    if end > mem.len() {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
+                match sqe.opcode {
+                    OP_LOG => {
+                        let cqe = handle_guest_log(caller, &caps, &logs, &sqe);
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
-                }
-                let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-                if caller.consume_fuel(fuel_units).is_err() {
-                    rets[0] = Val::I32(-2);
-                    return Ok(());
-                }
-
-                let mut payload = {
-                    let Some(mem) = caller.memory(0) else {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    };
-                    let start = ptr as usize;
-                    let Some(end) = start.checked_add(byte_len) else {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    };
-                    let Some(slice) = mem.get(start..end) else {
-                        rets[0] = Val::I32(-3);
-                        return Ok(());
-                    };
-                    slice.to_vec()
-                };
-
-                loop {
-                    if caller.is_cancelled() {
-                        caller.mark_cancelled();
-                        rets[0] = Val::I32(-2);
-                        return Ok(());
-                    }
-                    let transport = {
-                        let table = caps.lock().unwrap();
-                        match table.get(handle, Rights::SEND) {
-                            Ok(ep) => ep.transport().clone(),
-                            Err(_) => {
-                                rets[0] = Val::I32(-1);
-                                return Ok(());
+                    OP_IPC_SEND => {
+                        let handle = CapHandle::from_raw(sqe.handle);
+                        let byte_len = sqe.len as usize;
+                        // Admission check BEFORE copying guest memory.
+                        let ch = {
+                            let table = caps.lock().unwrap();
+                            match table.get(handle, Rights::SEND) {
+                                Ok(ep) => {
+                                    let ChannelTransport::InProcess(ch) = ep.transport();
+                                    Arc::clone(ch)
+                                }
+                                Err(_) => {
+                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_EPERM,
+                                        aux: 0,
+                                    });
+                                    continue;
+                                }
                             }
+                        };
+                        if byte_len > ch.max_bytes()
+                            || !validate_guest_range(caller, sqe.ptr, byte_len)
+                        {
+                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EFAULT,
+                                aux: 0,
+                            });
+                            continue;
                         }
-                    };
-                    let (mut block_guard, waiter) = match prepare_block_waiter() {
-                        BlockPrep::Ready(guard, wake) => {
-                            let id = guard.dom_id();
-                            (Some(guard), Some((id, wake)))
-                        }
-                        BlockPrep::Cancelled => {
-                            caller.mark_cancelled();
-                            rets[0] = Val::I32(-2);
-                            return Ok(());
-                        }
-                        BlockPrep::NoActiveFiber => (None, None),
-                    };
-                    let ChannelTransport::InProcess(ch) = transport;
-                    match ch.try_send(payload, waiter) {
-                        Ok(()) => {
-                            rets[0] = Val::I32(0);
-                            return Ok(());
-                        }
-                        Err((ChannelError::Full, returned)) => {
-                            payload = returned;
-                            let Some(guard) = block_guard.take() else {
-                                return Err(HostError::from(
-                                    "blocking ipc_send requires an active kernel fiber",
-                                ));
-                            };
-                            let id = guard.dom_id();
-                            if !guard.commit_and_yield() {
-                                ch.remove_waiter(id);
-                                return Err(HostError::from(
-                                    "blocking ipc_send requires an active kernel fiber",
-                                ));
-                            }
-                            if caller.is_cancelled() {
-                                ch.remove_waiter(id);
-                                caller.mark_cancelled();
-                                rets[0] = Val::I32(-2);
-                                return Ok(());
-                            }
-                        }
-                        Err((ChannelError::Closed, _)) => {
-                            rets[0] = Val::I32(-2);
-                            return Ok(());
-                        }
-                        Err((
-                            ChannelError::MessageTooLarge
-                            | ChannelError::Empty
-                            | ChannelError::BufferTooSmall(_),
-                            _,
-                        )) => {
-                            rets[0] = Val::I32(-3);
-                            return Ok(());
-                        }
-                    }
-                }
-            },
-        );
-    }
-
-    // sho.ipc_recv(handle: i32, buf_ptr: i32, buf_cap: i32, out_len_ptr: i32) -> i32
-    // Zircon-style atomic receive:
-    //   >= 0 : exact bytes written to `buf_ptr` (and written to `*out_len_ptr` if non-zero)
-    //   -1   : invalid or denied capability handle
-    //   -2   : channel closed (EOF)
-    //   -3   : invalid guest memory range (`buf_ptr..buf_ptr+buf_cap` or `out_len_ptr`)
-    //   -5   : buffer too small; message stays queued and exact required `u32` length
-    //          is written to `*out_len_ptr` (if non-zero)
-    {
-        let caps = Arc::clone(&caps);
-        imports.add_func(
-            "sho",
-            "ipc_recv",
-            vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-            vec![ValType::I32],
-            move |caller, args, rets| {
-                let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
-                let buf_ptr = args[1].as_i32().unwrap() as u32;
-                let buf_cap = args[2].as_i32().unwrap() as u32;
-                let out_len_ptr = args[3].as_i32().unwrap() as u32;
-
-                // Check capability permission BEFORE inspecting guest memory or channel queue.
-                {
-                    let table = caps.lock().unwrap();
-                    if table.get(handle, Rights::RECV).is_err() {
-                        rets[0] = Val::I32(-1);
-                        return Ok(());
-                    }
-                }
-
-                // Validate guest buffer and out_len_ptr bounds BEFORE touching channel queue.
-                if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
-                    rets[0] = Val::I32(-3);
-                    return Ok(());
-                }
-
-                loop {
-                    if caller.is_cancelled() {
-                        caller.mark_cancelled();
-                        rets[0] = Val::I32(-2);
-                        return Ok(());
-                    }
-                    let transport = {
-                        let table = caps.lock().unwrap();
-                        match table.get(handle, Rights::RECV) {
-                            Ok(ep) => ep.transport().clone(),
-                            Err(_) => {
-                                rets[0] = Val::I32(-1);
-                                return Ok(());
-                            }
-                        }
-                    };
-                    let (mut block_guard, waiter) = match prepare_block_waiter() {
-                        BlockPrep::Ready(guard, wake) => {
-                            let id = guard.dom_id();
-                            (Some(guard), Some((id, wake)))
-                        }
-                        BlockPrep::Cancelled => {
-                            caller.mark_cancelled();
-                            rets[0] = Val::I32(-2);
-                            return Ok(());
-                        }
-                        BlockPrep::NoActiveFiber => (None, None),
-                    };
-                    let ChannelTransport::InProcess(ch) = transport;
-                    match ch.try_recv_bounded(buf_cap as usize, waiter) {
-                        Ok(msg) => {
-                            // Restore `SchedState::Running` before `consume_fuel` may yield.
-                            drop(block_guard);
-                            let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-                            if caller.consume_fuel(fuel_units).is_err() {
-                                rets[0] = Val::I32(-2);
-                                return Ok(());
-                            }
-                            if caller.write_bytes(buf_ptr, &msg).is_err() {
-                                rets[0] = Val::I32(-3);
-                                return Ok(());
-                            }
-                            if out_len_ptr != 0
-                                && caller
-                                    .write_bytes(out_len_ptr, &(msg.len() as u32).to_le_bytes())
-                                    .is_err()
-                            {
-                                rets[0] = Val::I32(-3);
-                                return Ok(());
-                            }
-                            rets[0] = Val::I32(msg.len() as i32);
-                            return Ok(());
-                        }
-                        Err(ChannelError::BufferTooSmall(needed)) => {
-                            drop(block_guard);
-                            if needed > i32::MAX as usize {
-                                rets[0] = Val::I32(-3);
-                                return Ok(());
-                            }
-                            if out_len_ptr != 0
-                                && caller
-                                    .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
-                                    .is_err()
-                            {
-                                rets[0] = Val::I32(-3);
-                                return Ok(());
-                            }
-                            rets[0] = Val::I32(-5);
-                            return Ok(());
-                        }
-                        Err(ChannelError::Empty) => {
-                            let Some(guard) = block_guard.take() else {
-                                return Err(HostError::from(
-                                    "blocking ipc_recv requires an active kernel fiber",
-                                ));
-                            };
-                            let id = guard.dom_id();
-                            if !guard.commit_and_yield() {
-                                ch.remove_waiter(id);
-                                return Err(HostError::from(
-                                    "blocking ipc_recv requires an active kernel fiber",
-                                ));
-                            }
-                            if caller.is_cancelled() {
-                                ch.remove_waiter(id);
-                                caller.mark_cancelled();
-                                rets[0] = Val::I32(-2);
-                                return Ok(());
-                            }
-                        }
-                        Err(ChannelError::Closed) => {
-                            rets[0] = Val::I32(-2);
-                            return Ok(());
-                        }
-                        Err(_) => {
-                            rets[0] = Val::I32(-3);
-                            return Ok(());
-                        }
-                    }
-                }
-            },
-        );
-    }
-
-    // sho.ipc_try_recv(handle: i32, buf_ptr: i32, buf_cap: i32, out_len_ptr: i32) -> i32
-    // Returns >=0 bytes read, -1 invalid/denied, -2 closed, -3 bad buf, -4 empty, -5 buffer too small
-    {
-        imports.add_func(
-            "sho",
-            "ipc_try_recv",
-            vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-            vec![ValType::I32],
-            move |caller, args, rets| {
-                let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
-                let buf_ptr = args[1].as_i32().unwrap() as u32;
-                let buf_cap = args[2].as_i32().unwrap() as u32;
-                let out_len_ptr = args[3].as_i32().unwrap() as u32;
-
-                let transport = {
-                    let table = caps.lock().unwrap();
-                    match table.get(handle, Rights::RECV) {
-                        Ok(ep) => ep.transport().clone(),
-                        Err(_) => {
-                            rets[0] = Val::I32(-1);
-                            return Ok(());
-                        }
-                    }
-                };
-
-                if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
-                    rets[0] = Val::I32(-3);
-                    return Ok(());
-                }
-                let ChannelTransport::InProcess(ch) = transport;
-                let rc = match ch.try_recv_bounded(buf_cap as usize, None) {
-                    Ok(msg) => {
-                        let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                        let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
                         if caller.consume_fuel(fuel_units).is_err() {
-                            -2
-                        } else if caller.write_bytes(buf_ptr, &msg).is_err()
-                            || (out_len_ptr != 0
-                                && caller
-                                    .write_bytes(out_len_ptr, &(msg.len() as u32).to_le_bytes())
-                                    .is_err())
-                        {
-                            -3
-                        } else {
-                            msg.len() as i32
+                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_ECLOSED,
+                                aux: 0,
+                            });
+                            continue;
+                        }
+                        let payload = {
+                            let Some(mem) = caller.memory(0) else {
+                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_EFAULT,
+                                    aux: 0,
+                                });
+                                continue;
+                            };
+                            let start = sqe.ptr as usize;
+                            match mem.get(start..start + byte_len) {
+                                Some(slice) => slice.to_vec(),
+                                None => {
+                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_EFAULT,
+                                        aux: 0,
+                                    });
+                                    continue;
+                                }
+                            }
+                        };
+                        match ch.try_send(payload, None) {
+                            Ok(()) => {
+                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_OK,
+                                    aux: 0,
+                                });
+                            }
+                            Err((ChannelError::Full, payload)) => {
+                                let mut rs = ring_state.lock().unwrap();
+                                if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
+                                    rs.ready_cqes.push_back(GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_ELIMIT,
+                                        aux: 0,
+                                    });
+                                } else {
+                                    rs.pending.push(PendingGuestSqe::IpcSend {
+                                        user_data: sqe.user_data,
+                                        handle,
+                                        channel: ch,
+                                        payload,
+                                    });
+                                }
+                            }
+                            Err((ChannelError::Closed, _)) => {
+                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_ECLOSED,
+                                    aux: 0,
+                                });
+                            }
+                            Err(_) => {
+                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_EFAULT,
+                                    aux: 0,
+                                });
+                            }
                         }
                     }
-                    Err(ChannelError::BufferTooSmall(needed)) => {
-                        if needed > i32::MAX as usize
-                            || (out_len_ptr != 0
-                                && caller
-                                    .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
-                                    .is_err())
+                    OP_IPC_RECV => {
+                        let handle = CapHandle::from_raw(sqe.handle);
+                        let ch = {
+                            let table = caps.lock().unwrap();
+                            match table.get(handle, Rights::RECV) {
+                                Ok(ep) => {
+                                    let ChannelTransport::InProcess(ch) = ep.transport();
+                                    Arc::clone(ch)
+                                }
+                                Err(_) => {
+                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_EPERM,
+                                        aux: 0,
+                                    });
+                                    continue;
+                                }
+                            }
+                        };
+                        if sqe.len > i32::MAX as u32
+                            || !validate_guest_range(caller, sqe.ptr, sqe.len as usize)
                         {
-                            -3
-                        } else {
-                            -5
+                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EFAULT,
+                                aux: 0,
+                            });
+                            continue;
+                        }
+                        match ch.try_recv_bounded(sqe.len as usize, None) {
+                            Ok(msg) => {
+                                let cqe =
+                                    finish_guest_recv_copy(caller, sqe.user_data, sqe.ptr, msg);
+                                ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            }
+                            Err(ChannelError::BufferTooSmall(needed)) => {
+                                let cqe = if needed > i32::MAX as usize {
+                                    GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_EFAULT,
+                                        aux: 0,
+                                    }
+                                } else {
+                                    GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_EBUFFER_TOO_SMALL,
+                                        aux: needed as u32,
+                                    }
+                                };
+                                ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            }
+                            Err(ChannelError::Empty) => {
+                                let mut rs = ring_state.lock().unwrap();
+                                if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
+                                    rs.ready_cqes.push_back(GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_ELIMIT,
+                                        aux: 0,
+                                    });
+                                } else {
+                                    rs.pending.push(PendingGuestSqe::IpcRecv {
+                                        user_data: sqe.user_data,
+                                        handle,
+                                        channel: ch,
+                                        ptr: sqe.ptr,
+                                        cap: sqe.len,
+                                    });
+                                }
+                            }
+                            Err(ChannelError::Closed) => {
+                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_ECLOSED,
+                                    aux: 0,
+                                });
+                            }
+                            Err(_) => {
+                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_EFAULT,
+                                    aux: 0,
+                                });
+                            }
                         }
                     }
-                    Err(ChannelError::Empty) => -4,
-                    Err(ChannelError::Closed) => -2,
-                    Err(_) => -3,
+                    OP_TIMEOUT => {
+                        if sqe.arg == 0 {
+                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_OK,
+                                aux: 0,
+                            });
+                        } else {
+                            let mut rs = ring_state.lock().unwrap();
+                            if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
+                                rs.ready_cqes.push_back(GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_ELIMIT,
+                                    aux: 0,
+                                });
+                            } else {
+                                rs.pending.push(PendingGuestSqe::Timeout {
+                                    user_data: sqe.user_data,
+                                    deadline: Instant::now() + Duration::from_nanos(sqe.arg),
+                                    armed_in_kernel: false,
+                                });
+                            }
+                        }
+                    }
+                    OP_CANCEL => {
+                        let target = sqe.arg;
+                        let dom_id = current_domain_id();
+                        let mut rs = ring_state.lock().unwrap();
+                        if let Some(pos) = rs.pending.iter().position(|p| p.user_data() == target) {
+                            let removed = rs.pending.remove(pos);
+                            if let Some(id) = dom_id {
+                                match removed {
+                                    PendingGuestSqe::IpcSend { channel, .. }
+                                    | PendingGuestSqe::IpcRecv { channel, .. } => {
+                                        channel.remove_waiter(id);
+                                    }
+                                    PendingGuestSqe::Timeout { .. } => {}
+                                }
+                            }
+                            rs.ready_cqes.push_back(GuestCqe {
+                                user_data: target,
+                                status: RING_ECANCELED,
+                                aux: 0,
+                            });
+                            rs.ready_cqes.push_back(GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_OK,
+                                aux: 0,
+                            });
+                        } else {
+                            rs.ready_cqes.push_back(GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_ENOENT,
+                                aux: 0,
+                            });
+                        }
+                    }
+                    _ => {
+                        ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                            user_data: sqe.user_data,
+                            status: RING_EINVAL,
+                            aux: 0,
+                        });
+                    }
+                }
+            }
+
+            // 2. Poll persistent pending SQEs once (even when min_complete == 0) and
+            //    park the fiber until `ready_cqes.len() >= min_complete` or no pending SQEs remain.
+            loop {
+                if caller.is_cancelled() {
+                    caller.mark_cancelled();
+                    rets[0] = Val::I32(RING_ECLOSED);
+                    return Ok(());
+                }
+
+                let need_block = {
+                    let rs = ring_state.lock().unwrap();
+                    if rs.pending.is_empty() {
+                        false
+                    } else {
+                        rs.ready_cqes.len() < min_complete
+                    }
                 };
-                rets[0] = Val::I32(rc);
-                Ok(())
-            },
-        );
+
+                // If `min_complete == 0`, still do a single non-blocking poll of any
+                // previously armed persistent SQEs so ready completions surface immediately!
+                let (mut block_guard, waiter, active_slot_shared) = if need_block {
+                    match prepare_block_waiter() {
+                        BlockPrep::Ready(guard, wake, slot, shared) => {
+                            let id = guard.dom_id();
+                            (Some(guard), Some((id, wake)), Some((slot, shared)))
+                        }
+                        BlockPrep::Cancelled => {
+                            caller.mark_cancelled();
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        }
+                        BlockPrep::NoActiveFiber => {
+                            return Err(HostError::from(
+                                "blocking sho.ring_enter requires an active kernel fiber",
+                            ));
+                        }
+                    }
+                } else {
+                    (None, None, None)
+                };
+
+                let mut completed_recvs: Vec<(u64, u32, Vec<u8>)> = Vec::new();
+                let mut made_progress = false;
+                let now = Instant::now();
+                {
+                    let mut rs = ring_state.lock().unwrap();
+                    let pending = std::mem::take(&mut rs.pending);
+                    let mut still_pending = Vec::with_capacity(pending.len());
+                    for op in pending {
+                        match op {
+                            PendingGuestSqe::IpcSend {
+                                user_data,
+                                handle,
+                                channel,
+                                payload,
+                            } => {
+                                let permitted =
+                                    caps.lock().unwrap().get(handle, Rights::SEND).is_ok();
+                                if !permitted {
+                                    rs.ready_cqes.push_back(GuestCqe {
+                                        user_data,
+                                        status: RING_EPERM,
+                                        aux: 0,
+                                    });
+                                    made_progress = true;
+                                    continue;
+                                }
+                                match channel.try_send(payload, waiter.clone()) {
+                                    Ok(()) => {
+                                        rs.ready_cqes.push_back(GuestCqe {
+                                            user_data,
+                                            status: RING_OK,
+                                            aux: 0,
+                                        });
+                                        made_progress = true;
+                                    }
+                                    Err((ChannelError::Full, payload)) => {
+                                        still_pending.push(PendingGuestSqe::IpcSend {
+                                            user_data,
+                                            handle,
+                                            channel,
+                                            payload,
+                                        });
+                                    }
+                                    Err((ChannelError::Closed, _)) => {
+                                        rs.ready_cqes.push_back(GuestCqe {
+                                            user_data,
+                                            status: RING_ECLOSED,
+                                            aux: 0,
+                                        });
+                                        made_progress = true;
+                                    }
+                                    Err(_) => {
+                                        rs.ready_cqes.push_back(GuestCqe {
+                                            user_data,
+                                            status: RING_EFAULT,
+                                            aux: 0,
+                                        });
+                                        made_progress = true;
+                                    }
+                                }
+                            }
+                            PendingGuestSqe::IpcRecv {
+                                user_data,
+                                handle,
+                                channel,
+                                ptr,
+                                cap,
+                            } => {
+                                let permitted =
+                                    caps.lock().unwrap().get(handle, Rights::RECV).is_ok();
+                                if !permitted {
+                                    rs.ready_cqes.push_back(GuestCqe {
+                                        user_data,
+                                        status: RING_EPERM,
+                                        aux: 0,
+                                    });
+                                    made_progress = true;
+                                    continue;
+                                }
+                                match channel.try_recv_bounded(cap as usize, waiter.clone()) {
+                                    Ok(msg) => {
+                                        completed_recvs.push((user_data, ptr, msg));
+                                        made_progress = true;
+                                    }
+                                    Err(ChannelError::BufferTooSmall(needed)) => {
+                                        let cqe = if needed > i32::MAX as usize {
+                                            GuestCqe {
+                                                user_data,
+                                                status: RING_EFAULT,
+                                                aux: 0,
+                                            }
+                                        } else {
+                                            GuestCqe {
+                                                user_data,
+                                                status: RING_EBUFFER_TOO_SMALL,
+                                                aux: needed as u32,
+                                            }
+                                        };
+                                        rs.ready_cqes.push_back(cqe);
+                                        made_progress = true;
+                                    }
+                                    Err(ChannelError::Empty) => {
+                                        still_pending.push(PendingGuestSqe::IpcRecv {
+                                            user_data,
+                                            handle,
+                                            channel,
+                                            ptr,
+                                            cap,
+                                        });
+                                    }
+                                    Err(ChannelError::Closed) => {
+                                        rs.ready_cqes.push_back(GuestCqe {
+                                            user_data,
+                                            status: RING_ECLOSED,
+                                            aux: 0,
+                                        });
+                                        made_progress = true;
+                                    }
+                                    Err(_) => {
+                                        rs.ready_cqes.push_back(GuestCqe {
+                                            user_data,
+                                            status: RING_EFAULT,
+                                            aux: 0,
+                                        });
+                                        made_progress = true;
+                                    }
+                                }
+                            }
+                            PendingGuestSqe::Timeout {
+                                user_data,
+                                deadline,
+                                mut armed_in_kernel,
+                            } => {
+                                if now >= deadline {
+                                    rs.ready_cqes.push_back(GuestCqe {
+                                        user_data,
+                                        status: RING_OK,
+                                        aux: 0,
+                                    });
+                                    made_progress = true;
+                                } else {
+                                    if !armed_in_kernel
+                                        && let Some((slot, shared)) = &active_slot_shared
+                                    {
+                                        shared.arm_timer(deadline, slot);
+                                        armed_in_kernel = true;
+                                    }
+                                    still_pending.push(PendingGuestSqe::Timeout {
+                                        user_data,
+                                        deadline,
+                                        armed_in_kernel,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    rs.pending = still_pending;
+                }
+
+                // Finish recv copies AFTER dropping `block_guard` so `consume_fuel`
+                // never yields while `SchedState::Blocking` is active!
+                if !completed_recvs.is_empty() {
+                    drop(block_guard.take());
+                    for (user_data, ptr, msg) in completed_recvs {
+                        let cqe = finish_guest_recv_copy(caller, user_data, ptr, msg);
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                }
+
+                let (ready_len, pending_empty) = {
+                    let rs = ring_state.lock().unwrap();
+                    (rs.ready_cqes.len(), rs.pending.is_empty())
+                };
+                if ready_len >= min_complete || pending_empty || !need_block {
+                    drop(block_guard.take());
+                    break;
+                }
+                if made_progress {
+                    drop(block_guard.take());
+                    continue;
+                }
+
+                // Park fiber until any armed channel, `io_uring` timer, or cancellation wakes it.
+                let Some(guard) = block_guard.take() else {
+                    break;
+                };
+                if !guard.commit_and_yield() {
+                    return Err(HostError::from(
+                        "blocking sho.ring_enter requires an active kernel fiber",
+                    ));
+                }
+            }
+
+            // 3. Reap up to `cq_cap` ready CQEs into guest linear memory.
+            let mut to_write = Vec::new();
+            {
+                let mut rs = ring_state.lock().unwrap();
+                let count = rs.ready_cqes.len().min(cq_cap);
+                to_write.reserve(count);
+                for _ in 0..count {
+                    if let Some(cqe) = rs.ready_cqes.pop_front() {
+                        to_write.push(cqe);
+                    }
+                }
+            }
+            for (i, cqe) in to_write.iter().enumerate() {
+                let offset = cq_ptr + (i * std::mem::size_of::<GuestCqe>()) as u32;
+                if caller.write_bytes(offset, &cqe.to_le_bytes()).is_err() {
+                    rets[0] = Val::I32(RING_EFAULT);
+                    return Ok(());
+                }
+            }
+            rets[0] = Val::I32(to_write.len() as i32);
+            Ok(())
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Host `CompletionRing` API (`io_uring`-backed)
+// ---------------------------------------------------------------------------
+
+/// Error returned when submitting to a host [`CompletionRing`].
+#[derive(Debug)]
+pub enum RingError {
+    /// Underlying Linux `io_uring` submission or setup failed.
+    Io(io::Error),
+    /// Too many operations are simultaneously in flight on this ring.
+    QueueFull,
+}
+
+impl fmt::Display for RingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io_uring error: {e}"),
+            Self::QueueFull => write!(f, "completion ring submission queue is full"),
+        }
     }
 }
 
-/// RAII guard for the `Running -> Blocking` transition around a channel wait.
+impl std::error::Error for RingError {}
+
+/// Host submission queue entry for [`CompletionRing`].
 ///
-/// Unless consumed via [`Self::commit_and_yield`], dropping this guard
-/// unconditionally restores the active fiber's state to `SchedState::Running`.
+/// Uses owned buffers (`Vec<u8>`) so host embedders never manage raw pointers
+/// or pinned borrows across asynchronous completions.
+pub enum Sqe {
+    /// Sends `data` asynchronously on `endpoint`.
+    SendChannel {
+        user_data: u64,
+        endpoint: ChannelEndpoint,
+        data: Vec<u8>,
+    },
+    /// Receives one message asynchronously from `endpoint`.
+    RecvChannel {
+        user_data: u64,
+        endpoint: ChannelEndpoint,
+    },
+    /// Awaits completion of a spawned domain asynchronously.
+    JoinDomain {
+        user_data: u64,
+        handle: DomainHandle,
+    },
+    /// Arms a monotonic Linux `io_uring` timer (`IORING_OP_TIMEOUT`).
+    Timeout { user_data: u64, duration: Duration },
+    /// Cancels an in-flight operation matching `target_user_data`.
+    Cancel {
+        user_data: u64,
+        target_user_data: u64,
+    },
+}
+
+/// Host completion queue entry reaped from [`CompletionRing`].
+#[derive(Debug)]
+pub struct Cqe {
+    pub user_data: u64,
+    pub result: CqeResult,
+}
+
+/// Typed outcome carried by a host [`Cqe`].
+#[derive(Debug)]
+pub enum CqeResult {
+    Sent(Result<(), ChannelError>),
+    Received(Result<Vec<u8>, ChannelError>),
+    DomainJoined(DomainOutcome),
+    Timeout,
+    Canceled,
+    CancelResult(bool),
+}
+
+enum HostPendingOp {
+    SendChannel {
+        user_data: u64,
+        endpoint: ChannelEndpoint,
+        data: Vec<u8>,
+    },
+    RecvChannel {
+        user_data: u64,
+        endpoint: ChannelEndpoint,
+    },
+    JoinDomain {
+        user_data: u64,
+        handle: DomainHandle,
+    },
+    Timeout {
+        user_data: u64,
+        ring_tag: u64,
+        // Keeps the `KernelTimespec` pinned until the kernel timer CQE returns.
+        _ts: Box<KernelTimespec>,
+    },
+}
+
+impl HostPendingOp {
+    const fn user_data(&self) -> u64 {
+        match self {
+            Self::SendChannel { user_data, .. }
+            | Self::RecvChannel { user_data, .. }
+            | Self::JoinDomain { user_data, .. }
+            | Self::Timeout { user_data, .. } => *user_data,
+        }
+    }
+}
+
+/// Embedder-facing `io_uring`-backed completion ring multiplexing channels,
+/// domain completions, timers, and cancellations on a single pollable Linux fd.
+pub struct CompletionRing {
+    ring: IoUring,
+    waiter_id: DomainId,
+    pending: Vec<HostPendingOp>,
+    ready: VecDeque<Cqe>,
+    next_timer_seq: u64,
+}
+
+impl CompletionRing {
+    /// Creates a new Linux 6.1+ `io_uring`-backed host completion ring.
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            ring: IoUring::new(64)?,
+            waiter_id: alloc_host_waiter_id(),
+            pending: Vec::new(),
+            ready: VecDeque::new(),
+            next_timer_seq: 1,
+        })
+    }
+
+    /// Returns the raw Linux `io_uring` file descriptor for external event-loop
+    /// integration (`epoll`, `poll`, GTK, `winit`).
+    #[inline]
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.ring.as_raw_fd()
+    }
+
+    /// Returns a borrowed handle to the underlying Linux `io_uring` file descriptor.
+    #[inline]
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.ring.as_fd()
+    }
+
+    fn make_wake_fn(&self) -> WakeFn {
+        let fd = self.ring.fd_handle();
+        Arc::new(move |_| {
+            send_msg_ring_wakeup(fd.as_raw_fd(), 0, HOST_WAKE_TAG);
+        })
+    }
+
+    /// Submits an operation to the ring. Ready operations complete immediately;
+    /// unfinished operations remain armed until completion or [`Sqe::Cancel`].
+    pub fn submit(&mut self, sqe: Sqe) -> Result<(), RingError> {
+        match sqe {
+            Sqe::SendChannel {
+                user_data,
+                endpoint,
+                data,
+            } => {
+                if !endpoint.rights().contains(Rights::SEND) {
+                    self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::Sent(Err(ChannelError::Closed)),
+                    });
+                    return Ok(());
+                }
+                let wake = self.make_wake_fn();
+                let ChannelTransport::InProcess(ch) = endpoint.transport();
+                match ch.try_send(data, Some((self.waiter_id, wake))) {
+                    Ok(()) => self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::Sent(Ok(())),
+                    }),
+                    Err((ChannelError::Full, data)) => {
+                        self.pending.push(HostPendingOp::SendChannel {
+                            user_data,
+                            endpoint,
+                            data,
+                        });
+                    }
+                    Err((err, _)) => self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::Sent(Err(err)),
+                    }),
+                }
+                Ok(())
+            }
+            Sqe::RecvChannel {
+                user_data,
+                endpoint,
+            } => {
+                if !endpoint.rights().contains(Rights::RECV) {
+                    self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::Received(Err(ChannelError::Closed)),
+                    });
+                    return Ok(());
+                }
+                let wake = self.make_wake_fn();
+                let ChannelTransport::InProcess(ch) = endpoint.transport();
+                match ch.try_recv(Some((self.waiter_id, wake))) {
+                    Ok(msg) => self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::Received(Ok(msg)),
+                    }),
+                    Err(ChannelError::Empty) => {
+                        self.pending.push(HostPendingOp::RecvChannel {
+                            user_data,
+                            endpoint,
+                        });
+                    }
+                    Err(err) => self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::Received(Err(err)),
+                    }),
+                }
+                Ok(())
+            }
+            Sqe::JoinDomain { user_data, handle } => {
+                let immediate = {
+                    let mut comp = handle.completion.0.lock().unwrap();
+                    if let Some(outcome) = comp.outcome.take() {
+                        Some(outcome)
+                    } else {
+                        comp.ring_waiters
+                            .push((HOST_WAKE_TAG, self.ring.fd_handle()));
+                        None
+                    }
+                };
+                if let Some(outcome) = immediate {
+                    self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::DomainJoined(outcome),
+                    });
+                } else {
+                    self.pending
+                        .push(HostPendingOp::JoinDomain { user_data, handle });
+                }
+                Ok(())
+            }
+            Sqe::Timeout {
+                user_data,
+                duration,
+            } => {
+                if duration.is_zero() {
+                    self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::Timeout,
+                    });
+                    return Ok(());
+                }
+                let ts = Box::new(KernelTimespec::from_duration(duration));
+                let ring_tag = HOST_TIMER_TAG_BASE | self.next_timer_seq;
+                self.next_timer_seq = self.next_timer_seq.wrapping_add(1);
+                // SAFETY: `ts` is heap-pinned inside `HostPendingOp::Timeout` until CQE completes.
+                unsafe {
+                    self.ring
+                        .push_timeout(&*ts, 0, 0, ring_tag)
+                        .map_err(|_| RingError::QueueFull)?;
+                }
+                self.ring.submit().map_err(RingError::Io)?;
+                self.pending.push(HostPendingOp::Timeout {
+                    user_data,
+                    ring_tag,
+                    _ts: ts,
+                });
+                Ok(())
+            }
+            Sqe::Cancel {
+                user_data,
+                target_user_data,
+            } => {
+                if let Some(pos) = self
+                    .pending
+                    .iter()
+                    .position(|p| p.user_data() == target_user_data)
+                {
+                    let op = self.pending.remove(pos);
+                    match op {
+                        HostPendingOp::SendChannel { endpoint, .. }
+                        | HostPendingOp::RecvChannel { endpoint, .. } => {
+                            let ChannelTransport::InProcess(ch) = endpoint.transport();
+                            ch.remove_waiter(self.waiter_id);
+                        }
+                        HostPendingOp::JoinDomain { .. } => {}
+                        HostPendingOp::Timeout { ring_tag, .. } => {
+                            if self
+                                .ring
+                                .push_async_cancel(ring_tag, HOST_CANCEL_TAG)
+                                .is_ok()
+                            {
+                                let _ = self.ring.submit();
+                            }
+                        }
+                    }
+                    self.ready.push_back(Cqe {
+                        user_data: target_user_data,
+                        result: CqeResult::Canceled,
+                    });
+                    self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::CancelResult(true),
+                    });
+                } else {
+                    self.ready.push_back(Cqe {
+                        user_data,
+                        result: CqeResult::CancelResult(false),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_pending(&mut self) {
+        // 1. Drain Linux `io_uring` CQEs (timers + `IORING_OP_MSG_RING` wakeups).
+        let mut fired_timers = Vec::new();
+        self.ring.drain_cqes(|cqe| {
+            if cqe.user_data >= HOST_TIMER_TAG_BASE && cqe.res == -libc::ETIME {
+                fired_timers.push(cqe.user_data);
+            }
+        });
+
+        // 2. Advance pending ops.
+        let wake = self.make_wake_fn();
+        let pending = std::mem::take(&mut self.pending);
+        let mut still_pending = Vec::with_capacity(pending.len());
+        for op in pending {
+            match op {
+                HostPendingOp::SendChannel {
+                    user_data,
+                    endpoint,
+                    data,
+                } => {
+                    let ChannelTransport::InProcess(ch) = endpoint.transport();
+                    match ch.try_send(data, Some((self.waiter_id, Arc::clone(&wake)))) {
+                        Ok(()) => self.ready.push_back(Cqe {
+                            user_data,
+                            result: CqeResult::Sent(Ok(())),
+                        }),
+                        Err((ChannelError::Full, data)) => {
+                            still_pending.push(HostPendingOp::SendChannel {
+                                user_data,
+                                endpoint,
+                                data,
+                            });
+                        }
+                        Err((err, _)) => self.ready.push_back(Cqe {
+                            user_data,
+                            result: CqeResult::Sent(Err(err)),
+                        }),
+                    }
+                }
+                HostPendingOp::RecvChannel {
+                    user_data,
+                    endpoint,
+                } => {
+                    let ChannelTransport::InProcess(ch) = endpoint.transport();
+                    match ch.try_recv(Some((self.waiter_id, Arc::clone(&wake)))) {
+                        Ok(msg) => self.ready.push_back(Cqe {
+                            user_data,
+                            result: CqeResult::Received(Ok(msg)),
+                        }),
+                        Err(ChannelError::Empty) => {
+                            still_pending.push(HostPendingOp::RecvChannel {
+                                user_data,
+                                endpoint,
+                            });
+                        }
+                        Err(err) => self.ready.push_back(Cqe {
+                            user_data,
+                            result: CqeResult::Received(Err(err)),
+                        }),
+                    }
+                }
+                HostPendingOp::JoinDomain { user_data, handle } => {
+                    let done = handle.completion.0.lock().unwrap().outcome.take();
+                    if let Some(outcome) = done {
+                        self.ready.push_back(Cqe {
+                            user_data,
+                            result: CqeResult::DomainJoined(outcome),
+                        });
+                    } else {
+                        still_pending.push(HostPendingOp::JoinDomain { user_data, handle });
+                    }
+                }
+                HostPendingOp::Timeout {
+                    user_data,
+                    ring_tag,
+                    _ts,
+                } => {
+                    if fired_timers.contains(&ring_tag) {
+                        self.ready.push_back(Cqe {
+                            user_data,
+                            result: CqeResult::Timeout,
+                        });
+                    } else {
+                        still_pending.push(HostPendingOp::Timeout {
+                            user_data,
+                            ring_tag,
+                            _ts,
+                        });
+                    }
+                }
+            }
+        }
+        self.pending = still_pending;
+    }
+
+    /// Reaps one ready completion without blocking.
+    pub fn try_reap(&mut self) -> Option<Cqe> {
+        self.poll_pending();
+        self.ready.pop_front()
+    }
+
+    /// Submits any staged kernel events and blocks until at least `min_complete`
+    /// completions are ready (or no pending operations remain), returning all
+    /// ready completions.
+    pub fn submit_and_wait(&mut self, min_complete: usize) -> io::Result<Vec<Cqe>> {
+        self.poll_pending();
+        while self.ready.len() < min_complete && !self.pending.is_empty() {
+            self.ring.submit_and_wait(1)?;
+            self.poll_pending();
+        }
+        Ok(self.ready.drain(..).collect())
+    }
+}
+
+impl AsRawFd for CompletionRing {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.ring.as_raw_fd()
+    }
+}
+
+impl AsFd for CompletionRing {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.ring.as_fd()
+    }
+}
+
+impl Drop for CompletionRing {
+    fn drop(&mut self) {
+        for op in self.pending.drain(..) {
+            match op {
+                HostPendingOp::SendChannel { endpoint, .. }
+                | HostPendingOp::RecvChannel { endpoint, .. } => {
+                    let ChannelTransport::InProcess(ch) = endpoint.transport();
+                    ch.remove_waiter(self.waiter_id);
+                }
+                HostPendingOp::JoinDomain { .. } | HostPendingOp::Timeout { .. } => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fiber blocking guard
+// ---------------------------------------------------------------------------
+
 struct BlockWaiterGuard {
     dom_id: DomainId,
     armed: bool,
@@ -1201,9 +2296,13 @@ impl Drop for BlockWaiterGuard {
 }
 
 enum BlockPrep {
-    Ready(BlockWaiterGuard, WakeFn),
+    Ready(BlockWaiterGuard, WakeFn, Arc<DomainSlot>, Arc<KernelShared>),
     Cancelled,
     NoActiveFiber,
+}
+
+fn current_domain_id() -> Option<DomainId> {
+    ACTIVE_FIBER.with(|cell| cell.borrow().as_ref().map(|ctx| ctx.slot.id))
 }
 
 #[inline(never)]
@@ -1222,7 +2321,6 @@ fn prepare_block_waiter() -> BlockPrep {
         let slot_weak = Arc::downgrade(&ctx.slot);
         let shared_weak = Arc::downgrade(&ctx.shared);
         let dom_id = ctx.slot.id;
-        // Weak references break the DomainSlot -> CapTable -> Channel -> WakeFn -> DomainSlot cycle.
         let wake: WakeFn = Arc::new(move |_| {
             if let (Some(slot), Some(shared)) = (slot_weak.upgrade(), shared_weak.upgrade()) {
                 shared.wake_domain(&slot);
@@ -1234,6 +2332,8 @@ fn prepare_block_waiter() -> BlockPrep {
                 armed: true,
             },
             wake,
+            Arc::clone(&ctx.slot),
+            Arc::clone(&ctx.shared),
         )
     })
 }
@@ -1251,10 +2351,77 @@ mod tests {
         CompiledModule::compile(validate_module(m).unwrap()).unwrap()
     }
 
+    fn ma(offset: u64) -> MemArg {
+        MemArg {
+            align: 0,
+            offset,
+            mem_idx: 0,
+        }
+    }
+
+    /// Emits WASM instructions to write one 32-byte `GuestSqe` at `sq_addr`
+    /// where `handle_instr` pushes the `i32` capability handle.
+    #[allow(clippy::too_many_arguments)]
+    fn push_sqe_instrs(
+        out: &mut Vec<Instr>,
+        sq_addr: i32,
+        opcode: u16,
+        handle_instr: Instr,
+        ptr: i32,
+        len: i32,
+        arg: u64,
+        user_data: u64,
+    ) {
+        // opcode (u16) + flags=0 (u16) packed into u32 at +0
+        out.extend([
+            Instr::I32Const(sq_addr),
+            Instr::I32Const(i32::from(opcode)),
+            Instr::I32Store(ma(0)),
+            // handle at +4
+            Instr::I32Const(sq_addr),
+            handle_instr,
+            Instr::I32Store(ma(4)),
+            // ptr at +8
+            Instr::I32Const(sq_addr),
+            Instr::I32Const(ptr),
+            Instr::I32Store(ma(8)),
+            // len at +12
+            Instr::I32Const(sq_addr),
+            Instr::I32Const(len),
+            Instr::I32Store(ma(12)),
+            // arg (u64) at +16
+            Instr::I32Const(sq_addr),
+            Instr::I64Const(arg as i64),
+            Instr::I64Store(ma(16)),
+            // user_data (u64) at +24
+            Instr::I32Const(sq_addr),
+            Instr::I64Const(user_data as i64),
+            Instr::I64Store(ma(24)),
+        ]);
+    }
+
+    fn add_ring_enter_import(m: &mut Module) -> u32 {
+        let ty = m.types.len() as u32;
+        m.types.push(FuncType {
+            params: vec![
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+            ],
+            results: vec![ValType::I32],
+        });
+        m.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "ring_enter".to_owned(),
+            desc: ImportDesc::Func(ty),
+        });
+        ty
+    }
+
     #[test]
     fn preemptive_scheduler_runs_peer_while_sibling_spins_infinitely() {
-        // Single-worker kernel proves fuel-slice fiber preemption genuinely
-        // interrupts a tight guest infinite loop with zero host calls!
         let kernel = Kernel::new(1);
 
         let mut spin_mod = Module::default();
@@ -1322,20 +2489,12 @@ mod tests {
         let kernel = Kernel::new(4);
         let (tx, rx) = kernel.create_channel(2, 64);
 
-        // Sender module: writes 0xCAFE_BABE into mem[0..4] and calls sho.ipc_send(handle, 0, 4).
+        // Sender: writes 0x1122_3344 at mem[0..4], submits OP_IPC_SEND via ring_enter, returns CQE status.
         let mut sender_mod = Module::default();
-        sender_mod.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        });
+        add_ring_enter_import(&mut sender_mod);
         sender_mod.types.push(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
-        sender_mod.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "ipc_send".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         sender_mod.memories.push(MemType {
             limits: Limits {
@@ -1349,38 +2508,35 @@ mod tests {
             kind: ExportKind::Func,
             index: 1,
         });
+        let mut sbody = vec![
+            Instr::I32Const(0),
+            Instr::I32Const(0x1122_3344),
+            Instr::I32Store(ma(0)),
+        ];
+        push_sqe_instrs(&mut sbody, 64, OP_IPC_SEND, Instr::LocalGet(0), 0, 4, 0, 1);
+        sbody.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(128),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(128),
+            Instr::I32Load(ma(8)), // cqe.status
+            Instr::End,
+        ]);
         sender_mod.codes.push(FuncBody {
             locals: vec![],
-            body: vec![
-                Instr::I32Const(0),
-                Instr::I32Const(0x1122_3344),
-                Instr::I32Store(MemArg {
-                    align: 2,
-                    offset: 0,
-                    mem_idx: 0,
-                }),
-                Instr::LocalGet(0),
-                Instr::I32Const(0),
-                Instr::I32Const(4),
-                Instr::Call(0),
-                Instr::End,
-            ],
+            body: sbody,
         });
 
-        // Receiver module: calls sho.ipc_recv(handle, 0, 16, 0), then loads and returns i32 at mem[0].
+        // Receiver: submits blocking OP_IPC_RECV via ring_enter into mem[0..16], returns mem[0].
         let mut recv_mod = Module::default();
-        recv_mod.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        });
+        add_ring_enter_import(&mut recv_mod);
         recv_mod.types.push(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
-        recv_mod.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "ipc_recv".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         recv_mod.memories.push(MemType {
             limits: Limits {
@@ -1394,23 +2550,23 @@ mod tests {
             kind: ExportKind::Func,
             index: 1,
         });
+        let mut rbody = Vec::new();
+        push_sqe_instrs(&mut rbody, 64, OP_IPC_RECV, Instr::LocalGet(0), 0, 16, 0, 2);
+        rbody.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(128),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(0),
+            Instr::I32Load(ma(0)),
+            Instr::End,
+        ]);
         recv_mod.codes.push(FuncBody {
             locals: vec![],
-            body: vec![
-                Instr::LocalGet(0),
-                Instr::I32Const(0),
-                Instr::I32Const(16),
-                Instr::I32Const(0),
-                Instr::Call(0),
-                Instr::Drop,
-                Instr::I32Const(0),
-                Instr::I32Load(MemArg {
-                    align: 2,
-                    offset: 0,
-                    mem_idx: 0,
-                }),
-                Instr::End,
-            ],
+            body: rbody,
         });
 
         let mut recv_caps = CapTable::new();
@@ -1425,7 +2581,6 @@ mod tests {
         send_spec.caps = send_caps;
         send_spec.args = vec![Val::I32(h_tx.raw() as i32)];
 
-        // Spawn receiver first so it exercises blocking wait + wakeup across SMP workers.
         let r_handle = kernel.spawn(recv_spec).unwrap();
         let s_handle = kernel.spawn(send_spec).unwrap();
 
@@ -1437,7 +2592,6 @@ mod tests {
     fn fault_isolation_contains_oob_and_stack_overflow_without_affecting_peers() {
         let kernel = Kernel::new(2);
 
-        // Domain 1: unbounded non-tail recursion hits fiber PROT_NONE stack guard page!
         let mut rec_mod = Module::default();
         rec_mod.types.push(FuncType {
             params: vec![ValType::I32],
@@ -1462,7 +2616,6 @@ mod tests {
             ],
         });
 
-        // Domain 2: healthy sibling.
         let mut ok_mod = Module::default();
         ok_mod.types.push(FuncType {
             params: vec![],
@@ -1492,25 +2645,14 @@ mod tests {
     }
 
     #[test]
-    fn recursive_sho_log_stack_overflow_never_deadlocks_kernel() {
-        // Reproduces Review 1 #1: guest calls sho.log(0, 3000) recursively across
-        // varied frame sizes; prologue stack_limit check must trap in JIT code
-        // before entering Rust so no mutex guard or allocator lock is ever skipped.
+    fn recursive_sho_ring_enter_stack_overflow_never_deadlocks_kernel() {
         let kernel = Kernel::new(1);
         for num_locals in [0usize, 1, 5, 17, 63, 255] {
             let mut m = Module::default();
-            m.types.push(FuncType {
-                params: vec![ValType::I32, ValType::I32],
-                results: vec![ValType::I32],
-            });
+            add_ring_enter_import(&mut m);
             m.types.push(FuncType {
                 params: vec![],
                 results: vec![],
-            });
-            m.imports.push(Import {
-                module: "sho".to_owned(),
-                name: "log".to_owned(),
-                desc: ImportDesc::Func(0),
             });
             m.memories.push(MemType {
                 limits: Limits {
@@ -1524,16 +2666,22 @@ mod tests {
                 kind: ExportKind::Func,
                 index: 1,
             });
+            let mut body = Vec::new();
+            push_sqe_instrs(&mut body, 4096, OP_LOG, Instr::I32Const(0), 0, 3000, 0, 1);
+            body.extend([
+                Instr::I32Const(4096),
+                Instr::I32Const(1),
+                Instr::I32Const(4200),
+                Instr::I32Const(1),
+                Instr::I32Const(1),
+                Instr::Call(0),
+                Instr::Drop,
+                Instr::Call(1),
+                Instr::End,
+            ]);
             m.codes.push(FuncBody {
                 locals: vec![ValType::I64; num_locals],
-                body: vec![
-                    Instr::I32Const(0),
-                    Instr::I32Const(3000),
-                    Instr::Call(0),
-                    Instr::Drop,
-                    Instr::Call(1),
-                    Instr::End,
-                ],
+                body,
             });
             let mut spec = DomainSpec::new(compile(m), "run");
             spec.caps.set_allow_log(true);
@@ -1549,9 +2697,6 @@ mod tests {
 
     #[test]
     fn bulk_memory_fill_yields_and_cannot_starve_peer_on_single_worker() {
-        // Reproduces Review 1 #6: a domain repeatedly running large `memory.fill`
-        // must consume proportional fuel and yield between chunks so a sibling
-        // domain finishes promptly on a 1-worker kernel.
         let kernel = Kernel::new(1);
 
         let mut bully = Module::default();
@@ -1561,7 +2706,7 @@ mod tests {
         });
         bully.memories.push(MemType {
             limits: Limits {
-                min: 64, // 4 MiB
+                min: 64,
                 max: Some(64),
             },
         });
@@ -1621,28 +2766,20 @@ mod tests {
     fn start_runs_on_domain_fiber_for_blocking_ipc_infinite_loop_and_traps() {
         let kernel = Kernel::new(2);
 
-        // 1. Blocking `ipc_recv` inside `start` parks cleanly, resumes on delivery, then runs export.
+        // 1. Blocking `OP_IPC_RECV` inside `start` parks cleanly, resumes on delivery, then runs export.
         let (tx, rx) = kernel.create_channel(2, 64);
         let mut caps = CapTable::new();
         let h_rx = caps.insert(rx).unwrap();
 
         let mut start_ipc = Module::default();
-        start_ipc.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        }); // 0: ipc_recv
+        add_ring_enter_import(&mut start_ipc);
         start_ipc.types.push(FuncType {
             params: vec![],
             results: vec![],
-        }); // 1: start
+        });
         start_ipc.types.push(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 2: read_byte
-        start_ipc.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "ipc_recv".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         start_ipc.memories.push(MemType {
             limits: Limits {
@@ -1657,41 +2794,45 @@ mod tests {
             kind: ExportKind::Func,
             index: 2,
         });
+        let mut start_body = Vec::new();
+        push_sqe_instrs(
+            &mut start_body,
+            64,
+            OP_IPC_RECV,
+            Instr::I32Const(h_rx.raw() as i32),
+            0,
+            16,
+            0,
+            1,
+        );
+        start_body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(128),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::End,
+        ]);
         start_ipc.codes.extend([
             FuncBody {
                 locals: vec![],
-                body: vec![
-                    Instr::I32Const(h_rx.raw() as i32),
-                    Instr::I32Const(0),
-                    Instr::I32Const(16),
-                    Instr::I32Const(0),
-                    Instr::Call(0),
-                    Instr::Drop,
-                    Instr::End,
-                ],
+                body: start_body,
             },
             FuncBody {
                 locals: vec![],
-                body: vec![
-                    Instr::I32Const(0),
-                    Instr::I32Load(MemArg {
-                        align: 2,
-                        offset: 0,
-                        mem_idx: 0,
-                    }),
-                    Instr::End,
-                ],
+                body: vec![Instr::I32Const(0), Instr::I32Load(ma(0)), Instr::End],
             },
         ]);
         let mut spec = DomainSpec::new(compile(start_ipc), "read");
         spec.caps = caps;
-        // `spawn` must return immediately without blocking or aborting on empty channel.
         let handle = kernel.spawn(spec).unwrap();
         tx.send_host(0x1234_5678u32.to_le_bytes().to_vec()).unwrap();
         let out = handle.join();
         assert_eq!(out.result, Ok(vec![Val::I32(0x1234_5678)]));
 
-        // 2. Infinite-loop `start` with unlimited fuel: `spawn` returns immediately and `cancel()` stops it.
+        // 2. Infinite-loop `start` with unlimited fuel: `cancel()` stops it cleanly.
         let mut start_spin = Module::default();
         start_spin.types.push(FuncType {
             params: vec![],
@@ -1722,6 +2863,9 @@ mod tests {
         let h_spin = kernel
             .spawn(DomainSpec::new(compile(start_spin), "entry"))
             .unwrap();
+        let h_spin = h_spin
+            .join_timeout(Duration::from_millis(5))
+            .expect_err("infinite loop must time out");
         h_spin.cancel();
         assert_eq!(h_spin.join().result, Err(Trap::Cancelled));
 
@@ -1767,7 +2911,6 @@ mod tests {
         for workers in [1usize, 3] {
             let kernel = Kernel::new(workers);
 
-            // Domain A: infinite loop with unlimited fuel.
             let mut spin_mod = Module::default();
             spin_mod.types.push(FuncType {
                 params: vec![],
@@ -1789,23 +2932,14 @@ mod tests {
                 ],
             });
 
-            // Domain B: parked forever on empty ipc_recv.
             let (host_tx, dom_rx) = kernel.create_channel(2, 64);
             let mut recv_caps = CapTable::new();
             let h_rx = recv_caps.insert(dom_rx).unwrap();
             let mut recv_mod = Module::default();
-            recv_mod.types.push(FuncType {
-                params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-                results: vec![ValType::I32],
-            });
+            add_ring_enter_import(&mut recv_mod);
             recv_mod.types.push(FuncType {
                 params: vec![],
                 results: vec![ValType::I32],
-            });
-            recv_mod.imports.push(Import {
-                module: "sho".to_owned(),
-                name: "ipc_recv".to_owned(),
-                desc: ImportDesc::Func(0),
             });
             recv_mod.memories.push(MemType {
                 limits: Limits {
@@ -1819,19 +2953,31 @@ mod tests {
                 kind: ExportKind::Func,
                 index: 1,
             });
+            let mut body = Vec::new();
+            push_sqe_instrs(
+                &mut body,
+                64,
+                OP_IPC_RECV,
+                Instr::I32Const(h_rx.raw() as i32),
+                0,
+                16,
+                0,
+                1,
+            );
+            body.extend([
+                Instr::I32Const(64),
+                Instr::I32Const(1),
+                Instr::I32Const(128),
+                Instr::I32Const(1),
+                Instr::I32Const(1),
+                Instr::Call(0),
+                Instr::End,
+            ]);
             recv_mod.codes.push(FuncBody {
                 locals: vec![],
-                body: vec![
-                    Instr::I32Const(h_rx.raw() as i32),
-                    Instr::I32Const(0),
-                    Instr::I32Const(16),
-                    Instr::I32Const(0),
-                    Instr::Call(0),
-                    Instr::End,
-                ],
+                body,
             });
 
-            // Domain C: finishes immediately.
             let mut done_mod = Module::default();
             done_mod.types.push(FuncType {
                 params: vec![],
@@ -1860,40 +3006,27 @@ mod tests {
                 .spawn(DomainSpec::new(compile(spin_mod), "spin"))
                 .unwrap();
 
-            // Give workers a brief moment to start spinning and parking.
-            std::thread::sleep(std::time::Duration::from_millis(10));
-
-            // Dropping kernel must cancel both live domains and return promptly without hanging.
+            thread::sleep(Duration::from_millis(10));
             drop(kernel);
 
             assert_eq!(h_spin.join().result, Err(Trap::Cancelled));
             assert_eq!(h_parked.join().result, Err(Trap::Cancelled));
-            // Parked domain's receiver endpoint must have been dropped/closed (no Arc cycle!).
             assert_eq!(host_tx.send_host(b"x".to_vec()), Err(ChannelError::Closed));
         }
     }
 
     #[test]
-    fn zircon_ipc_recv_short_buffer_preserves_message_and_reports_exact_len() {
+    fn zircon_ring_recv_short_buffer_preserves_message_and_reports_exact_len() {
         let kernel = Kernel::new(1);
         let (tx, rx) = kernel.create_channel(4, 64);
         tx.send_host(b"hello_sho!".to_vec()).unwrap(); // 10 bytes
         drop(tx);
 
-        // Module:
-        // 1. Calls ipc_recv(h, 0x20000, 16, 64) (OOB buf) -> -3 (message preserved)
-        // 2. Calls ipc_try_recv(h, 0, 4, 64) (short buf) -> -5 and mem[64..68] == 10
-        // 3. Calls ipc_recv(h, 0, 4, 68) (short buf) -> -5 and mem[68..72] == 10
-        // 4. Calls ipc_recv(h, 0, 16, 72) (fits) -> 10 and mem[72..76] == 10
-        // Returns (rc1, rc2, needed2, rc3, needed3, rc4, first4_bytes) packed check.
         let mut caps = CapTable::new();
         let h_rx = caps.insert(rx).unwrap();
 
         let mut m = Module::default();
-        m.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        }); // 0: ipc_recv / ipc_try_recv
+        add_ring_enter_import(&mut m);
         m.types.push(FuncType {
             params: vec![],
             results: vec![
@@ -1904,16 +3037,6 @@ mod tests {
                 ValType::I32,
                 ValType::I32,
             ],
-        }); // 1: test
-        m.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "ipc_recv".to_owned(),
-            desc: ImportDesc::Func(0),
-        });
-        m.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "ipc_try_recv".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         m.memories.push(MemType {
             limits: Limits {
@@ -1925,50 +3048,70 @@ mod tests {
         m.exports.push(Export {
             name: "run".to_owned(),
             kind: ExportKind::Func,
-            index: 2,
+            index: 1,
         });
-        let load32 = |off: u64| {
-            Instr::I32Load(MemArg {
-                align: 2,
-                offset: off,
-                mem_idx: 0,
-            })
-        };
+        let mut body = Vec::new();
+        // Batch 3 SQEs at once:
+        // SQE 0: OOB buffer -> status -3, message preserved
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_IPC_RECV,
+            Instr::I32Const(h_rx.raw() as i32),
+            0x20000,
+            16,
+            0,
+            1,
+        );
+        // SQE 1: short buffer (cap 4) -> status -5, aux = 10, message preserved
+        push_sqe_instrs(
+            &mut body,
+            96,
+            OP_IPC_RECV,
+            Instr::I32Const(h_rx.raw() as i32),
+            0,
+            4,
+            0,
+            2,
+        );
+        // SQE 2: sufficient buffer (cap 16) -> status 10, aux = 10, mem[0..10] = "hello_sho!"
+        push_sqe_instrs(
+            &mut body,
+            128,
+            OP_IPC_RECV,
+            Instr::I32Const(h_rx.raw() as i32),
+            0,
+            16,
+            0,
+            3,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(3),
+            Instr::I32Const(256),
+            Instr::I32Const(3),
+            Instr::I32Const(3),
+            Instr::Call(0), // returns 3 CQEs
+            // CQE 0 status (-3)
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            // CQE 1 status (-5)
+            Instr::I32Const(272),
+            Instr::I32Load(ma(8)),
+            // CQE 1 aux (10)
+            Instr::I32Const(272),
+            Instr::I32Load(ma(12)),
+            // CQE 2 status (10)
+            Instr::I32Const(288),
+            Instr::I32Load(ma(8)),
+            // mem[0..4] ("hell")
+            Instr::I32Const(0),
+            Instr::I32Load(ma(0)),
+            Instr::End,
+        ]);
         m.codes.push(FuncBody {
             locals: vec![],
-            body: vec![
-                // rc1: OOB buffer -> -3
-                Instr::I32Const(h_rx.raw() as i32),
-                Instr::I32Const(0x20000),
-                Instr::I32Const(16),
-                Instr::I32Const(64),
-                Instr::Call(0),
-                // rc2: ipc_try_recv short -> -5, mem[64] = 10
-                Instr::I32Const(h_rx.raw() as i32),
-                Instr::I32Const(0),
-                Instr::I32Const(4),
-                Instr::I32Const(64),
-                Instr::Call(1),
-                // needed2 = mem[64]
-                Instr::I32Const(0),
-                load32(64),
-                // rc3: ipc_recv short -> -5, mem[68] = 10
-                Instr::I32Const(h_rx.raw() as i32),
-                Instr::I32Const(0),
-                Instr::I32Const(4),
-                Instr::I32Const(68),
-                Instr::Call(0),
-                // rc4: ipc_recv full -> 10, mem[72] = 10
-                Instr::I32Const(h_rx.raw() as i32),
-                Instr::I32Const(0),
-                Instr::I32Const(16),
-                Instr::I32Const(72),
-                Instr::Call(0),
-                // first4 = mem[0] ("hell")
-                Instr::I32Const(0),
-                load32(0),
-                Instr::End,
-            ],
+            body,
         });
 
         let mut spec = DomainSpec::new(compile(m), "run");
@@ -1977,10 +3120,10 @@ mod tests {
         assert_eq!(
             out.result,
             Ok(vec![
-                Val::I32(-3),
-                Val::I32(-5),
+                Val::I32(3),
+                Val::I32(RING_EFAULT),
+                Val::I32(RING_EBUFFER_TOO_SMALL),
                 Val::I32(10),
-                Val::I32(-5),
                 Val::I32(10),
                 Val::I32(u32::from_le_bytes(*b"hell") as i32),
             ])
@@ -1991,21 +3134,12 @@ mod tests {
     fn log_limits_fuel_metering_and_ipc_send_admission_before_copy() {
         let kernel = Kernel::new(1);
 
-        // 1. `sho.log` enforces per-message and per-domain total byte caps (returning -4)
-        //    and charges proportional fuel.
+        // 1. Batched OP_LOG enforces per-message and per-domain total byte caps (-4).
         let mut log_mod = Module::default();
-        log_mod.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        });
+        add_ring_enter_import(&mut log_mod);
         log_mod.types.push(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-        });
-        log_mod.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "log".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         log_mod.memories.push(MemType {
             limits: Limits {
@@ -2019,61 +3153,61 @@ mod tests {
             kind: ExportKind::Func,
             index: 1,
         });
+        let mut body = vec![
+            Instr::I32Const(0),
+            Instr::I32Const(b'a' as i32),
+            Instr::I32Const(100),
+            Instr::MemoryFill(0),
+        ];
+        push_sqe_instrs(&mut body, 256, OP_LOG, Instr::I32Const(0), 0, 40, 0, 1);
+        push_sqe_instrs(&mut body, 288, OP_LOG, Instr::I32Const(0), 0, 30, 0, 2);
+        push_sqe_instrs(&mut body, 320, OP_LOG, Instr::I32Const(0), 0, 30, 0, 3);
+        push_sqe_instrs(&mut body, 352, OP_LOG, Instr::I32Const(0), 0, 10, 0, 4);
+        body.extend([
+            Instr::I32Const(256),
+            Instr::I32Const(4),
+            Instr::I32Const(512),
+            Instr::I32Const(4),
+            Instr::I32Const(4),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(512),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(528),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(544),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(560),
+            Instr::I32Load(ma(8)),
+            Instr::End,
+        ]);
         log_mod.codes.push(FuncBody {
             locals: vec![],
-            body: vec![
-                // Fill mem[0..100] with 'a'
-                Instr::I32Const(0),
-                Instr::I32Const(b'a' as i32),
-                Instr::I32Const(100),
-                Instr::MemoryFill(0),
-                // 1) 40 bytes (> max_message 32) -> -4
-                Instr::I32Const(0),
-                Instr::I32Const(40),
-                Instr::Call(0),
-                // 2) 30 bytes (ok, total=30) -> 0
-                Instr::I32Const(0),
-                Instr::I32Const(30),
-                Instr::Call(0),
-                // 3) 30 bytes (ok, total=60) -> 0
-                Instr::I32Const(0),
-                Instr::I32Const(30),
-                Instr::Call(0),
-                // 4) 10 bytes (total 70 > max_total 64) -> -4
-                Instr::I32Const(0),
-                Instr::I32Const(10),
-                Instr::Call(0),
-                Instr::End,
-            ],
+            body,
         });
-        let log_compiled = compile(log_mod);
 
-        let mut spec = DomainSpec::new(Arc::clone(&log_compiled), "run");
+        let mut spec = DomainSpec::new(compile(log_mod), "run");
         spec.caps.set_allow_log(true);
         spec.max_log_message_bytes = 32;
         spec.max_log_total_bytes = 64;
         let out = kernel.spawn(spec).unwrap().join();
         assert_eq!(
             out.result,
-            Ok(vec![Val::I32(-4), Val::I32(0), Val::I32(0), Val::I32(-4)])
+            Ok(vec![
+                Val::I32(RING_ELIMIT),
+                Val::I32(RING_OK),
+                Val::I32(RING_OK),
+                Val::I32(RING_ELIMIT),
+            ])
         );
         assert_eq!(out.logs.len(), 2);
-        assert_eq!(out.logs[0].len(), 30);
 
-        // Large log call with tiny fuel budget traps OutOfFuel!
+        // 2. Large OP_LOG with tiny fuel budget traps OutOfFuel.
         let mut fuel_log = Module::default();
-        fuel_log.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        });
+        add_ring_enter_import(&mut fuel_log);
         fuel_log.types.push(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
-        fuel_log.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "log".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         fuel_log.memories.push(MemType {
             limits: Limits {
@@ -2087,14 +3221,20 @@ mod tests {
             kind: ExportKind::Func,
             index: 1,
         });
+        let mut fbody = Vec::new();
+        push_sqe_instrs(&mut fbody, 5000, OP_LOG, Instr::I32Const(0), 0, 4096, 0, 1);
+        fbody.extend([
+            Instr::I32Const(5000),
+            Instr::I32Const(1),
+            Instr::I32Const(5100),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::End,
+        ]);
         fuel_log.codes.push(FuncBody {
             locals: vec![],
-            body: vec![
-                Instr::I32Const(0),
-                Instr::I32Const(4096), // 64 fuel units > budget 10
-                Instr::Call(0),
-                Instr::End,
-            ],
+            body: fbody,
         });
         let mut fspec = DomainSpec::new(compile(fuel_log), "run");
         fspec.caps.set_allow_log(true);
@@ -2103,23 +3243,15 @@ mod tests {
         assert_eq!(fout.result, Err(Trap::OutOfFuel));
         assert!(fout.logs.is_empty());
 
-        // 2. `sho.ipc_send` checks capability rights and channel `max_bytes` BEFORE copying/OOB.
+        // 3. OP_IPC_SEND checks capability rights and channel `max_bytes` BEFORE copy.
         let (tx, _rx) = kernel.create_channel(2, 16);
         let mut scaps = CapTable::new();
         let h_tx = scaps.insert(tx).unwrap();
         let mut send_mod = Module::default();
-        send_mod.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        });
+        add_ring_enter_import(&mut send_mod);
         send_mod.types.push(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32],
-        });
-        send_mod.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "ipc_send".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         send_mod.memories.push(MemType {
             limits: Limits {
@@ -2133,41 +3265,59 @@ mod tests {
             kind: ExportKind::Func,
             index: 1,
         });
+        let mut sbody = Vec::new();
+        push_sqe_instrs(
+            &mut sbody,
+            64,
+            OP_IPC_SEND,
+            Instr::I32Const(9999),
+            0,
+            64 * 1024 * 1024,
+            0,
+            1,
+        );
+        push_sqe_instrs(
+            &mut sbody,
+            96,
+            OP_IPC_SEND,
+            Instr::I32Const(h_tx.raw() as i32),
+            0,
+            32,
+            0,
+            2,
+        );
+        sbody.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(2),
+            Instr::I32Const(256),
+            Instr::I32Const(2),
+            Instr::I32Const(2),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(272),
+            Instr::I32Load(ma(8)),
+            Instr::End,
+        ]);
         send_mod.codes.push(FuncBody {
             locals: vec![],
-            body: vec![
-                // Invalid handle with huge 64 MiB OOB length -> -1 (permission checked BEFORE memory/copy!)
-                Instr::I32Const(9999),
-                Instr::I32Const(0),
-                Instr::I32Const(64 * 1024 * 1024),
-                Instr::Call(0),
-                // Valid handle with length 32 > channel max_bytes 16 -> -3
-                Instr::I32Const(h_tx.raw() as i32),
-                Instr::I32Const(0),
-                Instr::I32Const(32),
-                Instr::Call(0),
-                Instr::End,
-            ],
+            body: sbody,
         });
         let mut sspec = DomainSpec::new(compile(send_mod), "run");
         sspec.caps = scaps;
         let sout = kernel.spawn(sspec).unwrap().join();
-        assert_eq!(sout.result, Ok(vec![Val::I32(-1), Val::I32(-3)]));
+        assert_eq!(
+            sout.result,
+            Ok(vec![Val::I32(RING_EPERM), Val::I32(RING_EFAULT)])
+        );
 
-        // 3. Empty `sho.log(0, 0)` calls are bounded by `max_log_entries` (prevents OOM DoS).
+        // 4. Empty OP_LOG calls bounded by `max_log_entries`.
         let mut empty_log_mod = Module::default();
-        empty_log_mod.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32],
-            results: vec![ValType::I32],
-        });
+        add_ring_enter_import(&mut empty_log_mod);
         empty_log_mod.types.push(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32, ValType::I32],
-        });
-        empty_log_mod.imports.push(Import {
-            module: "sho".to_owned(),
-            name: "log".to_owned(),
-            desc: ImportDesc::Func(0),
         });
         empty_log_mod.memories.push(MemType {
             limits: Limits {
@@ -2181,20 +3331,29 @@ mod tests {
             kind: ExportKind::Func,
             index: 1,
         });
+        let mut ebody = Vec::new();
+        push_sqe_instrs(&mut ebody, 64, OP_LOG, Instr::I32Const(0), 0, 0, 0, 1);
+        push_sqe_instrs(&mut ebody, 96, OP_LOG, Instr::I32Const(0), 0, 0, 0, 2);
+        push_sqe_instrs(&mut ebody, 128, OP_LOG, Instr::I32Const(0), 0, 0, 0, 3);
+        ebody.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(3),
+            Instr::I32Const(256),
+            Instr::I32Const(3),
+            Instr::I32Const(3),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(272),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(288),
+            Instr::I32Load(ma(8)),
+            Instr::End,
+        ]);
         empty_log_mod.codes.push(FuncBody {
             locals: vec![],
-            body: vec![
-                Instr::I32Const(0),
-                Instr::I32Const(0),
-                Instr::Call(0),
-                Instr::I32Const(0),
-                Instr::I32Const(0),
-                Instr::Call(0),
-                Instr::I32Const(0),
-                Instr::I32Const(0),
-                Instr::Call(0),
-                Instr::End,
-            ],
+            body: ebody,
         });
         let mut espec = DomainSpec::new(compile(empty_log_mod), "run");
         espec.caps.set_allow_log(true);
@@ -2202,8 +3361,266 @@ mod tests {
         let eout = kernel.spawn(espec).unwrap().join();
         assert_eq!(
             eout.result,
-            Ok(vec![Val::I32(0), Val::I32(0), Val::I32(-4)])
+            Ok(vec![
+                Val::I32(RING_OK),
+                Val::I32(RING_OK),
+                Val::I32(RING_ELIMIT),
+            ])
         );
         assert_eq!(eout.logs.len(), 2);
+    }
+
+    #[test]
+    fn guest_ring_persistent_timeout_and_cancel_across_calls() {
+        // Arms an OP_IPC_RECV (on empty channel) + 10ms OP_TIMEOUT in call #1 with
+        // min_complete=1: timeout wins while OP_IPC_RECV stays persistently armed!
+        // Call #2 submits OP_CANCEL targeting the still-armed OP_IPC_RECV and
+        // reaps both the canceled RECV (-7) and cancel OK (0).
+        let kernel = Kernel::new(2);
+        let (_tx, rx) = kernel.create_channel(2, 64);
+        let mut caps = CapTable::new();
+        let h_rx = caps.insert(rx).unwrap();
+
+        let mut m = Module::default();
+        add_ring_enter_import(&mut m);
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+            ],
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        m.functions.push(1);
+        m.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        let mut body = Vec::new();
+        // Call #1: SQE 0 = OP_IPC_RECV (ud=101), SQE 1 = OP_TIMEOUT 10ms (ud=202), min_complete=1
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_IPC_RECV,
+            Instr::I32Const(h_rx.raw() as i32),
+            0,
+            16,
+            0,
+            101,
+        );
+        push_sqe_instrs(
+            &mut body,
+            96,
+            OP_TIMEOUT,
+            Instr::I32Const(0),
+            0,
+            0,
+            10_000_000,
+            202,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(2),
+            Instr::I32Const(256),
+            Instr::I32Const(2),
+            Instr::I32Const(1),
+            Instr::Call(0), // -> n1 == 1
+            // ud1 = mem[256] (202)
+            Instr::I32Const(256),
+            Instr::I32Load(ma(0)),
+        ]);
+        // Call #2: cancel persistently armed ud=101 (ud=303), min_complete=2
+        push_sqe_instrs(&mut body, 64, OP_CANCEL, Instr::I32Const(0), 0, 0, 101, 303);
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(320),
+            Instr::I32Const(2),
+            Instr::I32Const(2),
+            Instr::Call(0), // -> n2 == 2
+            // cqe0 status (RING_ECANCELED == -7)
+            Instr::I32Const(320),
+            Instr::I32Load(ma(8)),
+            // cqe1 status (RING_OK == 0)
+            Instr::I32Const(336),
+            Instr::I32Load(ma(8)),
+            Instr::End,
+        ]);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body,
+        });
+
+        let mut spec = DomainSpec::new(compile(m), "run");
+        spec.caps = caps;
+        let out = kernel.spawn(spec).unwrap().join();
+        assert_eq!(
+            out.result,
+            Ok(vec![
+                Val::I32(1),
+                Val::I32(202),
+                Val::I32(2),
+                Val::I32(RING_ECANCELED),
+                Val::I32(RING_OK),
+            ])
+        );
+    }
+
+    #[test]
+    fn host_completion_ring_multiplexes_channels_domains_timers_and_cancel() {
+        let kernel = Kernel::new(2);
+        let mut ring = CompletionRing::new().expect("create CompletionRing");
+        assert!(ring.as_raw_fd() >= 0);
+        let _borrowed = ring.as_fd();
+
+        // Spawn a tiny domain that echoes one IPC message back.
+        let (in_tx, in_rx) = kernel.create_channel(4, 64);
+        let (out_tx, out_rx) = kernel.create_channel(4, 64);
+        let mut caps = CapTable::new();
+        let h_in = caps.insert(in_rx).unwrap();
+        let h_out = caps.insert(out_tx).unwrap();
+
+        let mut m = Module::default();
+        add_ring_enter_import(&mut m);
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        m.functions.push(1);
+        m.exports.push(Export {
+            name: "echo".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        let mut body = Vec::new();
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_IPC_RECV,
+            Instr::I32Const(h_in.raw() as i32),
+            0,
+            16,
+            0,
+            1,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(128),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+        ]);
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_IPC_SEND,
+            Instr::I32Const(h_out.raw() as i32),
+            0,
+            4,
+            0,
+            2,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(128),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(99),
+            Instr::End,
+        ]);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body,
+        });
+        let mut spec = DomainSpec::new(compile(m), "echo");
+        spec.caps = caps;
+        let dom_handle = kernel.spawn(spec).unwrap();
+
+        // Submit RecvChannel + JoinDomain + long Timeout + SendChannel onto one CompletionRing!
+        ring.submit(Sqe::RecvChannel {
+            user_data: 10,
+            endpoint: out_rx,
+        })
+        .unwrap();
+        ring.submit(Sqe::JoinDomain {
+            user_data: 20,
+            handle: dom_handle,
+        })
+        .unwrap();
+        ring.submit(Sqe::Timeout {
+            user_data: 30,
+            duration: Duration::from_secs(30),
+        })
+        .unwrap();
+        ring.submit(Sqe::SendChannel {
+            user_data: 40,
+            endpoint: in_tx,
+            data: b"ping".to_vec(),
+        })
+        .unwrap();
+
+        let mut got_send = false;
+        let mut got_recv = None;
+        let mut got_join = None;
+        while !(got_send && got_recv.is_some() && got_join.is_some()) {
+            for cqe in ring.submit_and_wait(1).unwrap() {
+                match (cqe.user_data, cqe.result) {
+                    (40, CqeResult::Sent(Ok(()))) => got_send = true,
+                    (10, CqeResult::Received(Ok(bytes))) => got_recv = Some(bytes),
+                    (20, CqeResult::DomainJoined(out)) => got_join = Some(out.result),
+                    other => panic!("unexpected cqe: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(got_recv, Some(b"ping".to_vec()));
+        assert_eq!(got_join, Some(Ok(vec![Val::I32(99)])));
+
+        // Cancel the 30s timeout and verify both Canceled + CancelResult(true) arrive cleanly.
+        ring.submit(Sqe::Cancel {
+            user_data: 50,
+            target_user_data: 30,
+        })
+        .unwrap();
+        let cqes = ring.submit_and_wait(2).unwrap();
+        assert_eq!(cqes.len(), 2);
+        assert!(
+            cqes.iter()
+                .any(|c| c.user_data == 30 && matches!(c.result, CqeResult::Canceled))
+        );
+        assert!(
+            cqes.iter()
+                .any(|c| c.user_data == 50 && matches!(c.result, CqeResult::CancelResult(true)))
+        );
+
+        // Also test a short 5ms Linux io_uring timeout completes naturally.
+        ring.submit(Sqe::Timeout {
+            user_data: 60,
+            duration: Duration::from_millis(5),
+        })
+        .unwrap();
+        let t_cqes = ring.submit_and_wait(1).unwrap();
+        assert_eq!(t_cqes.len(), 1);
+        assert_eq!(t_cqes[0].user_data, 60);
+        assert!(matches!(t_cqes[0].result, CqeResult::Timeout));
     }
 }

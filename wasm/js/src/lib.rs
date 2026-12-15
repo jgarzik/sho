@@ -1,18 +1,60 @@
 //! Pure-Rust JavaScript interpreter guest component (`js.wasm`) for `sho`.
 //!
-//! Communicates exclusively through the default-deny `sho` capability IPC ABI
-//! (`sho.log`, `sho.ipc_send`, `sho.ipc_recv`) with zero external dependencies.
+//! Communicates exclusively through the sole default-deny `sho.ring_enter`
+//! capability completion-ring ABI with zero external dependencies.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[cfg(target_arch = "wasm32")]
+const OP_LOG: u16 = 1;
+#[cfg(target_arch = "wasm32")]
+const OP_IPC_SEND: u16 = 2;
+#[cfg(target_arch = "wasm32")]
+const OP_IPC_RECV: u16 = 3;
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GuestSqe {
+    opcode: u16,
+    flags: u16,
+    handle: u32,
+    ptr: u32,
+    len: u32,
+    arg: u64,
+    user_data: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GuestCqe {
+    user_data: u64,
+    status: i32,
+    aux: u32,
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "sho")]
 unsafe extern "C" {
-    fn log(ptr: i32, len: i32) -> i32;
-    fn ipc_send(handle: i32, ptr: i32, len: i32) -> i32;
-    fn ipc_recv(handle: i32, buf_ptr: i32, buf_cap: i32, out_len_ptr: i32) -> i32;
+    fn ring_enter(sq_ptr: i32, sq_len: i32, cq_ptr: i32, cq_cap: i32, min_complete: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn ring_submit_one(sqe: GuestSqe) -> GuestCqe {
+    let mut cqe = GuestCqe::default();
+    let rc = unsafe { ring_enter((&raw const sqe) as i32, 1, (&raw mut cqe) as i32, 1, 1) };
+    if rc < 0 {
+        GuestCqe {
+            user_data: sqe.user_data,
+            status: rc,
+            aux: 0,
+        }
+    } else {
+        cqe
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,9 +64,13 @@ std::thread_local! {
 
 #[cfg(target_arch = "wasm32")]
 fn host_log(msg: &str) {
-    unsafe {
-        let _ = log(msg.as_ptr() as i32, msg.len() as i32);
-    }
+    let _ = ring_submit_one(GuestSqe {
+        opcode: OP_LOG,
+        ptr: msg.as_ptr() as u32,
+        len: msg.len() as u32,
+        user_data: 1,
+        ..GuestSqe::default()
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,7 +80,15 @@ fn host_log(msg: &str) {
 
 #[cfg(target_arch = "wasm32")]
 fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
-    unsafe { ipc_send(handle, data.as_ptr() as i32, data.len() as i32) }
+    ring_submit_one(GuestSqe {
+        opcode: OP_IPC_SEND,
+        handle: handle as u32,
+        ptr: data.as_ptr() as u32,
+        len: data.len() as u32,
+        user_data: 2,
+        ..GuestSqe::default()
+    })
+    .status
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,7 +97,7 @@ fn host_ipc_send(_handle: i32, _data: &[u8]) -> i32 {
 }
 
 /// Receives one complete IPC message into `buf`, transparently growing `buf`
-/// on `BUFFER_TOO_SMALL` (`-5`) using the exact required length reported by the kernel.
+/// on `RING_EBUFFER_TOO_SMALL` (`-5`) using the exact required length reported in `cqe.aux`.
 #[cfg(target_arch = "wasm32")]
 fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
     const MAX_RECV_GROW_BYTES: usize = 16 * 1024 * 1024;
@@ -51,24 +105,23 @@ fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
         buf.resize(4096, 0);
     }
     loop {
-        let mut actual_len: u32 = 0;
-        let rc = unsafe {
-            ipc_recv(
-                handle,
-                buf.as_mut_ptr() as i32,
-                buf.len() as i32,
-                (&raw mut actual_len) as i32,
-            )
-        };
-        if rc == -5 {
-            let needed = actual_len as usize;
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_IPC_RECV,
+            handle: handle as u32,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            user_data: 3,
+            ..GuestSqe::default()
+        });
+        if cqe.status == -5 {
+            let needed = cqe.aux as usize;
             if needed == 0 || needed > MAX_RECV_GROW_BYTES || needed <= buf.len() {
                 return -5;
             }
             buf.resize(needed, 0);
             continue;
         }
-        return rc;
+        return cqe.status;
     }
 }
 

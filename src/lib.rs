@@ -24,6 +24,7 @@ pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod runtime;
 pub(crate) mod trap;
+pub(crate) mod uring;
 pub(crate) mod x64;
 
 pub use binary::{
@@ -31,7 +32,12 @@ pub use binary::{
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
-pub use kernel::{DomainHandle, DomainOutcome, DomainSpec, Kernel};
+pub use kernel::{
+    CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, GuestCqe, GuestSqe,
+    Kernel, OP_CANCEL, OP_IPC_RECV, OP_IPC_SEND, OP_LOG, OP_TIMEOUT, RING_EBUFFER_TOO_SMALL,
+    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_ELIMIT, RING_ENOENT, RING_EPERM,
+    RING_OK, RingError, Sqe,
+};
 pub use runtime::{
     GuestMemoryError, HostCallback, HostCaller, HostError, Imports, Instance, InstanceConfig,
     LinkError, RawVal, Val,
