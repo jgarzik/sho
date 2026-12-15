@@ -1,0 +1,248 @@
+//! Guest-side `sho.ring_enter` completion-ring bindings for `sho_js.wasm`.
+//!
+//! All kernel interactions (logging, bounded IPC, and capability-gated dynamic
+//! WebAssembly loading) flow through the single `sho.ring_enter` import.
+
+#[cfg(target_arch = "wasm32")]
+const OP_LOG: u16 = 1;
+#[cfg(target_arch = "wasm32")]
+const OP_IPC_SEND: u16 = 2;
+#[cfg(target_arch = "wasm32")]
+const OP_IPC_RECV: u16 = 3;
+#[cfg(target_arch = "wasm32")]
+const OP_MODULE_COMPILE: u16 = 6;
+#[cfg(target_arch = "wasm32")]
+const OP_MODULE_INSTANTIATE: u16 = 7;
+#[cfg(target_arch = "wasm32")]
+const OP_MODULE_UNLOAD: u16 = 8;
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GuestSqe {
+    opcode: u16,
+    flags: u16,
+    handle: u32,
+    ptr: u32,
+    len: u32,
+    arg: u64,
+    user_data: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GuestCqe {
+    user_data: u64,
+    status: i32,
+    aux: u32,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "sho")]
+unsafe extern "C" {
+    fn ring_enter(sq_ptr: i32, sq_len: i32, cq_ptr: i32, cq_cap: i32, min_complete: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn ring_submit_one(sqe: GuestSqe) -> GuestCqe {
+    let mut cqe = GuestCqe::default();
+    let rc = unsafe { ring_enter((&raw const sqe) as i32, 1, (&raw mut cqe) as i32, 1, 1) };
+    if rc < 0 {
+        GuestCqe {
+            user_data: sqe.user_data,
+            status: rc,
+            aux: 0,
+        }
+    } else {
+        cqe
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static TEST_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn take_test_logs() -> Vec<String> {
+    TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn host_log(msg: &str) {
+    let _ = ring_submit_one(GuestSqe {
+        opcode: OP_LOG,
+        ptr: msg.as_ptr() as u32,
+        len: msg.len() as u32,
+        user_data: 1,
+        ..GuestSqe::default()
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_log(msg: &str) {
+    TEST_LOGS.with(|logs| logs.borrow_mut().push(msg.to_owned()));
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
+    ring_submit_one(GuestSqe {
+        opcode: OP_IPC_SEND,
+        handle: handle as u32,
+        ptr: data.as_ptr() as u32,
+        len: data.len() as u32,
+        user_data: 2,
+        ..GuestSqe::default()
+    })
+    .status
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_ipc_send(_handle: i32, _data: &[u8]) -> i32 {
+    -1
+}
+
+/// Receives one complete IPC message into `buf`, transparently growing `buf`
+/// on `RING_EBUFFER_TOO_SMALL` (`-5`) using the exact required length reported in `cqe.aux`.
+#[cfg(target_arch = "wasm32")]
+pub fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
+    const MAX_RECV_GROW_BYTES: usize = 16 * 1024 * 1024;
+    if buf.is_empty() {
+        buf.resize(4096, 0);
+    }
+    loop {
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_IPC_RECV,
+            handle: handle as u32,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            user_data: 3,
+            ..GuestSqe::default()
+        });
+        if cqe.status == -5 {
+            let needed = cqe.aux as usize;
+            if needed == 0 || needed > MAX_RECV_GROW_BYTES || needed <= buf.len() {
+                return -5;
+            }
+            buf.resize(needed, 0);
+            continue;
+        }
+        return cqe.status;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_ipc_recv(_handle: i32, _buf: &mut Vec<u8>) -> i32 {
+    -1
+}
+
+/// Compiles a generated WebAssembly binary via `sho.ring_enter` (`OP_MODULE_COMPILE`),
+/// returning its opaque module handle on success.
+#[cfg(target_arch = "wasm32")]
+pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_MODULE_COMPILE,
+        ptr: wasm.as_ptr() as u32,
+        len: wasm.len() as u32,
+        user_data: 6,
+        ..GuestSqe::default()
+    });
+    if cqe.status == 0 {
+        Ok(cqe.aux)
+    } else {
+        Err(cqe.status)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_module_compile(_wasm: &[u8]) -> Result<u32, i32> {
+    Err(-1)
+}
+
+/// Instantiates a compiled module into this domain's `Store` linked against
+/// `"env"` (this module's exports), registering all exported functions into
+/// `__indirect_function_table` and writing their table slot indices into `out_slots`.
+#[cfg(target_arch = "wasm32")]
+pub fn host_module_instantiate(mod_id: u32, out_slots: &mut [u32]) -> Result<usize, i32> {
+    let byte_len = out_slots.len() * 4;
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_MODULE_INSTANTIATE,
+        handle: mod_id,
+        ptr: out_slots.as_mut_ptr() as u32,
+        len: byte_len as u32,
+        user_data: 7,
+        ..GuestSqe::default()
+    });
+    if cqe.status == 0 {
+        if out_slots.is_empty() {
+            Ok(0)
+        } else {
+            Ok(cqe.aux as usize)
+        }
+    } else {
+        Err(cqe.status)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_module_instantiate(_mod_id: u32, _out_slots: &mut [u32]) -> Result<usize, i32> {
+    Err(-1)
+}
+
+/// Unloads a dynamically compiled module, nulling its table slots so stale calls trap.
+#[cfg(target_arch = "wasm32")]
+pub fn host_module_unload(mod_id: u32) -> Result<(), i32> {
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_MODULE_UNLOAD,
+        handle: mod_id,
+        user_data: 8,
+        ..GuestSqe::default()
+    });
+    if cqe.status == 0 {
+        Ok(())
+    } else {
+        Err(cqe.status)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_module_unload(_mod_id: u32) -> Result<(), i32> {
+    Err(-1)
+}
+
+/// Uniform native ABI signature for every JS-to-WASM compiled function:
+/// `(frame_base, this_slot, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`.
+pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32) -> i32;
+
+/// Invokes a dynamically loaded JS-to-WASM function registered in
+/// `__indirect_function_table` at `table_slot` via a single `call_indirect`.
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub fn call_compiled_js(
+    table_slot: u32,
+    frame_base: u32,
+    this_slot: u32,
+    args_base: u32,
+    argc: u32,
+    env_ref: u32,
+) -> i32 {
+    // SAFETY: On `wasm32-unknown-unknown`, function pointer values are indices
+    // into `__indirect_function_table` (table 0), and `OP_MODULE_INSTANTIATE`
+    // registered a validated function with signature `(i32,i32,i32,i32,i32)->i32`
+    // at `table_slot`. Any mismatch or unloaded slot traps cleanly in WASM.
+    let f: CompiledJsFn = unsafe { std::mem::transmute(table_slot as usize) };
+    f(frame_base, this_slot, args_base, argc, env_ref)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn call_compiled_js(
+    _table_slot: u32,
+    _frame_base: u32,
+    _this_slot: u32,
+    _args_base: u32,
+    _argc: u32,
+    _env_ref: u32,
+) -> i32 {
+    1
+}

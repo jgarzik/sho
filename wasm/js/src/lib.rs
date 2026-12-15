@@ -7,6 +7,14 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+pub mod builtins;
+pub mod gc;
+pub mod host;
+pub mod intern;
+pub mod json;
+pub mod runtime;
+pub mod value;
+
 #[cfg(target_arch = "wasm32")]
 const OP_LOG: u16 = 1;
 #[cfg(target_arch = "wasm32")]

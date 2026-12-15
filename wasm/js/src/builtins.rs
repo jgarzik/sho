@@ -1,0 +1,2240 @@
+//! ECMAScript standard built-in constructors, prototypes, and global functions.
+
+use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
+use crate::host::{host_ipc_recv, host_ipc_send, host_log};
+use crate::intern::{SYM_CONSTRUCTOR, SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE};
+use crate::json;
+use crate::runtime::Runtime;
+use crate::value::{
+    GcRef, JsResult, JsThrow, JsValue, format_number, js_parse_float, js_parse_int, to_int32,
+    to_integer_or_infinity,
+};
+
+/// Installs all standard realm globals, constructors, and prototype methods onto `rt`.
+pub fn install_realm_builtins(rt: &mut Runtime) {
+    let global = rt.global_obj;
+
+    // `globalThis`, `undefined`, `NaN`, `Infinity`
+    define_data(
+        rt,
+        global,
+        "globalThis",
+        JsValue::from_object(global),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    define_data(
+        rt,
+        global,
+        "undefined",
+        JsValue::UNDEFINED,
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        global,
+        "NaN",
+        JsValue::from_number(f64::NAN),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        global,
+        "Infinity",
+        JsValue::from_number(f64::INFINITY),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+
+    // Global functions
+    define_method(rt, global, "parseInt", NativeFn::ParseInt, 2);
+    define_method(rt, global, "parseFloat", NativeFn::ParseFloat, 1);
+    define_method(rt, global, "isNaN", NativeFn::IsNaN, 1);
+    define_method(rt, global, "isFinite", NativeFn::IsFinite, 1);
+    define_method(rt, global, "eval", NativeFn::Eval, 1);
+
+    // `console`
+    let console = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    define_method(rt, console, "log", NativeFn::ConsoleLog, 0);
+    define_data(
+        rt,
+        global,
+        "console",
+        JsValue::from_object(console),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `ipc`
+    let ipc = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    define_method(rt, ipc, "send", NativeFn::IpcSend, 2);
+    define_method(rt, ipc, "recv", NativeFn::IpcRecv, 1);
+    define_data(
+        rt,
+        global,
+        "ipc",
+        JsValue::from_object(ipc),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Object` & `Object.prototype`
+    let obj_proto = rt.intrinsics.object_proto;
+    let obj_ctor = rt.alloc_native_fn("Object", NativeFn::ObjectCtor, 1, true);
+    link_ctor_proto(rt, obj_ctor, obj_proto);
+    define_method(rt, obj_ctor, "create", NativeFn::ObjectCreate, 2);
+    define_method(
+        rt,
+        obj_ctor,
+        "defineProperty",
+        NativeFn::ObjectDefineProperty,
+        3,
+    );
+    define_method(
+        rt,
+        obj_ctor,
+        "getOwnPropertyDescriptor",
+        NativeFn::ObjectGetOwnPropertyDescriptor,
+        2,
+    );
+    define_method(
+        rt,
+        obj_ctor,
+        "getOwnPropertyNames",
+        NativeFn::ObjectGetOwnPropertyNames,
+        1,
+    );
+    define_method(
+        rt,
+        obj_ctor,
+        "getPrototypeOf",
+        NativeFn::ObjectGetPrototypeOf,
+        1,
+    );
+    define_method(
+        rt,
+        obj_ctor,
+        "setPrototypeOf",
+        NativeFn::ObjectSetPrototypeOf,
+        2,
+    );
+    define_method(rt, obj_ctor, "keys", NativeFn::ObjectKeys, 1);
+    define_method(rt, obj_ctor, "values", NativeFn::ObjectValues, 1);
+    define_method(rt, obj_ctor, "entries", NativeFn::ObjectEntries, 1);
+    define_method(rt, obj_ctor, "assign", NativeFn::ObjectAssign, 2);
+    define_method(rt, obj_ctor, "freeze", NativeFn::ObjectFreeze, 1);
+    define_method(rt, obj_ctor, "isFrozen", NativeFn::ObjectIsFrozen, 1);
+    define_method(rt, obj_ctor, "hasOwn", NativeFn::ObjectHasOwn, 2);
+    define_method(rt, obj_ctor, "is", NativeFn::ObjectIs, 2);
+    define_method(
+        rt,
+        obj_proto,
+        "hasOwnProperty",
+        NativeFn::ObjectProtoHasOwnProperty,
+        1,
+    );
+    define_method(rt, obj_proto, "toString", NativeFn::ObjectProtoToString, 0);
+    define_method(rt, obj_proto, "valueOf", NativeFn::ObjectProtoValueOf, 0);
+    define_data(
+        rt,
+        global,
+        "Object",
+        JsValue::from_object(obj_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Function` & `Function.prototype`
+    let fn_proto = rt.intrinsics.function_proto;
+    let fn_ctor = rt.alloc_native_fn("Function", NativeFn::FunctionCtor, 1, true);
+    link_ctor_proto(rt, fn_ctor, fn_proto);
+    define_method(rt, fn_proto, "call", NativeFn::FunctionProtoCall, 1);
+    define_method(rt, fn_proto, "apply", NativeFn::FunctionProtoApply, 2);
+    define_method(rt, fn_proto, "bind", NativeFn::FunctionProtoBind, 1);
+    define_method(rt, fn_proto, "toString", NativeFn::FunctionProtoToString, 0);
+    define_data(
+        rt,
+        global,
+        "Function",
+        JsValue::from_object(fn_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Array` & `Array.prototype`
+    let arr_proto = rt.intrinsics.array_proto;
+    let arr_ctor = rt.alloc_native_fn("Array", NativeFn::ArrayCtor, 1, true);
+    link_ctor_proto(rt, arr_ctor, arr_proto);
+    define_method(rt, arr_ctor, "isArray", NativeFn::ArrayIsArray, 1);
+    define_method(rt, arr_ctor, "from", NativeFn::ArrayFrom, 1);
+    define_method(rt, arr_ctor, "of", NativeFn::ArrayOf, 0);
+    for (name, func, arity) in [
+        ("push", NativeFn::ArrayProtoPush, 1),
+        ("pop", NativeFn::ArrayProtoPop, 0),
+        ("shift", NativeFn::ArrayProtoShift, 0),
+        ("unshift", NativeFn::ArrayProtoUnshift, 1),
+        ("slice", NativeFn::ArrayProtoSlice, 2),
+        ("splice", NativeFn::ArrayProtoSplice, 2),
+        ("concat", NativeFn::ArrayProtoConcat, 1),
+        ("join", NativeFn::ArrayProtoJoin, 1),
+        ("indexOf", NativeFn::ArrayProtoIndexOf, 1),
+        ("lastIndexOf", NativeFn::ArrayProtoLastIndexOf, 1),
+        ("includes", NativeFn::ArrayProtoIncludes, 1),
+        ("reverse", NativeFn::ArrayProtoReverse, 0),
+        ("sort", NativeFn::ArrayProtoSort, 1),
+        ("map", NativeFn::ArrayProtoMap, 1),
+        ("filter", NativeFn::ArrayProtoFilter, 1),
+        ("reduce", NativeFn::ArrayProtoReduce, 1),
+        ("forEach", NativeFn::ArrayProtoForEach, 1),
+        ("find", NativeFn::ArrayProtoFind, 1),
+        ("findIndex", NativeFn::ArrayProtoFindIndex, 1),
+        ("some", NativeFn::ArrayProtoSome, 1),
+        ("every", NativeFn::ArrayProtoEvery, 1),
+        ("flat", NativeFn::ArrayProtoFlat, 0),
+        ("toString", NativeFn::ArrayProtoToString, 0),
+    ] {
+        define_method(rt, arr_proto, name, func, arity);
+    }
+    define_data(
+        rt,
+        global,
+        "Array",
+        JsValue::from_object(arr_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `String` & `String.prototype`
+    let str_proto = rt.intrinsics.string_proto;
+    let str_ctor = rt.alloc_native_fn("String", NativeFn::StringCtor, 1, true);
+    link_ctor_proto(rt, str_ctor, str_proto);
+    define_method(
+        rt,
+        str_ctor,
+        "fromCharCode",
+        NativeFn::StringFromCharCode,
+        1,
+    );
+    for (name, func, arity) in [
+        ("charAt", NativeFn::StringProtoCharAt, 1),
+        ("charCodeAt", NativeFn::StringProtoCharCodeAt, 1),
+        ("slice", NativeFn::StringProtoSlice, 2),
+        ("substring", NativeFn::StringProtoSubstring, 2),
+        ("indexOf", NativeFn::StringProtoIndexOf, 1),
+        ("lastIndexOf", NativeFn::StringProtoLastIndexOf, 1),
+        ("includes", NativeFn::StringProtoIncludes, 1),
+        ("startsWith", NativeFn::StringProtoStartsWith, 1),
+        ("endsWith", NativeFn::StringProtoEndsWith, 1),
+        ("split", NativeFn::StringProtoSplit, 2),
+        ("trim", NativeFn::StringProtoTrim, 0),
+        ("trimStart", NativeFn::StringProtoTrimStart, 0),
+        ("trimEnd", NativeFn::StringProtoTrimEnd, 0),
+        ("toUpperCase", NativeFn::StringProtoToUpperCase, 0),
+        ("toLowerCase", NativeFn::StringProtoToLowerCase, 0),
+        ("repeat", NativeFn::StringProtoRepeat, 1),
+        ("replace", NativeFn::StringProtoReplace, 2),
+        ("replaceAll", NativeFn::StringProtoReplaceAll, 2),
+        ("padStart", NativeFn::StringProtoPadStart, 1),
+        ("padEnd", NativeFn::StringProtoPadEnd, 1),
+        ("toString", NativeFn::StringProtoToString, 0),
+        ("valueOf", NativeFn::StringProtoToString, 0),
+    ] {
+        define_method(rt, str_proto, name, func, arity);
+    }
+    define_data(
+        rt,
+        global,
+        "String",
+        JsValue::from_object(str_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Number` & `Number.prototype`
+    let num_proto = rt.intrinsics.number_proto;
+    let num_ctor = rt.alloc_native_fn("Number", NativeFn::NumberCtor, 1, true);
+    link_ctor_proto(rt, num_ctor, num_proto);
+    define_method(rt, num_ctor, "isNaN", NativeFn::NumberIsNaN, 1);
+    define_method(rt, num_ctor, "isFinite", NativeFn::NumberIsFinite, 1);
+    define_method(rt, num_ctor, "isInteger", NativeFn::NumberIsInteger, 1);
+    define_method(
+        rt,
+        num_ctor,
+        "isSafeInteger",
+        NativeFn::NumberIsSafeInteger,
+        1,
+    );
+    define_method(rt, num_ctor, "parseInt", NativeFn::ParseInt, 2);
+    define_method(rt, num_ctor, "parseFloat", NativeFn::ParseFloat, 1);
+    define_data(
+        rt,
+        num_ctor,
+        "NaN",
+        JsValue::from_number(f64::NAN),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "POSITIVE_INFINITY",
+        JsValue::from_number(f64::INFINITY),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "NEGATIVE_INFINITY",
+        JsValue::from_number(f64::NEG_INFINITY),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "MAX_SAFE_INTEGER",
+        JsValue::from_number(9_007_199_254_740_991.0),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "MIN_SAFE_INTEGER",
+        JsValue::from_number(-9_007_199_254_740_991.0),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "EPSILON",
+        JsValue::from_number(f64::EPSILON),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_method(rt, num_proto, "toFixed", NativeFn::NumberProtoToFixed, 1);
+    define_method(rt, num_proto, "toString", NativeFn::NumberProtoToString, 1);
+    define_data(
+        rt,
+        global,
+        "Number",
+        JsValue::from_object(num_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Boolean` & `Boolean.prototype`
+    let bool_proto = rt.intrinsics.boolean_proto;
+    let bool_ctor = rt.alloc_native_fn("Boolean", NativeFn::BooleanCtor, 1, true);
+    link_ctor_proto(rt, bool_ctor, bool_proto);
+    define_method(
+        rt,
+        bool_proto,
+        "toString",
+        NativeFn::BooleanProtoToString,
+        0,
+    );
+    define_data(
+        rt,
+        global,
+        "Boolean",
+        JsValue::from_object(bool_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Math`
+    let math = rt.alloc_object_with_proto(Some(obj_proto));
+    for (name, val) in [
+        ("PI", std::f64::consts::PI),
+        ("E", std::f64::consts::E),
+        ("LN2", std::f64::consts::LN_2),
+        ("LN10", std::f64::consts::LN_10),
+        ("SQRT2", std::f64::consts::SQRT_2),
+    ] {
+        define_data(
+            rt,
+            math,
+            name,
+            JsValue::from_number(val),
+            PropertyAttrs::CONST_HIDDEN,
+        );
+    }
+    for (name, func, arity) in [
+        ("floor", NativeFn::MathFloor, 1),
+        ("ceil", NativeFn::MathCeil, 1),
+        ("round", NativeFn::MathRound, 1),
+        ("trunc", NativeFn::MathTrunc, 1),
+        ("abs", NativeFn::MathAbs, 1),
+        ("sqrt", NativeFn::MathSqrt, 1),
+        ("pow", NativeFn::MathPow, 2),
+        ("min", NativeFn::MathMin, 2),
+        ("max", NativeFn::MathMax, 2),
+        ("sign", NativeFn::MathSign, 1),
+        ("clz32", NativeFn::MathClz32, 1),
+        ("imul", NativeFn::MathImul, 2),
+        ("fround", NativeFn::MathFround, 1),
+        ("sin", NativeFn::MathSin, 1),
+        ("cos", NativeFn::MathCos, 1),
+        ("tan", NativeFn::MathTan, 1),
+        ("log", NativeFn::MathLog, 1),
+        ("exp", NativeFn::MathExp, 1),
+    ] {
+        define_method(rt, math, name, func, arity);
+    }
+    define_data(
+        rt,
+        global,
+        "Math",
+        JsValue::from_object(math),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `JSON`
+    let json_obj = rt.alloc_object_with_proto(Some(obj_proto));
+    define_method(rt, json_obj, "stringify", NativeFn::JsonStringify, 3);
+    define_method(rt, json_obj, "parse", NativeFn::JsonParse, 2);
+    define_data(
+        rt,
+        global,
+        "JSON",
+        JsValue::from_object(json_obj),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Error` and standard subclasses
+    let err_proto = rt.intrinsics.error_proto;
+    define_method(rt, err_proto, "toString", NativeFn::ErrorProtoToString, 0);
+    for (name, func, proto) in [
+        ("Error", NativeFn::ErrorCtor, rt.intrinsics.error_proto),
+        (
+            "TypeError",
+            NativeFn::TypeErrorCtor,
+            rt.intrinsics.type_error_proto,
+        ),
+        (
+            "ReferenceError",
+            NativeFn::ReferenceErrorCtor,
+            rt.intrinsics.reference_error_proto,
+        ),
+        (
+            "SyntaxError",
+            NativeFn::SyntaxErrorCtor,
+            rt.intrinsics.syntax_error_proto,
+        ),
+        (
+            "RangeError",
+            NativeFn::RangeErrorCtor,
+            rt.intrinsics.range_error_proto,
+        ),
+        (
+            "URIError",
+            NativeFn::UriErrorCtor,
+            rt.intrinsics.uri_error_proto,
+        ),
+        (
+            "EvalError",
+            NativeFn::EvalErrorCtor,
+            rt.intrinsics.eval_error_proto,
+        ),
+    ] {
+        let ctor = rt.alloc_native_fn(name, func, 1, true);
+        link_ctor_proto(rt, ctor, proto);
+        let name_val = rt.alloc_string(name.to_owned());
+        let empty_val = rt.alloc_string(String::new());
+        rt.define_own_data_property(proto, SYM_NAME, name_val, PropertyAttrs::METHOD_DEFAULT);
+        rt.define_own_data_property(proto, SYM_MESSAGE, empty_val, PropertyAttrs::METHOD_DEFAULT);
+        define_data(
+            rt,
+            global,
+            name,
+            JsValue::from_object(ctor),
+            PropertyAttrs::METHOD_DEFAULT,
+        );
+    }
+
+    // `Map` & `Set`
+    let map_proto = rt.intrinsics.map_proto;
+    let map_ctor = rt.alloc_native_fn("Map", NativeFn::MapCtor, 0, true);
+    link_ctor_proto(rt, map_ctor, map_proto);
+    for (name, func, arity) in [
+        ("get", NativeFn::MapProtoGet, 1),
+        ("set", NativeFn::MapProtoSet, 2),
+        ("has", NativeFn::MapProtoHas, 1),
+        ("delete", NativeFn::MapProtoDelete, 1),
+        ("clear", NativeFn::MapProtoClear, 0),
+        ("forEach", NativeFn::MapProtoForEach, 1),
+    ] {
+        define_method(rt, map_proto, name, func, arity);
+    }
+    define_data(
+        rt,
+        global,
+        "Map",
+        JsValue::from_object(map_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    let set_proto = rt.intrinsics.set_proto;
+    let set_ctor = rt.alloc_native_fn("Set", NativeFn::SetCtor, 0, true);
+    link_ctor_proto(rt, set_ctor, set_proto);
+    for (name, func, arity) in [
+        ("add", NativeFn::SetProtoAdd, 1),
+        ("has", NativeFn::SetProtoHas, 1),
+        ("delete", NativeFn::SetProtoDelete, 1),
+        ("clear", NativeFn::SetProtoClear, 0),
+        ("forEach", NativeFn::SetProtoForEach, 1),
+    ] {
+        define_method(rt, set_proto, name, func, arity);
+    }
+    define_data(
+        rt,
+        global,
+        "Set",
+        JsValue::from_object(set_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `Symbol`
+    let sym_ctor = rt.alloc_native_fn("Symbol", NativeFn::SymbolCtor, 0, false);
+    define_data(
+        rt,
+        global,
+        "Symbol",
+        JsValue::from_object(sym_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+}
+
+fn define_data(rt: &mut Runtime, obj: GcRef, name: &str, val: JsValue, attrs: PropertyAttrs) {
+    let sym = rt.interner.intern(name);
+    rt.define_own_data_property(obj, sym, val, attrs);
+}
+
+fn define_method(rt: &mut Runtime, obj: GcRef, name: &str, func: NativeFn, arity: u32) {
+    let fn_ref = rt.alloc_native_fn(name, func, arity, false);
+    define_data(
+        rt,
+        obj,
+        name,
+        JsValue::from_object(fn_ref),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+}
+
+fn link_ctor_proto(rt: &mut Runtime, ctor: GcRef, proto: GcRef) {
+    rt.define_own_data_property(
+        ctor,
+        SYM_PROTOTYPE,
+        JsValue::from_object(proto),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    rt.define_own_data_property(
+        proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+}
+
+/// Dispatches a built-in native function call.
+pub fn call_native(
+    rt: &mut Runtime,
+    func: NativeFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
+        NativeFn::ParseInt => {
+            let s = rt.to_string_rust(arg(0))?;
+            let radix = rt.to_number(arg(1))?;
+            Ok(JsValue::from_number(js_parse_int(&s, radix)))
+        }
+        NativeFn::ParseFloat => {
+            let s = rt.to_string_rust(arg(0))?;
+            Ok(JsValue::from_number(js_parse_float(&s)))
+        }
+        NativeFn::IsNaN => Ok(JsValue::from_bool(rt.to_number(arg(0))?.is_nan())),
+        NativeFn::IsFinite => Ok(JsValue::from_bool(rt.to_number(arg(0))?.is_finite())),
+        NativeFn::Eval => {
+            let v = arg(0);
+            let Some(s_ref) = v.as_string_ref() else {
+                return Ok(v);
+            };
+            let src = rt.heap.get_string(s_ref).to_owned();
+            if let Some(compiler) = rt.eval_compiler {
+                compiler(rt, &src, false)
+            } else {
+                rt.throw_type_error("eval compiler not initialized");
+                Err(JsThrow)
+            }
+        }
+        NativeFn::FunctionCtor => {
+            let mut params = Vec::new();
+            let body = if args.is_empty() {
+                String::new()
+            } else {
+                for a in &args[..args.len() - 1] {
+                    params.push(rt.to_string_rust(*a)?);
+                }
+                rt.to_string_rust(*args.last().unwrap())?
+            };
+            let src = format!("(function({}) {{\n{}\n}})", params.join(", "), body);
+            if let Some(compiler) = rt.eval_compiler {
+                compiler(rt, &src, false)
+            } else {
+                rt.throw_type_error("Function compiler not initialized");
+                Err(JsThrow)
+            }
+        }
+        NativeFn::ConsoleLog => {
+            let mut parts = Vec::with_capacity(args.len());
+            for &a in args {
+                parts.push(rt.format_display(a));
+            }
+            host_log(&parts.join(" "));
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::IpcSend => {
+            let handle = to_int32(rt.to_number(arg(0))?);
+            let msg = if args.len() > 1 {
+                rt.to_string_rust(arg(1))?
+            } else {
+                String::new()
+            };
+            let rc = host_ipc_send(handle, msg.as_bytes());
+            Ok(JsValue::from_number(f64::from(rc)))
+        }
+        NativeFn::IpcRecv => {
+            let handle = to_int32(rt.to_number(arg(0))?);
+            let mut buf = vec![0u8; 4096];
+            let n = host_ipc_recv(handle, &mut buf);
+            if n < 0 {
+                return Ok(JsValue::NULL);
+            }
+            let s = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
+            Ok(rt.alloc_string(s))
+        }
+
+        // ---- Object ----
+        NativeFn::ObjectCtor => {
+            let v = arg(0);
+            if v.is_nullish() {
+                Ok(rt.alloc_ordinary_object())
+            } else if v.is_object() {
+                Ok(v)
+            } else {
+                let proto = match v.tag {
+                    crate::value::TAG_STRING => rt.intrinsics.string_proto,
+                    crate::value::TAG_NUMBER => rt.intrinsics.number_proto,
+                    crate::value::TAG_BOOL => rt.intrinsics.boolean_proto,
+                    _ => rt.intrinsics.object_proto,
+                };
+                let mut obj = JsObject::new_ordinary(Some(proto));
+                obj.kind = ObjectKind::BoxedPrimitive(v);
+                Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+            }
+        }
+        NativeFn::ObjectCreate => {
+            let proto_arg = arg(0);
+            let proto = if proto_arg.is_null() {
+                None
+            } else if let Some(r) = proto_arg.as_object_ref() {
+                Some(r)
+            } else {
+                rt.throw_type_error("Object prototype may only be an Object or null");
+                return Err(JsThrow);
+            };
+            let obj_ref = rt.alloc_object_with_proto(proto);
+            let props = arg(1);
+            if !props.is_undefined() {
+                if let Some(props_ref) = props.as_object_ref() {
+                    let keys = rt.own_enumerable_keys(props_ref);
+                    for k in keys {
+                        let sym = rt.interner.intern(&k);
+                        let desc = rt.get_property_sym(props, sym)?;
+                        rt.define_property_from_desc(obj_ref, sym, desc)?;
+                    }
+                } else {
+                    rt.throw_type_error("Properties argument must be an object");
+                    return Err(JsThrow);
+                }
+            }
+            Ok(JsValue::from_object(obj_ref))
+        }
+        NativeFn::ObjectDefineProperty => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                rt.throw_type_error("Object.defineProperty called on non-object");
+                return Err(JsThrow);
+            };
+            let sym = rt.to_property_key(arg(1))?;
+            rt.define_property_from_desc(obj_ref, sym, arg(2))?;
+            Ok(arg(0))
+        }
+        NativeFn::ObjectGetOwnPropertyDescriptor => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            let sym = rt.to_property_key(arg(1))?;
+            Ok(rt.get_own_property_descriptor(obj_ref, sym))
+        }
+        NativeFn::ObjectGetOwnPropertyNames => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            };
+            let mut names = Vec::new();
+            let obj = rt.heap.get_object(obj_ref);
+            if let ObjectKind::Array(elems) = &obj.kind {
+                for i in 0..elems.len() {
+                    names.push(i.to_string());
+                }
+                names.push("length".to_owned());
+            }
+            for p in &rt.shapes.get(obj.shape).props {
+                let s = rt.interner.get(p.key);
+                if !s.starts_with("@@sym:") {
+                    names.push(s.to_owned());
+                }
+            }
+            let vals: Vec<JsValue> = names.into_iter().map(|s| rt.alloc_string(s)).collect();
+            Ok(rt.alloc_array(vals))
+        }
+        NativeFn::ObjectGetPrototypeOf => {
+            let v = arg(0);
+            if v.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            if let Some(obj_ref) = v.as_object_ref() {
+                Ok(rt
+                    .heap
+                    .get_object(obj_ref)
+                    .proto
+                    .map_or(JsValue::NULL, JsValue::from_object))
+            } else if v.is_string() {
+                Ok(JsValue::from_object(rt.intrinsics.string_proto))
+            } else if v.is_number() {
+                Ok(JsValue::from_object(rt.intrinsics.number_proto))
+            } else if v.is_bool() {
+                Ok(JsValue::from_object(rt.intrinsics.boolean_proto))
+            } else {
+                Ok(JsValue::NULL)
+            }
+        }
+        NativeFn::ObjectSetPrototypeOf => {
+            let target = arg(0);
+            let proto = arg(1);
+            let Some(obj_ref) = target.as_object_ref() else {
+                rt.throw_type_error("Object.setPrototypeOf called on non-object");
+                return Err(JsThrow);
+            };
+            let new_proto = if proto.is_null() {
+                None
+            } else if let Some(p) = proto.as_object_ref() {
+                if rt.is_proto_cycle(obj_ref, p) {
+                    rt.throw_type_error("Cyclic __proto__ value");
+                    return Err(JsThrow);
+                }
+                Some(p)
+            } else {
+                rt.throw_type_error("Object prototype may only be an Object or null");
+                return Err(JsThrow);
+            };
+            if !rt.heap.get_object(obj_ref).extensible
+                && rt.heap.get_object(obj_ref).proto != new_proto
+            {
+                rt.throw_type_error("Object is not extensible");
+                return Err(JsThrow);
+            }
+            rt.heap.get_object_mut(obj_ref).proto = new_proto;
+            Ok(target)
+        }
+        NativeFn::ObjectKeys => {
+            let v = arg(0);
+            if v.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            let keys = if let Some(obj_ref) = v.as_object_ref() {
+                rt.own_enumerable_keys(obj_ref)
+            } else if let Some(s_ref) = v.as_string_ref() {
+                (0..rt.heap.get_string(s_ref).chars().count())
+                    .map(|i| i.to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let vals: Vec<JsValue> = keys.into_iter().map(|k| rt.alloc_string(k)).collect();
+            Ok(rt.alloc_array(vals))
+        }
+        NativeFn::ObjectValues => {
+            let v = arg(0);
+            let Some(obj_ref) = v.as_object_ref() else {
+                return Ok(rt.alloc_array(Vec::new()));
+            };
+            let keys = rt.own_enumerable_keys(obj_ref);
+            let mut vals = Vec::with_capacity(keys.len());
+            for k in keys {
+                let sym = rt.interner.intern(&k);
+                vals.push(rt.get_property_sym(v, sym)?);
+            }
+            Ok(rt.alloc_array(vals))
+        }
+        NativeFn::ObjectEntries => {
+            let v = arg(0);
+            let Some(obj_ref) = v.as_object_ref() else {
+                return Ok(rt.alloc_array(Vec::new()));
+            };
+            let keys = rt.own_enumerable_keys(obj_ref);
+            let mut pairs = Vec::with_capacity(keys.len());
+            for k in keys {
+                let sym = rt.interner.intern(&k);
+                let prop_val = rt.get_property_sym(v, sym)?;
+                let key_val = rt.alloc_string(k);
+                pairs.push(rt.alloc_array(vec![key_val, prop_val]));
+            }
+            Ok(rt.alloc_array(pairs))
+        }
+        NativeFn::ObjectAssign => {
+            let target = arg(0);
+            if target.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            for &src in args.iter().skip(1) {
+                if let Some(src_ref) = src.as_object_ref() {
+                    let keys = rt.own_enumerable_keys(src_ref);
+                    for k in keys {
+                        let sym = rt.interner.intern(&k);
+                        let val = rt.get_property_sym(src, sym)?;
+                        rt.set_property_sym(target, sym, val, true)?;
+                    }
+                }
+            }
+            Ok(target)
+        }
+        NativeFn::ObjectFreeze => {
+            let v = arg(0);
+            if let Some(obj_ref) = v.as_object_ref() {
+                let shape = rt.heap.get_object(obj_ref).shape;
+                let props = rt.shapes.get(shape).props.clone();
+                let mut cur_shape = shape;
+                for p in props {
+                    let frozen = if p.attrs.is_accessor() {
+                        PropertyAttrs::accessor(p.attrs.enumerable(), false)
+                    } else {
+                        PropertyAttrs::new(false, p.attrs.enumerable(), false)
+                    };
+                    cur_shape = rt.shapes.transition_reconfigure(cur_shape, p.key, frozen);
+                }
+                let obj = rt.heap.get_object_mut(obj_ref);
+                obj.shape = cur_shape;
+                obj.extensible = false;
+            }
+            Ok(v)
+        }
+        NativeFn::ObjectIsFrozen => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                return Ok(JsValue::TRUE);
+            };
+            let obj = rt.heap.get_object(obj_ref);
+            if obj.extensible {
+                return Ok(JsValue::FALSE);
+            }
+            let all_frozen =
+                rt.shapes.get(obj.shape).props.iter().all(|p| {
+                    !p.attrs.configurable() && (p.attrs.is_accessor() || !p.attrs.writable())
+                });
+            Ok(JsValue::from_bool(all_frozen))
+        }
+        NativeFn::ObjectHasOwn => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            };
+            let sym = rt.to_property_key(arg(1))?;
+            Ok(JsValue::from_bool(rt.has_own_property(obj_ref, sym)))
+        }
+        NativeFn::ObjectIs => Ok(JsValue::from_bool(rt.same_value(arg(0), arg(1)))),
+        NativeFn::ObjectProtoHasOwnProperty => {
+            let Some(obj_ref) = this_arg.as_object_ref() else {
+                return Ok(JsValue::FALSE);
+            };
+            let sym = rt.to_property_key(arg(0))?;
+            Ok(JsValue::from_bool(rt.has_own_property(obj_ref, sym)))
+        }
+        NativeFn::ObjectProtoToString => {
+            let tag = if this_arg.is_undefined() {
+                "Undefined"
+            } else if this_arg.is_null() {
+                "Null"
+            } else if this_arg.is_bool() {
+                "Boolean"
+            } else if this_arg.is_number() {
+                "Number"
+            } else if this_arg.is_string() {
+                "String"
+            } else if let Some(r) = this_arg.as_object_ref() {
+                match &rt.heap.get_object(r).kind {
+                    ObjectKind::Array(_) => "Array",
+                    ObjectKind::Function(_) => "Function",
+                    ObjectKind::Error { .. } => "Error",
+                    ObjectKind::Map(_) => "Map",
+                    ObjectKind::Set(_) => "Set",
+                    _ => "Object",
+                }
+            } else {
+                "Object"
+            };
+            Ok(rt.alloc_string(format!("[object {tag}]")))
+        }
+        NativeFn::ObjectProtoValueOf => Ok(this_arg),
+
+        // ---- Function ----
+        NativeFn::FunctionProtoCall => {
+            let call_this = arg(0);
+            let call_args = if args.len() > 1 { &args[1..] } else { &[] };
+            rt.call_value(this_arg, call_this, call_args)
+        }
+        NativeFn::FunctionProtoApply => {
+            let call_this = arg(0);
+            let arg_arr = arg(1);
+            let mut call_args = Vec::new();
+            if !arg_arr.is_nullish() {
+                if let Some(arr_ref) = arg_arr.as_object_ref() {
+                    if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
+                        call_args = elems.clone();
+                    } else {
+                        let len_val = rt.get_property_sym(arg_arr, crate::intern::SYM_LENGTH)?;
+                        let len = rt.to_number(len_val)?.max(0.0) as usize;
+                        for i in 0..len {
+                            call_args.push(
+                                rt.get_property_val(arg_arr, JsValue::from_number(i as f64))?,
+                            );
+                        }
+                    }
+                } else {
+                    rt.throw_type_error("CreateListFromArrayLike called on non-object");
+                    return Err(JsThrow);
+                }
+            }
+            rt.call_value(this_arg, call_this, &call_args)
+        }
+        NativeFn::FunctionProtoBind => {
+            let Some(target) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Function.prototype.bind called on non-function");
+                return Err(JsThrow);
+            };
+            if !rt.heap.get_object(target).is_callable() {
+                rt.throw_type_error("Function.prototype.bind called on non-function");
+                return Err(JsThrow);
+            }
+            let bound_this = arg(0);
+            let bound_args = if args.len() > 1 {
+                args[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let bound = rt.heap.alloc_object(JsObject::new_function(
+                Some(rt.intrinsics.function_proto),
+                JsFunction::Bound {
+                    target,
+                    bound_this,
+                    bound_args,
+                },
+            ));
+            Ok(JsValue::from_object(bound))
+        }
+        NativeFn::FunctionProtoToString => {
+            Ok(rt.alloc_string("function () { [compiled] }".to_owned()))
+        }
+
+        // ---- Array ----
+        NativeFn::ArrayCtor => {
+            if args.len() == 1
+                && let Some(n) = args[0].as_number()
+            {
+                let len = crate::value::to_uint32(n);
+                if f64::from(len) != n {
+                    rt.throw_range_error("Invalid array length");
+                    return Err(JsThrow);
+                }
+                let mut elems = Vec::new();
+                if elems.try_reserve_exact(len as usize).is_err() {
+                    rt.throw_range_error("Invalid array length");
+                    return Err(JsThrow);
+                }
+                elems.resize(len as usize, JsValue::UNDEFINED);
+                return Ok(rt.alloc_array(elems));
+            }
+            Ok(rt.alloc_array(args.to_vec()))
+        }
+        NativeFn::ArrayIsArray => Ok(JsValue::from_bool(
+            arg(0)
+                .as_object_ref()
+                .is_some_and(|r| rt.heap.get_object(r).is_array()),
+        )),
+        NativeFn::ArrayOf => Ok(rt.alloc_array(args.to_vec())),
+        NativeFn::ArrayFrom => {
+            let src = arg(0);
+            let mut elems = Vec::new();
+            if let Some(s_ref) = src.as_string_ref() {
+                let chars: Vec<String> = rt
+                    .heap
+                    .get_string(s_ref)
+                    .chars()
+                    .map(|c| c.to_string())
+                    .collect();
+                for ch in chars {
+                    elems.push(rt.alloc_string(ch));
+                }
+            } else if let Some(obj_ref) = src.as_object_ref() {
+                if let ObjectKind::Array(v) = &rt.heap.get_object(obj_ref).kind {
+                    elems = v.clone();
+                } else if let ObjectKind::Set(v) = &rt.heap.get_object(obj_ref).kind {
+                    elems = v.clone();
+                } else {
+                    let len_v = rt.get_property_sym(src, crate::intern::SYM_LENGTH)?;
+                    let len = rt.to_number(len_v)?.max(0.0) as usize;
+                    for i in 0..len {
+                        elems.push(rt.get_property_val(src, JsValue::from_number(i as f64))?);
+                    }
+                }
+            }
+            let map_fn = arg(1);
+            if !map_fn.is_undefined() {
+                let mut mapped = Vec::with_capacity(elems.len());
+                for (i, item) in elems.into_iter().enumerate() {
+                    mapped.push(rt.call_value(
+                        map_fn,
+                        arg(2),
+                        &[item, JsValue::from_number(i as f64)],
+                    )?);
+                }
+                return Ok(rt.alloc_array(mapped));
+            }
+            Ok(rt.alloc_array(elems))
+        }
+        NativeFn::ArrayProtoPush => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Array.prototype.push called on non-object");
+                return Err(JsThrow);
+            };
+            if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                elems.extend_from_slice(args);
+                return Ok(JsValue::from_number(elems.len() as f64));
+            }
+            rt.throw_type_error("Array.prototype.push requires Array");
+            Err(JsThrow)
+        }
+        NativeFn::ArrayProtoPop => {
+            let Some(r) = this_arg.as_object_ref() else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                return Ok(elems.pop().unwrap_or(JsValue::UNDEFINED));
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::ArrayProtoShift => {
+            let Some(r) = this_arg.as_object_ref() else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                if elems.is_empty() {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                return Ok(elems.remove(0));
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::ArrayProtoUnshift => {
+            let Some(r) = this_arg.as_object_ref() else {
+                return Ok(JsValue::from_number(0.0));
+            };
+            if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                for (i, &a) in args.iter().enumerate() {
+                    elems.insert(i, a);
+                }
+                return Ok(JsValue::from_number(elems.len() as f64));
+            }
+            Ok(JsValue::from_number(0.0))
+        }
+        NativeFn::ArrayProtoSlice => {
+            let items = extract_array_elems(rt, this_arg);
+            let len = items.len() as isize;
+            let start = if arg(0).is_undefined() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+            };
+            let end = if arg(1).is_undefined() {
+                len
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
+            };
+            let a = normalize_idx(start, len);
+            let b = normalize_idx(end, len);
+            let out = if a < b {
+                items[a..b].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok(rt.alloc_array(out))
+        }
+        NativeFn::ArrayProtoSplice => {
+            let Some(r) = this_arg.as_object_ref() else {
+                return Ok(rt.alloc_array(Vec::new()));
+            };
+            let len = match &rt.heap.get_object(r).kind {
+                ObjectKind::Array(e) => e.len() as isize,
+                _ => return Ok(rt.alloc_array(Vec::new())),
+            };
+            let start_raw = if args.is_empty() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+            };
+            let start = normalize_idx(start_raw, len);
+            let del_count = if args.len() < 2 {
+                (len as usize).saturating_sub(start)
+            } else {
+                let d = to_integer_or_infinity(rt.to_number(arg(1))?).max(0.0) as usize;
+                d.min((len as usize).saturating_sub(start))
+            };
+            let inserts = if args.len() > 2 { &args[2..] } else { &[] };
+            let removed = if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                elems
+                    .splice(start..start + del_count, inserts.iter().copied())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(rt.alloc_array(removed))
+        }
+        NativeFn::ArrayProtoConcat => {
+            let mut out = extract_array_elems(rt, this_arg);
+            for &a in args {
+                if let Some(r) = a.as_object_ref()
+                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                {
+                    out.extend_from_slice(elems);
+                    continue;
+                }
+                out.push(a);
+            }
+            Ok(rt.alloc_array(out))
+        }
+        NativeFn::ArrayProtoJoin | NativeFn::ArrayProtoToString => {
+            let items = extract_array_elems(rt, this_arg);
+            let sep = if matches!(func, NativeFn::ArrayProtoToString) || arg(0).is_undefined() {
+                ",".to_owned()
+            } else {
+                rt.to_string_rust(arg(0))?
+            };
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                if item.is_nullish() {
+                    parts.push(String::new());
+                } else {
+                    parts.push(rt.to_string_rust(item)?);
+                }
+            }
+            Ok(rt.alloc_string(parts.join(&sep)))
+        }
+        NativeFn::ArrayProtoIndexOf => {
+            let items = extract_array_elems(rt, this_arg);
+            let needle = arg(0);
+            let from = if args.len() > 1 {
+                normalize_idx(
+                    to_integer_or_infinity(rt.to_number(arg(1))?) as isize,
+                    items.len() as isize,
+                )
+            } else {
+                0
+            };
+            for (i, &item) in items.iter().enumerate().skip(from) {
+                if rt.strict_eq(item, needle) {
+                    return Ok(JsValue::from_number(i as f64));
+                }
+            }
+            Ok(JsValue::from_number(-1.0))
+        }
+        NativeFn::ArrayProtoLastIndexOf => {
+            let items = extract_array_elems(rt, this_arg);
+            if items.is_empty() {
+                return Ok(JsValue::from_number(-1.0));
+            }
+            let needle = arg(0);
+            let from = if args.len() > 1 {
+                let n = to_integer_or_infinity(rt.to_number(arg(1))?) as isize;
+                if n < 0 {
+                    let idx = items.len() as isize + n;
+                    if idx < 0 {
+                        return Ok(JsValue::from_number(-1.0));
+                    }
+                    idx as usize
+                } else {
+                    (n as usize).min(items.len() - 1)
+                }
+            } else {
+                items.len() - 1
+            };
+            for i in (0..=from).rev() {
+                if rt.strict_eq(items[i], needle) {
+                    return Ok(JsValue::from_number(i as f64));
+                }
+            }
+            Ok(JsValue::from_number(-1.0))
+        }
+        NativeFn::ArrayProtoIncludes => {
+            let items = extract_array_elems(rt, this_arg);
+            let needle = arg(0);
+            let from = if args.len() > 1 {
+                normalize_idx(
+                    to_integer_or_infinity(rt.to_number(arg(1))?) as isize,
+                    items.len() as isize,
+                )
+            } else {
+                0
+            };
+            Ok(JsValue::from_bool(
+                items[from..].iter().any(|&v| rt.same_value_zero(v, needle)),
+            ))
+        }
+        NativeFn::ArrayProtoReverse => {
+            if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
+            {
+                elems.reverse();
+            }
+            Ok(this_arg)
+        }
+        NativeFn::ArrayProtoSort => {
+            let Some(r) = this_arg.as_object_ref() else {
+                return Ok(this_arg);
+            };
+            let cmp_fn = arg(0);
+            let mut items = extract_array_elems(rt, this_arg);
+            // Simple insertion sort preserves stability and propagates JS comparator exceptions cleanly.
+            for i in 1..items.len() {
+                let key = items[i];
+                let mut j = i;
+                while j > 0 {
+                    let ord = if cmp_fn.is_undefined() {
+                        if items[j - 1].is_undefined() && key.is_undefined() {
+                            0.0
+                        } else if items[j - 1].is_undefined() {
+                            1.0
+                        } else if key.is_undefined() {
+                            -1.0
+                        } else {
+                            let sa = rt.to_string_rust(items[j - 1])?;
+                            let sb = rt.to_string_rust(key)?;
+                            match sa.cmp(&sb) {
+                                std::cmp::Ordering::Less => -1.0,
+                                std::cmp::Ordering::Equal => 0.0,
+                                std::cmp::Ordering::Greater => 1.0,
+                            }
+                        }
+                    } else {
+                        let c = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[items[j - 1], key])?;
+                        rt.to_number(c)?
+                    };
+                    if ord > 0.0 {
+                        items[j] = items[j - 1];
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                items[j] = key;
+            }
+            if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                *elems = items;
+            }
+            Ok(this_arg)
+        }
+        NativeFn::ArrayProtoMap => {
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("Array.prototype.map callback is not a function");
+                return Err(JsThrow);
+            }
+            let items = extract_array_elems(rt, this_arg);
+            let cb_this = arg(1);
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                let v = rt.call_value(
+                    cb,
+                    cb_this,
+                    &[item, JsValue::from_number(i as f64), this_arg],
+                )?;
+                out.push(v);
+            }
+            Ok(rt.alloc_array(out))
+        }
+        NativeFn::ArrayProtoFilter => {
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("Array.prototype.filter callback is not a function");
+                return Err(JsThrow);
+            }
+            let items = extract_array_elems(rt, this_arg);
+            let cb_this = arg(1);
+            let mut out = Vec::new();
+            for (i, item) in items.into_iter().enumerate() {
+                let keep = rt.call_value(
+                    cb,
+                    cb_this,
+                    &[item, JsValue::from_number(i as f64), this_arg],
+                )?;
+                if rt.to_boolean(keep) {
+                    out.push(item);
+                }
+            }
+            Ok(rt.alloc_array(out))
+        }
+        NativeFn::ArrayProtoReduce => {
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("Array.prototype.reduce callback is not a function");
+                return Err(JsThrow);
+            }
+            let items = extract_array_elems(rt, this_arg);
+            let (mut acc, start_idx) = if args.len() > 1 {
+                (arg(1), 0usize)
+            } else if let Some(&first) = items.first() {
+                (first, 1usize)
+            } else {
+                rt.throw_type_error("Reduce of empty array with no initial value");
+                return Err(JsThrow);
+            };
+            for (i, &item) in items.iter().enumerate().skip(start_idx) {
+                acc = rt.call_value(
+                    cb,
+                    JsValue::UNDEFINED,
+                    &[acc, item, JsValue::from_number(i as f64), this_arg],
+                )?;
+            }
+            Ok(acc)
+        }
+        NativeFn::ArrayProtoForEach => {
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("Array.prototype.forEach callback is not a function");
+                return Err(JsThrow);
+            }
+            let items = extract_array_elems(rt, this_arg);
+            let cb_this = arg(1);
+            for (i, item) in items.into_iter().enumerate() {
+                rt.call_value(
+                    cb,
+                    cb_this,
+                    &[item, JsValue::from_number(i as f64), this_arg],
+                )?;
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::ArrayProtoFind => {
+            let cb = arg(0);
+            let items = extract_array_elems(rt, this_arg);
+            let cb_this = arg(1);
+            for (i, item) in items.into_iter().enumerate() {
+                let ok = rt.call_value(
+                    cb,
+                    cb_this,
+                    &[item, JsValue::from_number(i as f64), this_arg],
+                )?;
+                if rt.to_boolean(ok) {
+                    return Ok(item);
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::ArrayProtoFindIndex => {
+            let cb = arg(0);
+            let items = extract_array_elems(rt, this_arg);
+            let cb_this = arg(1);
+            for (i, item) in items.into_iter().enumerate() {
+                let ok = rt.call_value(
+                    cb,
+                    cb_this,
+                    &[item, JsValue::from_number(i as f64), this_arg],
+                )?;
+                if rt.to_boolean(ok) {
+                    return Ok(JsValue::from_number(i as f64));
+                }
+            }
+            Ok(JsValue::from_number(-1.0))
+        }
+        NativeFn::ArrayProtoSome => {
+            let cb = arg(0);
+            let items = extract_array_elems(rt, this_arg);
+            let cb_this = arg(1);
+            for (i, item) in items.into_iter().enumerate() {
+                let ok = rt.call_value(
+                    cb,
+                    cb_this,
+                    &[item, JsValue::from_number(i as f64), this_arg],
+                )?;
+                if rt.to_boolean(ok) {
+                    return Ok(JsValue::TRUE);
+                }
+            }
+            Ok(JsValue::FALSE)
+        }
+        NativeFn::ArrayProtoEvery => {
+            let cb = arg(0);
+            let items = extract_array_elems(rt, this_arg);
+            let cb_this = arg(1);
+            for (i, item) in items.into_iter().enumerate() {
+                let ok = rt.call_value(
+                    cb,
+                    cb_this,
+                    &[item, JsValue::from_number(i as f64), this_arg],
+                )?;
+                if !rt.to_boolean(ok) {
+                    return Ok(JsValue::FALSE);
+                }
+            }
+            Ok(JsValue::TRUE)
+        }
+        NativeFn::ArrayProtoFlat => {
+            let depth = if arg(0).is_undefined() {
+                1usize
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?).clamp(0.0, 64.0) as usize
+            };
+            let items = extract_array_elems(rt, this_arg);
+            let mut out = Vec::new();
+            flatten_array(rt, &items, depth, &mut out);
+            Ok(rt.alloc_array(out))
+        }
+
+        // ---- String ----
+        NativeFn::StringCtor => {
+            let s = if args.is_empty() {
+                String::new()
+            } else {
+                rt.to_string_rust(arg(0))?
+            };
+            let sv = rt.alloc_string(s);
+            if is_construct {
+                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.string_proto));
+                obj.kind = ObjectKind::BoxedPrimitive(sv);
+                Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+            } else {
+                Ok(sv)
+            }
+        }
+        NativeFn::StringFromCharCode => {
+            let mut units = Vec::with_capacity(args.len());
+            for &a in args {
+                units.push((to_int32(rt.to_number(a)?) & 0xffff) as u16);
+            }
+            let s = String::from_utf16_lossy(&units);
+            Ok(rt.alloc_string(s))
+        }
+        NativeFn::StringProtoCharAt => {
+            let s = rt.to_string_rust(this_arg)?;
+            let idx = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
+            let ch = if idx >= 0 {
+                s.chars().nth(idx as usize).map(|c| c.to_string())
+            } else {
+                None
+            };
+            Ok(rt.alloc_string(ch.unwrap_or_default()))
+        }
+        NativeFn::StringProtoCharCodeAt => {
+            let s = rt.to_string_rust(this_arg)?;
+            let idx = to_integer_or_infinity(rt.to_number(arg(0))?) as isize;
+            let code = if idx >= 0 {
+                s.encode_utf16().nth(idx as usize).map(f64::from)
+            } else {
+                None
+            };
+            Ok(JsValue::from_number(code.unwrap_or(f64::NAN)))
+        }
+        NativeFn::StringProtoSlice => {
+            let s = rt.to_string_rust(this_arg)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as isize;
+            let start = if arg(0).is_undefined() {
+                0
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
+            };
+            let end = if arg(1).is_undefined() {
+                len
+            } else {
+                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
+            };
+            let a = normalize_idx(start, len);
+            let b = normalize_idx(end, len);
+            let res: String = if a < b {
+                chars[a..b].iter().collect()
+            } else {
+                String::new()
+            };
+            Ok(rt.alloc_string(res))
+        }
+        NativeFn::StringProtoSubstring => {
+            let s = rt.to_string_rust(this_arg)?;
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as isize;
+            let clamp = |v: f64| -> usize {
+                let i = to_integer_or_infinity(v);
+                if i <= 0.0 {
+                    0
+                } else if i >= len as f64 {
+                    len as usize
+                } else {
+                    i as usize
+                }
+            };
+            let a = if arg(0).is_undefined() {
+                0
+            } else {
+                clamp(rt.to_number(arg(0))?)
+            };
+            let b = if arg(1).is_undefined() {
+                chars.len()
+            } else {
+                clamp(rt.to_number(arg(1))?)
+            };
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            Ok(rt.alloc_string(chars[lo..hi].iter().collect()))
+        }
+        NativeFn::StringProtoIndexOf => {
+            let s = rt.to_string_rust(this_arg)?;
+            let pat = rt.to_string_rust(arg(0))?;
+            let chars: Vec<char> = s.chars().collect();
+            let pat_chars: Vec<char> = pat.chars().collect();
+            let from_raw = if args.len() > 1 {
+                rt.to_number(arg(1))?
+            } else {
+                0.0
+            };
+            let start = if from_raw.is_nan() || from_raw <= 0.0 {
+                0
+            } else if from_raw >= chars.len() as f64 {
+                chars.len()
+            } else {
+                from_raw as usize
+            };
+            let pos = if pat_chars.is_empty() {
+                Some(start)
+            } else if start + pat_chars.len() <= chars.len() {
+                (start..=chars.len() - pat_chars.len())
+                    .find(|&i| chars[i..i + pat_chars.len()] == pat_chars[..])
+            } else {
+                None
+            };
+            Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
+        }
+        NativeFn::StringProtoLastIndexOf => {
+            let s = rt.to_string_rust(this_arg)?;
+            let pat = rt.to_string_rust(arg(0))?;
+            let chars: Vec<char> = s.chars().collect();
+            let pat_chars: Vec<char> = pat.chars().collect();
+            let max_start = chars.len().saturating_sub(pat_chars.len());
+            let from = if args.len() > 1 {
+                let n = rt.to_number(arg(1))?;
+                if n.is_nan() {
+                    max_start
+                } else {
+                    (n.max(0.0) as usize).min(max_start)
+                }
+            } else {
+                max_start
+            };
+            let pos = if pat_chars.is_empty() {
+                Some(from.min(chars.len()))
+            } else if pat_chars.len() <= chars.len() {
+                (0..=from)
+                    .rev()
+                    .find(|&i| chars[i..i + pat_chars.len()] == pat_chars[..])
+            } else {
+                None
+            };
+            Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
+        }
+        NativeFn::StringProtoIncludes => {
+            let s = rt.to_string_rust(this_arg)?;
+            let pat = rt.to_string_rust(arg(0))?;
+            Ok(JsValue::from_bool(s.contains(&pat)))
+        }
+        NativeFn::StringProtoStartsWith => {
+            let s = rt.to_string_rust(this_arg)?;
+            let pat = rt.to_string_rust(arg(0))?;
+            Ok(JsValue::from_bool(s.starts_with(&pat)))
+        }
+        NativeFn::StringProtoEndsWith => {
+            let s = rt.to_string_rust(this_arg)?;
+            let pat = rt.to_string_rust(arg(0))?;
+            Ok(JsValue::from_bool(s.ends_with(&pat)))
+        }
+        NativeFn::StringProtoSplit => {
+            let s = rt.to_string_rust(this_arg)?;
+            if arg(0).is_undefined() {
+                let sv = rt.alloc_string(s);
+                return Ok(rt.alloc_array(vec![sv]));
+            }
+            let sep = rt.to_string_rust(arg(0))?;
+            let parts: Vec<String> = if sep.is_empty() {
+                s.chars().map(|c| c.to_string()).collect()
+            } else {
+                s.split(&sep).map(str::to_owned).collect()
+            };
+            let vals: Vec<JsValue> = parts.into_iter().map(|p| rt.alloc_string(p)).collect();
+            Ok(rt.alloc_array(vals))
+        }
+        NativeFn::StringProtoTrim => {
+            let s = rt.to_string_rust(this_arg)?;
+            Ok(rt.alloc_string(s.trim().to_owned()))
+        }
+        NativeFn::StringProtoTrimStart => {
+            let s = rt.to_string_rust(this_arg)?;
+            Ok(rt.alloc_string(s.trim_start().to_owned()))
+        }
+        NativeFn::StringProtoTrimEnd => {
+            let s = rt.to_string_rust(this_arg)?;
+            Ok(rt.alloc_string(s.trim_end().to_owned()))
+        }
+        NativeFn::StringProtoToUpperCase => {
+            let s = rt.to_string_rust(this_arg)?;
+            Ok(rt.alloc_string(s.to_uppercase()))
+        }
+        NativeFn::StringProtoToLowerCase => {
+            let s = rt.to_string_rust(this_arg)?;
+            Ok(rt.alloc_string(s.to_lowercase()))
+        }
+        NativeFn::StringProtoRepeat => {
+            let s = rt.to_string_rust(this_arg)?;
+            let n = to_integer_or_infinity(rt.to_number(arg(0))?);
+            if n < 0.0 || !n.is_finite() || n > 1_000_000.0 {
+                rt.throw_range_error("Invalid count value for String.prototype.repeat");
+                return Err(JsThrow);
+            }
+            Ok(rt.alloc_string(s.repeat(n as usize)))
+        }
+        NativeFn::StringProtoReplace => {
+            let s = rt.to_string_rust(this_arg)?;
+            let pat = rt.to_string_rust(arg(0))?;
+            let rep = rt.to_string_rust(arg(1))?;
+            Ok(rt.alloc_string(s.replacen(&pat, &rep, 1)))
+        }
+        NativeFn::StringProtoReplaceAll => {
+            let s = rt.to_string_rust(this_arg)?;
+            let pat = rt.to_string_rust(arg(0))?;
+            let rep = rt.to_string_rust(arg(1))?;
+            Ok(rt.alloc_string(s.replace(&pat, &rep)))
+        }
+        NativeFn::StringProtoPadStart => {
+            let s = rt.to_string_rust(this_arg)?;
+            let target = to_integer_or_infinity(rt.to_number(arg(0))?).max(0.0) as usize;
+            let cur_len = s.chars().count();
+            if target <= cur_len {
+                return Ok(rt.alloc_string(s));
+            }
+            let pad = if arg(1).is_undefined() {
+                " ".to_owned()
+            } else {
+                rt.to_string_rust(arg(1))?
+            };
+            if pad.is_empty() {
+                return Ok(rt.alloc_string(s));
+            }
+            let needed = target - cur_len;
+            let prefix: String = pad.chars().cycle().take(needed).collect();
+            Ok(rt.alloc_string(format!("{prefix}{s}")))
+        }
+        NativeFn::StringProtoPadEnd => {
+            let s = rt.to_string_rust(this_arg)?;
+            let target = to_integer_or_infinity(rt.to_number(arg(0))?).max(0.0) as usize;
+            let cur_len = s.chars().count();
+            if target <= cur_len {
+                return Ok(rt.alloc_string(s));
+            }
+            let pad = if arg(1).is_undefined() {
+                " ".to_owned()
+            } else {
+                rt.to_string_rust(arg(1))?
+            };
+            if pad.is_empty() {
+                return Ok(rt.alloc_string(s));
+            }
+            let needed = target - cur_len;
+            let suffix: String = pad.chars().cycle().take(needed).collect();
+            Ok(rt.alloc_string(format!("{s}{suffix}")))
+        }
+        NativeFn::StringProtoToString => {
+            if let Some(s_ref) = this_arg.as_string_ref() {
+                return Ok(JsValue::from_string(s_ref));
+            }
+            if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::BoxedPrimitive(v) = rt.heap.get_object(r).kind
+                && v.is_string()
+            {
+                return Ok(v);
+            }
+            rt.throw_type_error("String.prototype.toString requires a String");
+            Err(JsThrow)
+        }
+
+        // ---- Number ----
+        NativeFn::NumberCtor => {
+            let n = if args.is_empty() {
+                0.0
+            } else {
+                rt.to_number(arg(0))?
+            };
+            let nv = JsValue::from_number(n);
+            if is_construct {
+                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.number_proto));
+                obj.kind = ObjectKind::BoxedPrimitive(nv);
+                Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+            } else {
+                Ok(nv)
+            }
+        }
+        NativeFn::NumberIsNaN => Ok(JsValue::from_bool(
+            arg(0).as_number().is_some_and(f64::is_nan),
+        )),
+        NativeFn::NumberIsFinite => Ok(JsValue::from_bool(
+            arg(0).as_number().is_some_and(f64::is_finite),
+        )),
+        NativeFn::NumberIsInteger => Ok(JsValue::from_bool(
+            arg(0)
+                .as_number()
+                .is_some_and(|n| n.is_finite() && n.fract() == 0.0),
+        )),
+        NativeFn::NumberIsSafeInteger => {
+            Ok(JsValue::from_bool(arg(0).as_number().is_some_and(|n| {
+                n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0
+            })))
+        }
+        NativeFn::NumberProtoToFixed => {
+            let n = unbox_number(rt, this_arg)?;
+            let digits = if arg(0).is_undefined() {
+                0usize
+            } else {
+                let d = to_integer_or_infinity(rt.to_number(arg(0))?);
+                if !(0.0..=100.0).contains(&d) {
+                    rt.throw_range_error("toFixed() digits argument must be between 0 and 100");
+                    return Err(JsThrow);
+                }
+                d as usize
+            };
+            if !n.is_finite() {
+                return Ok(rt.alloc_string(format_number(n)));
+            }
+            Ok(rt.alloc_string(format!("{n:.digits$}")))
+        }
+        NativeFn::NumberProtoToString => {
+            let n = unbox_number(rt, this_arg)?;
+            let radix = if arg(0).is_undefined() {
+                10
+            } else {
+                let r = to_integer_or_infinity(rt.to_number(arg(0))?) as i32;
+                if !(2..=36).contains(&r) {
+                    rt.throw_range_error("toString() radix must be between 2 and 36");
+                    return Err(JsThrow);
+                }
+                r as u32
+            };
+            if radix == 10 || !n.is_finite() || n.fract() != 0.0 {
+                return Ok(rt.alloc_string(format_number(n)));
+            }
+            Ok(rt.alloc_string(format_int_radix(n as i64, radix)))
+        }
+
+        // ---- Boolean ----
+        NativeFn::BooleanCtor => {
+            let b = JsValue::from_bool(rt.to_boolean(arg(0)));
+            if is_construct {
+                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.boolean_proto));
+                obj.kind = ObjectKind::BoxedPrimitive(b);
+                Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+            } else {
+                Ok(b)
+            }
+        }
+        NativeFn::BooleanProtoToString => {
+            let b = if let Some(v) = this_arg.as_bool() {
+                v
+            } else if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::BoxedPrimitive(v) = rt.heap.get_object(r).kind
+                && let Some(bv) = v.as_bool()
+            {
+                bv
+            } else {
+                rt.throw_type_error("Boolean.prototype.toString requires a Boolean");
+                return Err(JsThrow);
+            };
+            Ok(rt.alloc_string(if b { "true" } else { "false" }.to_owned()))
+        }
+
+        // ---- Math ----
+        NativeFn::MathFloor => Ok(JsValue::from_number(rt.to_number(arg(0))?.floor())),
+        NativeFn::MathCeil => Ok(JsValue::from_number(rt.to_number(arg(0))?.ceil())),
+        NativeFn::MathRound => {
+            let n = rt.to_number(arg(0))?;
+            let r = if !n.is_finite() || n == 0.0 {
+                n
+            } else if (-0.5..0.0).contains(&n) {
+                -0.0
+            } else {
+                (n + 0.5).floor()
+            };
+            Ok(JsValue::from_number(r))
+        }
+        NativeFn::MathTrunc => Ok(JsValue::from_number(rt.to_number(arg(0))?.trunc())),
+        NativeFn::MathAbs => Ok(JsValue::from_number(rt.to_number(arg(0))?.abs())),
+        NativeFn::MathSqrt => Ok(JsValue::from_number(rt.to_number(arg(0))?.sqrt())),
+        NativeFn::MathPow => rt.op_pow(arg(0), arg(1)),
+        NativeFn::MathMin => {
+            let mut acc = f64::INFINITY;
+            for &a in args {
+                let n = rt.to_number(a)?;
+                if n.is_nan() {
+                    return Ok(JsValue::from_number(f64::NAN));
+                }
+                if n < acc || (n == 0.0 && acc == 0.0 && n.is_sign_negative()) {
+                    acc = n;
+                }
+            }
+            Ok(JsValue::from_number(acc))
+        }
+        NativeFn::MathMax => {
+            let mut acc = f64::NEG_INFINITY;
+            for &a in args {
+                let n = rt.to_number(a)?;
+                if n.is_nan() {
+                    return Ok(JsValue::from_number(f64::NAN));
+                }
+                if n > acc || (n == 0.0 && acc == 0.0 && n.is_sign_positive()) {
+                    acc = n;
+                }
+            }
+            Ok(JsValue::from_number(acc))
+        }
+        NativeFn::MathSign => {
+            let n = rt.to_number(arg(0))?;
+            let res = if n.is_nan() || n == 0.0 {
+                n
+            } else if n > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            Ok(JsValue::from_number(res))
+        }
+        NativeFn::MathClz32 => {
+            let u = crate::value::to_uint32(rt.to_number(arg(0))?);
+            Ok(JsValue::from_number(f64::from(u.leading_zeros())))
+        }
+        NativeFn::MathImul => {
+            let a = to_int32(rt.to_number(arg(0))?);
+            let b = to_int32(rt.to_number(arg(1))?);
+            Ok(JsValue::from_i32(a.wrapping_mul(b)))
+        }
+        NativeFn::MathFround => Ok(JsValue::from_number(
+            f64::from(rt.to_number(arg(0))? as f32),
+        )),
+        NativeFn::MathSin => Ok(JsValue::from_number(rt.to_number(arg(0))?.sin())),
+        NativeFn::MathCos => Ok(JsValue::from_number(rt.to_number(arg(0))?.cos())),
+        NativeFn::MathTan => Ok(JsValue::from_number(rt.to_number(arg(0))?.tan())),
+        NativeFn::MathLog => Ok(JsValue::from_number(rt.to_number(arg(0))?.ln())),
+        NativeFn::MathExp => Ok(JsValue::from_number(rt.to_number(arg(0))?.exp())),
+
+        // ---- JSON ----
+        NativeFn::JsonStringify => match json::stringify(rt, arg(0))? {
+            Some(s) => Ok(rt.alloc_string(s)),
+            None => Ok(JsValue::UNDEFINED),
+        },
+        NativeFn::JsonParse => {
+            let s = rt.to_string_rust(arg(0))?;
+            json::parse(rt, &s)
+        }
+
+        // ---- Errors ----
+        NativeFn::ErrorCtor => make_error_instance(rt, rt.intrinsics.error_proto, "Error", arg(0)),
+        NativeFn::TypeErrorCtor => {
+            make_error_instance(rt, rt.intrinsics.type_error_proto, "TypeError", arg(0))
+        }
+        NativeFn::ReferenceErrorCtor => make_error_instance(
+            rt,
+            rt.intrinsics.reference_error_proto,
+            "ReferenceError",
+            arg(0),
+        ),
+        NativeFn::SyntaxErrorCtor => {
+            make_error_instance(rt, rt.intrinsics.syntax_error_proto, "SyntaxError", arg(0))
+        }
+        NativeFn::RangeErrorCtor => {
+            make_error_instance(rt, rt.intrinsics.range_error_proto, "RangeError", arg(0))
+        }
+        NativeFn::UriErrorCtor => {
+            make_error_instance(rt, rt.intrinsics.uri_error_proto, "URIError", arg(0))
+        }
+        NativeFn::EvalErrorCtor => {
+            make_error_instance(rt, rt.intrinsics.eval_error_proto, "EvalError", arg(0))
+        }
+        NativeFn::ErrorProtoToString => {
+            if !this_arg.is_object() {
+                rt.throw_type_error("Error.prototype.toString requires an object");
+                return Err(JsThrow);
+            }
+            let name_v = rt.get_property_sym(this_arg, SYM_NAME)?;
+            let name = if name_v.is_undefined() {
+                "Error".to_owned()
+            } else {
+                rt.to_string_rust(name_v)?
+            };
+            let msg_v = rt.get_property_sym(this_arg, SYM_MESSAGE)?;
+            let msg = if msg_v.is_undefined() {
+                String::new()
+            } else {
+                rt.to_string_rust(msg_v)?
+            };
+            let s = if name.is_empty() {
+                msg
+            } else if msg.is_empty() {
+                name
+            } else {
+                format!("{name}: {msg}")
+            };
+            Ok(rt.alloc_string(s))
+        }
+
+        // ---- Map & Set ----
+        NativeFn::MapCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor Map requires 'new'");
+                return Err(JsThrow);
+            }
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
+            obj.kind = ObjectKind::Map(Vec::new());
+            let r = rt.heap.alloc_object(obj);
+            if let Some(init_ref) = arg(0).as_object_ref()
+                && let ObjectKind::Array(pairs) = rt.heap.get_object(init_ref).kind.clone()
+            {
+                for pair in pairs {
+                    let k = rt.get_property_val(pair, JsValue::from_number(0.0))?;
+                    let v = rt.get_property_val(pair, JsValue::from_number(1.0))?;
+                    map_set(rt, r, k, v);
+                }
+            }
+            Ok(JsValue::from_object(r))
+        }
+        NativeFn::MapProtoGet => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Map.prototype.get requires Map");
+                return Err(JsThrow);
+            };
+            let key = arg(0);
+            let entries = match &rt.heap.get_object(r).kind {
+                ObjectKind::Map(e) => e.clone(),
+                _ => {
+                    rt.throw_type_error("Map.prototype.get requires Map");
+                    return Err(JsThrow);
+                }
+            };
+            for (k, v) in entries {
+                if rt.same_value_zero(k, key) {
+                    return Ok(v);
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::MapProtoSet => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Map.prototype.set requires Map");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Map(_)) {
+                rt.throw_type_error("Map.prototype.set requires Map");
+                return Err(JsThrow);
+            }
+            map_set(rt, r, arg(0), arg(1));
+            Ok(this_arg)
+        }
+        NativeFn::MapProtoHas => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Map.prototype.has requires Map");
+                return Err(JsThrow);
+            };
+            let key = arg(0);
+            let entries = match &rt.heap.get_object(r).kind {
+                ObjectKind::Map(e) => e.clone(),
+                _ => {
+                    rt.throw_type_error("Map.prototype.has requires Map");
+                    return Err(JsThrow);
+                }
+            };
+            Ok(JsValue::from_bool(
+                entries.iter().any(|&(k, _)| rt.same_value_zero(k, key)),
+            ))
+        }
+        NativeFn::MapProtoDelete => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Map.prototype.delete requires Map");
+                return Err(JsThrow);
+            };
+            let key = arg(0);
+            let pos = match &rt.heap.get_object(r).kind {
+                ObjectKind::Map(e) => e.iter().position(|&(k, _)| rt.same_value_zero(k, key)),
+                _ => {
+                    rt.throw_type_error("Map.prototype.delete requires Map");
+                    return Err(JsThrow);
+                }
+            };
+            if let Some(i) = pos
+                && let ObjectKind::Map(e) = &mut rt.heap.get_object_mut(r).kind
+            {
+                e.remove(i);
+                return Ok(JsValue::TRUE);
+            }
+            Ok(JsValue::FALSE)
+        }
+        NativeFn::MapProtoClear => {
+            if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::Map(e) = &mut rt.heap.get_object_mut(r).kind
+            {
+                e.clear();
+                return Ok(JsValue::UNDEFINED);
+            }
+            rt.throw_type_error("Map.prototype.clear requires Map");
+            Err(JsThrow)
+        }
+        NativeFn::MapProtoForEach => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Map.prototype.forEach requires Map");
+                return Err(JsThrow);
+            };
+            let entries = match &rt.heap.get_object(r).kind {
+                ObjectKind::Map(e) => e.clone(),
+                _ => {
+                    rt.throw_type_error("Map.prototype.forEach requires Map");
+                    return Err(JsThrow);
+                }
+            };
+            let cb = arg(0);
+            let cb_this = arg(1);
+            for (k, v) in entries {
+                rt.call_value(cb, cb_this, &[v, k, this_arg])?;
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::SetCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor Set requires 'new'");
+                return Err(JsThrow);
+            }
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
+            obj.kind = ObjectKind::Set(Vec::new());
+            let r = rt.heap.alloc_object(obj);
+            if let Some(init_ref) = arg(0).as_object_ref()
+                && let ObjectKind::Array(items) = rt.heap.get_object(init_ref).kind.clone()
+            {
+                for item in items {
+                    set_add(rt, r, item);
+                }
+            }
+            Ok(JsValue::from_object(r))
+        }
+        NativeFn::SetProtoAdd => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Set.prototype.add requires Set");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Set(_)) {
+                rt.throw_type_error("Set.prototype.add requires Set");
+                return Err(JsThrow);
+            }
+            set_add(rt, r, arg(0));
+            Ok(this_arg)
+        }
+        NativeFn::SetProtoHas => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Set.prototype.has requires Set");
+                return Err(JsThrow);
+            };
+            let val = arg(0);
+            let entries = match &rt.heap.get_object(r).kind {
+                ObjectKind::Set(e) => e.clone(),
+                _ => {
+                    rt.throw_type_error("Set.prototype.has requires Set");
+                    return Err(JsThrow);
+                }
+            };
+            Ok(JsValue::from_bool(
+                entries.iter().any(|&v| rt.same_value_zero(v, val)),
+            ))
+        }
+        NativeFn::SetProtoDelete => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Set.prototype.delete requires Set");
+                return Err(JsThrow);
+            };
+            let val = arg(0);
+            let pos = match &rt.heap.get_object(r).kind {
+                ObjectKind::Set(e) => e.iter().position(|&v| rt.same_value_zero(v, val)),
+                _ => {
+                    rt.throw_type_error("Set.prototype.delete requires Set");
+                    return Err(JsThrow);
+                }
+            };
+            if let Some(i) = pos
+                && let ObjectKind::Set(e) = &mut rt.heap.get_object_mut(r).kind
+            {
+                e.remove(i);
+                return Ok(JsValue::TRUE);
+            }
+            Ok(JsValue::FALSE)
+        }
+        NativeFn::SetProtoClear => {
+            if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::Set(e) = &mut rt.heap.get_object_mut(r).kind
+            {
+                e.clear();
+                return Ok(JsValue::UNDEFINED);
+            }
+            rt.throw_type_error("Set.prototype.clear requires Set");
+            Err(JsThrow)
+        }
+        NativeFn::SetProtoForEach => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Set.prototype.forEach requires Set");
+                return Err(JsThrow);
+            };
+            let entries = match &rt.heap.get_object(r).kind {
+                ObjectKind::Set(e) => e.clone(),
+                _ => {
+                    rt.throw_type_error("Set.prototype.forEach requires Set");
+                    return Err(JsThrow);
+                }
+            };
+            let cb = arg(0);
+            let cb_this = arg(1);
+            for v in entries {
+                rt.call_value(cb, cb_this, &[v, v, this_arg])?;
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::SymbolCtor => {
+            let desc = if arg(0).is_undefined() {
+                None
+            } else {
+                Some(rt.to_string_rust(arg(0))?)
+            };
+            let id = rt.next_symbol_id;
+            rt.next_symbol_id = rt.next_symbol_id.wrapping_add(1);
+            rt.symbol_descriptions.push(desc);
+            Ok(JsValue::from_symbol(id))
+        }
+    }
+}
+
+fn make_error_instance(
+    rt: &mut Runtime,
+    proto: GcRef,
+    name: &str,
+    msg_arg: JsValue,
+) -> JsResult<JsValue> {
+    let msg = if msg_arg.is_undefined() {
+        String::new()
+    } else {
+        rt.to_string_rust(msg_arg)?
+    };
+    Ok(rt.alloc_error(proto, name, &msg))
+}
+
+fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
+    // Normalize -0.0 to +0.0 per ECMA-262 Map key semantics.
+    if let Some(n) = key.as_number()
+        && n == 0.0
+    {
+        key = JsValue::from_number(0.0);
+    }
+    let existing = match &rt.heap.get_object(r).kind {
+        ObjectKind::Map(e) => e.iter().position(|&(k, _)| rt.same_value_zero(k, key)),
+        _ => None,
+    };
+    if let ObjectKind::Map(e) = &mut rt.heap.get_object_mut(r).kind {
+        if let Some(idx) = existing {
+            e[idx].1 = val;
+        } else {
+            e.push((key, val));
+        }
+    }
+}
+
+fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
+    if let Some(n) = val.as_number()
+        && n == 0.0
+    {
+        val = JsValue::from_number(0.0);
+    }
+    let exists = match &rt.heap.get_object(r).kind {
+        ObjectKind::Set(e) => e.iter().any(|&v| rt.same_value_zero(v, val)),
+        _ => false,
+    };
+    if !exists && let ObjectKind::Set(e) = &mut rt.heap.get_object_mut(r).kind {
+        e.push(val);
+    }
+}
+
+fn extract_array_elems(rt: &Runtime, val: JsValue) -> Vec<JsValue> {
+    if let Some(r) = val.as_object_ref()
+        && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+    {
+        return elems.clone();
+    }
+    Vec::new()
+}
+
+fn flatten_array(rt: &Runtime, items: &[JsValue], depth: usize, out: &mut Vec<JsValue>) {
+    for &item in items {
+        if depth > 0
+            && let Some(r) = item.as_object_ref()
+            && let ObjectKind::Array(inner) = &rt.heap.get_object(r).kind
+        {
+            let cloned = inner.clone();
+            flatten_array(rt, &cloned, depth - 1, out);
+            continue;
+        }
+        out.push(item);
+    }
+}
+
+fn normalize_idx(idx: isize, len: isize) -> usize {
+    if idx < 0 {
+        (len + idx).max(0) as usize
+    } else {
+        idx.min(len) as usize
+    }
+}
+
+fn unbox_number(rt: &mut Runtime, val: JsValue) -> JsResult<f64> {
+    if let Some(n) = val.as_number() {
+        return Ok(n);
+    }
+    if let Some(r) = val.as_object_ref()
+        && let ObjectKind::BoxedPrimitive(inner) = rt.heap.get_object(r).kind
+        && let Some(n) = inner.as_number()
+    {
+        return Ok(n);
+    }
+    rt.throw_type_error("Number.prototype method requires a Number");
+    Err(JsThrow)
+}
+
+fn format_int_radix(n: i64, radix: u32) -> String {
+    if n == 0 {
+        return "0".to_owned();
+    }
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = Vec::new();
+    while u > 0 {
+        buf.push(DIGITS[(u % u64::from(radix)) as usize] as char);
+        u /= u64::from(radix);
+    }
+    if neg {
+        buf.push('-');
+    }
+    buf.into_iter().rev().collect()
+}
