@@ -384,9 +384,11 @@ pub fn validate_module_with_config(
         }
     }
 
-    // Validate local global initializers against globals declared so far.
+    // Validate local global initializers against imported immutable globals only
+    // (WebAssembly Core 2.0 constant-expression rule).
+    let imported_globals = globals.clone();
     for g in &module.globals {
-        validate_const_expr(&g.init, g.ty.val_type, &globals, func_types.len())?;
+        validate_const_expr(&g.init, g.ty.val_type, &imported_globals, func_types.len())?;
         globals.push(g.ty);
     }
 
@@ -427,7 +429,7 @@ pub fn validate_module_with_config(
                     found: elem.elem_type,
                 });
             }
-            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
+            validate_const_expr(offset, ValType::I32, &imported_globals, func_types.len())?;
         }
         match &elem.items {
             ElemItems::FuncIndices(idxs) => {
@@ -444,7 +446,7 @@ pub fn validate_module_with_config(
             ElemItems::Exprs(exprs) => {
                 let target_ty = ValType::from_ref_type(elem.elem_type);
                 for expr in exprs {
-                    validate_const_expr(expr, target_ty, &globals, func_types.len())?;
+                    validate_const_expr(expr, target_ty, &imported_globals, func_types.len())?;
                 }
             }
         }
@@ -462,7 +464,7 @@ pub fn validate_module_with_config(
     for seg in &module.data {
         if let DataMode::Active { mem_idx, offset } = &seg.mode {
             check_mem_idx(memories.len(), *mem_idx)?;
-            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
+            validate_const_expr(offset, ValType::I32, &imported_globals, func_types.len())?;
         }
     }
 
@@ -1052,6 +1054,7 @@ impl<'a> FuncValidator<'a> {
                 }
                 self.pop_expect(ValType::I32)?;
                 let default_tys = self.label_types(default)?;
+                let arity = default_tys.len();
 
                 self.br_table_seen.clear();
                 for &t in targets {
@@ -1059,12 +1062,13 @@ impl<'a> FuncValidator<'a> {
                         continue;
                     }
                     let target_tys = self.label_types(t)?;
-                    if target_tys != default_tys {
+                    if target_tys.len() != arity {
                         return Err(ValidateError::TypeMismatch {
                             expected: format!("{default_tys:?}"),
                             found: format!("{target_tys:?}"),
                         });
                     }
+                    self.check_stack_top_matches(target_tys)?;
                 }
                 self.check_stack_top_matches(default_tys)?;
                 self.mark_unreachable();
@@ -1951,13 +1955,15 @@ mod tests {
         });
         validate_module(m).expect("extended const expr valid");
 
+        // Mutable imported global cannot be read in a constant expression.
         let mut m = Module::default();
-        m.globals.push(GlobalDef {
-            ty: GlobalType {
+        m.imports.push(crate::binary::Import {
+            module: "env".to_owned(),
+            name: "g".to_owned(),
+            desc: ImportDesc::Global(GlobalType {
                 val_type: ValType::I32,
                 mutable: true,
-            },
-            init: vec![Instr::I32Const(1), Instr::End],
+            }),
         });
         m.globals.push(GlobalDef {
             ty: GlobalType {
@@ -1970,6 +1976,27 @@ mod tests {
             validate_module(m),
             Err(ValidateError::InvalidConstExpr(_))
         ));
+
+        // Module-defined (non-imported) immutable global is out of scope for Core 2.0 const exprs.
+        let mut m = Module::default();
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![Instr::I32Const(1), Instr::End],
+        });
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![Instr::GlobalGet(0), Instr::End],
+        });
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::GlobalIndexOutOfBounds(0))
+        );
     }
 
     #[test]
@@ -2108,8 +2135,8 @@ mod tests {
 
     #[test]
     fn br_table_rejects_mismatched_target_types_even_when_unreachable_and_enforces_max_nesting() {
-        // Target 0 expects [f32] while default 1 expects [i32]: must fail even after `unreachable`.
-        let m = simple_module(
+        // Concrete value on unreachable stack cannot match both [f32] and [i32].
+        let m_concrete = simple_module(
             FuncType {
                 params: vec![],
                 results: vec![ValType::I32],
@@ -2118,6 +2145,8 @@ mod tests {
                 Instr::Block(BlockType::Val(ValType::I32)),
                 Instr::Block(BlockType::Val(ValType::F32)),
                 Instr::Unreachable,
+                Instr::I32Const(0),
+                Instr::I32Const(0),
                 Instr::BrTable {
                     targets: vec![0],
                     default: 1,
@@ -2130,7 +2159,57 @@ mod tests {
             ],
         );
         assert!(matches!(
-            validate_module(m),
+            validate_module(m_concrete),
+            Err(ValidateError::TypeMismatch { .. })
+        ));
+
+        // Pure polymorphic bottom (`unreachable` with no concrete operand) meets both [f32] and [f64]
+        // per WebAssembly spec `unreached-valid.wast` ("meet-bottom").
+        let m_bottom = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::F64],
+            },
+            vec![
+                Instr::Block(BlockType::Val(ValType::F64)),
+                Instr::Block(BlockType::Val(ValType::F32)),
+                Instr::Unreachable,
+                Instr::I32Const(1),
+                Instr::BrTable {
+                    targets: vec![0, 1],
+                    default: 1,
+                },
+                Instr::End,
+                Instr::Drop,
+                Instr::F64Const(0.0),
+                Instr::End,
+                Instr::End,
+            ],
+        );
+        assert!(validate_module(m_bottom).is_ok());
+
+        // Mismatched arity still fails even with pure polymorphic bottom stack.
+        let m_arity = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+            vec![
+                Instr::Block(BlockType::Val(ValType::I32)),
+                Instr::Block(BlockType::Empty),
+                Instr::Unreachable,
+                Instr::BrTable {
+                    targets: vec![0],
+                    default: 1,
+                },
+                Instr::End,
+                Instr::I32Const(0),
+                Instr::End,
+                Instr::End,
+            ],
+        );
+        assert!(matches!(
+            validate_module(m_arity),
             Err(ValidateError::TypeMismatch { .. })
         ));
 
