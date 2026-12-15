@@ -16,8 +16,16 @@ use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::ipc::{
     CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId, Rights, WakeFn,
 };
-use crate::runtime::{Imports, Instance, InstanceConfig, LinkError, Val, VmCtx};
+use crate::runtime::{
+    FUEL_BYTES_PER_UNIT, HostCaller, Imports, Instance, InstanceConfig, LinkError, Val, VmCtx,
+};
 use crate::trap::{Trap, ensure_thread_alt_stack, install_signal_handler, swap_active_trap_frame};
+
+/// Default maximum byte length of one `sho.log` message (64 KiB).
+pub const DEFAULT_MAX_LOG_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Default maximum cumulative retained `sho.log` bytes per domain (1 MiB).
+pub const DEFAULT_MAX_LOG_TOTAL_BYTES: usize = 1024 * 1024;
 
 /// Final outcome of a completed or trapped domain.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +44,10 @@ pub struct DomainSpec {
     pub extra_imports: Imports,
     pub caps: CapTable,
     pub stack_bytes: usize,
+    /// Maximum byte length accepted for a single `sho.log` call (default: 64 KiB).
+    pub max_log_message_bytes: usize,
+    /// Maximum cumulative bytes retained across all `sho.log` calls (default: 1 MiB).
+    pub max_log_total_bytes: usize,
 }
 
 impl DomainSpec {
@@ -48,6 +60,26 @@ impl DomainSpec {
             extra_imports: Imports::new(),
             caps: CapTable::new(),
             stack_bytes: DEFAULT_FIBER_STACK_BYTES,
+            max_log_message_bytes: DEFAULT_MAX_LOG_MESSAGE_BYTES,
+            max_log_total_bytes: DEFAULT_MAX_LOG_TOTAL_BYTES,
+        }
+    }
+}
+
+struct LogBuffer {
+    entries: Vec<String>,
+    total_bytes: usize,
+    max_message_bytes: usize,
+    max_total_bytes: usize,
+}
+
+impl LogBuffer {
+    fn new(max_message_bytes: usize, max_total_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+            max_message_bytes,
+            max_total_bytes,
         }
     }
 }
@@ -120,7 +152,7 @@ struct DomainExec {
     yields: u64,
     outcome: Option<Result<Vec<Val>, Trap>>,
     caps: Arc<Mutex<CapTable>>,
-    logs: Arc<Mutex<Vec<String>>>,
+    logs: Arc<Mutex<LogBuffer>>,
     _cancelled: Arc<AtomicBool>,
 }
 
@@ -341,7 +373,10 @@ impl Kernel {
         let home_worker = (id.0 as usize) % self.shared.workers.len();
 
         let caps = Arc::new(Mutex::new(spec.caps));
-        let logs = Arc::new(Mutex::new(Vec::new()));
+        let logs = Arc::new(Mutex::new(LogBuffer::new(
+            spec.max_log_message_bytes,
+            spec.max_log_total_bytes,
+        )));
 
         let mut imports = spec.extra_imports;
         register_kernel_abi(&mut imports, Arc::clone(&caps), Arc::clone(&logs));
@@ -448,7 +483,7 @@ fn finish_domain(
 ) {
     // Teardown: close all owned IPC endpoints so peers unblock immediately.
     exec.caps.lock().unwrap().close_all();
-    let logs = std::mem::take(&mut *exec.logs.lock().unwrap());
+    let logs = std::mem::take(&mut exec.logs.lock().unwrap().entries);
     let outcome = DomainOutcome {
         result,
         logs,
@@ -555,13 +590,40 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
     }
 }
 
+fn validate_guest_recv_buf(
+    caller: &HostCaller<'_>,
+    buf_ptr: u32,
+    buf_cap: u32,
+    out_len_ptr: u32,
+) -> bool {
+    let Some(mem) = caller.memory(0) else {
+        return false;
+    };
+    let Some(buf_end) = (buf_ptr as usize).checked_add(buf_cap as usize) else {
+        return false;
+    };
+    if buf_end > mem.len() {
+        return false;
+    }
+    if out_len_ptr != 0 {
+        let Some(len_end) = (out_len_ptr as usize).checked_add(4) else {
+            return false;
+        };
+        if len_end > mem.len() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Registers the default-deny `"sho"` kernel capability ABI imports.
 fn register_kernel_abi(
     imports: &mut Imports,
     caps: Arc<Mutex<CapTable>>,
-    logs: Arc<Mutex<Vec<String>>>,
+    logs: Arc<Mutex<LogBuffer>>,
 ) {
-    // sho.log(ptr: i32, len: i32) -> i32  (0 ok, -1 denied, -3 bad memory)
+    // sho.log(ptr: i32, len: i32) -> i32
+    // Returns 0 ok, -1 denied, -3 bad memory/UTF-8, -4 log limit exceeded
     {
         let caps = Arc::clone(&caps);
         let logs = Arc::clone(&logs);
@@ -576,13 +638,49 @@ fn register_kernel_abi(
                 }
                 let ptr = args[0].as_i32().unwrap() as u32;
                 let len = args[1].as_i32().unwrap() as u32;
-                match caller.read_str(ptr, len) {
-                    Ok(msg) => {
-                        logs.lock().unwrap().push(msg.to_owned());
-                        Ok(vec![Val::I32(0)])
+                let byte_len = len as usize;
+                {
+                    let buf = logs.lock().unwrap();
+                    if byte_len > buf.max_message_bytes
+                        || buf
+                            .total_bytes
+                            .checked_add(byte_len)
+                            .is_none_or(|t| t > buf.max_total_bytes)
+                    {
+                        return Ok(vec![Val::I32(-4)]);
                     }
-                    Err(_) => Ok(vec![Val::I32(-3)]),
                 }
+                // Validate guest slice bounds before charging fuel.
+                {
+                    let Some(mem) = caller.memory(0) else {
+                        return Ok(vec![Val::I32(-3)]);
+                    };
+                    let Some(end) = (ptr as usize).checked_add(byte_len) else {
+                        return Ok(vec![Val::I32(-3)]);
+                    };
+                    if end > mem.len() {
+                        return Ok(vec![Val::I32(-3)]);
+                    }
+                }
+                let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                if caller.consume_fuel(fuel_units).is_err() {
+                    return Ok(vec![Val::I32(-4)]);
+                }
+                let owned = match caller.read_str(ptr, len) {
+                    Ok(msg) => msg.to_owned(),
+                    Err(_) => return Ok(vec![Val::I32(-3)]),
+                };
+                let mut buf = logs.lock().unwrap();
+                if buf
+                    .total_bytes
+                    .checked_add(owned.len())
+                    .is_none_or(|t| t > buf.max_total_bytes)
+                {
+                    return Ok(vec![Val::I32(-4)]);
+                }
+                buf.total_bytes += owned.len();
+                buf.entries.push(owned);
+                Ok(vec![Val::I32(0)])
             },
         );
     }
@@ -600,12 +698,44 @@ fn register_kernel_abi(
                 let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
                 let ptr = args[1].as_i32().unwrap() as u32;
                 let len = args[2].as_i32().unwrap() as u32;
+                let byte_len = len as usize;
+
+                // Check capability permission and channel size limit BEFORE copying guest memory.
+                let initial_transport = {
+                    let table = caps.lock().unwrap();
+                    match table.get(handle, Rights::SEND) {
+                        Ok(ep) => ep.transport().clone(),
+                        Err(_) => return Ok(vec![Val::I32(-1)]),
+                    }
+                };
+                let ChannelTransport::InProcess(initial_ch) = initial_transport;
+                if byte_len > initial_ch.max_bytes() {
+                    return Ok(vec![Val::I32(-3)]);
+                }
+
+                // Validate guest memory range before charging fuel or allocating.
+                {
+                    let Some(mem) = caller.memory(0) else {
+                        return Ok(vec![Val::I32(-3)]);
+                    };
+                    let Some(end) = (ptr as usize).checked_add(byte_len) else {
+                        return Ok(vec![Val::I32(-3)]);
+                    };
+                    if end > mem.len() {
+                        return Ok(vec![Val::I32(-3)]);
+                    }
+                }
+                let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                if caller.consume_fuel(fuel_units).is_err() {
+                    return Ok(vec![Val::I32(-2)]);
+                }
+
                 let mut payload = {
                     let Some(mem) = caller.memory(0) else {
                         return Ok(vec![Val::I32(-3)]);
                     };
                     let start = ptr as usize;
-                    let Some(end) = start.checked_add(len as usize) else {
+                    let Some(end) = start.checked_add(byte_len) else {
                         return Ok(vec![Val::I32(-3)]);
                     };
                     let Some(slice) = mem.get(start..end) else {
@@ -663,7 +793,12 @@ fn register_kernel_abi(
                             cancel_block_state();
                             return Ok(vec![Val::I32(-2)]);
                         }
-                        Err((ChannelError::MessageTooLarge | ChannelError::Empty, _)) => {
+                        Err((
+                            ChannelError::MessageTooLarge
+                            | ChannelError::Empty
+                            | ChannelError::BufferTooSmall(_),
+                            _,
+                        )) => {
                             cancel_block_state();
                             return Ok(vec![Val::I32(-3)]);
                         }
@@ -673,19 +808,31 @@ fn register_kernel_abi(
         );
     }
 
-    // sho.ipc_recv(handle: i32, buf_ptr: i32, buf_cap: i32) -> i32
-    // Returns >=0 bytes read, -1 invalid/denied cap, -2 closed, -3 buffer too small/OOB
+    // sho.ipc_recv(handle: i32, buf_ptr: i32, buf_cap: i32, out_len_ptr: i32) -> i32
+    // Zircon-style atomic receive:
+    //   >= 0 : exact bytes written to `buf_ptr` (and written to `*out_len_ptr` if non-zero)
+    //   -1   : invalid or denied capability handle
+    //   -2   : channel closed (EOF)
+    //   -3   : invalid guest memory range (`buf_ptr..buf_ptr+buf_cap` or `out_len_ptr`)
+    //   -5   : buffer too small; message stays queued and exact required `u32` length
+    //          is written to `*out_len_ptr` (if non-zero)
     {
         let caps = Arc::clone(&caps);
         imports.add_func(
             "sho",
             "ipc_recv",
-            vec![ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
             move |caller, args| {
                 let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
                 let buf_ptr = args[1].as_i32().unwrap() as u32;
                 let buf_cap = args[2].as_i32().unwrap() as u32;
+                let out_len_ptr = args[3].as_i32().unwrap() as u32;
+
+                // Validate guest buffer and out_len_ptr bounds BEFORE touching channel queue.
+                if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
+                    return Ok(vec![Val::I32(-3)]);
+                }
 
                 loop {
                     if caller.is_cancelled() {
@@ -708,16 +855,35 @@ fn register_kernel_abi(
                         BlockPrep::NoActiveFiber => (None, None),
                     };
                     let ChannelTransport::InProcess(ch) = transport;
-                    match ch.try_recv(waiter) {
+                    match ch.try_recv_bounded(buf_cap as usize, waiter) {
                         Ok(msg) => {
                             cancel_block_state();
-                            if msg.len() > buf_cap as usize {
-                                return Ok(vec![Val::I32(-3)]);
+                            let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                            if caller.consume_fuel(fuel_units).is_err() {
+                                return Ok(vec![Val::I32(-2)]);
                             }
                             if caller.write_bytes(buf_ptr, &msg).is_err() {
                                 return Ok(vec![Val::I32(-3)]);
                             }
+                            if out_len_ptr != 0
+                                && caller
+                                    .write_bytes(out_len_ptr, &(msg.len() as u32).to_le_bytes())
+                                    .is_err()
+                            {
+                                return Ok(vec![Val::I32(-3)]);
+                            }
                             return Ok(vec![Val::I32(msg.len() as i32)]);
+                        }
+                        Err(ChannelError::BufferTooSmall(needed)) => {
+                            cancel_block_state();
+                            if out_len_ptr != 0
+                                && caller
+                                    .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
+                                    .is_err()
+                            {
+                                return Ok(vec![Val::I32(-3)]);
+                            }
+                            return Ok(vec![Val::I32(-5)]);
                         }
                         Err(ChannelError::Empty) => {
                             let Some(id) = dom_id else {
@@ -751,18 +917,24 @@ fn register_kernel_abi(
         );
     }
 
-    // sho.ipc_try_recv(handle: i32, buf_ptr: i32, buf_cap: i32) -> i32
-    // Returns >=0 bytes read, -1 invalid/denied, -2 closed, -3 bad buf, -4 empty
+    // sho.ipc_try_recv(handle: i32, buf_ptr: i32, buf_cap: i32, out_len_ptr: i32) -> i32
+    // Returns >=0 bytes read, -1 invalid/denied, -2 closed, -3 bad buf, -4 empty, -5 buffer too small
     {
         imports.add_func(
             "sho",
             "ipc_try_recv",
-            vec![ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
             move |caller, args| {
                 let handle = CapHandle::from_raw(args[0].as_i32().unwrap() as u32);
                 let buf_ptr = args[1].as_i32().unwrap() as u32;
                 let buf_cap = args[2].as_i32().unwrap() as u32;
+                let out_len_ptr = args[3].as_i32().unwrap() as u32;
+
+                if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
+                    return Ok(vec![Val::I32(-3)]);
+                }
+
                 let transport = {
                     let table = caps.lock().unwrap();
                     match table.get(handle, Rights::RECV) {
@@ -771,15 +943,33 @@ fn register_kernel_abi(
                     }
                 };
                 let ChannelTransport::InProcess(ch) = transport;
-                match ch.try_recv(None) {
+                match ch.try_recv_bounded(buf_cap as usize, None) {
                     Ok(msg) => {
-                        if msg.len() > buf_cap as usize {
-                            return Ok(vec![Val::I32(-3)]);
+                        let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                        if caller.consume_fuel(fuel_units).is_err() {
+                            return Ok(vec![Val::I32(-2)]);
                         }
                         if caller.write_bytes(buf_ptr, &msg).is_err() {
                             return Ok(vec![Val::I32(-3)]);
                         }
+                        if out_len_ptr != 0
+                            && caller
+                                .write_bytes(out_len_ptr, &(msg.len() as u32).to_le_bytes())
+                                .is_err()
+                        {
+                            return Ok(vec![Val::I32(-3)]);
+                        }
                         Ok(vec![Val::I32(msg.len() as i32)])
+                    }
+                    Err(ChannelError::BufferTooSmall(needed)) => {
+                        if out_len_ptr != 0
+                            && caller
+                                .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
+                                .is_err()
+                        {
+                            return Ok(vec![Val::I32(-3)]);
+                        }
+                        Ok(vec![Val::I32(-5)])
                     }
                     Err(ChannelError::Empty) => Ok(vec![Val::I32(-4)]),
                     Err(ChannelError::Closed) => Ok(vec![Val::I32(-2)]),
@@ -960,10 +1150,10 @@ mod tests {
             ],
         });
 
-        // Receiver module: calls sho.ipc_recv(handle, 0, 16), then loads and returns i32 at mem[0].
+        // Receiver module: calls sho.ipc_recv(handle, 0, 16, 0), then loads and returns i32 at mem[0].
         let mut recv_mod = Module::default();
         recv_mod.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32, ValType::I32],
+            params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             results: vec![ValType::I32],
         });
         recv_mod.types.push(FuncType {
@@ -993,6 +1183,7 @@ mod tests {
                 Instr::LocalGet(0),
                 Instr::I32Const(0),
                 Instr::I32Const(16),
+                Instr::I32Const(0),
                 Instr::Call(0),
                 Instr::Drop,
                 Instr::I32Const(0),
@@ -1220,7 +1411,7 @@ mod tests {
 
         let mut start_ipc = Module::default();
         start_ipc.types.push(FuncType {
-            params: vec![ValType::I32, ValType::I32, ValType::I32],
+            params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             results: vec![ValType::I32],
         }); // 0: ipc_recv
         start_ipc.types.push(FuncType {
@@ -1256,6 +1447,7 @@ mod tests {
                     Instr::I32Const(h_rx.raw() as i32),
                     Instr::I32Const(0),
                     Instr::I32Const(16),
+                    Instr::I32Const(0),
                     Instr::Call(0),
                     Instr::Drop,
                     Instr::End,
@@ -1386,7 +1578,7 @@ mod tests {
             let h_rx = recv_caps.insert(dom_rx).unwrap();
             let mut recv_mod = Module::default();
             recv_mod.types.push(FuncType {
-                params: vec![ValType::I32, ValType::I32, ValType::I32],
+                params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
                 results: vec![ValType::I32],
             });
             recv_mod.types.push(FuncType {
@@ -1416,6 +1608,7 @@ mod tests {
                     Instr::I32Const(h_rx.raw() as i32),
                     Instr::I32Const(0),
                     Instr::I32Const(16),
+                    Instr::I32Const(0),
                     Instr::Call(0),
                     Instr::End,
                 ],
@@ -1461,5 +1654,287 @@ mod tests {
             // Parked domain's receiver endpoint must have been dropped/closed (no Arc cycle!).
             assert_eq!(host_tx.send_host(b"x".to_vec()), Err(ChannelError::Closed));
         }
+    }
+
+    #[test]
+    fn zircon_ipc_recv_short_buffer_preserves_message_and_reports_exact_len() {
+        let kernel = Kernel::new(1);
+        let (tx, rx) = kernel.create_channel(4, 64);
+        tx.send_host(b"hello_sho!".to_vec()).unwrap(); // 10 bytes
+        drop(tx);
+
+        // Module:
+        // 1. Calls ipc_recv(h, 0x20000, 16, 64) (OOB buf) -> -3 (message preserved)
+        // 2. Calls ipc_try_recv(h, 0, 4, 64) (short buf) -> -5 and mem[64..68] == 10
+        // 3. Calls ipc_recv(h, 0, 4, 68) (short buf) -> -5 and mem[68..72] == 10
+        // 4. Calls ipc_recv(h, 0, 16, 72) (fits) -> 10 and mem[72..76] == 10
+        // Returns (rc1, rc2, needed2, rc3, needed3, rc4, first4_bytes) packed check.
+        let mut caps = CapTable::new();
+        let h_rx = caps.insert(rx).unwrap();
+
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        }); // 0: ipc_recv / ipc_try_recv
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+                ValType::I32,
+            ],
+        }); // 1: test
+        m.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "ipc_recv".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        m.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "ipc_try_recv".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        m.functions.push(1);
+        m.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 2,
+        });
+        let load32 = |off: u64| {
+            Instr::I32Load(MemArg {
+                align: 2,
+                offset: off,
+                mem_idx: 0,
+            })
+        };
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                // rc1: OOB buffer -> -3
+                Instr::I32Const(h_rx.raw() as i32),
+                Instr::I32Const(0x20000),
+                Instr::I32Const(16),
+                Instr::I32Const(64),
+                Instr::Call(0),
+                // rc2: ipc_try_recv short -> -5, mem[64] = 10
+                Instr::I32Const(h_rx.raw() as i32),
+                Instr::I32Const(0),
+                Instr::I32Const(4),
+                Instr::I32Const(64),
+                Instr::Call(1),
+                // needed2 = mem[64]
+                Instr::I32Const(0),
+                load32(64),
+                // rc3: ipc_recv short -> -5, mem[68] = 10
+                Instr::I32Const(h_rx.raw() as i32),
+                Instr::I32Const(0),
+                Instr::I32Const(4),
+                Instr::I32Const(68),
+                Instr::Call(0),
+                // rc4: ipc_recv full -> 10, mem[72] = 10
+                Instr::I32Const(h_rx.raw() as i32),
+                Instr::I32Const(0),
+                Instr::I32Const(16),
+                Instr::I32Const(72),
+                Instr::Call(0),
+                // first4 = mem[0] ("hell")
+                Instr::I32Const(0),
+                load32(0),
+                Instr::End,
+            ],
+        });
+
+        let mut spec = DomainSpec::new(compile(m), "run");
+        spec.caps = caps;
+        let out = kernel.spawn(spec).unwrap().join();
+        assert_eq!(
+            out.result,
+            Ok(vec![
+                Val::I32(-3),
+                Val::I32(-5),
+                Val::I32(10),
+                Val::I32(-5),
+                Val::I32(10),
+                Val::I32(u32::from_le_bytes(*b"hell") as i32),
+            ])
+        );
+    }
+
+    #[test]
+    fn log_limits_fuel_metering_and_ipc_send_admission_before_copy() {
+        let kernel = Kernel::new(1);
+
+        // 1. `sho.log` enforces per-message and per-domain total byte caps (returning -4)
+        //    and charges proportional fuel.
+        let mut log_mod = Module::default();
+        log_mod.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        });
+        log_mod.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+        });
+        log_mod.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "log".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        log_mod.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        log_mod.functions.push(1);
+        log_mod.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        log_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                // Fill mem[0..100] with 'a'
+                Instr::I32Const(0),
+                Instr::I32Const(b'a' as i32),
+                Instr::I32Const(100),
+                Instr::MemoryFill(0),
+                // 1) 40 bytes (> max_message 32) -> -4
+                Instr::I32Const(0),
+                Instr::I32Const(40),
+                Instr::Call(0),
+                // 2) 30 bytes (ok, total=30) -> 0
+                Instr::I32Const(0),
+                Instr::I32Const(30),
+                Instr::Call(0),
+                // 3) 30 bytes (ok, total=60) -> 0
+                Instr::I32Const(0),
+                Instr::I32Const(30),
+                Instr::Call(0),
+                // 4) 10 bytes (total 70 > max_total 64) -> -4
+                Instr::I32Const(0),
+                Instr::I32Const(10),
+                Instr::Call(0),
+                Instr::End,
+            ],
+        });
+        let log_compiled = compile(log_mod);
+
+        let mut spec = DomainSpec::new(Arc::clone(&log_compiled), "run");
+        spec.caps.set_allow_log(true);
+        spec.max_log_message_bytes = 32;
+        spec.max_log_total_bytes = 64;
+        let out = kernel.spawn(spec).unwrap().join();
+        assert_eq!(
+            out.result,
+            Ok(vec![Val::I32(-4), Val::I32(0), Val::I32(0), Val::I32(-4)])
+        );
+        assert_eq!(out.logs.len(), 2);
+        assert_eq!(out.logs[0].len(), 30);
+
+        // Large log call with tiny fuel budget traps OutOfFuel!
+        let mut fuel_log = Module::default();
+        fuel_log.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        });
+        fuel_log.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        fuel_log.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "log".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        fuel_log.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        fuel_log.functions.push(1);
+        fuel_log.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        fuel_log.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::I32Const(4096), // 64 fuel units > budget 10
+                Instr::Call(0),
+                Instr::End,
+            ],
+        });
+        let mut fspec = DomainSpec::new(compile(fuel_log), "run");
+        fspec.caps.set_allow_log(true);
+        fspec.config.fuel_budget = 10;
+        let fout = kernel.spawn(fspec).unwrap().join();
+        assert_eq!(fout.result, Err(Trap::OutOfFuel));
+        assert!(fout.logs.is_empty());
+
+        // 2. `sho.ipc_send` checks capability rights and channel `max_bytes` BEFORE copying/OOB.
+        let (tx, _rx) = kernel.create_channel(2, 16);
+        let mut scaps = CapTable::new();
+        let h_tx = scaps.insert(tx).unwrap();
+        let mut send_mod = Module::default();
+        send_mod.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        });
+        send_mod.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32, ValType::I32],
+        });
+        send_mod.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "ipc_send".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        send_mod.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        send_mod.functions.push(1);
+        send_mod.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        send_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                // Invalid handle with huge 64 MiB OOB length -> -1 (permission checked BEFORE memory/copy!)
+                Instr::I32Const(9999),
+                Instr::I32Const(0),
+                Instr::I32Const(64 * 1024 * 1024),
+                Instr::Call(0),
+                // Valid handle with length 32 > channel max_bytes 16 -> -3
+                Instr::I32Const(h_tx.raw() as i32),
+                Instr::I32Const(0),
+                Instr::I32Const(32),
+                Instr::Call(0),
+                Instr::End,
+            ],
+        });
+        let mut sspec = DomainSpec::new(compile(send_mod), "run");
+        sspec.caps = scaps;
+        let sout = kernel.spawn(sspec).unwrap().join();
+        assert_eq!(sout.result, Ok(vec![Val::I32(-1), Val::I32(-3)]));
     }
 }

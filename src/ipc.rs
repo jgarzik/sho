@@ -94,6 +94,9 @@ pub enum ChannelError {
     Full,
     Closed,
     MessageTooLarge,
+    /// Queued message length exceeds the caller's receive buffer capacity.
+    /// Carries the exact required byte length; the message remains queued.
+    BufferTooSmall(usize),
 }
 
 /// Callback invoked by a channel to wake a parked domain onto the SMP scheduler.
@@ -129,6 +132,11 @@ impl InProcessChannel {
                 waiting_receivers: VecDeque::new(),
             }),
         })
+    }
+
+    /// Maximum total buffered bytes (and maximum single-message size) for this channel.
+    pub fn max_bytes(&self) -> usize {
+        self.inner.lock().unwrap().max_bytes
     }
 
     /// Attempts to enqueue `msg` without blocking.
@@ -171,12 +179,30 @@ impl InProcessChannel {
     /// If the queue is empty and `waiter` is `Some`, registers the waiter under
     /// the channel lock so no wakeup can be lost before the caller parks.
     pub fn try_recv(&self, waiter: Option<(DomainId, WakeFn)>) -> Result<Vec<u8>, ChannelError> {
+        self.try_recv_bounded(usize::MAX, waiter)
+    }
+
+    /// Attempts to dequeue one message whose byte length fits in `max_len`.
+    ///
+    /// If the head message exceeds `max_len`, leaves it untouched at the front
+    /// of the queue and returns `Err(ChannelError::BufferTooSmall(actual_len))`
+    /// without waking senders or registering `waiter`.
+    pub fn try_recv_bounded(
+        &self,
+        max_len: usize,
+        waiter: Option<(DomainId, WakeFn)>,
+    ) -> Result<Vec<u8>, ChannelError> {
         let (msg, wake_target) = {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(msg) = inner.queue.pop_front() {
-                inner.queued_bytes -= msg.len();
-                let w = inner.waiting_senders.pop_front();
-                (Ok(msg), w)
+            if let Some(front) = inner.queue.front() {
+                if front.len() > max_len {
+                    (Err(ChannelError::BufferTooSmall(front.len())), None)
+                } else {
+                    let msg = inner.queue.pop_front().expect("checked front");
+                    inner.queued_bytes -= msg.len();
+                    let w = inner.waiting_senders.pop_front();
+                    (Ok(msg), w)
+                }
             } else if inner.open_senders == 0 {
                 (Err(ChannelError::Closed), None)
             } else {
@@ -320,6 +346,7 @@ impl Drop for ChannelEndpoint {
 
 struct CapSlot {
     generation: u16,
+    retired: bool,
     rights: Rights,
     endpoint: Option<ChannelEndpoint>,
 }
@@ -350,7 +377,7 @@ impl CapTable {
     pub fn insert(&mut self, endpoint: ChannelEndpoint) -> Result<CapHandle, CapError> {
         let rights = endpoint.rights();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.endpoint.is_none() {
+            if slot.endpoint.is_none() && !slot.retired {
                 slot.rights = rights;
                 slot.endpoint = Some(endpoint);
                 return Ok(CapHandle::from_parts(idx as u16, slot.generation));
@@ -363,19 +390,24 @@ impl CapTable {
         let generation = 1u16;
         self.slots.push(CapSlot {
             generation,
+            retired: false,
             rights,
             endpoint: Some(endpoint),
         });
         Ok(CapHandle::from_parts(idx, generation))
     }
 
-    /// Validates `handle` against slot bounds, generation counter, and `required` rights.
+    /// Validates `handle` against raw bit layout, slot bounds, generation, and `required` rights.
     pub fn get(&self, handle: CapHandle, required: Rights) -> Result<&ChannelEndpoint, CapError> {
+        // Reject handles with bit 31 set or generation 0 so raw handles cannot alias.
+        if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
+            return Err(CapError::InvalidHandle);
+        }
         let slot = self
             .slots
             .get(handle.slot())
             .ok_or(CapError::InvalidHandle)?;
-        if slot.generation != handle.generation() || slot.endpoint.is_none() {
+        if slot.retired || slot.generation != handle.generation() || slot.endpoint.is_none() {
             return Err(CapError::StaleHandle);
         }
         if !slot.rights.contains(required) {
@@ -384,23 +416,26 @@ impl CapTable {
         Ok(slot.endpoint.as_ref().expect("checked present"))
     }
 
-    /// Revokes `handle`, closing its endpoint and advancing the slot generation.
+    /// Revokes `handle`, closing its endpoint and advancing the slot generation
+    /// (retiring the slot permanently when its 15-bit generation is exhausted).
     pub fn revoke(&mut self, handle: CapHandle) -> Result<(), CapError> {
+        if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
+            return Err(CapError::InvalidHandle);
+        }
         let slot = self
             .slots
             .get_mut(handle.slot())
             .ok_or(CapError::InvalidHandle)?;
-        if slot.generation != handle.generation() || slot.endpoint.is_none() {
+        if slot.retired || slot.generation != handle.generation() || slot.endpoint.is_none() {
             return Err(CapError::StaleHandle);
         }
         slot.endpoint = None;
         slot.rights = Rights::NONE;
-        // Advance generation in 1..=32767 so stale handles never alias.
-        slot.generation = if slot.generation >= 0x7fff {
-            1
+        if slot.generation >= 0x7fff {
+            slot.retired = true;
         } else {
-            slot.generation + 1
-        };
+            slot.generation += 1;
+        }
         Ok(())
     }
 
@@ -411,11 +446,11 @@ impl CapTable {
                 ep.close();
             }
             slot.rights = Rights::NONE;
-            slot.generation = if slot.generation >= 0x7fff {
-                1
+            if slot.generation >= 0x7fff {
+                slot.retired = true;
             } else {
-                slot.generation + 1
-            };
+                slot.generation += 1;
+            }
         }
     }
 }
@@ -472,5 +507,58 @@ mod tests {
         tx.close();
         assert_eq!(rx.recv_host().unwrap(), b"world");
         assert_eq!(rx.recv_host(), Err(ChannelError::Closed));
+    }
+
+    #[test]
+    fn cap_table_rejects_bit31_and_retires_exhausted_generation_without_aliasing() {
+        let mut table = CapTable::new();
+        let (tx0, _rx0) = ChannelEndpoint::pair(1, 16);
+        let original = table.insert(tx0).unwrap();
+
+        // Bit 31 set on a valid handle must be rejected as InvalidHandle.
+        let forged_bit31 = CapHandle::from_raw(original.raw() | 0x8000_0000);
+        assert_eq!(
+            table.get(forged_bit31, Rights::SEND).err(),
+            Some(CapError::InvalidHandle)
+        );
+        assert_eq!(table.revoke(forged_bit31), Err(CapError::InvalidHandle));
+        // Generation 0 must also be rejected.
+        assert_eq!(
+            table.get(CapHandle::from_raw(0), Rights::SEND).err(),
+            Some(CapError::InvalidHandle)
+        );
+
+        // Exhaust all 32,767 generations on slot 0.
+        table.revoke(original).unwrap();
+        for _ in 2..=0x7fffu16 {
+            let (tx, _rx) = ChannelEndpoint::pair(1, 16);
+            let h = table.insert(tx).unwrap();
+            assert_eq!(h.slot(), 0);
+            table.revoke(h).unwrap();
+        }
+        // Slot 0 is now permanently retired; next insert must allocate slot 1,
+        // and the original handle must NEVER alias again.
+        let (tx_after, _rx_after) = ChannelEndpoint::pair(1, 16);
+        let next = table.insert(tx_after).unwrap();
+        assert_eq!(next.slot(), 1);
+        assert_eq!(
+            table.get(original, Rights::SEND).err(),
+            Some(CapError::StaleHandle)
+        );
+    }
+
+    #[test]
+    fn try_recv_bounded_preserves_message_on_short_buffer() {
+        let (mut tx, rx) = ChannelEndpoint::pair(2, 64);
+        tx.send_host(b"0123456789".to_vec()).unwrap();
+        tx.close();
+        let ChannelTransport::InProcess(ch) = rx.transport();
+        assert_eq!(
+            ch.try_recv_bounded(4, None),
+            Err(ChannelError::BufferTooSmall(10))
+        );
+        // Message must remain queued even though sender already closed.
+        assert_eq!(ch.try_recv_bounded(10, None).unwrap(), b"0123456789");
+        assert_eq!(ch.try_recv_bounded(10, None), Err(ChannelError::Closed));
     }
 }

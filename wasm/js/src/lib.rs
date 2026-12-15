@@ -11,7 +11,7 @@ use std::rc::Rc;
 unsafe extern "C" {
     fn log(ptr: i32, len: i32) -> i32;
     fn ipc_send(handle: i32, ptr: i32, len: i32) -> i32;
-    fn ipc_recv(handle: i32, buf_ptr: i32, buf_cap: i32) -> i32;
+    fn ipc_recv(handle: i32, buf_ptr: i32, buf_cap: i32, out_len_ptr: i32) -> i32;
 }
 
 fn host_log(msg: &str) {
@@ -24,8 +24,33 @@ fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
     unsafe { ipc_send(handle, data.as_ptr() as i32, data.len() as i32) }
 }
 
-fn host_ipc_recv(handle: i32, buf: &mut [u8]) -> i32 {
-    unsafe { ipc_recv(handle, buf.as_mut_ptr() as i32, buf.len() as i32) }
+/// Receives one complete IPC message into `buf`, transparently growing `buf`
+/// on `BUFFER_TOO_SMALL` (`-5`) using the exact required length reported by the kernel.
+fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
+    const MAX_RECV_GROW_BYTES: usize = 16 * 1024 * 1024;
+    if buf.is_empty() {
+        buf.resize(4096, 0);
+    }
+    loop {
+        let mut actual_len: u32 = 0;
+        let rc = unsafe {
+            ipc_recv(
+                handle,
+                buf.as_mut_ptr() as i32,
+                buf.len() as i32,
+                (&raw mut actual_len) as i32,
+            )
+        };
+        if rc == -5 {
+            let needed = actual_len as usize;
+            if needed == 0 || needed > MAX_RECV_GROW_BYTES || needed <= buf.len() {
+                return -5;
+            }
+            buf.resize(needed, 0);
+            continue;
+        }
+        return rc;
+    }
 }
 
 /// Long-lived IPC evaluator entry point for a sandboxed JS domain.
@@ -37,7 +62,7 @@ fn host_ipc_recv(handle: i32, buf: &mut [u8]) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn eval_ipc(in_port: i32, out_port: i32) -> i32 {
     let mut interp = Interpreter::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 4096];
 
     loop {
         let n = host_ipc_recv(in_port, &mut buf);
@@ -1926,7 +1951,7 @@ fn call_native(name: &str, args: &[JsVal]) -> Result<JsVal, String> {
         }
         "ipc.recv" => {
             let handle = args.first().map_or(0.0, JsVal::to_number) as i32;
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; 4096];
             let n = host_ipc_recv(handle, &mut buf);
             if n < 0 {
                 return Ok(JsVal::Null);

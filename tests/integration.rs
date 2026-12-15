@@ -508,3 +508,15 @@ fn js_error_paths_and_invalid_ipc_handles() {
     );
     assert_eq!(replies[7], "[-1,null]");
 }
+
+#[test]
+fn js_domain_handles_messages_larger_than_initial_recv_buffer_via_zircon_resize() {
+    let kernel = Kernel::new(1);
+    // Construct a >10 KiB script (exceeds js.wasm's initial 4 KiB recv buffer)
+    // to exercise Zircon-style `-5` + `actual_len` auto-resize end to end.
+    let pad = " ".repeat(10 * 1024);
+    let big_script = format!("let x = 21;{pad}x * 2");
+    let (outcome, replies) = eval_js_scripts(&kernel, &[&big_script], false, u64::MAX);
+    assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
+    assert_eq!(replies, vec!["42"]);
+}
