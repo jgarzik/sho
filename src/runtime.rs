@@ -1275,12 +1275,15 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
 pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
-            let inst = VmCtx::instance_mut(ctx);
+            // Reborrow `VmCtx` directly from `ctx` (never via `inst.ctx`) so
+            // `ctx`'s pointer provenance stays valid for `trap_now(ctx, code)`.
+            let ctx_ref = VmCtx::as_mut(ctx);
+            let inst = &mut *ctx_ref.instance;
             let total_funcs = inst.compiled.func_ptrs().len();
             inst.pending_trap = None;
 
             // Disjoint borrows: `entry` borrows `inst.host_funcs` immutably while
-            // `HostCaller` borrows only `memories`, `ctx`, and `pending_trap` mutably.
+            // `HostCaller` borrows only `memories`, `ctx_ref`, and `pending_trap` mutably.
             let entry = &inst.host_funcs[import_idx as usize];
             let num_params = entry.params.len();
             let num_results = entry.results.len();
@@ -1318,7 +1321,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
             let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut caller = HostCaller {
                     memories: &mut inst.memories,
-                    ctx: &mut inst.ctx,
+                    ctx: ctx_ref,
                     pending_trap: &mut inst.pending_trap,
                 };
                 (entry.callback)(&mut caller, args, rets)
