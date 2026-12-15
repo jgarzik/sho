@@ -97,13 +97,23 @@ commits additional pages in place via `mprotect`, so the base pointer never
 moves.
 
 Out-of-bounds memory accesses and fiber stack-guard hits raise `SIGSEGV`. A
-process-wide `sigaction` handler inspects the faulting `rip` and thread-local
-`TrapContext`:
+process-wide `sigaction` handler inspects the faulting `rip`, fault address,
+and thread-local `TrapFrame`:
 
-- Faults originating outside registered JIT code arenas or active fiber
-  stack guards chain to the default handler (never masking host bugs).
-- Valid guest faults record the `Trap` kind and redirect `ucontext` directly
-  to the active fiber's recovery trampoline, unwinding cleanly to Rust.
+- Every compiled function prologue checks `rsp` against `VmCtx.stack_limit`
+  (the `PROT_NONE` stack guard end plus 64 KiB of native host headroom) before
+  adjusting `rsp`, trapping `CallStackExhausted` in JIT code so Rust helpers
+  and host imports never overflow into the guard slab and giant frames cannot
+  skip past the guard. Direct `Instance::call` invocations also run on an
+  owned `FiberStack`.
+- `SIGSEGV` recovery applies strictly when `rip` is inside the active JIT
+  `CodeArena` and `si_addr` lies inside either one of the instance's
+  registered linear-memory slabs or its fiber stack guard. Unrelated faults
+  chain to the previously installed `sigaction` (never masking host or
+  compiler bugs).
+- Valid guest faults capture live `r13` fuel, record the `Trap` kind, and
+  redirect `ucontext` directly to the recovery trampoline, unwinding cleanly
+  to Rust.
 
 ## Per-core SMP scheduler and preemptive fibers
 
@@ -111,27 +121,37 @@ Each kernel spawns `N` worker threads (one per CPU core by default), each
 owning a local runqueue for cache locality. Idle workers steal runnable
 domains from sibling queues before parking on a condvar.
 
-Every domain executes on its own `mmap`'d x86-64 fiber stack protected at
-the bottom by a `PROT_NONE` guard page:
+Every domain executes its `start` function (if any) and entry export on its
+own `mmap`'d x86-64 fiber stack protected at the bottom by a `PROT_NONE` guard
+slab and 64 KiB native host headroom:
 
-- **Preemption.** Function prologues and loop back-edges decrement `r13`.
-  When a slice expires, a small trampoline deducts the slice from the
-  domain's total fuel budget (trapping with `OutOfFuel` if exhausted) and
-  performs a 12-instruction callee-saved x86-64 register swap back to the
-  worker scheduler. Tight guest infinite loops cannot starve a core.
-- **Blocking IPC.** `ipc_send` on a full bounded channel or `ipc_recv` on an
-  empty channel parks the fiber and yields its worker immediately; the peer
-  wakes it onto its home worker's runqueue when space or data arrives.
-- **Isolation on fault.** A trapping or cancelled domain closes its owned
-  channel endpoints (unblocking waiting peers) and drops its linear memory
-  and fiber stack without affecting sibling domains.
+- **Preemption and exact fuel.** Function prologues and loop back-edges
+  decrement `r13` (1 unit per check, slice-size invariant). Bulk memory/table
+  operations and host I/O charge fuel proportionally and yield in chunks so
+  large transfers cannot starve a core. All trap exits reconcile live `r13`
+  fuel back into `VmCtx`.
+- **Blocking IPC.** `ipc_send` validates capability rights and channel byte
+  limits before copying guest memory and parks on full channels. `ipc_recv`
+  and `ipc_try_recv` use a Zircon-style 4-argument ABI (`handle, buf_ptr,
+  buf_cap, out_len_ptr`): buffers are bounds-checked first, oversized messages
+  remain atomically queued, the exact required `u32` byte length is written to
+  `*out_len_ptr` (when non-zero), and `-5` is returned so guests resize in one
+  step.
+- **Cancellation and isolation on fault.** Domains can be cancelled via
+  `DomainHandle::cancel()`, and dropping a `Kernel` cancels and wakes all
+  runnable and parked domains (`Trap::Cancelled`). Any finished, trapped, or
+  cancelled domain unwinds cleanly, closes its owned channel endpoints
+  (unblocking peers), and drops its linear memory and fiber stack without
+  affecting sibling domains.
 
 ## Capabilities and component layout
 
 Domains start with zero ambient authority. Host imports and IPC channels are
 explicitly granted via a per-domain capability table with rights bits
-(`SEND`, `RECV`, `LOG`) and generation counters so stale or revoked handles
-fail deterministically.
+(`SEND`, `RECV`, `LOG`) and non-aliasing 15-bit generation counters (slots
+retire permanently on generation exhaustion and raw handles with bit 31 set
+are rejected). `sho.log` enforces configurable per-message and per-domain
+total byte quotas (returning `-4` when exceeded) and proportional fuel.
 
 Repository layout avoids hyper-splitting the native engine while leaving a
 clean home for first-party WASM services:

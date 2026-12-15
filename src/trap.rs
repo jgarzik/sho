@@ -383,7 +383,7 @@ unsafe impl Send for Trampolines {}
 unsafe impl Sync for Trampolines {}
 
 /// Trampoline calling convention:
-/// `(trap_frame, vmctx, func_ptr, mem0_base, initial_fuel, call_args_ptr, call_rets_ptr) -> trap_code`
+/// `(trap_frame, vmctx, func_ptr, mem0_base, initial_fuel) -> trap_code`
 ///
 /// Uses `vmctx` offsets for `call_args`, `call_rets`, and `fuel_remaining`.
 pub(crate) type EnterJitFn = unsafe extern "C" fn(

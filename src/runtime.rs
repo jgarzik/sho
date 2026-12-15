@@ -1473,32 +1473,50 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
     init_val: u64,
     delta: u32,
 ) -> i32 {
-    let inst = unsafe { &mut *(*ctx).instance };
-    let tab = &mut inst.tables[table_idx as usize];
-    let old = tab.elems.len() as u32;
-    if delta == 0 {
-        return old as i32;
-    }
-    let Some(new_len) = old.checked_add(delta) else {
-        return -1;
+    let res: Result<i32, TrapCode> = {
+        let (old, new_len, new_total) = {
+            let inst = unsafe { &*(*ctx).instance };
+            let tab = &inst.tables[table_idx as usize];
+            let old = tab.elems.len() as u32;
+            if delta == 0 {
+                return old as i32;
+            }
+            let Some(new_len) = old.checked_add(delta) else {
+                return -1;
+            };
+            if let Some(declared_max) = tab.max
+                && new_len > declared_max
+            {
+                return -1;
+            }
+            let Some(new_total) = inst.total_table_elements.checked_add(delta) else {
+                return -1;
+            };
+            if new_total > inst.max_table_elements {
+                return -1;
+            }
+            (old, new_len, new_total)
+        };
+        let fuel_units = (delta as usize).div_ceil(FUEL_ELEMS_PER_UNIT) as u64;
+        match unsafe { consume_fuel_units(ctx, fuel_units) } {
+            Ok(()) => {
+                let inst = unsafe { &mut *(*ctx).instance };
+                let tab = &mut inst.tables[table_idx as usize];
+                if tab.elems.try_reserve_exact(delta as usize).is_err() {
+                    Ok(-1)
+                } else {
+                    tab.elems.resize(new_len as usize, init_val);
+                    inst.total_table_elements = new_total;
+                    Ok(old as i32)
+                }
+            }
+            Err(code) => Err(code),
+        }
     };
-    if let Some(declared_max) = tab.max
-        && new_len > declared_max
-    {
-        return -1;
+    match res {
+        Ok(old) => old,
+        Err(code) => unsafe { trap_now(ctx, code) },
     }
-    let Some(new_total) = inst.total_table_elements.checked_add(delta) else {
-        return -1;
-    };
-    if new_total > inst.max_table_elements {
-        return -1;
-    }
-    if tab.elems.try_reserve_exact(delta as usize).is_err() {
-        return -1;
-    }
-    tab.elems.resize(new_len as usize, init_val);
-    inst.total_table_elements = new_total;
-    old as i32
 }
 
 pub(crate) unsafe extern "C" fn rt_table_fill(

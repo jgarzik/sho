@@ -2198,7 +2198,7 @@ mod tests {
         });
 
         let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
-        // 50,000 deep tail recursion proves O(1) stack frame reuse!
+        // 10,000-deep tail recursion proves O(1) stack frame reuse!
         let sum = inst
             .call("sum_tail", &[Val::I32(10_000), Val::I32(0)])
             .unwrap();

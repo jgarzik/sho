@@ -829,6 +829,14 @@ fn register_kernel_abi(
                 let buf_cap = args[2].as_i32().unwrap() as u32;
                 let out_len_ptr = args[3].as_i32().unwrap() as u32;
 
+                // Check capability permission BEFORE inspecting guest memory or channel queue.
+                {
+                    let table = caps.lock().unwrap();
+                    if table.get(handle, Rights::RECV).is_err() {
+                        return Ok(vec![Val::I32(-1)]);
+                    }
+                }
+
                 // Validate guest buffer and out_len_ptr bounds BEFORE touching channel queue.
                 if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
                     return Ok(vec![Val::I32(-3)]);
@@ -931,10 +939,6 @@ fn register_kernel_abi(
                 let buf_cap = args[2].as_i32().unwrap() as u32;
                 let out_len_ptr = args[3].as_i32().unwrap() as u32;
 
-                if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
-                    return Ok(vec![Val::I32(-3)]);
-                }
-
                 let transport = {
                     let table = caps.lock().unwrap();
                     match table.get(handle, Rights::RECV) {
@@ -942,6 +946,10 @@ fn register_kernel_abi(
                         Err(_) => return Ok(vec![Val::I32(-1)]),
                     }
                 };
+
+                if !validate_guest_recv_buf(caller, buf_ptr, buf_cap, out_len_ptr) {
+                    return Ok(vec![Val::I32(-3)]);
+                }
                 let ChannelTransport::InProcess(ch) = transport;
                 match ch.try_recv_bounded(buf_cap as usize, None) {
                     Ok(msg) => {
