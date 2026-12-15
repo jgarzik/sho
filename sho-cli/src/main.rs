@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use clap::{ArgAction, Parser, ValueEnum};
 use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
@@ -355,7 +355,7 @@ fn run_js_script(
     let kernel = Kernel::new(workers);
     let max_msg = script.len().max(128 * 1024);
     let (in_tx, in_rx) = kernel.create_channel(4, max_msg);
-    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 4 * 1024 * 1024);
 
     let mut caps = CapTable::new();
     caps.set_allow_log(true);
@@ -397,31 +397,23 @@ fn run_js_script(
 
 fn run_repl(compiled: Arc<Module>, fuel: u64, workers: usize) -> Result<(), String> {
     let stdin = io::stdin();
-    let stdout = io::stdout();
+    let out = Arc::new(Mutex::new(io::stdout()));
     let stderr = io::stderr();
-    run_repl_io(
-        compiled,
-        fuel,
-        workers,
-        stdin.lock(),
-        stdout.lock(),
-        stderr.lock(),
-        true,
-    )
+    run_repl_io(compiled, fuel, workers, stdin.lock(), out, stderr, true)
 }
 
-fn run_repl_io<R: BufRead, W: Write, E: Write>(
+fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
     compiled: Arc<Module>,
     fuel: u64,
     workers: usize,
     mut reader: R,
-    mut out: W,
+    out: Arc<Mutex<W>>,
     mut err: E,
     show_banner: bool,
 ) -> Result<(), String> {
     let kernel = Kernel::new(workers);
     let (in_tx, in_rx) = kernel.create_channel(4, 256 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(4, 1024 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 4 * 1024 * 1024);
 
     let mut caps = CapTable::new();
     caps.set_allow_log(true);
@@ -433,7 +425,13 @@ fn run_repl_io<R: BufRead, W: Write, E: Write>(
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.max_log_total_bytes = usize::MAX;
     spec.max_log_entries = usize::MAX;
-    spec.log_sink = Some(Arc::new(|line: &str| println!("{line}")));
+    let log_out = Arc::clone(&out);
+    spec.log_sink = Some(Arc::new(move |line: &str| {
+        if let Ok(mut w) = log_out.lock() {
+            let _ = writeln!(w, "{line}");
+            let _ = w.flush();
+        }
+    }));
     spec.config = InstanceConfig {
         fuel_budget: fuel,
         ..InstanceConfig::default()
@@ -441,8 +439,9 @@ fn run_repl_io<R: BufRead, W: Write, E: Write>(
 
     let handle = kernel.spawn(spec).map_err(|e| e.to_string())?;
     if show_banner {
+        let mut w = out.lock().unwrap();
         let _ = writeln!(
-            out,
+            w,
             "Welcome to sho v{} (type `.exit` or Ctrl-D to quit)",
             sho::version()
         );
@@ -451,8 +450,9 @@ fn run_repl_io<R: BufRead, W: Write, E: Write>(
     let mut line = String::new();
     loop {
         if show_banner {
-            let _ = write!(out, "> ");
-            let _ = out.flush();
+            let mut w = out.lock().unwrap();
+            let _ = write!(w, "> ");
+            let _ = w.flush();
         }
         line.clear();
         let n = reader
@@ -460,7 +460,8 @@ fn run_repl_io<R: BufRead, W: Write, E: Write>(
             .map_err(|e| format!("failed to read input: {e}"))?;
         if n == 0 {
             if show_banner {
-                let _ = writeln!(out);
+                let mut w = out.lock().unwrap();
+                let _ = writeln!(w);
             }
             break;
         }
@@ -480,7 +481,8 @@ fn run_repl_io<R: BufRead, W: Write, E: Write>(
                 if s.starts_with("Error: ") {
                     let _ = writeln!(err, "{s}");
                 } else {
-                    let _ = writeln!(out, "{s}");
+                    let mut w = out.lock().unwrap();
+                    let _ = writeln!(w, "{s}");
                 }
             }
             Err(_) => break,
@@ -628,21 +630,25 @@ mod tests {
     }
 
     #[test]
-    fn repl_persists_realm_handles_errors_and_exits_on_dot_exit() {
-        let input = b"let x = 20;\nx * 2 + 2\nthrow 'boom'\nx + 1\n.exit\nx + 999\n";
-        let mut out = Vec::new();
+    fn repl_persists_realm_streams_logs_handles_errors_and_exits_on_dot_exit() {
+        let input =
+            b"let x = 20;\nconsole.log('live', x); x * 2 + 2\nthrow 'boom'\nx + 1\n.exit\nx + 999\n";
+        let out = Arc::new(Mutex::new(Vec::new()));
         let mut err = Vec::new();
         run_repl_io(
             js::compiled_module(),
             u64::MAX,
             1,
             &input[..],
-            &mut out,
+            Arc::clone(&out),
             &mut err,
             false,
         )
         .expect("repl exited cleanly");
-        assert_eq!(String::from_utf8(out).unwrap(), "undefined\n42\n21\n");
+        assert_eq!(
+            String::from_utf8(out.lock().unwrap().clone()).unwrap(),
+            "undefined\nlive 20\n42\n21\n"
+        );
         assert_eq!(String::from_utf8(err).unwrap(), "Error: boom\n");
     }
 
