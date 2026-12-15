@@ -198,9 +198,11 @@ hyper-splitting:
   `Val`, `RawVal`, `Trap`, `GuestSqe`, `GuestCqe`, `aot`, plus `binary` and
   `validate`), with low-level internals (`x64`, `fiber`, `memory`, `trap`,
   `uring`, `compile`, `runtime`, `ipc`, `kernel`) encapsulated as `pub(crate)`.
-- `sho-cli`: thin CLI binary (`sho`) depending on `sho` in both
-  `[dependencies]` and `[build-dependencies]`, compiling `wasm/js` directly
-  into ELF `.text`/`.rodata` at build time.
+- `sho-cli`: thin Node-compatible CLI binary (`sho [OPTIONS] [ENTRY] [ARGS]...`)
+  depending on `sho` in both `[dependencies]` and `[build-dependencies]`,
+  compiling `wasm/js` directly into ELF `.text`/`.rodata` at build time, with
+  `--no-builtins` / `--no-builtin <NAME>` / `--builtin <NAME=PATH>` controls,
+  raw `.wasm` auto-detection, stdin execution, and a persistent TTY REPL.
 - `wasm/js`: first guest component (`sho_js.wasm`), a pure-Rust JavaScript
   interpreter talking exclusively over `sho.ring_enter`. Future browser
   services (`wasm/html`, `wasm/dom`, `wasm/css`, `wasm/net`) sit alongside it.

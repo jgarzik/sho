@@ -58,13 +58,14 @@ rustup target add wasm32-unknown-unknown
 cargo test --workspace --release --locked
 ```
 
-Build the release binary and evaluate JavaScript using the compiled-in
-`wasm/js` component (works from any directory with zero runtime WASM
-compilation), or run any `.wasm` module directly:
+Build the release binary and evaluate JavaScript directly (like `node`, backed
+by the compiled-in `wasm/js` module with zero runtime WASM compilation), run a
+raw `.wasm` module, or launch the interactive REPL:
 
 ```bash
 cargo build --workspace --release --locked
-target/release/sho js -e 'const sq = x => x * x; console.log("hi"); sq(7)'
+target/release/sho -p 'const sq = x => x * x; console.log("hi"); sq(7)'
+target/release/sho --no-builtins module.wasm
 ```
 
 For development checks, run formatting, lints, and both debug (overflow

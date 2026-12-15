@@ -53,12 +53,13 @@ ECMAScript subset compliance and adversarial unit tests for `wasm/js`.
 
 - **Target only x86-64-v3 Linux 6.1+.** Do not add cross-OS or
   cross-architecture portability layers.
-- **Pure Rust with minimal dependencies.** Runtime and build dependencies
-  (`[dependencies]` and `[build-dependencies]`) are strictly `libc` only: do
+- **Pure Rust with minimal dependencies.** The core `sho` library crate
+  (`[dependencies]` and `[build-dependencies]`) is strictly `libc` only: do
   not add C, C++, native build crates (`cc`, `cmake`, `bindgen`), or external
-  Rust WebAssembly crates. External test harnesses (such as `wast`) are
-  allowed strictly in `[dev-dependencies]`. Pin Cargo dependencies to major
-  versions only.
+  Rust WebAssembly crates. Thin CLI crates (`sho-cli`) may use pure-Rust CLI
+  libraries (`clap`), and external test harnesses (such as `wast`) are allowed
+  strictly in `[dev-dependencies]`. Pin Cargo dependencies to major versions
+  only.
 - **Fail fast on missing features.** An unimplemented WebAssembly opcode or
   proposal must return an explicit error, never act as a no-op.
 - **Test every semantic change.** Pure functions get focused unit tests;
