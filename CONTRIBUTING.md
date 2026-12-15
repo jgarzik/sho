@@ -19,7 +19,10 @@ Use `nice` for local builds and tests so interactive work stays responsive:
 
 ```bash
 nice cargo fmt --check
+nice cargo fmt --manifest-path wasm/js/Cargo.toml --check
 nice cargo clippy --release --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+nice cargo test --manifest-path wasm/js/Cargo.toml --locked
 nice cargo test --locked
 nice cargo test --release --locked
 nice cargo build --release --locked

@@ -445,7 +445,7 @@ fn js_builtins_math_array_string_object_json_and_parseint() {
     assert_eq!(
         replies,
         vec![
-            r#"{"arr":[4,4,"1-2-3-undefined-99",5],"escaped":"{\"bad\":null,\"q\":\"a\\\"b\\\\c\\nd\\te\"}","keys":["1","four","three","two"],"math":[2,3,7.5,9,-2,9],"parsed":[42,255,null],"str":["Hello","World","World!",7,-1,"hello, world!","e",9]}"#
+            r#"{"arr":[4,4,"1-2-3--99",5],"escaped":"{\"bad\":null,\"q\":\"a\\\"b\\\\c\\nd\\te\"}","keys":["1","four","three","two"],"math":[2,3,7.5,9,-2,9],"parsed":[42,255,null],"str":["Hello","World","World!",7,-1,"hello, world!","e",9]}"#
         ]
     );
 }

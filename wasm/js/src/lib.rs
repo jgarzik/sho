@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "sho")]
 unsafe extern "C" {
     fn log(ptr: i32, len: i32) -> i32;
@@ -14,18 +15,36 @@ unsafe extern "C" {
     fn ipc_recv(handle: i32, buf_ptr: i32, buf_cap: i32, out_len_ptr: i32) -> i32;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+std::thread_local! {
+    static TEST_LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
 fn host_log(msg: &str) {
     unsafe {
         let _ = log(msg.as_ptr() as i32, msg.len() as i32);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn host_log(msg: &str) {
+    TEST_LOGS.with(|logs| logs.borrow_mut().push(msg.to_owned()));
+}
+
+#[cfg(target_arch = "wasm32")]
 fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
     unsafe { ipc_send(handle, data.as_ptr() as i32, data.len() as i32) }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn host_ipc_send(_handle: i32, _data: &[u8]) -> i32 {
+    -1
+}
+
 /// Receives one complete IPC message into `buf`, transparently growing `buf`
 /// on `BUFFER_TOO_SMALL` (`-5`) using the exact required length reported by the kernel.
+#[cfg(target_arch = "wasm32")]
 fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
     const MAX_RECV_GROW_BYTES: usize = 16 * 1024 * 1024;
     if buf.is_empty() {
@@ -51,6 +70,11 @@ fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
         }
         return rc;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_ipc_recv(_handle: i32, _buf: &mut Vec<u8>) -> i32 {
+    -1
 }
 
 /// Long-lived IPC evaluator entry point for a sandboxed JS domain.
@@ -1205,11 +1229,18 @@ impl JsVal {
             Self::Array(arr) => arr
                 .borrow()
                 .iter()
-                .map(Self::to_js_string)
+                .map(Self::to_array_elem_string)
                 .collect::<Vec<_>>()
                 .join(","),
             Self::Object(_) => "[object Object]".to_owned(),
             Self::Func(_) | Self::Native(_) => "[Function]".to_owned(),
+        }
+    }
+
+    fn to_array_elem_string(&self) -> String {
+        match self {
+            Self::Undefined | Self::Null => String::new(),
+            other => other.to_js_string(),
         }
     }
 
@@ -1247,6 +1278,9 @@ impl JsVal {
                 let parts: Vec<String> = map
                     .borrow()
                     .iter()
+                    .filter(|(_, v)| {
+                        !matches!(v, Self::Undefined | Self::Func(_) | Self::Native(_))
+                    })
                     .map(|(k, v)| format!("{}:{}", Self::Str(k.clone()).to_json(), v.to_json()))
                     .collect();
                 format!("{{{}}}", parts.join(","))
@@ -1271,6 +1305,7 @@ impl JsVal {
     fn loose_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Null, Self::Undefined) | (Self::Undefined, Self::Null) => true,
+            (Self::Null | Self::Undefined, _) | (_, Self::Null | Self::Undefined) => false,
             (Self::Number(_), Self::Str(_)) | (Self::Str(_), Self::Number(_)) => {
                 self.to_number() == other.to_number()
             }
@@ -1788,12 +1823,13 @@ impl Interpreter {
                 };
                 match obj {
                     JsVal::Array(arr) => {
-                        let i = idx.to_number() as usize;
-                        let mut v = arr.borrow_mut();
-                        if i >= v.len() {
-                            v.resize(i + 1, JsVal::Undefined);
+                        if let Some(i) = to_array_index(&idx) {
+                            let mut v = arr.borrow_mut();
+                            if i >= v.len() {
+                                v.resize(i + 1, JsVal::Undefined);
+                            }
+                            v[i] = val;
                         }
-                        v[i] = val;
                         Ok(())
                     }
                     JsVal::Object(map) => {
@@ -1833,7 +1869,7 @@ impl Interpreter {
                     let joined = arr
                         .borrow()
                         .iter()
-                        .map(JsVal::to_js_string)
+                        .map(JsVal::to_array_elem_string)
                         .collect::<Vec<_>>()
                         .join(&sep);
                     Ok(Some(Flow::Normal(JsVal::Str(joined))))
@@ -1895,8 +1931,27 @@ impl Interpreter {
                     let pat = args
                         .first()
                         .map_or_else(|| "undefined".to_owned(), JsVal::to_js_string);
-                    let pos = s.find(&pat).map_or(-1.0, |i| i as f64);
-                    Ok(Some(Flow::Normal(JsVal::Number(pos))))
+                    let chars: Vec<char> = s.chars().collect();
+                    let pat_chars: Vec<char> = pat.chars().collect();
+                    let from_raw = args.get(1).map_or(0.0, JsVal::to_number);
+                    let start = if from_raw.is_nan() || from_raw <= 0.0 {
+                        0usize
+                    } else if from_raw >= chars.len() as f64 {
+                        chars.len()
+                    } else {
+                        from_raw as usize
+                    };
+                    let pos = if pat_chars.is_empty() {
+                        Some(start)
+                    } else if start + pat_chars.len() <= chars.len() {
+                        (start..=chars.len() - pat_chars.len())
+                            .find(|&i| chars[i..i + pat_chars.len()] == pat_chars[..])
+                    } else {
+                        None
+                    };
+                    Ok(Some(Flow::Normal(JsVal::Number(
+                        pos.map_or(-1.0, |i| i as f64),
+                    ))))
                 }
                 "toUpperCase" => Ok(Some(Flow::Normal(JsVal::Str(s.to_uppercase())))),
                 "toLowerCase" => Ok(Some(Flow::Normal(JsVal::Str(s.to_lowercase())))),
@@ -1978,7 +2033,7 @@ fn call_native(name: &str, args: &[JsVal]) -> Result<JsVal, String> {
                 if n.is_nan() {
                     return Ok(JsVal::Number(f64::NAN));
                 }
-                if n < acc {
+                if n < acc || (n == 0.0 && acc == 0.0 && n.is_sign_negative()) {
                     acc = n;
                 }
             }
@@ -1991,7 +2046,7 @@ fn call_native(name: &str, args: &[JsVal]) -> Result<JsVal, String> {
                 if n.is_nan() {
                     return Ok(JsVal::Number(f64::NAN));
                 }
-                if n > acc {
+                if n > acc || (n == 0.0 && acc == 0.0 && n.is_sign_positive()) {
                     acc = n;
                 }
             }
@@ -2012,9 +2067,8 @@ fn call_native(name: &str, args: &[JsVal]) -> Result<JsVal, String> {
         }
         "parseInt" => {
             let s = args.first().map_or_else(String::new, JsVal::to_js_string);
-            let radix = args.get(1).map_or(10, |v| v.to_number() as u32);
-            let val = i64::from_str_radix(s.trim(), radix).map_or(f64::NAN, |n| n as f64);
-            Ok(JsVal::Number(val))
+            let radix_arg = args.get(1).map_or(0.0, JsVal::to_number);
+            Ok(JsVal::Number(js_parse_int(&s, radix_arg)))
         }
         _ => Err(format!("unknown native `{name}`")),
     }
@@ -2033,23 +2087,73 @@ fn get_property(obj: &JsVal, prop: &str) -> Result<JsVal, String> {
     }
 }
 
+fn to_array_index(idx: &JsVal) -> Option<usize> {
+    let n = idx.to_number();
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64 {
+        Some(n as usize)
+    } else {
+        None
+    }
+}
+
+fn js_parse_int(input: &str, radix_arg: f64) -> f64 {
+    let mut s = input.trim_start();
+    let mut sign = 1.0_f64;
+    if let Some(rest) = s.strip_prefix('-') {
+        sign = -1.0;
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest;
+    }
+
+    let radix_int = if radix_arg.is_finite() {
+        (radix_arg.trunc() as i64) as i32
+    } else {
+        0
+    };
+    let (radix, strip_prefix) = if radix_int == 0 {
+        (10u32, true)
+    } else if !(2..=36).contains(&radix_int) {
+        return f64::NAN;
+    } else {
+        (radix_int as u32, radix_int == 16)
+    };
+
+    let (radix, s) = if strip_prefix {
+        if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            (16u32, rest)
+        } else {
+            (radix, s)
+        }
+    } else {
+        (radix, s)
+    };
+
+    let mut acc = 0.0_f64;
+    let mut matched = false;
+    for ch in s.chars() {
+        let Some(digit) = ch.to_digit(radix) else {
+            break;
+        };
+        acc = acc * f64::from(radix) + f64::from(digit);
+        matched = true;
+    }
+    if matched { sign * acc } else { f64::NAN }
+}
+
 fn get_index(obj: &JsVal, idx: &JsVal) -> Result<JsVal, String> {
     match obj {
-        JsVal::Array(arr) => {
-            let i = idx.to_number() as usize;
-            Ok(arr.borrow().get(i).cloned().unwrap_or(JsVal::Undefined))
-        }
+        JsVal::Array(arr) => Ok(to_array_index(idx)
+            .and_then(|i| arr.borrow().get(i).cloned())
+            .unwrap_or(JsVal::Undefined)),
         JsVal::Object(map) => Ok(map
             .borrow()
             .get(&idx.to_js_string())
             .cloned()
             .unwrap_or(JsVal::Undefined)),
-        JsVal::Str(s) => {
-            let i = idx.to_number() as usize;
-            Ok(s.chars()
-                .nth(i)
-                .map_or(JsVal::Undefined, |c| JsVal::Str(c.to_string())))
-        }
+        JsVal::Str(s) => Ok(to_array_index(idx)
+            .and_then(|i| s.chars().nth(i).map(|c| JsVal::Str(c.to_string())))
+            .unwrap_or(JsVal::Undefined)),
         _ => Err("TypeError: cannot index value".to_owned()),
     }
 }
@@ -2065,5 +2169,310 @@ fn compare_le(a: &JsVal, b: &JsVal) -> bool {
     match (a, b) {
         (JsVal::Str(x), JsVal::Str(y)) => x <= y,
         _ => a.to_number() <= b.to_number(),
+    }
+}
+
+#[cfg(test)]
+mod ecmascript_tests {
+    use super::*;
+
+    fn eval_str(src: &str) -> String {
+        let mut interp = Interpreter::new();
+        interp
+            .eval(src)
+            .unwrap_or_else(|e| panic!("unexpected JS error for `{src}`: {e}"))
+            .to_js_string()
+    }
+
+    fn eval_err(src: &str) -> String {
+        let mut interp = Interpreter::new();
+        interp
+            .eval(src)
+            .err()
+            .unwrap_or_else(|| panic!("expected JS error for `{src}`"))
+    }
+
+    #[test]
+    fn es_primitives_literals_and_typeof() {
+        assert_eq!(eval_str("undefined"), "undefined");
+        assert_eq!(eval_str("null"), "null");
+        assert_eq!(eval_str("true"), "true");
+        assert_eq!(eval_str("false"), "false");
+        assert_eq!(eval_str("42"), "42");
+        assert_eq!(eval_str("3.5"), "3.5");
+        assert_eq!(eval_str("-0"), "0");
+        assert_eq!(eval_str("1 / 0"), "Infinity");
+        assert_eq!(eval_str("-1 / 0"), "-Infinity");
+        assert_eq!(eval_str("0 / 0"), "NaN");
+
+        assert_eq!(eval_str("typeof undefined"), "undefined");
+        assert_eq!(eval_str("typeof null"), "object");
+        assert_eq!(eval_str("typeof true"), "boolean");
+        assert_eq!(eval_str("typeof 123"), "number");
+        assert_eq!(eval_str("typeof 'abc'"), "string");
+        assert_eq!(eval_str("typeof []"), "object");
+        assert_eq!(eval_str("typeof {}"), "object");
+        assert_eq!(eval_str("typeof (() => 1)"), "function");
+        assert_eq!(eval_str("typeof parseInt"), "function");
+        // ECMAScript 13.5.3: typeof on an undeclared identifier returns "undefined".
+        assert_eq!(eval_str("typeof neverDeclaredIdentifier"), "undefined");
+    }
+
+    #[test]
+    fn es_coercion_truthiness_and_equality() {
+        // ToBoolean (ECMAScript 7.1.2)
+        assert_eq!(
+            eval_str(
+                "JSON.stringify([!undefined, !null, !false, !0, !-0, !(0/0), !'', !'0', !'false', ![], !{}])"
+            ),
+            "[true,true,true,true,true,true,true,false,false,false,false]"
+        );
+
+        // ToNumber & string concatenation
+        assert_eq!(eval_str("+null"), "0");
+        assert_eq!(eval_str("+undefined"), "NaN");
+        assert_eq!(eval_str("+true"), "1");
+        assert_eq!(eval_str("+false"), "0");
+        assert_eq!(eval_str("+' 42 '"), "42");
+        assert_eq!(eval_str("+''"), "0");
+        assert_eq!(eval_str("'a' + 1 + 2"), "a12");
+        assert_eq!(eval_str("1 + 2 + 'a'"), "3a");
+
+        // Strict equality (ECMAScript 7.2.16)
+        assert_eq!(
+            eval_str(
+                "const a = {}; const f = () => 1; JSON.stringify([\
+                    undefined === undefined, null === null, null === undefined,\
+                    0 === -0, (0/0) === (0/0), (0/0) !== (0/0),\
+                    '5' === 5, true === 1, a === a, ({}) === ({}), f === f\
+                ])"
+            ),
+            "[true,true,false,true,false,true,false,false,true,false,true]"
+        );
+
+        // Abstract equality (ECMAScript 7.2.15): null/undefined only equal each other!
+        assert_eq!(
+            eval_str(
+                "JSON.stringify([\
+                    null == undefined, undefined == null,\
+                    null == false, false == null, undefined == false, false == undefined,\
+                    null == 0, 0 == null, null == '', undefined == 0,\
+                    '5' == 5, '' == 0, true == 1, false == 0, true == '1', false == '0',\
+                    (0/0) == (0/0), (0/0) != (0/0)\
+                ])"
+            ),
+            "[true,true,false,false,false,false,false,false,false,false,true,true,true,true,true,true,false,true]"
+        );
+    }
+
+    #[test]
+    fn es_operators_precedence_short_circuit_and_updates() {
+        assert_eq!(eval_str("2 + 3 * 4"), "14");
+        assert_eq!(eval_str("(2 + 3) * 4"), "20");
+        assert_eq!(eval_str("17 % 5"), "2");
+        assert_eq!(eval_str("-17 % 5"), "-2");
+
+        // Relational comparisons including NaN and lexicographic strings.
+        assert_eq!(
+            eval_str(
+                "const nan = 0 / 0; JSON.stringify([\
+                    'a' < 'b', 'b' < 'a', '10' < '2', 10 < 2,\
+                    nan < 1, nan > 1, nan <= 1, nan >= 1, nan <= nan\
+                ])"
+            ),
+            "[true,false,true,false,false,false,false,false,false]"
+        );
+
+        // Short-circuit && and || return the deciding operand value, not a boolean.
+        assert_eq!(
+            eval_str(
+                "let side = 0;\
+                 const bump = () => { side = side + 1; return 99; };\
+                 const a = 0 && bump();\
+                 const b = 'hit' || bump();\
+                 const c = 'first' && 'second';\
+                 const d = '' || 'fallback';\
+                 JSON.stringify([side, a, b, c, d])"
+            ),
+            "[0,0,\"hit\",\"second\",\"fallback\"]"
+        );
+
+        // Ternary, compound assignment, and prefix/postfix updates.
+        assert_eq!(
+            eval_str(
+                "let x = 10;\
+                 const p1 = x++;\
+                 const p2 = ++x;\
+                 const p3 = x--;\
+                 const p4 = --x;\
+                 x += 5; x -= 3; x *= 2; x /= 4;\
+                 let s = 'hi'; s += '!';\
+                 JSON.stringify([p1, p2, p3, p4, x, s, x > 5 ? 'big' : 'small'])"
+            ),
+            "[10,12,12,10,6,\"hi!\",\"big\"]"
+        );
+    }
+
+    #[test]
+    fn es_scoping_control_flow_closures_and_exceptions() {
+        // Block scoping & shadowing + const immutability.
+        assert_eq!(
+            eval_str(
+                "let x = 1; { let x = 2; { let x = 3; if (x !== 3) throw 'bad'; } if (x !== 2) throw 'bad'; } x"
+            ),
+            "1"
+        );
+        assert!(eval_err("const c = 1; c = 2;").contains("TypeError"));
+
+        // Loops with break/continue and for-header scope isolation.
+        assert_eq!(
+            eval_str(
+                "let sum = 0;\
+                 for (let i = 0; i < 10; i++) {\
+                   if (i % 2 === 0) continue;\
+                   if (i > 7) break;\
+                   sum += i;\
+                 }\
+                 let w = 0; let n = 4;\
+                 while (n > 0) { w += n; n--; }\
+                 JSON.stringify([sum, w, typeof i])"
+            ),
+            "[16,10,\"undefined\"]"
+        );
+
+        // Closures, missing/extra args, implicit undefined return, recursion.
+        assert_eq!(
+            eval_str(
+                "function makeAdder(base) { let acc = base; return (d) => { acc += (d === undefined ? 1 : d); return acc; }; }\
+                 const a = makeAdder(10);\
+                 function noop() {}\
+                 function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }\
+                 JSON.stringify([a(), a(5, 999), typeof noop(), fact(6)])"
+            ),
+            "[11,16,\"undefined\",720]"
+        );
+
+        // Exceptions unwind across nested calls and catch both thrown values and runtime errors.
+        assert_eq!(
+            eval_str(
+                "function boom() { throw { code: 42 }; }\
+                 let caught = null;\
+                 try { boom(); } catch (e) { caught = e.code; }\
+                 let refErr = '';\
+                 try { unknownName; } catch (e) { refErr = e; }\
+                 JSON.stringify([caught, refErr.indexOf('ReferenceError') === 0])"
+            ),
+            "[42,true]"
+        );
+        assert_eq!(eval_err("throw 'boom';"), "boom");
+        assert!(eval_err("break;").contains("SyntaxError"));
+        assert!(eval_err("continue;").contains("SyntaxError"));
+    }
+
+    #[test]
+    fn es_arrays_objects_and_json_compliance() {
+        // Array indexing edge cases: negative, NaN, and non-integer indices return undefined
+        // and never overwrite index 0.
+        assert_eq!(
+            eval_str(
+                "const a = [10, 20];\
+                 a[-1] = 999;\
+                 a[0 / 0] = 888;\
+                 a[1.5] = 777;\
+                 JSON.stringify([\
+                   a.length, a[0], a[1], a[-1] === undefined,\
+                   a[0 / 0] === undefined, a[1.5] === undefined, a[5] === undefined\
+                 ])"
+            ),
+            "[2,10,20,true,true,true,true]"
+        );
+
+        // Array sparse expansion, push/pop, join (null/undefined -> ""), map/filter.
+        assert_eq!(
+            eval_str(
+                "const a = [1];\
+                 a[3] = 4;\
+                 const len = a.push(5, 6);\
+                 const last = a.pop();\
+                 const joined = [1, null, undefined, 2].join(',');\
+                 const mapped = [1, 2, 3].map((v, i) => v * 10 + i);\
+                 const filtered = [1, 2, 3, 4].filter((v) => v % 2 === 0);\
+                 JSON.stringify([a.length, len, last, a[1] === undefined, joined, mapped, filtered])"
+            ),
+            "[5,6,6,true,\"1,,,2\",[10,21,32],[2,4]]"
+        );
+
+        // Object property access, Object.keys, JSON.stringify omission of undefined/functions.
+        assert_eq!(
+            eval_str(
+                "const o = { b: 2, a: 1, u: undefined, f: () => 0, n: null, inf: 1/0 };\
+                 o['c'] = 3;\
+                 JSON.stringify([Object.keys(o), JSON.stringify(o), JSON.stringify([1, undefined, () => 0])])"
+            ),
+            "[[\"a\",\"b\",\"c\",\"f\",\"inf\",\"n\",\"u\"],\"{\\\"a\\\":1,\\\"b\\\":2,\\\"c\\\":3,\\\"inf\\\":null,\\\"n\\\":null}\",\"[1,null,null]\"]"
+        );
+        assert!(eval_err("null.foo").contains("TypeError"));
+        assert!(eval_err("undefined.foo").contains("TypeError"));
+    }
+
+    #[test]
+    fn es_strings_math_parseint_and_console() {
+        // String UTF-8 char length, indexing, slice, indexOf (char offset + fromIndex), case.
+        assert_eq!(
+            eval_str(
+                "const s = 'café!';\
+                 JSON.stringify([\
+                   s.length, s[3], s[-1] === undefined, s[0/0] === undefined,\
+                   s.slice(1, 4), s.slice(-2), s.slice(4, 2),\
+                   s.indexOf('!'), 'ababa'.indexOf('ba', 2), 'ababa'.indexOf('z'),\
+                   'Hi'.toUpperCase(), 'Hi'.toLowerCase()\
+                 ])"
+            ),
+            "[5,\"é\",true,true,\"afé\",\"é!\",\"\",4,3,-1,\"HI\",\"hi\"]"
+        );
+
+        // Math builtins including empty min/max, NaN propagation, and signed zero (-0 vs +0).
+        assert_eq!(
+            eval_str(
+                "JSON.stringify([\
+                   Math.floor(3.9), Math.floor(-3.1), Math.ceil(3.1), Math.ceil(-3.9),\
+                   Math.abs(-7), Math.sqrt(9), Math.min(), Math.max(),\
+                   1 / Math.min(0, -0), 1 / Math.max(-0, 0),\
+                   Math.min(1, 0/0), Math.max(1, 0/0)\
+                 ])"
+            ),
+            "[3,-4,4,-3,7,3,null,null,null,null,null,null]"
+        );
+        assert_eq!(eval_str("Math.min() === (1 / 0)"), "true");
+        assert_eq!(eval_str("Math.max() === (-1 / 0)"), "true");
+        assert_eq!(eval_str("1 / Math.min(0, -0) === (-1 / 0)"), "true");
+        assert_eq!(eval_str("1 / Math.max(-0, 0) === (1 / 0)"), "true");
+
+        // parseInt compliance: default radix, 0x prefix, signs, trailing chars, out-of-range radix -> NaN.
+        assert_eq!(
+            eval_str(
+                "JSON.stringify([\
+                   parseInt('42'), parseInt('  -42px'), parseInt('+15'),\
+                   parseInt('0x1f'), parseInt('0X10', 0), parseInt('1011', 2),\
+                   parseInt('ff', 16), parseInt('10', 1), parseInt('10', 37),\
+                   parseInt('nope')\
+                 ])"
+            ),
+            "[42,-42,15,31,16,11,255,null,null,null]"
+        );
+
+        // console.log capture on native host test runner.
+        TEST_LOGS.with(|l| l.borrow_mut().clear());
+        assert_eq!(eval_str("console.log('a', 1, true)"), "undefined");
+        let captured = TEST_LOGS.with(|l| l.borrow().clone());
+        assert_eq!(captured, vec!["a 1 true"]);
+    }
+
+    #[test]
+    fn es_lexer_and_parser_syntax_errors() {
+        assert!(eval_err("'unterminated").contains("unterminated string"));
+        assert!(eval_err("/* unclosed").contains("unterminated block comment"));
+        assert!(eval_err("1 + * 2").contains("unexpected token"));
+        assert!(eval_err("1 = 2").contains("SyntaxError"));
     }
 }

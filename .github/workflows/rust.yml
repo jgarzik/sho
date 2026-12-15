@@ -18,6 +18,7 @@ jobs:
       - run: cargo fmt --manifest-path wasm/js/Cargo.toml --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+      - run: cargo test --manifest-path wasm/js/Cargo.toml --locked
       - run: cargo test --release --locked
       - name: Test with overflow checks
         run: cargo test --locked
