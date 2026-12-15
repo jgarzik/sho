@@ -1,0 +1,4 @@
+repo = WebAssembly/spec
+commit = c92c47aa986f7e88a1bf355a17aaeeaa401f23ca
+tree_sha256 = 5af654024a0a829338783f5dadb66b3fcd0e0a51a5b7d23bf20086cfe9fa651c
+file_count = 260

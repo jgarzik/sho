@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use sho::{
     CompileConfig, CompileError, DecodeConfig, DecodeError, Engine, Imports, Instance,
@@ -690,13 +691,70 @@ fn collect_wast_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
     }
 }
 
+/// Subdirectories of the pinned Core 3.0 `test/core/` corpus that belong to
+/// proposals not yet implemented. Each directory is removed here as its phase
+/// lands.
+const DEFERRED_SUBDIRS: &[&str] = &["gc", "memory64", "exceptions", "simd", "relaxed-simd"];
+
+fn resolve_cached_spec_dir() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/spec");
+    let manifest = fs::read_to_string(manifest_dir.join("manifest.txt"))
+        .expect("read tests/spec/manifest.txt");
+    let mut tree_sha256 = None;
+    for line in manifest.lines() {
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "tree_sha256"
+        {
+            tree_sha256 = Some(v.trim().to_string());
+        }
+    }
+    let hash = tree_sha256.expect("tree_sha256 in tests/spec/manifest.txt");
+    let cache_base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").expect("HOME or XDG_CACHE_HOME must be set");
+            PathBuf::from(home).join(".cache")
+        });
+    let dest = cache_base.join("sho").join("wasm-spec").join(&hash);
+    let marker = dest.join(".verified");
+    if let Ok(contents) = fs::read_to_string(&marker)
+        && contents.trim() == hash
+    {
+        return dest;
+    }
+
+    let script = manifest_dir.join("fetch.py");
+    let output = Command::new("python3")
+        .arg(&script)
+        .output()
+        .expect("failed to invoke python3 tests/spec/fetch.py");
+    assert!(
+        output.status.success(),
+        "tests/spec/fetch.py failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let verified = fs::read_to_string(&marker).expect("read .verified marker after fetch");
+    assert_eq!(
+        verified.trim(),
+        hash,
+        "spec cache marker mismatch after fetch"
+    );
+    dest
+}
+
 #[test]
 fn official_wasm_core3_spec_suite() {
-    let spec_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/spec");
+    let spec_dir = resolve_cached_spec_dir();
     let mut files = Vec::new();
     collect_wast_files(&spec_dir, &spec_dir, &mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    assert!(!files.is_empty(), "expected .wast files in tests/spec");
+    assert!(
+        !files.is_empty(),
+        "expected .wast files in {}",
+        spec_dir.display()
+    );
 
     let mut total_passed = 0usize;
     let mut total_deferred = 0usize;
@@ -705,6 +763,11 @@ fn official_wasm_core3_spec_suite() {
     let mut all_failures: Vec<String> = Vec::new();
 
     for (rel, path) in files {
+        if let Some((subdir, _)) = rel.split_once('/')
+            && DEFERRED_SUBDIRS.contains(&subdir)
+        {
+            continue;
+        }
         if SKIP_WHOLE_FILES.contains(&rel.as_str()) {
             continue;
         }
