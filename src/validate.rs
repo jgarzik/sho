@@ -1506,4 +1506,221 @@ mod tests {
             Err(ValidateError::TypeMismatch { .. })
         ));
     }
+
+    #[test]
+    fn validator_enforces_data_count_limits_exports_start_and_ref_rules() {
+        // 1. memory.init without DataCount section must fail.
+        let mut m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            vec![
+                Instr::I32Const(0),
+                Instr::I32Const(0),
+                Instr::I32Const(0),
+                Instr::MemoryInit {
+                    data_idx: 0,
+                    mem_idx: 0,
+                },
+                Instr::End,
+            ],
+        );
+        m.memories.push(MemType {
+            limits: Limits { min: 1, max: None },
+        });
+        m.data.push(crate::binary::DataSegment {
+            mode: DataMode::Passive,
+            data: vec![1, 2, 3],
+        });
+        assert_eq!(validate_module(m), Err(ValidateError::DataCountRequired));
+
+        // 2. DataCount mismatch must fail.
+        let m = Module {
+            data_count: Some(2),
+            ..Module::default()
+        };
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::DataCountMismatch {
+                declared: 2,
+                actual: 0
+            })
+        );
+
+        // 3. Duplicate export names must fail.
+        let mut m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            vec![Instr::End],
+        );
+        m.exports.push(crate::binary::Export {
+            name: "dup".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        m.exports.push(crate::binary::Export {
+            name: "dup".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::DuplicateExport("dup".to_owned()))
+        );
+
+        // 4. Start function with non-empty signature must fail.
+        let mut m = simple_module(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![],
+            },
+            vec![Instr::End],
+        );
+        m.start = Some(0);
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::InvalidStartSignature)
+        );
+
+        // 5. Limits min > max and memory > MAX_MEM32_PAGES must fail.
+        let mut m = Module::default();
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 4,
+                max: Some(2),
+            },
+        });
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::InvalidLimits { min: 4, max: 2 })
+        );
+        let mut m = Module::default();
+        m.memories.push(MemType {
+            limits: Limits {
+                min: MAX_MEM32_PAGES + 1,
+                max: None,
+            },
+        });
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::MemorySizeExceedsLimit(MAX_MEM32_PAGES + 1))
+        );
+
+        // 6. Undeclared ref.func must fail; untyped select on funcref must fail.
+        let m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::FuncRef],
+            },
+            vec![Instr::RefFunc(0), Instr::End],
+        );
+        assert_eq!(validate_module(m), Err(ValidateError::UndeclaredFuncRef(0)));
+
+        let m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::FuncRef],
+            },
+            vec![
+                Instr::RefNull(RefType::FuncRef),
+                Instr::RefNull(RefType::FuncRef),
+                Instr::I32Const(1),
+                Instr::Select(None),
+                Instr::End,
+            ],
+        );
+        assert_eq!(validate_module(m), Err(ValidateError::InvalidSelectType));
+
+        // 7. Table element type mismatch in table.copy must fail.
+        let mut m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            vec![
+                Instr::I32Const(0),
+                Instr::I32Const(0),
+                Instr::I32Const(1),
+                Instr::TableCopy { dst: 0, src: 1 },
+                Instr::End,
+            ],
+        );
+        m.tables.push(TableType {
+            elem_type: RefType::FuncRef,
+            limits: Limits { min: 1, max: None },
+        });
+        m.tables.push(TableType {
+            elem_type: RefType::ExternRef,
+            limits: Limits { min: 1, max: None },
+        });
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::TableTypeMismatch {
+                expected: RefType::FuncRef,
+                found: RefType::ExternRef
+            })
+        );
+
+        // 8. br_table with mismatched target arities must fail.
+        let m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+            vec![
+                Instr::Block(BlockType::Empty),
+                Instr::I32Const(0),
+                Instr::BrTable {
+                    targets: vec![0],
+                    default: 1, // func expects i32, inner block expects empty
+                },
+                Instr::End,
+                Instr::I32Const(0),
+                Instr::End,
+            ],
+        );
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::TypeMismatch { .. })
+        ));
+
+        // 9. Extended const exprs (i32.add/sub/mul) are valid, mutable global.get is invalid.
+        let mut m = Module::default();
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![
+                Instr::I32Const(6),
+                Instr::I32Const(7),
+                Instr::I32Mul,
+                Instr::End,
+            ],
+        });
+        validate_module(m).expect("extended const expr valid");
+
+        let mut m = Module::default();
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+            },
+            init: vec![Instr::I32Const(1), Instr::End],
+        });
+        m.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![Instr::GlobalGet(0), Instr::End],
+        });
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::InvalidConstExpr(_))
+        ));
+    }
 }

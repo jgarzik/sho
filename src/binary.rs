@@ -1713,4 +1713,139 @@ mod tests {
             }))
         );
     }
+
+    #[test]
+    fn decode_custom_sections_all_elem_and_data_modes_and_typed_select() {
+        // Hand-assembled module with custom sections, DataCount, passive/active data,
+        // active/passive/declarative elem flags 0..=7, and typed select (0x1C).
+        let mut w = Vec::new();
+        w.extend_from_slice(&WASM_MAGIC);
+        w.extend_from_slice(&WASM_VERSION);
+        // Custom section (0) before Type: name "hi", payload [1, 2]
+        w.extend_from_slice(&[0x00, 0x05, 0x02, b'h', b'i', 0x01, 0x02]);
+        // Type section (1): 1 type () -> ()
+        w.extend_from_slice(&[0x01, 0x04, 0x01, 0x60, 0x00, 0x00]);
+        // Function section (3): 1 func of type 0
+        w.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        // Table section (4): 1 funcref table min=2, 1 externref table min=1
+        w.extend_from_slice(&[0x04, 0x07, 0x02, 0x70, 0x00, 0x02, 0x6f, 0x00, 0x01]);
+        // Memory section (5): 2 memories (multi-memory)
+        w.extend_from_slice(&[0x05, 0x05, 0x02, 0x00, 0x01, 0x00, 0x01]);
+        // Element section (9): flags 0, 1, 2, 3, 4, 5, 6, 7
+        let elem_payload: &[u8] = &[
+            0x08, // 8 segments
+            0x00, 0x41, 0x00, 0x0b, 0x01, 0x00, // flag 0: active table 0, [func 0]
+            0x01, 0x00, 0x01, 0x00, // flag 1: passive, [func 0]
+            0x02, 0x00, 0x41, 0x00, 0x0b, 0x00, 0x01, 0x00, // flag 2: active explicit table 0
+            0x03, 0x00, 0x01, 0x00, // flag 3: declarative
+            0x04, 0x41, 0x00, 0x0b, 0x01, 0xd2, 0x00, 0x0b, // flag 4: active exprs
+            0x05, 0x6f, 0x01, 0xd0, 0x6f, 0x0b, // flag 5: passive externref expr
+            0x06, 0x01, 0x41, 0x00, 0x0b, 0x6f, 0x01, 0xd0, 0x6f,
+            0x0b, // flag 6: active table 1
+            0x07, 0x70, 0x01, 0xd0, 0x70, 0x0b, // flag 7: declarative funcref expr
+        ];
+        w.push(0x09);
+        w.push(elem_payload.len() as u8);
+        w.extend_from_slice(elem_payload);
+        // DataCount section (12): 3 segments
+        w.extend_from_slice(&[0x0c, 0x01, 0x03]);
+        // Code section (10): func using typed select 0x1c 0x01 0x70 (funcref)
+        let body: &[u8] = &[
+            0x00, // 0 locals
+            0xd0, 0x70, // ref.null funcref
+            0xd0, 0x70, // ref.null funcref
+            0x41, 0x01, // i32.const 1
+            0x1c, 0x01, 0x70, // select (funcref)
+            0x1a, // drop
+            0x0b, // end
+        ];
+        w.extend_from_slice(&[0x0a, (body.len() + 2) as u8, 0x01, body.len() as u8]);
+        w.extend_from_slice(body);
+        // Data section (11): flags 0, 1, 2
+        let data_payload: &[u8] = &[
+            0x03, // 3 segments
+            0x00, 0x41, 0x00, 0x0b, 0x01, b'a', // flag 0: active mem 0
+            0x01, 0x01, b'b', // flag 1: passive
+            0x02, 0x01, 0x41, 0x04, 0x0b, 0x01, b'c', // flag 2: active mem 1
+        ];
+        w.push(0x0b);
+        w.push(data_payload.len() as u8);
+        w.extend_from_slice(data_payload);
+
+        let m = decode_module(&w).expect("valid module with all elem/data flags");
+        assert_eq!(m.elements.len(), 8);
+        assert_eq!(m.data_count, Some(3));
+        assert_eq!(m.data.len(), 3);
+        assert!(matches!(
+            m.data[0].mode,
+            DataMode::Active { mem_idx: 0, .. }
+        ));
+        assert!(matches!(m.data[1].mode, DataMode::Passive));
+        assert!(matches!(
+            m.data[2].mode,
+            DataMode::Active { mem_idx: 1, .. }
+        ));
+        assert!(
+            m.codes[0]
+                .body
+                .contains(&Instr::Select(Some(ValType::FuncRef)))
+        );
+    }
+
+    #[test]
+    fn reject_malformed_binaries_and_all_deferred_core3_prefixes() {
+        // Invalid UTF-8 in custom section name.
+        let bad_utf8 = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x03, 0x02, 0xff, 0xfe,
+        ];
+        assert_eq!(decode_module(bad_utf8), Err(DecodeError::InvalidUtf8));
+
+        // Section length mismatch (extra unconsumed byte in Type section).
+        let bad_len = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,
+        ];
+        assert!(matches!(
+            decode_module(bad_len),
+            Err(DecodeError::SectionLengthMismatch { section: 1, .. })
+        ));
+
+        // Function/code count mismatch.
+        let count_mismatch = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00,
+        ];
+        assert_eq!(
+            decode_module(count_mismatch),
+            Err(DecodeError::FunctionCodeCountMismatch {
+                functions: 1,
+                bodies: 0
+            })
+        );
+
+        // Deferred instruction prefixes fail explicitly.
+        assert!(matches!(
+            Reader::new(&[0xfb, 0x00]).read_instr(),
+            Err(DecodeError::UnsupportedFeature(_))
+        ));
+        assert!(matches!(
+            Reader::new(&[0xfe, 0x00]).read_instr(),
+            Err(DecodeError::UnsupportedFeature(_))
+        ));
+        assert!(matches!(
+            Reader::new(&[0x08, 0x00]).read_instr(),
+            Err(DecodeError::UnsupportedFeature(_))
+        ));
+        assert!(matches!(
+            Reader::new(&[0x14, 0x00]).read_instr(),
+            Err(DecodeError::UnsupportedFeature(_))
+        ));
+        assert!(matches!(
+            Reader::new(&[0xfc, 0x99, 0x01]).read_instr(),
+            Err(DecodeError::InvalidPrefixOpcode(0xfc, _))
+        ));
+        assert_eq!(
+            Reader::new(&[0x28, 0x80, 0x01, 0x00]).read_instr(),
+            Err(DecodeError::InvalidMemArgAlign(128))
+        );
+    }
 }
