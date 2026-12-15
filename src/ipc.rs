@@ -449,16 +449,19 @@ impl CapTable {
     pub fn close_all(&mut self) {
         self.free_slots.clear();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.retired {
+                continue;
+            }
             if let Some(mut ep) = slot.endpoint.take() {
                 ep.close();
-            }
-            slot.rights = Rights::NONE;
-            if slot.generation >= 0x7fff {
-                slot.retired = true;
-            } else {
+                slot.rights = Rights::NONE;
+                if slot.generation >= 0x7fff {
+                    slot.retired = true;
+                    continue;
+                }
                 slot.generation += 1;
-                self.free_slots.push(idx as u16);
             }
+            self.free_slots.push(idx as u16);
         }
     }
 }
@@ -601,5 +604,28 @@ mod tests {
             assert!(table.get(h, Rights::SEND).is_ok());
         }
         assert_eq!(table.slots.len(), 8);
+
+        // Repeated close_all on already-empty slots must not burn generations or prematurely retire.
+        let mut t2 = CapTable::new();
+        let (tx, _rx) = ChannelEndpoint::pair(1, 16);
+        let h = t2.insert(tx).unwrap();
+        t2.revoke(h).unwrap();
+        let gen_after_revoke = t2.slots[0].generation;
+        for _ in 0..5 {
+            t2.close_all();
+        }
+        assert_eq!(t2.slots[0].generation, gen_after_revoke);
+        assert!(!t2.slots[0].retired);
+
+        // Vacated slot at final generation 0x7fff must remain usable once after close_all.
+        t2.slots[0].generation = 0x7fff;
+        t2.close_all();
+        assert!(!t2.slots[0].retired);
+        let (tx_final, _rx_final) = ChannelEndpoint::pair(1, 16);
+        let h_final = t2.insert(tx_final).unwrap();
+        assert_eq!(h_final.slot(), 0);
+        assert_eq!(h_final.generation(), 0x7fff);
+        t2.close_all();
+        assert!(t2.slots[0].retired);
     }
 }

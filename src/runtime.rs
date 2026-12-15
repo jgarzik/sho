@@ -979,16 +979,12 @@ impl Instance {
         results: &mut [Val],
     ) -> Result<(), Trap> {
         ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
-        // Heap-owned buffers (`memory_views`, `globals`, `call_args`, `call_rets`,
-        // `trap_frame`, `compiled.func_ptrs`) never move after instantiation; only
-        // `ctx.instance` must be refreshed in case the caller moved `Instance`.
-        self.ctx.instance = &raw mut *self;
-        debug_assert_eq!(self.ctx.memories, self.memory_views.as_mut_ptr());
-        debug_assert_eq!(self.ctx.globals, self.globals.as_mut_ptr());
-        debug_assert_eq!(self.ctx.func_ptrs, self.compiled.func_ptrs().as_ptr());
-        debug_assert_eq!(self.ctx.call_args, self.call_args.as_mut_ptr());
-        debug_assert_eq!(self.ctx.call_rets, self.call_rets.as_mut_ptr());
-        debug_assert_eq!(self.ctx.trap_frame, &raw mut *self.trap_frame);
+        if !self.on_external_fiber && self.owned_stack.is_none() {
+            let stack =
+                FiberStack::new(self.stack_bytes).map_err(|e| Trap::HostError(e.to_string()))?;
+            self.apply_stack_bounds(stack.bounds());
+            self.owned_stack = Some(stack);
+        }
         self.last_host_error = None;
         self.pending_trap = None;
         self.trap_frame.has_trapped_fuel = 0;
@@ -1002,35 +998,37 @@ impl Instance {
             .first()
             .map_or(ptr::null_mut(), |m| m.base);
         let initial_fuel = self.ctx.fuel_remaining;
-        let trap_frame_ptr = &raw mut *self.trap_frame;
-        let vmctx_ptr = (&raw mut *self.ctx).cast::<u8>();
+
+        // Refresh all cached `VmCtx` / `TrapFrame` raw pointers AFTER all `self`
+        // mutations so provenance is fresh under Stacked/Tree Borrows.
+        self.sync_ctx_pointers();
 
         let code = if self.on_external_fiber {
+            let trap_frame_ptr = self.ctx.trap_frame;
+            let vmctx_ptr = (&raw mut *self.ctx).cast::<u8>();
             let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
             // SAFETY: Already executing on the kernel's guarded `FiberStack`.
             unsafe {
                 (enter_jit_fn())(trap_frame_ptr, vmctx_ptr, func_ptr, mem0_base, initial_fuel)
             }
         } else {
-            if self.owned_stack.is_none() {
-                let stack = FiberStack::new(self.stack_bytes)
-                    .map_err(|e| Trap::HostError(e.to_string()))?;
-                self.apply_stack_bounds(stack.bounds());
-                self.owned_stack = Some(stack);
-            }
-            let stack = self.owned_stack.as_mut().expect("allocated above");
-
             let mut call_state = DirectCallArgs {
                 caller_rsp: 0,
-                trap_frame: trap_frame_ptr,
-                vmctx: vmctx_ptr,
+                trap_frame: self.ctx.trap_frame,
+                vmctx: (&raw mut *self.ctx).cast::<u8>(),
                 func_ptr,
                 mem0_base,
                 initial_fuel,
                 code: 0,
             };
+            let stack = self.owned_stack.as_mut().expect("allocated above");
             let fiber_rsp =
                 stack.init_frame(direct_call_fiber_entry, (&raw mut call_state).cast::<u8>());
+            // Refresh `ctx.instance` and `vmctx` after `self.owned_stack` borrow ends.
+            self.ctx.instance = &raw mut *self;
+            let trap_frame_ptr = self.ctx.trap_frame;
+            call_state.trap_frame = trap_frame_ptr;
+            call_state.vmctx = (&raw mut *self.ctx).cast::<u8>();
 
             {
                 let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
@@ -1118,7 +1116,7 @@ fn validate_host_val(
 }
 
 /// Evaluates a validated constant initializer expression into a raw 64-bit slot.
-pub fn eval_const_expr(instrs: &[Instr], globals: &[RawVal]) -> RawVal {
+pub(crate) fn eval_const_expr(instrs: &[Instr], globals: &[RawVal]) -> RawVal {
     let mut stack: Vec<u64> = Vec::new();
     for instr in instrs {
         match *instr {
@@ -1288,17 +1286,20 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
             let num_params = entry.params.len();
             let num_results = entry.results.len();
 
+            let call_args_ptr = ctx_ref.call_args;
+            let call_rets_ptr = ctx_ref.call_rets;
+
             let mut stack_args = [Val::I32(0); 8];
             let mut heap_args: Vec<Val> = Vec::new();
             let args: &[Val] = if num_params <= stack_args.len() {
                 for (i, &ty) in entry.params.iter().enumerate() {
-                    stack_args[i] = Val::from_raw(ty, inst.call_args[i]);
+                    stack_args[i] = Val::from_raw(ty, *call_args_ptr.add(i));
                 }
                 &stack_args[..num_params]
             } else {
                 heap_args.reserve_exact(num_params);
                 for (i, &ty) in entry.params.iter().enumerate() {
-                    heap_args.push(Val::from_raw(ty, inst.call_args[i]));
+                    heap_args.push(Val::from_raw(ty, *call_args_ptr.add(i)));
                 }
                 &heap_args
             };
@@ -1341,7 +1342,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
                         }
                     }
                     for (i, &v) in rets.iter().enumerate() {
-                        inst.call_rets[i] = v.to_raw();
+                        *call_rets_ptr.add(i) = v.to_raw();
                     }
                     Ok(rets.first().map_or(0, |v| v.to_raw().as_u64()))
                 }
@@ -1410,7 +1411,8 @@ pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) ->
 }
 
 pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u32) -> i32 {
-    let inst = unsafe { VmCtx::instance_mut(ctx) };
+    let ctx_ref = unsafe { VmCtx::as_mut(ctx) };
+    let inst = unsafe { &mut *ctx_ref.instance };
     let idx = mem_idx as usize;
     let Some(new_total) = inst.total_memory_pages.checked_add(delta) else {
         return -1;
@@ -1421,7 +1423,10 @@ pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, de
     match inst.memories[idx].grow(delta) {
         Some(old) => {
             inst.total_memory_pages = new_total;
-            inst.memory_views[idx].byte_len = inst.memories[idx].byte_len();
+            // Update `MemoryView::byte_len` through `ctx_ref.memories` so JIT's
+            // cached pointer provenance is never invalidated by retagging the Vec.
+            let new_len = inst.memories[idx].byte_len();
+            unsafe { (*ctx_ref.memories.add(idx)).byte_len = new_len };
             old as i32
         }
         None => -1,

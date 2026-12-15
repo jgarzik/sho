@@ -6,6 +6,7 @@
 //! suspended cleanly on blocking capability-checked IPC.
 
 use std::collections::{HashMap, VecDeque};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -20,13 +21,19 @@ use crate::runtime::{
     FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Instance, InstanceConfig, LinkError, Val,
     VmCtx,
 };
-use crate::trap::{Trap, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler};
+use crate::trap::{
+    Trap, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
+};
 
 /// Default maximum byte length of one `sho.log` message (64 KiB).
 pub const DEFAULT_MAX_LOG_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// Default maximum cumulative retained `sho.log` bytes per domain (1 MiB).
 pub const DEFAULT_MAX_LOG_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Default maximum number of retained `sho.log` entries per domain (prevents
+/// unbounded `Vec<String>` growth via repeated empty/tiny log calls).
+pub const DEFAULT_MAX_LOG_ENTRIES: usize = 4_096;
 
 /// Final outcome of a completed or trapped domain.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +56,8 @@ pub struct DomainSpec {
     pub max_log_message_bytes: usize,
     /// Maximum cumulative bytes retained across all `sho.log` calls (default: 1 MiB).
     pub max_log_total_bytes: usize,
+    /// Maximum number of retained `sho.log` entries (default: 4,096).
+    pub max_log_entries: usize,
 }
 
 impl DomainSpec {
@@ -63,6 +72,7 @@ impl DomainSpec {
             stack_bytes: DEFAULT_FIBER_STACK_BYTES,
             max_log_message_bytes: DEFAULT_MAX_LOG_MESSAGE_BYTES,
             max_log_total_bytes: DEFAULT_MAX_LOG_TOTAL_BYTES,
+            max_log_entries: DEFAULT_MAX_LOG_ENTRIES,
         }
     }
 }
@@ -72,15 +82,17 @@ struct LogBuffer {
     total_bytes: usize,
     max_message_bytes: usize,
     max_total_bytes: usize,
+    max_entries: usize,
 }
 
 impl LogBuffer {
-    fn new(max_message_bytes: usize, max_total_bytes: usize) -> Self {
+    fn new(max_message_bytes: usize, max_total_bytes: usize, max_entries: usize) -> Self {
         Self {
             entries: Vec::new(),
             total_bytes: 0,
             max_message_bytes,
             max_total_bytes,
+            max_entries,
         }
     }
 }
@@ -140,11 +152,16 @@ enum YieldReason {
     Finished,
 }
 
-/// Per-domain mutable execution state accessed only by the worker currently running the fiber.
+/// Per-domain mutable execution state split conceptually into fiber-owned fields
+/// (`entry_export`, `args`, `instance`, `outcome`) and scheduler-owned fields
+/// (`saved_rsp`, `worker_sched_rsp`, `started`, `yield_reason`, `yields`,
+/// `trap_frame_ptr`). Accessed via raw field pointers across `fiber_switch` so
+/// fiber-stack borrows and scheduler transitions never form overlapping `&mut`.
 struct DomainExec {
     entry_export: String,
     args: Vec<Val>,
     instance: Box<Instance>,
+    trap_frame_ptr: *mut TrapFrame,
     stack: FiberStack,
     saved_rsp: usize,
     worker_sched_rsp: usize,
@@ -157,13 +174,58 @@ struct DomainExec {
     _cancelled: Arc<AtomicBool>,
 }
 
+/// RAII raw-pointer owner for a heap-allocated [`DomainExec`].
+///
+/// Moving `RawDomainExec` into and out of `DomainSlot::exec` never retags
+/// `Box`'s `Unique` pointer while a suspended fiber stack holds live borrows
+/// into fiber-owned fields (`instance`, etc.).
+struct RawDomainExec(NonNull<DomainExec>);
+
+// SAFETY: Exclusively owns its `DomainExec` allocation and is transferred
+// between worker threads only while the fiber is suspended.
+unsafe impl Send for RawDomainExec {}
+
+impl RawDomainExec {
+    fn new(exec: DomainExec) -> Self {
+        let ptr = Box::into_raw(Box::new(exec));
+        // SAFETY: `Box::into_raw` is always non-null.
+        Self(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *mut DomainExec {
+        self.0.as_ptr()
+    }
+
+    /// Reclaims the owned `Box<DomainExec>` once the fiber has never started or
+    /// has completely finished (zero suspended references remain).
+    ///
+    /// # Safety
+    /// Caller guarantees no fiber frame or TLS pointer holds any reference into
+    /// this `DomainExec`.
+    unsafe fn into_box(self) -> Box<DomainExec> {
+        let ptr = self.0.as_ptr();
+        std::mem::forget(self);
+        // SAFETY: Allocated via `Box::into_raw`; exclusive ownership guaranteed.
+        unsafe { Box::from_raw(ptr) }
+    }
+}
+
+impl Drop for RawDomainExec {
+    fn drop(&mut self) {
+        // SAFETY: Allocated via `Box::into_raw`; dropped only during teardown
+        // after no suspended fiber references remain.
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+    }
+}
+
 /// Shared scheduler cell for one domain.
 struct DomainSlot {
     id: DomainId,
     home_worker: usize,
     cancelled: Arc<AtomicBool>,
     state: Mutex<SchedState>,
-    exec: Mutex<Option<Box<DomainExec>>>,
+    exec: Mutex<Option<RawDomainExec>>,
     completion: Arc<(Mutex<Option<DomainOutcome>>, Condvar)>,
 }
 
@@ -279,10 +341,15 @@ fn current_fiber_yield(reason: YieldReason) -> bool {
     let maybe_ptrs = ACTIVE_FIBER.with(|cell| {
         let borrow = cell.borrow();
         let ctx = borrow.as_ref()?;
-        let exec = unsafe { &mut *ctx.exec_ptr };
-        exec.yield_reason = reason;
-        exec.yields += 1;
-        Some((&raw mut exec.saved_rsp, exec.worker_sched_rsp))
+        let exec_ptr = ctx.exec_ptr;
+        // SAFETY: Touch ONLY scheduler-owned fields via raw field pointers
+        // (never forming `&mut DomainExec`) so fiber-owned borrows (`&mut Instance`)
+        // remain disjoint and unaliased across the yield.
+        unsafe {
+            (*exec_ptr).yield_reason = reason;
+            (*exec_ptr).yields += 1;
+            Some((&raw mut (*exec_ptr).saved_rsp, (*exec_ptr).worker_sched_rsp))
+        }
     });
     let Some((save_rsp_ptr, sched_rsp)) = maybe_ptrs else {
         return false;
@@ -299,29 +366,41 @@ unsafe extern "C" fn kernel_fuel_yield_hook(_ctx: *mut VmCtx) {
 /// Runs `start` (if present) and the entry export inside a nested Rust frame so
 /// all owned locals (`entry_export`, `args`, intermediate errors) are dropped
 /// before `fiber_entry`'s final non-returning `fiber_switch`.
+///
+/// Only accesses the fiber-owned fields (`entry_export`, `args`, `instance`,
+/// `outcome`) via raw field pointers so scheduler-owned fields remain disjoint.
 #[inline(never)]
-fn run_fiber_body(exec: &mut DomainExec) {
-    let export = std::mem::take(&mut exec.entry_export);
-    let args = std::mem::take(&mut exec.args);
-    let res = match exec.instance.run_start() {
-        Ok(()) => match exec.instance.call(&export, &args) {
+unsafe fn run_fiber_body(exec_ptr: *mut DomainExec) {
+    // SAFETY: Fiber exclusively owns `entry_export`, `args`, `instance`, `outcome`;
+    // field projections off `*mut DomainExec` never create `&mut DomainExec`.
+    let (export, args, instance) = unsafe {
+        let export = std::mem::take(&mut (*exec_ptr).entry_export);
+        let args = std::mem::take(&mut (*exec_ptr).args);
+        let instance = &mut (*exec_ptr).instance;
+        (export, args, instance)
+    };
+    let res = match instance.run_start() {
+        Ok(()) => match instance.call(&export, &args) {
             Ok(vals) => Ok(vals),
             Err(LinkError::Trap(t)) => Err(t),
             Err(other) => Err(Trap::HostError(other.to_string())),
         },
         Err(t) => Err(t),
     };
-    exec.outcome = Some(res);
+    // SAFETY: Fiber exclusively owns `outcome` until `fiber_switch` signals `Finished`.
+    unsafe { (*exec_ptr).outcome = Some(res) };
 }
 
 extern "C" fn fiber_entry(arg: *mut u8) -> ! {
-    // SAFETY: `arg` points to the active `DomainExec` owned exclusively while running.
-    let exec = unsafe { &mut *arg.cast::<DomainExec>() };
-    run_fiber_body(exec);
-    exec.yield_reason = YieldReason::Finished;
+    let exec_ptr = arg.cast::<DomainExec>();
+    // SAFETY: `exec_ptr` points to the heap-pinned `RawDomainExec` owned exclusively while running.
+    unsafe { run_fiber_body(exec_ptr) };
     // SAFETY: Switch back to the scheduler worker for teardown; never resumed.
-    // All non-Copy locals were dropped when `run_fiber_body` returned.
-    unsafe { fiber_switch(&raw mut exec.saved_rsp, exec.worker_sched_rsp) };
+    // All non-Copy locals and `&mut Instance` borrows were dropped when `run_fiber_body` returned.
+    unsafe {
+        (*exec_ptr).yield_reason = YieldReason::Finished;
+        fiber_switch(&raw mut (*exec_ptr).saved_rsp, (*exec_ptr).worker_sched_rsp);
+    }
     unreachable!("completed fiber resumed");
 }
 
@@ -387,6 +466,7 @@ impl Kernel {
         let logs = Arc::new(Mutex::new(LogBuffer::new(
             spec.max_log_message_bytes,
             spec.max_log_total_bytes,
+            spec.max_log_entries,
         )));
 
         let mut imports = spec.extra_imports;
@@ -398,11 +478,13 @@ impl Kernel {
         instance.set_stack_bounds(stack.bounds());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
         instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
+        let trap_frame_ptr = instance.trap_frame_ptr();
 
-        let mut exec = Box::new(DomainExec {
+        let exec = RawDomainExec::new(DomainExec {
             entry_export: spec.entry_export,
             args: spec.args,
             instance,
+            trap_frame_ptr,
             stack,
             saved_rsp: 0,
             worker_sched_rsp: 0,
@@ -414,8 +496,15 @@ impl Kernel {
             logs,
             _cancelled: Arc::clone(&cancelled),
         });
-        let exec_raw: *mut DomainExec = &raw mut *exec;
-        exec.saved_rsp = exec.stack.init_frame(fiber_entry, exec_raw.cast::<u8>());
+        let exec_raw = exec.as_ptr();
+        // SAFETY: `exec_raw` is exclusively owned here before publishing `slot`;
+        // project `stack` and `saved_rsp` via raw field pointers.
+        unsafe {
+            let saved = (*exec_raw)
+                .stack
+                .init_frame(fiber_entry, exec_raw.cast::<u8>());
+            (*exec_raw).saved_rsp = saved;
+        }
 
         let completion = Arc::new((Mutex::new(None), Condvar::new()));
         let slot = Arc::new(DomainSlot {
@@ -527,25 +616,31 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
         *st = SchedState::Running;
     }
 
-    let mut exec = slot
+    let exec = slot
         .exec
         .lock()
         .unwrap()
         .take()
         .expect("runnable domain holds exec state");
+    let exec_ptr = exec.as_ptr();
 
     // If cancelled before ever starting its fiber, tear down immediately with zero
     // suspended Rust frames on the fiber stack.
-    if !exec.started && slot.cancelled.load(Ordering::SeqCst) {
-        finish_domain(shared, &slot, exec, Err(Trap::Cancelled));
+    let started = unsafe { (*exec_ptr).started };
+    if !started && slot.cancelled.load(Ordering::SeqCst) {
+        // SAFETY: Fiber never started; zero suspended references exist.
+        let boxed = unsafe { exec.into_box() };
+        finish_domain(shared, &slot, boxed, Err(Trap::Cancelled));
         return;
     }
 
-    exec.started = true;
-    exec.yield_reason = YieldReason::None;
-
-    let exec_ptr: *mut DomainExec = &raw mut *exec;
-    let trap_frame_ptr = exec.instance.trap_frame_ptr();
+    // SAFETY: Scheduler exclusively owns scheduler fields (`started`, `yield_reason`,
+    // `trap_frame_ptr`, `worker_sched_rsp`, `saved_rsp`) while fiber is suspended.
+    let trap_frame_ptr = unsafe {
+        (*exec_ptr).started = true;
+        (*exec_ptr).yield_reason = YieldReason::None;
+        (*exec_ptr).trap_frame_ptr
+    };
     {
         let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
         let _fiber_guard = ActiveFiberGuard::activate(ActiveFiberCtx {
@@ -554,12 +649,16 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
             shared: Arc::clone(shared),
         });
 
-        // SAFETY: `exec` is pinned in its `Box` for the entire slice; switches into the fiber
-        // stack and returns when the fiber yields, blocks, or finishes.
-        unsafe { fiber_switch(&raw mut exec.worker_sched_rsp, exec.saved_rsp) };
+        // SAFETY: `exec_ptr` is heap-pinned by `RawDomainExec` with no `Box`
+        // retagging; switches into the fiber stack and returns when the fiber
+        // yields, blocks, or finishes.
+        unsafe {
+            fiber_switch(&raw mut (*exec_ptr).worker_sched_rsp, (*exec_ptr).saved_rsp);
+        }
     }
 
-    let reason = exec.yield_reason;
+    // SAFETY: Fiber has returned to scheduler; read `yield_reason` via raw pointer.
+    let reason = unsafe { (*exec_ptr).yield_reason };
     match reason {
         YieldReason::Preempt => {
             *slot.exec.lock().unwrap() = Some(exec);
@@ -592,8 +691,11 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
             }
         }
         YieldReason::Finished | YieldReason::None => {
-            let result = exec.outcome.take().unwrap_or(Err(Trap::Unreachable));
-            finish_domain(shared, &slot, exec, result);
+            // SAFETY: Fiber exited `run_fiber_body` and will never be resumed;
+            // zero references into `DomainExec` remain on its stack.
+            let mut boxed = unsafe { exec.into_box() };
+            let result = boxed.outcome.take().unwrap_or(Err(Trap::Unreachable));
+            finish_domain(shared, &slot, boxed, result);
         }
     }
 }
@@ -604,6 +706,10 @@ fn validate_guest_recv_buf(
     buf_cap: u32,
     out_len_ptr: u32,
 ) -> bool {
+    // Reject capacities > i32::MAX so successful byte counts never wrap negative.
+    if buf_cap > i32::MAX as u32 {
+        return false;
+    }
     let Some(mem) = caller.memory(0) else {
         return false;
     };
@@ -650,7 +756,8 @@ fn register_kernel_abi(
                 let byte_len = len as usize;
                 {
                     let buf = logs.lock().unwrap();
-                    if byte_len > buf.max_message_bytes
+                    if buf.entries.len() >= buf.max_entries
+                        || byte_len > buf.max_message_bytes
                         || buf
                             .total_bytes
                             .checked_add(byte_len)
@@ -688,10 +795,11 @@ fn register_kernel_abi(
                     }
                 };
                 let mut buf = logs.lock().unwrap();
-                if buf
-                    .total_bytes
-                    .checked_add(owned.len())
-                    .is_none_or(|t| t > buf.max_total_bytes)
+                if buf.entries.len() >= buf.max_entries
+                    || buf
+                        .total_bytes
+                        .checked_add(owned.len())
+                        .is_none_or(|t| t > buf.max_total_bytes)
                 {
                     rets[0] = Val::I32(-4);
                     return Ok(());
@@ -939,6 +1047,10 @@ fn register_kernel_abi(
                         }
                         Err(ChannelError::BufferTooSmall(needed)) => {
                             drop(block_guard);
+                            if needed > i32::MAX as usize {
+                                rets[0] = Val::I32(-3);
+                                return Ok(());
+                            }
                             if out_len_ptr != 0
                                 && caller
                                     .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
@@ -1031,10 +1143,11 @@ fn register_kernel_abi(
                         }
                     }
                     Err(ChannelError::BufferTooSmall(needed)) => {
-                        if out_len_ptr != 0
-                            && caller
-                                .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
-                                .is_err()
+                        if needed > i32::MAX as usize
+                            || (out_len_ptr != 0
+                                && caller
+                                    .write_bytes(out_len_ptr, &(needed as u32).to_le_bytes())
+                                    .is_err())
                         {
                             -3
                         } else {
@@ -2040,5 +2153,57 @@ mod tests {
         sspec.caps = scaps;
         let sout = kernel.spawn(sspec).unwrap().join();
         assert_eq!(sout.result, Ok(vec![Val::I32(-1), Val::I32(-3)]));
+
+        // 3. Empty `sho.log(0, 0)` calls are bounded by `max_log_entries` (prevents OOM DoS).
+        let mut empty_log_mod = Module::default();
+        empty_log_mod.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        });
+        empty_log_mod.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32, ValType::I32, ValType::I32],
+        });
+        empty_log_mod.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "log".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        empty_log_mod.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        empty_log_mod.functions.push(1);
+        empty_log_mod.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        empty_log_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::I32Const(0),
+                Instr::Call(0),
+                Instr::I32Const(0),
+                Instr::I32Const(0),
+                Instr::Call(0),
+                Instr::I32Const(0),
+                Instr::I32Const(0),
+                Instr::Call(0),
+                Instr::End,
+            ],
+        });
+        let mut espec = DomainSpec::new(compile(empty_log_mod), "run");
+        espec.caps.set_allow_log(true);
+        espec.max_log_entries = 2;
+        let eout = kernel.spawn(espec).unwrap().join();
+        assert_eq!(
+            eout.result,
+            Ok(vec![Val::I32(0), Val::I32(0), Val::I32(-4)])
+        );
+        assert_eq!(eout.logs.len(), 2);
     }
 }
