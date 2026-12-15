@@ -1,13 +1,13 @@
-//! Guard-page linear memory and W^X executable code arenas for x86-64 Linux.
+//! Guard-page linear memory, W^X executable code arenas, and RAII `mmap`
+//! wrappers for x86-64 Linux.
 //!
+//! - [`MmapRegion`] centralizes all `mmap`/`mprotect`/`munmap` syscalls behind
+//!   a single RAII owner with compile-time W^X protection enums ([`Prot`]).
 //! - [`CodeArena`] allocates anonymous `RW` pages, copies assembled x86-64-v3
-//!   bytes, and switches protections to `RX` (`PROT_READ | PROT_EXEC`) before
-//!   execution. Pages are never simultaneously writable and executable.
+//!   bytes, and transitions protections to `RX` before execution.
 //! - [`LinearMemory`] reserves an 8 GiB + 64 KiB `PROT_NONE` virtual slab
 //!   (`MAP_NORESERVE`) and enables active 64 KiB WebAssembly pages in place
-//!   with `mprotect(PROT_READ | PROT_WRITE)`. Any 32-bit guest address plus
-//!   32-bit `memarg` offset stays inside the guard slab, allowing zero-branch
-//!   bounds checks backed by `SIGSEGV` recovery.
+//!   with `mprotect(PROT_READ | PROT_WRITE)`.
 
 use std::fmt;
 use std::ptr::{self, NonNull};
@@ -18,6 +18,55 @@ use crate::binary::{MAX_MEM32_PAGES, PAGE_SIZE};
 ///
 /// Maximum effective offset is `u32::MAX + u32::MAX + 8 < 0x2_0001_0000`.
 pub const GUARD_SLAB_BYTES: usize = (8usize << 30) + (PAGE_SIZE as usize);
+
+/// Validated byte offset into a published [`CodeArena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CodeOffset(pub usize);
+
+impl CodeOffset {
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// Memory protection state enforcing W^X at the type level (no `RWX` variant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Prot {
+    None,
+    ReadWrite,
+    ReadExec,
+}
+
+impl Prot {
+    #[inline]
+    const fn to_libc(self) -> libc::c_int {
+        match self {
+            Self::None => libc::PROT_NONE,
+            Self::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+            Self::ReadExec => libc::PROT_READ | libc::PROT_EXEC,
+        }
+    }
+}
+
+/// Anonymous mapping mode for [`MmapRegion::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapKind {
+    PrivateAnon,
+    PrivateAnonNoReserve,
+}
+
+impl MapKind {
+    #[inline]
+    const fn to_libc(self) -> libc::c_int {
+        match self {
+            Self::PrivateAnon => libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            Self::PrivateAnonNoReserve => {
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE
+            }
+        }
+    }
+}
 
 /// Errors returned by virtual-memory allocation and protection operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,71 +92,145 @@ fn last_errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-fn round_up_page(len: usize) -> usize {
+pub(crate) fn round_up_page(len: usize) -> Result<usize, MemoryError> {
     let page = crate::host_page_size();
     len.checked_add(page - 1)
-        .map_or(usize::MAX & !(page - 1), |n| n & !(page - 1))
+        .map(|n| n & !(page - 1))
+        .ok_or(MemoryError::LimitExceeded)
+}
+
+/// RAII owner of an anonymous Linux `mmap` virtual memory region.
+///
+/// Always unmaps the reservation on [`Drop`], including on partial
+/// initialization failures after `mmap` succeeds.
+pub(crate) struct MmapRegion {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: An `MmapRegion` exclusively owns its anonymous mapping and has no
+// thread affinity; moving it across threads is safe.
+unsafe impl Send for MmapRegion {}
+
+impl MmapRegion {
+    /// Reserves `len` bytes (`len > 0`) with initial `prot` and mapping `kind`.
+    pub(crate) fn new(len: usize, prot: Prot, kind: MapKind) -> Result<Self, MemoryError> {
+        if len == 0 {
+            return Err(MemoryError::LimitExceeded);
+        }
+        // SAFETY: Anonymous private mapping with validated non-zero length and
+        // typed Linux `PROT_*` / `MAP_*` flags.
+        let raw =
+            unsafe { libc::mmap(ptr::null_mut(), len, prot.to_libc(), kind.to_libc(), -1, 0) };
+        if raw == libc::MAP_FAILED {
+            return Err(MemoryError::MmapFailed(last_errno()));
+        }
+        let base = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
+        Ok(Self { base, len })
+    }
+
+    /// Updates page protections on `[offset, offset + len)` after bounds checking.
+    pub(crate) fn protect(&self, offset: usize, len: usize, prot: Prot) -> Result<(), MemoryError> {
+        let end = offset.checked_add(len).ok_or(MemoryError::LimitExceeded)?;
+        if end > self.len {
+            return Err(MemoryError::LimitExceeded);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `[self.base + offset, self.base + end)` lies inside the mapping.
+        let rc = unsafe {
+            libc::mprotect(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                prot.to_libc(),
+            )
+        };
+        if rc != 0 {
+            return Err(MemoryError::MprotectFailed(last_errno()));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn end(&self) -> usize {
+        self.base.as_ptr() as usize + self.len
+    }
+
+    /// Returns a shared byte slice over `[offset, offset + len)`.
+    ///
+    /// # Safety
+    /// The caller must guarantee `[offset, offset + len)` is currently mapped
+    /// with at least read permission (`Prot::ReadWrite` or `Prot::ReadExec`).
+    #[inline]
+    pub(crate) unsafe fn as_slice(&self, offset: usize, len: usize) -> &[u8] {
+        let end = offset.checked_add(len).expect("slice offset overflow");
+        assert!(end <= self.len, "slice out of mmap bounds");
+        // SAFETY: Bounds checked above; readability guaranteed by caller.
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(offset), len) }
+    }
+
+    /// Returns an exclusive mutable byte slice over `[offset, offset + len)`.
+    ///
+    /// # Safety
+    /// The caller must guarantee `[offset, offset + len)` is currently mapped
+    /// writable (`Prot::ReadWrite`).
+    #[inline]
+    pub(crate) unsafe fn as_mut_slice(&mut self, offset: usize, len: usize) -> &mut [u8] {
+        let end = offset.checked_add(len).expect("slice offset overflow");
+        assert!(end <= self.len, "slice out of mmap bounds");
+        // SAFETY: Bounds checked above; writability and uniqueness guaranteed by caller.
+        unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(offset), len) }
+    }
+}
+
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        // SAFETY: `self.base` was allocated via `libc::mmap` with length `self.len`.
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast::<libc::c_void>(), self.len);
+        }
+    }
 }
 
 /// Immutable W^X (`PROT_READ | PROT_EXEC`) machine-code mapping.
 pub struct CodeArena {
-    ptr: NonNull<u8>,
-    mapped_len: usize,
+    region: MmapRegion,
     code_len: usize,
 }
 
-// SAFETY: `CodeArena` is immutable after publication (`PROT_READ | PROT_EXEC`)
-// and may be safely executed concurrently from multiple worker threads.
-unsafe impl Send for CodeArena {}
+// SAFETY: After `publish`, `region` is immutable (`PROT_READ | PROT_EXEC`) and
+// safe to execute concurrently from multiple worker threads.
 unsafe impl Sync for CodeArena {}
 
 impl CodeArena {
-    /// Copies `code` into a fresh anonymous mapping and marks it `PROT_READ | PROT_EXEC`.
+    /// Copies `code` into a fresh anonymous mapping and switches it to `PROT_READ | PROT_EXEC`.
     pub fn publish(code: &[u8]) -> Result<Self, MemoryError> {
-        let mapped_len = round_up_page(code.len().max(1));
-        // SAFETY: Anonymous private RW mapping with valid page-aligned size.
-        let raw = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                mapped_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(MemoryError::MmapFailed(last_errno()));
-        }
-        let ptr = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
+        let mapped_len = round_up_page(code.len().max(1))?;
+        let mut region = MmapRegion::new(mapped_len, Prot::ReadWrite, MapKind::PrivateAnon)?;
 
         if !code.is_empty() {
-            // SAFETY: `ptr` is valid and writable for `mapped_len >= code.len()`.
-            unsafe {
-                ptr::copy_nonoverlapping(code.as_ptr(), ptr.as_ptr(), code.len());
-            }
+            // SAFETY: `region` was just mapped `Prot::ReadWrite` for `mapped_len >= code.len()`.
+            let dst = unsafe { region.as_mut_slice(0, code.len()) };
+            dst.copy_from_slice(code);
         }
 
-        // SAFETY: Switching freshly populated code pages from RW to RX (W^X).
-        let rc = unsafe {
-            libc::mprotect(
-                ptr.as_ptr().cast::<libc::c_void>(),
-                mapped_len,
-                libc::PROT_READ | libc::PROT_EXEC,
-            )
-        };
-        if rc != 0 {
-            let err = last_errno();
-            // SAFETY: Unmap on failure to prevent leaks.
-            unsafe {
-                libc::munmap(ptr.as_ptr().cast::<libc::c_void>(), mapped_len);
-            }
-            return Err(MemoryError::MprotectFailed(err));
-        }
+        // Enforce W^X: transition pages from RW to RX before exposing the arena.
+        // If `protect` fails, `region` automatically unmaps on drop.
+        region.protect(0, mapped_len, Prot::ReadExec)?;
 
         Ok(Self {
-            ptr,
-            mapped_len,
+            region,
             code_len: code.len(),
         })
     }
@@ -115,13 +238,13 @@ impl CodeArena {
     /// Base address of the executable code mapping.
     #[inline]
     pub fn base(&self) -> *const u8 {
-        self.ptr.as_ptr()
+        self.region.as_ptr()
     }
 
     /// Exclusive end address of the mapped code region.
     #[inline]
     pub fn end(&self) -> usize {
-        self.ptr.as_ptr() as usize + self.mapped_len
+        self.region.end()
     }
 
     /// Byte length of the published machine code.
@@ -135,36 +258,41 @@ impl CodeArena {
     /// # Panics
     /// Panics if `offset` lies outside the mapped executable region.
     #[inline]
-    pub fn ptr_at(&self, offset: usize) -> *const u8 {
+    pub fn ptr_at(&self, offset: CodeOffset) -> *const u8 {
         assert!(
-            offset < self.mapped_len,
-            "code offset {offset} out of bounds for arena length {}",
-            self.mapped_len
+            offset.0 < self.region.len(),
+            "code offset {} out of bounds for arena length {}",
+            offset.0,
+            self.region.len()
         );
-        // SAFETY: Bounds checked above against `self.mapped_len`.
-        unsafe { self.ptr.as_ptr().add(offset) }
+        // SAFETY: Bounds checked above against `self.region.len()`.
+        unsafe { self.region.as_ptr().add(offset.0) }
     }
-}
 
-impl Drop for CodeArena {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated with `mmap` of size `self.mapped_len`.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.mapped_len);
-        }
+    /// Casts the verified entry point at `offset` to a typed `extern "C"` function pointer.
+    ///
+    /// # Safety
+    /// Caller must ensure `T` is a function pointer whose ABI matches the
+    /// emitted machine code at `offset`.
+    #[inline]
+    pub(crate) unsafe fn fn_ptr<T: Copy>(&self, offset: CodeOffset) -> T {
+        assert_eq!(
+            std::mem::size_of::<T>(),
+            std::mem::size_of::<*const u8>(),
+            "CodeArena::fn_ptr requires a function-pointer type"
+        );
+        let ptr = self.ptr_at(offset);
+        // SAFETY: Size verified above; ABI compatibility guaranteed by caller.
+        unsafe { std::mem::transmute_copy(&ptr) }
     }
 }
 
 /// Guard-page-backed 32-bit WebAssembly linear memory.
 pub struct LinearMemory {
-    base: NonNull<u8>,
+    region: MmapRegion,
     pages: u32,
     max_pages: u32,
 }
-
-// SAFETY: A `LinearMemory` owns its exclusive mmap slab and is not shared
-// concurrently across threads without external synchronization.
-unsafe impl Send for LinearMemory {}
 
 impl LinearMemory {
     /// Reserves an 8 GiB + 64 KiB `PROT_NONE` virtual slab and commits `initial_pages`.
@@ -181,43 +309,14 @@ impl LinearMemory {
             return Err(MemoryError::LimitExceeded);
         }
 
-        // SAFETY: `PROT_NONE | MAP_NORESERVE` reserves virtual address space only.
-        let raw = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                GUARD_SLAB_BYTES,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(MemoryError::MmapFailed(last_errno()));
-        }
-        let base = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
-
+        let region = MmapRegion::new(GUARD_SLAB_BYTES, Prot::None, MapKind::PrivateAnonNoReserve)?;
         if initial_pages > 0 {
             let bytes = (initial_pages as usize) * (PAGE_SIZE as usize);
-            // SAFETY: `bytes <= 4 GiB < GUARD_SLAB_BYTES`.
-            let rc = unsafe {
-                libc::mprotect(
-                    base.as_ptr().cast::<libc::c_void>(),
-                    bytes,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
-            if rc != 0 {
-                let err = last_errno();
-                unsafe {
-                    libc::munmap(base.as_ptr().cast::<libc::c_void>(), GUARD_SLAB_BYTES);
-                }
-                return Err(MemoryError::MprotectFailed(err));
-            }
+            region.protect(0, bytes, Prot::ReadWrite)?;
         }
 
         Ok(Self {
-            base,
+            region,
             pages: initial_pages,
             max_pages: effective_max,
         })
@@ -225,7 +324,7 @@ impl LinearMemory {
 
     #[inline]
     pub fn base_ptr(&self) -> *mut u8 {
-        self.base.as_ptr()
+        self.region.as_ptr()
     }
 
     #[inline]
@@ -246,15 +345,52 @@ impl LinearMemory {
     /// Returns an immutable slice over the committed linear memory bytes.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `[base, base + byte_len)` is `PROT_READ | PROT_WRITE`.
-        unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.byte_len()) }
+        // SAFETY: `[0, self.byte_len())` is committed `Prot::ReadWrite`.
+        unsafe { self.region.as_slice(0, self.byte_len()) }
     }
 
     /// Returns a mutable slice over the committed linear memory bytes.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `[base, base + byte_len)` is `PROT_READ | PROT_WRITE` and uniquely borrowed.
-        unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr(), self.byte_len()) }
+        let len = self.byte_len();
+        // SAFETY: `[0, len)` is committed `Prot::ReadWrite` and uniquely borrowed.
+        unsafe { self.region.as_mut_slice(0, len) }
+    }
+
+    /// Copies `len` bytes within this linear memory, handling overlapping ranges safely.
+    #[inline]
+    pub fn copy_within_bytes(&mut self, src: usize, dst: usize, len: usize) -> bool {
+        let byte_len = self.byte_len();
+        let Some(src_end) = src.checked_add(len) else {
+            return false;
+        };
+        let Some(dst_end) = dst.checked_add(len) else {
+            return false;
+        };
+        if src_end > byte_len || dst_end > byte_len {
+            return false;
+        }
+        self.as_mut_slice().copy_within(src..src_end, dst);
+        true
+    }
+
+    /// Copies `len` bytes from another linear memory at `src` into `self` at `dst`.
+    #[inline]
+    pub fn copy_from_memory(&mut self, other: &Self, src: usize, dst: usize, len: usize) -> bool {
+        let Some(src_end) = src.checked_add(len) else {
+            return false;
+        };
+        let Some(dst_end) = dst.checked_add(len) else {
+            return false;
+        };
+        let Some(src_slice) = other.as_slice().get(src..src_end) else {
+            return false;
+        };
+        let Some(dst_slice) = self.as_mut_slice().get_mut(dst..dst_end) else {
+            return false;
+        };
+        dst_slice.copy_from_slice(src_slice);
+        true
     }
 
     /// Grows linear memory in place by `delta` 64 KiB pages. Returns previous page count.
@@ -267,30 +403,12 @@ impl LinearMemory {
         if delta > 0 {
             let old_bytes = (old_pages as usize) * (PAGE_SIZE as usize);
             let add_bytes = (delta as usize) * (PAGE_SIZE as usize);
-            // SAFETY: `[base + old_bytes, base + old_bytes + add_bytes)` lies within the
-            // 8 GiB virtual reservation and is newly promoted from `PROT_NONE` to zeroed `RW`.
-            let rc = unsafe {
-                libc::mprotect(
-                    self.base.as_ptr().add(old_bytes).cast::<libc::c_void>(),
-                    add_bytes,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
-            if rc != 0 {
-                return None;
-            }
+            self.region
+                .protect(old_bytes, add_bytes, Prot::ReadWrite)
+                .ok()?;
             self.pages = new_pages;
         }
         Some(old_pages)
-    }
-}
-
-impl Drop for LinearMemory {
-    fn drop(&mut self) {
-        // SAFETY: `self.base` was allocated with `mmap` of size `GUARD_SLAB_BYTES`.
-        unsafe {
-            libc::munmap(self.base.as_ptr().cast::<libc::c_void>(), GUARD_SLAB_BYTES);
-        }
     }
 }
 
@@ -308,7 +426,7 @@ mod tests {
         asm.ret();
         let arena = CodeArena::publish(asm.finish()).expect("publish W^X code");
         // SAFETY: Emitted code matches SysV `extern "C" fn(i32, i32) -> i32`.
-        let f: extern "C" fn(i32, i32) -> i32 = unsafe { std::mem::transmute(arena.base()) };
+        let f: extern "C" fn(i32, i32) -> i32 = unsafe { arena.fn_ptr(CodeOffset(0)) };
         assert_eq!(f(19, 23), 42);
         assert_eq!(f(-10, 4), -6);
     }
@@ -337,6 +455,28 @@ mod tests {
         let mut asm = Asm::default();
         asm.ret();
         let arena = CodeArena::publish(asm.finish()).expect("publish W^X code");
-        let _ = arena.ptr_at(arena.end() - arena.base() as usize);
+        let _ = arena.ptr_at(CodeOffset(arena.end() - arena.base() as usize));
+    }
+
+    #[test]
+    fn mmap_region_rejects_zero_and_oob_protect() {
+        assert_eq!(
+            MmapRegion::new(0, Prot::ReadWrite, MapKind::PrivateAnon).err(),
+            Some(MemoryError::LimitExceeded)
+        );
+        let r = MmapRegion::new(
+            crate::host_page_size(),
+            Prot::ReadWrite,
+            MapKind::PrivateAnon,
+        )
+        .expect("allocate 1 page");
+        assert_eq!(
+            r.protect(0, r.len() + 1, Prot::None),
+            Err(MemoryError::LimitExceeded)
+        );
+        assert_eq!(
+            r.protect(usize::MAX, 1, Prot::None),
+            Err(MemoryError::LimitExceeded)
+        );
     }
 }

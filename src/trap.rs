@@ -12,7 +12,9 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, compiler_fence};
 
-use crate::memory::{CodeArena, GUARD_SLAB_BYTES, MemoryError};
+use crate::memory::{
+    CodeArena, CodeOffset, GUARD_SLAB_BYTES, MapKind, MemoryError, MmapRegion, Prot,
+};
 use crate::runtime::MemoryView;
 use crate::x64::{Asm, Reg};
 
@@ -177,8 +179,7 @@ thread_local! {
 }
 
 struct AltSignalStack {
-    ptr: *mut u8,
-    len: usize,
+    _region: MmapRegion,
 }
 
 impl Drop for AltSignalStack {
@@ -188,10 +189,10 @@ impl Drop for AltSignalStack {
             ss_flags: libc::SS_DISABLE,
             ss_size: 0,
         };
-        // SAFETY: Disables the thread's alternate stack before unmapping it.
+        // SAFETY: Disables the thread's alternate stack BEFORE `_region`'s
+        // `Drop` impl unmaps the stack pages.
         unsafe {
             libc::sigaltstack(&disable, ptr::null_mut());
-            libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
         }
     }
 }
@@ -205,37 +206,20 @@ pub fn ensure_thread_alt_stack() -> Result<(), MemoryError> {
             return Ok(());
         }
         let len = 64 * 1024;
-        let raw = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return Err(MemoryError::MmapFailed(err));
-        }
+        let region = MmapRegion::new(len, Prot::ReadWrite, MapKind::PrivateAnon)?;
         let ss = libc::stack_t {
-            ss_sp: raw,
+            ss_sp: region.as_ptr().cast::<libc::c_void>(),
             ss_flags: 0,
-            ss_size: len,
+            ss_size: region.len(),
         };
+        // SAFETY: `region` stays mapped for the lifetime of `AltSignalStack`; if
+        // `sigaltstack` fails, `region` drops immediately and unmaps cleanly.
         let rc = unsafe { libc::sigaltstack(&ss, ptr::null_mut()) };
         if rc == 0 {
-            *slot = Some(AltSignalStack {
-                ptr: raw.cast::<u8>(),
-                len,
-            });
+            *slot = Some(AltSignalStack { _region: region });
             Ok(())
         } else {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            unsafe {
-                libc::munmap(raw, len);
-            }
             Err(MemoryError::MprotectFailed(err))
         }
     })
@@ -508,14 +492,14 @@ fn build_trampolines() -> Trampolines {
     asm.load64(Reg::R15, Reg::Rdi, offset_of!(TrapFrame, saved_r15) as i32);
     asm.jmp_r(Reg::Rcx);
 
-    let enter_off = asm.label_offset(enter_lbl).expect("bound enter");
-    let raise_off = asm.label_offset(raise_lbl).expect("bound raise");
+    let enter_off = CodeOffset(asm.label_offset(enter_lbl).expect("bound enter"));
+    let raise_off = CodeOffset(asm.label_offset(raise_lbl).expect("bound raise"));
     let code = asm.finish();
     let arena = CodeArena::publish(code).expect("publish trap trampolines");
 
     // SAFETY: Emitted trampolines strictly follow SysV x86-64 ABI.
-    let enter: EnterJitFn = unsafe { std::mem::transmute(arena.ptr_at(enter_off)) };
-    let raise: RaiseTrapFn = unsafe { std::mem::transmute(arena.ptr_at(raise_off)) };
+    let enter: EnterJitFn = unsafe { arena.fn_ptr(enter_off) };
+    let raise: RaiseTrapFn = unsafe { arena.fn_ptr(raise_off) };
     Trampolines {
         _arena: arena,
         enter,

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::binary::{
     BlockType, DecodeConfig, FuncType, Instr, MemArg, ValType, decode_module_with_config,
 };
-use crate::memory::{CodeArena, MemoryError};
+use crate::memory::{CodeArena, CodeOffset, MemoryError};
 use crate::runtime::{self, MemoryView, NULL_REF, VmCtx};
 use crate::trap::TrapCode;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
@@ -91,7 +91,7 @@ pub struct CompiledModule {
     validated: ValidatedModule,
     arena: CodeArena,
     /// Byte offset inside `arena` for every function (imported stubs + local functions).
-    func_offsets: Vec<usize>,
+    func_offsets: Vec<CodeOffset>,
     /// Canonical structural type ID per entry in `validated.module().types`.
     type_canon_ids: Vec<u32>,
     /// Canonical structural type ID per function (imported + local).
@@ -113,7 +113,7 @@ impl CompiledModule {
 
     /// Returns byte offsets inside [`Self::arena`] for all functions.
     #[inline]
-    pub fn func_offsets(&self) -> &[usize] {
+    pub fn func_offsets(&self) -> &[CodeOffset] {
         &self.func_offsets
     }
 
@@ -216,7 +216,7 @@ impl CompiledModule {
             let off = asm
                 .label_offset(l)
                 .ok_or(CompileError::Assemble(AsmError::UnboundLabel))?;
-            func_offsets.push(off);
+            func_offsets.push(CodeOffset(off));
         }
         let code = asm.try_finish().map_err(CompileError::Assemble)?;
         let arena = CodeArena::publish(code).map_err(CompileError::Memory)?;

@@ -1,15 +1,14 @@
 //! Lightweight guard-page x86-64 fibers and pure-Rust context switching.
 //!
-//! Each [`FiberStack`] reserves a stack region protected at its lowest page by
-//! a `PROT_NONE` guard page so unbounded recursion triggers `SIGSEGV` ->
-//! `Trap::CallStackExhausted`. Context switches save and restore only the six
-//! SysV callee-saved GPRs (`rbx`, `rbp`, `r12`–`r15`) plus `rsp` via machine
-//! code emitted by [`crate::x64::Asm`].
+//! Each [`FiberStack`] reserves a stack region protected at its lowest pages by
+//! a `PROT_NONE` guard slab plus [`HOST_STACK_HEADROOM_BYTES`] of native
+//! headroom via RAII [`MmapRegion`]. Context switches save and restore only the
+//! six SysV callee-saved GPRs (`rbx`, `rbp`, `r12`–`r15`) plus `rsp` via
+//! machine code emitted by [`crate::x64::Asm`].
 
-use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
-use crate::memory::{CodeArena, MemoryError};
+use crate::memory::{CodeArena, CodeOffset, MapKind, MemoryError, MmapRegion, Prot, round_up_page};
 use crate::x64::{Asm, Reg};
 
 /// Default usable guest stack size per domain fiber (256 KiB).
@@ -22,91 +21,75 @@ pub const HOST_STACK_HEADROOM_BYTES: usize = 64 * 1024;
 /// `PROT_NONE` guard slab below every fiber stack (64 KiB, zero physical RAM).
 const STACK_GUARD_BYTES: usize = 64 * 1024;
 
+/// Strongly-typed virtual address bounds for an active [`FiberStack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackBounds {
+    pub guard_start: u64,
+    pub guard_end: u64,
+    pub host_limit: u64,
+}
+
 /// Guard-page-protected stack for one preemptible domain fiber.
 pub struct FiberStack {
-    base: NonNull<u8>,
-    total_len: usize,
+    region: MmapRegion,
     guard_len: usize,
     headroom_len: usize,
 }
-
-// SAFETY: A `FiberStack` is exclusively owned by its domain and only active on
-// one worker thread at a time.
-unsafe impl Send for FiberStack {}
 
 impl FiberStack {
     /// Allocates a fiber stack with `usable_bytes` of guest stack plus
     /// [`HOST_STACK_HEADROOM_BYTES`] of native headroom above a `PROT_NONE` guard slab.
     pub fn new(usable_bytes: usize) -> Result<Self, MemoryError> {
         let page = crate::host_page_size();
-        let guard_len = (STACK_GUARD_BYTES.max(page) + page - 1) & !(page - 1);
-        let headroom_len = (HOST_STACK_HEADROOM_BYTES.max(page) + page - 1) & !(page - 1);
-        let aligned_usable = (usable_bytes.max(page) + page - 1) & !(page - 1);
+        let guard_len = round_up_page(STACK_GUARD_BYTES.max(page))?;
+        let headroom_len = round_up_page(HOST_STACK_HEADROOM_BYTES.max(page))?;
+        let aligned_usable = round_up_page(usable_bytes.max(page))?;
         let total_len = guard_len
             .checked_add(headroom_len)
             .and_then(|n| n.checked_add(aligned_usable))
             .ok_or(MemoryError::LimitExceeded)?;
 
-        // SAFETY: Anonymous private RW stack allocation.
-        let raw = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                total_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return Err(MemoryError::MmapFailed(err));
-        }
-        let base = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
-
-        // Mark lowest page `PROT_NONE` so stack overflow faults deterministically.
-        // SAFETY: `[base, base + guard_len)` lies inside the mapping.
-        let rc = unsafe {
-            libc::mprotect(
-                base.as_ptr().cast::<libc::c_void>(),
-                guard_len,
-                libc::PROT_NONE,
-            )
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            unsafe {
-                libc::munmap(base.as_ptr().cast::<libc::c_void>(), total_len);
-            }
-            return Err(MemoryError::MprotectFailed(err));
-        }
+        let region = MmapRegion::new(total_len, Prot::ReadWrite, MapKind::PrivateAnon)?;
+        // Mark lowest pages `PROT_NONE` so stack overflow faults deterministically.
+        // If `protect` fails, `region` automatically unmaps on drop.
+        region.protect(0, guard_len, Prot::None)?;
 
         Ok(Self {
-            base,
-            total_len,
+            region,
             guard_len,
             headroom_len,
         })
     }
 
+    /// Returns strongly-typed guard-page and host-headroom bounds for this stack.
+    #[inline]
+    pub fn bounds(&self) -> StackBounds {
+        let base = self.region.as_ptr() as u64;
+        StackBounds {
+            guard_start: base,
+            guard_end: base + self.guard_len as u64,
+            host_limit: base + (self.guard_len + self.headroom_len) as u64,
+        }
+    }
+
     /// Returns `(start, end)` addresses of the `PROT_NONE` stack guard page.
     #[inline]
     pub fn guard_range(&self) -> (u64, u64) {
-        let start = self.base.as_ptr() as u64;
-        (start, start + self.guard_len as u64)
+        let b = self.bounds();
+        (b.guard_start, b.guard_end)
     }
 
     /// Returns the minimum `rsp` allowed for guest JIT frames, preserving
     /// [`HOST_STACK_HEADROOM_BYTES`] above the `PROT_NONE` guard page for host helpers.
     #[inline]
     pub fn host_stack_limit(&self) -> u64 {
-        self.base.as_ptr() as u64 + (self.guard_len + self.headroom_len) as u64
+        self.bounds().host_limit
     }
 
     /// Returns the 16-byte-aligned top address of the usable stack.
     #[inline]
     pub fn top(&self) -> usize {
-        (self.base.as_ptr() as usize + self.total_len) & !15
+        self.region.end() & !15
     }
 
     /// Initializes the top of the stack so the first [`fiber_switch`] invokes `entry(arg)`.
@@ -132,21 +115,18 @@ impl FiberStack {
             0,              // rbx
             trampoline,     // return address for `ret`
         ];
-        let sp = top - slots.len() * std::mem::size_of::<usize>();
-        // SAFETY: `sp` lies inside the writable stack region (`total_len - guard_len >= page`).
-        unsafe {
-            ptr::copy_nonoverlapping(slots.as_ptr(), sp as *mut usize, slots.len());
+        let frame_bytes = std::mem::size_of_val(&slots);
+        let sp = top - frame_bytes;
+        let offset = sp - self.region.as_ptr() as usize;
+        assert!(offset >= self.guard_len, "initial fiber frame enters guard");
+        // SAFETY: `[offset, offset + frame_bytes)` lies inside writable stack pages above `guard_len`.
+        let dst = unsafe { self.region.as_mut_slice(offset, frame_bytes) };
+        let (chunks, rem) = dst.as_chunks_mut::<{ std::mem::size_of::<usize>() }>();
+        debug_assert!(rem.is_empty());
+        for (chunk, word) in chunks.iter_mut().zip(slots) {
+            *chunk = word.to_ne_bytes();
         }
         sp
-    }
-}
-
-impl Drop for FiberStack {
-    fn drop(&mut self) {
-        // SAFETY: `self.base` was mapped with length `self.total_len`.
-        unsafe {
-            libc::munmap(self.base.as_ptr().cast::<libc::c_void>(), self.total_len);
-        }
     }
 }
 
@@ -193,12 +173,12 @@ fn fiber_code() -> &'static FiberCode {
         asm.call_r(Reg::R12);
         asm.ud2();
 
-        let switch_off = asm.label_offset(switch_lbl).expect("bound switch");
-        let tramp_off = asm.label_offset(tramp_lbl).expect("bound trampoline");
+        let switch_off = CodeOffset(asm.label_offset(switch_lbl).expect("bound switch"));
+        let tramp_off = CodeOffset(asm.label_offset(tramp_lbl).expect("bound trampoline"));
         let code = asm.finish();
         let arena = CodeArena::publish(code).expect("publish fiber switch");
         // SAFETY: Emitted `fiber_switch` adheres strictly to SysV x86-64 ABI.
-        let switch: FiberSwitchFn = unsafe { std::mem::transmute(arena.ptr_at(switch_off)) };
+        let switch: FiberSwitchFn = unsafe { arena.fn_ptr(switch_off) };
         let trampoline = arena.ptr_at(tramp_off);
         FiberCode {
             _arena: arena,
