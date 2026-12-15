@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::io;
+use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::Arc;
@@ -20,11 +21,16 @@ const SYS_IO_URING_SETUP: libc::c_long = 425;
 const SYS_IO_URING_ENTER: libc::c_long = 426;
 
 // `io_uring_setup` flags (`linux/io_uring.h`).
+const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
 const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
 const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 
 // `io_uring_enter` flags.
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
+
+// `sq_ring->flags`.
+const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+const IORING_SQ_TASKRUN: u32 = 1 << 2;
 
 // `io_uring_params.features`.
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
@@ -59,8 +65,14 @@ pub(crate) struct KernelTimespec {
 
 impl KernelTimespec {
     pub const fn from_duration(d: Duration) -> Self {
+        let secs = d.as_secs();
+        let clamped_secs = if secs > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            secs as i64
+        };
         Self {
-            tv_sec: d.as_secs() as i64,
+            tv_sec: clamped_secs,
             tv_nsec: d.subsec_nanos() as i64,
         }
     }
@@ -189,6 +201,9 @@ impl IoUringFd {
 pub(crate) struct RingFull;
 
 /// Single-issuer Linux 6.1+ `io_uring` instance backed by RAII [`MmapRegion`]s.
+///
+/// Intentionally `!Send` and `!Sync` because `IORING_SETUP_SINGLE_ISSUER |
+/// IORING_SETUP_DEFER_TASKRUN` binds submissions to the creating OS thread.
 pub(crate) struct IoUring {
     fd: Arc<IoUringFd>,
     // Keep ring mappings alive for the entire lifetime of the ring.
@@ -197,6 +212,7 @@ pub(crate) struct IoUring {
     sqes: MmapRegion,
     sq_head_off: usize,
     sq_tail_off: usize,
+    sq_flags_off: usize,
     sq_array_off: usize,
     sq_mask: u32,
     sq_entries: u32,
@@ -205,6 +221,7 @@ pub(crate) struct IoUring {
     cq_tail_off: usize,
     cq_cqes_off: usize,
     cq_mask: u32,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl IoUring {
@@ -212,7 +229,9 @@ impl IoUring {
     /// IORING_SETUP_DEFER_TASKRUN` bound to the calling thread.
     pub fn new(entries: u32) -> io::Result<Self> {
         let mut params = IoUringParams {
-            flags: IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
+            flags: IORING_SETUP_SINGLE_ISSUER
+                | IORING_SETUP_DEFER_TASKRUN
+                | IORING_SETUP_TASKRUN_FLAG,
             ..IoUringParams::default()
         };
         // SAFETY: `io_uring_setup` syscall with valid pointer to zeroed `IoUringParams`.
@@ -285,6 +304,7 @@ impl IoUring {
             sqes,
             sq_head_off: params.sq_off.head as usize,
             sq_tail_off: params.sq_off.tail as usize,
+            sq_flags_off: params.sq_off.flags as usize,
             sq_array_off: params.sq_off.array as usize,
             sq_mask,
             sq_entries,
@@ -293,6 +313,7 @@ impl IoUring {
             cq_tail_off: params.cq_off.tail as usize,
             cq_cqes_off: params.cq_off.cqes as usize,
             cq_mask,
+            _not_send: PhantomData,
         })
     }
 
@@ -331,6 +352,18 @@ impl IoUring {
                 .sq_ring
                 .as_ptr()
                 .add(self.sq_tail_off)
+                .cast::<AtomicU32>())
+        }
+    }
+
+    #[inline]
+    fn sq_flags(&self) -> &AtomicU32 {
+        // SAFETY: `sq_flags_off` is kernel-validated within `sq_ring`.
+        unsafe {
+            &*(self
+                .sq_ring
+                .as_ptr()
+                .add(self.sq_flags_off)
                 .cast::<AtomicU32>())
         }
     }
@@ -460,11 +493,51 @@ impl IoUring {
         })
     }
 
+    /// Flushes deferred `DEFER_TASKRUN` task work or CQ overflow into the
+    /// userspace CQ ring without blocking (non-blocking `IORING_ENTER_GETEVENTS`).
+    pub fn flush_deferred(&mut self) -> io::Result<()> {
+        let sq_flags = self.sq_flags().load(Ordering::Acquire);
+        if (sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0 {
+            return Ok(());
+        }
+        loop {
+            // SAFETY: Valid non-blocking `io_uring_enter(GETEVENTS, min_complete=0)`.
+            let ret = unsafe {
+                libc::syscall(
+                    SYS_IO_URING_ENTER,
+                    self.fd.as_raw_fd() as libc::c_uint,
+                    0 as libc::c_uint,
+                    0 as libc::c_uint,
+                    IORING_ENTER_GETEVENTS as libc::c_uint,
+                    ptr::null::<libc::sigset_t>(),
+                    0usize,
+                )
+            };
+            if ret >= 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    /// Rewinds any unconsumed staged SQEs back to the kernel's `sq_head`, used
+    /// on submission failure so a stack/heap argument referenced by an unsubmitted
+    /// SQE cannot dangle on a later `submit`.
+    pub fn discard_unsubmitted(&mut self) {
+        let head = self.sq_head().load(Ordering::Acquire);
+        self.sq_local_tail = head;
+        self.sq_tail().store(head, Ordering::Release);
+    }
+
     /// Publishes staged SQEs and enters the kernel, optionally waiting for
     /// `min_complete` CQEs (`EINTR` retries transparently).
     pub fn submit_and_wait(&mut self, min_complete: u32) -> io::Result<u32> {
-        let published_tail = self.sq_tail().load(Ordering::Relaxed);
-        let mut to_submit = self.sq_local_tail.wrapping_sub(published_tail);
+        let head = self.sq_head().load(Ordering::Acquire);
+        let mut to_submit = self.sq_local_tail.wrapping_sub(head);
         if to_submit > 0 {
             self.sq_tail().store(self.sq_local_tail, Ordering::Release);
         }
@@ -559,7 +632,7 @@ thread_local! {
 /// Ignores transient target CQ overflow (`-EOVERFLOW` / `-EBUSY`) because a
 /// saturated target CQ already guarantees the target will wake immediately.
 pub(crate) fn send_msg_ring_wakeup(target_fd: RawFd, code: u32, tag: u64) {
-    WAKE_RING.with(|cell| {
+    let _ = WAKE_RING.try_with(|cell| {
         let mut slot = cell.borrow_mut();
         let ring = match slot.as_mut() {
             Some(r) => r,
@@ -570,12 +643,17 @@ pub(crate) fn send_msg_ring_wakeup(target_fd: RawFd, code: u32, tag: u64) {
                 slot.insert(r)
             }
         };
-        if ring.push_msg_ring(target_fd, code, tag, 1).is_err() {
+        let pushed = if ring.push_msg_ring(target_fd, code, tag, 1).is_ok() {
+            true
+        } else {
             let _ = ring.submit();
-            let _ = ring.push_msg_ring(target_fd, code, tag, 1);
+            ring.drain_cqes(|_| {});
+            ring.push_msg_ring(target_fd, code, tag, 1).is_ok()
+        };
+        if pushed {
+            let _ = ring.submit_and_wait(1);
+            ring.drain_cqes(|_| {});
         }
-        let _ = ring.submit_and_wait(1);
-        ring.drain_cqes(|_| {});
     });
 }
 

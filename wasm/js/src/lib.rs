@@ -881,7 +881,7 @@ impl Parser {
         if *self.peek() == Tok::LBrace {
             self.parse_block_stmts()
         } else {
-            let expr = self.parse_assign()?;
+            let expr = self.parse_expr()?;
             Ok(vec![Stmt::Return(Some(expr))])
         }
     }
@@ -901,7 +901,7 @@ impl Parser {
         };
         if let Some(op) = op {
             self.bump();
-            let rhs = self.parse_assign()?;
+            let rhs = self.parse_expr()?;
             return Ok(Expr::Assign {
                 target: Box::new(lhs),
                 op,
@@ -914,9 +914,9 @@ impl Parser {
     fn parse_ternary(&mut self) -> Result<Expr, String> {
         let cond = self.parse_or()?;
         if self.eat(&Tok::Question) {
-            let then_expr = self.parse_assign()?;
+            let then_expr = self.parse_expr()?;
             self.expect(&Tok::Colon)?;
-            let else_expr = self.parse_assign()?;
+            let else_expr = self.parse_expr()?;
             return Ok(Expr::Ternary {
                 cond: Box::new(cond),
                 then_expr: Box::new(then_expr),
@@ -1035,32 +1035,20 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         match self.peek() {
-            Tok::Minus => {
-                self.bump();
+            Tok::Minus | Tok::Plus | Tok::Bang | Tok::Typeof => {
+                self.enter_depth()?;
+                let op = match self.bump() {
+                    Tok::Minus => UnOp::Neg,
+                    Tok::Plus => UnOp::Pos,
+                    Tok::Bang => UnOp::Not,
+                    Tok::Typeof => UnOp::Typeof,
+                    _ => unreachable!(),
+                };
+                let res = self.parse_unary();
+                self.depth -= 1;
                 Ok(Expr::Unary {
-                    op: UnOp::Neg,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Tok::Plus => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: UnOp::Pos,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Tok::Bang => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: UnOp::Not,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Tok::Typeof => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: UnOp::Typeof,
-                    expr: Box::new(self.parse_unary()?),
+                    op,
+                    expr: Box::new(res?),
                 })
             }
             Tok::PlusPlus => {
@@ -2675,6 +2663,14 @@ mod ecmascript_tests {
         assert!(eval_err(&deep_parens).contains("SyntaxError"));
         let deep_blocks = format!("{}1{}", "{".repeat(200), "}".repeat(200));
         assert!(eval_err(&deep_blocks).contains("SyntaxError"));
+        let deep_unary = format!("{}1", "!".repeat(300));
+        assert!(eval_err(&deep_unary).contains("SyntaxError"));
+        let deep_assign = format!("{}1", "a=".repeat(300));
+        assert!(eval_err(&deep_assign).contains("SyntaxError"));
+        let deep_ternary = format!("{}0{}", "1?".repeat(300), ":0".repeat(300));
+        assert!(eval_err(&deep_ternary).contains("SyntaxError"));
+        let deep_arrow = format!("{}1", "x=>".repeat(300));
+        assert!(eval_err(&deep_arrow).contains("SyntaxError"));
 
         // Nested closures, shadowing, higher-order composition, and try/catch rethrow.
         assert_eq!(
