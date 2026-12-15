@@ -894,6 +894,7 @@ fn resolve_cached_spec_dir() -> PathBuf {
     }
     let hash = tree_sha256.expect("tree_sha256 in tests/spec/manifest.txt");
     let cache_base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var_os("HOME").expect("HOME or XDG_CACHE_HOME must be set");

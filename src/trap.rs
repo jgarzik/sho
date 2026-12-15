@@ -120,7 +120,7 @@ impl TrapCode {
             Self::HostError => Trap::HostError(host_error.unwrap_or_default()),
             Self::Cancelled => Trap::Cancelled,
             Self::NullExnReference => Trap::NullExnReference,
-            Self::UncaughtException => Trap::UncaughtException(ExnRef(0)),
+            Self::UncaughtException => Trap::UncaughtException(ExnRef::INVALID),
         }
     }
 }

@@ -9,11 +9,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::binary::{
     DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, GlobalType,
-    ImportDesc, Instr, Limits, MemType, RefType, SimdInstr, TableType, ValType,
+    ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemType, RefType, SimdInstr,
+    TableType, ValType,
 };
 use crate::compile::{CompiledBacking, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_switch};
@@ -166,7 +167,7 @@ impl Val {
                 RawVal::NULL_REF.as_u64()
             }
             Self::ExternRef(Some(v)) => v,
-            Self::ExnRef(Some(ExnRef(id))) => u64::from(id),
+            Self::ExnRef(Some(exn)) => u64::from(exn.id),
         })
     }
 
@@ -179,12 +180,7 @@ impl Val {
     }
 
     #[inline]
-    pub fn from_raw(ty: ValType, raw: RawVal) -> Self {
-        Self::from_slot(ty, ValSlot::from_raw(raw))
-    }
-
-    #[inline]
-    pub fn from_slot(ty: ValType, slot: ValSlot) -> Self {
+    pub(crate) fn from_slot(store_id: u64, ty: ValType, slot: ValSlot) -> Self {
         let bits = slot.lo;
         let raw = RawVal(bits);
         match ty {
@@ -211,7 +207,10 @@ impl Val {
                 if raw.is_null_ref() {
                     Self::ExnRef(None)
                 } else {
-                    Self::ExnRef(Some(ExnRef(bits as u32)))
+                    Self::ExnRef(Some(ExnRef {
+                        store_id,
+                        id: bits as u32,
+                    }))
                 }
             }
         }
@@ -445,16 +444,19 @@ impl From<GuestMemoryError> for HostError {
 /// Safe view handed to registered host functions when invoked by guest WASM.
 ///
 /// Borrows only the disjoint store fields a host callback may touch
-/// (`caller_mem_ids`, `memories`, `tags`, `exns`, `ctx`, `pending_trap`) so
-/// `rt_call_host` invokes the callback directly without cloning `Arc`s or
-/// aliasing `Store`.
+/// (`caller_mem_ids`, `memories`, `tags`, `exns`, `total_exn_slots`,
+/// `store_rt`, `pending_trap`) so `rt_call_host` invokes the callback directly
+/// without cloning `Arc`s or aliasing `Store`.
 pub struct HostCaller<'a> {
+    store_id: u64,
     caller_mem_ids: &'a [u32],
     memories: &'a mut [Box<MemoryEntity>],
     tags: &'a [TagEntity],
     exns: &'a mut Vec<ExnEntity>,
+    total_exn_slots: &'a mut usize,
     total_funcs: usize,
-    ctx: &'a mut VmCtx,
+    store_rt: &'a mut StoreRuntime,
+    caller_ctx: *mut VmCtx,
     pending_trap: &'a mut Option<TrapCode>,
 }
 
@@ -501,10 +503,9 @@ impl<'a> HostCaller<'a> {
     /// Charges `units` of execution fuel from the running store, yielding on
     /// slice exhaustion and trapping with [`Trap::OutOfFuel`] if the budget runs dry.
     pub fn consume_fuel(&mut self, units: u64) -> Result<(), Trap> {
-        let ctx_ptr: *mut VmCtx = &raw mut *self.ctx;
-        // SAFETY: `ctx_ptr` belongs to the active instance whose live `r13` was
-        // synced to `store_rt.fuel_remaining` before entering `rt_call_host`.
-        match unsafe { consume_fuel_units(ctx_ptr, units) } {
+        // SAFETY: `self.store_rt` is exclusively borrowed and `self.caller_ctx`
+        // is forwarded opaquely only to the optional `fuel_yield_hook`.
+        match unsafe { consume_fuel_units_rt(self.store_rt, self.caller_ctx, units) } {
             Ok(()) => Ok(()),
             Err(code) => {
                 *self.pending_trap = Some(code);
@@ -516,51 +517,47 @@ impl<'a> HostCaller<'a> {
     /// Allocates a new WebAssembly exception in this store with `tag` and `fields`
     /// that the host callback can throw via `Err(HostError::throw(exn))`.
     pub fn new_exception(&mut self, tag: TagHandle, fields: &[Val]) -> Result<ExnRef, LinkError> {
-        let Some(tag_entity) = self.tags.get(tag.0 as usize) else {
-            return Err(LinkError::ExportNotFound(format!("tag {}", tag.0)));
-        };
-        if fields.len() != tag_entity.params.len() {
-            return Err(LinkError::ArgumentMismatch {
-                expected: tag_entity.params.len(),
-                found: fields.len(),
-            });
-        }
-        let total_exns = self.exns.len();
-        let mut raw_fields = Vec::with_capacity(fields.len());
-        for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
-            validate_host_val(i, val, expected, self.total_funcs, total_exns)?;
-            raw_fields.push(val.to_slot());
-        }
-        let id = self.exns.len() as u32;
-        self.exns.push(ExnEntity {
-            tag_addr: tag.0,
-            fields: raw_fields.into_boxed_slice(),
-        });
-        Ok(ExnRef(id))
+        allocate_host_exception(
+            self.store_id,
+            self.tags,
+            self.exns,
+            self.total_exn_slots,
+            self.total_funcs,
+            tag,
+            fields,
+        )
     }
 
     /// Returns the [`TagHandle`] of an existing exception in this store.
     pub fn exception_tag(&self, exn: ExnRef) -> Option<TagHandle> {
-        self.exns.get(exn.0 as usize).map(|e| TagHandle(e.tag_addr))
+        if exn.store_id != self.store_id {
+            return None;
+        }
+        self.exns.get(exn.id as usize).map(|e| TagHandle {
+            store_id: self.store_id,
+            id: e.tag_addr,
+        })
     }
 
     /// Returns the typed payload values of an existing exception in this store.
     pub fn exception_fields(&self, exn: ExnRef) -> Option<Vec<Val>> {
-        let e = self.exns.get(exn.0 as usize)?;
+        if exn.store_id != self.store_id {
+            return None;
+        }
+        let e = self.exns.get(exn.id as usize)?;
         let tag = self.tags.get(e.tag_addr as usize)?;
         Some(
             tag.params
                 .iter()
                 .zip(e.fields.iter())
-                .map(|(&ty, &slot)| Val::from_slot(ty, slot))
+                .map(|(&ty, &slot)| Val::from_slot(self.store_id, ty, slot))
                 .collect(),
         )
     }
 
     /// Returns true if the hosting kernel has requested cancellation of this domain.
     pub(crate) fn is_cancelled(&self) -> bool {
-        // SAFETY: `ctx.store_rt` is valid for the duration of the host call.
-        unsafe { (*self.ctx.store_rt).is_cancelled() }
+        self.store_rt.is_cancelled()
     }
 
     /// Records a clean `Trap::Cancelled` unwind once this host callback returns.
@@ -571,31 +568,57 @@ impl<'a> HostCaller<'a> {
 
 /// Opaque handle to a WebAssembly instance living inside a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct InstanceId(pub(crate) u32);
+pub struct InstanceId {
+    pub(crate) store_id: u64,
+    pub(crate) id: u32,
+}
 
 /// Opaque handle to a WebAssembly or host function living inside a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FuncHandle(pub(crate) u32);
+pub struct FuncHandle {
+    pub(crate) store_id: u64,
+    pub(crate) id: u32,
+}
 
 /// Opaque handle to a linear memory living inside a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MemoryHandle(pub(crate) u32);
+pub struct MemoryHandle {
+    pub(crate) store_id: u64,
+    pub(crate) id: u32,
+}
 
 /// Opaque handle to a table living inside a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TableHandle(pub(crate) u32);
+pub struct TableHandle {
+    pub(crate) store_id: u64,
+    pub(crate) id: u32,
+}
 
 /// Opaque handle to a global variable living inside a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct GlobalHandle(pub(crate) u32);
+pub struct GlobalHandle {
+    pub(crate) store_id: u64,
+    pub(crate) id: u32,
+}
 
 /// Opaque handle to a WebAssembly exception tag living inside a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TagHandle(pub(crate) u32);
+pub struct TagHandle {
+    pub(crate) store_id: u64,
+    pub(crate) id: u32,
+}
 
 /// Opaque handle to a live WebAssembly exception instance (`exnref`) inside a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ExnRef(pub(crate) u32);
+pub struct ExnRef {
+    pub(crate) store_id: u64,
+    pub(crate) id: u32,
+}
+
+impl ExnRef {
+    /// Sentinel handle that matches no live [`Store`].
+    pub(crate) const INVALID: Self = Self { store_id: 0, id: 0 };
+}
 
 /// Externally linkable WebAssembly entity exported from or allocated in a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1009,6 +1032,19 @@ struct ExnEntity {
 /// Default hard cap on allocated exception instances per store to prevent unbounded OOM.
 const MAX_STORE_EXCEPTIONS: usize = 1_048_576;
 
+/// Default hard cap on total exception payload slots (`16 bytes` each = 16 MiB)
+/// per store so a tight loop throwing wide tags cannot exhaust host RAM.
+const MAX_STORE_EXN_SLOTS: usize = 1_048_576;
+
+/// Monotonic store identifier generator (`0` is reserved for [`ExnRef::INVALID`]).
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_store_id() -> u64 {
+    let id = NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(id != 0, "store id counter wrapped");
+    id
+}
+
 struct InstanceState {
     compiled: Arc<CompiledModule>,
     memory_ids: Box<[u32]>,
@@ -1029,6 +1065,7 @@ struct InstanceState {
 /// and their memories, tables, globals, tags, exceptions, and functions as a
 /// single `Send` unit.
 pub struct Store {
+    id: u64,
     instances: Vec<InstanceState>,
     // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
     #[allow(clippy::vec_box)]
@@ -1039,6 +1076,7 @@ pub struct Store {
     globals: Vec<Box<GlobalEntity>>,
     tags: Vec<TagEntity>,
     exns: Vec<ExnEntity>,
+    total_exn_slots: usize,
     funcs: Vec<FuncEntity>,
     code_ranges: Vec<CodeRange>,
     mem_slabs: Vec<MemSlab>,
@@ -1090,12 +1128,14 @@ impl Store {
             store: ptr::null_mut(),
         });
         Self {
+            id: next_store_id(),
             instances: Vec::new(),
             memories: Vec::new(),
             tables: Vec::new(),
             globals: Vec::new(),
             tags: Vec::new(),
             exns: Vec::new(),
+            total_exn_slots: 0,
             funcs: Vec::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
@@ -1139,11 +1179,15 @@ impl Store {
             ty,
             kind: FuncKind::Host { callback },
         });
-        FuncHandle(addr)
+        FuncHandle {
+            store_id: self.id,
+            id: addr,
+        }
     }
 
     /// Allocates a standalone linear memory in this store within aggregate limits.
     pub fn new_memory(&mut self, ty: MemType) -> Result<MemoryHandle, LinkError> {
+        validate_memory_limits(ty.limits)?;
         let min_pages = u32::try_from(ty.limits.min)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
         let new_total = self
@@ -1178,15 +1222,20 @@ impl Store {
             end: slab_end,
         });
         self.total_memory_pages = new_total;
-        Ok(MemoryHandle(addr))
+        Ok(MemoryHandle {
+            store_id: self.id,
+            id: addr,
+        })
     }
 
     /// Allocates a standalone table in this store initialized to `init`.
     pub fn new_table(&mut self, ty: TableType, init: Val) -> Result<TableHandle, LinkError> {
+        validate_table_limits(ty.limits)?;
         validate_host_val(
             0,
             init,
             ValType::from_ref_type(ty.elem_type),
+            self.id,
             self.funcs.len(),
             self.exns.len(),
         )?;
@@ -1213,66 +1262,80 @@ impl Store {
             elems,
         });
         self.total_table_elements = new_total;
-        Ok(TableHandle(addr))
+        Ok(TableHandle {
+            store_id: self.id,
+            id: addr,
+        })
     }
 
     /// Allocates a standalone global in this store initialized to `init`.
     pub fn new_global(&mut self, ty: GlobalType, init: Val) -> Result<GlobalHandle, LinkError> {
-        validate_host_val(0, init, ty.val_type, self.funcs.len(), self.exns.len())?;
+        validate_host_val(
+            0,
+            init,
+            ty.val_type,
+            self.id,
+            self.funcs.len(),
+            self.exns.len(),
+        )?;
         let addr = self.globals.len() as u32;
         self.globals.push(Box::new(GlobalEntity {
             val: init.to_slot(),
             ty,
         }));
-        Ok(GlobalHandle(addr))
+        Ok(GlobalHandle {
+            store_id: self.id,
+            id: addr,
+        })
     }
 
     /// Allocates a standalone WebAssembly exception tag in this store.
     pub fn new_tag(&mut self, params: Vec<ValType>) -> TagHandle {
         let addr = self.tags.len() as u32;
         self.tags.push(TagEntity { params });
-        TagHandle(addr)
+        TagHandle {
+            store_id: self.id,
+            id: addr,
+        }
     }
 
     /// Allocates a new WebAssembly exception instance in this store for `tag`
     /// carrying typed payload `fields`.
     pub fn new_exception(&mut self, tag: TagHandle, fields: &[Val]) -> Result<ExnRef, LinkError> {
-        let Some(tag_entity) = self.tags.get(tag.0 as usize) else {
-            return Err(LinkError::ExportNotFound(format!("tag {}", tag.0)));
-        };
-        if fields.len() != tag_entity.params.len() {
-            return Err(LinkError::ArgumentMismatch {
-                expected: tag_entity.params.len(),
-                found: fields.len(),
-            });
-        }
-        let mut raw_fields = Vec::with_capacity(fields.len());
-        for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
-            validate_host_val(i, val, expected, self.funcs.len(), self.exns.len())?;
-            raw_fields.push(val.to_slot());
-        }
-        let id = self.exns.len() as u32;
-        self.exns.push(ExnEntity {
-            tag_addr: tag.0,
-            fields: raw_fields.into_boxed_slice(),
-        });
-        Ok(ExnRef(id))
+        allocate_host_exception(
+            self.id,
+            &self.tags,
+            &mut self.exns,
+            &mut self.total_exn_slots,
+            self.funcs.len(),
+            tag,
+            fields,
+        )
     }
 
     /// Returns the [`TagHandle`] of an exception allocated in this store.
     pub fn exception_tag(&self, exn: ExnRef) -> Option<TagHandle> {
-        self.exns.get(exn.0 as usize).map(|e| TagHandle(e.tag_addr))
+        if exn.store_id != self.id {
+            return None;
+        }
+        self.exns.get(exn.id as usize).map(|e| TagHandle {
+            store_id: self.id,
+            id: e.tag_addr,
+        })
     }
 
     /// Returns the typed payload values of an exception allocated in this store.
     pub fn exception_fields(&self, exn: ExnRef) -> Option<Vec<Val>> {
-        let e = self.exns.get(exn.0 as usize)?;
+        if exn.store_id != self.id {
+            return None;
+        }
+        let e = self.exns.get(exn.id as usize)?;
         let tag = self.tags.get(e.tag_addr as usize)?;
         Some(
             tag.params
                 .iter()
                 .zip(e.fields.iter())
-                .map(|(&ty, &slot)| Val::from_slot(ty, slot))
+                .map(|(&ty, &slot)| Val::from_slot(self.id, ty, slot))
                 .collect(),
         )
     }
@@ -1336,8 +1399,14 @@ impl Store {
                                         Arc::clone(cb),
                                     ));
                                 }
-                                ImportEntry::Extern(ExternVal::Func(FuncHandle(addr))) => {
-                                    let Some(f) = self.funcs.get(*addr as usize) else {
+                                ImportEntry::Extern(ExternVal::Func(h)) => {
+                                    if h.store_id != self.id {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.clone(),
+                                            name: imp.name.clone(),
+                                        });
+                                    }
+                                    let Some(f) = self.funcs.get(h.id as usize) else {
                                         return Err(LinkError::ImportTypeMismatch {
                                             module: imp.module.clone(),
                                             name: imp.name.clone(),
@@ -1349,7 +1418,7 @@ impl Store {
                                             name: imp.name.clone(),
                                         });
                                     }
-                                    pending_funcs.push(PendingFuncImport::Existing(*addr));
+                                    pending_funcs.push(PendingFuncImport::Existing(h.id));
                                 }
                                 _ => {
                                     return Err(LinkError::ImportTypeMismatch {
@@ -1360,8 +1429,14 @@ impl Store {
                             }
                         }
                         ImportDesc::Memory(expected_mt) => match entry {
-                            ImportEntry::Extern(ExternVal::Memory(MemoryHandle(addr))) => {
-                                let Some(m) = self.memories.get(*addr as usize) else {
+                            ImportEntry::Extern(ExternVal::Memory(h)) => {
+                                if h.store_id != self.id {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.clone(),
+                                        name: imp.name.clone(),
+                                    });
+                                }
+                                let Some(m) = self.memories.get(h.id as usize) else {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1378,7 +1453,7 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 }
-                                imported_mems.push(*addr);
+                                imported_mems.push(h.id);
                             }
                             _ => {
                                 return Err(LinkError::ImportTypeMismatch {
@@ -1388,8 +1463,14 @@ impl Store {
                             }
                         },
                         ImportDesc::Table(expected_tt) => match entry {
-                            ImportEntry::Extern(ExternVal::Table(TableHandle(addr))) => {
-                                let Some(t) = self.tables.get(*addr as usize) else {
+                            ImportEntry::Extern(ExternVal::Table(h)) => {
+                                if h.store_id != self.id {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.clone(),
+                                        name: imp.name.clone(),
+                                    });
+                                }
+                                let Some(t) = self.tables.get(h.id as usize) else {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1408,7 +1489,7 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 }
-                                imported_tables.push(*addr);
+                                imported_tables.push(h.id);
                             }
                             _ => {
                                 return Err(LinkError::ImportTypeMismatch {
@@ -1418,8 +1499,14 @@ impl Store {
                             }
                         },
                         ImportDesc::Global(expected_gt) => match entry {
-                            ImportEntry::Extern(ExternVal::Global(GlobalHandle(addr))) => {
-                                let Some(g) = self.globals.get(*addr as usize) else {
+                            ImportEntry::Extern(ExternVal::Global(h)) => {
+                                if h.store_id != self.id {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.clone(),
+                                        name: imp.name.clone(),
+                                    });
+                                }
+                                let Some(g) = self.globals.get(h.id as usize) else {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1431,7 +1518,7 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 }
-                                imported_globals.push(*addr);
+                                imported_globals.push(h.id);
                             }
                             _ => {
                                 return Err(LinkError::ImportTypeMismatch {
@@ -1441,8 +1528,14 @@ impl Store {
                             }
                         },
                         ImportDesc::Tag(expected_tag) => match entry {
-                            ImportEntry::Extern(ExternVal::Tag(TagHandle(addr))) => {
-                                let Some(t) = self.tags.get(*addr as usize) else {
+                            ImportEntry::Extern(ExternVal::Tag(h)) => {
+                                if h.store_id != self.id {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.clone(),
+                                        name: imp.name.clone(),
+                                    });
+                                }
+                                let Some(t) = self.tags.get(h.id as usize) else {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1456,7 +1549,7 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 }
-                                imported_tags.push(*addr);
+                                imported_tags.push(h.id);
                             }
                             _ => {
                                 return Err(LinkError::ImportTypeMismatch {
@@ -1490,8 +1583,14 @@ impl Store {
                             pending_funcs
                                 .push(PendingFuncImport::NewHost(got_ty.clone(), Arc::clone(cb)));
                         }
-                        ImportEntry::Extern(ExternVal::Func(FuncHandle(addr))) => {
-                            let Some(f) = self.funcs.get(*addr as usize) else {
+                        ImportEntry::Extern(ExternVal::Func(h)) => {
+                            if h.store_id != self.id {
+                                return Err(LinkError::ImportTypeMismatch {
+                                    module: imp.module.to_owned(),
+                                    name: imp.name.to_owned(),
+                                });
+                            }
+                            let Some(f) = self.funcs.get(h.id as usize) else {
                                 return Err(LinkError::ImportTypeMismatch {
                                     module: imp.module.to_owned(),
                                     name: imp.name.to_owned(),
@@ -1505,7 +1604,7 @@ impl Store {
                                     name: imp.name.to_owned(),
                                 });
                             }
-                            pending_funcs.push(PendingFuncImport::Existing(*addr));
+                            pending_funcs.push(PendingFuncImport::Existing(h.id));
                         }
                         _ => {
                             return Err(LinkError::ImportTypeMismatch {
@@ -1518,28 +1617,35 @@ impl Store {
             }
         }
 
-        // Phase 2: Pre-check memory and table aggregate limits and allocate local memories.
+        // Phase 2: Pre-check memory and table aggregate limits and perform ALL
+        // fallible allocations (memories + table buffers) BEFORE mutating `self`
+        // so Phase 3 is completely infallible.
+        let mut local_table_mins: Vec<usize> = Vec::new();
         let (local_mem_types, local_table_count, local_table_min_sum) = match compiled.backing() {
             CompiledBacking::Dynamic(d) => {
                 let m = d.validated.module();
                 let mut sum: u32 = 0;
+                local_table_mins.reserve_exact(m.tables.len());
                 for td in &m.tables {
                     let min = u32::try_from(td.ty.limits.min)
                         .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
                     sum = sum
                         .checked_add(min)
                         .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+                    local_table_mins.push(min as usize);
                 }
                 (m.memories.as_slice(), m.tables.len(), sum)
             }
             CompiledBacking::Static(s) => {
                 let mut sum: u32 = 0;
+                local_table_mins.reserve_exact(s.tables.len());
                 for td in s.tables {
                     let min = u32::try_from(td.ty.limits.min)
                         .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
                     sum = sum
                         .checked_add(min)
                         .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+                    local_table_mins.push(min as usize);
                 }
                 (s.memories, s.tables.len(), sum)
             }
@@ -1567,6 +1673,15 @@ impl Store {
             return Err(LinkError::Memory(MemoryError::LimitExceeded));
         }
 
+        let mut new_table_bufs: Vec<Vec<RawVal>> = Vec::with_capacity(local_table_count);
+        for min_len in local_table_mins {
+            let mut elems = Vec::new();
+            elems
+                .try_reserve_exact(min_len)
+                .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+            new_table_bufs.push(elems);
+        }
+
         let mut new_memories: Vec<Box<MemoryEntity>> = Vec::with_capacity(local_mem_types.len());
         for mt in local_mem_types {
             let mem = LinearMemory::new_with_mode(
@@ -1588,7 +1703,8 @@ impl Store {
             }));
         }
 
-        // Phase 3: Commit imports, memories, functions, globals, tables, and `VmCtx`.
+        // Phase 3 (infallible): Commit imports, memories, functions, globals,
+        // tables, and `VmCtx`. No `?` may appear below until `self.instances.push`.
         let instance_id = self.instances.len() as u32;
         let num_imported_funcs = pending_funcs.len();
         let total_module_funcs = compiled.func_ptrs().len();
@@ -1598,7 +1714,7 @@ impl Store {
         for pending in pending_funcs {
             let addr = match pending {
                 PendingFuncImport::Existing(addr) => addr,
-                PendingFuncImport::NewHost(ty, cb) => self.register_host_func(ty, cb).0,
+                PendingFuncImport::NewHost(ty, cb) => self.register_host_func(ty, cb).id,
             };
             func_addrs.push(addr);
             let target = match &self.funcs[addr as usize].kind {
@@ -1711,6 +1827,7 @@ impl Store {
         let max_params: usize;
         let max_results: usize;
 
+        let mut new_table_bufs = new_table_bufs.into_iter();
         match compiled.backing() {
             CompiledBacking::Dynamic(d) => {
                 let module = d.validated.module();
@@ -1741,10 +1858,9 @@ impl Store {
                         None => RawVal::NULL_REF,
                     };
                     let len = td.ty.limits.min as usize;
-                    let mut elems = Vec::new();
-                    elems
-                        .try_reserve_exact(len)
-                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+                    let mut elems = new_table_bufs
+                        .next()
+                        .expect("pre-allocated local table buffer");
                     elems.resize(len, init_val);
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table {
@@ -1868,10 +1984,9 @@ impl Store {
                         td.init
                     };
                     let len = td.ty.limits.min as usize;
-                    let mut elems = Vec::new();
-                    elems
-                        .try_reserve_exact(len)
-                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+                    let mut elems = new_table_bufs
+                        .next()
+                        .expect("pre-allocated local table buffer");
                     elems.resize(len, init_val);
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table {
@@ -1966,6 +2081,10 @@ impl Store {
             start_executed: false,
         });
 
+        // Synchronize cached raw pointers immediately after Phase 3 commit so an
+        // OOB trap in Phase 4/5 never leaves dangling `store_rt`/`trap_frame` pointers.
+        self.sync_runtime_pointers();
+
         // Phase 4: Apply active element segments in spec order.
         for (t_addr, off, values) in active_elems_to_apply {
             apply_active_elem(&mut self.tables[t_addr], off, &values)?;
@@ -1976,13 +2095,16 @@ impl Store {
             apply_active_data(&mut self.memories[m_addr].mem, off, &data)?;
         }
 
-        self.sync_runtime_pointers();
-        Ok(InstanceId(instance_id))
+        Ok(InstanceId {
+            store_id: self.id,
+            id: instance_id,
+        })
     }
 
     /// Executes the `start` function of `inst` at most once.
     pub(crate) fn run_start(&mut self, inst: InstanceId) -> Result<(), Trap> {
-        let state = &mut self.instances[inst.0 as usize];
+        debug_assert_eq!(inst.store_id, self.id);
+        let state = &mut self.instances[inst.id as usize];
         if state.start_executed {
             return Ok(());
         }
@@ -1996,21 +2118,43 @@ impl Store {
 
     /// Looks up an export of `inst` by name.
     pub fn export(&self, inst: InstanceId, name: &str) -> Option<ExternVal> {
-        let state = self.instances.get(inst.0 as usize)?;
+        if inst.store_id != self.id {
+            return None;
+        }
+        let state = self.instances.get(inst.id as usize)?;
         let (kind, idx) = state.compiled.export(name)?;
         let idx = idx as usize;
+        let store_id = self.id;
         Some(match kind {
-            ExportKind::Func => ExternVal::Func(FuncHandle(state.func_addrs[idx])),
-            ExportKind::Table => ExternVal::Table(TableHandle(state.table_ids[idx])),
-            ExportKind::Memory => ExternVal::Memory(MemoryHandle(state.memory_ids[idx])),
-            ExportKind::Global => ExternVal::Global(GlobalHandle(state.global_ids[idx])),
-            ExportKind::Tag => ExternVal::Tag(TagHandle(state.tag_ids[idx])),
+            ExportKind::Func => ExternVal::Func(FuncHandle {
+                store_id,
+                id: state.func_addrs[idx],
+            }),
+            ExportKind::Table => ExternVal::Table(TableHandle {
+                store_id,
+                id: state.table_ids[idx],
+            }),
+            ExportKind::Memory => ExternVal::Memory(MemoryHandle {
+                store_id,
+                id: state.memory_ids[idx],
+            }),
+            ExportKind::Global => ExternVal::Global(GlobalHandle {
+                store_id,
+                id: state.global_ids[idx],
+            }),
+            ExportKind::Tag => ExternVal::Tag(TagHandle {
+                store_id,
+                id: state.tag_ids[idx],
+            }),
         })
     }
 
     /// Returns all `(name, ExternVal)` exports of `inst`.
     pub fn exports(&self, inst: InstanceId) -> Vec<(String, ExternVal)> {
-        let Some(state) = self.instances.get(inst.0 as usize) else {
+        if inst.store_id != self.id {
+            return Vec::new();
+        }
+        let Some(state) = self.instances.get(inst.id as usize) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -2035,37 +2179,50 @@ impl Store {
 
     /// Reads the committed bytes of `mem`.
     pub fn memory(&self, mem: MemoryHandle) -> Option<&[u8]> {
-        self.memories.get(mem.0 as usize).map(|m| m.mem.as_slice())
+        if mem.store_id != self.id {
+            return None;
+        }
+        self.memories.get(mem.id as usize).map(|m| m.mem.as_slice())
     }
 
     /// Mutably accesses the committed bytes of `mem`.
     pub fn memory_mut(&mut self, mem: MemoryHandle) -> Option<&mut [u8]> {
+        if mem.store_id != self.id {
+            return None;
+        }
         self.memories
-            .get_mut(mem.0 as usize)
+            .get_mut(mem.id as usize)
             .map(|m| m.mem.as_mut_slice())
     }
 
     /// Reads the current value of `global`.
     pub fn get_global(&self, global: GlobalHandle) -> Option<Val> {
-        let g = self.globals.get(global.0 as usize)?;
-        Some(Val::from_slot(g.ty.val_type, g.val))
+        if global.store_id != self.id {
+            return None;
+        }
+        let g = self.globals.get(global.id as usize)?;
+        Some(Val::from_slot(self.id, g.ty.val_type, g.val))
     }
 
     /// Writes a new value to a mutable `global`.
     pub fn set_global(&mut self, global: GlobalHandle, val: Val) -> Result<(), LinkError> {
+        if global.store_id != self.id {
+            return Err(LinkError::ExportNotFound(format!("global {}", global.id)));
+        }
+        let store_id = self.id;
         let total_funcs = self.funcs.len();
         let total_exns = self.exns.len();
         let g = self
             .globals
-            .get_mut(global.0 as usize)
-            .ok_or_else(|| LinkError::ExportNotFound(format!("global {}", global.0)))?;
+            .get_mut(global.id as usize)
+            .ok_or_else(|| LinkError::ExportNotFound(format!("global {}", global.id)))?;
         if !g.ty.mutable {
             return Err(LinkError::ImportTypeMismatch {
                 module: String::new(),
-                name: format!("immutable global {}", global.0),
+                name: format!("immutable global {}", global.id),
             });
         }
-        validate_host_val(0, val, g.ty.val_type, total_funcs, total_exns)?;
+        validate_host_val(0, val, g.ty.val_type, store_id, total_funcs, total_exns)?;
         g.val = val.to_slot();
         Ok(())
     }
@@ -2094,9 +2251,12 @@ impl Store {
 
     /// Invokes a function handle in this store, allocating a result `Vec`.
     pub fn call_func(&mut self, func: FuncHandle, args: &[Val]) -> Result<Vec<Val>, LinkError> {
-        let num_results = self.validate_func_call_args(func.0, args)?;
+        if func.store_id != self.id {
+            return Err(LinkError::InvalidFuncIndex(func.id));
+        }
+        let num_results = self.validate_func_call_args(func.id, args)?;
         let mut results = vec![Val::I32(0); num_results];
-        self.exec_func_addr_unchecked(func.0, args, &mut results)
+        self.exec_func_addr_unchecked(func.id, args, &mut results)
             .map_err(LinkError::Trap)?;
         Ok(results)
     }
@@ -2108,14 +2268,17 @@ impl Store {
         args: &[Val],
         results: &mut [Val],
     ) -> Result<(), LinkError> {
-        let expected_results = self.validate_func_call_args(func.0, args)?;
+        if func.store_id != self.id {
+            return Err(LinkError::InvalidFuncIndex(func.id));
+        }
+        let expected_results = self.validate_func_call_args(func.id, args)?;
         if results.len() != expected_results {
             return Err(LinkError::ResultMismatch {
                 expected: expected_results,
                 found: results.len(),
             });
         }
-        self.exec_func_addr_unchecked(func.0, args, results)
+        self.exec_func_addr_unchecked(func.id, args, results)
             .map_err(LinkError::Trap)
     }
 
@@ -2150,6 +2313,7 @@ impl Store {
     }
 
     fn validate_func_call_args(&self, func_addr: u32, args: &[Val]) -> Result<usize, LinkError> {
+        let store_id = self.id;
         let total_funcs = self.funcs.len();
         let total_exns = self.exns.len();
         let entry = self
@@ -2163,7 +2327,7 @@ impl Store {
             });
         }
         for (i, (&arg, &expected)) in args.iter().zip(entry.ty.params.iter()).enumerate() {
-            validate_host_val(i, arg, expected, total_funcs, total_exns)?;
+            validate_host_val(i, arg, expected, store_id, total_funcs, total_exns)?;
         }
         Ok(entry.ty.results.len())
     }
@@ -2195,7 +2359,8 @@ impl Store {
         args: &[Val],
         results: &mut [Val],
     ) -> Result<(), Trap> {
-        let state = &mut self.instances[inst.0 as usize];
+        debug_assert_eq!(inst.store_id, self.id);
+        let state = &mut self.instances[inst.id as usize];
         let func_addr = state.func_addrs[func_idx as usize];
         let entry_ptr = state.compiled.func_ptrs()[func_idx as usize];
         let vmctx = &raw mut *state.ctx;
@@ -2209,21 +2374,12 @@ impl Store {
         args: &[Val],
         results: &mut [Val],
     ) -> Result<(), Trap> {
+        let store_id = self.id;
         let total_funcs = self.funcs.len();
         self.last_host_error = None;
         self.pending_trap = None;
         self.sync_runtime_pointers();
 
-        let mut dummy_ctx = VmCtx {
-            store_rt: &raw mut *self.store_rt,
-            helpers: &raw const RUNTIME_HELPERS,
-            memories: ptr::null(),
-            globals: ptr::null(),
-            func_addrs: ptr::null(),
-            import_targets: ptr::null(),
-            mem0_base: ptr::null_mut(),
-            instance_id: u32::MAX,
-        };
         let entry = &self.funcs[func_addr as usize];
         let FuncKind::Host { callback } = &entry.kind else {
             unreachable!("checked Host");
@@ -2233,12 +2389,15 @@ impl Store {
         }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut caller = HostCaller {
+                store_id,
                 caller_mem_ids: &[],
                 memories: &mut self.memories,
                 tags: &self.tags,
                 exns: &mut self.exns,
+                total_exn_slots: &mut self.total_exn_slots,
                 total_funcs,
-                ctx: &mut dummy_ctx,
+                store_rt: &mut self.store_rt,
+                caller_ctx: ptr::null_mut(),
                 pending_trap: &mut self.pending_trap,
             };
             callback(&mut caller, args, results)
@@ -2252,7 +2411,9 @@ impl Store {
                 for (i, (&val, &expected)) in
                     results.iter().zip(entry.ty.results.iter()).enumerate()
                 {
-                    if let Err(err) = validate_host_val(i, val, expected, total_funcs, total_exns) {
+                    if let Err(err) =
+                        validate_host_val(i, val, expected, store_id, total_funcs, total_exns)
+                    {
                         return Err(Trap::HostError(format!(
                             "host import invalid return: {err}"
                         )));
@@ -2261,7 +2422,14 @@ impl Store {
                 Ok(())
             }
             Ok(Err(err)) => match err.thrown_exception() {
-                Some(exn) => Err(Trap::UncaughtException(exn)),
+                Some(exn) => {
+                    if exn.store_id != store_id || (exn.id as usize) >= total_exns {
+                        return Err(Trap::HostError(
+                            "host threw unknown exception handle".to_owned(),
+                        ));
+                    }
+                    Err(Trap::UncaughtException(exn))
+                }
                 None => Err(Trap::HostError(err.into_string())),
             },
             Err(payload) => Err(Trap::HostError(format_panic_payload(payload))),
@@ -2351,7 +2519,7 @@ impl Store {
             }
             let tc = TrapCode::from_u64(code);
             if tc == TrapCode::UncaughtException {
-                let exn = self.pending_exception.take().unwrap_or(ExnRef(0));
+                let exn = self.pending_exception.take().unwrap_or(ExnRef::INVALID);
                 return Err(Trap::UncaughtException(exn));
             }
             let err = self.last_host_error.take();
@@ -2364,7 +2532,7 @@ impl Store {
             .zip(result_tys.iter())
             .zip(self.call_rets.iter())
         {
-            *slot = Val::from_slot(ty, raw_slot);
+            *slot = Val::from_slot(self.id, ty, raw_slot);
         }
         Ok(())
     }
@@ -2441,18 +2609,24 @@ impl Instance {
 
     /// Reads linear memory `idx` bytes.
     pub fn memory(&self, idx: usize) -> Option<&[u8]> {
-        let addr = *self.store.instances[self.id.0 as usize]
+        let addr = *self.store.instances[self.id.id as usize]
             .memory_ids
             .get(idx)?;
-        self.store.memory(MemoryHandle(addr))
+        self.store.memory(MemoryHandle {
+            store_id: self.store.id,
+            id: addr,
+        })
     }
 
     /// Mutably accesses linear memory `idx` bytes.
     pub fn memory_mut(&mut self, idx: usize) -> Option<&mut [u8]> {
-        let addr = *self.store.instances[self.id.0 as usize]
+        let addr = *self.store.instances[self.id.id as usize]
             .memory_ids
             .get(idx)?;
-        self.store.memory_mut(MemoryHandle(addr))
+        self.store.memory_mut(MemoryHandle {
+            store_id: self.store.id,
+            id: addr,
+        })
     }
 
     /// Reads a global variable by export name in O(1) time (dynamic) or binary search (static).
@@ -2480,7 +2654,7 @@ impl Instance {
 
     #[inline]
     fn resolve_export_func(&self, export_name: &str) -> Result<u32, LinkError> {
-        match self.store.instances[self.id.0 as usize]
+        match self.store.instances[self.id.id as usize]
             .compiled
             .export(export_name)
         {
@@ -2519,7 +2693,7 @@ impl Instance {
 
     #[inline]
     fn validate_call_args(&self, func_idx: u32, args: &[Val]) -> Result<usize, LinkError> {
-        let state = &self.store.instances[self.id.0 as usize];
+        let state = &self.store.instances[self.id.id as usize];
         let func_addr = *state
             .func_addrs
             .get(func_idx as usize)
@@ -2623,6 +2797,7 @@ fn validate_host_val(
     index: usize,
     val: Val,
     expected: ValType,
+    store_id: u64,
     total_funcs: usize,
     total_exns: usize,
 ) -> Result<(), LinkError> {
@@ -2642,11 +2817,98 @@ fn validate_host_val(
             })
         }
         Val::ExternRef(Some(raw)) if raw == NULL_REF => Err(LinkError::InvalidExternRef { index }),
-        Val::ExnRef(Some(ExnRef(id))) if (id as usize) >= total_exns => {
+        Val::ExnRef(Some(exn)) if exn.store_id != store_id || (exn.id as usize) >= total_exns => {
             Err(LinkError::InvalidExnRef { index })
         }
         _ => Ok(()),
     }
+}
+
+/// Validates Core 3.0 limits invariants for standalone host-allocated memories.
+fn validate_memory_limits(limits: Limits) -> Result<(), LinkError> {
+    let max_pages = if limits.is_64 {
+        MAX_MEM64_PAGES
+    } else {
+        u64::from(MAX_MEM32_PAGES)
+    };
+    if limits.min > max_pages {
+        return Err(LinkError::Memory(MemoryError::LimitExceeded));
+    }
+    if let Some(max) = limits.max
+        && (max < limits.min || max > max_pages)
+    {
+        return Err(LinkError::Memory(MemoryError::LimitExceeded));
+    }
+    Ok(())
+}
+
+/// Validates Core 3.0 limits invariants for standalone host-allocated tables.
+fn validate_table_limits(limits: Limits) -> Result<(), LinkError> {
+    let max_elems = if limits.is_64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    if limits.min > max_elems {
+        return Err(LinkError::Memory(MemoryError::LimitExceeded));
+    }
+    if let Some(max) = limits.max
+        && (max < limits.min || max > max_elems)
+    {
+        return Err(LinkError::Memory(MemoryError::LimitExceeded));
+    }
+    Ok(())
+}
+
+/// Allocates a bounded, fallibly-reserved exception instance for host APIs.
+fn allocate_host_exception(
+    store_id: u64,
+    tags: &[TagEntity],
+    exns: &mut Vec<ExnEntity>,
+    total_exn_slots: &mut usize,
+    total_funcs: usize,
+    tag: TagHandle,
+    fields: &[Val],
+) -> Result<ExnRef, LinkError> {
+    if tag.store_id != store_id {
+        return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
+    }
+    let Some(tag_entity) = tags.get(tag.id as usize) else {
+        return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
+    };
+    if fields.len() != tag_entity.params.len() {
+        return Err(LinkError::ArgumentMismatch {
+            expected: tag_entity.params.len(),
+            found: fields.len(),
+        });
+    }
+    let total_exns = exns.len();
+    if total_exns >= MAX_STORE_EXCEPTIONS || total_exns >= u32::MAX as usize {
+        return Err(LinkError::Memory(MemoryError::LimitExceeded));
+    }
+    let new_slots = total_exn_slots
+        .checked_add(fields.len())
+        .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+    if new_slots > MAX_STORE_EXN_SLOTS {
+        return Err(LinkError::Memory(MemoryError::LimitExceeded));
+    }
+    let mut raw_fields = Vec::new();
+    raw_fields
+        .try_reserve_exact(fields.len())
+        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+    for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
+        validate_host_val(i, val, expected, store_id, total_funcs, total_exns)?;
+        raw_fields.push(val.to_slot());
+    }
+    exns.try_reserve(1)
+        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+    let id = exns.len() as u32;
+    exns.push(ExnEntity {
+        tag_addr: tag.id,
+        fields: raw_fields.into_boxed_slice(),
+    });
+    *total_exn_slots = new_slots;
+    Ok(ExnRef { store_id, id })
 }
 
 /// Evaluates a validated constant initializer expression into a 16-byte [`ValSlot`].
@@ -2734,12 +2996,14 @@ pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
     unsafe { trap_now(ctx, TrapCode::from_u64(code)) }
 }
 
-/// Refills `store_rt.fuel_remaining` from `store_rt.fuel_budget`, invoking the scheduler
+/// Refills `rt.fuel_remaining` from `rt.fuel_budget`, invoking the scheduler
 /// preemption hook between slices. Returns `Err(TrapCode::Cancelled)` if the
 /// hosting kernel cancelled the domain, or `Err(TrapCode::OutOfFuel)` when
 /// exhausted.
-unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
-    let rt = unsafe { VmCtx::store_rt_mut(ctx) };
+unsafe fn refill_fuel_slice_rt(
+    rt: &mut StoreRuntime,
+    hook_ctx: *mut VmCtx,
+) -> Result<u64, TrapCode> {
     rt.fuel_remaining = 0;
     if rt.is_cancelled() {
         return Err(TrapCode::Cancelled);
@@ -2749,10 +3013,8 @@ unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
     }
     if let Some(hook) = rt.fuel_yield_hook {
         // Yield back to the per-core SMP scheduler so sibling domains run fairly.
-        unsafe { hook(ctx) };
+        unsafe { hook(hook_ctx) };
     }
-    // Re-acquire reference after potential fiber switch across worker threads.
-    let rt = unsafe { VmCtx::store_rt_mut(ctx) };
     if rt.is_cancelled() {
         rt.fuel_remaining = 0;
         return Err(TrapCode::Cancelled);
@@ -2773,19 +3035,34 @@ unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
     Ok(grant)
 }
 
-/// Consumes `units` of fuel across one or more preemption slices.
-unsafe fn consume_fuel_units(ctx: *mut VmCtx, mut units: u64) -> Result<(), TrapCode> {
+unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
+    let rt = unsafe { VmCtx::store_rt_mut(ctx) };
+    unsafe { refill_fuel_slice_rt(rt, ctx) }
+}
+
+/// Consumes `units` of fuel across one or more preemption slices using an
+/// exclusively borrowed [`StoreRuntime`].
+unsafe fn consume_fuel_units_rt(
+    rt: &mut StoreRuntime,
+    hook_ctx: *mut VmCtx,
+    mut units: u64,
+) -> Result<(), TrapCode> {
     while units > 0 {
-        let avail = unsafe { (*(*ctx).store_rt).fuel_remaining };
-        if avail == 0 {
-            unsafe { refill_fuel_slice(ctx)? };
+        if rt.fuel_remaining == 0 {
+            unsafe { refill_fuel_slice_rt(rt, hook_ctx)? };
             continue;
         }
-        let take = units.min(avail);
-        unsafe { (*(*ctx).store_rt).fuel_remaining -= take };
+        let take = units.min(rt.fuel_remaining);
+        rt.fuel_remaining -= take;
         units -= take;
     }
     Ok(())
+}
+
+/// Consumes `units` of fuel across one or more preemption slices.
+unsafe fn consume_fuel_units(ctx: *mut VmCtx, units: u64) -> Result<(), TrapCode> {
+    let rt = unsafe { VmCtx::store_rt_mut(ctx) };
+    unsafe { consume_fuel_units_rt(rt, ctx, units) }
 }
 
 /// Called when the register fuel counter `r13` underflows from `0` to `-1`.
@@ -2824,19 +3101,20 @@ pub(crate) unsafe extern "C" fn rt_call_host(
     }
     let outcome = unsafe {
         run_or_trap(ctx, || -> Result<HostCallOutcome, TrapCode> {
-            let ctx_ref = &mut *ctx;
-            let caller_inst_id = ctx_ref.instance_id as usize;
-            let store_rt = &mut *ctx_ref.store_rt;
-            let call_args_ptr = store_rt.call_args;
-            let call_rets_ptr = store_rt.call_rets;
-            let store = &mut *store_rt.store;
+            // Read raw metadata from `ctx` BEFORE forming `&mut Store` so no
+            // `&mut VmCtx` / `&mut StoreRuntime` alias overlaps `&mut Store`.
+            let caller_inst_id = (*ctx).instance_id as usize;
+            let store_ptr = (*(*ctx).store_rt).store;
+            let store = &mut *store_ptr;
+            let store_id = store.id;
             let total_funcs = store.funcs.len();
             store.pending_trap = None;
 
-            // Disjoint borrows: `entry` borrows `store.funcs` immutably,
-            // `caller_mem_ids` borrows `store.instances` immutably, while
-            // `HostCaller` borrows only `store.memories`, `store.tags`,
-            // `store.exns`, `ctx_ref`, and `store.pending_trap`.
+            // Disjoint field borrows on `store`: `entry` (`store.funcs`),
+            // `caller_mem_ids` (`store.instances`), `store.call_args`,
+            // `store.call_rets`, and `HostCaller` (`store.memories`,
+            // `store.tags`, `store.exns`, `store.total_exn_slots`,
+            // `store.store_rt`, `store.pending_trap`).
             let entry = &store.funcs[func_addr as usize];
             let FuncKind::Host { callback } = &entry.kind else {
                 return Err(TrapCode::HostError);
@@ -2848,13 +3126,13 @@ pub(crate) unsafe extern "C" fn rt_call_host(
             let mut heap_args: Vec<Val> = Vec::new();
             let args: &[Val] = if num_params <= stack_args.len() {
                 for (i, &ty) in entry.ty.params.iter().enumerate() {
-                    stack_args[i] = Val::from_slot(ty, *call_args_ptr.add(i));
+                    stack_args[i] = Val::from_slot(store_id, ty, store.call_args[i]);
                 }
                 &stack_args[..num_params]
             } else {
                 heap_args.reserve_exact(num_params);
                 for (i, &ty) in entry.ty.params.iter().enumerate() {
-                    heap_args.push(Val::from_slot(ty, *call_args_ptr.add(i)));
+                    heap_args.push(Val::from_slot(store_id, ty, store.call_args[i]));
                 }
                 &heap_args
             };
@@ -2881,12 +3159,15 @@ pub(crate) unsafe extern "C" fn rt_call_host(
 
             let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut caller = HostCaller {
+                    store_id,
                     caller_mem_ids,
                     memories: &mut store.memories,
                     tags: &store.tags,
                     exns: &mut store.exns,
+                    total_exn_slots: &mut store.total_exn_slots,
                     total_funcs,
-                    ctx: ctx_ref,
+                    store_rt: &mut store.store_rt,
+                    caller_ctx: ctx,
                     pending_trap: &mut store.pending_trap,
                 };
                 callback(&mut caller, args, rets)
@@ -2902,7 +3183,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                         rets.iter().zip(entry.ty.results.iter()).enumerate()
                     {
                         if let Err(err) =
-                            validate_host_val(i, val, expected, total_funcs, total_exns)
+                            validate_host_val(i, val, expected, store_id, total_funcs, total_exns)
                         {
                             store.last_host_error =
                                 Some(format!("host import invalid return: {err}"));
@@ -2910,7 +3191,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                         }
                     }
                     for (i, &v) in rets.iter().enumerate() {
-                        *call_rets_ptr.add(i) = v.to_slot();
+                        store.call_rets[i] = v.to_slot();
                     }
                     Ok(HostCallOutcome::Return(
                         rets.first().map_or(0, |v| v.to_slot().lo),
@@ -2918,7 +3199,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 }
                 Ok(Err(err)) => match err.thrown_exception() {
                     Some(exn) => {
-                        if (exn.0 as usize) >= total_exns {
+                        if exn.store_id != store_id || (exn.id as usize) >= total_exns {
                             store.last_host_error =
                                 Some("host threw unknown exception handle".to_owned());
                             return Err(TrapCode::HostError);
@@ -2956,26 +3237,40 @@ pub(crate) unsafe extern "C" fn rt_throw(
     let exn = unsafe {
         run_or_trap(ctx, || -> Result<ExnRef, TrapCode> {
             consume_fuel_units(ctx, 1)?;
+            let inst_id = (*ctx).instance_id as usize;
             let store = VmCtx::store_mut(ctx);
-            if store.exns.len() >= MAX_STORE_EXCEPTIONS {
+            if store.exns.len() >= MAX_STORE_EXCEPTIONS || store.exns.len() >= u32::MAX as usize {
                 store.last_host_error =
                     Some("store exception allocation limit exceeded".to_owned());
                 return Err(TrapCode::HostError);
             }
-            let inst_id = (*ctx).instance_id as usize;
             let tag_addr = store.instances[inst_id].tag_ids[tag_idx as usize];
             let arity = store.tags[tag_addr as usize].params.len();
-            let call_args_ptr = store.store_rt.call_args;
-            let mut fields = Vec::with_capacity(arity);
-            for i in 0..arity {
-                fields.push(*call_args_ptr.add(i));
+            let Some(new_slots) = store.total_exn_slots.checked_add(arity) else {
+                store.last_host_error = Some("store exception payload limit exceeded".to_owned());
+                return Err(TrapCode::HostError);
+            };
+            if new_slots > MAX_STORE_EXN_SLOTS {
+                store.last_host_error = Some("store exception payload limit exceeded".to_owned());
+                return Err(TrapCode::HostError);
             }
+            let mut fields = Vec::new();
+            if fields.try_reserve_exact(arity).is_err() || store.exns.try_reserve(1).is_err() {
+                store.last_host_error = Some("store exception allocation OOM".to_owned());
+                return Err(TrapCode::HostError);
+            }
+            fields.extend_from_slice(&store.call_args[..arity]);
             let exn_id = store.exns.len() as u32;
+            let store_id = store.id;
             store.exns.push(ExnEntity {
                 tag_addr,
                 fields: fields.into_boxed_slice(),
             });
-            Ok(ExnRef(exn_id))
+            store.total_exn_slots = new_slots;
+            Ok(ExnRef {
+                store_id,
+                id: exn_id,
+            })
         })
     };
     unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false) }
@@ -2998,7 +3293,10 @@ pub(crate) unsafe extern "C" fn rt_throw_ref(
             if (raw_exn as usize) >= store.exns.len() {
                 return Err(TrapCode::NullExnReference);
             }
-            Ok(ExnRef(raw_exn as u32))
+            Ok(ExnRef {
+                store_id: store.id,
+                id: raw_exn as u32,
+            })
         })
     };
     unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false) }
@@ -3018,10 +3316,13 @@ unsafe fn unwind_exception(
     mut is_ret_addr: bool,
 ) -> ! {
     let enter_ret = enter_jit_ret_addr();
-    let store = unsafe { VmCtx::store_mut(ctx) };
-    let exn_idx = exn.0 as usize;
-    let exn_tag_addr = store.exns[exn_idx].tag_addr;
-    let payload_len = store.exns[exn_idx].fields.len();
+    let store_ptr: *mut Store = unsafe { (*(*ctx).store_rt).store };
+    let exn_idx = exn.id as usize;
+    let (exn_tag_addr, payload_len) = {
+        let store = unsafe { &*store_ptr };
+        let e = &store.exns[exn_idx];
+        (e.tag_addr, e.fields.len())
+    };
 
     loop {
         if is_ret_addr {
@@ -3034,51 +3335,62 @@ unsafe fn unwind_exception(
         // Every compiled WASM frame saves its own `VMCTX` at `[rbp - 8]` and `MEM0` at `[rbp - 16]`.
         let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
         let frame_mem0 = unsafe { *(cur_rbp.wrapping_sub(16) as *const *mut u8) };
+        // Dereference `frame_vmctx` BEFORE borrowing `store` to avoid aliasing `Box<VmCtx>`.
         let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
-        let inst = &store.instances[inst_id];
-        let code_base = inst.compiled.arena().base() as u64;
-        let code_len = inst.compiled.arena().code_len() as u64;
 
-        if cur_pc >= code_base && cur_pc < code_base.wrapping_add(code_len) {
-            let rel_pc = (cur_pc - code_base) as u32;
-            if let Some((entry, clause)) =
+        let catch_resume = {
+            let store = unsafe { &*store_ptr };
+            let inst = &store.instances[inst_id];
+            let code_base = inst.compiled.arena().base() as u64;
+            let code_len = inst.compiled.arena().code_len() as u64;
+
+            if cur_pc >= code_base && cur_pc < code_base.wrapping_add(code_len) {
+                let rel_pc = (cur_pc - code_base) as u32;
                 inst.compiled
                     .find_catch(rel_pc, &inst.tag_ids, exn_tag_addr)
-            {
-                let stride = i64::from(clause.slot_stride);
-                let mut slot_off = clause.dst_base_off as i64;
-                if clause.kind.pushes_payload() {
-                    for i in 0..payload_len {
-                        let slot = store.exns[exn_idx].fields[i];
-                        let dst = (cur_rbp as i64 + slot_off) as *mut u64;
-                        if stride == 16 {
-                            unsafe {
-                                *dst = slot.lo;
-                                *dst.add(1) = slot.hi;
+                    .map(|(entry, clause)| {
+                        let stride = i64::from(clause.slot_stride);
+                        let mut slot_off = clause.dst_base_off as i64;
+                        if clause.kind.pushes_payload() {
+                            for i in 0..payload_len {
+                                let slot = store.exns[exn_idx].fields[i];
+                                let dst = (cur_rbp as i64 + slot_off) as *mut u64;
+                                if stride == 16 {
+                                    unsafe {
+                                        *dst = slot.lo;
+                                        *dst.add(1) = slot.hi;
+                                    }
+                                } else {
+                                    unsafe { *dst = slot.lo };
+                                }
+                                slot_off -= stride;
                             }
-                        } else {
-                            unsafe { *dst = slot.lo };
                         }
-                        slot_off -= stride;
-                    }
-                }
-                if clause.kind.pushes_exnref() {
-                    let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
-                    unsafe { *dst = RawVal(u64::from(exn.0)) };
-                }
-                let target_rip = code_base + u64::from(clause.handler_pc);
-                let target_rsp = cur_rbp - u64::from(entry.frame_bytes);
-                let fuel = store.store_rt.fuel_remaining;
-                unsafe {
-                    resume_catch(
-                        target_rip,
-                        cur_rbp,
-                        target_rsp,
-                        frame_vmctx as u64,
-                        frame_mem0 as u64,
-                        fuel,
-                    )
-                }
+                        if clause.kind.pushes_exnref() {
+                            let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
+                            unsafe { *dst = RawVal(u64::from(exn.id)) };
+                        }
+                        (
+                            code_base + u64::from(clause.handler_pc),
+                            cur_rbp - u64::from(entry.frame_bytes),
+                            store.store_rt.fuel_remaining,
+                        )
+                    })
+            } else {
+                None
+            }
+        };
+
+        if let Some((target_rip, target_rsp, fuel)) = catch_resume {
+            unsafe {
+                resume_catch(
+                    target_rip,
+                    cur_rbp,
+                    target_rsp,
+                    frame_vmctx as u64,
+                    frame_mem0 as u64,
+                    fuel,
+                )
             }
         }
 
@@ -3089,8 +3401,11 @@ unsafe fn unwind_exception(
         is_ret_addr = true;
     }
 
-    store.pending_exception = Some(exn);
-    let trap_frame = store.store_rt.trap_frame;
+    let trap_frame = unsafe {
+        let store = &mut *store_ptr;
+        store.pending_exception = Some(exn);
+        store.store_rt.trap_frame
+    };
     unsafe { raise_trap(trap_frame, TrapCode::UncaughtException) }
 }
 
@@ -3162,15 +3477,16 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
 // ---------------------------------------------------------------------------
 
 pub(crate) unsafe extern "C" fn rt_memory_size(ctx: *mut VmCtx, mem_idx: u32) -> u64 {
+    let inst_id = unsafe { (*ctx).instance_id as usize };
     let store = unsafe { VmCtx::store(ctx) };
-    let inst = &store.instances[unsafe { (*ctx).instance_id as usize }];
+    let inst = &store.instances[inst_id];
     let m_addr = inst.memory_ids[mem_idx as usize] as usize;
     store.memories[m_addr].mem.pages()
 }
 
 pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, delta: u64) -> i64 {
-    let store = unsafe { VmCtx::store_mut(ctx) };
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    let store = unsafe { VmCtx::store_mut(ctx) };
     let m_addr = store.instances[inst_id].memory_ids[mem_idx as usize] as usize;
     let Ok(delta_u32) = u32::try_from(delta) else {
         return -1;
@@ -3226,8 +3542,9 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
     unsafe {
         run_or_trap(ctx, || {
             let (d_addr, s_addr) = {
+                let inst_id = (*ctx).instance_id as usize;
                 let store = VmCtx::store(ctx);
-                let inst = &store.instances[(*ctx).instance_id as usize];
+                let inst = &store.instances[inst_id];
                 let d_addr = inst.memory_ids[dst_mem as usize] as usize;
                 let s_addr = inst.memory_ids[src_mem as usize] as usize;
                 let d_len = store.memories[d_addr].mem.byte_len() as u64;
@@ -3311,8 +3628,9 @@ pub(crate) unsafe extern "C" fn rt_memory_fill(
     unsafe {
         run_or_trap(ctx, || {
             let m_addr = {
+                let inst_id = (*ctx).instance_id as usize;
                 let store = VmCtx::store(ctx);
-                let inst = &store.instances[(*ctx).instance_id as usize];
+                let inst = &store.instances[inst_id];
                 let m_addr = inst.memory_ids[mem_idx as usize] as usize;
                 let mem_len = store.memories[m_addr].mem.byte_len() as u64;
                 if !matches!(dst_off.checked_add(len), Some(end) if end <= mem_len) {
@@ -3386,8 +3704,8 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
 }
 
 pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
-    let store = unsafe { VmCtx::store_mut(ctx) };
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    let store = unsafe { VmCtx::store_mut(ctx) };
     store.instances[inst_id].data_segments[data_idx as usize] = None;
 }
 
@@ -3398,9 +3716,9 @@ pub(crate) unsafe extern "C" fn rt_data_drop(ctx: *mut VmCtx, data_idx: u32) {
 pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, idx: u64) -> u64 {
     unsafe {
         run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
             let store = VmCtx::store(ctx);
-            let t_addr =
-                store.instances[(*ctx).instance_id as usize].table_ids[table_idx as usize] as usize;
+            let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
             usize::try_from(idx)
                 .ok()
                 .and_then(|i| store.tables[t_addr].elems.get(i))
@@ -3413,9 +3731,9 @@ pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, id
 pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, idx: u64, val: u64) {
     unsafe {
         run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
             let store = VmCtx::store_mut(ctx);
-            let t_addr =
-                store.instances[(*ctx).instance_id as usize].table_ids[table_idx as usize] as usize;
+            let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
             match usize::try_from(idx)
                 .ok()
                 .and_then(|i| store.tables[t_addr].elems.get_mut(i))
@@ -3431,9 +3749,9 @@ pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, id
 }
 
 pub(crate) unsafe extern "C" fn rt_table_size(ctx: *mut VmCtx, table_idx: u32) -> u64 {
+    let inst_id = unsafe { (*ctx).instance_id as usize };
     let store = unsafe { VmCtx::store(ctx) };
-    let t_addr = store.instances[unsafe { (*ctx).instance_id as usize }].table_ids
-        [table_idx as usize] as usize;
+    let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
     store.tables[t_addr].elems.len() as u64
 }
 
@@ -3446,9 +3764,9 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
     unsafe {
         run_or_trap(ctx, || {
             let (t_addr, old, new_len, new_total) = {
+                let inst_id = (*ctx).instance_id as usize;
                 let store = VmCtx::store(ctx);
-                let t_addr = store.instances[(*ctx).instance_id as usize].table_ids
-                    [table_idx as usize] as usize;
+                let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
                 let tab = &store.tables[t_addr];
                 let old = tab.elems.len() as u64;
                 if delta == 0 {
@@ -3500,9 +3818,9 @@ pub(crate) unsafe extern "C" fn rt_table_fill(
     unsafe {
         run_or_trap(ctx, || {
             let t_addr = {
+                let inst_id = (*ctx).instance_id as usize;
                 let store = VmCtx::store(ctx);
-                let t_addr = store.instances[(*ctx).instance_id as usize].table_ids
-                    [table_idx as usize] as usize;
+                let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
                 let tab_len = store.tables[t_addr].elems.len() as u64;
                 if !matches!(dst.checked_add(len), Some(end) if end <= tab_len) {
                     return Err(TrapCode::UndefinedElement);
@@ -3535,8 +3853,9 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
     unsafe {
         run_or_trap(ctx, || {
             let (d_addr, s_addr) = {
+                let inst_id = (*ctx).instance_id as usize;
                 let store = VmCtx::store(ctx);
-                let inst = &store.instances[(*ctx).instance_id as usize];
+                let inst = &store.instances[inst_id];
                 let d_addr = inst.table_ids[dst_tab as usize] as usize;
                 let s_addr = inst.table_ids[src_tab as usize] as usize;
                 let d_len = store.tables[d_addr].elems.len() as u64;
@@ -3644,8 +3963,8 @@ pub(crate) unsafe extern "C" fn rt_table_init(
 }
 
 pub(crate) unsafe extern "C" fn rt_elem_drop(ctx: *mut VmCtx, elem_idx: u32) {
-    let store = unsafe { VmCtx::store_mut(ctx) };
     let inst_id = unsafe { (*ctx).instance_id as usize };
+    let store = unsafe { VmCtx::store_mut(ctx) };
     store.instances[inst_id].elem_segments[elem_idx as usize] = None;
 }
 
@@ -5909,5 +6228,324 @@ mod tests {
             store.call(inst, "roundtrip", &[Val::V128(input)]),
             Ok(vec![Val::V128(input)])
         );
+    }
+
+    #[test]
+    fn failed_instantiation_phase2_leaves_store_untouched() {
+        // Module with 1 local function + 1 table exceeding `max_table_elements`
+        // (and separately a memory exceeding `max_memory_pages`).
+        // Must fail in Phase 2 BEFORE mutating `funcs`, `memories`, `tables`,
+        // `code_ranges`, or `instances`.
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        m.functions.push(0);
+        m.tables.push(crate::binary::TableDef {
+            ty: TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits::new(64, None),
+            },
+            init: None,
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::I32Const(1), Instr::End],
+        });
+        let compiled = compile(m);
+
+        let mut store = Store::new(InstanceConfig {
+            max_table_elements: 16,
+            ..InstanceConfig::default()
+        });
+        assert!(matches!(
+            store.instantiate(compiled, &Imports::new()),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+        assert!(store.instances.is_empty());
+        assert!(store.funcs.is_empty());
+        assert!(store.tables.is_empty());
+        assert!(store.memories.is_empty());
+        assert!(store.code_ranges.is_empty());
+        assert_eq!(store.total_table_elements, 0);
+        assert_eq!(store.total_memory_pages, 0);
+    }
+
+    #[test]
+    fn cross_store_handle_isolation_rejects_foreign_handles_and_exnrefs() {
+        let mut mod_export = Module::default();
+        mod_export.types.extend([
+            FuncType {
+                params: vec![ValType::ExnRef],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+        ]);
+        mod_export.functions.push(0);
+        mod_export.functions.push(1);
+        mod_export.exports.extend([
+            Export {
+                name: "take_exn".into(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+            Export {
+                name: "const42".into(),
+                kind: ExportKind::Func,
+                index: 1,
+            },
+        ]);
+        mod_export.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::End],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::I32Const(42), Instr::End],
+            },
+        ]);
+        let compiled_export = compile(mod_export);
+
+        let mut store_a = Store::new(InstanceConfig::default());
+        let mut store_b = Store::new(InstanceConfig::default());
+
+        let inst_a = store_a
+            .instantiate(Arc::clone(&compiled_export), &Imports::new())
+            .unwrap();
+        let inst_b = store_b
+            .instantiate(compiled_export, &Imports::new())
+            .unwrap();
+
+        let func_a = match store_a.export(inst_a, "const42").unwrap() {
+            ExternVal::Func(h) => h,
+            _ => unreachable!(),
+        };
+        let mem_a = store_a
+            .new_memory(MemType {
+                limits: Limits::new(1, Some(2)),
+            })
+            .unwrap();
+        let _mem_b = store_b
+            .new_memory(MemType {
+                limits: Limits::new(1, Some(2)),
+            })
+            .unwrap();
+        let tab_a = store_a
+            .new_table(
+                TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits::new(2, Some(4)),
+                },
+                Val::FuncRef(None),
+            )
+            .unwrap();
+        let _tab_b = store_b
+            .new_table(
+                TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits::new(2, Some(4)),
+                },
+                Val::FuncRef(None),
+            )
+            .unwrap();
+        let glob_a = store_a
+            .new_global(
+                GlobalType {
+                    val_type: ValType::ExnRef,
+                    mutable: true,
+                },
+                Val::ExnRef(None),
+            )
+            .unwrap();
+        let glob_b = store_b
+            .new_global(
+                GlobalType {
+                    val_type: ValType::ExnRef,
+                    mutable: true,
+                },
+                Val::ExnRef(None),
+            )
+            .unwrap();
+        let tag_a = store_a.new_tag(vec![ValType::I32]);
+        let tag_b = store_b.new_tag(vec![ValType::I32]);
+        let exn_a = store_a.new_exception(tag_a, &[Val::I32(111)]).unwrap();
+        let _exn_b = store_b.new_exception(tag_b, &[Val::I32(222)]).unwrap();
+
+        // Direct store queries reject foreign handles even when numeric IDs match (0 == 0).
+        assert!(store_b.export(inst_a, "const42").is_none());
+        assert!(store_b.exports(inst_a).is_empty());
+        assert!(store_b.memory(mem_a).is_none());
+        assert!(store_b.memory_mut(mem_a).is_none());
+        assert!(store_b.get_global(glob_a).is_none());
+        assert!(store_b.set_global(glob_a, Val::ExnRef(None)).is_err());
+        assert!(store_b.call_func(func_a, &[]).is_err());
+        assert!(
+            store_b
+                .call_func_into(func_a, &[], &mut [Val::I32(0)])
+                .is_err()
+        );
+        assert!(store_b.exception_tag(exn_a).is_none());
+        assert!(store_b.exception_fields(exn_a).is_none());
+        assert!(store_b.new_exception(tag_a, &[Val::I32(1)]).is_err());
+
+        // Passing foreign ExnRef as Val argument or global value is rejected.
+        assert!(matches!(
+            store_b.call(inst_b, "take_exn", &[Val::ExnRef(Some(exn_a))]),
+            Err(LinkError::InvalidExnRef { index: 0 })
+        ));
+        assert!(matches!(
+            store_b.set_global(glob_b, Val::ExnRef(Some(exn_a))),
+            Err(LinkError::InvalidExnRef { index: 0 })
+        ));
+
+        // Direct host call throwing foreign ExnRef fails with HostError (never aliases exn_b).
+        let bad_host =
+            store_b.new_func(vec![], vec![], move |_, _, _| Err(HostError::throw(exn_a)));
+        assert!(matches!(
+            store_b.call_func(bad_host, &[]),
+            Err(LinkError::Trap(Trap::HostError(_)))
+        ));
+
+        // WASM-to-host call throwing foreign ExnRef also fails with HostError.
+        let mut mod_call_host = Module::default();
+        mod_call_host.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        mod_call_host.imports.push(Import {
+            module: "env".into(),
+            name: "bad".into(),
+            desc: ImportDesc::Func(0),
+        });
+        mod_call_host.functions.push(0);
+        mod_call_host.exports.push(Export {
+            name: "run".into(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        mod_call_host.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::Call(0), Instr::End],
+        });
+        let mut imp_bad = Imports::new();
+        imp_bad.add_func_handle("env", "bad", bad_host);
+        let inst_bad = store_b
+            .instantiate(compile(mod_call_host), &imp_bad)
+            .unwrap();
+        assert!(matches!(
+            store_b.call(inst_bad, "run", &[]),
+            Err(LinkError::Trap(Trap::HostError(_)))
+        ));
+
+        // Imports carrying foreign handles fail type/store matching cleanly.
+        let mut mod_imp_all = Module::default();
+        mod_imp_all.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![],
+        });
+        mod_imp_all.imports.extend([
+            Import {
+                module: "a".into(),
+                name: "m".into(),
+                desc: ImportDesc::Memory(MemType {
+                    limits: Limits::new(1, None),
+                }),
+            },
+            Import {
+                module: "a".into(),
+                name: "t".into(),
+                desc: ImportDesc::Table(TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits::new(1, None),
+                }),
+            },
+            Import {
+                module: "a".into(),
+                name: "g".into(),
+                desc: ImportDesc::Global(GlobalType {
+                    val_type: ValType::ExnRef,
+                    mutable: true,
+                }),
+            },
+            Import {
+                module: "a".into(),
+                name: "tag".into(),
+                desc: ImportDesc::Tag(crate::binary::TagType { type_idx: 0 }),
+            },
+        ]);
+        let mut foreign_imports = Imports::new();
+        foreign_imports.add_memory("a", "m", mem_a);
+        foreign_imports.add_table("a", "t", tab_a);
+        foreign_imports.add_global("a", "g", glob_a);
+        foreign_imports.add_tag("a", "tag", tag_a);
+        assert!(matches!(
+            store_b.instantiate(compile(mod_imp_all), &foreign_imports),
+            Err(LinkError::ImportTypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn store_limits_and_exception_payload_budget_enforced() {
+        let mut store = Store::new(InstanceConfig::default());
+
+        // Standalone memory & table limits reject inverted or out-of-range bounds.
+        assert!(matches!(
+            store.new_memory(MemType {
+                limits: Limits::new(5, Some(2)),
+            }),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+        assert!(matches!(
+            store.new_memory(MemType {
+                limits: Limits {
+                    is_64: false,
+                    min: 0,
+                    max: Some(u64::from(MAX_MEM32_PAGES) + 1),
+                },
+            }),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+        assert!(matches!(
+            store.new_table(
+                TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits::new(5, Some(2)),
+                },
+                Val::FuncRef(None),
+            ),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+        assert!(matches!(
+            store.new_table(
+                TableType {
+                    elem_type: RefType::FuncRef,
+                    limits: Limits {
+                        is_64: false,
+                        min: 0,
+                        max: Some(u64::from(u32::MAX) + 1),
+                    },
+                },
+                Val::FuncRef(None),
+            ),
+            Err(LinkError::Memory(MemoryError::LimitExceeded))
+        ));
+
+        // Exception payload slot budget stops wide-tag OOM cleanly.
+        let wide_tag = store.new_tag(vec![ValType::I64; 1024]);
+        let payload = vec![Val::I64(7); 1024];
+        let mut allocated = 0usize;
+        loop {
+            match store.new_exception(wide_tag, &payload) {
+                Ok(_) => allocated += 1,
+                Err(LinkError::Memory(MemoryError::LimitExceeded)) => break,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(allocated, MAX_STORE_EXN_SLOTS / 1024);
     }
 }

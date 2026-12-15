@@ -117,9 +117,9 @@ keeping the base pointer stable.
 
 Each 64-bit linear memory (`memory64`) reserves a bounded `PROT_NONE` slab
 sized to its configured maximum plus a 64 KiB guard tail. Loads and stores
-check `u64` effective addresses and clamp out-of-range offsets branchlessly
-with `cmov` into the `PROT_NONE` guard tail (preventing Spectre v1
-speculative out-of-bounds reads) while still trapping cleanly via `SIGSEGV`.
+check `u64` effective addresses, clamp speculative out-of-range offsets
+branchlessly to `0` with `cmov` (preventing Spectre v1 speculative
+out-of-bounds reads), and trap architecturally with `MemoryOutOfBounds`.
 Table64 enforces 64-bit bounds across table operations and mixed 32/64
 `memory.copy` / `table.copy`.
 

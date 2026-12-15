@@ -1245,8 +1245,18 @@ impl<'a> Reader<'a> {
     }
 
     fn read_heap_type(&mut self) -> Result<RefType, DecodeError> {
-        let b = self.read_u8()?;
-        decode_ref_type(b)
+        let first = *self.bytes.get(self.pos).ok_or(DecodeError::UnexpectedEof)?;
+        if (first & 0x80) == 0 && (first & 0x40) != 0 {
+            self.pos += 1;
+            return decode_ref_type(first);
+        }
+        let raw = self.read_s33()?;
+        if raw >= 0 {
+            return Err(DecodeError::UnsupportedFeature(
+                "WasmGC / typed reference type",
+            ));
+        }
+        Err(DecodeError::InvalidRefType(first))
     }
 
     fn read_block_type(&mut self) -> Result<BlockType, DecodeError> {
@@ -1268,16 +1278,18 @@ impl<'a> Reader<'a> {
         Ok(BlockType::TypeIdx(idx))
     }
 
-    fn read_limits(&mut self) -> Result<Limits, DecodeError> {
+    fn read_limits_inner(&mut self, allow_shared: bool) -> Result<Limits, DecodeError> {
         let flags = self.read_u8()?;
-        if (flags & 0x02) != 0 {
-            return Err(DecodeError::UnsupportedFeature("threads / shared memory"));
-        }
-        if (flags & !0x05) != 0 {
-            return Err(DecodeError::InvalidLimitsFlags(flags));
-        }
-        let has_max = (flags & 0x01) != 0;
-        let is_64 = (flags & 0x04) != 0;
+        let (has_max, is_64) = match flags {
+            0x00 => (false, false),
+            0x01 => (true, false),
+            0x04 => (false, true),
+            0x05 => (true, true),
+            0x03 | 0x07 if allow_shared => {
+                return Err(DecodeError::UnsupportedFeature("threads / shared memory"));
+            }
+            _ => return Err(DecodeError::InvalidLimitsFlags(flags)),
+        };
         let (min, max) = if is_64 {
             let min = self.read_u64()?;
             let max = if has_max {
@@ -1300,7 +1312,7 @@ impl<'a> Reader<'a> {
 
     fn read_table_type(&mut self) -> Result<TableType, DecodeError> {
         let elem_type = self.read_ref_type()?;
-        let limits = self.read_limits()?;
+        let limits = self.read_limits_inner(false)?;
         Ok(TableType { elem_type, limits })
     }
 
@@ -1326,7 +1338,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_mem_type(&mut self) -> Result<MemType, DecodeError> {
-        let limits = self.read_limits()?;
+        let limits = self.read_limits_inner(true)?;
         Ok(MemType { limits })
     }
 
@@ -2033,7 +2045,7 @@ pub fn decode_val_type(b: u8) -> Result<ValType, DecodeError> {
         0x6f => Ok(ValType::ExternRef),
         0x69 => Ok(ValType::ExnRef),
         0x7b => Ok(ValType::V128),
-        0x63 | 0x64 | 0x6a..=0x6e => Err(DecodeError::UnsupportedFeature(
+        0x63 | 0x64 | 0x68 | 0x6a..=0x6e | 0x71..=0x73 => Err(DecodeError::UnsupportedFeature(
             "WasmGC / typed reference type",
         )),
         _ => Err(DecodeError::InvalidValType(b)),
@@ -2046,7 +2058,7 @@ pub fn decode_ref_type(b: u8) -> Result<RefType, DecodeError> {
         0x70 => Ok(RefType::FuncRef),
         0x6f => Ok(RefType::ExternRef),
         0x69 => Ok(RefType::ExnRef),
-        0x63 | 0x64 | 0x6a..=0x6e => Err(DecodeError::UnsupportedFeature(
+        0x63 | 0x64 | 0x68 | 0x6a..=0x6e | 0x71..=0x73 => Err(DecodeError::UnsupportedFeature(
             "WasmGC / typed reference type",
         )),
         _ => Err(DecodeError::InvalidRefType(b)),
@@ -2792,5 +2804,77 @@ mod tests {
             0x04, 0x09, 0x01, 0x40, 0x01, 0x70, 0x00, 0x04, 0xd0, 0x70, 0x0b,
         ];
         assert_eq!(decode_module(bad), Err(DecodeError::InvalidReservedByte(1)));
+    }
+
+    #[test]
+    fn limits_flags_and_bottom_heap_types_classified_accurately() {
+        // Shared memory with max (0x03 / 0x07) -> UnsupportedFeature("threads / shared memory").
+        for flags in [0x03u8, 0x07u8] {
+            let wasm = [
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+                0x05, 0x04, 0x01, flags, 0x01, 0x02, // memory section
+            ];
+            assert_eq!(
+                decode_module(&wasm),
+                Err(DecodeError::UnsupportedFeature("threads / shared memory")),
+                "shared memory flags {flags:#x}"
+            );
+        }
+
+        // Malformed memory limits flags (shared without max, or unknown upper bits) -> InvalidLimitsFlags.
+        for flags in [0x02u8, 0x06u8, 0x0au8, 0xffu8] {
+            let wasm = [
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+                0x05, 0x03, 0x01, flags, 0x01, // memory section
+            ];
+            assert_eq!(
+                decode_module(&wasm),
+                Err(DecodeError::InvalidLimitsFlags(flags)),
+                "malformed memory flags {flags:#x}"
+            );
+        }
+
+        // Tables cannot be shared even with threads: 0x02/0x03/0x06/0x07 -> InvalidLimitsFlags.
+        for flags in [0x02u8, 0x03u8, 0x06u8, 0x07u8] {
+            let wasm = [
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+                0x04, 0x05, 0x01, 0x70, flags, 0x01, 0x02, // table section
+            ];
+            assert_eq!(
+                decode_module(&wasm),
+                Err(DecodeError::InvalidLimitsFlags(flags)),
+                "invalid table flags {flags:#x}"
+            );
+        }
+
+        // Core 3.0 bottom heap types (`noexn`=0x68, `noextern`=0x71, `nofunc`=0x72, `none`=0x73)
+        // and concrete typed `ref.null $typeidx` -> UnsupportedFeature("WasmGC / typed reference type").
+        for b in [0x68u8, 0x71u8, 0x72u8, 0x73u8] {
+            assert_eq!(
+                decode_val_type(b),
+                Err(DecodeError::UnsupportedFeature(
+                    "WasmGC / typed reference type"
+                ))
+            );
+            assert_eq!(
+                decode_ref_type(b),
+                Err(DecodeError::UnsupportedFeature(
+                    "WasmGC / typed reference type"
+                ))
+            );
+        }
+        // `ref.null 0` (concrete typeidx 0) inside a function body.
+        let ref_null_concrete: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
+            0x03, 0x02, 0x01, 0x00, // func 0
+            0x0a, 0x07, 0x01, 0x05, 0x00, 0xd0, 0x00, 0x1a, 0x0b, // ref.null 0; drop; end
+        ];
+        assert_eq!(
+            decode_module(ref_null_concrete),
+            Err(DecodeError::UnsupportedFeature(
+                "WasmGC / typed reference type"
+            ))
+        );
     }
 }
