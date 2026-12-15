@@ -1,0 +1,19 @@
+[package]
+name = "sho"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "x86-64-v3 WebAssembly microkernel and sandboxed browser substrate"
+license = "GPL-3.0-only"
+readme = "README.md"
+keywords = ["wasm", "webassembly", "jit", "sandbox", "x86-64"]
+categories = ["wasm", "virtualization"]
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

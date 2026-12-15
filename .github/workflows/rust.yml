@@ -1,0 +1,22 @@
+name: Rust
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Check pure-Rust sources and dependencies
+        run: |
+          if git ls-files | grep -Ei '\.(c|cc|cpp|cxx|h|hpp)$'; then exit 1; fi
+          cargo tree --locked --prefix none > "$RUNNER_TEMP/deps"
+          if grep -E '^(cc|cmake|bindgen) ' "$RUNNER_TEMP/deps"; then exit 1; fi
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
+      - name: Test with overflow checks
+        run: cargo test --locked
+      - run: cargo build --release --locked
