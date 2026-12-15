@@ -1,10 +1,11 @@
 //! `sho`: x86-64-v3 WebAssembly microkernel and sandboxed browser substrate.
 //!
 //! This crate exposes a curated WasmKit embedding facade at the crate root
-//! ([`Engine`], [`Module`], [`Imports`], [`Instance`], [`Kernel`],
-//! [`DomainSpec`], [`CapTable`], [`ChannelEndpoint`], [`Val`], [`Trap`]) plus
-//! build-time AOT compilation in [`aot`]. Low-level codegen, fiber, guard-page
-//! memory, and signal-trap machinery remain crate-private.
+//! ([`Engine`], [`Module`], [`Store`], [`Imports`], [`Instance`], [`Kernel`],
+//! [`DomainSpec`], [`CapTable`], [`ChannelEndpoint`], [`TagHandle`],
+//! [`ExnRef`], [`Val`], [`Trap`]) plus build-time AOT compilation in [`aot`].
+//! Low-level codegen, fiber, guard-page memory, and signal-trap machinery
+//! remain crate-private.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -23,12 +24,14 @@ pub(crate) mod ipc;
 pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod runtime;
+pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
 pub(crate) mod x64;
 
 pub use binary::{
-    DecodeConfig, DecodeError, ExportKind, Limits, MemType, RefType, TableType, ValType,
+    CatchClause, DecodeConfig, DecodeError, ExportKind, GlobalType, Limits, MemType, RefType,
+    SimdInstr, TableDef, TableType, TagType, ValType,
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
@@ -39,8 +42,9 @@ pub use kernel::{
     RING_ENOENT, RING_EPERM, RING_OK, RingError, Sqe,
 };
 pub use runtime::{
-    GuestMemoryError, HostCallback, HostCaller, HostError, Imports, Instance, InstanceConfig,
-    LinkError, RawVal, Val,
+    ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
+    HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal,
+    Store, TableHandle, TagHandle, Val,
 };
 pub use trap::Trap;
 

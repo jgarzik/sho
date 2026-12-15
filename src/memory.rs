@@ -6,8 +6,9 @@
 //! - [`CodeArena`] allocates anonymous `RW` pages, copies assembled x86-64-v3
 //!   bytes, and transitions protections to `RX` before execution.
 //! - [`LinearMemory`] reserves an 8 GiB + 64 KiB `PROT_NONE` virtual slab
-//!   (`MAP_NORESERVE`) and enables active 64 KiB WebAssembly pages in place
-//!   with `mprotect(PROT_READ | PROT_WRITE)`.
+//!   (`MAP_NORESERVE`) for 32-bit memories, or a bounded `PROT_NONE` slab plus
+//!   64 KiB guard tail for 64-bit memories, and enables active 64 KiB
+//!   WebAssembly pages in place with `mprotect(PROT_READ | PROT_WRITE)`.
 
 use std::fmt;
 use std::ptr::{self, NonNull};
@@ -16,7 +17,7 @@ use crate::binary::{MAX_MEM32_PAGES, PAGE_SIZE};
 
 /// Virtual reservation for each 32-bit linear memory: 8 GiB + 64 KiB guard.
 ///
-/// Maximum effective offset is `u32::MAX + u32::MAX + 8 < 0x2_0001_0000`.
+/// Maximum effective offset is `u32::MAX + u32::MAX + 16 < 0x2_0001_0000`.
 pub const GUARD_SLAB_BYTES: usize = (8usize << 30) + (PAGE_SIZE as usize);
 
 /// Validated byte offset into a published [`CodeArena`].
@@ -354,32 +355,74 @@ impl CodeArena {
     }
 }
 
-/// Guard-page-backed 32-bit WebAssembly linear memory.
+/// Linear memory backed by `PROT_NONE` virtual reservation and in-place `mprotect` growth.
+///
+/// 32-bit memories reserve an 8 GiB + 64 KiB guard slab for zero-branch SFI bounds
+/// checking. 64-bit memories (`Memory64`) reserve a bounded slab capped by
+/// `hard_cap_pages` plus a 64 KiB `PROT_NONE` guard tail so the base pointer never
+/// moves while explicit Spectre-v1-clamped software bounds checks enforce 64-bit limits.
 pub struct LinearMemory {
     region: MmapRegion,
-    pages: u32,
-    max_pages: u32,
+    pages: u64,
+    max_pages: u64,
 }
 
 impl LinearMemory {
-    /// Reserves an 8 GiB + 64 KiB `PROT_NONE` virtual slab and commits `initial_pages`.
+    /// Reserves an 8 GiB + 64 KiB `PROT_NONE` virtual slab and commits `initial_pages`
+    /// for a 32-bit linear memory.
+    #[cfg(test)]
     pub fn new(
         initial_pages: u32,
         max_pages: Option<u32>,
         hard_cap_pages: u32,
     ) -> Result<Self, MemoryError> {
-        let effective_max = max_pages
-            .unwrap_or(MAX_MEM32_PAGES)
-            .min(MAX_MEM32_PAGES)
-            .min(hard_cap_pages);
+        Self::new_with_mode(
+            false,
+            u64::from(initial_pages),
+            max_pages.map(u64::from),
+            hard_cap_pages,
+        )
+    }
+
+    /// Allocates a 32-bit (8 GiB guard slab) or 64-bit (bounded reservation + guard tail)
+    /// linear memory and commits `initial_pages`.
+    pub fn new_with_mode(
+        is_64: bool,
+        initial_pages: u64,
+        max_pages: Option<u64>,
+        hard_cap_pages: u32,
+    ) -> Result<Self, MemoryError> {
+        let cap = u64::from(hard_cap_pages);
+        let spec_cap = if is_64 {
+            crate::binary::MAX_MEM64_PAGES
+        } else {
+            u64::from(MAX_MEM32_PAGES)
+        };
+        let effective_max = max_pages.unwrap_or(spec_cap).min(spec_cap).min(cap);
         if initial_pages > effective_max {
             return Err(MemoryError::LimitExceeded);
         }
 
-        let mut region =
-            MmapRegion::new(GUARD_SLAB_BYTES, Prot::None, MapKind::PrivateAnonNoReserve)?;
+        let slab_bytes = if is_64 {
+            // Bounded reservation for Memory64 plus one 64 KiB `PROT_NONE` guard tail
+            // (so even a 0-page memory has a non-null `PROT_NONE` base for Spectre clamping).
+            let max_bytes = usize::try_from(effective_max)
+                .ok()
+                .and_then(|p| p.checked_mul(PAGE_SIZE as usize))
+                .ok_or(MemoryError::LimitExceeded)?;
+            max_bytes
+                .checked_add(PAGE_SIZE as usize)
+                .ok_or(MemoryError::LimitExceeded)?
+        } else {
+            GUARD_SLAB_BYTES
+        };
+
+        let mut region = MmapRegion::new(slab_bytes, Prot::None, MapKind::PrivateAnonNoReserve)?;
         if initial_pages > 0 {
-            let bytes = (initial_pages as usize) * (PAGE_SIZE as usize);
+            let bytes = usize::try_from(initial_pages)
+                .ok()
+                .and_then(|p| p.checked_mul(PAGE_SIZE as usize))
+                .ok_or(MemoryError::LimitExceeded)?;
             region.protect(0, bytes, Prot::ReadWrite)?;
         }
 
@@ -395,8 +438,14 @@ impl LinearMemory {
         self.region.as_ptr()
     }
 
+    /// Total reserved virtual address slab length in bytes (committed + guard pages).
     #[inline]
-    pub fn pages(&self) -> u32 {
+    pub fn slab_len(&self) -> usize {
+        self.region.len()
+    }
+
+    #[inline]
+    pub fn pages(&self) -> u64 {
         self.pages
     }
 
@@ -457,15 +506,19 @@ impl LinearMemory {
     }
 
     /// Grows linear memory in place by `delta` 64 KiB pages. Returns previous page count.
-    pub fn grow(&mut self, delta: u32) -> Option<u32> {
+    pub fn grow(&mut self, delta: u64) -> Option<u64> {
         let old_pages = self.pages;
         let new_pages = old_pages.checked_add(delta)?;
         if new_pages > self.max_pages {
             return None;
         }
         if delta > 0 {
-            let old_bytes = (old_pages as usize) * (PAGE_SIZE as usize);
-            let add_bytes = (delta as usize) * (PAGE_SIZE as usize);
+            let old_bytes = usize::try_from(old_pages)
+                .ok()?
+                .checked_mul(PAGE_SIZE as usize)?;
+            let add_bytes = usize::try_from(delta)
+                .ok()?
+                .checked_mul(PAGE_SIZE as usize)?;
             self.region
                 .protect(old_bytes, add_bytes, Prot::ReadWrite)
                 .ok()?;

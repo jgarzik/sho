@@ -1473,6 +1473,7 @@ fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
     let mut m = AstModule::default();
     m.memories.push(MemType {
         limits: Limits {
+            is_64: false,
             min: 1,
             max: Some(2),
         },
@@ -1657,21 +1658,29 @@ fn tables_references_return_call_indirect_and_externref() {
         results: vec![ValType::I32],
     });
     // table 0: funcref min=2 max=4
-    m.tables.push(TableType {
-        elem_type: RefType::FuncRef,
-        limits: Limits {
-            min: 2,
-            max: Some(4),
-        },
-    });
+    m.tables.push(
+        TableType {
+            elem_type: RefType::FuncRef,
+            limits: Limits {
+                is_64: false,
+                min: 2,
+                max: Some(4),
+            },
+        }
+        .into(),
+    );
     // table 1: externref min=2 max=2
-    m.tables.push(TableType {
-        elem_type: RefType::ExternRef,
-        limits: Limits {
-            min: 2,
-            max: Some(2),
-        },
-    });
+    m.tables.push(
+        TableType {
+            elem_type: RefType::ExternRef,
+            limits: Limits {
+                is_64: false,
+                min: 2,
+                max: Some(2),
+            },
+        }
+        .into(),
+    );
     // passive elem segment 0: [func 0]
     m.elements.push(ElemSegment {
         elem_type: RefType::FuncRef,

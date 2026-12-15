@@ -708,6 +708,7 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
     });
     m.memories.push(MemType {
         limits: Limits {
+            is_64: false,
             min: 1,
             max: Some(1),
         },

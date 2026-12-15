@@ -11,12 +11,19 @@ interpreter compiled into the `sho` binary at build time) on a preemptive,
 Specializing for `x86-64-v3` Linux 6.1+ lets `sho` use hardware instructions
 and kernel primitives directly:
 
-- Single-pass 100% PIC x86-64-v3 emitter with no interpreter, supporting both
-  runtime JIT compilation (`Engine::compile`) and zero-cold-start compiled-in
-  ELF modules (`sho::aot`).
+- Single-pass 100% PIC x86-64-v3 emitter with no interpreter, lowering scalar
+  and v128 Fixed-Width + Relaxed SIMD (`SSE4.2`/`AVX2`/`FMA3`) directly to
+  native machine code for both runtime JIT (`Engine::compile`) and
+  zero-cold-start compiled-in ELF modules (`sho::aot`).
 - 8 GiB `PROT_NONE` guard-page slabs for zero-branch 32-bit linear memory
-  bounds checking, W^X (`PROT_READ | PROT_EXEC`) code memory, and thread-local
-  `SIGSEGV` trap recovery.
+  bounds checking, bounded `PROT_NONE` slabs with branchless Spectre v1
+  `cmov` index clamping for Memory64, 64-bit Table64 bounds enforcement, W^X
+  (`PROT_READ | PROT_EXEC`) code memory, and thread-local `SIGSEGV` trap
+  recovery.
+- Shared-nothing `Store` cross-module linking (memories, tables, globals,
+  functions, tags, and table initializer expressions) and zero-cost
+  PC-indexed WebAssembly exception handling (`try_table`, `throw`,
+  `throw_ref`, `ExnRef`).
 - Shared-nothing WASM domains multiplexed onto per-core work-stealing SMP
   workers using x86-64 fibers, fuel-slice preemption, and per-worker Linux
   6.1+ `io_uring` rings woken locklessly via `IORING_OP_MSG_RING`.
@@ -26,7 +33,7 @@ and kernel primitives directly:
   IPC, monotonic timers, and cancellation.
 - WebAssembly Core 3.0 wire grammar and execution verified against the
   official Core 3.0 `.wast` specification suite, failing fast on deferred
-  proposals.
+  proposals (WasmGC / typed function references).
 
 ## Goals
 
