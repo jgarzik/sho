@@ -1,0 +1,18 @@
+[package]
+name = "sho-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Command-line runner for the sho WebAssembly microkernel"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "sho"
+path = "src/main.rs"
+
+[dependencies]
+sho = { path = ".." }
+
+[build-dependencies]
+sho = { path = ".." }

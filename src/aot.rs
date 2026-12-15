@@ -401,7 +401,7 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "::core::arch::global_asm!(").unwrap();
     writeln!(
         src,
-        "    \".section .text.sho_builtin_{name},\\\"ax\\\",@progbits\","
+        "    \".pushsection .text.sho_builtin_{name},\\\"ax\\\",@progbits\","
     )
     .unwrap();
     writeln!(src, "    \".balign 16\",").unwrap();
@@ -414,10 +414,11 @@ pub fn emit_builtin_from_bytes_with_config(
         writeln!(src, "    \".incbin \\\"{code_bin_escaped}\\\"\",").unwrap();
     }
     writeln!(src, "    \".size {code_sym}, . - {code_sym}\",").unwrap();
+    writeln!(src, "    \".popsection\",").unwrap();
     if !pic.func_offsets.is_empty() {
         writeln!(
             src,
-            "    \".section .data.rel.ro.sho_builtin_{name},\\\"aw\\\",@progbits\","
+            "    \".pushsection .data.rel.ro.sho_builtin_{name},\\\"aw\\\",@progbits\","
         )
         .unwrap();
         writeln!(src, "    \".balign 8\",").unwrap();
@@ -428,8 +429,8 @@ pub fn emit_builtin_from_bytes_with_config(
             writeln!(src, "    \".quad {code_sym} + {}\",", off.as_usize()).unwrap();
         }
         writeln!(src, "    \".size {ptrs_sym}, . - {ptrs_sym}\",").unwrap();
+        writeln!(src, "    \".popsection\",").unwrap();
     }
-    writeln!(src, "    \".previous\",").unwrap();
     writeln!(src, ");").unwrap();
 
     writeln!(src, "unsafe extern \"C\" {{").unwrap();
@@ -740,8 +741,8 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         let rs_path = emit_builtin_from_bytes("sample_add", wasm, &tmp).expect("emit_builtin");
         let rs = fs::read_to_string(&rs_path).expect("read generated rs");
-        assert!(rs.contains(".section .text.sho_builtin_sample_add"));
-        assert!(rs.contains(".section .data.rel.ro.sho_builtin_sample_add"));
+        assert!(rs.contains(".pushsection .text.sho_builtin_sample_add"));
+        assert!(rs.contains(".pushsection .data.rel.ro.sho_builtin_sample_add"));
         assert!(rs.contains("STATIC_MODULE"));
         assert!(rs.contains("name: \"add\""));
         assert!(tmp.join("sho_builtin_sample_add_code.bin").exists());

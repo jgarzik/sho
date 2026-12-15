@@ -1,12 +1,14 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use sho::compile::CompiledModule;
 use sho::ipc::CapTable;
 use sho::kernel::{DomainSpec, Kernel};
 use sho::runtime::{InstanceConfig, Val};
+
+sho::include_builtin!(js);
 
 fn print_usage() {
     eprintln!(
@@ -154,13 +156,14 @@ fn cmd_js(args: &[String]) -> Result<(), String> {
     }
 
     let script = code.ok_or_else(|| "provide `-e <code>` or a `<script.js>` path".to_owned())?;
-    let wasm_file = match wasm_path {
-        Some(p) => p,
-        None => locate_or_build_js_wasm()?,
+    let compiled = match wasm_path {
+        Some(path) => {
+            let bytes =
+                fs::read(&path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+            CompiledModule::from_bytes(&bytes).map_err(|e| e.to_string())?
+        }
+        None => js::compiled_module(),
     };
-    let bytes = fs::read(&wasm_file)
-        .map_err(|e| format!("failed to read `{}`: {e}", wasm_file.display()))?;
-    let compiled = CompiledModule::from_bytes(&bytes).map_err(|e| e.to_string())?;
 
     let kernel = Kernel::new(1);
     let (in_tx, in_rx) = kernel.create_channel(4, 128 * 1024);
@@ -203,27 +206,42 @@ fn cmd_js(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn locate_or_build_js_wasm() -> Result<PathBuf, String> {
-    let default_wasm = Path::new("wasm/js/target/wasm32-unknown-unknown/release/sho_js.wasm");
-    if default_wasm.exists() {
-        return Ok(default_wasm.to_path_buf());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_in_js_module_is_static_and_executes() {
+        let compiled = js::compiled_module();
+        assert!(compiled.is_static());
+
+        let kernel = Kernel::new(1);
+        let (in_tx, in_rx) = kernel.create_channel(4, 64 * 1024);
+        let (out_tx, out_rx) = kernel.create_channel(4, 64 * 1024);
+
+        let mut caps = CapTable::new();
+        caps.set_allow_log(true);
+        let h_in = caps.insert(in_rx).unwrap();
+        let h_out = caps.insert(out_tx).unwrap();
+
+        let mut spec = DomainSpec::new(compiled, "eval_ipc");
+        spec.caps = caps;
+        spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+
+        let handle = kernel.spawn(spec).unwrap();
+        in_tx
+            .send_host(b"const f = (a, b) => a * b + 1; console.log('ok'); f(6, 7)".to_vec())
+            .unwrap();
+        drop(in_tx);
+
+        let outcome = handle.join();
+        assert!(
+            outcome.result.is_ok(),
+            "unexpected trap: {:?}",
+            outcome.result
+        );
+        assert_eq!(outcome.logs, vec!["ok".to_owned()]);
+        let reply = out_rx.recv_host().expect("js reply");
+        assert_eq!(String::from_utf8(reply).unwrap(), "43");
     }
-    let manifest = Path::new("wasm/js/Cargo.toml");
-    if manifest.exists() {
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--manifest-path",
-                "wasm/js/Cargo.toml",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-            ])
-            .status()
-            .map_err(|e| format!("failed to invoke cargo for wasm/js: {e}"))?;
-        if status.success() && default_wasm.exists() {
-            return Ok(default_wasm.to_path_buf());
-        }
-    }
-    Err("could not locate sho_js.wasm; pass `--wasm <path>`".to_owned())
 }
