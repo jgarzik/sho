@@ -246,15 +246,36 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
                         return Err("unterminated escape sequence".to_owned());
                     }
                     match bytes[i] {
-                        b'n' => s.push('\n'),
-                        b'r' => s.push('\r'),
-                        b't' => s.push('\t'),
-                        b'\\' => s.push('\\'),
-                        b'"' => s.push('"'),
-                        b'\'' => s.push('\''),
-                        other => s.push(other as char),
+                        b'n' => {
+                            s.push('\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            s.push('\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            s.push('\t');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            s.push('\\');
+                            i += 1;
+                        }
+                        b'"' => {
+                            s.push('"');
+                            i += 1;
+                        }
+                        b'\'' => {
+                            s.push('\'');
+                            i += 1;
+                        }
+                        _ => {
+                            let ch = src[i..].chars().next().unwrap();
+                            s.push(ch);
+                            i += ch.len_utf8();
+                        }
                     }
-                    i += 1;
                 } else {
                     let ch = src[i..].chars().next().unwrap();
                     s.push(ch);
@@ -1703,34 +1724,43 @@ impl Interpreter {
                 }
             }
             Expr::Assign { target, op, value } => {
+                // Evaluate LHS reference once before RHS (ECMAScript evaluation order)
+                // and propagate any `Flow::Throw` without clobbering the thrown value.
+                let resolved = match self.resolve_target(target, env)? {
+                    Ok(t) => t,
+                    Err(flow) => return Ok(flow),
+                };
+                let cur = if matches!(op, AssignOp::Set) {
+                    None
+                } else {
+                    Some(Self::read_target(&resolved, env)?)
+                };
                 let rv = match self.eval_expr(value, env)? {
                     Flow::Normal(v) => v,
                     other => return Ok(other),
                 };
                 let new_val = match op {
                     AssignOp::Set => rv,
-                    _ => {
-                        let cur = match self.eval_expr(target, env)? {
-                            Flow::Normal(v) => v,
-                            other => return Ok(other),
-                        };
-                        match op {
-                            AssignOp::Add => match (&cur, &rv) {
-                                (JsVal::Str(_), _) | (_, JsVal::Str(_)) => JsVal::Str(format!(
-                                    "{}{}",
-                                    cur.to_js_string(),
-                                    rv.to_js_string()
-                                )),
-                                _ => JsVal::Number(cur.to_number() + rv.to_number()),
-                            },
-                            AssignOp::Sub => JsVal::Number(cur.to_number() - rv.to_number()),
-                            AssignOp::Mul => JsVal::Number(cur.to_number() * rv.to_number()),
-                            AssignOp::Div => JsVal::Number(cur.to_number() / rv.to_number()),
-                            AssignOp::Set => unreachable!(),
+                    AssignOp::Add => {
+                        let cur = cur.expect("read above");
+                        match (&cur, &rv) {
+                            (JsVal::Str(_), _) | (_, JsVal::Str(_)) => {
+                                JsVal::Str(format!("{}{}", cur.to_js_string(), rv.to_js_string()))
+                            }
+                            _ => JsVal::Number(cur.to_number() + rv.to_number()),
                         }
                     }
+                    AssignOp::Sub => {
+                        JsVal::Number(cur.expect("read above").to_number() - rv.to_number())
+                    }
+                    AssignOp::Mul => {
+                        JsVal::Number(cur.expect("read above").to_number() * rv.to_number())
+                    }
+                    AssignOp::Div => {
+                        JsVal::Number(cur.expect("read above").to_number() / rv.to_number())
+                    }
                 };
-                self.assign_target(target, new_val.clone(), env)?;
+                Self::write_target(&resolved, new_val.clone(), env)?;
                 Ok(Flow::Normal(new_val))
             }
             Expr::Update {
@@ -1738,12 +1768,13 @@ impl Interpreter {
                 inc,
                 prefix,
             } => {
-                let old = match self.eval_expr(target, env)? {
-                    Flow::Normal(v) => v.to_number(),
-                    other => return Ok(other),
+                let resolved = match self.resolve_target(target, env)? {
+                    Ok(t) => t,
+                    Err(flow) => return Ok(flow),
                 };
+                let old = Self::read_target(&resolved, env)?.to_number();
                 let next = if *inc { old + 1.0 } else { old - 1.0 };
-                self.assign_target(target, JsVal::Number(next), env)?;
+                Self::write_target(&resolved, JsVal::Number(next), env)?;
                 Ok(Flow::Normal(JsVal::Number(if *prefix {
                     next
                 } else {
@@ -1797,14 +1828,50 @@ impl Interpreter {
         }
     }
 
-    fn assign_target(&mut self, target: &Expr, val: JsVal, env: &EnvRef) -> Result<(), String> {
+    fn resolve_target(
+        &mut self,
+        target: &Expr,
+        env: &EnvRef,
+    ) -> Result<Result<ResolvedTarget, Flow>, String> {
         match target {
-            Expr::Ident(name) => Env::set(env, name, val),
+            Expr::Ident(name) => Ok(Ok(ResolvedTarget::Ident(name.clone()))),
             Expr::Member { object, prop } => {
                 let obj = match self.eval_expr(object, env)? {
                     Flow::Normal(v) => v,
-                    _ => return Err("unexpected control flow in assignment".to_owned()),
+                    other => return Ok(Err(other)),
                 };
+                Ok(Ok(ResolvedTarget::Member {
+                    obj,
+                    prop: prop.clone(),
+                }))
+            }
+            Expr::Index { object, index } => {
+                let obj = match self.eval_expr(object, env)? {
+                    Flow::Normal(v) => v,
+                    other => return Ok(Err(other)),
+                };
+                let idx = match self.eval_expr(index, env)? {
+                    Flow::Normal(v) => v,
+                    other => return Ok(Err(other)),
+                };
+                Ok(Ok(ResolvedTarget::Index { obj, idx }))
+            }
+            _ => Err("SyntaxError: invalid assignment target".to_owned()),
+        }
+    }
+
+    fn read_target(target: &ResolvedTarget, env: &EnvRef) -> Result<JsVal, String> {
+        match target {
+            ResolvedTarget::Ident(name) => Env::get(env, name),
+            ResolvedTarget::Member { obj, prop } => get_property(obj, prop),
+            ResolvedTarget::Index { obj, idx } => get_index(obj, idx),
+        }
+    }
+
+    fn write_target(target: &ResolvedTarget, val: JsVal, env: &EnvRef) -> Result<(), String> {
+        match target {
+            ResolvedTarget::Ident(name) => Env::set(env, name, val),
+            ResolvedTarget::Member { obj, prop } => {
                 if let JsVal::Object(map) = obj {
                     map.borrow_mut().insert(prop.clone(), val);
                     Ok(())
@@ -1812,34 +1879,26 @@ impl Interpreter {
                     Err("TypeError: cannot set property on non-object".to_owned())
                 }
             }
-            Expr::Index { object, index } => {
-                let obj = match self.eval_expr(object, env)? {
-                    Flow::Normal(v) => v,
-                    _ => return Err("unexpected control flow in assignment".to_owned()),
-                };
-                let idx = match self.eval_expr(index, env)? {
-                    Flow::Normal(v) => v,
-                    _ => return Err("unexpected control flow in assignment".to_owned()),
-                };
-                match obj {
-                    JsVal::Array(arr) => {
-                        if let Some(i) = to_array_index(&idx) {
-                            let mut v = arr.borrow_mut();
-                            if i >= v.len() {
-                                v.resize(i + 1, JsVal::Undefined);
-                            }
-                            v[i] = val;
+            ResolvedTarget::Index { obj, idx } => match obj {
+                JsVal::Array(arr) => {
+                    if let Some(i) = to_array_index(idx) {
+                        let mut v = arr.borrow_mut();
+                        if i >= v.len() {
+                            let add = (i + 1) - v.len();
+                            v.try_reserve(add)
+                                .map_err(|_| "RangeError: invalid array length".to_owned())?;
+                            v.resize(i + 1, JsVal::Undefined);
                         }
-                        Ok(())
+                        v[i] = val;
                     }
-                    JsVal::Object(map) => {
-                        map.borrow_mut().insert(idx.to_js_string(), val);
-                        Ok(())
-                    }
-                    _ => Err("TypeError: cannot index non-object".to_owned()),
+                    Ok(())
                 }
-            }
-            _ => Err("SyntaxError: invalid assignment target".to_owned()),
+                JsVal::Object(map) => {
+                    map.borrow_mut().insert(idx.to_js_string(), val);
+                    Ok(())
+                }
+                _ => Err("TypeError: cannot index non-object".to_owned()),
+            },
         }
     }
 
@@ -1863,9 +1922,10 @@ impl Interpreter {
                     Ok(Some(Flow::Normal(popped)))
                 }
                 "join" => {
-                    let sep = args
-                        .first()
-                        .map_or_else(|| ",".to_owned(), JsVal::to_js_string);
+                    let sep = match args.first() {
+                        None | Some(JsVal::Undefined) => ",".to_owned(),
+                        Some(v) => v.to_js_string(),
+                    };
                     let joined = arr
                         .borrow()
                         .iter()
@@ -1909,8 +1969,14 @@ impl Interpreter {
                 "slice" => {
                     let chars: Vec<char> = s.chars().collect();
                     let len = chars.len() as isize;
-                    let start = args.first().map_or(0, |v| v.to_number() as isize);
-                    let end = args.get(1).map_or(len, |v| v.to_number() as isize);
+                    let start = match args.first() {
+                        None | Some(JsVal::Undefined) => 0,
+                        Some(v) => v.to_number() as isize,
+                    };
+                    let end = match args.get(1) {
+                        None | Some(JsVal::Undefined) => len,
+                        Some(v) => v.to_number() as isize,
+                    };
                     let norm = |idx: isize| -> usize {
                         if idx < 0 {
                             (len + idx).max(0) as usize
@@ -2087,9 +2153,17 @@ fn get_property(obj: &JsVal, prop: &str) -> Result<JsVal, String> {
     }
 }
 
+enum ResolvedTarget {
+    Ident(String),
+    Member { obj: JsVal, prop: String },
+    Index { obj: JsVal, idx: JsVal },
+}
+
 fn to_array_index(idx: &JsVal) -> Option<usize> {
     let n = idx.to_number();
-    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64 {
+    // ECMAScript array indices are strictly `< 2^32 - 1` (`u32::MAX`), which
+    // also guarantees `i + 1` never overflows `usize` on `wasm32`.
+    if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n < f64::from(u32::MAX) {
         Some(n as usize)
     } else {
         None
@@ -2470,6 +2544,32 @@ mod ecmascript_tests {
 
     #[test]
     fn es_lexer_and_parser_syntax_errors() {
+        // Explicit `undefined` defaults in Array.prototype.join and String.prototype.slice,
+        // non-ASCII UTF-8 backslash escapes, single-eval LHS, throw propagation, and u32::MAX index.
+        assert_eq!(eval_str("[1, 2].join(undefined)"), "1,2");
+        assert_eq!(eval_str("'hello'.slice(1, undefined)"), "ello");
+        assert_eq!(eval_str("'\\é'"), "é");
+        assert_eq!(
+            eval_str("let i = 0; const a = [10, 20]; a[i++] += 5; JSON.stringify([i, a])"),
+            "[1,[15,20]]"
+        );
+        assert_eq!(
+            eval_str(
+                "let i = 0; const a = [10, 20]; const prev = a[i++]++; JSON.stringify([i, prev, a])"
+            ),
+            "[1,10,[11,20]]"
+        );
+        assert_eq!(
+            eval_str(
+                "function boom() { throw { code: 7 }; }\
+                 const a = []; let out = 0;\
+                 try { a[boom()] = 1; } catch (e) { out = e.code; }\
+                 out"
+            ),
+            "7"
+        );
+        assert_eq!(eval_str("const a = []; a[4294967295] = 1; a.length"), "0");
+
         assert!(eval_err("'unterminated").contains("unterminated string"));
         assert!(eval_err("/* unclosed").contains("unterminated block comment"));
         assert!(eval_err("1 + * 2").contains("unexpected token"));
