@@ -355,6 +355,8 @@ struct CapSlot {
 #[derive(Default)]
 pub struct CapTable {
     slots: Vec<CapSlot>,
+    /// O(1) free-list of vacated, non-retired slot indices ready for reuse.
+    free_slots: Vec<u16>,
     allow_log: bool,
 }
 
@@ -373,14 +375,16 @@ impl CapTable {
         self.allow_log
     }
 
-    /// Inserts `endpoint` into the table and returns its unforgeable [`CapHandle`].
+    /// Inserts `endpoint` into the table in O(1) amortized time and returns its
+    /// unforgeable [`CapHandle`].
     pub fn insert(&mut self, endpoint: ChannelEndpoint) -> Result<CapHandle, CapError> {
         let rights = endpoint.rights();
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
+        while let Some(idx) = self.free_slots.pop() {
+            let slot = &mut self.slots[idx as usize];
             if slot.endpoint.is_none() && !slot.retired {
                 slot.rights = rights;
                 slot.endpoint = Some(endpoint);
-                return Ok(CapHandle::from_parts(idx as u16, slot.generation));
+                return Ok(CapHandle::from_parts(idx, slot.generation));
             }
         }
         if self.slots.len() >= u16::MAX as usize {
@@ -422,9 +426,10 @@ impl CapTable {
         if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
             return Err(CapError::InvalidHandle);
         }
+        let slot_idx = handle.slot();
         let slot = self
             .slots
-            .get_mut(handle.slot())
+            .get_mut(slot_idx)
             .ok_or(CapError::InvalidHandle)?;
         if slot.retired || slot.generation != handle.generation() || slot.endpoint.is_none() {
             return Err(CapError::StaleHandle);
@@ -435,13 +440,15 @@ impl CapTable {
             slot.retired = true;
         } else {
             slot.generation += 1;
+            self.free_slots.push(slot_idx as u16);
         }
         Ok(())
     }
 
     /// Closes all owned endpoints (invoked on domain exit or trap).
     pub fn close_all(&mut self) {
-        for slot in &mut self.slots {
+        self.free_slots.clear();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(mut ep) = slot.endpoint.take() {
                 ep.close();
             }
@@ -450,6 +457,7 @@ impl CapTable {
                 slot.retired = true;
             } else {
                 slot.generation += 1;
+                self.free_slots.push(idx as u16);
             }
         }
     }
@@ -560,5 +568,38 @@ mod tests {
         // Message must remain queued even though sender already closed.
         assert_eq!(ch.try_recv_bounded(10, None).unwrap(), b"0123456789");
         assert_eq!(ch.try_recv_bounded(10, None), Err(ChannelError::Closed));
+    }
+
+    #[test]
+    fn cap_table_free_list_reuses_slots_across_revoke_and_close_all() {
+        let mut table = CapTable::new();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let (tx, _rx) = ChannelEndpoint::pair(1, 16);
+            handles.push(table.insert(tx).unwrap());
+        }
+        table.revoke(handles[3]).unwrap();
+        table.revoke(handles[5]).unwrap();
+        let (tx_a, _rx_a) = ChannelEndpoint::pair(1, 16);
+        let (tx_b, _rx_b) = ChannelEndpoint::pair(1, 16);
+        let h_a = table.insert(tx_a).unwrap();
+        let h_b = table.insert(tx_b).unwrap();
+        assert_eq!(h_a.slot(), 5);
+        assert_eq!(h_b.slot(), 3);
+        assert_eq!(table.slots.len(), 8);
+
+        table.close_all();
+        assert_eq!(
+            table.get(h_a, Rights::SEND).err(),
+            Some(CapError::StaleHandle)
+        );
+        // After close_all, all 8 non-retired slots are immediately reusable without growing `slots`.
+        for _ in 0..8 {
+            let (tx, _rx) = ChannelEndpoint::pair(1, 16);
+            let h = table.insert(tx).unwrap();
+            assert!(h.slot() < 8);
+            assert!(table.get(h, Rights::SEND).is_ok());
+        }
+        assert_eq!(table.slots.len(), 8);
     }
 }

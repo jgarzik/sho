@@ -6,7 +6,7 @@
 //! including each function's maximum operand stack depth for fixed-frame JIT
 //! compilation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::binary::{
@@ -190,6 +190,8 @@ pub struct ValidatedModule {
     num_imported_globals: usize,
     /// Validated stack layouts for each local function (aligned with `module.codes`).
     func_layouts: Vec<FuncLayout>,
+    /// Pre-indexed export lookup table (`name -> (kind, index)`) for O(1) resolution.
+    exports: HashMap<String, (ExportKind, u32)>,
 }
 
 impl ValidatedModule {
@@ -264,6 +266,12 @@ impl ValidatedModule {
     pub(crate) fn func_type(&self, func_idx: u32) -> &FuncType {
         let ty_idx = self.func_types[func_idx as usize] as usize;
         &self.module.types[ty_idx]
+    }
+
+    /// Resolves an export by name in O(1) time.
+    #[inline]
+    pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
+        self.exports.get(name).copied()
     }
 }
 
@@ -382,10 +390,13 @@ pub fn validate_module_with_config(
         globals.push(g.ty);
     }
 
-    // Validate exports and uniqueness.
-    let mut export_names = HashSet::with_capacity(module.exports.len());
+    // Validate exports, uniqueness, and pre-index for O(1) runtime lookup.
+    let mut exports = HashMap::with_capacity(module.exports.len());
     for exp in &module.exports {
-        if !export_names.insert(exp.name.as_str()) {
+        if exports
+            .insert(exp.name.clone(), (exp.kind, exp.index))
+            .is_some()
+        {
             return Err(ValidateError::DuplicateExport(exp.name.clone()));
         }
         match exp.kind {
@@ -471,6 +482,7 @@ pub fn validate_module_with_config(
 
     let mut total_module_locals: usize = 0;
     let mut func_layouts = Vec::with_capacity(module.codes.len());
+    let mut validator = FuncValidator::new(&ctx);
     for (i, body) in module.codes.iter().enumerate() {
         if body.locals.len() > config.max_func_locals {
             return Err(ValidateError::LimitExceeded("function locals"));
@@ -483,7 +495,7 @@ pub fn validate_module_with_config(
         }
         let ty_idx = module.functions[i] as usize;
         let sig = &module.types[ty_idx];
-        let layout = validate_func_body(&ctx, sig, &body.locals, &body.body)?;
+        let layout = validator.validate_body(sig, &body.locals, &body.body)?;
         func_layouts.push(layout);
     }
 
@@ -498,6 +510,7 @@ pub fn validate_module_with_config(
         globals,
         num_imported_globals,
         func_layouts,
+        exports,
     })
 }
 
@@ -668,20 +681,33 @@ enum FrameKind {
     Else,
 }
 
-#[derive(Clone, Debug)]
-struct CtrlFrame {
+#[inline]
+const fn single_val_slice(ty: ValType) -> &'static [ValType] {
+    match ty {
+        ValType::I32 => &[ValType::I32],
+        ValType::I64 => &[ValType::I64],
+        ValType::F32 => &[ValType::F32],
+        ValType::F64 => &[ValType::F64],
+        ValType::FuncRef => &[ValType::FuncRef],
+        ValType::ExternRef => &[ValType::ExternRef],
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CtrlFrame<'a> {
     kind: FrameKind,
-    params: Vec<ValType>,
-    results: Vec<ValType>,
+    params: &'a [ValType],
+    results: &'a [ValType],
     height: usize,
     unreachable: bool,
 }
 
-impl CtrlFrame {
-    fn label_types(&self) -> &[ValType] {
+impl<'a> CtrlFrame<'a> {
+    #[inline]
+    fn label_types(self) -> &'a [ValType] {
         match self.kind {
-            FrameKind::Loop => &self.params,
-            _ => &self.results,
+            FrameKind::Loop => self.params,
+            _ => self.results,
         }
     }
 }
@@ -690,39 +716,72 @@ struct FuncValidator<'a> {
     ctx: &'a ModuleContext<'a>,
     locals: Vec<ValType>,
     vals: Vec<StackVal>,
-    ctrls: Vec<CtrlFrame>,
+    ctrls: Vec<CtrlFrame<'a>>,
+    br_table_seen: HashSet<u32>,
     max_stack: usize,
 }
 
 impl<'a> FuncValidator<'a> {
-    fn new(ctx: &'a ModuleContext<'a>, sig: &FuncType, declared_locals: &[ValType]) -> Self {
-        let mut locals = Vec::with_capacity(sig.params.len() + declared_locals.len());
-        locals.extend_from_slice(&sig.params);
-        locals.extend_from_slice(declared_locals);
-        let root = CtrlFrame {
-            kind: FrameKind::Func,
-            params: sig.params.clone(),
-            results: sig.results.clone(),
-            height: 0,
-            unreachable: false,
-        };
+    fn new(ctx: &'a ModuleContext<'a>) -> Self {
         Self {
             ctx,
-            locals,
+            locals: Vec::new(),
             vals: Vec::new(),
-            ctrls: vec![root],
+            ctrls: Vec::new(),
+            br_table_seen: HashSet::new(),
             max_stack: 0,
         }
     }
 
-    fn current_ctrl(&self) -> &CtrlFrame {
+    fn validate_body(
+        &mut self,
+        sig: &'a FuncType,
+        declared_locals: &[ValType],
+        body: &[Instr],
+    ) -> Result<FuncLayout, ValidateError> {
+        self.locals.clear();
+        self.locals
+            .reserve(sig.params.len() + declared_locals.len());
+        self.locals.extend_from_slice(&sig.params);
+        self.locals.extend_from_slice(declared_locals);
+        self.vals.clear();
+        self.ctrls.clear();
+        self.ctrls.push(CtrlFrame {
+            kind: FrameKind::Func,
+            params: &sig.params,
+            results: &sig.results,
+            height: 0,
+            unreachable: false,
+        });
+        self.max_stack = 0;
+
+        for instr in body {
+            if self.ctrls.is_empty() {
+                return Err(ValidateError::TrailingInstructions);
+            }
+            self.step(instr)?;
+        }
+        if !self.ctrls.is_empty() {
+            return Err(ValidateError::StackUnderflow);
+        }
+        Ok(FuncLayout {
+            num_params: sig.params.len(),
+            num_locals: self.locals.len(),
+            max_stack: self.max_stack,
+        })
+    }
+
+    #[inline]
+    fn current_ctrl(&self) -> &CtrlFrame<'a> {
         self.ctrls.last().expect("non-empty control stack")
     }
 
-    fn current_ctrl_mut(&mut self) -> &mut CtrlFrame {
+    #[inline]
+    fn current_ctrl_mut(&mut self) -> &mut CtrlFrame<'a> {
         self.ctrls.last_mut().expect("non-empty control stack")
     }
 
+    #[inline]
     fn push_val(&mut self, ty: ValType) {
         self.vals.push(StackVal::Known(ty));
         if self.vals.len() > self.max_stack {
@@ -730,6 +789,7 @@ impl<'a> FuncValidator<'a> {
         }
     }
 
+    #[inline]
     fn push_stack_val(&mut self, v: StackVal) {
         self.vals.push(v);
         if self.vals.len() > self.max_stack {
@@ -737,12 +797,14 @@ impl<'a> FuncValidator<'a> {
         }
     }
 
+    #[inline]
     fn push_vals(&mut self, tys: &[ValType]) {
         for &t in tys {
             self.push_val(t);
         }
     }
 
+    #[inline]
     fn pop_any(&mut self) -> Result<StackVal, ValidateError> {
         let ctrl = self.current_ctrl();
         if self.vals.len() == ctrl.height {
@@ -754,6 +816,7 @@ impl<'a> FuncValidator<'a> {
         Ok(self.vals.pop().expect("len > height"))
     }
 
+    #[inline]
     fn pop_expect(&mut self, expected: ValType) -> Result<ValType, ValidateError> {
         let found = self.pop_any()?;
         match found {
@@ -766,6 +829,7 @@ impl<'a> FuncValidator<'a> {
         }
     }
 
+    #[inline]
     fn pop_expect_many(&mut self, expected: &[ValType]) -> Result<(), ValidateError> {
         for &ty in expected.iter().rev() {
             self.pop_expect(ty)?;
@@ -773,34 +837,37 @@ impl<'a> FuncValidator<'a> {
         Ok(())
     }
 
+    #[inline]
     fn mark_unreachable(&mut self) {
         let height = self.current_ctrl().height;
         self.vals.truncate(height);
         self.current_ctrl_mut().unreachable = true;
     }
 
+    #[inline]
     fn push_ctrl(
         &mut self,
         kind: FrameKind,
-        params: Vec<ValType>,
-        results: Vec<ValType>,
+        params: &'a [ValType],
+        results: &'a [ValType],
     ) -> Result<(), ValidateError> {
-        self.pop_expect_many(&params)?;
+        self.pop_expect_many(params)?;
         let height = self.vals.len();
         self.ctrls.push(CtrlFrame {
             kind,
-            params: params.clone(),
+            params,
             results,
             height,
             unreachable: false,
         });
-        self.push_vals(&params);
+        self.push_vals(params);
         Ok(())
     }
 
-    fn pop_ctrl(&mut self) -> Result<CtrlFrame, ValidateError> {
-        let results = self.current_ctrl().results.clone();
-        self.pop_expect_many(&results)?;
+    #[inline]
+    fn pop_ctrl(&mut self) -> Result<CtrlFrame<'a>, ValidateError> {
+        let results = self.current_ctrl().results;
+        self.pop_expect_many(results)?;
         let height = self.current_ctrl().height;
         if self.vals.len() != height {
             return Err(ValidateError::TypeMismatch {
@@ -811,35 +878,33 @@ impl<'a> FuncValidator<'a> {
         Ok(self.ctrls.pop().expect("non-empty control stack"))
     }
 
+    #[inline]
     fn resolve_block_type(
         &self,
         bt: BlockType,
-    ) -> Result<(Vec<ValType>, Vec<ValType>), ValidateError> {
+    ) -> Result<(&'a [ValType], &'a [ValType]), ValidateError> {
         match bt {
-            BlockType::Empty => Ok((Vec::new(), Vec::new())),
-            BlockType::Val(t) => Ok((Vec::new(), vec![t])),
+            BlockType::Empty => Ok((&[], &[])),
+            BlockType::Val(t) => Ok((&[], single_val_slice(t))),
             BlockType::TypeIdx(idx) => {
                 let ft = self
                     .ctx
                     .types
                     .get(idx as usize)
                     .ok_or(ValidateError::TypeIndexOutOfBounds(idx))?;
-                Ok((ft.params.clone(), ft.results.clone()))
+                Ok((&ft.params, &ft.results))
             }
         }
     }
 
-    fn label_types_slice(&self, depth: u32) -> Result<&[ValType], ValidateError> {
+    #[inline]
+    fn label_types(&self, depth: u32) -> Result<&'a [ValType], ValidateError> {
         let idx = self
             .ctrls
             .len()
             .checked_sub(1 + depth as usize)
             .ok_or(ValidateError::LabelIndexOutOfBounds(depth))?;
         Ok(self.ctrls[idx].label_types())
-    }
-
-    fn label_types(&self, depth: u32) -> Result<Vec<ValType>, ValidateError> {
-        Ok(self.label_types_slice(depth)?.to_vec())
     }
 
     /// Validates that the top of the operand stack matches `expected` without
@@ -952,7 +1017,7 @@ impl<'a> FuncValidator<'a> {
                     return Err(ValidateError::UnexpectedElse);
                 }
                 let frame = self.pop_ctrl()?;
-                self.push_vals(&frame.params);
+                self.push_vals(frame.params);
                 self.push_ctrl(FrameKind::Else, frame.params, frame.results)?;
             }
             Instr::End => {
@@ -961,19 +1026,19 @@ impl<'a> FuncValidator<'a> {
                     return Err(ValidateError::IfWithoutElseTypeMismatch);
                 }
                 if !self.ctrls.is_empty() {
-                    self.push_vals(&frame.results);
+                    self.push_vals(frame.results);
                 }
             }
             Instr::Br(depth) => {
                 let tys = self.label_types(depth)?;
-                self.pop_expect_many(&tys)?;
+                self.pop_expect_many(tys)?;
                 self.mark_unreachable();
             }
             Instr::BrIf(depth) => {
                 self.pop_expect(ValType::I32)?;
                 let tys = self.label_types(depth)?;
-                self.pop_expect_many(&tys)?;
-                self.push_vals(&tys);
+                self.pop_expect_many(tys)?;
+                self.push_vals(tys);
             }
             Instr::BrTable {
                 ref targets,
@@ -983,15 +1048,15 @@ impl<'a> FuncValidator<'a> {
                     return Err(ValidateError::LimitExceeded("br_table targets"));
                 }
                 self.pop_expect(ValType::I32)?;
-                let default_tys = self.label_types_slice(default)?;
+                let default_tys = self.label_types(default)?;
                 let arity = default_tys.len();
 
-                let mut seen = HashSet::new();
+                self.br_table_seen.clear();
                 for &t in targets {
-                    if !seen.insert(t) {
+                    if !self.br_table_seen.insert(t) {
                         continue;
                     }
-                    let target_tys = self.label_types_slice(t)?;
+                    let target_tys = self.label_types(t)?;
                     if target_tys.len() != arity {
                         return Err(ValidateError::TypeMismatch {
                             expected: format!("arity {arity}"),
@@ -1000,14 +1065,14 @@ impl<'a> FuncValidator<'a> {
                     }
                     self.check_stack_top_matches(target_tys)?;
                 }
-                if seen.insert(default) {
+                if self.br_table_seen.insert(default) {
                     self.check_stack_top_matches(default_tys)?;
                 }
                 self.mark_unreachable();
             }
             Instr::Return => {
-                let ret_tys = self.ctrls[0].results.clone();
-                self.pop_expect_many(&ret_tys)?;
+                let ret_tys = self.ctrls[0].results;
+                self.pop_expect_many(ret_tys)?;
                 self.mark_unreachable();
             }
             Instr::Call(idx) => {
@@ -1040,8 +1105,8 @@ impl<'a> FuncValidator<'a> {
             Instr::ReturnCall(idx) => {
                 check_func_idx(self.ctx.func_types.len(), idx)?;
                 let sig = &self.ctx.types[self.ctx.func_types[idx as usize] as usize];
-                let fn_results = &self.ctrls[0].results;
-                if &sig.results != fn_results {
+                let fn_results = self.ctrls[0].results;
+                if sig.results.as_slice() != fn_results {
                     return Err(ValidateError::TypeMismatch {
                         expected: format!("{fn_results:?}"),
                         found: format!("{:?}", sig.results),
@@ -1067,8 +1132,8 @@ impl<'a> FuncValidator<'a> {
                     .types
                     .get(type_idx as usize)
                     .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?;
-                let fn_results = &self.ctrls[0].results;
-                if &sig.results != fn_results {
+                let fn_results = self.ctrls[0].results;
+                if sig.results.as_slice() != fn_results {
                     return Err(ValidateError::TypeMismatch {
                         expected: format!("{fn_results:?}"),
                         found: format!("{:?}", sig.results),
@@ -1490,29 +1555,6 @@ impl<'a> FuncValidator<'a> {
     }
 }
 
-fn validate_func_body(
-    ctx: &ModuleContext<'_>,
-    sig: &FuncType,
-    declared_locals: &[ValType],
-    body: &[Instr],
-) -> Result<FuncLayout, ValidateError> {
-    let mut v = FuncValidator::new(ctx, sig, declared_locals);
-    for instr in body {
-        if v.ctrls.is_empty() {
-            return Err(ValidateError::TrailingInstructions);
-        }
-        v.step(instr)?;
-    }
-    if !v.ctrls.is_empty() {
-        return Err(ValidateError::StackUnderflow);
-    }
-    Ok(FuncLayout {
-        num_params: sig.params.len(),
-        num_locals: sig.params.len() + declared_locals.len(),
-        max_stack: v.max_stack,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1548,6 +1590,8 @@ mod tests {
                 max_stack: 2,
             }
         );
+        assert_eq!(vm.export("add"), Some((ExportKind::Func, 0)));
+        assert_eq!(vm.export("missing"), None);
     }
 
     #[test]

@@ -92,11 +92,18 @@ pub struct CompiledModule {
     arena: CodeArena,
     /// Byte offset inside `arena` for every function (imported stubs + local functions).
     func_offsets: Vec<CodeOffset>,
+    /// Precomputed executable entry pointers into `arena` for all functions.
+    func_ptrs: Box<[*const u8]>,
     /// Canonical structural type ID per entry in `validated.module().types`.
     type_canon_ids: Vec<u32>,
     /// Canonical structural type ID per function (imported + local).
     func_canon_types: Vec<u32>,
 }
+
+// SAFETY: `func_ptrs` points exclusively into `self.arena`, which is an
+// immutable `PROT_READ | PROT_EXEC` mapping owned by the same `CompiledModule`.
+unsafe impl Send for CompiledModule {}
+unsafe impl Sync for CompiledModule {}
 
 impl CompiledModule {
     /// Returns the validated module metadata by shared reference.
@@ -220,22 +227,24 @@ impl CompiledModule {
         }
         let code = asm.try_finish().map_err(CompileError::Assemble)?;
         let arena = CodeArena::publish(code).map_err(CompileError::Memory)?;
+        let func_ptrs: Box<[*const u8]> =
+            func_offsets.iter().map(|&off| arena.ptr_at(off)).collect();
 
         Ok(Arc::new(Self {
             validated,
             arena,
             func_offsets,
+            func_ptrs,
             type_canon_ids,
             func_canon_types,
         }))
     }
 
-    /// Returns executable entry pointers for all functions (imports followed by locals).
-    pub fn func_ptrs(&self) -> Vec<*const u8> {
-        self.func_offsets
-            .iter()
-            .map(|&off| self.arena.ptr_at(off))
-            .collect()
+    /// Returns precomputed executable entry pointers for all functions
+    /// (imports followed by locals).
+    #[inline]
+    pub fn func_ptrs(&self) -> &[*const u8] {
+        &self.func_ptrs
     }
 }
 

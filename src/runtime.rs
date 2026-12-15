@@ -407,7 +407,7 @@ pub type HostCallback =
 /// Default-deny import table explicitly granted to a sandboxed instance.
 #[derive(Clone, Default)]
 pub struct Imports {
-    funcs: HashMap<(String, String), (FuncType, HostCallback)>,
+    funcs: HashMap<String, HashMap<String, (FuncType, HostCallback)>>,
 }
 
 impl Imports {
@@ -429,10 +429,15 @@ impl Imports {
             + Sync
             + 'static,
     {
-        self.funcs.insert(
-            (module.into(), name.into()),
-            (FuncType { params, results }, Arc::new(func)),
-        );
+        self.funcs
+            .entry(module.into())
+            .or_default()
+            .insert(name.into(), (FuncType { params, results }, Arc::new(func)));
+    }
+
+    #[inline]
+    fn get_func(&self, module: &str, name: &str) -> Option<&(FuncType, HostCallback)> {
+        self.funcs.get(module)?.get(name)
     }
 }
 
@@ -546,7 +551,6 @@ pub struct Instance {
     tables: Vec<Table>,
     data_segments: Vec<Option<Vec<u8>>>,
     elem_segments: Vec<Option<Vec<RawVal>>>,
-    func_ptrs: Vec<*const u8>,
     host_funcs: Box<[HostFuncEntry]>,
     call_args: Vec<RawVal>,
     call_rets: Vec<RawVal>,
@@ -600,9 +604,7 @@ impl Instance {
             match imp.desc {
                 ImportDesc::Func(ty_idx) => {
                     let expected = &module.types[ty_idx as usize];
-                    let Some((got_ty, cb)) =
-                        imports.funcs.get(&(imp.module.clone(), imp.name.clone()))
-                    else {
+                    let Some((got_ty, cb)) = imports.get_func(&imp.module, &imp.name) else {
                         return Err(LinkError::MissingImport {
                             module: imp.module.clone(),
                             name: imp.name.clone(),
@@ -733,9 +735,6 @@ impl Instance {
             }
         }
 
-        // 7. Build function pointer table (import stubs + compiled local functions).
-        let func_ptrs = compiled.func_ptrs();
-
         // Determine scratch call_args / call_rets buffer sizes (at least 6 for rdi..r9).
         let max_params = module
             .types
@@ -791,7 +790,6 @@ impl Instance {
             tables,
             data_segments,
             elem_segments,
-            func_ptrs,
             host_funcs: host_funcs.into_boxed_slice(),
             call_args,
             call_rets,
@@ -833,7 +831,7 @@ impl Instance {
         let self_ptr: *mut Self = &raw mut *self;
         self.ctx.memories = self.memory_views.as_mut_ptr();
         self.ctx.globals = self.globals.as_mut_ptr();
-        self.ctx.func_ptrs = self.func_ptrs.as_ptr();
+        self.ctx.func_ptrs = self.compiled.func_ptrs().as_ptr();
         self.ctx.call_args = self.call_args.as_mut_ptr();
         self.ctx.call_rets = self.call_rets.as_mut_ptr();
         self.ctx.instance = self_ptr;
@@ -889,18 +887,14 @@ impl Instance {
         self.memories.get_mut(idx).map(LinearMemory::as_mut_slice)
     }
 
-    /// Reads a global variable by export name.
+    /// Reads a global variable by export name in O(1) time.
     pub fn get_global(&self, export_name: &str) -> Result<Val, LinkError> {
-        let exp = self
-            .compiled
-            .validated()
-            .module()
-            .exports
-            .iter()
-            .find(|e| e.name == export_name && e.kind == ExportKind::Global)
-            .ok_or_else(|| LinkError::ExportNotFound(export_name.to_owned()))?;
-        let ty = self.compiled.validated().globals()[exp.index as usize].val_type;
-        Ok(Val::from_raw(ty, self.globals[exp.index as usize]))
+        let idx = match self.compiled.validated().export(export_name) {
+            Some((ExportKind::Global, idx)) => idx as usize,
+            _ => return Err(LinkError::ExportNotFound(export_name.to_owned())),
+        };
+        let ty = self.compiled.validated().globals()[idx].val_type;
+        Ok(Val::from_raw(ty, self.globals[idx]))
     }
 
     /// Invokes an exported function by name, allocating a result `Vec`.
@@ -921,15 +915,12 @@ impl Instance {
         self.call_func_idx_into(func_idx, args, results)
     }
 
+    #[inline]
     fn resolve_export_func(&self, export_name: &str) -> Result<u32, LinkError> {
-        self.compiled
-            .validated()
-            .module()
-            .exports
-            .iter()
-            .find(|e| e.name == export_name && e.kind == ExportKind::Func)
-            .map(|e| e.index)
-            .ok_or_else(|| LinkError::ExportNotFound(export_name.to_owned()))
+        match self.compiled.validated().export(export_name) {
+            Some((ExportKind::Func, idx)) => Ok(idx),
+            _ => Err(LinkError::ExportNotFound(export_name.to_owned())),
+        }
     }
 
     /// Invokes a function by index after verifying index, arity, types, and reference handles.
@@ -954,7 +945,7 @@ impl Instance {
         args: &[Val],
         results: &mut [Val],
     ) -> Result<(), LinkError> {
-        let total_funcs = self.func_ptrs.len();
+        let total_funcs = self.compiled.func_ptrs().len();
         let sig = self
             .compiled
             .validated()
@@ -987,7 +978,16 @@ impl Instance {
         results: &mut [Val],
     ) -> Result<(), Trap> {
         ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
-        self.sync_ctx_pointers();
+        // Heap-owned buffers (`memory_views`, `globals`, `call_args`, `call_rets`,
+        // `trap_frame`, `compiled.func_ptrs`) never move after instantiation; only
+        // `ctx.instance` must be refreshed in case the caller moved `Instance`.
+        self.ctx.instance = &raw mut *self;
+        debug_assert_eq!(self.ctx.memories, self.memory_views.as_mut_ptr());
+        debug_assert_eq!(self.ctx.globals, self.globals.as_mut_ptr());
+        debug_assert_eq!(self.ctx.func_ptrs, self.compiled.func_ptrs().as_ptr());
+        debug_assert_eq!(self.ctx.call_args, self.call_args.as_mut_ptr());
+        debug_assert_eq!(self.ctx.call_rets, self.call_rets.as_mut_ptr());
+        debug_assert_eq!(self.ctx.trap_frame, &raw mut *self.trap_frame);
         self.last_host_error = None;
         self.pending_trap = None;
         self.trap_frame.has_trapped_fuel = 0;
@@ -995,7 +995,7 @@ impl Instance {
         for (i, v) in args.iter().enumerate() {
             self.call_args[i] = v.to_raw();
         }
-        let func_ptr = self.func_ptrs[func_idx as usize];
+        let func_ptr = self.compiled.func_ptrs()[func_idx as usize];
         let mem0_base = self
             .memory_views
             .first()
@@ -1014,10 +1014,9 @@ impl Instance {
             if self.owned_stack.is_none() {
                 let stack = FiberStack::new(self.stack_bytes)
                     .map_err(|e| Trap::HostError(e.to_string()))?;
+                self.apply_stack_bounds(stack.bounds());
                 self.owned_stack = Some(stack);
             }
-            let bounds = self.owned_stack.as_ref().expect("allocated above").bounds();
-            self.apply_stack_bounds(bounds);
             let stack = self.owned_stack.as_mut().expect("allocated above");
 
             let mut call_state = DirectCallArgs {
@@ -1276,7 +1275,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
     unsafe {
         run_or_trap(ctx, || {
             let inst = VmCtx::instance_mut(ctx);
-            let total_funcs = inst.func_ptrs.len();
+            let total_funcs = inst.compiled.func_ptrs().len();
             inst.pending_trap = None;
 
             // Disjoint borrows: `entry` borrows `inst.host_funcs` immutably while
@@ -1380,7 +1379,7 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
                     let fi = func_idx.as_u64() as usize;
                     match (
                         inst.compiled.func_canon_types().get(fi).copied(),
-                        inst.func_ptrs.get(fi).copied(),
+                        inst.compiled.func_ptrs().get(fi).copied(),
                     ) {
                         (Some(got_canon), Some(ptr)) => {
                             if got_canon != expected_canon_type {
