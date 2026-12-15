@@ -603,7 +603,7 @@ fn build_trampolines() -> Trampolines {
     asm.mov_rr64(Reg::R13, Reg::R8);
     asm.mov_rr64(Reg::R11, Reg::Rdx);
 
-    // Load first 6 call arguments from store_rt.call_args into rdi..r9.
+    // Load first 6 scalar call arguments from store_rt.call_args[i] (16-byte ValSlot stride) into rdi..r9.
     asm.load64(Reg::R10, Reg::Rbx, offset_of!(VmCtx, store_rt) as i32);
     asm.load64(
         Reg::R10,
@@ -611,11 +611,11 @@ fn build_trampolines() -> Trampolines {
         offset_of!(StoreRuntime, call_args) as i32,
     );
     asm.load64(Reg::Rdi, Reg::R10, 0);
-    asm.load64(Reg::Rsi, Reg::R10, 8);
-    asm.load64(Reg::Rdx, Reg::R10, 16);
-    asm.load64(Reg::Rcx, Reg::R10, 24);
-    asm.load64(Reg::R8, Reg::R10, 32);
-    asm.load64(Reg::R9, Reg::R10, 40);
+    asm.load64(Reg::Rsi, Reg::R10, 16);
+    asm.load64(Reg::Rdx, Reg::R10, 32);
+    asm.load64(Reg::Rcx, Reg::R10, 48);
+    asm.load64(Reg::R8, Reg::R10, 64);
+    asm.load64(Reg::R9, Reg::R10, 80);
 
     // Invoke compiled WASM function.
     let enter_ret_lbl = asm.label();

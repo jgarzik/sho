@@ -68,6 +68,11 @@ pub enum Xmm {
 
 impl Xmm {
     #[inline]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
     pub const fn lo(self) -> u8 {
         (self as u8) & 7
     }
@@ -677,6 +682,9 @@ impl Asm {
     pub fn cmp_ri32(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(false, 7, dst, imm);
     }
+    pub fn and_ri32(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 4, dst, imm);
+    }
     pub fn cmp_ri64(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(true, 7, dst, imm);
     }
@@ -981,6 +989,579 @@ impl Asm {
         self.u8(0x2a);
         self.modrm_rr(dst.lo(), src.lo());
     }
+
+    // -----------------------------------------------------------------------
+    // 128-bit SIMD (SSE2 / SSSE3 / SSE4.1 / SSE4.2 / AVX2 / FMA3)
+    // -----------------------------------------------------------------------
+
+    /// Loads 128 bits unaligned (`movdqu dst, [base + disp]`).
+    pub fn movdqu_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.u8(0xf3);
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.u8(0x0f);
+        self.u8(0x6f);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// Stores 128 bits unaligned (`movdqu [base + disp], src`).
+    pub fn movdqu_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.u8(0xf3);
+        self.rex(false, src.hi(), 0, base.hi());
+        self.u8(0x0f);
+        self.u8(0x7f);
+        self.modrm_mem(src.lo(), base, disp);
+    }
+
+    /// Loads 128 bits unaligned from `[base + idx]` (`movdqu dst, [base + idx]`).
+    pub fn movdqu_xm_idx(&mut self, dst: Xmm, base: Reg, idx: Reg) {
+        self.u8(0xf3);
+        self.rex(false, dst.hi(), idx.hi(), base.hi());
+        self.u8(0x0f);
+        self.u8(0x6f);
+        self.modrm_sib(dst.lo(), base, idx, 1, 0);
+    }
+
+    /// Stores 128 bits unaligned to `[base + idx]` (`movdqu [base + idx], src`).
+    pub fn movdqu_mx_idx(&mut self, base: Reg, idx: Reg, src: Xmm) {
+        self.u8(0xf3);
+        self.rex(false, src.hi(), idx.hi(), base.hi());
+        self.u8(0x0f);
+        self.u8(0x7f);
+        self.modrm_sib(src.lo(), base, idx, 1, 0);
+    }
+
+    /// Copies 128-bit XMM register (`movdqa dst, src`).
+    pub fn movdqa_xx(&mut self, dst: Xmm, src: Xmm) {
+        self.sse_xx(0x66, 0x6f, dst, src);
+    }
+
+    /// Loads low 64 bits and zeroes upper 64 bits (`movq dst, [base + idx]`).
+    pub fn movq_xm_idx(&mut self, dst: Xmm, base: Reg, idx: Reg) {
+        self.u8(0xf3);
+        self.rex(false, dst.hi(), idx.hi(), base.hi());
+        self.u8(0x0f);
+        self.u8(0x7e);
+        self.modrm_sib(dst.lo(), base, idx, 1, 0);
+    }
+
+    /// Loads low 32 bits and zeroes upper 96 bits (`movd dst, [base + idx]`).
+    pub fn movd_xm_idx(&mut self, dst: Xmm, base: Reg, idx: Reg) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), idx.hi(), base.hi());
+        self.u8(0x0f);
+        self.u8(0x6e);
+        self.modrm_sib(dst.lo(), base, idx, 1, 0);
+    }
+
+    /// Emits `lea dst, [base + disp]` (for computing stack-slot pointers cleanly).
+    pub fn lea_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.u8(0x8d);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// Generic 2-byte SSE (`[prefix] [REX] 0F op /r`) register-to-register emitter.
+    #[inline]
+    fn sse2_xx(&mut self, prefix: Option<u8>, op: u8, dst: Xmm, src: Xmm) {
+        if let Some(p) = prefix {
+            self.u8(p);
+        }
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(op);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// Generic 3-byte SSE (`66 [REX] 0F 38 op /r`) register-to-register emitter.
+    #[inline]
+    fn sse38_xx(&mut self, op: u8, dst: Xmm, src: Xmm) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0x38);
+        self.u8(op);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// Generic 3-byte SSE with imm8 (`66 [REX] 0F 3A op /r ib`) emitter.
+    #[inline]
+    fn sse3a_xxi(&mut self, op: u8, dst: Xmm, src: Xmm, imm: u8) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0x3a);
+        self.u8(op);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.u8(imm);
+    }
+
+    /// Generic 128-bit 3-byte VEX (`C4 ...`, L=0) emitter for AVX2 & FMA3 instructions.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn vex3_128(&mut self, pp: u8, map: u8, w: bool, op: u8, dst: Xmm, vvvv: Xmm, src: Xmm) {
+        let r = (!dst.hi()) & 1;
+        let x = 1u8;
+        let b = (!src.hi()) & 1;
+        let v = (!vvvv.code()) & 0x0f;
+        self.u8(0xc4);
+        self.u8((r << 7) | (x << 6) | (b << 5) | (map & 0x1f));
+        self.u8((u8::from(w) << 7) | (v << 3) | (pp & 0x03));
+        self.u8(op);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    // Bitwise vector ops
+    pub fn pand(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xdb, d, s);
+    }
+    pub fn pandn(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xdf, d, s);
+    }
+    pub fn por(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xeb, d, s);
+    }
+    pub fn pxor(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xef, d, s);
+    }
+    pub fn ptest(&mut self, a: Xmm, b: Xmm) {
+        self.sse38_xx(0x17, a, b);
+    }
+
+    // Packed integer arithmetic & saturation
+    pub fn paddb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xfc, d, s);
+    }
+    pub fn paddw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xfd, d, s);
+    }
+    pub fn paddd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xfe, d, s);
+    }
+    pub fn paddq(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xd4, d, s);
+    }
+    pub fn psubb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xf8, d, s);
+    }
+    pub fn psubw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xf9, d, s);
+    }
+    pub fn psubd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xfa, d, s);
+    }
+    pub fn psubq(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xfb, d, s);
+    }
+    pub fn paddsb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xec, d, s);
+    }
+    pub fn paddsw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xed, d, s);
+    }
+    pub fn paddusb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xdc, d, s);
+    }
+    pub fn paddusw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xdd, d, s);
+    }
+    pub fn psubsb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xe8, d, s);
+    }
+    pub fn psubsw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xe9, d, s);
+    }
+    pub fn psubusb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xd8, d, s);
+    }
+    pub fn psubusw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xd9, d, s);
+    }
+    pub fn pmullw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xd5, d, s);
+    }
+    pub fn pmulld(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x40, d, s);
+    }
+    pub fn pmuldq(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x28, d, s);
+    }
+    pub fn pmuludq(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xf4, d, s);
+    }
+    pub fn pmulhrsw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x0b, d, s);
+    }
+    pub fn pmaddwd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xf5, d, s);
+    }
+    pub fn pmaddubsw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x04, d, s);
+    }
+    pub fn pavgb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xe0, d, s);
+    }
+    pub fn pavgw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xe3, d, s);
+    }
+    pub fn pabsb(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x1c, d, s);
+    }
+    pub fn pabsw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x1d, d, s);
+    }
+    pub fn pabsd(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x1e, d, s);
+    }
+
+    // Packed min/max
+    pub fn pminsb(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x38, d, s);
+    }
+    pub fn pminub(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xda, d, s);
+    }
+    pub fn pminsw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xea, d, s);
+    }
+    pub fn pminuw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x3a, d, s);
+    }
+    pub fn pminsd(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x39, d, s);
+    }
+    pub fn pminud(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x3b, d, s);
+    }
+    pub fn pmaxsb(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x3c, d, s);
+    }
+    pub fn pmaxub(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xde, d, s);
+    }
+    pub fn pmaxsw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0xee, d, s);
+    }
+    pub fn pmaxuw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x3e, d, s);
+    }
+    pub fn pmaxsd(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x3d, d, s);
+    }
+    pub fn pmaxud(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x3f, d, s);
+    }
+
+    // Packed integer comparisons
+    pub fn pcmpeqb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x74, d, s);
+    }
+    pub fn pcmpeqw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x75, d, s);
+    }
+    pub fn pcmpeqd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x76, d, s);
+    }
+    pub fn pcmpeqq(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x29, d, s);
+    }
+    pub fn pcmpgtb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x64, d, s);
+    }
+    pub fn pcmpgtw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x65, d, s);
+    }
+    pub fn pcmpgtd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x66, d, s);
+    }
+    pub fn pcmpgtq(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x37, d, s);
+    }
+
+    // Packing, unpacking, extending, shuffling
+    pub fn packsswb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x63, d, s);
+    }
+    pub fn packuswb(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x67, d, s);
+    }
+    pub fn packssdw(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x6b, d, s);
+    }
+    pub fn packusdw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x2b, d, s);
+    }
+    pub fn punpcklqdq(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x6c, d, s);
+    }
+    pub fn pmovsxbw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x20, d, s);
+    }
+    pub fn pmovzxbw(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x30, d, s);
+    }
+    pub fn pmovsxwd(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x23, d, s);
+    }
+    pub fn pmovzxwd(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x33, d, s);
+    }
+    pub fn pmovsxdq(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x25, d, s);
+    }
+    pub fn pmovzxdq(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x35, d, s);
+    }
+    pub fn pshufb(&mut self, d: Xmm, s: Xmm) {
+        self.sse38_xx(0x00, d, s);
+    }
+    pub fn pshufd(&mut self, d: Xmm, s: Xmm, imm: u8) {
+        self.sse2_xx(Some(0x66), 0x70, d, s);
+        self.u8(imm);
+    }
+
+    // Packed shifts (by XMM count register and by immediate)
+    pub fn psllw(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xf1, d, cnt);
+    }
+    pub fn psrlw(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xd1, d, cnt);
+    }
+    pub fn psraw(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xe1, d, cnt);
+    }
+    pub fn pslld(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xf2, d, cnt);
+    }
+    pub fn psrld(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xd2, d, cnt);
+    }
+    pub fn psrad(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xe2, d, cnt);
+    }
+    pub fn psllq(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xf3, d, cnt);
+    }
+    pub fn psrlq(&mut self, d: Xmm, cnt: Xmm) {
+        self.sse2_xx(Some(0x66), 0xd3, d, cnt);
+    }
+
+    fn pshift_imm(&mut self, op: u8, subop: u8, d: Xmm, imm: u8) {
+        self.u8(0x66);
+        self.rex(false, 0, 0, d.hi());
+        self.u8(0x0f);
+        self.u8(op);
+        self.modrm_rr(subop, d.lo());
+        self.u8(imm);
+    }
+    pub fn pslld_i(&mut self, d: Xmm, imm: u8) {
+        self.pshift_imm(0x72, 6, d, imm);
+    }
+    pub fn psrld_i(&mut self, d: Xmm, imm: u8) {
+        self.pshift_imm(0x72, 2, d, imm);
+    }
+    pub fn psllq_i(&mut self, d: Xmm, imm: u8) {
+        self.pshift_imm(0x73, 6, d, imm);
+    }
+    pub fn psrlq_i(&mut self, d: Xmm, imm: u8) {
+        self.pshift_imm(0x73, 2, d, imm);
+    }
+    pub fn psrldq_i(&mut self, d: Xmm, imm: u8) {
+        self.pshift_imm(0x73, 3, d, imm);
+    }
+
+    // Lane extract / insert & bitmasks
+    pub fn pmovmskb(&mut self, dst: Reg, src: Xmm) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0xd7);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+    pub fn movmskps(&mut self, dst: Reg, src: Xmm) {
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0x50);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+    pub fn movmskpd(&mut self, dst: Reg, src: Xmm) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0x50);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+    pub fn pextrb(&mut self, dst: Reg, src: Xmm, lane: u8) {
+        self.u8(0x66);
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.u8(0x0f);
+        self.u8(0x3a);
+        self.u8(0x14);
+        self.modrm_rr(src.lo(), dst.lo());
+        self.u8(lane);
+    }
+    pub fn pextrw(&mut self, dst: Reg, src: Xmm, lane: u8) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0xc5);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.u8(lane);
+    }
+    pub fn pextrd(&mut self, dst: Reg, src: Xmm, lane: u8) {
+        self.u8(0x66);
+        self.rex(false, src.hi(), 0, dst.hi());
+        self.u8(0x0f);
+        self.u8(0x3a);
+        self.u8(0x16);
+        self.modrm_rr(src.lo(), dst.lo());
+        self.u8(lane);
+    }
+    pub fn pextrq(&mut self, dst: Reg, src: Xmm, lane: u8) {
+        self.u8(0x66);
+        self.rex(true, src.hi(), 0, dst.hi());
+        self.u8(0x0f);
+        self.u8(0x3a);
+        self.u8(0x16);
+        self.modrm_rr(src.lo(), dst.lo());
+        self.u8(lane);
+    }
+    pub fn pinsrb(&mut self, dst: Xmm, src: Reg, lane: u8) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0x3a);
+        self.u8(0x20);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.u8(lane);
+    }
+    pub fn pinsrw(&mut self, dst: Xmm, src: Reg, lane: u8) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0xc4);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.u8(lane);
+    }
+    pub fn pinsrd(&mut self, dst: Xmm, src: Reg, lane: u8) {
+        self.u8(0x66);
+        self.rex(false, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0x3a);
+        self.u8(0x22);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.u8(lane);
+    }
+    pub fn pinsrq(&mut self, dst: Xmm, src: Reg, lane: u8) {
+        self.u8(0x66);
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.u8(0x0f);
+        self.u8(0x3a);
+        self.u8(0x22);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.u8(lane);
+    }
+
+    // Packed floating-point arithmetic, comparisons, rounding, conversions
+    pub fn addps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x58, d, s);
+    }
+    pub fn subps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x5c, d, s);
+    }
+    pub fn mulps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x59, d, s);
+    }
+    pub fn divps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x5e, d, s);
+    }
+    pub fn sqrtps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x51, d, s);
+    }
+    pub fn minps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x5d, d, s);
+    }
+    pub fn maxps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x5f, d, s);
+    }
+    pub fn cmpps(&mut self, d: Xmm, s: Xmm, imm: u8) {
+        self.sse2_xx(None, 0xc2, d, s);
+        self.u8(imm);
+    }
+    pub fn roundps(&mut self, d: Xmm, s: Xmm, mode: RoundMode) {
+        self.sse3a_xxi(0x08, d, s, mode as u8);
+    }
+
+    pub fn addpd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x58, d, s);
+    }
+    pub fn subpd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x5c, d, s);
+    }
+    pub fn mulpd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x59, d, s);
+    }
+    pub fn divpd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x5e, d, s);
+    }
+    pub fn sqrtpd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x51, d, s);
+    }
+    pub fn minpd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x5d, d, s);
+    }
+    pub fn maxpd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x5f, d, s);
+    }
+    pub fn cmppd(&mut self, d: Xmm, s: Xmm, imm: u8) {
+        self.sse2_xx(Some(0x66), 0xc2, d, s);
+        self.u8(imm);
+    }
+    pub fn roundpd(&mut self, d: Xmm, s: Xmm, mode: RoundMode) {
+        self.sse3a_xxi(0x09, d, s, mode as u8);
+    }
+
+    pub fn cvtdq2ps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x5b, d, s);
+    }
+    pub fn cvtdq2pd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0xf3), 0xe6, d, s);
+    }
+    pub fn cvtps2pd(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(None, 0x5a, d, s);
+    }
+    pub fn cvtpd2ps(&mut self, d: Xmm, s: Xmm) {
+        self.sse2_xx(Some(0x66), 0x5a, d, s);
+    }
+
+    // AVX2 / FMA3 (x86-64-v3 guaranteed) 128-bit VEX instructions
+    pub fn vpbroadcastb(&mut self, d: Xmm, s: Xmm) {
+        self.vex3_128(1, 2, false, 0x78, d, Xmm::Xmm0, s);
+    }
+    pub fn vpbroadcastw(&mut self, d: Xmm, s: Xmm) {
+        self.vex3_128(1, 2, false, 0x79, d, Xmm::Xmm0, s);
+    }
+    pub fn vpbroadcastd(&mut self, d: Xmm, s: Xmm) {
+        self.vex3_128(1, 2, false, 0x58, d, Xmm::Xmm0, s);
+    }
+    pub fn vpbroadcastq(&mut self, d: Xmm, s: Xmm) {
+        self.vex3_128(1, 2, false, 0x59, d, Xmm::Xmm0, s);
+    }
+    /// `dst = dst + a * b` (`vfmadd231ps dst, a, b`)
+    pub fn vfmadd231ps(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
+        self.vex3_128(1, 2, false, 0xb8, dst, a, b);
+    }
+    /// `dst = dst - a * b` (`vfnmadd231ps dst, a, b`)
+    pub fn vfnmadd231ps(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
+        self.vex3_128(1, 2, false, 0xbc, dst, a, b);
+    }
+    /// `dst = dst + a * b` (`vfmadd231pd dst, a, b`)
+    pub fn vfmadd231pd(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
+        self.vex3_128(1, 2, true, 0xb8, dst, a, b);
+    }
+    /// `dst = dst - a * b` (`vfnmadd231pd dst, a, b`)
+    pub fn vfnmadd231pd(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
+        self.vex3_128(1, 2, true, 0xbc, dst, a, b);
+    }
 }
 
 #[cfg(test)]
@@ -1088,5 +1669,24 @@ mod tests {
         let unbound = a.label();
         a.jmp(unbound);
         assert_eq!(a.try_finish(), Err(AsmError::UnboundLabel));
+    }
+
+    #[test]
+    fn encode_avx2_broadcast_and_fma3_instructions() {
+        let mut a = Asm::default();
+        // vpbroadcastd xmm0, xmm0 -> c4 e2 79 58 c0
+        a.vpbroadcastd(Xmm::Xmm0, Xmm::Xmm0);
+        // vfmadd231ps xmm2, xmm0, xmm1 -> c4 e2 79 b8 d1
+        a.vfmadd231ps(Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
+        // vfnmadd231pd xmm2, xmm0, xmm1 -> c4 e2 f9 bc d1
+        a.vfnmadd231pd(Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
+        assert_eq!(
+            a.finish(),
+            &[
+                0xc4, 0xe2, 0x79, 0x58, 0xc0, // vpbroadcastd xmm0, xmm0
+                0xc4, 0xe2, 0x79, 0xb8, 0xd1, // vfmadd231ps xmm2, xmm0, xmm1
+                0xc4, 0xe2, 0xf9, 0xbc, 0xd1, // vfnmadd231pd xmm2, xmm0, xmm1
+            ]
+        );
     }
 }

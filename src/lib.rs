@@ -23,13 +23,14 @@ pub(crate) mod ipc;
 pub(crate) mod kernel;
 pub(crate) mod memory;
 pub(crate) mod runtime;
+pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
 pub(crate) mod x64;
 
 pub use binary::{
     CatchClause, DecodeConfig, DecodeError, ExportKind, GlobalType, Limits, MemType, RefType,
-    TableDef, TableType, TagType, ValType,
+    SimdInstr, TableDef, TableType, TagType, ValType,
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};

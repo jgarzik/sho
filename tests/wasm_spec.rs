@@ -19,7 +19,7 @@ use sho::{
     InstanceConfig, InstanceId, Limits, LinkError, MemType, Module, RefType, Store, TableType,
     Trap, Val, ValType,
 };
-use wast::core::{AbstractHeapType, HeapType, NanPattern, WastArgCore, WastRetCore};
+use wast::core::{AbstractHeapType, HeapType, NanPattern, V128Pattern, WastArgCore, WastRetCore};
 use wast::lexer::Lexer;
 use wast::parser::{self, ParseBuffer};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet};
@@ -156,6 +156,7 @@ fn convert_arg(arg: &WastArg<'_>) -> Result<Val, String> {
         WastArgCore::I64(v) => Ok(Val::I64(*v)),
         WastArgCore::F32(v) => Ok(Val::F32(f32::from_bits(v.bits))),
         WastArgCore::F64(v) => Ok(Val::F64(f64::from_bits(v.bits))),
+        WastArgCore::V128(v) => Ok(Val::V128(u128::from_le_bytes(v.to_le_bytes()))),
         WastArgCore::RefNull(ht) => match ht {
             HeapType::Abstract {
                 ty: AbstractHeapType::Func,
@@ -210,6 +211,68 @@ fn matches_core_ret(actual: Val, expected: &WastRetCore<'_>) -> bool {
                 NanPattern::CanonicalNan => f64_is_canonical_nan(bits),
                 NanPattern::ArithmeticNan => f64_is_arithmetic_nan(bits),
                 NanPattern::Value(e) => bits == e.bits,
+            }
+        }
+        (Val::V128(a), WastRetCore::V128(pat)) => {
+            let bytes = a.to_le_bytes();
+            match pat {
+                V128Pattern::I8x16(exp) => {
+                    let mut exp_bytes = [0u8; 16];
+                    for i in 0..16 {
+                        exp_bytes[i] = exp[i] as u8;
+                    }
+                    bytes == exp_bytes
+                }
+                V128Pattern::I16x8(exp) => {
+                    let mut exp_bytes = [0u8; 16];
+                    for i in 0..8 {
+                        exp_bytes[i * 2..i * 2 + 2].copy_from_slice(&exp[i].to_le_bytes());
+                    }
+                    bytes == exp_bytes
+                }
+                V128Pattern::I32x4(exp) => {
+                    let mut exp_bytes = [0u8; 16];
+                    for i in 0..4 {
+                        exp_bytes[i * 4..i * 4 + 4].copy_from_slice(&exp[i].to_le_bytes());
+                    }
+                    bytes == exp_bytes
+                }
+                V128Pattern::I64x2(exp) => {
+                    let mut exp_bytes = [0u8; 16];
+                    exp_bytes[0..8].copy_from_slice(&exp[0].to_le_bytes());
+                    exp_bytes[8..16].copy_from_slice(&exp[1].to_le_bytes());
+                    bytes == exp_bytes
+                }
+                V128Pattern::F32x4(pats) => (0..4).all(|i| {
+                    let bits = u32::from_le_bytes([
+                        bytes[i * 4],
+                        bytes[i * 4 + 1],
+                        bytes[i * 4 + 2],
+                        bytes[i * 4 + 3],
+                    ]);
+                    match pats[i] {
+                        NanPattern::CanonicalNan => f32_is_canonical_nan(bits),
+                        NanPattern::ArithmeticNan => f32_is_arithmetic_nan(bits),
+                        NanPattern::Value(e) => bits == e.bits,
+                    }
+                }),
+                V128Pattern::F64x2(pats) => (0..2).all(|i| {
+                    let bits = u64::from_le_bytes([
+                        bytes[i * 8],
+                        bytes[i * 8 + 1],
+                        bytes[i * 8 + 2],
+                        bytes[i * 8 + 3],
+                        bytes[i * 8 + 4],
+                        bytes[i * 8 + 5],
+                        bytes[i * 8 + 6],
+                        bytes[i * 8 + 7],
+                    ]);
+                    match pats[i] {
+                        NanPattern::CanonicalNan => f64_is_canonical_nan(bits),
+                        NanPattern::ArithmeticNan => f64_is_arithmetic_nan(bits),
+                        NanPattern::Value(e) => bits == e.bits,
+                    }
+                }),
             }
         }
         (Val::FuncRef(None), WastRetCore::RefNull(None))
@@ -814,7 +877,7 @@ fn collect_wast_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
 /// Subdirectories of the pinned Core 3.0 `test/core/` corpus that belong to
 /// proposals not yet implemented. Each directory is removed here as its phase
 /// lands.
-const DEFERRED_SUBDIRS: &[&str] = &["gc", "simd", "relaxed-simd"];
+const DEFERRED_SUBDIRS: &[&str] = &["gc"];
 
 fn resolve_cached_spec_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/spec");

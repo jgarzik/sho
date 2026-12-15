@@ -19,8 +19,9 @@ use crate::binary::{
 };
 pub use crate::compile::{CatchKind, CompiledCatchClause, TryTableEntry};
 use crate::compile::{CompileConfig, CompileError, compile_to_pic};
+pub use crate::runtime::ValSlot;
 use crate::runtime::{
-    MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx, eval_const_expr,
+    MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx, eval_const_expr_slot,
 };
 use crate::validate::validate_module_with_config;
 
@@ -36,7 +37,8 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 6); // format version
+    h = fnv_mix(h, 7); // format version
+    h = fnv_mix(h, size_of::<ValSlot>() as u64);
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
@@ -102,6 +104,9 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(RuntimeHelpers, i64_trunc_sat_f64_u) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, f32_convert_i64_u) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, f64_convert_i64_u) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_unary) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_binary) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_shift) as u64);
     h
 }
 
@@ -175,7 +180,7 @@ pub struct StaticExport {
 pub struct StaticGlobal {
     pub val_type: ValType,
     pub mutable: bool,
-    pub init: RawVal,
+    pub init: ValSlot,
 }
 
 /// Static `.rodata` representation of a WebAssembly table with its
@@ -357,9 +362,9 @@ pub fn emit_builtin_from_bytes_with_config(
 
     // Constant-fold all global initializers at compile time!
     let identity_funcs: Vec<u32> = (0..validated.func_types().len() as u32).collect();
-    let mut folded_globals: Vec<RawVal> = Vec::with_capacity(module.globals.len());
+    let mut folded_globals: Vec<ValSlot> = Vec::with_capacity(module.globals.len());
     for g in &module.globals {
-        let init = eval_const_expr(&g.init, &folded_globals, &identity_funcs);
+        let init = eval_const_expr_slot(&g.init, &folded_globals, &identity_funcs);
         folded_globals.push(init);
     }
 
@@ -368,7 +373,7 @@ pub fn emit_builtin_from_bytes_with_config(
         .tables
         .iter()
         .map(|td| match &td.init {
-            Some(expr) => eval_const_expr(expr, &[], &identity_funcs),
+            Some(expr) => eval_const_expr_slot(expr, &[], &identity_funcs).as_raw(),
             None => RawVal::NULL_REF,
         })
         .collect();
@@ -389,12 +394,13 @@ pub fn emit_builtin_from_bytes_with_config(
             ElemItems::FuncIndices(idxs) => idxs.iter().map(|&i| RawVal(u64::from(i))).collect(),
             ElemItems::Exprs(exprs) => exprs
                 .iter()
-                .map(|e| eval_const_expr(e, &folded_globals, &identity_funcs))
+                .map(|e| eval_const_expr_slot(e, &folded_globals, &identity_funcs).as_raw())
                 .collect(),
         };
         match &seg.mode {
             ElemMode::Active { table_idx, offset } => {
-                let raw_off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64();
+                let raw_off =
+                    eval_const_expr_slot(offset, &folded_globals, &identity_funcs).as_u64();
                 let off = if validated.tables()[*table_idx as usize].limits.is_64 {
                     raw_off
                 } else {
@@ -418,7 +424,8 @@ pub fn emit_builtin_from_bytes_with_config(
         data_blob.extend_from_slice(&seg.data);
         match &seg.mode {
             DataMode::Active { mem_idx, offset } => {
-                let raw_off = eval_const_expr(offset, &folded_globals, &identity_funcs).as_u64();
+                let raw_off =
+                    eval_const_expr_slot(offset, &folded_globals, &identity_funcs).as_u64();
                 let off = if validated.memories()[*mem_idx as usize].limits.is_64 {
                     raw_off
                 } else {
@@ -640,11 +647,12 @@ pub fn emit_builtin_from_bytes_with_config(
     for clause in &pic.catch_clauses {
         writeln!(
             src,
-            "    ::sho::aot::CompiledCatchClause {{ kind: {}, tag_idx: {}, handler_pc: {}, dst_base_off: {} }},",
+            "    ::sho::aot::CompiledCatchClause {{ kind: {}, tag_idx: {}, handler_pc: {}, dst_base_off: {}, slot_stride: {} }},",
             fmt_catch_kind(clause.kind),
             clause.tag_idx,
             clause.handler_pc,
-            clause.dst_base_off
+            clause.dst_base_off,
+            clause.slot_stride
         )
         .unwrap();
     }
@@ -654,10 +662,11 @@ pub fn emit_builtin_from_bytes_with_config(
     for (g, init) in module.globals.iter().zip(folded_globals.iter()) {
         writeln!(
             src,
-            "    ::sho::aot::StaticGlobal {{ val_type: {}, mutable: {}, init: ::sho::RawVal({:#x}u64) }},",
+            "    ::sho::aot::StaticGlobal {{ val_type: {}, mutable: {}, init: ::sho::aot::ValSlot::new({:#x}u64, {:#x}u64) }},",
             fmt_val_type(g.ty.val_type),
             g.ty.mutable,
-            init.as_u64()
+            init.lo,
+            init.hi
         )
         .unwrap();
     }
@@ -837,6 +846,7 @@ fn fmt_val_type(ty: ValType) -> &'static str {
         ValType::I64 => "::sho::binary::ValType::I64",
         ValType::F32 => "::sho::binary::ValType::F32",
         ValType::F64 => "::sho::binary::ValType::F64",
+        ValType::V128 => "::sho::binary::ValType::V128",
         ValType::FuncRef => "::sho::binary::ValType::FuncRef",
         ValType::ExternRef => "::sho::binary::ValType::ExternRef",
         ValType::ExnRef => "::sho::binary::ValType::ExnRef",

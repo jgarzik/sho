@@ -12,7 +12,7 @@ use std::fmt;
 use crate::binary::{
     BlockType, CatchClause, DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, FuncType,
     GlobalType, ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemArg, MemType,
-    Module, RefType, TableType, ValType,
+    Module, RefType, SimdInstr, TableType, ValType,
 };
 
 #[inline]
@@ -51,6 +51,7 @@ pub enum ValidateError {
     InvalidSelectType,
     UndeclaredFuncRef(u32),
     InvalidMemOffset,
+    InvalidLaneIndex { lane: u8, max: u8 },
     FunctionBodyCountMismatch { functions: usize, codes: usize },
     TrailingInstructions,
     LimitExceeded(&'static str),
@@ -113,6 +114,9 @@ impl fmt::Display for ValidateError {
                 write!(f, "ref.func {i} references an undeclared function")
             }
             Self::InvalidMemOffset => write!(f, "memory32 offset exceeds u32::MAX"),
+            Self::InvalidLaneIndex { lane, max } => {
+                write!(f, "invalid lane index {lane} (must be < {max})")
+            }
             Self::FunctionBodyCountMismatch { functions, codes } => {
                 write!(
                     f,
@@ -145,6 +149,7 @@ pub struct FuncLayout {
     num_params: usize,
     num_locals: usize,
     max_stack: usize,
+    uses_v128: bool,
 }
 
 impl FuncLayout {
@@ -161,6 +166,11 @@ impl FuncLayout {
     #[inline]
     pub const fn max_stack(&self) -> usize {
         self.max_stack
+    }
+
+    #[inline]
+    pub const fn uses_v128(&self) -> bool {
+        self.uses_v128
     }
 }
 
@@ -695,6 +705,7 @@ fn validate_const_expr(
             Instr::I64Const(_) => stack.push(ValType::I64),
             Instr::F32Const(_) => stack.push(ValType::F32),
             Instr::F64Const(_) => stack.push(ValType::F64),
+            Instr::Simd(SimdInstr::V128Const(_)) => stack.push(ValType::V128),
             Instr::RefNull(rt) => stack.push(ValType::from_ref_type(*rt)),
             Instr::RefFunc(idx) => {
                 check_func_idx(num_funcs, *idx)?;
@@ -792,6 +803,7 @@ const fn single_val_slice(ty: ValType) -> &'static [ValType] {
         ValType::I64 => &[ValType::I64],
         ValType::F32 => &[ValType::F32],
         ValType::F64 => &[ValType::F64],
+        ValType::V128 => &[ValType::V128],
         ValType::FuncRef => &[ValType::FuncRef],
         ValType::ExternRef => &[ValType::ExternRef],
         ValType::ExnRef => &[ValType::ExnRef],
@@ -824,6 +836,7 @@ struct FuncValidator<'a> {
     ctrls: Vec<CtrlFrame<'a>>,
     br_table_seen: HashSet<u32>,
     max_stack: usize,
+    uses_v128: bool,
 }
 
 impl<'a> FuncValidator<'a> {
@@ -835,6 +848,7 @@ impl<'a> FuncValidator<'a> {
             ctrls: Vec::new(),
             br_table_seen: HashSet::new(),
             max_stack: 0,
+            uses_v128: false,
         }
     }
 
@@ -849,6 +863,8 @@ impl<'a> FuncValidator<'a> {
             .reserve(sig.params.len() + declared_locals.len());
         self.locals.extend_from_slice(&sig.params);
         self.locals.extend_from_slice(declared_locals);
+        self.uses_v128 =
+            self.locals.contains(&ValType::V128) || sig.results.contains(&ValType::V128);
         self.vals.clear();
         self.ctrls.clear();
         self.ctrls.push(CtrlFrame {
@@ -873,6 +889,7 @@ impl<'a> FuncValidator<'a> {
             num_params: sig.params.len(),
             num_locals: self.locals.len(),
             max_stack: self.max_stack,
+            uses_v128: self.uses_v128,
         })
     }
 
@@ -888,6 +905,9 @@ impl<'a> FuncValidator<'a> {
 
     #[inline]
     fn push_val(&mut self, ty: ValType) {
+        if ty == ValType::V128 {
+            self.uses_v128 = true;
+        }
         self.vals.push(StackVal::Known(ty));
         if self.vals.len() > self.max_stack {
             self.max_stack = self.vals.len();
@@ -923,6 +943,9 @@ impl<'a> FuncValidator<'a> {
 
     #[inline]
     fn pop_expect(&mut self, expected: ValType) -> Result<ValType, ValidateError> {
+        if expected == ValType::V128 {
+            self.uses_v128 = true;
+        }
         let found = self.pop_any()?;
         match found {
             StackVal::Unknown => Ok(expected),
@@ -1746,6 +1769,411 @@ impl<'a> FuncValidator<'a> {
                 self.check_cvtop(ValType::I64, ValType::F64)?;
             }
             Instr::F64PromoteF32 => self.check_cvtop(ValType::F32, ValType::F64)?,
+
+            Instr::Simd(s) => {
+                self.uses_v128 = true;
+                self.step_simd(s)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_lane(lane: u8, max: u8) -> Result<(), ValidateError> {
+        if lane >= max {
+            return Err(ValidateError::InvalidLaneIndex { lane, max });
+        }
+        Ok(())
+    }
+
+    fn check_load_lane(
+        &mut self,
+        memarg: MemArg,
+        natural_align: u32,
+        lane: u8,
+        max_lanes: u8,
+    ) -> Result<(), ValidateError> {
+        Self::check_lane(lane, max_lanes)?;
+        let idx_ty = self.check_memarg(memarg, natural_align)?;
+        self.pop_expect(ValType::V128)?;
+        self.pop_expect(idx_ty)?;
+        self.push_val(ValType::V128);
+        Ok(())
+    }
+
+    fn check_store_lane(
+        &mut self,
+        memarg: MemArg,
+        natural_align: u32,
+        lane: u8,
+        max_lanes: u8,
+    ) -> Result<(), ValidateError> {
+        Self::check_lane(lane, max_lanes)?;
+        let idx_ty = self.check_memarg(memarg, natural_align)?;
+        self.pop_expect(ValType::V128)?;
+        self.pop_expect(idx_ty)?;
+        Ok(())
+    }
+
+    fn check_simd_ternop(&mut self) -> Result<(), ValidateError> {
+        self.pop_expect(ValType::V128)?;
+        self.pop_expect(ValType::V128)?;
+        self.pop_expect(ValType::V128)?;
+        self.push_val(ValType::V128);
+        Ok(())
+    }
+
+    fn check_simd_shift(&mut self) -> Result<(), ValidateError> {
+        self.pop_expect(ValType::I32)?;
+        self.pop_expect(ValType::V128)?;
+        self.push_val(ValType::V128);
+        Ok(())
+    }
+
+    fn step_simd(&mut self, s: SimdInstr) -> Result<(), ValidateError> {
+        match s {
+            // Loads & stores
+            SimdInstr::V128Load(ma) => self.check_load(ma, 4, ValType::V128)?,
+            SimdInstr::V128Load8x8S(ma)
+            | SimdInstr::V128Load8x8U(ma)
+            | SimdInstr::V128Load16x4S(ma)
+            | SimdInstr::V128Load16x4U(ma)
+            | SimdInstr::V128Load32x2S(ma)
+            | SimdInstr::V128Load32x2U(ma)
+            | SimdInstr::V128Load64Splat(ma)
+            | SimdInstr::V128Load64Zero(ma) => self.check_load(ma, 3, ValType::V128)?,
+            SimdInstr::V128Load8Splat(ma) => self.check_load(ma, 0, ValType::V128)?,
+            SimdInstr::V128Load16Splat(ma) => self.check_load(ma, 1, ValType::V128)?,
+            SimdInstr::V128Load32Splat(ma) | SimdInstr::V128Load32Zero(ma) => {
+                self.check_load(ma, 2, ValType::V128)?;
+            }
+            SimdInstr::V128Store(ma) => self.check_store(ma, 4, ValType::V128)?,
+            SimdInstr::V128Load8Lane { memarg, lane } => {
+                self.check_load_lane(memarg, 0, lane, 16)?
+            }
+            SimdInstr::V128Load16Lane { memarg, lane } => {
+                self.check_load_lane(memarg, 1, lane, 8)?
+            }
+            SimdInstr::V128Load32Lane { memarg, lane } => {
+                self.check_load_lane(memarg, 2, lane, 4)?
+            }
+            SimdInstr::V128Load64Lane { memarg, lane } => {
+                self.check_load_lane(memarg, 3, lane, 2)?
+            }
+            SimdInstr::V128Store8Lane { memarg, lane } => {
+                self.check_store_lane(memarg, 0, lane, 16)?;
+            }
+            SimdInstr::V128Store16Lane { memarg, lane } => {
+                self.check_store_lane(memarg, 1, lane, 8)?;
+            }
+            SimdInstr::V128Store32Lane { memarg, lane } => {
+                self.check_store_lane(memarg, 2, lane, 4)?;
+            }
+            SimdInstr::V128Store64Lane { memarg, lane } => {
+                self.check_store_lane(memarg, 3, lane, 2)?;
+            }
+
+            // Const & shuffle
+            SimdInstr::V128Const(_) => self.push_val(ValType::V128),
+            SimdInstr::I8x16Shuffle(lanes) => {
+                for l in lanes {
+                    Self::check_lane(l, 32)?;
+                }
+                self.check_binop(ValType::V128)?;
+            }
+
+            // Splats
+            SimdInstr::I8x16Splat | SimdInstr::I16x8Splat | SimdInstr::I32x4Splat => {
+                self.check_cvtop(ValType::I32, ValType::V128)?;
+            }
+            SimdInstr::I64x2Splat => self.check_cvtop(ValType::I64, ValType::V128)?,
+            SimdInstr::F32x4Splat => self.check_cvtop(ValType::F32, ValType::V128)?,
+            SimdInstr::F64x2Splat => self.check_cvtop(ValType::F64, ValType::V128)?,
+
+            // Lane extract
+            SimdInstr::I8x16ExtractLaneS(lane) | SimdInstr::I8x16ExtractLaneU(lane) => {
+                Self::check_lane(lane, 16)?;
+                self.check_cvtop(ValType::V128, ValType::I32)?;
+            }
+            SimdInstr::I16x8ExtractLaneS(lane) | SimdInstr::I16x8ExtractLaneU(lane) => {
+                Self::check_lane(lane, 8)?;
+                self.check_cvtop(ValType::V128, ValType::I32)?;
+            }
+            SimdInstr::I32x4ExtractLane(lane) => {
+                Self::check_lane(lane, 4)?;
+                self.check_cvtop(ValType::V128, ValType::I32)?;
+            }
+            SimdInstr::I64x2ExtractLane(lane) => {
+                Self::check_lane(lane, 2)?;
+                self.check_cvtop(ValType::V128, ValType::I64)?;
+            }
+            SimdInstr::F32x4ExtractLane(lane) => {
+                Self::check_lane(lane, 4)?;
+                self.check_cvtop(ValType::V128, ValType::F32)?;
+            }
+            SimdInstr::F64x2ExtractLane(lane) => {
+                Self::check_lane(lane, 2)?;
+                self.check_cvtop(ValType::V128, ValType::F64)?;
+            }
+
+            // Lane replace
+            SimdInstr::I8x16ReplaceLane(lane) => {
+                Self::check_lane(lane, 16)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128);
+            }
+            SimdInstr::I16x8ReplaceLane(lane) => {
+                Self::check_lane(lane, 8)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128);
+            }
+            SimdInstr::I32x4ReplaceLane(lane) => {
+                Self::check_lane(lane, 4)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128);
+            }
+            SimdInstr::I64x2ReplaceLane(lane) => {
+                Self::check_lane(lane, 2)?;
+                self.pop_expect(ValType::I64)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128);
+            }
+            SimdInstr::F32x4ReplaceLane(lane) => {
+                Self::check_lane(lane, 4)?;
+                self.pop_expect(ValType::F32)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128);
+            }
+            SimdInstr::F64x2ReplaceLane(lane) => {
+                Self::check_lane(lane, 2)?;
+                self.pop_expect(ValType::F64)?;
+                self.pop_expect(ValType::V128)?;
+                self.push_val(ValType::V128);
+            }
+
+            // v128 -> i32 reductions
+            SimdInstr::V128AnyTrue
+            | SimdInstr::I8x16AllTrue
+            | SimdInstr::I8x16Bitmask
+            | SimdInstr::I16x8AllTrue
+            | SimdInstr::I16x8Bitmask
+            | SimdInstr::I32x4AllTrue
+            | SimdInstr::I32x4Bitmask
+            | SimdInstr::I64x2AllTrue
+            | SimdInstr::I64x2Bitmask => self.check_cvtop(ValType::V128, ValType::I32)?,
+
+            // Shifts (v128, i32) -> v128
+            SimdInstr::I8x16Shl
+            | SimdInstr::I8x16ShrS
+            | SimdInstr::I8x16ShrU
+            | SimdInstr::I16x8Shl
+            | SimdInstr::I16x8ShrS
+            | SimdInstr::I16x8ShrU
+            | SimdInstr::I32x4Shl
+            | SimdInstr::I32x4ShrS
+            | SimdInstr::I32x4ShrU
+            | SimdInstr::I64x2Shl
+            | SimdInstr::I64x2ShrS
+            | SimdInstr::I64x2ShrU => self.check_simd_shift()?,
+
+            // Ternary ops (v128, v128, v128) -> v128
+            SimdInstr::V128Bitselect
+            | SimdInstr::F32x4RelaxedMadd
+            | SimdInstr::F32x4RelaxedNmadd
+            | SimdInstr::F64x2RelaxedMadd
+            | SimdInstr::F64x2RelaxedNmadd
+            | SimdInstr::I8x16RelaxedLaneselect
+            | SimdInstr::I16x8RelaxedLaneselect
+            | SimdInstr::I32x4RelaxedLaneselect
+            | SimdInstr::I64x2RelaxedLaneselect
+            | SimdInstr::I32x4RelaxedDotI8x16I7x16AddS => self.check_simd_ternop()?,
+
+            // Unary ops (v128) -> v128
+            SimdInstr::V128Not
+            | SimdInstr::I8x16Abs
+            | SimdInstr::I8x16Neg
+            | SimdInstr::I8x16Popcnt
+            | SimdInstr::I16x8ExtAddPairwiseI8x16S
+            | SimdInstr::I16x8ExtAddPairwiseI8x16U
+            | SimdInstr::I16x8Abs
+            | SimdInstr::I16x8Neg
+            | SimdInstr::I16x8ExtendLowI8x16S
+            | SimdInstr::I16x8ExtendHighI8x16S
+            | SimdInstr::I16x8ExtendLowI8x16U
+            | SimdInstr::I16x8ExtendHighI8x16U
+            | SimdInstr::I32x4ExtAddPairwiseI16x8S
+            | SimdInstr::I32x4ExtAddPairwiseI16x8U
+            | SimdInstr::I32x4Abs
+            | SimdInstr::I32x4Neg
+            | SimdInstr::I32x4ExtendLowI16x8S
+            | SimdInstr::I32x4ExtendHighI16x8S
+            | SimdInstr::I32x4ExtendLowI16x8U
+            | SimdInstr::I32x4ExtendHighI16x8U
+            | SimdInstr::I64x2Abs
+            | SimdInstr::I64x2Neg
+            | SimdInstr::I64x2ExtendLowI32x4S
+            | SimdInstr::I64x2ExtendHighI32x4S
+            | SimdInstr::I64x2ExtendLowI32x4U
+            | SimdInstr::I64x2ExtendHighI32x4U
+            | SimdInstr::F32x4Ceil
+            | SimdInstr::F32x4Floor
+            | SimdInstr::F32x4Trunc
+            | SimdInstr::F32x4Nearest
+            | SimdInstr::F32x4Abs
+            | SimdInstr::F32x4Neg
+            | SimdInstr::F32x4Sqrt
+            | SimdInstr::F64x2Ceil
+            | SimdInstr::F64x2Floor
+            | SimdInstr::F64x2Trunc
+            | SimdInstr::F64x2Nearest
+            | SimdInstr::F64x2Abs
+            | SimdInstr::F64x2Neg
+            | SimdInstr::F64x2Sqrt
+            | SimdInstr::I32x4TruncSatF32x4S
+            | SimdInstr::I32x4TruncSatF32x4U
+            | SimdInstr::F32x4ConvertI32x4S
+            | SimdInstr::F32x4ConvertI32x4U
+            | SimdInstr::I32x4TruncSatF64x2SZero
+            | SimdInstr::I32x4TruncSatF64x2UZero
+            | SimdInstr::F64x2ConvertLowI32x4S
+            | SimdInstr::F64x2ConvertLowI32x4U
+            | SimdInstr::F32x4DemoteF64x2Zero
+            | SimdInstr::F64x2PromoteLowF32x4
+            | SimdInstr::I32x4RelaxedTruncF32x4S
+            | SimdInstr::I32x4RelaxedTruncF32x4U
+            | SimdInstr::I32x4RelaxedTruncF64x2SZero
+            | SimdInstr::I32x4RelaxedTruncF64x2UZero => self.check_unop(ValType::V128)?,
+
+            // Binary ops (v128, v128) -> v128
+            SimdInstr::I8x16Swizzle
+            | SimdInstr::I8x16RelaxedSwizzle
+            | SimdInstr::I8x16Eq
+            | SimdInstr::I8x16Ne
+            | SimdInstr::I8x16LtS
+            | SimdInstr::I8x16LtU
+            | SimdInstr::I8x16GtS
+            | SimdInstr::I8x16GtU
+            | SimdInstr::I8x16LeS
+            | SimdInstr::I8x16LeU
+            | SimdInstr::I8x16GeS
+            | SimdInstr::I8x16GeU
+            | SimdInstr::I16x8Eq
+            | SimdInstr::I16x8Ne
+            | SimdInstr::I16x8LtS
+            | SimdInstr::I16x8LtU
+            | SimdInstr::I16x8GtS
+            | SimdInstr::I16x8GtU
+            | SimdInstr::I16x8LeS
+            | SimdInstr::I16x8LeU
+            | SimdInstr::I16x8GeS
+            | SimdInstr::I16x8GeU
+            | SimdInstr::I32x4Eq
+            | SimdInstr::I32x4Ne
+            | SimdInstr::I32x4LtS
+            | SimdInstr::I32x4LtU
+            | SimdInstr::I32x4GtS
+            | SimdInstr::I32x4GtU
+            | SimdInstr::I32x4LeS
+            | SimdInstr::I32x4LeU
+            | SimdInstr::I32x4GeS
+            | SimdInstr::I32x4GeU
+            | SimdInstr::I64x2Eq
+            | SimdInstr::I64x2Ne
+            | SimdInstr::I64x2LtS
+            | SimdInstr::I64x2GtS
+            | SimdInstr::I64x2LeS
+            | SimdInstr::I64x2GeS
+            | SimdInstr::F32x4Eq
+            | SimdInstr::F32x4Ne
+            | SimdInstr::F32x4Lt
+            | SimdInstr::F32x4Gt
+            | SimdInstr::F32x4Le
+            | SimdInstr::F32x4Ge
+            | SimdInstr::F64x2Eq
+            | SimdInstr::F64x2Ne
+            | SimdInstr::F64x2Lt
+            | SimdInstr::F64x2Gt
+            | SimdInstr::F64x2Le
+            | SimdInstr::F64x2Ge
+            | SimdInstr::V128And
+            | SimdInstr::V128AndNot
+            | SimdInstr::V128Or
+            | SimdInstr::V128Xor
+            | SimdInstr::I8x16NarrowI16x8S
+            | SimdInstr::I8x16NarrowI16x8U
+            | SimdInstr::I8x16Add
+            | SimdInstr::I8x16AddSatS
+            | SimdInstr::I8x16AddSatU
+            | SimdInstr::I8x16Sub
+            | SimdInstr::I8x16SubSatS
+            | SimdInstr::I8x16SubSatU
+            | SimdInstr::I8x16MinS
+            | SimdInstr::I8x16MinU
+            | SimdInstr::I8x16MaxS
+            | SimdInstr::I8x16MaxU
+            | SimdInstr::I8x16AvgrU
+            | SimdInstr::I16x8Q15MulrSatS
+            | SimdInstr::I16x8NarrowI32x4S
+            | SimdInstr::I16x8NarrowI32x4U
+            | SimdInstr::I16x8Add
+            | SimdInstr::I16x8AddSatS
+            | SimdInstr::I16x8AddSatU
+            | SimdInstr::I16x8Sub
+            | SimdInstr::I16x8SubSatS
+            | SimdInstr::I16x8SubSatU
+            | SimdInstr::I16x8Mul
+            | SimdInstr::I16x8MinS
+            | SimdInstr::I16x8MinU
+            | SimdInstr::I16x8MaxS
+            | SimdInstr::I16x8MaxU
+            | SimdInstr::I16x8AvgrU
+            | SimdInstr::I16x8ExtMulLowI8x16S
+            | SimdInstr::I16x8ExtMulHighI8x16S
+            | SimdInstr::I16x8ExtMulLowI8x16U
+            | SimdInstr::I16x8ExtMulHighI8x16U
+            | SimdInstr::I32x4Add
+            | SimdInstr::I32x4Sub
+            | SimdInstr::I32x4Mul
+            | SimdInstr::I32x4MinS
+            | SimdInstr::I32x4MinU
+            | SimdInstr::I32x4MaxS
+            | SimdInstr::I32x4MaxU
+            | SimdInstr::I32x4DotI16x8S
+            | SimdInstr::I32x4ExtMulLowI16x8S
+            | SimdInstr::I32x4ExtMulHighI16x8S
+            | SimdInstr::I32x4ExtMulLowI16x8U
+            | SimdInstr::I32x4ExtMulHighI16x8U
+            | SimdInstr::I64x2Add
+            | SimdInstr::I64x2Sub
+            | SimdInstr::I64x2Mul
+            | SimdInstr::I64x2ExtMulLowI32x4S
+            | SimdInstr::I64x2ExtMulHighI32x4S
+            | SimdInstr::I64x2ExtMulLowI32x4U
+            | SimdInstr::I64x2ExtMulHighI32x4U
+            | SimdInstr::F32x4Add
+            | SimdInstr::F32x4Sub
+            | SimdInstr::F32x4Mul
+            | SimdInstr::F32x4Div
+            | SimdInstr::F32x4Min
+            | SimdInstr::F32x4Max
+            | SimdInstr::F32x4PMin
+            | SimdInstr::F32x4PMax
+            | SimdInstr::F64x2Add
+            | SimdInstr::F64x2Sub
+            | SimdInstr::F64x2Mul
+            | SimdInstr::F64x2Div
+            | SimdInstr::F64x2Min
+            | SimdInstr::F64x2Max
+            | SimdInstr::F64x2PMin
+            | SimdInstr::F64x2PMax
+            | SimdInstr::F32x4RelaxedMin
+            | SimdInstr::F32x4RelaxedMax
+            | SimdInstr::F64x2RelaxedMin
+            | SimdInstr::F64x2RelaxedMax
+            | SimdInstr::I16x8RelaxedQ15MulrS
+            | SimdInstr::I16x8RelaxedDotI8x16I7x16S => self.check_binop(ValType::V128)?,
         }
         Ok(())
     }
@@ -1784,6 +2212,7 @@ mod tests {
                 num_params: 2,
                 num_locals: 2,
                 max_stack: 2,
+                uses_v128: false,
             }
         );
         assert_eq!(vm.export("add"), Some((ExportKind::Func, 0)));

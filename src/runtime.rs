@@ -13,18 +13,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::binary::{
     DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, GlobalType,
-    ImportDesc, Instr, Limits, MemType, RefType, TableType, ValType,
+    ImportDesc, Instr, Limits, MemType, RefType, SimdInstr, TableType, ValType,
 };
 use crate::compile::{CompiledBacking, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_switch};
 use crate::memory::{LinearMemory, MemoryError};
+use crate::simd::{rt_simd_binary, rt_simd_shift, rt_simd_unary};
 use crate::trap::{
     CodeRange, MemSlab, Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack,
     enter_jit_fn, enter_jit_ret_addr, install_signal_handler, raise_trap, resume_catch,
 };
 
-/// Strongly-typed raw 64-bit WebAssembly ABI slot value shared between Rust
-/// runtime tables/globals/buffers and x86-64 JIT code.
+/// Strongly-typed raw 64-bit WebAssembly ABI slot value used for reference
+/// tables and scalar slots.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RawVal(pub u64);
@@ -33,7 +34,7 @@ impl RawVal {
     /// Zero-initialized numeric slot.
     pub const ZERO: Self = Self(0);
 
-    /// Sentinel value representing a null `funcref` or `externref` in 64-bit slots.
+    /// Sentinel value representing a null `funcref`, `externref`, or `exnref` in 64-bit slots.
     pub const NULL_REF: Self = Self(u64::MAX);
 
     #[inline]
@@ -44,6 +45,57 @@ impl RawVal {
     #[inline]
     pub const fn is_null_ref(self) -> bool {
         self.0 == Self::NULL_REF.0
+    }
+}
+
+/// 16-byte aligned ABI slot capable of storing any WebAssembly value including `v128`.
+///
+/// For all scalar and reference types, the low 64 bits (`lo`) hold the [`RawVal`]
+/// representation and `hi` is zero.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ValSlot {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl ValSlot {
+    pub const ZERO: Self = Self { lo: 0, hi: 0 };
+
+    #[inline]
+    pub const fn new(lo: u64, hi: u64) -> Self {
+        Self { lo, hi }
+    }
+
+    #[inline]
+    pub const fn from_raw(raw: RawVal) -> Self {
+        Self {
+            lo: raw.as_u64(),
+            hi: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn from_u128(v: u128) -> Self {
+        Self {
+            lo: v as u64,
+            hi: (v >> 64) as u64,
+        }
+    }
+
+    #[inline]
+    pub const fn as_raw(self) -> RawVal {
+        RawVal(self.lo)
+    }
+
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.lo
+    }
+
+    #[inline]
+    pub const fn as_u128(self) -> u128 {
+        (self.lo as u128) | ((self.hi as u128) << 64)
     }
 }
 
@@ -66,6 +118,7 @@ pub enum Val {
     I64(i64),
     F32(f32),
     F64(f64),
+    V128(u128),
     FuncRef(Option<u32>),
     ExternRef(Option<u64>),
     ExnRef(Option<ExnRef>),
@@ -80,6 +133,7 @@ impl Val {
             ValType::I64 => Self::I64(0),
             ValType::F32 => Self::F32(0.0),
             ValType::F64 => Self::F64(0.0),
+            ValType::V128 => Self::V128(0),
             ValType::FuncRef => Self::FuncRef(None),
             ValType::ExternRef => Self::ExternRef(None),
             ValType::ExnRef => Self::ExnRef(None),
@@ -92,6 +146,7 @@ impl Val {
             Self::I64(_) => ValType::I64,
             Self::F32(_) => ValType::F32,
             Self::F64(_) => ValType::F64,
+            Self::V128(_) => ValType::V128,
             Self::FuncRef(_) => ValType::FuncRef,
             Self::ExternRef(_) => ValType::ExternRef,
             Self::ExnRef(_) => ValType::ExnRef,
@@ -105,6 +160,7 @@ impl Val {
             Self::I64(v) => v as u64,
             Self::F32(v) => u64::from(v.to_bits()),
             Self::F64(v) => v.to_bits(),
+            Self::V128(v) => v as u64,
             Self::FuncRef(Some(idx)) => u64::from(idx),
             Self::FuncRef(None) | Self::ExternRef(None) | Self::ExnRef(None) => {
                 RawVal::NULL_REF.as_u64()
@@ -115,13 +171,28 @@ impl Val {
     }
 
     #[inline]
+    pub fn to_slot(self) -> ValSlot {
+        match self {
+            Self::V128(v) => ValSlot::from_u128(v),
+            other => ValSlot::from_raw(other.to_raw()),
+        }
+    }
+
+    #[inline]
     pub fn from_raw(ty: ValType, raw: RawVal) -> Self {
-        let bits = raw.as_u64();
+        Self::from_slot(ty, ValSlot::from_raw(raw))
+    }
+
+    #[inline]
+    pub fn from_slot(ty: ValType, slot: ValSlot) -> Self {
+        let bits = slot.lo;
+        let raw = RawVal(bits);
         match ty {
             ValType::I32 => Self::I32(bits as i32),
             ValType::I64 => Self::I64(bits as i64),
             ValType::F32 => Self::F32(f32::from_bits(bits as u32)),
             ValType::F64 => Self::F64(f64::from_bits(bits)),
+            ValType::V128 => Self::V128(slot.as_u128()),
             ValType::FuncRef => {
                 if raw.is_null_ref() {
                     Self::FuncRef(None)
@@ -143,6 +214,13 @@ impl Val {
                     Self::ExnRef(Some(ExnRef(bits as u32)))
                 }
             }
+        }
+    }
+
+    pub fn as_v128(self) -> Option<u128> {
+        match self {
+            Self::V128(v) => Some(v),
+            _ => None,
         }
     }
 
@@ -451,7 +529,7 @@ impl<'a> HostCaller<'a> {
         let mut raw_fields = Vec::with_capacity(fields.len());
         for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
             validate_host_val(i, val, expected, self.total_funcs, total_exns)?;
-            raw_fields.push(val.to_raw());
+            raw_fields.push(val.to_slot());
         }
         let id = self.exns.len() as u32;
         self.exns.push(ExnEntity {
@@ -474,7 +552,7 @@ impl<'a> HostCaller<'a> {
             tag.params
                 .iter()
                 .zip(e.fields.iter())
-                .map(|(&ty, &raw)| Val::from_raw(ty, raw))
+                .map(|(&ty, &slot)| Val::from_slot(ty, slot))
                 .collect(),
         )
     }
@@ -706,11 +784,11 @@ struct MemoryEntity {
     declared_max: Option<u64>,
 }
 
-/// Store-owned global variable at a stable heap address so `*mut RawVal`
+/// Store-owned global variable at a stable heap address so `*mut ValSlot`
 /// pointers shared across linked instances never dangle.
 #[repr(C)]
 struct GlobalEntity {
-    val: RawVal,
+    val: ValSlot,
     ty: GlobalType,
 }
 
@@ -786,6 +864,9 @@ pub(crate) struct RuntimeHelpers {
     pub i64_trunc_sat_f64_u: extern "C" fn(u64) -> u64,
     pub f32_convert_i64_u: extern "C" fn(u64) -> u32,
     pub f64_convert_i64_u: extern "C" fn(u64) -> u64,
+    pub simd_unary: unsafe extern "C" fn(u32, *const u8, *mut u8),
+    pub simd_binary: unsafe extern "C" fn(u32, *const u8, *const u8, *mut u8),
+    pub simd_shift: unsafe extern "C" fn(u32, *const u8, u32, *mut u8),
 }
 
 /// Process-global immutable runtime helper table shared by all instances.
@@ -832,6 +913,9 @@ pub(crate) static RUNTIME_HELPERS: RuntimeHelpers = RuntimeHelpers {
     i64_trunc_sat_f64_u: rt_i64_trunc_sat_f64_u,
     f32_convert_i64_u: rt_f32_convert_i64_u,
     f64_convert_i64_u: rt_f64_convert_i64_u,
+    simd_unary: rt_simd_unary,
+    simd_binary: rt_simd_binary,
+    simd_shift: rt_simd_shift,
 };
 
 /// Store-wide execution state shared by every [`VmCtx`] inside a [`Store`].
@@ -840,8 +924,8 @@ pub(crate) static RUNTIME_HELPERS: RuntimeHelpers = RuntimeHelpers {
 /// exact same fuel budget, call staging buffers, stack limit, and trap frame.
 #[repr(C)]
 pub(crate) struct StoreRuntime {
-    pub call_args: *mut RawVal,
-    pub call_rets: *mut RawVal,
+    pub call_args: *mut ValSlot,
+    pub call_rets: *mut ValSlot,
     pub fuel_remaining: u64,
     pub fuel_budget: u64,
     pub fuel_slice: u64,
@@ -867,7 +951,7 @@ pub(crate) struct VmCtx {
     pub store_rt: *mut StoreRuntime,
     pub helpers: *const RuntimeHelpers,
     pub memories: *const *mut MemoryView,
-    pub globals: *const *mut RawVal,
+    pub globals: *const *mut ValSlot,
     pub func_addrs: *const u32,
     pub import_targets: *const ResolvedFunc,
     pub mem0_base: *mut u8,
@@ -919,7 +1003,7 @@ struct TagEntity {
 
 struct ExnEntity {
     tag_addr: u32,
-    fields: Box<[RawVal]>,
+    fields: Box<[ValSlot]>,
 }
 
 /// Default hard cap on allocated exception instances per store to prevent unbounded OOM.
@@ -931,7 +1015,7 @@ struct InstanceState {
     _memory_ptrs: Box<[*mut MemoryView]>,
     table_ids: Box<[u32]>,
     global_ids: Box<[u32]>,
-    _global_ptrs: Box<[*mut RawVal]>,
+    _global_ptrs: Box<[*mut ValSlot]>,
     tag_ids: Box<[u32]>,
     func_addrs: Box<[u32]>,
     _import_targets: Box<[ResolvedFunc]>,
@@ -958,8 +1042,8 @@ pub struct Store {
     funcs: Vec<FuncEntity>,
     code_ranges: Vec<CodeRange>,
     mem_slabs: Vec<MemSlab>,
-    call_args: Vec<RawVal>,
-    call_rets: Vec<RawVal>,
+    call_args: Vec<ValSlot>,
+    call_rets: Vec<ValSlot>,
     store_rt: Box<StoreRuntime>,
     trap_frame: Box<TrapFrame>,
     last_host_error: Option<String>,
@@ -1015,8 +1099,8 @@ impl Store {
             funcs: Vec::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
-            call_args: vec![RawVal::ZERO; 6],
-            call_rets: vec![RawVal::ZERO; 4],
+            call_args: vec![ValSlot::ZERO; 6],
+            call_rets: vec![ValSlot::ZERO; 4],
             store_rt,
             trap_frame,
             last_host_error: None,
@@ -1137,7 +1221,7 @@ impl Store {
         validate_host_val(0, init, ty.val_type, self.funcs.len(), self.exns.len())?;
         let addr = self.globals.len() as u32;
         self.globals.push(Box::new(GlobalEntity {
-            val: init.to_raw(),
+            val: init.to_slot(),
             ty,
         }));
         Ok(GlobalHandle(addr))
@@ -1165,7 +1249,7 @@ impl Store {
         let mut raw_fields = Vec::with_capacity(fields.len());
         for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
             validate_host_val(i, val, expected, self.funcs.len(), self.exns.len())?;
-            raw_fields.push(val.to_raw());
+            raw_fields.push(val.to_slot());
         }
         let id = self.exns.len() as u32;
         self.exns.push(ExnEntity {
@@ -1188,7 +1272,7 @@ impl Store {
             tag.params
                 .iter()
                 .zip(e.fields.iter())
-                .map(|(&ty, &raw)| Val::from_raw(ty, raw))
+                .map(|(&ty, &slot)| Val::from_slot(ty, slot))
                 .collect(),
         )
     }
@@ -1608,7 +1692,7 @@ impl Store {
         }
 
         // Evaluate globals, allocate local tables, and prepare segments.
-        let mut init_global_vals: Vec<RawVal> = Vec::with_capacity(imported_globals.len() + 8);
+        let mut init_global_vals: Vec<ValSlot> = Vec::with_capacity(imported_globals.len() + 8);
         let mut global_ids: Vec<u32> = Vec::new();
         for &addr in &imported_globals {
             init_global_vals.push(self.globals[addr as usize].val);
@@ -1632,7 +1716,7 @@ impl Store {
                 let module = d.validated.module();
 
                 for g in &module.globals {
-                    let val = eval_const_expr(&g.init, &init_global_vals, &func_addrs);
+                    let val = eval_const_expr_slot(&g.init, &init_global_vals, &func_addrs);
                     init_global_vals.push(val);
                     let addr = self.globals.len() as u32;
                     self.globals.push(Box::new(GlobalEntity { val, ty: g.ty }));
@@ -1648,11 +1732,12 @@ impl Store {
 
                 for td in &module.tables {
                     let init_val = match &td.init {
-                        Some(expr) => eval_const_expr(
+                        Some(expr) => eval_const_expr_slot(
                             expr,
                             &init_global_vals[..imported_globals.len()],
                             &func_addrs,
-                        ),
+                        )
+                        .as_raw(),
                         None => RawVal::NULL_REF,
                     };
                     let len = td.ty.limits.min as usize;
@@ -1681,14 +1766,17 @@ impl Store {
                             .collect(),
                         ElemItems::Exprs(exprs) => exprs
                             .iter()
-                            .map(|e| eval_const_expr(e, &init_global_vals, &func_addrs))
+                            .map(|e| {
+                                eval_const_expr_slot(e, &init_global_vals, &func_addrs).as_raw()
+                            })
                             .collect(),
                     };
                     match &seg.mode {
                         ElemMode::Active { table_idx, offset } => {
                             let t_addr = table_ids[*table_idx as usize] as usize;
                             let raw_off =
-                                eval_const_expr(offset, &init_global_vals, &func_addrs).as_u64();
+                                eval_const_expr_slot(offset, &init_global_vals, &func_addrs)
+                                    .as_u64();
                             let off = if self.tables[t_addr].is_64 {
                                 raw_off
                             } else {
@@ -1709,7 +1797,8 @@ impl Store {
                         DataMode::Active { mem_idx, offset } => {
                             let m_addr = memory_ids[*mem_idx as usize] as usize;
                             let raw_off =
-                                eval_const_expr(offset, &init_global_vals, &func_addrs).as_u64();
+                                eval_const_expr_slot(offset, &init_global_vals, &func_addrs)
+                                    .as_u64();
                             let off = if self.memories[m_addr].is_64 {
                                 raw_off
                             } else {
@@ -1750,7 +1839,7 @@ impl Store {
 
                 for g in s.globals {
                     let val = if g.val_type == ValType::FuncRef {
-                        remap_funcref(g.init)
+                        ValSlot::from_raw(remap_funcref(g.init.as_raw()))
                     } else {
                         g.init
                     };
@@ -1839,15 +1928,15 @@ impl Store {
         }
 
         if self.call_args.len() < max_params {
-            self.call_args.resize(max_params, RawVal::ZERO);
+            self.call_args.resize(max_params, ValSlot::ZERO);
         }
         if self.call_rets.len() < max_results {
-            self.call_rets.resize(max_results, RawVal::ZERO);
+            self.call_rets.resize(max_results, ValSlot::ZERO);
         }
 
-        let mut global_ptrs: Vec<*mut RawVal> = Vec::with_capacity(global_ids.len());
+        let mut global_ptrs: Vec<*mut ValSlot> = Vec::with_capacity(global_ids.len());
         for &addr in &global_ids {
-            let val_ptr: *mut RawVal = &raw mut self.globals[addr as usize].val;
+            let val_ptr: *mut ValSlot = &raw mut self.globals[addr as usize].val;
             global_ptrs.push(val_ptr);
         }
 
@@ -1959,7 +2048,7 @@ impl Store {
     /// Reads the current value of `global`.
     pub fn get_global(&self, global: GlobalHandle) -> Option<Val> {
         let g = self.globals.get(global.0 as usize)?;
-        Some(Val::from_raw(g.ty.val_type, g.val))
+        Some(Val::from_slot(g.ty.val_type, g.val))
     }
 
     /// Writes a new value to a mutable `global`.
@@ -1977,7 +2066,7 @@ impl Store {
             });
         }
         validate_host_val(0, val, g.ty.val_type, total_funcs, total_exns)?;
-        g.val = val.to_raw();
+        g.val = val.to_slot();
         Ok(())
     }
 
@@ -2196,10 +2285,10 @@ impl Store {
             self.owned_stack = Some(stack);
         }
         if self.call_args.len() < args.len().max(6) {
-            self.call_args.resize(args.len().max(6), RawVal::ZERO);
+            self.call_args.resize(args.len().max(6), ValSlot::ZERO);
         }
         if self.call_rets.len() < results.len().max(4) {
-            self.call_rets.resize(results.len().max(4), RawVal::ZERO);
+            self.call_rets.resize(results.len().max(4), ValSlot::ZERO);
         }
         self.last_host_error = None;
         self.pending_trap = None;
@@ -2207,7 +2296,7 @@ impl Store {
         self.trap_frame.has_trapped_fuel = 0;
         self.trap_frame.trapped_fuel = 0;
         for (i, v) in args.iter().enumerate() {
-            self.call_args[i] = v.to_raw();
+            self.call_args[i] = v.to_slot();
         }
         let initial_fuel = self.store_rt.fuel_remaining;
 
@@ -2270,12 +2359,12 @@ impl Store {
         }
 
         let result_tys = &self.funcs[func_addr as usize].ty.results;
-        for ((slot, &ty), &raw) in results
+        for ((slot, &ty), &raw_slot) in results
             .iter_mut()
             .zip(result_tys.iter())
             .zip(self.call_rets.iter())
         {
-            *slot = Val::from_raw(ty, raw);
+            *slot = Val::from_slot(ty, raw_slot);
         }
         Ok(())
     }
@@ -2560,53 +2649,58 @@ fn validate_host_val(
     }
 }
 
-/// Evaluates a validated constant initializer expression into a raw 64-bit slot.
-pub(crate) fn eval_const_expr(instrs: &[Instr], globals: &[RawVal], func_addrs: &[u32]) -> RawVal {
-    let mut stack: Vec<u64> = Vec::new();
+/// Evaluates a validated constant initializer expression into a 16-byte [`ValSlot`].
+pub(crate) fn eval_const_expr_slot(
+    instrs: &[Instr],
+    globals: &[ValSlot],
+    func_addrs: &[u32],
+) -> ValSlot {
+    let mut stack: Vec<ValSlot> = Vec::new();
     for instr in instrs {
         match *instr {
-            Instr::I32Const(v) => stack.push(u64::from(v as u32)),
-            Instr::I64Const(v) => stack.push(v as u64),
-            Instr::F32Const(v) => stack.push(u64::from(v.to_bits())),
-            Instr::F64Const(v) => stack.push(v.to_bits()),
-            Instr::RefNull(_) => stack.push(RawVal::NULL_REF.as_u64()),
-            Instr::RefFunc(idx) => stack.push(u64::from(func_addrs[idx as usize])),
-            Instr::GlobalGet(idx) => stack.push(globals[idx as usize].as_u64()),
+            Instr::I32Const(v) => stack.push(ValSlot::new(u64::from(v as u32), 0)),
+            Instr::I64Const(v) => stack.push(ValSlot::new(v as u64, 0)),
+            Instr::F32Const(v) => stack.push(ValSlot::new(u64::from(v.to_bits()), 0)),
+            Instr::F64Const(v) => stack.push(ValSlot::new(v.to_bits(), 0)),
+            Instr::Simd(SimdInstr::V128Const(v)) => stack.push(ValSlot::from_u128(v)),
+            Instr::RefNull(_) => stack.push(ValSlot::from_raw(RawVal::NULL_REF)),
+            Instr::RefFunc(idx) => stack.push(ValSlot::new(u64::from(func_addrs[idx as usize]), 0)),
+            Instr::GlobalGet(idx) => stack.push(globals[idx as usize]),
             Instr::I32Add => {
-                let b = stack.pop().unwrap() as u32;
-                let a = stack.pop().unwrap() as u32;
-                stack.push(u64::from(a.wrapping_add(b)));
+                let b = stack.pop().unwrap().lo as u32;
+                let a = stack.pop().unwrap().lo as u32;
+                stack.push(ValSlot::new(u64::from(a.wrapping_add(b)), 0));
             }
             Instr::I32Sub => {
-                let b = stack.pop().unwrap() as u32;
-                let a = stack.pop().unwrap() as u32;
-                stack.push(u64::from(a.wrapping_sub(b)));
+                let b = stack.pop().unwrap().lo as u32;
+                let a = stack.pop().unwrap().lo as u32;
+                stack.push(ValSlot::new(u64::from(a.wrapping_sub(b)), 0));
             }
             Instr::I32Mul => {
-                let b = stack.pop().unwrap() as u32;
-                let a = stack.pop().unwrap() as u32;
-                stack.push(u64::from(a.wrapping_mul(b)));
+                let b = stack.pop().unwrap().lo as u32;
+                let a = stack.pop().unwrap().lo as u32;
+                stack.push(ValSlot::new(u64::from(a.wrapping_mul(b)), 0));
             }
             Instr::I64Add => {
-                let b = stack.pop().unwrap();
-                let a = stack.pop().unwrap();
-                stack.push(a.wrapping_add(b));
+                let b = stack.pop().unwrap().lo;
+                let a = stack.pop().unwrap().lo;
+                stack.push(ValSlot::new(a.wrapping_add(b), 0));
             }
             Instr::I64Sub => {
-                let b = stack.pop().unwrap();
-                let a = stack.pop().unwrap();
-                stack.push(a.wrapping_sub(b));
+                let b = stack.pop().unwrap().lo;
+                let a = stack.pop().unwrap().lo;
+                stack.push(ValSlot::new(a.wrapping_sub(b), 0));
             }
             Instr::I64Mul => {
-                let b = stack.pop().unwrap();
-                let a = stack.pop().unwrap();
-                stack.push(a.wrapping_mul(b));
+                let b = stack.pop().unwrap().lo;
+                let a = stack.pop().unwrap().lo;
+                stack.push(ValSlot::new(a.wrapping_mul(b), 0));
             }
             Instr::End => break,
             _ => unreachable!("validated const expr"),
         }
     }
-    RawVal(stack.pop().unwrap_or(0))
+    stack.pop().unwrap_or(ValSlot::ZERO)
 }
 
 // ---------------------------------------------------------------------------
@@ -2754,13 +2848,13 @@ pub(crate) unsafe extern "C" fn rt_call_host(
             let mut heap_args: Vec<Val> = Vec::new();
             let args: &[Val] = if num_params <= stack_args.len() {
                 for (i, &ty) in entry.ty.params.iter().enumerate() {
-                    stack_args[i] = Val::from_raw(ty, *call_args_ptr.add(i));
+                    stack_args[i] = Val::from_slot(ty, *call_args_ptr.add(i));
                 }
                 &stack_args[..num_params]
             } else {
                 heap_args.reserve_exact(num_params);
                 for (i, &ty) in entry.ty.params.iter().enumerate() {
-                    heap_args.push(Val::from_raw(ty, *call_args_ptr.add(i)));
+                    heap_args.push(Val::from_slot(ty, *call_args_ptr.add(i)));
                 }
                 &heap_args
             };
@@ -2816,10 +2910,10 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                         }
                     }
                     for (i, &v) in rets.iter().enumerate() {
-                        *call_rets_ptr.add(i) = v.to_raw();
+                        *call_rets_ptr.add(i) = v.to_slot();
                     }
                     Ok(HostCallOutcome::Return(
-                        rets.first().map_or(0, |v| v.to_raw().as_u64()),
+                        rets.first().map_or(0, |v| v.to_slot().lo),
                     ))
                 }
                 Ok(Err(err)) => match err.thrown_exception() {
@@ -2951,13 +3045,21 @@ unsafe fn unwind_exception(
                 inst.compiled
                     .find_catch(rel_pc, &inst.tag_ids, exn_tag_addr)
             {
+                let stride = i64::from(clause.slot_stride);
                 let mut slot_off = clause.dst_base_off as i64;
                 if clause.kind.pushes_payload() {
                     for i in 0..payload_len {
-                        let val = store.exns[exn_idx].fields[i];
-                        let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
-                        unsafe { *dst = val };
-                        slot_off -= 8;
+                        let slot = store.exns[exn_idx].fields[i];
+                        let dst = (cur_rbp as i64 + slot_off) as *mut u64;
+                        if stride == 16 {
+                            unsafe {
+                                *dst = slot.lo;
+                                *dst.add(1) = slot.hi;
+                            }
+                        } else {
+                            unsafe { *dst = slot.lo };
+                        }
+                        slot_off -= stride;
                     }
                 }
                 if clause.kind.pushes_exnref() {
@@ -5679,6 +5781,133 @@ mod tests {
         assert_eq!(
             store.call(inst, "catch_to_loop", &[Val::I32(10)]),
             Ok(vec![Val::I32(10)])
+        );
+    }
+
+    #[test]
+    fn v128_simd_with_host_imports_exceptions_globals_and_memory64() {
+        let mut store = Store::new(InstanceConfig::default());
+        let v128_tag = store.new_tag(vec![ValType::V128]);
+        let v128_glob = store
+            .new_global(
+                GlobalType {
+                    val_type: ValType::V128,
+                    mutable: true,
+                },
+                Val::V128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128),
+            )
+            .unwrap();
+        let host_xor = store.new_func(
+            vec![ValType::V128, ValType::V128],
+            vec![ValType::V128],
+            |_caller, args, rets| {
+                let a = args[0].as_v128().unwrap();
+                let b = args[1].as_v128().unwrap();
+                rets[0] = Val::V128(a ^ b);
+                Ok(())
+            },
+        );
+
+        let mut m = Module::default();
+        // Type 0: (v128) -> ()
+        // Type 1: (v128, v128) -> (v128)
+        // Type 2: (v128) -> (v128)
+        m.types.extend([
+            FuncType {
+                params: vec![ValType::V128],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![ValType::V128, ValType::V128],
+                results: vec![ValType::V128],
+            },
+            FuncType {
+                params: vec![ValType::V128],
+                results: vec![ValType::V128],
+            },
+        ]);
+        m.imports.extend([
+            Import {
+                module: "env".into(),
+                name: "tag".into(),
+                desc: ImportDesc::Tag(crate::binary::TagType { type_idx: 0 }),
+            },
+            Import {
+                module: "env".into(),
+                name: "g".into(),
+                desc: ImportDesc::Global(GlobalType {
+                    val_type: ValType::V128,
+                    mutable: true,
+                }),
+            },
+            Import {
+                module: "env".into(),
+                name: "host_xor".into(),
+                desc: ImportDesc::Func(1),
+            },
+        ]);
+        m.memories.push(MemType {
+            limits: Limits::new64(1, Some(2)),
+        });
+        // Func 1: roundtrip(x: v128) -> v128
+        //   - throws `x ^ global` via `tag` and catches it back via `try_table`
+        //   - stores into Memory64 at offset 32, loads back, calls `host_xor` with `global`
+        m.functions.push(2);
+        m.exports.push(Export {
+            name: "roundtrip".into(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        m.codes.push(FuncBody {
+            locals: vec![ValType::V128],
+            body: vec![
+                Instr::Block(BlockType::Val(ValType::V128)),
+                Instr::TryTable {
+                    block_type: BlockType::Empty,
+                    catches: vec![crate::binary::CatchClause::Catch {
+                        tag_idx: 0,
+                        label_idx: 0,
+                    }],
+                },
+                Instr::LocalGet(0),
+                Instr::GlobalGet(0),
+                Instr::Simd(SimdInstr::V128Xor),
+                Instr::Throw(0),
+                Instr::End,
+                Instr::Unreachable,
+                Instr::End,
+                Instr::LocalSet(1),
+                // Store caught v128 to Memory64 offset 32 and load it back.
+                Instr::I64Const(32),
+                Instr::LocalGet(1),
+                Instr::Simd(SimdInstr::V128Store(MemArg {
+                    align: 4,
+                    offset: 0,
+                    mem_idx: 0,
+                })),
+                Instr::I64Const(32),
+                Instr::Simd(SimdInstr::V128Load(MemArg {
+                    align: 4,
+                    offset: 0,
+                    mem_idx: 0,
+                })),
+                // Call host_xor with global to undo the xor and recover original `x`!
+                Instr::GlobalGet(0),
+                Instr::Call(0),
+                Instr::End,
+            ],
+        });
+
+        let mut imports = Imports::new();
+        imports.add_tag("env", "tag", v128_tag);
+        imports.add_global("env", "g", v128_glob);
+        imports.add_func_handle("env", "host_xor", host_xor);
+
+        let inst = store.instantiate(compile(m), &imports).unwrap();
+        let input = 0xdead_beef_cafe_babe_0123_4567_89ab_cdefu128;
+        assert_eq!(
+            store.call(inst, "roundtrip", &[Val::V128(input)]),
+            Ok(vec![Val::V128(input)])
         );
     }
 }
