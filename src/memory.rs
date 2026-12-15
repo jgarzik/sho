@@ -6,8 +6,9 @@
 //! - [`CodeArena`] allocates anonymous `RW` pages, copies assembled x86-64-v3
 //!   bytes, and transitions protections to `RX` before execution.
 //! - [`LinearMemory`] reserves an 8 GiB + 64 KiB `PROT_NONE` virtual slab
-//!   (`MAP_NORESERVE`) and enables active 64 KiB WebAssembly pages in place
-//!   with `mprotect(PROT_READ | PROT_WRITE)`.
+//!   (`MAP_NORESERVE`) for 32-bit memories, or a bounded `PROT_NONE` slab plus
+//!   64 KiB guard tail for 64-bit memories, and enables active 64 KiB
+//!   WebAssembly pages in place with `mprotect(PROT_READ | PROT_WRITE)`.
 
 use std::fmt;
 use std::ptr::{self, NonNull};
@@ -16,7 +17,7 @@ use crate::binary::{MAX_MEM32_PAGES, PAGE_SIZE};
 
 /// Virtual reservation for each 32-bit linear memory: 8 GiB + 64 KiB guard.
 ///
-/// Maximum effective offset is `u32::MAX + u32::MAX + 8 < 0x2_0001_0000`.
+/// Maximum effective offset is `u32::MAX + u32::MAX + 16 < 0x2_0001_0000`.
 pub const GUARD_SLAB_BYTES: usize = (8usize << 30) + (PAGE_SIZE as usize);
 
 /// Validated byte offset into a published [`CodeArena`].

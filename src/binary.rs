@@ -2,8 +2,8 @@
 //!
 //! Parses standard binary modules without external WebAssembly crates.
 //! Enforces section ordering, exact section lengths, LEB128 bit-width rules,
-//! and allocation caps. Unimplemented Core 3.0 proposals (SIMD, WasmGC,
-//! exception handling, memory64, threads) fail explicitly with
+//! and allocation caps. Unimplemented proposals (WasmGC / typed function
+//! references, threads) fail explicitly with
 //! [`DecodeError::UnsupportedFeature`].
 
 use std::fmt;

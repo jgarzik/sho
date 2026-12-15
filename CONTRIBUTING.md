@@ -7,7 +7,7 @@ abstractions.
 ## Prerequisites
 
 - Linux 6.1 or newer (for `io_uring` `SINGLE_ISSUER`, `DEFER_TASKRUN`,
-  `TASKRUN_FLAG`, and `IORING_OP_MSG_RING`) on an `x86-64-v3` CPU (AVX2,
+  `TASKRUN_FLAG`, and `IORING_OP_MSG_RING`) on an `x86-64-v3` CPU (AVX2, FMA,
   BMI1, BMI2, LZCNT, TZCNT, POPCNT).
 - Rust 1.96 or newer with the `wasm32-unknown-unknown` target installed:
 
@@ -38,7 +38,8 @@ nice cargo build --workspace --release --locked
 - Compile-fail encapsulation doctests.
 - Exhaustive instruction tests (`tests/wasm_ops.rs`).
 - Official WebAssembly Core 3.0 `.wast` specification tests
-  (`tests/wasm_spec.rs`).
+  (`tests/wasm_spec.rs`, fetched and SHA-256-verified on first run into
+  `~/.cache/sho/wasm-spec/`; set `SHO_OFFLINE=1` to require a warm cache).
 - End-to-end integration and SMP `io_uring`/`CompletionRing` stress tests
   (`tests/integration.rs`), plus `sho` binary CLI tests
   (`sho-cli/tests/cli.rs`).

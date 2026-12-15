@@ -1,10 +1,11 @@
 //! `sho`: x86-64-v3 WebAssembly microkernel and sandboxed browser substrate.
 //!
 //! This crate exposes a curated WasmKit embedding facade at the crate root
-//! ([`Engine`], [`Module`], [`Imports`], [`Instance`], [`Kernel`],
-//! [`DomainSpec`], [`CapTable`], [`ChannelEndpoint`], [`Val`], [`Trap`]) plus
-//! build-time AOT compilation in [`aot`]. Low-level codegen, fiber, guard-page
-//! memory, and signal-trap machinery remain crate-private.
+//! ([`Engine`], [`Module`], [`Store`], [`Imports`], [`Instance`], [`Kernel`],
+//! [`DomainSpec`], [`CapTable`], [`ChannelEndpoint`], [`TagHandle`],
+//! [`ExnRef`], [`Val`], [`Trap`]) plus build-time AOT compilation in [`aot`].
+//! Low-level codegen, fiber, guard-page memory, and signal-trap machinery
+//! remain crate-private.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 

@@ -10,8 +10,8 @@ WebAssembly components under `wasm/`.
 ```text
                 sho-cli / downstream Rust embedders
                                  |
-          Curated WasmKit facade (Engine, Module, Kernel,
-                    CompletionRing, sho::aot)
+          Curated WasmKit facade (Engine, Module, Store,
+                  Kernel, CompletionRing, sho::aot)
                                  |
    +-------------------------------------------------------------+
    | OS process boundary (macro isolation)                       |
@@ -28,7 +28,7 @@ WebAssembly components under `wasm/`.
    |  | sho kernel (pure-Rust x86-64-v3 Linux 6.1+)           |  |
    |  |   Core 3.0 decoder & validator -> 100% PIC x86-64-v3  |  |
    |  |   Dynamic W^X JIT | Static ELF `.text`/`.rodata` AOT  |  |
-   |  |   8 GiB guard-page memory | signal traps              |  |
+   |  |   8 GiB / Memory64 guard slabs | EH unwind | traps    |  |
    |  |   Per-core SMP workers | fibers | Linux `io_uring`    |  |
    |  +-------------------------------------------------------+  |
    +-------------------------------------------------------------+
@@ -71,11 +71,26 @@ baseline emitter with no interpreter:
 - **Pinned registers.** Compiled WASM functions reserve three SysV
   callee-saved registers across calls: `rbx` (`VmCtx` pointer), `r12` (linear
   memory 0 base), and `r13` (remaining slice fuel).
-- **Fixed-frame stack layout.** Each validated function precomputes its
-  maximum operand stack depth and allocates one 16-byte-aligned stack frame in
-  its prologue (`rbp`-relative locals and operand slots). `rsp` stays constant
-  across the body, preserving SysV alignment and enabling O(1)-stack tail
-  calls (`return_call`, `return_call_indirect`).
+- **Fixed-frame stack layout and v128 SIMD.** Each validated function
+  precomputes its maximum operand stack depth and allocates one
+  16-byte-aligned stack frame in its prologue (`rbp`-relative locals and
+  operand slots). `rsp` stays constant across the body, preserving SysV
+  alignment and enabling O(1)-stack tail calls (`return_call`,
+  `return_call_indirect`). Scalar functions keep compact 8-byte slots, while
+  functions using `v128` allocate 16-byte-aligned slots; `call_args`,
+  `call_rets`, globals, and exception payloads use 16-byte-aligned `ValSlot`
+  storage. Fixed-Width and Relaxed SIMD instructions lower inline to
+  SSE4.2/AVX2/FMA3 machine code, with pure-Rust helpers for edge-case NaN,
+  saturating truncation, byte-shift, and popcount semantics.
+- **Zero-cost exception handling and `Store` linking.** `Store` owns shared
+  memories, tables (including Core 3.0 table initializer expressions),
+  globals, host/guest functions, and exception tags (`TagHandle`, `ExnRef`),
+  linking multiple instances with O(1) cross-instance calls and tail calls.
+  `try_table` emits zero code on the normal path; catch clauses live in
+  immutable innermost-first PC-indexed tables. `throw` and `throw_ref` unwind
+  JIT frames along the saved `rbp` chain, stopping cleanly at `enter_jit` so
+  WASM-to-host-to-WASM exceptions propagate through Rust without skipping
+  `Drop` glue.
 - **Unified `Module` backing (dynamic JIT + static AOT).** `Module`
   (`Arc<Module>`) wraps either a runtime-compiled W^X `CodeArena::Mmap`
   (`Engine::compile`) or a zero-cold-start `CodeArena::Static` emitted by
@@ -90,16 +105,23 @@ baseline emitter with no interpreter:
   write results into pre-sized `&mut [Val]` slices via `HostCaller`, and
   direct embedders can use `Instance::call_into` / `call_func_idx_into`.
 
-## Guard-page linear memory and traps
+## Guard-page linear memory, Memory64, and traps
 
 Each 32-bit linear memory reserves an 8 GiB + 64 KiB `PROT_NONE` slab via
 `mmap(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)`. Only active 64 KiB pages
-are enabled with `mprotect(PROT_READ | PROT_WRITE)`.
+are enabled with `mprotect(PROT_READ | PROT_WRITE)`. Because any `u32` guest
+index plus `u32` `memarg` offset stays below 8 GiB, memory 0 loads and stores
+compile to a zero-extended offset add and indexed access off `r12` with no
+bounds-check branch. `memory.grow` commits pages in place via `mprotect`,
+keeping the base pointer stable.
 
-Because any `u32` guest index plus `u32` `memarg` offset stays below 8 GiB,
-memory 0 loads and stores compile to a zero-extended offset add and indexed
-access off `r12` with no bounds-check branch. `memory.grow` commits pages in
-place via `mprotect`, keeping the base pointer stable.
+Each 64-bit linear memory (`memory64`) reserves a bounded `PROT_NONE` slab
+sized to its configured maximum plus a 64 KiB guard tail. Loads and stores
+check `u64` effective addresses and clamp out-of-range offsets branchlessly
+with `cmov` into the `PROT_NONE` guard tail (preventing Spectre v1
+speculative out-of-bounds reads) while still trapping cleanly via `SIGSEGV`.
+Table64 enforces 64-bit bounds across table operations and mixed 32/64
+`memory.copy` / `table.copy`.
 
 Out-of-bounds accesses and stack-guard hits raise `SIGSEGV`, handled by a
 process-wide `sigaction` handler inspecting `rip`, `si_addr`, and the

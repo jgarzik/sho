@@ -1,12 +1,13 @@
 //! Official WebAssembly Core 3.0 specification `.wast` compliance test suite.
 //!
 //! Executes the upstream WebAssembly Core 3.0 `.wast` corpus (`WebAssembly/spec`
-//! `main`: `test/core`, `test/core/bulk-memory`, `test/core/multi-memory`)
-//! directly on `sho`'s decoder, validator, x86-64-v3 JIT, and runtime.
+//! `test/core`, including `bulk-memory`, `multi-memory`, `memory64`,
+//! `exceptions`, `simd`, and `relaxed-simd`) directly on `sho`'s decoder,
+//! validator, x86-64-v3 JIT, and runtime.
 //!
-//! Explicitly deferred Core 3.0 proposals (WasmGC / typed references, v128 SIMD,
-//! Memory64, Exception Handling) fail fast with `DecodeError::UnsupportedFeature`
-//! and are counted separately as skipped until implemented.
+//! Explicitly deferred Core 3.0 proposals (WasmGC / typed function references)
+//! fail fast with `DecodeError::UnsupportedFeature` and are counted separately
+//! as skipped until implemented.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,7 +26,7 @@ use wast::parser::{self, ParseBuffer};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet};
 
 /// Files that exclusively test deferred Core 3.0 proposals (WasmGC / typed
-/// function references / exception handling) or pure WAT text-lexer grammar rules.
+/// function references) or pure WAT text-lexer grammar rules.
 const SKIP_WHOLE_FILES: &[&str] = &[
     // Deferred Core 3.0 WasmGC / typed-function-reference proposal files.
     "br_on_non_null.wast",

@@ -26,20 +26,16 @@ Grow the sandboxed JavaScript guest (`wasm/js`) into a spec-compliant
 
 ## 2. Complete WebAssembly Core 3.0 execution
 
-Extend the x86-64-v3 emitter across the remaining Core 3.0 proposals and
-enable their official `.wast` suites in `tests/wasm_spec.rs`:
+Extend the x86-64-v3 emitter across the remaining Core 3.0 proposal and
+continuous fuzzing:
 
-- **Exception handling.** Unwind frames and catch-table dispatch for `tag`
-  sections, `try_table`, `throw`, and `throw_ref`.
-- **Memory64.** Software bounds checks (or guarded fast paths) for 64-bit
-  linear memories (`i64` limits and offsets).
-- **v128 SIMD (`0xFD`).** Lower 128-bit vector operations directly to
-  x86-64-v3 SSE4.2/AVX2 instructions, including relaxed SIMD where enabled.
-- **WasmGC (`0xFB`).** Recursive type groups, subtyping,
-  `struct`/`array`/`i31ref` operations, `ref.test`/`ref.cast`, and a
-  per-domain tracing GC with precise stack maps.
-- **Cross-module linking and fuzzing.** Support imported memories, tables,
-  and globals where granted, plus continuous differential fuzzing.
+- **WasmGC (`0xFB`) and typed function references.** Recursive type groups,
+  subtyping, `struct`/`array`/`i31ref` operations, `ref.test`/`ref.cast`,
+  typed `call_ref`/`return_call_ref`, non-nullable locals, and a per-domain
+  tracing GC with precise stack maps (enabling the remaining `gc/` `.wast`
+  suites in `tests/wasm_spec.rs`).
+- **Differential fuzzing.** Continuous fuzzing of decoder, validator, JIT,
+  and runtime against reference semantics.
 
 ## 3. Two-tier OS-process isolation and hardening
 
