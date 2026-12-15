@@ -3,6 +3,9 @@
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 compile_error!("sho targets x86-64-v3 Linux hosts only");
 
+pub mod binary;
+pub mod validate;
+
 /// Returns the crate version string.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

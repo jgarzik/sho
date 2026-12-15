@@ -1,0 +1,1509 @@
+//! WebAssembly module validator.
+//!
+//! Enforces static type safety, index bounds, alignment limits, mutability,
+//! stack-polymorphic unreachable control flow, and multi-value block rules
+//! before any machine code is emitted. Produces [`ValidatedModule`] metadata
+//! including each function's maximum operand stack depth for fixed-frame JIT
+//! compilation.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use crate::binary::{
+    BlockType, DataMode, ElemItems, ElemMode, ExportKind, FuncType, GlobalType, ImportDesc, Instr,
+    Limits, MAX_MEM32_PAGES, MemArg, MemType, Module, RefType, TableType, ValType,
+};
+
+/// Errors returned while validating a decoded WebAssembly [`Module`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidateError {
+    TypeIndexOutOfBounds(u32),
+    FuncIndexOutOfBounds(u32),
+    TableIndexOutOfBounds(u32),
+    MemoryIndexOutOfBounds(u32),
+    GlobalIndexOutOfBounds(u32),
+    LocalIndexOutOfBounds(u32),
+    ElemIndexOutOfBounds(u32),
+    DataIndexOutOfBounds(u32),
+    LabelIndexOutOfBounds(u32),
+    InvalidLimits { min: u32, max: u32 },
+    MemorySizeExceedsLimit(u32),
+    DuplicateExport(String),
+    InvalidStartSignature,
+    DataCountMismatch { declared: u32, actual: usize },
+    DataCountRequired,
+    ImmutableGlobalSet(u32),
+    InvalidConstExpr(&'static str),
+    AlignmentTooLarge { align: u32, natural: u32 },
+    TypeMismatch { expected: String, found: String },
+    StackUnderflow,
+    UnexpectedElse,
+    IfWithoutElseTypeMismatch,
+    TableTypeMismatch { expected: RefType, found: RefType },
+    InvalidSelectType,
+    UndeclaredFuncRef(u32),
+    InvalidMemOffset,
+}
+
+impl fmt::Display for ValidateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TypeIndexOutOfBounds(i) => write!(f, "type index {i} out of bounds"),
+            Self::FuncIndexOutOfBounds(i) => write!(f, "function index {i} out of bounds"),
+            Self::TableIndexOutOfBounds(i) => write!(f, "table index {i} out of bounds"),
+            Self::MemoryIndexOutOfBounds(i) => write!(f, "memory index {i} out of bounds"),
+            Self::GlobalIndexOutOfBounds(i) => write!(f, "global index {i} out of bounds"),
+            Self::LocalIndexOutOfBounds(i) => write!(f, "local index {i} out of bounds"),
+            Self::ElemIndexOutOfBounds(i) => write!(f, "element segment index {i} out of bounds"),
+            Self::DataIndexOutOfBounds(i) => write!(f, "data segment index {i} out of bounds"),
+            Self::LabelIndexOutOfBounds(i) => write!(f, "branch label depth {i} out of bounds"),
+            Self::InvalidLimits { min, max } => write!(f, "limits min ({min}) > max ({max})"),
+            Self::MemorySizeExceedsLimit(p) => {
+                write!(
+                    f,
+                    "memory size {p} pages exceeds 32-bit limit ({MAX_MEM32_PAGES})"
+                )
+            }
+            Self::DuplicateExport(name) => write!(f, "duplicate export name `{name}`"),
+            Self::InvalidStartSignature => write!(f, "start function must have type [] -> []"),
+            Self::DataCountMismatch { declared, actual } => {
+                write!(
+                    f,
+                    "data count section ({declared}) != data segments ({actual})"
+                )
+            }
+            Self::DataCountRequired => {
+                write!(f, "data count section required for memory.init / data.drop")
+            }
+            Self::ImmutableGlobalSet(i) => write!(f, "cannot mutate immutable global {i}"),
+            Self::InvalidConstExpr(msg) => write!(f, "invalid constant expression: {msg}"),
+            Self::AlignmentTooLarge { align, natural } => write!(
+                f,
+                "alignment 2^{align} exceeds natural alignment 2^{natural}"
+            ),
+            Self::TypeMismatch { expected, found } => {
+                write!(f, "type mismatch: expected {expected}, found {found}")
+            }
+            Self::StackUnderflow => write!(f, "operand stack underflow"),
+            Self::UnexpectedElse => write!(f, "unexpected else without matching if"),
+            Self::IfWithoutElseTypeMismatch => {
+                write!(
+                    f,
+                    "if without else must have identical param and result types"
+                )
+            }
+            Self::TableTypeMismatch { expected, found } => {
+                write!(
+                    f,
+                    "table element type mismatch: expected {expected:?}, found {found:?}"
+                )
+            }
+            Self::InvalidSelectType => write!(f, "untyped select only permits numeric value types"),
+            Self::UndeclaredFuncRef(i) => {
+                write!(f, "ref.func {i} references an undeclared function")
+            }
+            Self::InvalidMemOffset => write!(f, "memory32 offset exceeds u32::MAX"),
+        }
+    }
+}
+
+impl std::error::Error for ValidateError {}
+
+/// Precomputed stack frame metadata for a validated local function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuncLayout {
+    pub num_params: usize,
+    pub num_locals: usize,
+    pub max_stack: usize,
+}
+
+/// Complete type index spaces and validated layouts for a module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValidatedModule {
+    pub module: Module,
+    /// Function type index for every function (imported followed by local).
+    pub func_types: Vec<u32>,
+    /// Number of imported functions.
+    pub num_imported_funcs: usize,
+    /// Table types (imported followed by local).
+    pub tables: Vec<TableType>,
+    /// Number of imported tables.
+    pub num_imported_tables: usize,
+    /// Memory types (imported followed by local).
+    pub memories: Vec<MemType>,
+    /// Number of imported memories.
+    pub num_imported_memories: usize,
+    /// Global types (imported followed by local).
+    pub globals: Vec<GlobalType>,
+    /// Number of imported globals.
+    pub num_imported_globals: usize,
+    /// Validated stack layouts for each local function (aligned with `module.codes`).
+    pub func_layouts: Vec<FuncLayout>,
+}
+
+impl ValidatedModule {
+    /// Returns the [`FuncType`] of any function (imported or local).
+    pub fn func_type(&self, func_idx: u32) -> &FuncType {
+        let ty_idx = self.func_types[func_idx as usize] as usize;
+        &self.module.types[ty_idx]
+    }
+}
+
+/// Validates a decoded [`Module`] and computes per-function frame metadata.
+pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
+    let mut func_types = Vec::new();
+    let mut tables = Vec::new();
+    let mut memories = Vec::new();
+    let mut globals = Vec::new();
+
+    for imp in &module.imports {
+        match imp.desc {
+            ImportDesc::Func(ty_idx) => {
+                check_type_idx(&module, ty_idx)?;
+                func_types.push(ty_idx);
+            }
+            ImportDesc::Table(tt) => {
+                check_limits(tt.limits)?;
+                tables.push(tt);
+            }
+            ImportDesc::Memory(mt) => {
+                check_mem_limits(mt.limits)?;
+                memories.push(mt);
+            }
+            ImportDesc::Global(gt) => {
+                globals.push(gt);
+            }
+        }
+    }
+
+    let num_imported_funcs = func_types.len();
+    let num_imported_tables = tables.len();
+    let num_imported_memories = memories.len();
+    let num_imported_globals = globals.len();
+
+    for &ty_idx in &module.functions {
+        check_type_idx(&module, ty_idx)?;
+        func_types.push(ty_idx);
+    }
+    for &tt in &module.tables {
+        check_limits(tt.limits)?;
+        tables.push(tt);
+    }
+    for &mt in &module.memories {
+        check_mem_limits(mt.limits)?;
+        memories.push(mt);
+    }
+
+    // Collect functions declared in globals, elements, and exports for `ref.func` checks.
+    let mut declared_funcs = HashSet::new();
+    for exp in &module.exports {
+        if exp.kind == ExportKind::Func {
+            declared_funcs.insert(exp.index);
+        }
+    }
+    for elem in &module.elements {
+        match &elem.items {
+            ElemItems::FuncIndices(idxs) => {
+                for &idx in idxs {
+                    declared_funcs.insert(idx);
+                }
+            }
+            ElemItems::Exprs(exprs) => {
+                for expr in exprs {
+                    for instr in expr {
+                        if let Instr::RefFunc(idx) = *instr {
+                            declared_funcs.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for g in &module.globals {
+        for instr in &g.init {
+            if let Instr::RefFunc(idx) = *instr {
+                declared_funcs.insert(idx);
+            }
+        }
+    }
+
+    // Validate local global initializers against globals declared so far.
+    for g in &module.globals {
+        validate_const_expr(&g.init, g.ty.val_type, &globals, func_types.len())?;
+        globals.push(g.ty);
+    }
+
+    // Validate exports and uniqueness.
+    let mut export_names = HashSet::with_capacity(module.exports.len());
+    for exp in &module.exports {
+        if !export_names.insert(exp.name.as_str()) {
+            return Err(ValidateError::DuplicateExport(exp.name.clone()));
+        }
+        match exp.kind {
+            ExportKind::Func => check_func_idx(func_types.len(), exp.index)?,
+            ExportKind::Table => check_table_idx(tables.len(), exp.index)?,
+            ExportKind::Memory => check_mem_idx(memories.len(), exp.index)?,
+            ExportKind::Global => check_global_idx(globals.len(), exp.index)?,
+        }
+    }
+
+    // Validate start function.
+    if let Some(start_idx) = module.start {
+        check_func_idx(func_types.len(), start_idx)?;
+        let sig = &module.types[func_types[start_idx as usize] as usize];
+        if !sig.params.is_empty() || !sig.results.is_empty() {
+            return Err(ValidateError::InvalidStartSignature);
+        }
+    }
+
+    // Validate element segments.
+    for elem in &module.elements {
+        if let ElemMode::Active { table_idx, offset } = &elem.mode {
+            check_table_idx(tables.len(), *table_idx)?;
+            let expected_ty = tables[*table_idx as usize].elem_type;
+            if elem.elem_type != expected_ty {
+                return Err(ValidateError::TableTypeMismatch {
+                    expected: expected_ty,
+                    found: elem.elem_type,
+                });
+            }
+            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
+        }
+        match &elem.items {
+            ElemItems::FuncIndices(idxs) => {
+                for &idx in idxs {
+                    check_func_idx(func_types.len(), idx)?;
+                }
+            }
+            ElemItems::Exprs(exprs) => {
+                let target_ty = ValType::from_ref_type(elem.elem_type);
+                for expr in exprs {
+                    validate_const_expr(expr, target_ty, &globals, func_types.len())?;
+                }
+            }
+        }
+    }
+
+    // Validate data count and data segments.
+    if let Some(declared) = module.data_count
+        && declared as usize != module.data.len()
+    {
+        return Err(ValidateError::DataCountMismatch {
+            declared,
+            actual: module.data.len(),
+        });
+    }
+    for seg in &module.data {
+        if let DataMode::Active { mem_idx, offset } = &seg.mode {
+            check_mem_idx(memories.len(), *mem_idx)?;
+            validate_const_expr(offset, ValType::I32, &globals, func_types.len())?;
+        }
+    }
+
+    // Validate all local function bodies.
+    let ctx = ModuleContext {
+        types: &module.types,
+        func_types: &func_types,
+        tables: &tables,
+        memories: &memories,
+        globals: &globals,
+        elements: &module.elements,
+        data_count: module.data_count,
+        num_data: module.data.len(),
+        declared_funcs: &declared_funcs,
+    };
+
+    let mut func_layouts = Vec::with_capacity(module.codes.len());
+    for (i, body) in module.codes.iter().enumerate() {
+        let ty_idx = module.functions[i] as usize;
+        let sig = &module.types[ty_idx];
+        let layout = validate_func_body(&ctx, sig, &body.locals, &body.body)?;
+        func_layouts.push(layout);
+    }
+
+    Ok(ValidatedModule {
+        module,
+        func_types,
+        num_imported_funcs,
+        tables,
+        num_imported_tables,
+        memories,
+        num_imported_memories,
+        globals,
+        num_imported_globals,
+        func_layouts,
+    })
+}
+
+fn check_type_idx(module: &Module, idx: u32) -> Result<(), ValidateError> {
+    if (idx as usize) >= module.types.len() {
+        return Err(ValidateError::TypeIndexOutOfBounds(idx));
+    }
+    Ok(())
+}
+
+fn check_func_idx(len: usize, idx: u32) -> Result<(), ValidateError> {
+    if (idx as usize) >= len {
+        return Err(ValidateError::FuncIndexOutOfBounds(idx));
+    }
+    Ok(())
+}
+
+fn check_table_idx(len: usize, idx: u32) -> Result<(), ValidateError> {
+    if (idx as usize) >= len {
+        return Err(ValidateError::TableIndexOutOfBounds(idx));
+    }
+    Ok(())
+}
+
+fn check_mem_idx(len: usize, idx: u32) -> Result<(), ValidateError> {
+    if (idx as usize) >= len {
+        return Err(ValidateError::MemoryIndexOutOfBounds(idx));
+    }
+    Ok(())
+}
+
+fn check_global_idx(len: usize, idx: u32) -> Result<(), ValidateError> {
+    if (idx as usize) >= len {
+        return Err(ValidateError::GlobalIndexOutOfBounds(idx));
+    }
+    Ok(())
+}
+
+fn check_limits(limits: Limits) -> Result<(), ValidateError> {
+    if let Some(max) = limits.max
+        && limits.min > max
+    {
+        return Err(ValidateError::InvalidLimits {
+            min: limits.min,
+            max,
+        });
+    }
+    Ok(())
+}
+
+fn check_mem_limits(limits: Limits) -> Result<(), ValidateError> {
+    check_limits(limits)?;
+    if limits.min > MAX_MEM32_PAGES {
+        return Err(ValidateError::MemorySizeExceedsLimit(limits.min));
+    }
+    if let Some(max) = limits.max
+        && max > MAX_MEM32_PAGES
+    {
+        return Err(ValidateError::MemorySizeExceedsLimit(max));
+    }
+    Ok(())
+}
+
+fn validate_const_expr(
+    instrs: &[Instr],
+    expected: ValType,
+    globals: &[GlobalType],
+    num_funcs: usize,
+) -> Result<(), ValidateError> {
+    let mut stack: Vec<ValType> = Vec::new();
+    let mut saw_end = false;
+    for instr in instrs {
+        if saw_end {
+            return Err(ValidateError::InvalidConstExpr(
+                "trailing instructions after end",
+            ));
+        }
+        match instr {
+            Instr::I32Const(_) => stack.push(ValType::I32),
+            Instr::I64Const(_) => stack.push(ValType::I64),
+            Instr::F32Const(_) => stack.push(ValType::F32),
+            Instr::F64Const(_) => stack.push(ValType::F64),
+            Instr::RefNull(rt) => stack.push(ValType::from_ref_type(*rt)),
+            Instr::RefFunc(idx) => {
+                check_func_idx(num_funcs, *idx)?;
+                stack.push(ValType::FuncRef);
+            }
+            Instr::GlobalGet(idx) => {
+                let g = globals
+                    .get(*idx as usize)
+                    .ok_or(ValidateError::GlobalIndexOutOfBounds(*idx))?;
+                if g.mutable {
+                    return Err(ValidateError::InvalidConstExpr(
+                        "global.get in const expr must reference an immutable global",
+                    ));
+                }
+                stack.push(g.val_type);
+            }
+            // Core 3.0 extended constant expressions.
+            Instr::I32Add | Instr::I32Sub | Instr::I32Mul => {
+                pop_const(&mut stack, ValType::I32)?;
+                pop_const(&mut stack, ValType::I32)?;
+                stack.push(ValType::I32);
+            }
+            Instr::I64Add | Instr::I64Sub | Instr::I64Mul => {
+                pop_const(&mut stack, ValType::I64)?;
+                pop_const(&mut stack, ValType::I64)?;
+                stack.push(ValType::I64);
+            }
+            Instr::End => {
+                saw_end = true;
+            }
+            _ => {
+                return Err(ValidateError::InvalidConstExpr(
+                    "non-constant instruction in initializer",
+                ));
+            }
+        }
+    }
+    if !saw_end {
+        return Err(ValidateError::InvalidConstExpr("missing end"));
+    }
+    if stack != [expected] {
+        return Err(ValidateError::TypeMismatch {
+            expected: format!("[{expected:?}]"),
+            found: format!("{stack:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn pop_const(stack: &mut Vec<ValType>, expected: ValType) -> Result<(), ValidateError> {
+    let found = stack.pop().ok_or(ValidateError::StackUnderflow)?;
+    if found != expected {
+        return Err(ValidateError::TypeMismatch {
+            expected: format!("{expected:?}"),
+            found: format!("{found:?}"),
+        });
+    }
+    Ok(())
+}
+
+struct ModuleContext<'a> {
+    types: &'a [FuncType],
+    func_types: &'a [u32],
+    tables: &'a [TableType],
+    memories: &'a [MemType],
+    globals: &'a [GlobalType],
+    elements: &'a [crate::binary::ElemSegment],
+    data_count: Option<u32>,
+    num_data: usize,
+    declared_funcs: &'a HashSet<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StackVal {
+    Known(ValType),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    Func,
+    Block,
+    Loop,
+    If,
+    Else,
+}
+
+#[derive(Clone, Debug)]
+struct CtrlFrame {
+    kind: FrameKind,
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+    height: usize,
+    unreachable: bool,
+}
+
+impl CtrlFrame {
+    fn label_types(&self) -> &[ValType] {
+        match self.kind {
+            FrameKind::Loop => &self.params,
+            _ => &self.results,
+        }
+    }
+}
+
+struct FuncValidator<'a> {
+    ctx: &'a ModuleContext<'a>,
+    locals: Vec<ValType>,
+    vals: Vec<StackVal>,
+    ctrls: Vec<CtrlFrame>,
+    max_stack: usize,
+}
+
+impl<'a> FuncValidator<'a> {
+    fn new(ctx: &'a ModuleContext<'a>, sig: &FuncType, declared_locals: &[ValType]) -> Self {
+        let mut locals = Vec::with_capacity(sig.params.len() + declared_locals.len());
+        locals.extend_from_slice(&sig.params);
+        locals.extend_from_slice(declared_locals);
+        let root = CtrlFrame {
+            kind: FrameKind::Func,
+            params: sig.params.clone(),
+            results: sig.results.clone(),
+            height: 0,
+            unreachable: false,
+        };
+        Self {
+            ctx,
+            locals,
+            vals: Vec::new(),
+            ctrls: vec![root],
+            max_stack: 0,
+        }
+    }
+
+    fn current_ctrl(&self) -> &CtrlFrame {
+        self.ctrls.last().expect("non-empty control stack")
+    }
+
+    fn current_ctrl_mut(&mut self) -> &mut CtrlFrame {
+        self.ctrls.last_mut().expect("non-empty control stack")
+    }
+
+    fn push_val(&mut self, ty: ValType) {
+        self.vals.push(StackVal::Known(ty));
+        if self.vals.len() > self.max_stack {
+            self.max_stack = self.vals.len();
+        }
+    }
+
+    fn push_stack_val(&mut self, v: StackVal) {
+        self.vals.push(v);
+        if self.vals.len() > self.max_stack {
+            self.max_stack = self.vals.len();
+        }
+    }
+
+    fn push_vals(&mut self, tys: &[ValType]) {
+        for &t in tys {
+            self.push_val(t);
+        }
+    }
+
+    fn pop_any(&mut self) -> Result<StackVal, ValidateError> {
+        let ctrl = self.current_ctrl();
+        if self.vals.len() == ctrl.height {
+            if ctrl.unreachable {
+                return Ok(StackVal::Unknown);
+            }
+            return Err(ValidateError::StackUnderflow);
+        }
+        Ok(self.vals.pop().expect("len > height"))
+    }
+
+    fn pop_expect(&mut self, expected: ValType) -> Result<ValType, ValidateError> {
+        let found = self.pop_any()?;
+        match found {
+            StackVal::Unknown => Ok(expected),
+            StackVal::Known(t) if t == expected => Ok(t),
+            StackVal::Known(t) => Err(ValidateError::TypeMismatch {
+                expected: format!("{expected:?}"),
+                found: format!("{t:?}"),
+            }),
+        }
+    }
+
+    fn pop_expect_many(&mut self, expected: &[ValType]) -> Result<(), ValidateError> {
+        for &ty in expected.iter().rev() {
+            self.pop_expect(ty)?;
+        }
+        Ok(())
+    }
+
+    fn mark_unreachable(&mut self) {
+        let height = self.current_ctrl().height;
+        self.vals.truncate(height);
+        self.current_ctrl_mut().unreachable = true;
+    }
+
+    fn push_ctrl(
+        &mut self,
+        kind: FrameKind,
+        params: Vec<ValType>,
+        results: Vec<ValType>,
+    ) -> Result<(), ValidateError> {
+        self.pop_expect_many(&params)?;
+        let height = self.vals.len();
+        self.ctrls.push(CtrlFrame {
+            kind,
+            params: params.clone(),
+            results,
+            height,
+            unreachable: false,
+        });
+        self.push_vals(&params);
+        Ok(())
+    }
+
+    fn pop_ctrl(&mut self) -> Result<CtrlFrame, ValidateError> {
+        let results = self.current_ctrl().results.clone();
+        self.pop_expect_many(&results)?;
+        let height = self.current_ctrl().height;
+        if self.vals.len() != height {
+            return Err(ValidateError::TypeMismatch {
+                expected: format!("stack height {height}"),
+                found: format!("stack height {}", self.vals.len()),
+            });
+        }
+        Ok(self.ctrls.pop().expect("non-empty control stack"))
+    }
+
+    fn resolve_block_type(
+        &self,
+        bt: BlockType,
+    ) -> Result<(Vec<ValType>, Vec<ValType>), ValidateError> {
+        match bt {
+            BlockType::Empty => Ok((Vec::new(), Vec::new())),
+            BlockType::Val(t) => Ok((Vec::new(), vec![t])),
+            BlockType::TypeIdx(idx) => {
+                let ft = self
+                    .ctx
+                    .types
+                    .get(idx as usize)
+                    .ok_or(ValidateError::TypeIndexOutOfBounds(idx))?;
+                Ok((ft.params.clone(), ft.results.clone()))
+            }
+        }
+    }
+
+    fn label_types(&self, depth: u32) -> Result<Vec<ValType>, ValidateError> {
+        let idx = self
+            .ctrls
+            .len()
+            .checked_sub(1 + depth as usize)
+            .ok_or(ValidateError::LabelIndexOutOfBounds(depth))?;
+        Ok(self.ctrls[idx].label_types().to_vec())
+    }
+
+    fn check_memarg(&self, ma: MemArg, natural_align: u32) -> Result<(), ValidateError> {
+        check_mem_idx(self.ctx.memories.len(), ma.mem_idx)?;
+        if ma.align > natural_align {
+            return Err(ValidateError::AlignmentTooLarge {
+                align: ma.align,
+                natural: natural_align,
+            });
+        }
+        if ma.offset > u64::from(u32::MAX) {
+            return Err(ValidateError::InvalidMemOffset);
+        }
+        Ok(())
+    }
+
+    fn check_load(
+        &mut self,
+        ma: MemArg,
+        natural_align: u32,
+        res: ValType,
+    ) -> Result<(), ValidateError> {
+        self.check_memarg(ma, natural_align)?;
+        self.pop_expect(ValType::I32)?;
+        self.push_val(res);
+        Ok(())
+    }
+
+    fn check_store(
+        &mut self,
+        ma: MemArg,
+        natural_align: u32,
+        val: ValType,
+    ) -> Result<(), ValidateError> {
+        self.check_memarg(ma, natural_align)?;
+        self.pop_expect(val)?;
+        self.pop_expect(ValType::I32)?;
+        Ok(())
+    }
+
+    fn check_unop(&mut self, ty: ValType) -> Result<(), ValidateError> {
+        self.pop_expect(ty)?;
+        self.push_val(ty);
+        Ok(())
+    }
+
+    fn check_binop(&mut self, ty: ValType) -> Result<(), ValidateError> {
+        self.pop_expect(ty)?;
+        self.pop_expect(ty)?;
+        self.push_val(ty);
+        Ok(())
+    }
+
+    fn check_relop(&mut self, ty: ValType) -> Result<(), ValidateError> {
+        self.pop_expect(ty)?;
+        self.pop_expect(ty)?;
+        self.push_val(ValType::I32);
+        Ok(())
+    }
+
+    fn check_cvtop(&mut self, from: ValType, to: ValType) -> Result<(), ValidateError> {
+        self.pop_expect(from)?;
+        self.push_val(to);
+        Ok(())
+    }
+
+    fn step(&mut self, instr: &Instr) -> Result<(), ValidateError> {
+        match *instr {
+            Instr::Unreachable => self.mark_unreachable(),
+            Instr::Nop => {}
+            Instr::Block(bt) => {
+                let (p, r) = self.resolve_block_type(bt)?;
+                self.push_ctrl(FrameKind::Block, p, r)?;
+            }
+            Instr::Loop(bt) => {
+                let (p, r) = self.resolve_block_type(bt)?;
+                self.push_ctrl(FrameKind::Loop, p, r)?;
+            }
+            Instr::If(bt) => {
+                self.pop_expect(ValType::I32)?;
+                let (p, r) = self.resolve_block_type(bt)?;
+                self.push_ctrl(FrameKind::If, p, r)?;
+            }
+            Instr::Else => {
+                if self.current_ctrl().kind != FrameKind::If {
+                    return Err(ValidateError::UnexpectedElse);
+                }
+                let frame = self.pop_ctrl()?;
+                self.push_vals(&frame.params);
+                self.push_ctrl(FrameKind::Else, frame.params, frame.results)?;
+            }
+            Instr::End => {
+                let frame = self.pop_ctrl()?;
+                if frame.kind == FrameKind::If && frame.params != frame.results {
+                    return Err(ValidateError::IfWithoutElseTypeMismatch);
+                }
+                if !self.ctrls.is_empty() {
+                    self.push_vals(&frame.results);
+                }
+            }
+            Instr::Br(depth) => {
+                let tys = self.label_types(depth)?;
+                self.pop_expect_many(&tys)?;
+                self.mark_unreachable();
+            }
+            Instr::BrIf(depth) => {
+                self.pop_expect(ValType::I32)?;
+                let tys = self.label_types(depth)?;
+                self.pop_expect_many(&tys)?;
+                self.push_vals(&tys);
+            }
+            Instr::BrTable {
+                ref targets,
+                default,
+            } => {
+                self.pop_expect(ValType::I32)?;
+                let default_tys = self.label_types(default)?;
+                let arity = default_tys.len();
+                for &t in targets {
+                    let target_tys = self.label_types(t)?;
+                    if target_tys.len() != arity {
+                        return Err(ValidateError::TypeMismatch {
+                            expected: format!("arity {arity}"),
+                            found: format!("arity {}", target_tys.len()),
+                        });
+                    }
+                    // Validate stack compatibility against every target label without mutating stack.
+                    let saved = self.vals.clone();
+                    self.pop_expect_many(&target_tys)?;
+                    self.vals = saved;
+                }
+                self.pop_expect_many(&default_tys)?;
+                self.mark_unreachable();
+            }
+            Instr::Return => {
+                let ret_tys = self.ctrls[0].results.clone();
+                self.pop_expect_many(&ret_tys)?;
+                self.mark_unreachable();
+            }
+            Instr::Call(idx) => {
+                check_func_idx(self.ctx.func_types.len(), idx)?;
+                let sig = &self.ctx.types[self.ctx.func_types[idx as usize] as usize];
+                self.pop_expect_many(&sig.params)?;
+                self.push_vals(&sig.results);
+            }
+            Instr::CallIndirect {
+                type_idx,
+                table_idx,
+            } => {
+                check_table_idx(self.ctx.tables.len(), table_idx)?;
+                let elem = self.ctx.tables[table_idx as usize].elem_type;
+                if elem != RefType::FuncRef {
+                    return Err(ValidateError::TableTypeMismatch {
+                        expected: RefType::FuncRef,
+                        found: elem,
+                    });
+                }
+                let sig = self
+                    .ctx
+                    .types
+                    .get(type_idx as usize)
+                    .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect_many(&sig.params)?;
+                self.push_vals(&sig.results);
+            }
+            Instr::ReturnCall(idx) => {
+                check_func_idx(self.ctx.func_types.len(), idx)?;
+                let sig = &self.ctx.types[self.ctx.func_types[idx as usize] as usize];
+                let fn_results = &self.ctrls[0].results;
+                if &sig.results != fn_results {
+                    return Err(ValidateError::TypeMismatch {
+                        expected: format!("{fn_results:?}"),
+                        found: format!("{:?}", sig.results),
+                    });
+                }
+                self.pop_expect_many(&sig.params)?;
+                self.mark_unreachable();
+            }
+            Instr::ReturnCallIndirect {
+                type_idx,
+                table_idx,
+            } => {
+                check_table_idx(self.ctx.tables.len(), table_idx)?;
+                let elem = self.ctx.tables[table_idx as usize].elem_type;
+                if elem != RefType::FuncRef {
+                    return Err(ValidateError::TableTypeMismatch {
+                        expected: RefType::FuncRef,
+                        found: elem,
+                    });
+                }
+                let sig = self
+                    .ctx
+                    .types
+                    .get(type_idx as usize)
+                    .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?;
+                let fn_results = &self.ctrls[0].results;
+                if &sig.results != fn_results {
+                    return Err(ValidateError::TypeMismatch {
+                        expected: format!("{fn_results:?}"),
+                        found: format!("{:?}", sig.results),
+                    });
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect_many(&sig.params)?;
+                self.mark_unreachable();
+            }
+
+            // References
+            Instr::RefNull(rt) => self.push_val(ValType::from_ref_type(rt)),
+            Instr::RefIsNull => {
+                let v = self.pop_any()?;
+                if let StackVal::Known(t) = v
+                    && t.as_ref_type().is_none()
+                {
+                    return Err(ValidateError::TypeMismatch {
+                        expected: "reference type".to_owned(),
+                        found: format!("{t:?}"),
+                    });
+                }
+                self.push_val(ValType::I32);
+            }
+            Instr::RefFunc(idx) => {
+                check_func_idx(self.ctx.func_types.len(), idx)?;
+                if !self.ctx.declared_funcs.contains(&idx) {
+                    return Err(ValidateError::UndeclaredFuncRef(idx));
+                }
+                self.push_val(ValType::FuncRef);
+            }
+
+            // Parametric
+            Instr::Drop => {
+                let _ = self.pop_any()?;
+            }
+            Instr::Select(None) => {
+                self.pop_expect(ValType::I32)?;
+                let t2 = self.pop_any()?;
+                let t1 = self.pop_any()?;
+                let res = match (t1, t2) {
+                    (StackVal::Known(a), StackVal::Known(b)) => {
+                        if a != b {
+                            return Err(ValidateError::TypeMismatch {
+                                expected: format!("{a:?}"),
+                                found: format!("{b:?}"),
+                            });
+                        }
+                        if a.as_ref_type().is_some() {
+                            return Err(ValidateError::InvalidSelectType);
+                        }
+                        StackVal::Known(a)
+                    }
+                    (StackVal::Known(a), StackVal::Unknown)
+                    | (StackVal::Unknown, StackVal::Known(a)) => {
+                        if a.as_ref_type().is_some() {
+                            return Err(ValidateError::InvalidSelectType);
+                        }
+                        StackVal::Known(a)
+                    }
+                    (StackVal::Unknown, StackVal::Unknown) => StackVal::Unknown,
+                };
+                self.push_stack_val(res);
+            }
+            Instr::Select(Some(ty)) => {
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ty)?;
+                self.pop_expect(ty)?;
+                self.push_val(ty);
+            }
+
+            // Variables
+            Instr::LocalGet(idx) => {
+                let ty = *self
+                    .locals
+                    .get(idx as usize)
+                    .ok_or(ValidateError::LocalIndexOutOfBounds(idx))?;
+                self.push_val(ty);
+            }
+            Instr::LocalSet(idx) => {
+                let ty = *self
+                    .locals
+                    .get(idx as usize)
+                    .ok_or(ValidateError::LocalIndexOutOfBounds(idx))?;
+                self.pop_expect(ty)?;
+            }
+            Instr::LocalTee(idx) => {
+                let ty = *self
+                    .locals
+                    .get(idx as usize)
+                    .ok_or(ValidateError::LocalIndexOutOfBounds(idx))?;
+                self.pop_expect(ty)?;
+                self.push_val(ty);
+            }
+            Instr::GlobalGet(idx) => {
+                let g = self
+                    .ctx
+                    .globals
+                    .get(idx as usize)
+                    .ok_or(ValidateError::GlobalIndexOutOfBounds(idx))?;
+                self.push_val(g.val_type);
+            }
+            Instr::GlobalSet(idx) => {
+                let g = self
+                    .ctx
+                    .globals
+                    .get(idx as usize)
+                    .ok_or(ValidateError::GlobalIndexOutOfBounds(idx))?;
+                if !g.mutable {
+                    return Err(ValidateError::ImmutableGlobalSet(idx));
+                }
+                self.pop_expect(g.val_type)?;
+            }
+
+            // Tables
+            Instr::TableGet(idx) => {
+                check_table_idx(self.ctx.tables.len(), idx)?;
+                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
+                self.pop_expect(ValType::I32)?;
+                self.push_val(ty);
+            }
+            Instr::TableSet(idx) => {
+                check_table_idx(self.ctx.tables.len(), idx)?;
+                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
+                self.pop_expect(ty)?;
+                self.pop_expect(ValType::I32)?;
+            }
+            Instr::TableInit {
+                elem_idx,
+                table_idx,
+            } => {
+                check_table_idx(self.ctx.tables.len(), table_idx)?;
+                let elem = self
+                    .ctx
+                    .elements
+                    .get(elem_idx as usize)
+                    .ok_or(ValidateError::ElemIndexOutOfBounds(elem_idx))?;
+                let tab_ty = self.ctx.tables[table_idx as usize].elem_type;
+                if elem.elem_type != tab_ty {
+                    return Err(ValidateError::TableTypeMismatch {
+                        expected: tab_ty,
+                        found: elem.elem_type,
+                    });
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+            }
+            Instr::ElemDrop(elem_idx) => {
+                if (elem_idx as usize) >= self.ctx.elements.len() {
+                    return Err(ValidateError::ElemIndexOutOfBounds(elem_idx));
+                }
+            }
+            Instr::TableCopy { dst, src } => {
+                check_table_idx(self.ctx.tables.len(), dst)?;
+                check_table_idx(self.ctx.tables.len(), src)?;
+                let dst_ty = self.ctx.tables[dst as usize].elem_type;
+                let src_ty = self.ctx.tables[src as usize].elem_type;
+                if dst_ty != src_ty {
+                    return Err(ValidateError::TableTypeMismatch {
+                        expected: dst_ty,
+                        found: src_ty,
+                    });
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+            }
+            Instr::TableGrow(idx) => {
+                check_table_idx(self.ctx.tables.len(), idx)?;
+                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ty)?;
+                self.push_val(ValType::I32);
+            }
+            Instr::TableSize(idx) => {
+                check_table_idx(self.ctx.tables.len(), idx)?;
+                self.push_val(ValType::I32);
+            }
+            Instr::TableFill(idx) => {
+                check_table_idx(self.ctx.tables.len(), idx)?;
+                let ty = ValType::from_ref_type(self.ctx.tables[idx as usize].elem_type);
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ty)?;
+                self.pop_expect(ValType::I32)?;
+            }
+
+            // Memory loads & stores
+            Instr::I32Load(ma) => self.check_load(ma, 2, ValType::I32)?,
+            Instr::I64Load(ma) => self.check_load(ma, 3, ValType::I64)?,
+            Instr::F32Load(ma) => self.check_load(ma, 2, ValType::F32)?,
+            Instr::F64Load(ma) => self.check_load(ma, 3, ValType::F64)?,
+            Instr::I32Load8S(ma) | Instr::I32Load8U(ma) => self.check_load(ma, 0, ValType::I32)?,
+            Instr::I32Load16S(ma) | Instr::I32Load16U(ma) => {
+                self.check_load(ma, 1, ValType::I32)?;
+            }
+            Instr::I64Load8S(ma) | Instr::I64Load8U(ma) => self.check_load(ma, 0, ValType::I64)?,
+            Instr::I64Load16S(ma) | Instr::I64Load16U(ma) => {
+                self.check_load(ma, 1, ValType::I64)?;
+            }
+            Instr::I64Load32S(ma) | Instr::I64Load32U(ma) => {
+                self.check_load(ma, 2, ValType::I64)?;
+            }
+            Instr::I32Store(ma) => self.check_store(ma, 2, ValType::I32)?,
+            Instr::I64Store(ma) => self.check_store(ma, 3, ValType::I64)?,
+            Instr::F32Store(ma) => self.check_store(ma, 2, ValType::F32)?,
+            Instr::F64Store(ma) => self.check_store(ma, 3, ValType::F64)?,
+            Instr::I32Store8(ma) => self.check_store(ma, 0, ValType::I32)?,
+            Instr::I32Store16(ma) => self.check_store(ma, 1, ValType::I32)?,
+            Instr::I64Store8(ma) => self.check_store(ma, 0, ValType::I64)?,
+            Instr::I64Store16(ma) => self.check_store(ma, 1, ValType::I64)?,
+            Instr::I64Store32(ma) => self.check_store(ma, 2, ValType::I64)?,
+
+            Instr::MemorySize(m) => {
+                check_mem_idx(self.ctx.memories.len(), m)?;
+                self.push_val(ValType::I32);
+            }
+            Instr::MemoryGrow(m) => {
+                check_mem_idx(self.ctx.memories.len(), m)?;
+                self.pop_expect(ValType::I32)?;
+                self.push_val(ValType::I32);
+            }
+            Instr::MemoryInit { data_idx, mem_idx } => {
+                if self.ctx.data_count.is_none() {
+                    return Err(ValidateError::DataCountRequired);
+                }
+                check_mem_idx(self.ctx.memories.len(), mem_idx)?;
+                if (data_idx as usize) >= self.ctx.num_data {
+                    return Err(ValidateError::DataIndexOutOfBounds(data_idx));
+                }
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+            }
+            Instr::DataDrop(data_idx) => {
+                if self.ctx.data_count.is_none() {
+                    return Err(ValidateError::DataCountRequired);
+                }
+                if (data_idx as usize) >= self.ctx.num_data {
+                    return Err(ValidateError::DataIndexOutOfBounds(data_idx));
+                }
+            }
+            Instr::MemoryCopy { dst, src } => {
+                check_mem_idx(self.ctx.memories.len(), dst)?;
+                check_mem_idx(self.ctx.memories.len(), src)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+            }
+            Instr::MemoryFill(m) => {
+                check_mem_idx(self.ctx.memories.len(), m)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+                self.pop_expect(ValType::I32)?;
+            }
+
+            // Constants
+            Instr::I32Const(_) => self.push_val(ValType::I32),
+            Instr::I64Const(_) => self.push_val(ValType::I64),
+            Instr::F32Const(_) => self.push_val(ValType::F32),
+            Instr::F64Const(_) => self.push_val(ValType::F64),
+
+            // Comparisons
+            Instr::I32Eqz => self.check_unop(ValType::I32)?,
+            Instr::I32Eq
+            | Instr::I32Ne
+            | Instr::I32LtS
+            | Instr::I32LtU
+            | Instr::I32GtS
+            | Instr::I32GtU
+            | Instr::I32LeS
+            | Instr::I32LeU
+            | Instr::I32GeS
+            | Instr::I32GeU => self.check_relop(ValType::I32)?,
+
+            Instr::I64Eqz => self.check_cvtop(ValType::I64, ValType::I32)?,
+            Instr::I64Eq
+            | Instr::I64Ne
+            | Instr::I64LtS
+            | Instr::I64LtU
+            | Instr::I64GtS
+            | Instr::I64GtU
+            | Instr::I64LeS
+            | Instr::I64LeU
+            | Instr::I64GeS
+            | Instr::I64GeU => self.check_relop(ValType::I64)?,
+
+            Instr::F32Eq
+            | Instr::F32Ne
+            | Instr::F32Lt
+            | Instr::F32Gt
+            | Instr::F32Le
+            | Instr::F32Ge => self.check_relop(ValType::F32)?,
+
+            Instr::F64Eq
+            | Instr::F64Ne
+            | Instr::F64Lt
+            | Instr::F64Gt
+            | Instr::F64Le
+            | Instr::F64Ge => self.check_relop(ValType::F64)?,
+
+            // Numeric unary / binary
+            Instr::I32Clz
+            | Instr::I32Ctz
+            | Instr::I32Popcnt
+            | Instr::I32Extend8S
+            | Instr::I32Extend16S => self.check_unop(ValType::I32)?,
+
+            Instr::I32Add
+            | Instr::I32Sub
+            | Instr::I32Mul
+            | Instr::I32DivS
+            | Instr::I32DivU
+            | Instr::I32RemS
+            | Instr::I32RemU
+            | Instr::I32And
+            | Instr::I32Or
+            | Instr::I32Xor
+            | Instr::I32Shl
+            | Instr::I32ShrS
+            | Instr::I32ShrU
+            | Instr::I32Rotl
+            | Instr::I32Rotr => self.check_binop(ValType::I32)?,
+
+            Instr::I64Clz
+            | Instr::I64Ctz
+            | Instr::I64Popcnt
+            | Instr::I64Extend8S
+            | Instr::I64Extend16S
+            | Instr::I64Extend32S => self.check_unop(ValType::I64)?,
+
+            Instr::I64Add
+            | Instr::I64Sub
+            | Instr::I64Mul
+            | Instr::I64DivS
+            | Instr::I64DivU
+            | Instr::I64RemS
+            | Instr::I64RemU
+            | Instr::I64And
+            | Instr::I64Or
+            | Instr::I64Xor
+            | Instr::I64Shl
+            | Instr::I64ShrS
+            | Instr::I64ShrU
+            | Instr::I64Rotl
+            | Instr::I64Rotr => self.check_binop(ValType::I64)?,
+
+            Instr::F32Abs
+            | Instr::F32Neg
+            | Instr::F32Ceil
+            | Instr::F32Floor
+            | Instr::F32Trunc
+            | Instr::F32Nearest
+            | Instr::F32Sqrt => self.check_unop(ValType::F32)?,
+
+            Instr::F32Add
+            | Instr::F32Sub
+            | Instr::F32Mul
+            | Instr::F32Div
+            | Instr::F32Min
+            | Instr::F32Max
+            | Instr::F32Copysign => self.check_binop(ValType::F32)?,
+
+            Instr::F64Abs
+            | Instr::F64Neg
+            | Instr::F64Ceil
+            | Instr::F64Floor
+            | Instr::F64Trunc
+            | Instr::F64Nearest
+            | Instr::F64Sqrt => self.check_unop(ValType::F64)?,
+
+            Instr::F64Add
+            | Instr::F64Sub
+            | Instr::F64Mul
+            | Instr::F64Div
+            | Instr::F64Min
+            | Instr::F64Max
+            | Instr::F64Copysign => self.check_binop(ValType::F64)?,
+
+            // Conversions
+            Instr::I32WrapI64 => self.check_cvtop(ValType::I64, ValType::I32)?,
+            Instr::I32TruncF32S
+            | Instr::I32TruncF32U
+            | Instr::I32ReinterpretF32
+            | Instr::I32TruncSatF32S
+            | Instr::I32TruncSatF32U => self.check_cvtop(ValType::F32, ValType::I32)?,
+            Instr::I32TruncF64S
+            | Instr::I32TruncF64U
+            | Instr::I32TruncSatF64S
+            | Instr::I32TruncSatF64U => self.check_cvtop(ValType::F64, ValType::I32)?,
+            Instr::I64ExtendI32S | Instr::I64ExtendI32U => {
+                self.check_cvtop(ValType::I32, ValType::I64)?;
+            }
+            Instr::I64TruncF32S
+            | Instr::I64TruncF32U
+            | Instr::I64TruncSatF32S
+            | Instr::I64TruncSatF32U => self.check_cvtop(ValType::F32, ValType::I64)?,
+            Instr::I64TruncF64S
+            | Instr::I64TruncF64U
+            | Instr::I64ReinterpretF64
+            | Instr::I64TruncSatF64S
+            | Instr::I64TruncSatF64U => self.check_cvtop(ValType::F64, ValType::I64)?,
+            Instr::F32ConvertI32S | Instr::F32ConvertI32U | Instr::F32ReinterpretI32 => {
+                self.check_cvtop(ValType::I32, ValType::F32)?;
+            }
+            Instr::F32ConvertI64S | Instr::F32ConvertI64U => {
+                self.check_cvtop(ValType::I64, ValType::F32)?;
+            }
+            Instr::F32DemoteF64 => self.check_cvtop(ValType::F64, ValType::F32)?,
+            Instr::F64ConvertI32S | Instr::F64ConvertI32U => {
+                self.check_cvtop(ValType::I32, ValType::F64)?;
+            }
+            Instr::F64ConvertI64S | Instr::F64ConvertI64U | Instr::F64ReinterpretI64 => {
+                self.check_cvtop(ValType::I64, ValType::F64)?;
+            }
+            Instr::F64PromoteF32 => self.check_cvtop(ValType::F32, ValType::F64)?,
+        }
+        Ok(())
+    }
+}
+
+fn validate_func_body(
+    ctx: &ModuleContext<'_>,
+    sig: &FuncType,
+    declared_locals: &[ValType],
+    body: &[Instr],
+) -> Result<FuncLayout, ValidateError> {
+    let mut v = FuncValidator::new(ctx, sig, declared_locals);
+    for instr in body {
+        v.step(instr)?;
+    }
+    if !v.ctrls.is_empty() {
+        return Err(ValidateError::StackUnderflow);
+    }
+    Ok(FuncLayout {
+        num_params: sig.params.len(),
+        num_locals: sig.params.len() + declared_locals.len(),
+        max_stack: v.max_stack,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{FuncBody, GlobalDef, decode_module};
+
+    fn simple_module(sig: FuncType, body: Vec<Instr>) -> Module {
+        Module {
+            types: vec![sig],
+            functions: vec![0],
+            codes: vec![FuncBody {
+                locals: Vec::new(),
+                body,
+            }],
+            ..Module::default()
+        }
+    }
+
+    #[test]
+    fn validate_minimal_add_binary() {
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // type
+            0x03, 0x02, 0x01, 0x00, // func
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, // code
+        ];
+        let vm = validate_module(decode_module(wasm).unwrap()).unwrap();
+        assert_eq!(
+            vm.func_layouts[0],
+            FuncLayout {
+                num_params: 2,
+                num_locals: 2,
+                max_stack: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn stack_polymorphic_unreachable_is_valid() {
+        let m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I64],
+            },
+            vec![
+                Instr::Unreachable,
+                Instr::I32Add, // consumes two polymorphic values, produces i32
+                Instr::Drop,
+                Instr::End, // polymorphic satisfies i64 return
+            ],
+        );
+        validate_module(m).expect("unreachable makes subsequent dead stack ops polymorphic");
+    }
+
+    #[test]
+    fn type_mismatch_in_unreachable_still_fails() {
+        let m = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            vec![
+                Instr::Unreachable,
+                Instr::I32Const(1),
+                Instr::I64Add, // concrete i32 cannot satisfy i64 operand
+                Instr::Drop,
+                Instr::End,
+            ],
+        );
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::TypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn multi_value_block_and_if_else_validation() {
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32, ValType::I64],
+        });
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32, ValType::I64],
+        });
+        m.functions.push(0);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::LocalGet(0),
+                Instr::If(BlockType::TypeIdx(1)),
+                Instr::I64Const(10),
+                Instr::Else,
+                Instr::I64Const(20),
+                Instr::End,
+                Instr::End,
+            ],
+        });
+        let vm = validate_module(m).unwrap();
+        assert_eq!(vm.func_layouts[0].max_stack, 2);
+    }
+
+    #[test]
+    fn reject_excessive_alignment_and_immutable_global_set() {
+        let mut m = simple_module(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            vec![
+                Instr::LocalGet(0),
+                Instr::I32Load(MemArg {
+                    align: 3, // 8 bytes > natural 4 bytes for i32.load
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::End,
+            ],
+        );
+        m.memories.push(MemType {
+            limits: Limits { min: 1, max: None },
+        });
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::AlignmentTooLarge {
+                align: 3,
+                natural: 2
+            })
+        );
+
+        let mut m2 = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            vec![Instr::I32Const(1), Instr::GlobalSet(0), Instr::End],
+        );
+        m2.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: false,
+            },
+            init: vec![Instr::I32Const(0), Instr::End],
+        });
+        assert_eq!(
+            validate_module(m2),
+            Err(ValidateError::ImmutableGlobalSet(0))
+        );
+    }
+
+    #[test]
+    fn reject_if_without_else_mismatched_signature() {
+        let m = simple_module(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            vec![
+                Instr::LocalGet(0),
+                Instr::If(BlockType::Val(ValType::I32)),
+                Instr::I32Const(7),
+                Instr::End,
+                Instr::End,
+            ],
+        );
+        assert_eq!(
+            validate_module(m),
+            Err(ValidateError::IfWithoutElseTypeMismatch)
+        );
+    }
+
+    #[test]
+    fn reject_tail_call_result_mismatch() {
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        m.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I64],
+        });
+        m.functions.extend([0, 1]);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::ReturnCall(1), Instr::End],
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::I64Const(0), Instr::End],
+        });
+        assert!(matches!(
+            validate_module(m),
+            Err(ValidateError::TypeMismatch { .. })
+        ));
+    }
+}
