@@ -18,6 +18,9 @@ publish = false
 [dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+wast = "264"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -6,7 +6,9 @@ abstractions.
 
 ## Prerequisites
 
-- Linux on an `x86-64-v3` CPU (AVX2, BMI1, BMI2, LZCNT, TZCNT, POPCNT).
+- Linux 6.1 or newer (for `io_uring` `SINGLE_ISSUER`, `DEFER_TASKRUN`, and
+  `IORING_OP_MSG_RING`) on an `x86-64-v3` CPU (AVX2, BMI1, BMI2, LZCNT,
+  TZCNT, POPCNT).
 - Rust 1.96 or newer with the `wasm32-unknown-unknown` target installed:
 
 ```bash
@@ -18,37 +20,50 @@ rustup target add wasm32-unknown-unknown
 Use `nice` for local builds and tests so interactive work stays responsive:
 
 ```bash
-nice cargo fmt --check
+nice cargo fmt --all --check
 nice cargo fmt --manifest-path wasm/js/Cargo.toml --check
-nice cargo clippy --release --locked --all-targets -- -D warnings
+nice cargo clippy --workspace --release --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo test --manifest-path wasm/js/Cargo.toml --locked
-nice cargo test --locked
-nice cargo test --release --locked
-nice cargo build --release --locked
+nice cargo test --workspace --locked
+nice cargo test --workspace --release --locked
+nice cargo build --workspace --release --locked
 ```
 
-`cargo test` runs unit tests (LEB128, decoder, validator, x86-64 instruction
-encoding, memory/trap guards, runtime/fuel/host contracts, capability tables,
-and SMP kernel scheduling), compile-fail encapsulation doctests, and
-end-to-end integration tests that compile `wasm/js` to
-`wasm32-unknown-unknown` and execute JavaScript inside the JIT sandbox.
+`cargo test --workspace` runs:
+
+- Unit tests across `sho` (LEB128, decoder, validator, x86-64 instruction
+  encoding, PIC codegen and AOT, `io_uring`, memory/trap guards,
+  runtime/fuel/host contracts, capability tables, `CompletionRing`, and
+  `sho.ring_enter` SMP scheduling) and `sho-cli` (compiled-in ELF `.text`
+  `wasm/js` execution).
+- Compile-fail encapsulation doctests.
+- Exhaustive instruction tests (`tests/wasm_ops.rs`).
+- Official pinned WebAssembly Core 2.0, Tail-Call, and Multi-Memory `.wast`
+  specification tests (`tests/wasm_spec.rs`, 26,301 assertions across 113
+  files).
+- End-to-end integration and SMP `io_uring`/`CompletionRing` stress tests
+  (`tests/integration.rs`).
+
 `cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
-ECMAScript subset compliance unit tests for `wasm/js`.
+ECMAScript subset compliance and adversarial unit tests for `wasm/js`.
 
 ## Engineering rules
 
-- **Target only x86-64-v3 Linux.** Do not add cross-OS or cross-architecture
-  portability layers.
-- **Pure Rust with minimal dependencies.** Do not add C, C++, native build
-  crates (`cc`, `cmake`, `bindgen`), or external Rust WebAssembly crates.
-  Pin dependencies to major versions only.
+- **Target only x86-64-v3 Linux 6.1+.** Do not add cross-OS or
+  cross-architecture portability layers.
+- **Pure Rust with minimal dependencies.** Runtime and build dependencies
+  (`[dependencies]` and `[build-dependencies]`) are strictly `libc` only: do
+  not add C, C++, native build crates (`cc`, `cmake`, `bindgen`), or external
+  Rust WebAssembly crates. External test harnesses (such as `wast`) are
+  allowed strictly in `[dev-dependencies]`. Pin Cargo dependencies to major
+  versions only.
 - **Fail fast on missing features.** An unimplemented WebAssembly opcode or
   proposal must return an explicit error, never act as a no-op.
 - **Test every semantic change.** Pure functions get focused unit tests;
-  runtime, trap, IPC, SMP, and guest behaviors get integration tests under
-  `tests/`.
+  runtime, trap, IPC, `io_uring`, SMP, and guest behaviors get integration
+  tests under `tests/`.
 - **Keep docs current.** Update affected documentation in the same commit
   as the code change. Follow 78–80 column wrapping and sentence-case
   headings.

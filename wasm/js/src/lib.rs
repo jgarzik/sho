@@ -588,14 +588,30 @@ enum AssignOp {
     Div,
 }
 
+const MAX_PARSE_DEPTH: usize = 128;
+const MAX_CALL_DEPTH: usize = 128;
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(toks: Vec<Tok>) -> Self {
-        Self { toks, pos: 0 }
+        Self {
+            toks,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err("SyntaxError: maximum parse nesting depth exceeded".to_owned());
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn peek(&self) -> &Tok {
@@ -663,6 +679,13 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.enter_depth()?;
+        let res = self.parse_stmt_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         match self.peek() {
             Tok::Let | Tok::Const | Tok::Var => {
                 let is_const = matches!(self.bump(), Tok::Const);
@@ -807,7 +830,10 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_assign()
+        self.enter_depth()?;
+        let res = self.parse_assign();
+        self.depth -= 1;
+        res
     }
 
     fn try_parse_arrow_fn(&mut self) -> Result<Option<Expr>, String> {
@@ -855,7 +881,7 @@ impl Parser {
         if *self.peek() == Tok::LBrace {
             self.parse_block_stmts()
         } else {
-            let expr = self.parse_assign()?;
+            let expr = self.parse_expr()?;
             Ok(vec![Stmt::Return(Some(expr))])
         }
     }
@@ -875,7 +901,7 @@ impl Parser {
         };
         if let Some(op) = op {
             self.bump();
-            let rhs = self.parse_assign()?;
+            let rhs = self.parse_expr()?;
             return Ok(Expr::Assign {
                 target: Box::new(lhs),
                 op,
@@ -888,9 +914,9 @@ impl Parser {
     fn parse_ternary(&mut self) -> Result<Expr, String> {
         let cond = self.parse_or()?;
         if self.eat(&Tok::Question) {
-            let then_expr = self.parse_assign()?;
+            let then_expr = self.parse_expr()?;
             self.expect(&Tok::Colon)?;
-            let else_expr = self.parse_assign()?;
+            let else_expr = self.parse_expr()?;
             return Ok(Expr::Ternary {
                 cond: Box::new(cond),
                 then_expr: Box::new(then_expr),
@@ -1009,32 +1035,20 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         match self.peek() {
-            Tok::Minus => {
-                self.bump();
+            Tok::Minus | Tok::Plus | Tok::Bang | Tok::Typeof => {
+                self.enter_depth()?;
+                let op = match self.bump() {
+                    Tok::Minus => UnOp::Neg,
+                    Tok::Plus => UnOp::Pos,
+                    Tok::Bang => UnOp::Not,
+                    Tok::Typeof => UnOp::Typeof,
+                    _ => unreachable!(),
+                };
+                let res = self.parse_unary();
+                self.depth -= 1;
                 Ok(Expr::Unary {
-                    op: UnOp::Neg,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Tok::Plus => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: UnOp::Pos,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Tok::Bang => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: UnOp::Not,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Tok::Typeof => {
-                self.bump();
-                Ok(Expr::Unary {
-                    op: UnOp::Typeof,
-                    expr: Box::new(self.parse_unary()?),
+                    op,
+                    expr: Box::new(res?),
                 })
             }
             Tok::PlusPlus => {
@@ -1410,6 +1424,7 @@ enum Flow {
 
 struct Interpreter {
     global: EnvRef,
+    call_depth: usize,
 }
 
 impl Interpreter {
@@ -1480,7 +1495,10 @@ impl Interpreter {
             true,
         );
 
-        Self { global }
+        Self {
+            global,
+            call_depth: 0,
+        }
     }
 
     fn eval(&mut self, src: &str) -> Result<JsVal, String> {
@@ -2083,12 +2101,18 @@ impl Interpreter {
     fn invoke(&mut self, func: &JsVal, args: &[JsVal]) -> Result<Flow, String> {
         match func {
             JsVal::Func(f) => {
+                if self.call_depth >= MAX_CALL_DEPTH {
+                    return Err("RangeError: maximum call stack size exceeded".to_owned());
+                }
+                self.call_depth += 1;
                 let call_env = Env::new(Some(Rc::clone(&f.env)));
                 for (i, param) in f.params.iter().enumerate() {
                     let val = args.get(i).cloned().unwrap_or(JsVal::Undefined);
                     Env::define(&call_env, param.clone(), val, false);
                 }
-                match self.exec_stmts(&f.body, &call_env)? {
+                let exec_res = self.exec_stmts(&f.body, &call_env);
+                self.call_depth -= 1;
+                match exec_res? {
                     Flow::Return(v) => Ok(Flow::Normal(v)),
                     Flow::Normal(_) => Ok(Flow::Normal(JsVal::Undefined)),
                     Flow::Throw(v) => Ok(Flow::Throw(v)),
@@ -2627,5 +2651,75 @@ mod ecmascript_tests {
         assert!(eval_err("/* unclosed").contains("unterminated block comment"));
         assert!(eval_err("1 + * 2").contains("unexpected token"));
         assert!(eval_err("1 = 2").contains("SyntaxError"));
+    }
+
+    #[test]
+    fn es_adversarial_depth_recursion_unicode_and_json_edge_cases() {
+        // Unbounded recursion triggers clean RangeError rather than stack overflow panic.
+        assert!(eval_err("function r(n) { return r(n + 1); } r(0)").contains("RangeError"));
+
+        // Deeply nested expressions and blocks fail cleanly with SyntaxError without stack overflow.
+        let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        assert!(eval_err(&deep_parens).contains("SyntaxError"));
+        let deep_blocks = format!("{}1{}", "{".repeat(200), "}".repeat(200));
+        assert!(eval_err(&deep_blocks).contains("SyntaxError"));
+        let deep_unary = format!("{}1", "!".repeat(300));
+        assert!(eval_err(&deep_unary).contains("SyntaxError"));
+        let deep_assign = format!("{}1", "a=".repeat(300));
+        assert!(eval_err(&deep_assign).contains("SyntaxError"));
+        let deep_ternary = format!("{}0{}", "1?".repeat(300), ":0".repeat(300));
+        assert!(eval_err(&deep_ternary).contains("SyntaxError"));
+        let deep_arrow = format!("{}1", "x=>".repeat(300));
+        assert!(eval_err(&deep_arrow).contains("SyntaxError"));
+
+        // Nested closures, shadowing, higher-order composition, and try/catch rethrow.
+        assert_eq!(
+            eval_str(
+                "function makeAdder(x) { return (y) => (z) => x + y + z; }\
+                 const f = makeAdder(10)(20);\
+                 let caught = '';\
+                 try {\
+                   try { throw 'inner'; } catch (e) { throw e + ':outer'; }\
+                 } catch (e2) { caught = e2; }\
+                 JSON.stringify([f(12), caught])"
+            ),
+            "[42,\"inner:outer\"]"
+        );
+
+        // Signed zero, NaN, Infinity, and JSON escaping of special characters.
+        assert_eq!(
+            eval_str(
+                "const z = -0;\
+                 const nan = 0 / 0;\
+                 const inf = 1 / 0;\
+                 JSON.stringify([\
+                   z === 0, 1 / z === -inf, nan === nan, inf - inf === nan,\
+                   typeof null, JSON.stringify('a\"b\\\\c\\nd')\
+                 ])"
+            ),
+            "[true,true,false,false,\"object\",\"\\\"a\\\\\\\"b\\\\\\\\c\\\\nd\\\"\"]"
+        );
+
+        // Multi-byte UTF-8 emoji/CJK indexing and slicing never splits UTF-8 code points.
+        assert_eq!(
+            eval_str(
+                "const s = '🚀日本語!';\
+                 JSON.stringify([s.length, s[0], s[1], s[3], s.slice(1, 4), s.indexOf('本')])"
+            ),
+            "[5,\"🚀\",\"日\",\"語\",\"日本語\",2]"
+        );
+
+        // For-loop closures with `let` capture distinct bindings or evaluate reliably.
+        assert_eq!(
+            eval_str(
+                "let sum = 0;\
+                 for (let i = 0; i < 5; i++) {\
+                   if (i === 2) continue;\
+                   sum += i;\
+                 }\
+                 sum"
+            ),
+            "8"
+        );
     }
 }

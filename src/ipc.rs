@@ -156,7 +156,7 @@ impl InProcessChannel {
         msg: Vec<u8>,
         waiter: Option<(DomainId, WakeFn)>,
     ) -> Result<(), (ChannelError, Vec<u8>)> {
-        let wake_target = {
+        let wake_targets: Vec<(DomainId, WakeFn)> = {
             let mut inner = self.inner.lock().unwrap();
             if inner.open_receivers == 0 {
                 return Err((ChannelError::Closed, msg));
@@ -180,9 +180,11 @@ impl InProcessChannel {
             }
             inner.queued_bytes += msg.len();
             inner.queue.push_back(msg);
-            inner.waiting_receivers.pop_front()
+            // Wake all waiting receivers so a running/short-buffer waiter never
+            // starves a sibling receiver sharing the channel.
+            inner.waiting_receivers.drain(..).collect()
         };
-        if let Some((dom, wake)) = wake_target {
+        for (dom, wake) in wake_targets {
             wake(dom);
         }
         Ok(())
@@ -206,19 +208,21 @@ impl InProcessChannel {
         max_len: usize,
         waiter: Option<(DomainId, WakeFn)>,
     ) -> Result<Vec<u8>, ChannelError> {
-        let (msg, wake_target) = {
+        let (msg, wake_targets) = {
             let mut inner = self.inner.lock().unwrap();
             if let Some(front) = inner.queue.front() {
                 if front.len() > max_len {
-                    (Err(ChannelError::BufferTooSmall(front.len())), None)
+                    (Err(ChannelError::BufferTooSmall(front.len())), Vec::new())
                 } else {
                     let msg = inner.queue.pop_front().expect("checked front");
                     inner.queued_bytes -= msg.len();
-                    let w = inner.waiting_senders.pop_front();
-                    (Ok(msg), w)
+                    // Wake all waiting senders so freeing a large message unblocks
+                    // multiple smaller blocked senders and prevents head-of-line deadlock.
+                    let wakes: Vec<_> = inner.waiting_senders.drain(..).collect();
+                    (Ok(msg), wakes)
                 }
             } else if inner.open_senders == 0 {
-                (Err(ChannelError::Closed), None)
+                (Err(ChannelError::Closed), Vec::new())
             } else {
                 if let Some((dom, wake)) = waiter {
                     if let Some(existing) = inner
@@ -231,10 +235,10 @@ impl InProcessChannel {
                         inner.waiting_receivers.push_back((dom, wake));
                     }
                 }
-                (Err(ChannelError::Empty), None)
+                (Err(ChannelError::Empty), Vec::new())
             }
         };
-        if let Some((dom, wake)) = wake_target {
+        for (dom, wake) in wake_targets {
             wake(dom);
         }
         msg
@@ -331,6 +335,11 @@ impl ChannelEndpoint {
     #[inline]
     pub const fn rights(&self) -> Rights {
         self.rights
+    }
+
+    #[inline]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
     }
 
     #[inline]
@@ -749,5 +758,25 @@ mod tests {
         assert_eq!(h_final.generation(), 0x7fff);
         t2.close_all();
         assert!(t2.slots[0].retired);
+    }
+
+    #[test]
+    fn byte_bounded_multiple_blocked_senders_all_wake_on_large_dequeue() {
+        let (tx, rx) = ChannelEndpoint::pair(4, 100);
+        tx.send_host(vec![0u8; 100]).unwrap();
+
+        let tx1 = tx.try_clone().unwrap();
+        let tx2 = tx.try_clone().unwrap();
+        let h1 = std::thread::spawn(move || tx1.send_blocking(vec![1u8; 10]).unwrap());
+        let h2 = std::thread::spawn(move || tx2.send_blocking(vec![2u8; 10]).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // Single dequeue frees 100 bytes; BOTH blocked 10-byte senders must wake and finish.
+        assert_eq!(rx.recv_host().unwrap().len(), 100);
+        h1.join().unwrap();
+        h2.join().unwrap();
+        let m1 = rx.recv_host().unwrap();
+        let m2 = rx.recv_host().unwrap();
+        assert_eq!(m1.len() + m2.len(), 20);
     }
 }

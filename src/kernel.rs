@@ -51,6 +51,10 @@ pub const MAX_BATCH_SQES: usize = 256;
 /// Maximum number of persistent in-flight `GuestSqe`s retained per domain.
 pub const MAX_PENDING_GUEST_SQES: usize = 256;
 
+/// Maximum number of unreaped `GuestCqe`s buffered per domain before rejecting
+/// new submissions with [`RING_ELIMIT`] (prevents unbounded host RAM growth).
+pub const MAX_READY_GUEST_CQES: usize = MAX_PENDING_GUEST_SQES * 2;
+
 // ---------------------------------------------------------------------------
 // Guest `sho.ring_enter` ABI constants & wire structs
 // ---------------------------------------------------------------------------
@@ -214,7 +218,7 @@ impl LogBuffer {
 
 struct DomainCompletion {
     outcome: Option<DomainOutcome>,
-    ring_waiters: Vec<(u64, Arc<IoUringFd>)>,
+    ring_waiters: Vec<(DomainId, u64, Arc<IoUringFd>)>,
 }
 
 /// Handle returned by [`Kernel::spawn`] to await or cancel a domain.
@@ -265,7 +269,9 @@ impl DomainHandle {
     /// Returns `Ok(outcome)` if the domain completes within `timeout`, or
     /// `Err(self)` so the caller can continue waiting or call [`Self::cancel`].
     pub fn join_timeout(self, timeout: Duration) -> Result<DomainOutcome, Self> {
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return Ok(self.join());
+        };
         let outcome = {
             let (lock, cv) = &*self.completion;
             let mut guard = lock.lock().unwrap();
@@ -932,7 +938,9 @@ fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Arc<Barrier>)
             None
         };
 
-        let _ = ring.submit_and_wait(1);
+        if ring.submit_and_wait(1).is_err() {
+            ring.discard_unsubmitted();
+        }
         shared.workers[worker_id]
             .sleeping
             .store(0, Ordering::Relaxed);
@@ -984,7 +992,7 @@ fn finish_domain(
         cv.notify_all();
         waiters
     };
-    for (tag, fd) in ring_waiters {
+    for (_, tag, fd) in ring_waiters {
         send_msg_ring_wakeup(fd.as_raw_fd(), 0, tag);
     }
     if remaining_live == 0 && shared.shutdown.load(Ordering::SeqCst) {
@@ -1098,13 +1106,13 @@ fn handle_guest_log(
     caps: &Arc<Mutex<CapTable>>,
     logs: &Arc<Mutex<LogBuffer>>,
     sqe: &GuestSqe,
-) -> GuestCqe {
+) -> Result<GuestCqe, Trap> {
     if !caps.lock().unwrap().allows_log() {
-        return GuestCqe {
+        return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EPERM,
             aux: 0,
-        };
+        });
     }
     let byte_len = sqe.len as usize;
     {
@@ -1116,36 +1124,30 @@ fn handle_guest_log(
                 .checked_add(byte_len)
                 .is_none_or(|t| t > buf.max_total_bytes)
         {
-            return GuestCqe {
+            return Ok(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_ELIMIT,
                 aux: 0,
-            };
+            });
         }
     }
     if !validate_guest_range(caller, sqe.ptr, byte_len) {
-        return GuestCqe {
+        return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EFAULT,
             aux: 0,
-        };
+        });
     }
     let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-    if caller.consume_fuel(fuel_units).is_err() {
-        return GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_ELIMIT,
-            aux: 0,
-        };
-    }
+    caller.consume_fuel(fuel_units)?;
     let owned = match caller.read_str(sqe.ptr, sqe.len) {
         Ok(msg) => msg.to_owned(),
         Err(_) => {
-            return GuestCqe {
+            return Ok(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_EFAULT,
                 aux: 0,
-            };
+            });
         }
     };
     let mut buf = logs.lock().unwrap();
@@ -1155,19 +1157,19 @@ fn handle_guest_log(
             .checked_add(owned.len())
             .is_none_or(|t| t > buf.max_total_bytes)
     {
-        return GuestCqe {
+        return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_ELIMIT,
             aux: 0,
-        };
+        });
     }
     buf.total_bytes += owned.len();
     buf.entries.push(owned);
-    GuestCqe {
+    Ok(GuestCqe {
         user_data: sqe.user_data,
         status: RING_OK,
         aux: 0,
-    }
+    })
 }
 
 fn finish_guest_recv_copy(
@@ -1175,27 +1177,21 @@ fn finish_guest_recv_copy(
     user_data: u64,
     ptr: u32,
     msg: Vec<u8>,
-) -> GuestCqe {
+) -> Result<GuestCqe, Trap> {
     let fuel_units = msg.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
-    if caller.consume_fuel(fuel_units).is_err() {
-        return GuestCqe {
-            user_data,
-            status: RING_ECLOSED,
-            aux: 0,
-        };
-    }
+    caller.consume_fuel(fuel_units)?;
     if caller.write_bytes(ptr, &msg).is_err() {
-        return GuestCqe {
+        return Ok(GuestCqe {
             user_data,
             status: RING_EFAULT,
             aux: 0,
-        };
+        });
     }
-    GuestCqe {
+    Ok(GuestCqe {
         user_data,
         status: msg.len() as i32,
         aux: msg.len() as u32,
-    }
+    })
 }
 
 /// Registers the sole default-deny `"sho"` kernel capability ABI import:
@@ -1258,6 +1254,24 @@ fn register_kernel_abi(
                 return Ok(());
             }
 
+            // Cap unreaped CQEs before accepting new submissions so a guest calling
+            // `ring_enter(..., cq_cap=0, min_complete=0)` in a loop cannot OOM the host.
+            if sq_len > 0 {
+                let rs = ring_state.lock().unwrap();
+                if rs.ready_cqes.len().saturating_add(sq_len.saturating_mul(2))
+                    > MAX_READY_GUEST_CQES
+                {
+                    rets[0] = Val::I32(RING_ELIMIT);
+                    return Ok(());
+                }
+            }
+
+            // Charge base fuel proportional to batch size and abort immediately on trap.
+            if caller.consume_fuel(sq_len.max(1) as u64).is_err() {
+                rets[0] = Val::I32(RING_ECLOSED);
+                return Ok(());
+            }
+
             // Copy all submitted SQEs from guest linear memory upfront.
             let mut batch = Vec::with_capacity(sq_len);
             if sq_len > 0 {
@@ -1289,7 +1303,10 @@ fn register_kernel_abi(
                 }
                 match sqe.opcode {
                     OP_LOG => {
-                        let cqe = handle_guest_log(caller, &caps, &logs, &sqe);
+                        let Ok(cqe) = handle_guest_log(caller, &caps, &logs, &sqe) else {
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_IPC_SEND => {
@@ -1299,9 +1316,17 @@ fn register_kernel_abi(
                         let ch = {
                             let table = caps.lock().unwrap();
                             match table.get(handle, Rights::SEND) {
-                                Ok(ep) => {
+                                Ok(ep) if !ep.is_closed() => {
                                     let ChannelTransport::InProcess(ch) = ep.transport();
                                     Arc::clone(ch)
+                                }
+                                Ok(_) => {
+                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_ECLOSED,
+                                        aux: 0,
+                                    });
+                                    continue;
                                 }
                                 Err(_) => {
                                     ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
@@ -1325,12 +1350,8 @@ fn register_kernel_abi(
                         }
                         let fuel_units = byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
                         if caller.consume_fuel(fuel_units).is_err() {
-                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
-                                user_data: sqe.user_data,
-                                status: RING_ECLOSED,
-                                aux: 0,
-                            });
-                            continue;
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
                         }
                         let payload = {
                             let Some(mem) = caller.memory(0) else {
@@ -1400,9 +1421,17 @@ fn register_kernel_abi(
                         let ch = {
                             let table = caps.lock().unwrap();
                             match table.get(handle, Rights::RECV) {
-                                Ok(ep) => {
+                                Ok(ep) if !ep.is_closed() => {
                                     let ChannelTransport::InProcess(ch) = ep.transport();
                                     Arc::clone(ch)
+                                }
+                                Ok(_) => {
+                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                        user_data: sqe.user_data,
+                                        status: RING_ECLOSED,
+                                        aux: 0,
+                                    });
+                                    continue;
                                 }
                                 Err(_) => {
                                     ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
@@ -1426,8 +1455,12 @@ fn register_kernel_abi(
                         }
                         match ch.try_recv_bounded(sqe.len as usize, None) {
                             Ok(msg) => {
-                                let cqe =
-                                    finish_guest_recv_copy(caller, sqe.user_data, sqe.ptr, msg);
+                                let Ok(cqe) =
+                                    finish_guest_recv_copy(caller, sqe.user_data, sqe.ptr, msg)
+                                else {
+                                    rets[0] = Val::I32(RING_ECLOSED);
+                                    return Ok(());
+                                };
                                 ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                             }
                             Err(ChannelError::BufferTooSmall(needed)) => {
@@ -1752,7 +1785,10 @@ fn register_kernel_abi(
                 if !completed_recvs.is_empty() {
                     drop(block_guard.take());
                     for (user_data, ptr, msg) in completed_recvs {
-                        let cqe = finish_guest_recv_copy(caller, user_data, ptr, msg);
+                        let Ok(cqe) = finish_guest_recv_copy(caller, user_data, ptr, msg) else {
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                 }
@@ -1962,7 +1998,7 @@ impl CompletionRing {
                 endpoint,
                 data,
             } => {
-                if !endpoint.rights().contains(Rights::SEND) {
+                if endpoint.is_closed() || !endpoint.rights().contains(Rights::SEND) {
                     self.ready.push_back(Cqe {
                         user_data,
                         result: CqeResult::Sent(Err(ChannelError::Closed)),
@@ -1994,7 +2030,7 @@ impl CompletionRing {
                 user_data,
                 endpoint,
             } => {
-                if !endpoint.rights().contains(Rights::RECV) {
+                if endpoint.is_closed() || !endpoint.rights().contains(Rights::RECV) {
                     self.ready.push_back(Cqe {
                         user_data,
                         result: CqeResult::Received(Err(ChannelError::Closed)),
@@ -2027,8 +2063,11 @@ impl CompletionRing {
                     if let Some(outcome) = comp.outcome.take() {
                         Some(outcome)
                     } else {
-                        comp.ring_waiters
-                            .push((HOST_WAKE_TAG, self.ring.fd_handle()));
+                        comp.ring_waiters.push((
+                            self.waiter_id,
+                            HOST_WAKE_TAG,
+                            self.ring.fd_handle(),
+                        ));
                         None
                     }
                 };
@@ -2057,13 +2096,17 @@ impl CompletionRing {
                 let ts = Box::new(KernelTimespec::from_duration(duration));
                 let ring_tag = HOST_TIMER_TAG_BASE | self.next_timer_seq;
                 self.next_timer_seq = self.next_timer_seq.wrapping_add(1);
-                // SAFETY: `ts` is heap-pinned inside `HostPendingOp::Timeout` until CQE completes.
+                // SAFETY: `ts` is heap-pinned inside `HostPendingOp::Timeout` until CQE completes;
+                // on submission error we discard the unsubmitted SQE before dropping `ts`.
                 unsafe {
                     self.ring
                         .push_timeout(&*ts, 0, 0, ring_tag)
                         .map_err(|_| RingError::QueueFull)?;
                 }
-                self.ring.submit().map_err(RingError::Io)?;
+                if let Err(err) = self.ring.submit() {
+                    self.ring.discard_unsubmitted();
+                    return Err(RingError::Io(err));
+                }
                 self.pending.push(HostPendingOp::Timeout {
                     user_data,
                     ring_tag,
@@ -2085,9 +2128,27 @@ impl CompletionRing {
                         HostPendingOp::SendChannel { endpoint, .. }
                         | HostPendingOp::RecvChannel { endpoint, .. } => {
                             let ChannelTransport::InProcess(ch) = endpoint.transport();
-                            ch.remove_waiter(self.waiter_id);
+                            let still_shared = self.pending.iter().any(|other| match other {
+                                HostPendingOp::SendChannel { endpoint: ep, .. }
+                                | HostPendingOp::RecvChannel { endpoint: ep, .. } => {
+                                    let ChannelTransport::InProcess(other_ch) = ep.transport();
+                                    Arc::ptr_eq(ch, other_ch)
+                                }
+                                _ => false,
+                            });
+                            if !still_shared {
+                                ch.remove_waiter(self.waiter_id);
+                            }
                         }
-                        HostPendingOp::JoinDomain { .. } => {}
+                        HostPendingOp::JoinDomain { handle, .. } => {
+                            handle
+                                .completion
+                                .0
+                                .lock()
+                                .unwrap()
+                                .ring_waiters
+                                .retain(|(wid, _, _)| *wid != self.waiter_id);
+                        }
                         HostPendingOp::Timeout { ring_tag, .. } => {
                             if self
                                 .ring
@@ -2118,10 +2179,12 @@ impl CompletionRing {
     }
 
     fn poll_pending(&mut self) {
-        // 1. Drain Linux `io_uring` CQEs (timers + `IORING_OP_MSG_RING` wakeups).
+        // 1. Flush deferred `DEFER_TASKRUN` completions (e.g. expired timers after `poll()`),
+        //    then drain Linux `io_uring` CQEs.
+        let _ = self.ring.flush_deferred();
         let mut fired_timers = Vec::new();
         self.ring.drain_cqes(|cqe| {
-            if cqe.user_data >= HOST_TIMER_TAG_BASE && cqe.res == -libc::ETIME {
+            if cqe.user_data >= HOST_TIMER_TAG_BASE && cqe.res != -libc::ECANCELED {
                 fired_timers.push(cqe.user_data);
             }
         });
@@ -2254,7 +2317,16 @@ impl Drop for CompletionRing {
                     let ChannelTransport::InProcess(ch) = endpoint.transport();
                     ch.remove_waiter(self.waiter_id);
                 }
-                HostPendingOp::JoinDomain { .. } | HostPendingOp::Timeout { .. } => {}
+                HostPendingOp::JoinDomain { handle, .. } => {
+                    handle
+                        .completion
+                        .0
+                        .lock()
+                        .unwrap()
+                        .ring_waiters
+                        .retain(|(wid, _, _)| *wid != self.waiter_id);
+                }
+                HostPendingOp::Timeout { .. } => {}
             }
         }
     }
@@ -3622,5 +3694,179 @@ mod tests {
         assert_eq!(t_cqes.len(), 1);
         assert_eq!(t_cqes[0].user_data, 60);
         assert!(matches!(t_cqes[0].result, CqeResult::Timeout));
+    }
+
+    #[test]
+    fn ring_enter_caps_unreaped_cqes_and_aborts_immediately_on_fuel_trap() {
+        let kernel = Kernel::new(1);
+
+        // 1. Submitting with cq_cap=0 repeatedly hits MAX_READY_GUEST_CQES -> RING_ELIMIT (-4).
+        let mut flood = Module::default();
+        add_ring_enter_import(&mut flood);
+        flood.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        flood.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        flood.functions.push(1);
+        flood.exports.push(Export {
+            name: "flood".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        let mut body = Vec::new();
+        // Write 1 OP_TIMEOUT(0) SQE at mem[0..32]
+        push_sqe_instrs(&mut body, 0, OP_TIMEOUT, Instr::I32Const(0), 0, 0, 0, 1);
+        // Loop calling ring_enter(0, 1, 0, 0, 0) until rc < 0, return rc.
+        body.extend([
+            Instr::Loop(BlockType::Empty),
+            Instr::I32Const(0),
+            Instr::I32Const(1),
+            Instr::I32Const(0),
+            Instr::I32Const(0),
+            Instr::I32Const(0),
+            Instr::Call(0),
+            Instr::LocalTee(0),
+            Instr::I32Const(0),
+            Instr::I32GeS,
+            Instr::BrIf(0),
+            Instr::End,
+            Instr::LocalGet(0),
+            Instr::End,
+        ]);
+        flood.codes.push(FuncBody {
+            locals: vec![ValType::I32],
+            body,
+        });
+        let out = kernel
+            .spawn(DomainSpec::new(compile(flood), "flood"))
+            .unwrap()
+            .join();
+        assert_eq!(out.result, Ok(vec![Val::I32(RING_ELIMIT)]));
+
+        // 2. Fuel exhaustion on SQE 0 aborts immediately without parking on SQE 1 (long timeout).
+        let mut mid_fuel = Module::default();
+        add_ring_enter_import(&mut mid_fuel);
+        mid_fuel.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        mid_fuel.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        mid_fuel.functions.push(1);
+        mid_fuel.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        let mut mbody = Vec::new();
+        // SQE 0: large OP_LOG exceeding tiny fuel budget
+        push_sqe_instrs(&mut mbody, 5000, OP_LOG, Instr::I32Const(0), 0, 4096, 0, 1);
+        // SQE 1: 60-second OP_TIMEOUT (would hang test if SQE 0 did not abort immediately!)
+        push_sqe_instrs(
+            &mut mbody,
+            5032,
+            OP_TIMEOUT,
+            Instr::I32Const(0),
+            0,
+            0,
+            60_000_000_000,
+            2,
+        );
+        mbody.extend([
+            Instr::I32Const(5000),
+            Instr::I32Const(2),
+            Instr::I32Const(6000),
+            Instr::I32Const(2),
+            Instr::I32Const(2),
+            Instr::Call(0),
+            Instr::End,
+        ]);
+        mid_fuel.codes.push(FuncBody {
+            locals: vec![],
+            body: mbody,
+        });
+        let mut fspec = DomainSpec::new(compile(mid_fuel), "run");
+        fspec.caps.set_allow_log(true);
+        fspec.config.fuel_budget = 10;
+        let fout = kernel.spawn(fspec).unwrap().join();
+        assert_eq!(fout.result, Err(Trap::OutOfFuel));
+    }
+
+    #[test]
+    fn completion_ring_try_reap_flushes_defer_taskrun_timer_and_handles_max_duration() {
+        let mut ring = CompletionRing::new().expect("create CompletionRing");
+        ring.submit(Sqe::Timeout {
+            user_data: 1,
+            duration: Duration::from_millis(5),
+        })
+        .unwrap();
+
+        // Wait via external POSIX `poll()` on `as_raw_fd()`, then reap strictly via `try_reap()`.
+        let mut pfd = libc::pollfd {
+            fd: ring.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: Valid pointer to single `pollfd`.
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, 2000) };
+        assert!(
+            ready > 0,
+            "CompletionRing fd must signal POLLIN on timer expiry"
+        );
+        let cqe = ring
+            .try_reap()
+            .expect("try_reap must flush DEFER_TASKRUN timer completion without livelock");
+        assert_eq!(cqe.user_data, 1);
+        assert!(matches!(cqe.result, CqeResult::Timeout));
+
+        // Duration::MAX must clamp cleanly (no negative tv_sec / EINVAL deadlock) and cancel cleanly.
+        ring.submit(Sqe::Timeout {
+            user_data: 2,
+            duration: Duration::MAX,
+        })
+        .unwrap();
+        ring.submit(Sqe::Cancel {
+            user_data: 3,
+            target_user_data: 2,
+        })
+        .unwrap();
+        let cqes = ring.submit_and_wait(2).unwrap();
+        assert!(
+            cqes.iter()
+                .any(|c| c.user_data == 2 && matches!(c.result, CqeResult::Canceled))
+        );
+
+        // DomainHandle::join_timeout(Duration::MAX) must not panic on Instant overflow.
+        let kernel = Kernel::new(1);
+        let mut ok_mod = Module::default();
+        ok_mod.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        ok_mod.functions.push(0);
+        ok_mod.exports.push(Export {
+            name: "ok".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        ok_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::I32Const(123), Instr::End],
+        });
+        let h = kernel
+            .spawn(DomainSpec::new(compile(ok_mod), "ok"))
+            .unwrap();
+        let out = h.join_timeout(Duration::MAX).expect("join_timeout MAX");
+        assert_eq!(out.result, Ok(vec![Val::I32(123)]));
     }
 }
