@@ -132,6 +132,8 @@ pub(crate) struct TrapFrame {
     pub stack_guard_end: u64,
     pub mem_views: *const MemoryView,
     pub mem_count: usize,
+    pub trapped_fuel: u64,
+    pub has_trapped_fuel: u64,
 }
 
 impl Default for TrapFrame {
@@ -152,6 +154,8 @@ impl Default for TrapFrame {
             stack_guard_end: 0,
             mem_views: ptr::null(),
             mem_count: 0,
+            trapped_fuel: 0,
+            has_trapped_fuel: 0,
         }
     }
 }
@@ -319,6 +323,11 @@ unsafe extern "C" fn segv_handler(
                 };
 
                 if let Some(code) = trap_code {
+                    // Reconcile the live guest fuel counter in pinned register `r13`
+                    // (guaranteed to be the guest counter since `rip` is in JIT code).
+                    let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
+                    frame.trapped_fuel = live_r13.max(0) as u64;
+                    frame.has_trapped_fuel = 1;
                     frame.active = 0;
                     uc.uc_mcontext.gregs[libc::REG_RAX as usize] = code as i64;
                     uc.uc_mcontext.gregs[libc::REG_RSP as usize] = frame.saved_rsp as i64;

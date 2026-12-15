@@ -27,6 +27,12 @@ pub const NULL_REF: u64 = u64::MAX;
 /// Default per-slice fuel before invoking the preemption hook (if installed).
 pub const DEFAULT_FUEL_SLICE: u64 = 10_000;
 
+/// Bytes charged per fuel unit for bulk memory operations and host I/O copies.
+pub const FUEL_BYTES_PER_UNIT: usize = 64;
+
+/// Table elements charged per fuel unit for bulk table operations.
+pub const FUEL_ELEMS_PER_UNIT: usize = 8;
+
 /// Typed WebAssembly runtime value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Val {
@@ -249,6 +255,21 @@ impl<'a> HostCaller<'a> {
         dst.copy_from_slice(data);
         Ok(())
     }
+
+    /// Charges `units` of execution fuel from the running instance, yielding on
+    /// slice exhaustion and trapping with [`Trap::OutOfFuel`] if the budget runs dry.
+    pub fn consume_fuel(&mut self, units: u64) -> Result<(), Trap> {
+        let ctx_ptr: *mut VmCtx = &raw mut *self.instance.ctx;
+        // SAFETY: `ctx_ptr` belongs to the active instance whose live `r13` was
+        // synced to `ctx.fuel_remaining` before entering `rt_call_host`.
+        match unsafe { consume_fuel_units(ctx_ptr, units) } {
+            Ok(()) => Ok(()),
+            Err(code) => {
+                self.instance.pending_trap = Some(code);
+                Err(code.into_trap(None))
+            }
+        }
+    }
 }
 
 /// Host callback invoked by guest WASM imports.
@@ -366,6 +387,7 @@ pub struct Instance {
     ctx: Box<VmCtx>,
     trap_frame: Box<TrapFrame>,
     last_host_error: Option<String>,
+    pending_trap: Option<TrapCode>,
     total_memory_pages: u32,
     max_memory_pages: u32,
     total_table_elements: u32,
@@ -549,7 +571,8 @@ impl Instance {
         trap_frame.code_start = compiled.arena().base() as u64;
         trap_frame.code_end = compiled.arena().end() as u64;
 
-        let initial_slice = config.fuel_budget.min(config.fuel_slice.max(1));
+        let fuel_slice = config.fuel_slice.clamp(1, i64::MAX as u64);
+        let initial_slice = config.fuel_budget.min(fuel_slice);
         let remaining_budget = if config.fuel_budget == u64::MAX {
             u64::MAX
         } else {
@@ -564,7 +587,7 @@ impl Instance {
             call_rets: ptr::null_mut(),
             fuel_remaining: initial_slice,
             fuel_budget: remaining_budget,
-            fuel_slice: config.fuel_slice.max(1),
+            fuel_slice,
             fuel_yield_hook: None,
             yield_user_data: ptr::null_mut(),
             instance: ptr::null_mut(),
@@ -587,6 +610,7 @@ impl Instance {
             ctx,
             trap_frame,
             last_host_error: None,
+            pending_trap: None,
             total_memory_pages,
             max_memory_pages: config.max_memory_pages,
             total_table_elements,
@@ -720,6 +744,9 @@ impl Instance {
         ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
         self.sync_ctx_pointers();
         self.last_host_error = None;
+        self.pending_trap = None;
+        self.trap_frame.has_trapped_fuel = 0;
+        self.trap_frame.trapped_fuel = 0;
         for (i, v) in args.iter().enumerate() {
             self.call_args[i] = v.to_raw();
         }
@@ -774,6 +801,10 @@ impl Instance {
         };
 
         if code != 0 {
+            if self.trap_frame.has_trapped_fuel != 0 {
+                self.ctx.fuel_remaining = self.trap_frame.trapped_fuel;
+                self.trap_frame.has_trapped_fuel = 0;
+            }
             let err = self.last_host_error.take();
             return Err(TrapCode::from_u64(code).into_trap(err));
         }
@@ -909,35 +940,66 @@ pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
     unsafe { trap_now(ctx, TrapCode::from_u64(code)) }
 }
 
-/// Called when the register fuel counter `r13` reaches zero.
-///
-/// Deducts from `fuel_budget`, invokes the optional scheduler yield hook, and
-/// returns the refilled slice fuel count in `rax`.
-pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
+/// Refills `ctx.fuel_remaining` from `ctx.fuel_budget`, invoking the scheduler
+/// preemption hook between slices. Returns `Err(TrapCode::OutOfFuel)` when
+/// exhausted.
+unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
     let c = unsafe { &mut *ctx };
+    c.fuel_remaining = 0;
     if c.fuel_budget == 0 {
-        c.fuel_remaining = 0;
-        unsafe { trap_now(ctx, TrapCode::OutOfFuel) };
+        return Err(TrapCode::OutOfFuel);
     }
     if let Some(hook) = c.fuel_yield_hook {
         // Yield back to the per-core SMP scheduler so sibling domains run fairly.
         unsafe { hook(ctx) };
     }
-    // Re-check budget after returning from yield (domain may have been cancelled).
+    // Re-acquire reference after potential fiber switch across worker threads.
+    let c = unsafe { &mut *ctx };
     if c.fuel_budget == 0 {
         c.fuel_remaining = 0;
-        unsafe { trap_now(ctx, TrapCode::OutOfFuel) };
+        return Err(TrapCode::OutOfFuel);
     }
-    let slice = c.fuel_slice.max(1);
-    let next = if c.fuel_budget == u64::MAX {
+    let slice = c.fuel_slice.clamp(1, i64::MAX as u64);
+    let grant = if c.fuel_budget == u64::MAX {
         slice
     } else {
-        let grant = c.fuel_budget.min(slice);
-        c.fuel_budget -= grant;
-        grant
+        let g = c.fuel_budget.min(slice);
+        c.fuel_budget -= g;
+        g
     };
-    c.fuel_remaining = next;
-    next
+    c.fuel_remaining = grant;
+    Ok(grant)
+}
+
+/// Consumes `units` of fuel across one or more preemption slices.
+unsafe fn consume_fuel_units(ctx: *mut VmCtx, mut units: u64) -> Result<(), TrapCode> {
+    while units > 0 {
+        let avail = unsafe { (*ctx).fuel_remaining };
+        if avail == 0 {
+            unsafe { refill_fuel_slice(ctx)? };
+            continue;
+        }
+        let take = units.min(avail);
+        unsafe { (*ctx).fuel_remaining -= take };
+        units -= take;
+    }
+    Ok(())
+}
+
+/// Called when the register fuel counter `r13` underflows from `0` to `-1`.
+///
+/// Refills one slice from `fuel_budget`, yields to the scheduler if hooked,
+/// charges 1 unit for the check that triggered this refill, and returns the
+/// remaining slice count in `rax`.
+pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
+    match unsafe { refill_fuel_slice(ctx) } {
+        Ok(grant) => {
+            let after = grant - 1;
+            unsafe { (*ctx).fuel_remaining = after };
+            after
+        }
+        Err(code) => unsafe { trap_now(ctx, code) },
+    }
 }
 
 /// Dispatches an imported host function call.
@@ -951,6 +1013,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
         let sig = compiled.validated().func_type(import_idx);
         let cb = Arc::clone(&inst.host_funcs[import_idx as usize].1);
         let total_funcs = inst.func_ptrs.len();
+        inst.pending_trap = None;
 
         let mut stack_args = [Val::I32(0); 8];
         let mut heap_args: Vec<Val> = Vec::new();
@@ -972,48 +1035,55 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, import_idx: u32) -
             cb(&mut caller, args)
         }));
 
-        match call_outcome {
-            Ok(Ok(rets)) => {
-                if rets.len() != sig.results.len() {
-                    inst.last_host_error = Some(format!(
-                        "host import returned {} values, expected {}",
-                        rets.len(),
-                        sig.results.len()
-                    ));
-                    Err(TrapCode::HostError)
-                } else {
-                    let mut validation_err: Option<LinkError> = None;
-                    for (i, (&val, &expected)) in rets.iter().zip(sig.results.iter()).enumerate() {
-                        if let Err(err) = validate_host_val(i, val, expected, total_funcs) {
-                            validation_err = Some(err);
-                            break;
-                        }
-                    }
-                    if let Some(err) = validation_err {
-                        inst.last_host_error = Some(format!("host import invalid return: {err}"));
+        if let Some(code) = inst.pending_trap.take() {
+            Err(code)
+        } else {
+            match call_outcome {
+                Ok(Ok(rets)) => {
+                    if rets.len() != sig.results.len() {
+                        inst.last_host_error = Some(format!(
+                            "host import returned {} values, expected {}",
+                            rets.len(),
+                            sig.results.len()
+                        ));
                         Err(TrapCode::HostError)
                     } else {
-                        for (i, v) in rets.iter().enumerate() {
-                            inst.call_rets[i] = v.to_raw();
+                        let mut validation_err: Option<LinkError> = None;
+                        for (i, (&val, &expected)) in
+                            rets.iter().zip(sig.results.iter()).enumerate()
+                        {
+                            if let Err(err) = validate_host_val(i, val, expected, total_funcs) {
+                                validation_err = Some(err);
+                                break;
+                            }
                         }
-                        Ok(rets.first().map_or(0, |v| v.to_raw()))
+                        if let Some(err) = validation_err {
+                            inst.last_host_error =
+                                Some(format!("host import invalid return: {err}"));
+                            Err(TrapCode::HostError)
+                        } else {
+                            for (i, v) in rets.iter().enumerate() {
+                                inst.call_rets[i] = v.to_raw();
+                            }
+                            Ok(rets.first().map_or(0, |v| v.to_raw()))
+                        }
                     }
                 }
-            }
-            Ok(Err(msg)) => {
-                inst.last_host_error = Some(msg);
-                Err(TrapCode::HostError)
-            }
-            Err(payload) => {
-                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                    format!("host import panicked: {s}")
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    format!("host import panicked: {s}")
-                } else {
-                    "host import panicked".to_owned()
-                };
-                inst.last_host_error = Some(msg);
-                Err(TrapCode::HostError)
+                Ok(Err(msg)) => {
+                    inst.last_host_error = Some(msg);
+                    Err(TrapCode::HostError)
+                }
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        format!("host import panicked: {s}")
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        format!("host import panicked: {s}")
+                    } else {
+                        "host import panicked".to_owned()
+                    };
+                    inst.last_host_error = Some(msg);
+                    Err(TrapCode::HostError)
+                }
             }
         }
     };
@@ -1089,6 +1159,27 @@ pub(crate) unsafe extern "C" fn rt_memory_grow(ctx: *mut VmCtx, mem_idx: u32, de
     }
 }
 
+/// Reserves up to `rem_items` worth of chunked bulk work from the current fuel
+/// slice, yielding and refilling between slices. Total fuel charged is exact
+/// (`count.div_ceil(items_per_unit)`) and independent of `fuel_slice`.
+unsafe fn take_bulk_chunk(
+    ctx: *mut VmCtx,
+    rem_items: usize,
+    items_per_unit: usize,
+) -> Result<usize, TrapCode> {
+    let mut avail = unsafe { (*ctx).fuel_remaining };
+    if avail == 0 {
+        avail = unsafe { refill_fuel_slice(ctx)? };
+    }
+    let rem_units = rem_items.div_ceil(items_per_unit) as u64;
+    let take_units = rem_units.min(avail);
+    unsafe { (*ctx).fuel_remaining -= take_units };
+    let chunk = (take_units as usize)
+        .saturating_mul(items_per_unit)
+        .min(rem_items);
+    Ok(chunk)
+}
+
 pub(crate) unsafe extern "C" fn rt_memory_copy(
     ctx: *mut VmCtx,
     dst_mem: u32,
@@ -1098,27 +1189,79 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
     len: u32,
 ) {
     let res: Result<(), TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
         let d_start = dst_off as usize;
         let s_start = src_off as usize;
         let count = len as usize;
-        let d_end = d_start.checked_add(count);
-        let s_end = s_start.checked_add(count);
-        let d_len = inst.memories[dst_mem as usize].byte_len();
-        let s_len = inst.memories[src_mem as usize].byte_len();
-        match (d_end, s_end) {
-            (Some(de), Some(se)) if de <= d_len && se <= s_len => {
-                if count > 0 {
-                    let dst_ptr =
-                        unsafe { inst.memories[dst_mem as usize].base_ptr().add(d_start) };
-                    let src_ptr =
-                        unsafe { inst.memories[src_mem as usize].base_ptr().add(s_start) };
-                    // SAFETY: Bounds verified above; `ptr::copy` handles overlap when dst_mem == src_mem.
-                    unsafe { ptr::copy(src_ptr, dst_ptr, count) };
+        let bounds_ok = {
+            let inst = unsafe { &*(*ctx).instance };
+            let d_len = inst.memories[dst_mem as usize].byte_len();
+            let s_len = inst.memories[src_mem as usize].byte_len();
+            matches!(
+                (d_start.checked_add(count), s_start.checked_add(count)),
+                (Some(de), Some(se)) if de <= d_len && se <= s_len
+            )
+        };
+        if !bounds_ok {
+            Err(TrapCode::MemoryOutOfBounds)
+        } else if count == 0 {
+            Ok(())
+        } else if dst_mem == src_mem && d_start > s_start {
+            let mut rem = count;
+            let mut out = Ok(());
+            while rem > 0 {
+                match unsafe { take_bulk_chunk(ctx, rem, FUEL_BYTES_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let off = rem - chunk;
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        let dst_ptr = unsafe {
+                            inst.memories[dst_mem as usize]
+                                .base_ptr()
+                                .add(d_start + off)
+                        };
+                        let src_ptr = unsafe {
+                            inst.memories[src_mem as usize]
+                                .base_ptr()
+                                .add(s_start + off)
+                        };
+                        // SAFETY: Bounds verified above; copying high-to-low preserves forward overlap.
+                        unsafe { ptr::copy(src_ptr, dst_ptr, chunk) };
+                        rem = off;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
+                    }
                 }
-                Ok(())
             }
-            _ => Err(TrapCode::MemoryOutOfBounds),
+            out
+        } else {
+            let mut done = 0usize;
+            let mut out = Ok(());
+            while done < count {
+                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        let dst_ptr = unsafe {
+                            inst.memories[dst_mem as usize]
+                                .base_ptr()
+                                .add(d_start + done)
+                        };
+                        let src_ptr = unsafe {
+                            inst.memories[src_mem as usize]
+                                .base_ptr()
+                                .add(s_start + done)
+                        };
+                        // SAFETY: Bounds verified above; copying low-to-high preserves disjoint/backward overlap.
+                        unsafe { ptr::copy(src_ptr, dst_ptr, chunk) };
+                        done += chunk;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
+                    }
+                }
+            }
+            out
         }
     };
     if let Err(code) = res {
@@ -1134,16 +1277,33 @@ pub(crate) unsafe extern "C" fn rt_memory_fill(
     len: u32,
 ) {
     let res: Result<(), TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
-        let mem = &mut inst.memories[mem_idx as usize];
         let start = dst_off as usize;
         let count = len as usize;
-        match start.checked_add(count) {
-            Some(end) if end <= mem.byte_len() => {
-                mem.as_mut_slice()[start..end].fill(val as u8);
-                Ok(())
+        let bounds_ok = {
+            let inst = unsafe { &*(*ctx).instance };
+            let mem_len = inst.memories[mem_idx as usize].byte_len();
+            matches!(start.checked_add(count), Some(end) if end <= mem_len)
+        };
+        if !bounds_ok {
+            Err(TrapCode::MemoryOutOfBounds)
+        } else {
+            let mut done = 0usize;
+            let mut out = Ok(());
+            while done < count {
+                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        let mem = &mut inst.memories[mem_idx as usize];
+                        mem.as_mut_slice()[start + done..start + done + chunk].fill(val as u8);
+                        done += chunk;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
+                    }
+                }
             }
-            _ => Err(TrapCode::MemoryOutOfBounds),
+            out
         }
     };
     if let Err(code) = res {
@@ -1160,25 +1320,48 @@ pub(crate) unsafe extern "C" fn rt_memory_init(
     len: u32,
 ) {
     let res: Result<(), TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
-        let seg_slice: &[u8] = inst.data_segments[data_idx as usize]
-            .as_deref()
-            .unwrap_or(&[]);
         let d_start = dst_off as usize;
         let s_start = src_off as usize;
         let count = len as usize;
-        let mem_len = inst.memories[mem_idx as usize].byte_len();
-        match (d_start.checked_add(count), s_start.checked_add(count)) {
-            (Some(de), Some(se)) if de <= mem_len && se <= seg_slice.len() => {
-                if count > 0 {
-                    let src_ptr = unsafe { seg_slice.as_ptr().add(s_start) };
-                    let dst_ptr =
-                        unsafe { inst.memories[mem_idx as usize].base_ptr().add(d_start) };
-                    unsafe { ptr::copy_nonoverlapping(src_ptr, dst_ptr, count) };
+        let bounds_ok = {
+            let inst = unsafe { &*(*ctx).instance };
+            let seg_len = inst.data_segments[data_idx as usize]
+                .as_deref()
+                .map_or(0, <[u8]>::len);
+            let mem_len = inst.memories[mem_idx as usize].byte_len();
+            matches!(
+                (d_start.checked_add(count), s_start.checked_add(count)),
+                (Some(de), Some(se)) if de <= mem_len && se <= seg_len
+            )
+        };
+        if !bounds_ok {
+            Err(TrapCode::MemoryOutOfBounds)
+        } else {
+            let mut done = 0usize;
+            let mut out = Ok(());
+            while done < count {
+                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        let seg_slice: &[u8] = inst.data_segments[data_idx as usize]
+                            .as_deref()
+                            .unwrap_or(&[]);
+                        let src_ptr = unsafe { seg_slice.as_ptr().add(s_start + done) };
+                        let dst_ptr = unsafe {
+                            inst.memories[mem_idx as usize]
+                                .base_ptr()
+                                .add(d_start + done)
+                        };
+                        unsafe { ptr::copy_nonoverlapping(src_ptr, dst_ptr, chunk) };
+                        done += chunk;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
+                    }
                 }
-                Ok(())
             }
-            _ => Err(TrapCode::MemoryOutOfBounds),
+            out
         }
     };
     if let Err(code) = res {
@@ -1273,16 +1456,33 @@ pub(crate) unsafe extern "C" fn rt_table_fill(
     len: u32,
 ) {
     let res: Result<(), TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
-        let tab = &mut inst.tables[table_idx as usize];
         let start = dst as usize;
         let count = len as usize;
-        match start.checked_add(count) {
-            Some(end) if end <= tab.elems.len() => {
-                tab.elems[start..end].fill(val);
-                Ok(())
+        let bounds_ok = {
+            let inst = unsafe { &*(*ctx).instance };
+            let tab_len = inst.tables[table_idx as usize].elems.len();
+            matches!(start.checked_add(count), Some(end) if end <= tab_len)
+        };
+        if !bounds_ok {
+            Err(TrapCode::UndefinedElement)
+        } else {
+            let mut done = 0usize;
+            let mut out = Ok(());
+            while done < count {
+                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        let tab = &mut inst.tables[table_idx as usize];
+                        tab.elems[start + done..start + done + chunk].fill(val);
+                        done += chunk;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
+                    }
+                }
             }
-            _ => Err(TrapCode::UndefinedElement),
+            out
         }
     };
     if let Err(code) = res {
@@ -1299,32 +1499,73 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
     len: u32,
 ) {
     let res: Result<(), TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
         let d_start = dst as usize;
         let s_start = src as usize;
         let count = len as usize;
         let d_idx = dst_tab as usize;
         let s_idx = src_tab as usize;
-        let d_len = inst.tables[d_idx].elems.len();
-        let s_len = inst.tables[s_idx].elems.len();
-        match (d_start.checked_add(count), s_start.checked_add(count)) {
-            (Some(de), Some(se)) if de <= d_len && se <= s_len => {
-                if count > 0 {
-                    if d_idx == s_idx {
-                        inst.tables[d_idx].elems.copy_within(s_start..se, d_start);
-                    } else if d_idx < s_idx {
-                        let (left, right) = inst.tables.split_at_mut(s_idx);
-                        left[d_idx].elems[d_start..de]
-                            .copy_from_slice(&right[0].elems[s_start..se]);
-                    } else {
-                        let (left, right) = inst.tables.split_at_mut(d_idx);
-                        right[0].elems[d_start..de]
-                            .copy_from_slice(&left[s_idx].elems[s_start..se]);
+        let bounds_ok = {
+            let inst = unsafe { &*(*ctx).instance };
+            let d_len = inst.tables[d_idx].elems.len();
+            let s_len = inst.tables[s_idx].elems.len();
+            matches!(
+                (d_start.checked_add(count), s_start.checked_add(count)),
+                (Some(de), Some(se)) if de <= d_len && se <= s_len
+            )
+        };
+        if !bounds_ok {
+            Err(TrapCode::UndefinedElement)
+        } else if count == 0 {
+            Ok(())
+        } else if d_idx == s_idx && d_start > s_start {
+            let mut rem = count;
+            let mut out = Ok(());
+            while rem > 0 {
+                match unsafe { take_bulk_chunk(ctx, rem, FUEL_ELEMS_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let off = rem - chunk;
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        inst.tables[d_idx]
+                            .elems
+                            .copy_within(s_start + off..s_start + rem, d_start + off);
+                        rem = off;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
                     }
                 }
-                Ok(())
             }
-            _ => Err(TrapCode::UndefinedElement),
+            out
+        } else {
+            let mut done = 0usize;
+            let mut out = Ok(());
+            while done < count {
+                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        let ds = d_start + done;
+                        let de = ds + chunk;
+                        let ss = s_start + done;
+                        let se = ss + chunk;
+                        if d_idx == s_idx {
+                            inst.tables[d_idx].elems.copy_within(ss..se, ds);
+                        } else if d_idx < s_idx {
+                            let (left, right) = inst.tables.split_at_mut(s_idx);
+                            left[d_idx].elems[ds..de].copy_from_slice(&right[0].elems[ss..se]);
+                        } else {
+                            let (left, right) = inst.tables.split_at_mut(d_idx);
+                            right[0].elems[ds..de].copy_from_slice(&left[s_idx].elems[ss..se]);
+                        }
+                        done += chunk;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
+                    }
+                }
+            }
+            out
         }
     };
     if let Err(code) = res {
@@ -1341,23 +1582,44 @@ pub(crate) unsafe extern "C" fn rt_table_init(
     len: u32,
 ) {
     let res: Result<(), TrapCode> = {
-        let inst = unsafe { &mut *(*ctx).instance };
-        let seg: &[u64] = inst.elem_segments[elem_idx as usize]
-            .as_deref()
-            .unwrap_or(&[]);
         let d_start = dst as usize;
         let s_start = src as usize;
         let count = len as usize;
-        let tab = &mut inst.tables[table_idx as usize];
-        let d_len = tab.elems.len();
-        match (d_start.checked_add(count), s_start.checked_add(count)) {
-            (Some(de), Some(se)) if de <= d_len && se <= seg.len() => {
-                if count > 0 {
-                    tab.elems[d_start..de].copy_from_slice(&seg[s_start..se]);
+        let bounds_ok = {
+            let inst = unsafe { &*(*ctx).instance };
+            let seg_len = inst.elem_segments[elem_idx as usize]
+                .as_deref()
+                .map_or(0, <[u64]>::len);
+            let d_len = inst.tables[table_idx as usize].elems.len();
+            matches!(
+                (d_start.checked_add(count), s_start.checked_add(count)),
+                (Some(de), Some(se)) if de <= d_len && se <= seg_len
+            )
+        };
+        if !bounds_ok {
+            Err(TrapCode::UndefinedElement)
+        } else {
+            let mut done = 0usize;
+            let mut out = Ok(());
+            while done < count {
+                match unsafe { take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT) } {
+                    Ok(chunk) => {
+                        let inst = unsafe { &mut *(*ctx).instance };
+                        let seg: &[u64] = inst.elem_segments[elem_idx as usize]
+                            .as_deref()
+                            .unwrap_or(&[]);
+                        let tab = &mut inst.tables[table_idx as usize];
+                        tab.elems[d_start + done..d_start + done + chunk]
+                            .copy_from_slice(&seg[s_start + done..s_start + done + chunk]);
+                        done += chunk;
+                    }
+                    Err(code) => {
+                        out = Err(code);
+                        break;
+                    }
                 }
-                Ok(())
             }
-            _ => Err(TrapCode::UndefinedElement),
+            out
         }
     };
     if let Err(code) = res {
@@ -2149,5 +2411,297 @@ mod tests {
             hinst.call("huge", &[]),
             Err(LinkError::Trap(Trap::CallStackExhausted))
         );
+    }
+
+    #[test]
+    fn fuel_boundary_slice_invariance_trap_reconciliation_and_bulk_metering() {
+        use crate::binary::{BlockType, GlobalDef, GlobalType, MemArg, MemType};
+
+        // 1. Exact 1-check boundary: budget=0 traps, budget=1 succeeds with 0 remaining, next call traps.
+        let mut simple = Module::default();
+        simple.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        simple.functions.push(0);
+        simple.exports.push(Export {
+            name: "f".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        simple.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::I32Const(42), Instr::End],
+        });
+        let simple_c = compile(simple);
+
+        let mut i0 = Instance::instantiate(
+            Arc::clone(&simple_c),
+            &Imports::new(),
+            InstanceConfig {
+                fuel_budget: 0,
+                fuel_slice: 10,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(i0.call("f", &[]), Err(LinkError::Trap(Trap::OutOfFuel)));
+        assert_eq!(i0.fuel_remaining(), 0);
+
+        let mut i1 = Instance::instantiate(
+            simple_c,
+            &Imports::new(),
+            InstanceConfig {
+                fuel_budget: 1,
+                fuel_slice: 10,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(i1.call("f", &[]), Ok(vec![Val::I32(42)]));
+        assert_eq!(i1.fuel_remaining(), 0);
+        assert_eq!(i1.call("f", &[]), Err(LinkError::Trap(Trap::OutOfFuel)));
+
+        // 2. Slice-size invariance: infinite loop incrementing global 0 stops at identical count
+        //    under fuel_budget = 25 regardless of fuel_slice.
+        let mut loop_mod = Module::default();
+        loop_mod.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        loop_mod.globals.push(GlobalDef {
+            ty: GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+            },
+            init: vec![Instr::I32Const(0), Instr::End],
+        });
+        loop_mod.functions.push(0);
+        loop_mod.exports.extend([
+            Export {
+                name: "spin".to_owned(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+            Export {
+                name: "count".to_owned(),
+                kind: ExportKind::Global,
+                index: 0,
+            },
+        ]);
+        loop_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Loop(BlockType::Empty),
+                Instr::GlobalGet(0),
+                Instr::I32Const(1),
+                Instr::I32Add,
+                Instr::GlobalSet(0),
+                Instr::Br(0),
+                Instr::End,
+                Instr::End,
+            ],
+        });
+        let loop_c = compile(loop_mod);
+        for slice in [1u64, 2, 3, 5, 7, 25, 1000] {
+            let mut inst = Instance::instantiate(
+                Arc::clone(&loop_c),
+                &Imports::new(),
+                InstanceConfig {
+                    fuel_budget: 25,
+                    fuel_slice: slice,
+                    ..InstanceConfig::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                inst.call("spin", &[]),
+                Err(LinkError::Trap(Trap::OutOfFuel))
+            );
+            assert_eq!(inst.fuel_remaining(), 0);
+            // 1 entry check + 24 loop-head checks = 24 iterations!
+            assert_eq!(
+                inst.get_global("count").unwrap(),
+                Val::I32(24),
+                "slice={slice} diverged"
+            );
+        }
+
+        // 3. Fuel reconciliation across software trap (unreachable) and hardware trap (SIGSEGV OOB).
+        let mut trap_mod = Module::default();
+        trap_mod.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![],
+        });
+        trap_mod.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        trap_mod.functions.extend([0, 0]);
+        trap_mod.exports.extend([
+            Export {
+                name: "sw_trap".to_owned(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+            Export {
+                name: "hw_trap".to_owned(),
+                kind: ExportKind::Func,
+                index: 1,
+            },
+        ]);
+        // Runs `n` loop iterations then hits unreachable (or OOB load).
+        let make_loop_then = |tail: Vec<Instr>| -> FuncBody {
+            let mut body = vec![
+                Instr::Loop(BlockType::Empty),
+                Instr::LocalGet(0),
+                Instr::I32Const(1),
+                Instr::I32Sub,
+                Instr::LocalTee(0),
+                Instr::BrIf(0),
+                Instr::End,
+            ];
+            body.extend(tail);
+            body.push(Instr::End);
+            FuncBody {
+                locals: vec![],
+                body,
+            }
+        };
+        trap_mod
+            .codes
+            .push(make_loop_then(vec![Instr::Unreachable]));
+        trap_mod.codes.push(make_loop_then(vec![
+            Instr::I32Const(0x20000), // OOB for 1-page memory -> SIGSEGV
+            Instr::I32Load(MemArg {
+                align: 2,
+                offset: 0,
+                mem_idx: 0,
+            }),
+            Instr::Drop,
+        ]));
+        let trap_c = compile(trap_mod);
+        let mut tinst = Instance::instantiate(
+            trap_c,
+            &Imports::new(),
+            InstanceConfig {
+                fuel_budget: 100,
+                fuel_slice: 100,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        // 1 entry + 10 loop heads = 11 fuel consumed on software trap -> 89 remaining.
+        assert_eq!(
+            tinst.call("sw_trap", &[Val::I32(10)]),
+            Err(LinkError::Trap(Trap::Unreachable))
+        );
+        assert_eq!(tinst.fuel_remaining(), 89);
+        // 1 entry + 10 loop heads = 11 fuel consumed on hardware SIGSEGV trap -> 78 remaining.
+        assert_eq!(
+            tinst.call("hw_trap", &[Val::I32(10)]),
+            Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+        );
+        assert_eq!(tinst.fuel_remaining(), 78);
+
+        // 4. Bulk memory metering & chunked overlapping copy correctness under tiny slice.
+        let mut bulk = Module::default();
+        bulk.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32, ValType::I32],
+            results: vec![],
+        });
+        bulk.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        bulk.functions.extend([0, 0]);
+        bulk.exports.extend([
+            Export {
+                name: "fill".to_owned(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+            Export {
+                name: "copy".to_owned(),
+                kind: ExportKind::Func,
+                index: 1,
+            },
+        ]);
+        bulk.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::LocalGet(0),
+                    Instr::LocalGet(1),
+                    Instr::LocalGet(2),
+                    Instr::MemoryFill(0),
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::LocalGet(0),
+                    Instr::LocalGet(1),
+                    Instr::LocalGet(2),
+                    Instr::MemoryCopy { dst: 0, src: 0 },
+                    Instr::End,
+                ],
+            },
+        ]);
+        let bulk_c = compile(bulk);
+        // Filling 1024 bytes costs 1 (entry) + 16 (1024/64) = 17 fuel.
+        let mut binst = Instance::instantiate(
+            Arc::clone(&bulk_c),
+            &Imports::new(),
+            InstanceConfig {
+                fuel_budget: 20,
+                fuel_slice: 2,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        binst
+            .call("fill", &[Val::I32(0), Val::I32(0xab), Val::I32(1024)])
+            .unwrap();
+        assert_eq!(binst.fuel_remaining(), 3);
+        // Another 1024-byte fill exceeds remaining 3 fuel -> traps OutOfFuel.
+        assert_eq!(
+            binst.call("fill", &[Val::I32(0), Val::I32(0xcd), Val::I32(1024)]),
+            Err(LinkError::Trap(Trap::OutOfFuel))
+        );
+
+        // Chunked overlapping memory.copy across multiple slices (fuel_slice = 1 => 64-byte chunks).
+        let mut oinst = Instance::instantiate(
+            bulk_c,
+            &Imports::new(),
+            InstanceConfig {
+                fuel_budget: 1000,
+                fuel_slice: 1,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        {
+            let mem = oinst.memory_mut(0).unwrap();
+            for (i, b) in mem[..512].iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+        }
+        let expected_src: Vec<u8> = oinst.memory(0).unwrap()[0..300].to_vec();
+        // Forward overlap: dst=50, src=0, len=300
+        oinst
+            .call("copy", &[Val::I32(50), Val::I32(0), Val::I32(300)])
+            .unwrap();
+        assert_eq!(&oinst.memory(0).unwrap()[50..350], expected_src.as_slice());
+        // Backward overlap: dst=10, src=50, len=300
+        oinst
+            .call("copy", &[Val::I32(10), Val::I32(50), Val::I32(300)])
+            .unwrap();
+        assert_eq!(&oinst.memory(0).unwrap()[10..310], expected_src.as_slice());
     }
 }

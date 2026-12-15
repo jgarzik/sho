@@ -957,4 +957,74 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bulk_memory_fill_yields_and_cannot_starve_peer_on_single_worker() {
+        // Reproduces Review 1 #6: a domain repeatedly running large `memory.fill`
+        // must consume proportional fuel and yield between chunks so a sibling
+        // domain finishes promptly on a 1-worker kernel.
+        let kernel = Kernel::new(1);
+
+        let mut bully = Module::default();
+        bully.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        bully.memories.push(MemType {
+            limits: Limits {
+                min: 64, // 4 MiB
+                max: Some(64),
+            },
+        });
+        bully.functions.push(0);
+        bully.exports.push(Export {
+            name: "fill_loop".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        bully.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Loop(BlockType::Empty),
+                Instr::I32Const(0),
+                Instr::I32Const(0x55),
+                Instr::I32Const(4 * 1024 * 1024),
+                Instr::MemoryFill(0),
+                Instr::Br(0),
+                Instr::End,
+                Instr::End,
+            ],
+        });
+
+        let mut peer = Module::default();
+        peer.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        peer.functions.push(0);
+        peer.exports.push(Export {
+            name: "ok".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        peer.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::I32Const(7), Instr::End],
+        });
+
+        let mut bully_spec = DomainSpec::new(compile(bully), "fill_loop");
+        bully_spec.config.fuel_budget = 200_000;
+        bully_spec.config.fuel_slice = 5_000;
+        let h_bully = kernel.spawn(bully_spec).unwrap();
+        let h_peer = kernel.spawn(DomainSpec::new(compile(peer), "ok")).unwrap();
+
+        assert_eq!(h_peer.join().result, Ok(vec![Val::I32(7)]));
+        let bully_out = h_bully.join();
+        assert_eq!(bully_out.result, Err(Trap::OutOfFuel));
+        assert!(
+            bully_out.yields >= 10,
+            "expected chunked bulk yields, got {}",
+            bully_out.yields
+        );
+    }
 }

@@ -261,11 +261,17 @@ fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32) {
         asm.store64(Reg::R10, (i as i32) * 8, reg);
     }
 
+    // Sync live slice fuel before entering host code and reload on return so
+    // host imports can meter fuel and traps preserve exact fuel consumption.
+    asm.store64(VMCTX, offset_of!(VmCtx, fuel_remaining) as i32, FUEL);
+
     // Call `rt_call_host(vmctx, import_idx) -> primary_ret_in_rax`.
     asm.mov_rr64(Reg::Rdi, VMCTX);
     asm.mov_ri32(Reg::Rsi, import_idx);
     asm.mov_ri64(Reg::Rax, runtime::rt_call_host as *const () as usize as u64);
     asm.call_r(Reg::Rax);
+
+    asm.load64(FUEL, VMCTX, offset_of!(VmCtx, fuel_remaining) as i32);
 
     asm.pop(Reg::Rbp);
     asm.ret();
@@ -350,7 +356,20 @@ impl<'a> FuncCompiler<'a> {
         self.asm.load32(reg, Reg::Rbp, off);
     }
 
+    #[inline]
+    fn emit_sync_fuel_to_ctx(&mut self) {
+        self.asm
+            .store64(VMCTX, offset_of!(VmCtx, fuel_remaining) as i32, FUEL);
+    }
+
+    #[inline]
+    fn emit_reload_fuel_from_ctx(&mut self) {
+        self.asm
+            .load64(FUEL, VMCTX, offset_of!(VmCtx, fuel_remaining) as i32);
+    }
+
     fn emit_trap(&mut self, code: TrapCode) {
+        self.emit_sync_fuel_to_ctx();
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, code as u32);
         self.asm
@@ -359,9 +378,12 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_fuel_check(&mut self) {
+        // Exact slice-invariant metering: 1 fuel unit pays for 1 check.
+        // `r13` is always in `0..=i64::MAX`, so `sub r13, 1` stays >= 0 iff
+        // at least 1 unit was available in the current slice.
         let ok = self.asm.label();
         self.asm.sub_ri64(FUEL, 1);
-        self.asm.jcc(Cc::A, ok);
+        self.asm.jcc(Cc::Ge, ok);
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri64(
             Reg::Rax,
@@ -746,6 +768,7 @@ impl<'a> FuncCompiler<'a> {
 
             // Tables
             Instr::TableGet(table_idx) => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::Rdx);
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
@@ -755,6 +778,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::TableSet(table_idx) => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot64(Reg::Rcx); // val
                 self.pop_slot32(Reg::Rdx); // idx
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
@@ -774,6 +798,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::TableGrow(table_idx) => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::Rcx); // delta
                 self.pop_slot64(Reg::Rdx); // init_val
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
@@ -783,9 +808,11 @@ impl<'a> FuncCompiler<'a> {
                     runtime::rt_table_grow as *const () as usize as u64,
                 );
                 self.asm.call_r(Reg::Rax);
+                self.emit_reload_fuel_from_ctx();
                 self.push_slot(Reg::Rax);
             }
             Instr::TableFill(table_idx) => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::R8); // len
                 self.pop_slot64(Reg::Rcx); // val
                 self.pop_slot32(Reg::Rdx); // dst
@@ -796,8 +823,10 @@ impl<'a> FuncCompiler<'a> {
                     runtime::rt_table_fill as *const () as usize as u64,
                 );
                 self.asm.call_r(Reg::Rax);
+                self.emit_reload_fuel_from_ctx();
             }
             Instr::TableCopy { dst, src } => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::R9); // len
                 self.pop_slot32(Reg::R8); // src_off
                 self.pop_slot32(Reg::Rcx); // dst_off
@@ -809,11 +838,13 @@ impl<'a> FuncCompiler<'a> {
                     runtime::rt_table_copy as *const () as usize as u64,
                 );
                 self.asm.call_r(Reg::Rax);
+                self.emit_reload_fuel_from_ctx();
             }
             Instr::TableInit {
                 elem_idx,
                 table_idx,
             } => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::R9); // len
                 self.pop_slot32(Reg::R8); // src_off
                 self.pop_slot32(Reg::Rcx); // dst_off
@@ -825,6 +856,7 @@ impl<'a> FuncCompiler<'a> {
                     runtime::rt_table_init as *const () as usize as u64,
                 );
                 self.asm.call_r(Reg::Rax);
+                self.emit_reload_fuel_from_ctx();
             }
             Instr::ElemDrop(elem_idx) => {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
@@ -930,6 +962,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::MemoryCopy { dst, src } => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::R9); // len
                 self.pop_slot32(Reg::R8); // src_off
                 self.pop_slot32(Reg::Rcx); // dst_off
@@ -941,8 +974,10 @@ impl<'a> FuncCompiler<'a> {
                     runtime::rt_memory_copy as *const () as usize as u64,
                 );
                 self.asm.call_r(Reg::Rax);
+                self.emit_reload_fuel_from_ctx();
             }
             Instr::MemoryFill(mem_idx) => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::R8); // len
                 self.pop_slot32(Reg::Rcx); // val
                 self.pop_slot32(Reg::Rdx); // dst_off
@@ -953,8 +988,10 @@ impl<'a> FuncCompiler<'a> {
                     runtime::rt_memory_fill as *const () as usize as u64,
                 );
                 self.asm.call_r(Reg::Rax);
+                self.emit_reload_fuel_from_ctx();
             }
             Instr::MemoryInit { data_idx, mem_idx } => {
+                self.emit_sync_fuel_to_ctx();
                 self.pop_slot32(Reg::R9); // len
                 self.pop_slot32(Reg::R8); // src_off
                 self.pop_slot32(Reg::Rcx); // dst_off
@@ -966,6 +1003,7 @@ impl<'a> FuncCompiler<'a> {
                     runtime::rt_memory_init as *const () as usize as u64,
                 );
                 self.asm.call_r(Reg::Rax);
+                self.emit_reload_fuel_from_ctx();
             }
             Instr::DataDrop(data_idx) => {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
@@ -1467,6 +1505,7 @@ impl<'a> FuncCompiler<'a> {
         let num_results = callee.results.len();
         let canon = self.type_canon_ids[type_idx as usize];
 
+        self.emit_sync_fuel_to_ctx();
         self.pop_slot32(Reg::Rdx); // elem_idx
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
@@ -1497,6 +1536,7 @@ impl<'a> FuncCompiler<'a> {
             .len();
         let canon = self.type_canon_ids[type_idx as usize];
 
+        self.emit_sync_fuel_to_ctx();
         self.pop_slot32(Reg::Rdx); // elem_idx
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
@@ -1762,6 +1802,7 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_helper_ctx_u32(&mut self, addr: usize) {
+        self.emit_sync_fuel_to_ctx();
         self.pop_slot32(Reg::Rsi);
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri64(Reg::Rax, addr as u64);
@@ -1770,6 +1811,7 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_helper_ctx_u64(&mut self, addr: usize) {
+        self.emit_sync_fuel_to_ctx();
         self.pop_slot64(Reg::Rsi);
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri64(Reg::Rax, addr as u64);
