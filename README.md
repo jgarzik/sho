@@ -51,12 +51,12 @@ rustup target add wasm32-unknown-unknown
 cargo test --release --locked
 ```
 
-Build the release binary and run a WebAssembly module or JavaScript snippet
-inside the sandbox:
+Build the release binary and evaluate JavaScript inside the sandboxed
+`wasm/js` component (or run any `.wasm` module directly):
 
 ```bash
 cargo build --release --locked
-target/release/sho --help
+target/release/sho js -e 'const sq = x => x * x; console.log("hi"); sq(7)'
 ```
 
 For development checks, run formatting, lints, and both debug (overflow
