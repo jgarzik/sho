@@ -5,9 +5,9 @@
 //! WebAssembly on isolated [`FiberStack`]s, preempted by fuel-slice expiry and
 //! suspended cleanly on blocking capability-checked IPC.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 
 use crate::binary::ValType;
@@ -52,9 +52,11 @@ impl DomainSpec {
     }
 }
 
-/// Handle returned by [`Kernel::spawn`] to await a domain's completion.
+/// Handle returned by [`Kernel::spawn`] to await or cancel a domain.
 pub struct DomainHandle {
     id: DomainId,
+    slot: Weak<DomainSlot>,
+    shared: Weak<KernelShared>,
     completion: Arc<(Mutex<Option<DomainOutcome>>, Condvar)>,
 }
 
@@ -63,7 +65,20 @@ impl DomainHandle {
         self.id
     }
 
-    /// Blocks the caller until the domain finishes or traps.
+    /// Requests asynchronous cancellation of this domain.
+    ///
+    /// If the domain is still running, queued, or parked on blocking IPC, it
+    /// wakes and terminates cleanly with [`Trap::Cancelled`], closing all
+    /// owned IPC endpoints. Calling `cancel` on an already-finished domain is
+    /// a no-op.
+    pub fn cancel(&self) {
+        if let (Some(slot), Some(shared)) = (self.slot.upgrade(), self.shared.upgrade()) {
+            slot.cancelled.store(true, Ordering::SeqCst);
+            shared.wake_domain(&slot);
+        }
+    }
+
+    /// Blocks the caller until the domain finishes, traps, or is cancelled.
     pub fn join(self) -> DomainOutcome {
         let (lock, cv) = &*self.completion;
         let mut guard = lock.lock().unwrap();
@@ -100,17 +115,20 @@ struct DomainExec {
     stack: FiberStack,
     saved_rsp: usize,
     worker_sched_rsp: usize,
+    started: bool,
     yield_reason: YieldReason,
     yields: u64,
     outcome: Option<Result<Vec<Val>, Trap>>,
     caps: Arc<Mutex<CapTable>>,
     logs: Arc<Mutex<Vec<String>>>,
+    _cancelled: Arc<AtomicBool>,
 }
 
 /// Shared scheduler cell for one domain.
 struct DomainSlot {
     id: DomainId,
     home_worker: usize,
+    cancelled: Arc<AtomicBool>,
     state: Mutex<SchedState>,
     exec: Mutex<Option<Box<DomainExec>>>,
     completion: Arc<(Mutex<Option<DomainOutcome>>, Condvar)>,
@@ -122,6 +140,7 @@ struct WorkerQueue {
 
 struct KernelShared {
     workers: Vec<WorkerQueue>,
+    live_domains: Mutex<HashMap<DomainId, Arc<DomainSlot>>>,
     shutdown: AtomicBool,
     next_domain_id: AtomicU64,
     wake_lock: Mutex<()>,
@@ -180,6 +199,10 @@ impl KernelShared {
             .iter()
             .any(|w| !w.local.lock().unwrap().is_empty())
     }
+
+    fn has_live_domains(&self) -> bool {
+        !self.live_domains.lock().unwrap().is_empty()
+    }
 }
 
 /// Thread-local active domain pointer so host capability imports (`sho.ipc_*`)
@@ -194,36 +217,67 @@ thread_local! {
     static ACTIVE_FIBER: std::cell::RefCell<Option<ActiveFiberCtx>> = const { std::cell::RefCell::new(None) };
 }
 
-fn current_fiber_yield(reason: YieldReason) {
-    let (save_rsp_ptr, sched_rsp) = ACTIVE_FIBER.with(|cell| {
+#[inline(never)]
+fn set_active_fiber(ctx: ActiveFiberCtx) {
+    ACTIVE_FIBER.with(|cell| {
+        *cell.borrow_mut() = Some(ctx);
+    });
+}
+
+#[inline(never)]
+fn clear_active_fiber() {
+    ACTIVE_FIBER.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+#[inline(never)]
+fn current_fiber_yield(reason: YieldReason) -> bool {
+    let maybe_ptrs = ACTIVE_FIBER.with(|cell| {
         let borrow = cell.borrow();
-        let ctx = borrow.as_ref().expect("called inside active kernel fiber");
+        let ctx = borrow.as_ref()?;
         let exec = unsafe { &mut *ctx.exec_ptr };
         exec.yield_reason = reason;
         exec.yields += 1;
-        (&raw mut exec.saved_rsp, exec.worker_sched_rsp)
+        Some((&raw mut exec.saved_rsp, exec.worker_sched_rsp))
     });
+    let Some((save_rsp_ptr, sched_rsp)) = maybe_ptrs else {
+        return false;
+    };
     // SAFETY: Switching back to the owning worker's scheduler stack.
     unsafe { fiber_switch(save_rsp_ptr, sched_rsp) };
+    true
 }
 
 unsafe extern "C" fn kernel_fuel_yield_hook(_ctx: *mut VmCtx) {
-    current_fiber_yield(YieldReason::Preempt);
+    let _ = current_fiber_yield(YieldReason::Preempt);
+}
+
+/// Runs `start` (if present) and the entry export inside a nested Rust frame so
+/// all owned locals (`entry_export`, `args`, intermediate errors) are dropped
+/// before `fiber_entry`'s final non-returning `fiber_switch`.
+#[inline(never)]
+fn run_fiber_body(exec: &mut DomainExec) {
+    let export = std::mem::take(&mut exec.entry_export);
+    let args = std::mem::take(&mut exec.args);
+    let res = match exec.instance.run_start() {
+        Ok(()) => match exec.instance.call(&export, &args) {
+            Ok(vals) => Ok(vals),
+            Err(LinkError::Trap(t)) => Err(t),
+            Err(other) => Err(Trap::HostError(other.to_string())),
+        },
+        Err(t) => Err(t),
+    };
+    exec.outcome = Some(res);
 }
 
 extern "C" fn fiber_entry(arg: *mut u8) -> ! {
     // SAFETY: `arg` points to the active `DomainExec` owned exclusively while running.
     let exec = unsafe { &mut *arg.cast::<DomainExec>() };
-    let export = exec.entry_export.clone();
-    let args = exec.args.clone();
-    let res = match exec.instance.call(&export, &args) {
-        Ok(vals) => Ok(vals),
-        Err(LinkError::Trap(t)) => Err(t),
-        Err(other) => Err(Trap::HostError(other.to_string())),
-    };
-    exec.outcome = Some(res);
+    run_fiber_body(exec);
     exec.yield_reason = YieldReason::Finished;
     // SAFETY: Switch back to the scheduler worker for teardown; never resumed.
+    // All non-Copy locals were dropped when `run_fiber_body` returned.
     unsafe { fiber_switch(&raw mut exec.saved_rsp, exec.worker_sched_rsp) };
     unreachable!("completed fiber resumed");
 }
@@ -246,6 +300,7 @@ impl Kernel {
             .collect();
         let shared = Arc::new(KernelShared {
             workers,
+            live_domains: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
             next_domain_id: AtomicU64::new(1),
             wake_lock: Mutex::new(()),
@@ -291,11 +346,13 @@ impl Kernel {
         let mut imports = spec.extra_imports;
         register_kernel_abi(&mut imports, Arc::clone(&caps), Arc::clone(&logs));
 
-        let mut instance = Instance::instantiate(spec.module, &imports, spec.config)?;
+        let mut instance = Instance::instantiate_unstarted(spec.module, &imports, spec.config)?;
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
         let (guard_start, guard_end) = stack.guard_range();
+        let cancelled = Arc::new(AtomicBool::new(false));
         instance.set_stack_guard(guard_start, guard_end, stack.host_stack_limit());
         instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
+        instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
 
         let mut exec = Box::new(DomainExec {
             entry_export: spec.entry_export,
@@ -304,11 +361,13 @@ impl Kernel {
             stack,
             saved_rsp: 0,
             worker_sched_rsp: 0,
+            started: false,
             yield_reason: YieldReason::None,
             yields: 0,
             outcome: None,
             caps,
             logs,
+            _cancelled: Arc::clone(&cancelled),
         });
         let exec_raw: *mut DomainExec = &raw mut *exec;
         exec.saved_rsp = exec.stack.init_frame(fiber_entry, exec_raw.cast::<u8>());
@@ -317,19 +376,43 @@ impl Kernel {
         let slot = Arc::new(DomainSlot {
             id,
             home_worker,
+            cancelled,
             state: Mutex::new(SchedState::Runnable),
             exec: Mutex::new(Some(exec)),
             completion: Arc::clone(&completion),
         });
 
+        self.shared
+            .live_domains
+            .lock()
+            .unwrap()
+            .insert(id, Arc::clone(&slot));
+        let handle = DomainHandle {
+            id,
+            slot: Arc::downgrade(&slot),
+            shared: Arc::downgrade(&self.shared),
+            completion,
+        };
         self.shared.enqueue(slot);
-        Ok(DomainHandle { id, completion })
+        Ok(handle)
     }
 }
 
 impl Drop for Kernel {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        let live: Vec<Arc<DomainSlot>> = self
+            .shared
+            .live_domains
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for slot in &live {
+            slot.cancelled.store(true, Ordering::SeqCst);
+            self.shared.wake_domain(slot);
+        }
         {
             let _g = self.shared.wake_lock.lock().unwrap();
             self.shared.wake_cv.notify_all();
@@ -343,21 +426,50 @@ impl Drop for Kernel {
 fn worker_loop(worker_id: usize, shared: Arc<KernelShared>) {
     ensure_thread_alt_stack().expect("install worker alternate signal stack");
     loop {
-        let Some(slot) = shared.pop_or_steal(worker_id) else {
-            if shared.shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            let guard = shared.wake_lock.lock().unwrap();
-            if shared.shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            if !shared.has_any_runnable() {
-                let _guard = shared.wake_cv.wait(guard).unwrap();
-            }
+        if let Some(slot) = shared.pop_or_steal(worker_id) {
+            run_domain_slice(&shared, slot);
             continue;
-        };
+        }
+        let guard = shared.wake_lock.lock().unwrap();
+        if shared.shutdown.load(Ordering::SeqCst) && !shared.has_live_domains() {
+            return;
+        }
+        if !shared.has_any_runnable() {
+            let _guard = shared.wake_cv.wait(guard).unwrap();
+        }
+    }
+}
 
-        run_domain_slice(&shared, slot);
+fn finish_domain(
+    shared: &Arc<KernelShared>,
+    slot: &Arc<DomainSlot>,
+    exec: Box<DomainExec>,
+    result: Result<Vec<Val>, Trap>,
+) {
+    // Teardown: close all owned IPC endpoints so peers unblock immediately.
+    exec.caps.lock().unwrap().close_all();
+    let logs = std::mem::take(&mut *exec.logs.lock().unwrap());
+    let outcome = DomainOutcome {
+        result,
+        logs,
+        yields: exec.yields,
+    };
+    // Drop `exec` (linear memory + fiber stack) before notifying waiter.
+    drop(exec);
+    *slot.state.lock().unwrap() = SchedState::Finished;
+    let remaining_live = {
+        let mut live = shared.live_domains.lock().unwrap();
+        live.remove(&slot.id);
+        live.len()
+    };
+    {
+        let (lock, cv) = &*slot.completion;
+        *lock.lock().unwrap() = Some(outcome);
+        cv.notify_all();
+    }
+    if remaining_live == 0 && shared.shutdown.load(Ordering::SeqCst) {
+        let _g = shared.wake_lock.lock().unwrap();
+        shared.wake_cv.notify_all();
     }
 }
 
@@ -376,27 +488,32 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
         .unwrap()
         .take()
         .expect("runnable domain holds exec state");
+
+    // If cancelled before ever starting its fiber, tear down immediately with zero
+    // suspended Rust frames on the fiber stack.
+    if !exec.started && slot.cancelled.load(Ordering::SeqCst) {
+        finish_domain(shared, &slot, exec, Err(Trap::Cancelled));
+        return;
+    }
+
+    exec.started = true;
     exec.yield_reason = YieldReason::None;
 
     let exec_ptr: *mut DomainExec = &raw mut *exec;
     let trap_frame_ptr = exec.instance.trap_frame_ptr();
     let prev_trap = swap_active_trap_frame(trap_frame_ptr);
 
-    ACTIVE_FIBER.with(|cell| {
-        *cell.borrow_mut() = Some(ActiveFiberCtx {
-            exec_ptr,
-            slot: Arc::clone(&slot),
-            shared: Arc::clone(shared),
-        });
+    set_active_fiber(ActiveFiberCtx {
+        exec_ptr,
+        slot: Arc::clone(&slot),
+        shared: Arc::clone(shared),
     });
 
     // SAFETY: `exec` is pinned in its `Box` for the entire slice; switches into the fiber
     // stack and returns when the fiber yields, blocks, or finishes.
     unsafe { fiber_switch(&raw mut exec.worker_sched_rsp, exec.saved_rsp) };
 
-    ACTIVE_FIBER.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
+    clear_active_fiber();
     swap_active_trap_frame(prev_trap);
 
     let reason = exec.yield_reason;
@@ -412,8 +529,13 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
                 let mut st = slot.state.lock().unwrap();
                 match *st {
                     SchedState::Blocking => {
-                        *st = SchedState::Parked;
-                        false
+                        if slot.cancelled.load(Ordering::SeqCst) {
+                            *st = SchedState::Runnable;
+                            true
+                        } else {
+                            *st = SchedState::Parked;
+                            false
+                        }
                     }
                     SchedState::NotifiedWhileBlocking => {
                         *st = SchedState::Runnable;
@@ -427,21 +549,8 @@ fn run_domain_slice(shared: &Arc<KernelShared>, slot: Arc<DomainSlot>) {
             }
         }
         YieldReason::Finished | YieldReason::None => {
-            // Teardown: close all owned IPC endpoints so peers unblock immediately.
-            exec.caps.lock().unwrap().close_all();
-            let logs = std::mem::take(&mut *exec.logs.lock().unwrap());
             let result = exec.outcome.take().unwrap_or(Err(Trap::Unreachable));
-            let outcome = DomainOutcome {
-                result,
-                logs,
-                yields: exec.yields,
-            };
-            // Drop `exec` (linear memory + fiber stack) before notifying waiter.
-            drop(exec);
-            *slot.state.lock().unwrap() = SchedState::Finished;
-            let (lock, cv) = &*slot.completion;
-            *lock.lock().unwrap() = Some(outcome);
-            cv.notify_all();
+            finish_domain(shared, &slot, exec, result);
         }
     }
 }
@@ -506,6 +615,10 @@ fn register_kernel_abi(
                 };
 
                 loop {
+                    if caller.is_cancelled() {
+                        caller.mark_cancelled();
+                        return Ok(vec![Val::I32(-2)]);
+                    }
                     let transport = {
                         let table = caps.lock().unwrap();
                         match table.get(handle, Rights::SEND) {
@@ -513,7 +626,14 @@ fn register_kernel_abi(
                             Err(_) => return Ok(vec![Val::I32(-1)]),
                         }
                     };
-                    let waiter = prepare_block_waiter();
+                    let (waiter, dom_id) = match prepare_block_waiter() {
+                        BlockPrep::Ready(id, wake) => (Some((id, wake)), Some(id)),
+                        BlockPrep::Cancelled => {
+                            caller.mark_cancelled();
+                            return Ok(vec![Val::I32(-2)]);
+                        }
+                        BlockPrep::NoActiveFiber => (None, None),
+                    };
                     let ChannelTransport::InProcess(ch) = transport;
                     match ch.try_send(payload, waiter) {
                         Ok(()) => {
@@ -522,7 +642,22 @@ fn register_kernel_abi(
                         }
                         Err((ChannelError::Full, returned)) => {
                             payload = returned;
-                            current_fiber_yield(YieldReason::Blocked);
+                            let Some(id) = dom_id else {
+                                return Err(
+                                    "blocking ipc_send requires an active kernel fiber".to_owned()
+                                );
+                            };
+                            if !current_fiber_yield(YieldReason::Blocked) {
+                                ch.remove_waiter(id);
+                                return Err(
+                                    "blocking ipc_send requires an active kernel fiber".to_owned()
+                                );
+                            }
+                            if caller.is_cancelled() {
+                                ch.remove_waiter(id);
+                                caller.mark_cancelled();
+                                return Ok(vec![Val::I32(-2)]);
+                            }
                         }
                         Err((ChannelError::Closed, _)) => {
                             cancel_block_state();
@@ -553,6 +688,10 @@ fn register_kernel_abi(
                 let buf_cap = args[2].as_i32().unwrap() as u32;
 
                 loop {
+                    if caller.is_cancelled() {
+                        caller.mark_cancelled();
+                        return Ok(vec![Val::I32(-2)]);
+                    }
                     let transport = {
                         let table = caps.lock().unwrap();
                         match table.get(handle, Rights::RECV) {
@@ -560,7 +699,14 @@ fn register_kernel_abi(
                             Err(_) => return Ok(vec![Val::I32(-1)]),
                         }
                     };
-                    let waiter = prepare_block_waiter();
+                    let (waiter, dom_id) = match prepare_block_waiter() {
+                        BlockPrep::Ready(id, wake) => (Some((id, wake)), Some(id)),
+                        BlockPrep::Cancelled => {
+                            caller.mark_cancelled();
+                            return Ok(vec![Val::I32(-2)]);
+                        }
+                        BlockPrep::NoActiveFiber => (None, None),
+                    };
                     let ChannelTransport::InProcess(ch) = transport;
                     match ch.try_recv(waiter) {
                         Ok(msg) => {
@@ -574,7 +720,22 @@ fn register_kernel_abi(
                             return Ok(vec![Val::I32(msg.len() as i32)]);
                         }
                         Err(ChannelError::Empty) => {
-                            current_fiber_yield(YieldReason::Blocked);
+                            let Some(id) = dom_id else {
+                                return Err(
+                                    "blocking ipc_recv requires an active kernel fiber".to_owned()
+                                );
+                            };
+                            if !current_fiber_yield(YieldReason::Blocked) {
+                                ch.remove_waiter(id);
+                                return Err(
+                                    "blocking ipc_recv requires an active kernel fiber".to_owned()
+                                );
+                            }
+                            if caller.is_cancelled() {
+                                ch.remove_waiter(id);
+                                caller.mark_cancelled();
+                                return Ok(vec![Val::I32(-2)]);
+                            }
                         }
                         Err(ChannelError::Closed) => {
                             cancel_block_state();
@@ -629,19 +790,39 @@ fn register_kernel_abi(
     }
 }
 
-fn prepare_block_waiter() -> Option<(DomainId, WakeFn)> {
+enum BlockPrep {
+    Ready(DomainId, WakeFn),
+    Cancelled,
+    NoActiveFiber,
+}
+
+#[inline(never)]
+fn prepare_block_waiter() -> BlockPrep {
     ACTIVE_FIBER.with(|cell| {
         let borrow = cell.borrow();
-        let ctx = borrow.as_ref()?;
-        *ctx.slot.state.lock().unwrap() = SchedState::Blocking;
-        let slot = Arc::clone(&ctx.slot);
-        let shared = Arc::clone(&ctx.shared);
-        let dom_id = slot.id;
-        let wake: WakeFn = Arc::new(move |_| shared.wake_domain(&slot));
-        Some((dom_id, wake))
+        let Some(ctx) = borrow.as_ref() else {
+            return BlockPrep::NoActiveFiber;
+        };
+        let mut st = ctx.slot.state.lock().unwrap();
+        if ctx.slot.cancelled.load(Ordering::SeqCst) {
+            return BlockPrep::Cancelled;
+        }
+        *st = SchedState::Blocking;
+        drop(st);
+        let slot_weak = Arc::downgrade(&ctx.slot);
+        let shared_weak = Arc::downgrade(&ctx.shared);
+        let dom_id = ctx.slot.id;
+        // Weak references break the DomainSlot -> CapTable -> Channel -> WakeFn -> DomainSlot cycle.
+        let wake: WakeFn = Arc::new(move |_| {
+            if let (Some(slot), Some(shared)) = (slot_weak.upgrade(), shared_weak.upgrade()) {
+                shared.wake_domain(&slot);
+            }
+        });
+        BlockPrep::Ready(dom_id, wake)
     })
 }
 
+#[inline(never)]
 fn cancel_block_state() {
     ACTIVE_FIBER.with(|cell| {
         if let Some(ctx) = cell.borrow().as_ref() {
@@ -1026,5 +1207,259 @@ mod tests {
             "expected chunked bulk yields, got {}",
             bully_out.yields
         );
+    }
+
+    #[test]
+    fn start_runs_on_domain_fiber_for_blocking_ipc_infinite_loop_and_traps() {
+        let kernel = Kernel::new(2);
+
+        // 1. Blocking `ipc_recv` inside `start` parks cleanly, resumes on delivery, then runs export.
+        let (tx, rx) = kernel.create_channel(2, 64);
+        let mut caps = CapTable::new();
+        let h_rx = caps.insert(rx).unwrap();
+
+        let mut start_ipc = Module::default();
+        start_ipc.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32, ValType::I32],
+            results: vec![ValType::I32],
+        }); // 0: ipc_recv
+        start_ipc.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        }); // 1: start
+        start_ipc.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        }); // 2: read_byte
+        start_ipc.imports.push(Import {
+            module: "sho".to_owned(),
+            name: "ipc_recv".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        start_ipc.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+            },
+        });
+        start_ipc.functions.extend([1, 2]);
+        start_ipc.start = Some(1);
+        start_ipc.exports.push(Export {
+            name: "read".to_owned(),
+            kind: ExportKind::Func,
+            index: 2,
+        });
+        start_ipc.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::I32Const(h_rx.raw() as i32),
+                    Instr::I32Const(0),
+                    Instr::I32Const(16),
+                    Instr::Call(0),
+                    Instr::Drop,
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::I32Const(0),
+                    Instr::I32Load(MemArg {
+                        align: 2,
+                        offset: 0,
+                        mem_idx: 0,
+                    }),
+                    Instr::End,
+                ],
+            },
+        ]);
+        let mut spec = DomainSpec::new(compile(start_ipc), "read");
+        spec.caps = caps;
+        // `spawn` must return immediately without blocking or aborting on empty channel.
+        let handle = kernel.spawn(spec).unwrap();
+        tx.send_host(0x1234_5678u32.to_le_bytes().to_vec()).unwrap();
+        let out = handle.join();
+        assert_eq!(out.result, Ok(vec![Val::I32(0x1234_5678)]));
+
+        // 2. Infinite-loop `start` with unlimited fuel: `spawn` returns immediately and `cancel()` stops it.
+        let mut start_spin = Module::default();
+        start_spin.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        start_spin.functions.extend([0, 0]);
+        start_spin.start = Some(0);
+        start_spin.exports.push(Export {
+            name: "entry".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        start_spin.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::Loop(BlockType::Empty),
+                    Instr::Br(0),
+                    Instr::End,
+                    Instr::End,
+                ],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::End],
+            },
+        ]);
+        let h_spin = kernel
+            .spawn(DomainSpec::new(compile(start_spin), "entry"))
+            .unwrap();
+        h_spin.cancel();
+        assert_eq!(h_spin.join().result, Err(Trap::Cancelled));
+
+        // 3. Trapping `start` skips entry export and closes owned channel endpoints.
+        let (peer_tx, peer_rx) = kernel.create_channel(2, 64);
+        let mut trap_caps = CapTable::new();
+        let _h_tx = trap_caps.insert(peer_tx).unwrap();
+        let mut start_trap = Module::default();
+        start_trap.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        start_trap.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        });
+        start_trap.functions.extend([0, 1]);
+        start_trap.start = Some(0);
+        start_trap.exports.push(Export {
+            name: "entry".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        start_trap.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::Unreachable, Instr::End],
+            },
+            FuncBody {
+                locals: vec![],
+                body: vec![Instr::I32Const(99), Instr::End],
+            },
+        ]);
+        let mut trap_spec = DomainSpec::new(compile(start_trap), "entry");
+        trap_spec.caps = trap_caps;
+        let trap_out = kernel.spawn(trap_spec).unwrap().join();
+        assert_eq!(trap_out.result, Err(Trap::Unreachable));
+        assert_eq!(peer_rx.recv_host(), Err(ChannelError::Closed));
+    }
+
+    #[test]
+    fn kernel_drop_cancels_runnable_and_parked_domains_and_releases_endpoints() {
+        for workers in [1usize, 3] {
+            let kernel = Kernel::new(workers);
+
+            // Domain A: infinite loop with unlimited fuel.
+            let mut spin_mod = Module::default();
+            spin_mod.types.push(FuncType {
+                params: vec![],
+                results: vec![],
+            });
+            spin_mod.functions.push(0);
+            spin_mod.exports.push(Export {
+                name: "spin".to_owned(),
+                kind: ExportKind::Func,
+                index: 0,
+            });
+            spin_mod.codes.push(FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::Loop(BlockType::Empty),
+                    Instr::Br(0),
+                    Instr::End,
+                    Instr::End,
+                ],
+            });
+
+            // Domain B: parked forever on empty ipc_recv.
+            let (host_tx, dom_rx) = kernel.create_channel(2, 64);
+            let mut recv_caps = CapTable::new();
+            let h_rx = recv_caps.insert(dom_rx).unwrap();
+            let mut recv_mod = Module::default();
+            recv_mod.types.push(FuncType {
+                params: vec![ValType::I32, ValType::I32, ValType::I32],
+                results: vec![ValType::I32],
+            });
+            recv_mod.types.push(FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            });
+            recv_mod.imports.push(Import {
+                module: "sho".to_owned(),
+                name: "ipc_recv".to_owned(),
+                desc: ImportDesc::Func(0),
+            });
+            recv_mod.memories.push(MemType {
+                limits: Limits {
+                    min: 1,
+                    max: Some(1),
+                },
+            });
+            recv_mod.functions.push(1);
+            recv_mod.exports.push(Export {
+                name: "wait".to_owned(),
+                kind: ExportKind::Func,
+                index: 1,
+            });
+            recv_mod.codes.push(FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::I32Const(h_rx.raw() as i32),
+                    Instr::I32Const(0),
+                    Instr::I32Const(16),
+                    Instr::Call(0),
+                    Instr::End,
+                ],
+            });
+
+            // Domain C: finishes immediately.
+            let mut done_mod = Module::default();
+            done_mod.types.push(FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            });
+            done_mod.functions.push(0);
+            done_mod.exports.push(Export {
+                name: "ok".to_owned(),
+                kind: ExportKind::Func,
+                index: 0,
+            });
+            done_mod.codes.push(FuncBody {
+                locals: vec![],
+                body: vec![Instr::I32Const(77), Instr::End],
+            });
+
+            let h_done = kernel
+                .spawn(DomainSpec::new(compile(done_mod), "ok"))
+                .unwrap();
+            assert_eq!(h_done.join().result, Ok(vec![Val::I32(77)]));
+
+            let mut recv_spec = DomainSpec::new(compile(recv_mod), "wait");
+            recv_spec.caps = recv_caps;
+            let h_parked = kernel.spawn(recv_spec).unwrap();
+            let h_spin = kernel
+                .spawn(DomainSpec::new(compile(spin_mod), "spin"))
+                .unwrap();
+
+            // Give workers a brief moment to start spinning and parking.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+
+            // Dropping kernel must cancel both live domains and return promptly without hanging.
+            drop(kernel);
+
+            assert_eq!(h_spin.join().result, Err(Trap::Cancelled));
+            assert_eq!(h_parked.join().result, Err(Trap::Cancelled));
+            // Parked domain's receiver endpoint must have been dropped/closed (no Arc cycle!).
+            assert_eq!(host_tx.send_host(b"x".to_vec()), Err(ChannelError::Closed));
+        }
     }
 }

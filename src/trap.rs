@@ -29,6 +29,7 @@ pub enum Trap {
     IndirectCallTypeMismatch,
     CallStackExhausted,
     OutOfFuel,
+    Cancelled,
     HostError(String),
 }
 
@@ -49,6 +50,7 @@ impl fmt::Display for Trap {
             }
             Self::CallStackExhausted => write!(f, "wasm trap: call stack exhausted"),
             Self::OutOfFuel => write!(f, "wasm trap: execution fuel exhausted"),
+            Self::Cancelled => write!(f, "wasm trap: domain cancelled"),
             Self::HostError(msg) => write!(f, "wasm trap: host error: {msg}"),
         }
     }
@@ -72,6 +74,7 @@ pub enum TrapCode {
     CallStackExhausted = 9,
     OutOfFuel = 10,
     HostError = 11,
+    Cancelled = 12,
 }
 
 impl TrapCode {
@@ -88,6 +91,7 @@ impl TrapCode {
             9 => Self::CallStackExhausted,
             10 => Self::OutOfFuel,
             11 => Self::HostError,
+            12 => Self::Cancelled,
             _ => Self::None,
         }
     }
@@ -106,6 +110,7 @@ impl TrapCode {
             Self::CallStackExhausted => Trap::CallStackExhausted,
             Self::OutOfFuel => Trap::OutOfFuel,
             Self::HostError => Trap::HostError(host_error.unwrap_or_default()),
+            Self::Cancelled => Trap::Cancelled,
         }
     }
 }

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::binary::{
     DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr,
@@ -270,6 +271,16 @@ impl<'a> HostCaller<'a> {
             }
         }
     }
+
+    /// Returns true if the hosting kernel has requested cancellation of this domain.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.instance.ctx.is_cancelled()
+    }
+
+    /// Records a clean `Trap::Cancelled` unwind once this host callback returns.
+    pub(crate) fn mark_cancelled(&mut self) {
+        self.instance.pending_trap = Some(TrapCode::Cancelled);
+    }
 }
 
 /// Host callback invoked by guest WASM imports.
@@ -369,6 +380,14 @@ pub(crate) struct VmCtx {
     pub instance: *mut Instance,
     pub trap_frame: *mut TrapFrame,
     pub stack_limit: u64,
+    pub cancelled: *const AtomicBool,
+}
+
+impl VmCtx {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        !self.cancelled.is_null() && unsafe { (*self.cancelled).load(Ordering::Acquire) }
+    }
 }
 
 /// Live WebAssembly module instance with isolated memory, globals, and tables.
@@ -395,6 +414,7 @@ pub struct Instance {
     owned_stack: Option<FiberStack>,
     on_external_fiber: bool,
     stack_bytes: usize,
+    start_executed: bool,
 }
 
 // SAFETY: An `Instance` owns all its linear memories, globals, tables, and
@@ -402,8 +422,22 @@ pub struct Instance {
 unsafe impl Send for Instance {}
 
 impl Instance {
-    /// Instantiates a compiled module with explicit default-deny `imports` and `config`.
+    /// Instantiates a compiled module with explicit default-deny `imports` and `config`,
+    /// running the module's `start` function (if any) on a guarded fiber stack.
     pub fn instantiate(
+        compiled: Arc<CompiledModule>,
+        imports: &Imports,
+        config: InstanceConfig,
+    ) -> Result<Box<Self>, LinkError> {
+        let mut instance = Self::instantiate_unstarted(compiled, imports, config)?;
+        instance.run_start().map_err(LinkError::Trap)?;
+        Ok(instance)
+    }
+
+    /// Links imports and allocates memories, globals, tables, and active segments
+    /// without invoking the module's `start` function yet (used by [`crate::kernel::Kernel`]
+    /// so `start` executes inside the scheduled domain fiber).
+    pub(crate) fn instantiate_unstarted(
         compiled: Arc<CompiledModule>,
         imports: &Imports,
         config: InstanceConfig,
@@ -593,6 +627,7 @@ impl Instance {
             instance: ptr::null_mut(),
             trap_frame: ptr::null_mut(),
             stack_limit: 0,
+            cancelled: ptr::null(),
         });
 
         let mut instance = Box::new(Self {
@@ -618,17 +653,27 @@ impl Instance {
             owned_stack: None,
             on_external_fiber: false,
             stack_bytes: config.stack_bytes,
+            start_executed: false,
         });
         instance.sync_ctx_pointers();
-
-        // 8. Run `start` function if declared.
-        if let Some(start_idx) = instance.compiled.validated().module().start {
-            instance
-                .call_func_idx_unchecked(start_idx, &[])
-                .map_err(LinkError::Trap)?;
-        }
-
         Ok(instance)
+    }
+
+    /// Executes the module's `start` function at most once.
+    pub(crate) fn run_start(&mut self) -> Result<(), Trap> {
+        if self.start_executed {
+            return Ok(());
+        }
+        self.start_executed = true;
+        if let Some(start_idx) = self.compiled.validated().module().start {
+            self.call_func_idx_unchecked(start_idx, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Installs the kernel's atomic cancellation flag pointer on `VmCtx`.
+    pub(crate) fn set_cancelled_flag(&mut self, flag: *const AtomicBool) {
+        self.ctx.cancelled = flag;
     }
 
     fn sync_ctx_pointers(&mut self) {
@@ -941,11 +986,15 @@ pub(crate) unsafe extern "C" fn rt_trap(ctx: *mut VmCtx, code: u64) -> ! {
 }
 
 /// Refills `ctx.fuel_remaining` from `ctx.fuel_budget`, invoking the scheduler
-/// preemption hook between slices. Returns `Err(TrapCode::OutOfFuel)` when
+/// preemption hook between slices. Returns `Err(TrapCode::Cancelled)` if the
+/// hosting kernel cancelled the domain, or `Err(TrapCode::OutOfFuel)` when
 /// exhausted.
 unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
     let c = unsafe { &mut *ctx };
     c.fuel_remaining = 0;
+    if c.is_cancelled() {
+        return Err(TrapCode::Cancelled);
+    }
     if c.fuel_budget == 0 {
         return Err(TrapCode::OutOfFuel);
     }
@@ -955,6 +1004,10 @@ unsafe fn refill_fuel_slice(ctx: *mut VmCtx) -> Result<u64, TrapCode> {
     }
     // Re-acquire reference after potential fiber switch across worker threads.
     let c = unsafe { &mut *ctx };
+    if c.is_cancelled() {
+        c.fuel_remaining = 0;
+        return Err(TrapCode::Cancelled);
+    }
     if c.fuel_budget == 0 {
         c.fuel_remaining = 0;
         return Err(TrapCode::OutOfFuel);

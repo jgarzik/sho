@@ -192,6 +192,13 @@ impl InProcessChannel {
         msg
     }
 
+    /// Removes any waiting sender or receiver entries belonging to `dom_id`.
+    pub fn remove_waiter(&self, dom_id: DomainId) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.waiting_senders.retain(|(id, _)| *id != dom_id);
+        inner.waiting_receivers.retain(|(id, _)| *id != dom_id);
+    }
+
     fn close_sender(&self) {
         let wakes: Vec<(DomainId, WakeFn)> = {
             let mut inner = self.inner.lock().unwrap();
