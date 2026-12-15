@@ -1,0 +1,861 @@
+//! Build-time AOT compilation of WebAssembly modules directly into ELF
+//! `.text`, `.data.rel.ro`, and `.rodata` sections.
+//!
+//! Downstream Rust binaries (including `sho-cli` and future browser wrappers)
+//! add `sho` to both `[dependencies]` and `[build-dependencies]`, invoke
+//! [`emit_builtin`] inside `build.rs`, and include the generated static module
+//! with [`crate::include_builtin!`]. At runtime the compiled module starts in
+//! O(1) with zero decode, validation, JIT compilation, `mmap`, or `HashMap`
+//! construction.
+
+use std::fmt::{self, Write as _};
+use std::fs;
+use std::mem::{offset_of, size_of};
+use std::path::{Path, PathBuf};
+
+use crate::binary::{
+    DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, ImportDesc, MemType, TableType,
+    ValType, decode_module_with_config,
+};
+use crate::compile::{CompileConfig, CompileError, compile_to_pic};
+use crate::runtime::{RawVal, RuntimeHelpers, VmCtx, eval_const_expr};
+use crate::validate::validate_module_with_config;
+
+/// Compile-time ABI fingerprint verified when constructing a [`crate::compile::CompiledModule`]
+/// from [`StaticModuleData`], ensuring build-time PIC codegen matches the exact
+/// runtime `VmCtx` and `RuntimeHelpers` layout.
+pub const AOT_ABI_VERSION: u64 = compute_abi_version();
+
+const fn fnv_mix(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+const fn compute_abi_version() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv_mix(h, 1); // format version
+    h = fnv_mix(h, size_of::<VmCtx>() as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, memories) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, globals) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, func_ptrs) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, call_args) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, call_rets) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, helpers) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, fuel_remaining) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, stack_limit) as u64);
+    h = fnv_mix(h, size_of::<RuntimeHelpers>() as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, trap) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, fuel_check) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, call_host) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, resolve_indirect) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, memory_grow) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, table_init) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, f64_convert_i64_u) as u64);
+    h
+}
+
+/// Errors returned by build-time AOT artifact generation.
+#[derive(Debug)]
+pub enum AotError {
+    InvalidName(String),
+    Io(std::io::Error),
+    Compile(CompileError),
+    UnsupportedImportKind { module: String, name: String },
+}
+
+impl fmt::Display for AotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(n) => {
+                write!(f, "invalid AOT module identifier `{n}` (use [a-zA-Z0-9_]+)")
+            }
+            Self::Io(e) => write!(f, "AOT I/O error: {e}"),
+            Self::Compile(e) => write!(f, "AOT compile error: {e}"),
+            Self::UnsupportedImportKind { module, name } => {
+                write!(
+                    f,
+                    "unsupported non-function import `{module}.{name}` in AOT"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AotError {}
+
+impl From<std::io::Error> for AotError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<CompileError> for AotError {
+    fn from(e: CompileError) -> Self {
+        Self::Compile(e)
+    }
+}
+
+/// Static `.rodata` representation of a WebAssembly function signature.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticFuncType {
+    pub params: &'static [ValType],
+    pub results: &'static [ValType],
+}
+
+/// Static `.rodata` representation of a WebAssembly function import.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticImport {
+    pub module: &'static str,
+    pub name: &'static str,
+    pub type_idx: u32,
+}
+
+/// Static `.rodata` representation of a WebAssembly export entry.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticExport {
+    pub name: &'static str,
+    pub kind: ExportKind,
+    pub index: u32,
+}
+
+/// Static `.rodata` representation of a WebAssembly global with its
+/// compile-time constant-folded initial value.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticGlobal {
+    pub val_type: ValType,
+    pub mutable: bool,
+    pub init: RawVal,
+}
+
+/// Static `.rodata` representation of an active element segment with its
+/// compile-time constant-folded table offset and values.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticActiveElem {
+    pub table_idx: u32,
+    pub offset: u32,
+    pub values: &'static [RawVal],
+}
+
+/// Byte slice range `(offset, len)` inside [`StaticModuleData::data_blob`].
+#[derive(Clone, Copy, Debug)]
+pub struct StaticDataRange {
+    pub start: usize,
+    pub len: usize,
+}
+
+/// Static `.rodata` representation of an active data segment.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticActiveData {
+    pub mem_idx: u32,
+    pub offset: u32,
+    pub range: StaticDataRange,
+}
+
+/// Complete compile- and link-time precomputed metadata and executable pointers
+/// for a compiled-in WebAssembly module.
+///
+/// Generated by [`emit_builtin`] and consumed by [`crate::compile::CompiledModule::from_static`].
+pub struct StaticModuleData {
+    pub abi_version: u64,
+    pub code_start: *const u8,
+    pub code_len: usize,
+    pub func_ptrs_ptr: *const *const u8,
+    pub func_count: usize,
+    pub types: &'static [StaticFuncType],
+    pub func_types: &'static [u32],
+    pub func_canon_types: &'static [u32],
+    pub imports: &'static [StaticImport],
+    /// Strictly sorted by `name` at compile time for zero-alloc binary search.
+    pub exports: &'static [StaticExport],
+    pub memories: &'static [MemType],
+    pub tables: &'static [TableType],
+    pub globals: &'static [StaticGlobal],
+    pub active_elems: &'static [StaticActiveElem],
+    pub passive_elems: &'static [Option<&'static [RawVal]>],
+    pub data_blob: &'static [u8],
+    pub active_data: &'static [StaticActiveData],
+    pub passive_data: &'static [Option<StaticDataRange>],
+    pub start: Option<u32>,
+    pub max_params: usize,
+    pub max_results: usize,
+}
+
+// SAFETY: `code_start` points to an immutable `'static` ELF `.text` section and
+// `func_ptrs_ptr` points to a linker-relocated immutable `.data.rel.ro` table.
+unsafe impl Send for StaticModuleData {}
+unsafe impl Sync for StaticModuleData {}
+
+impl StaticModuleData {
+    /// Returns the linker-resolved function pointer slice.
+    #[inline]
+    pub fn func_ptrs(&self) -> &'static [*const u8] {
+        if self.func_count == 0 {
+            &[]
+        } else {
+            // SAFETY: Generated `.data.rel.ro` table has `self.func_count` valid pointers.
+            unsafe { std::slice::from_raw_parts(self.func_ptrs_ptr, self.func_count) }
+        }
+    }
+
+    /// Resolves an export by name using binary search on compile-time sorted `.rodata`.
+    #[inline]
+    pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
+        let idx = self.exports.binary_search_by_key(&name, |e| e.name).ok()?;
+        let exp = self.exports[idx];
+        Some((exp.kind, exp.index))
+    }
+
+    /// Returns borrowed `(params, results)` slices for `func_idx`.
+    #[inline]
+    pub fn func_type_slices(
+        &self,
+        func_idx: u32,
+    ) -> Option<(&'static [ValType], &'static [ValType])> {
+        let &ty_idx = self.func_types.get(func_idx as usize)?;
+        let ft = self.types.get(ty_idx as usize)?;
+        Some((ft.params, ft.results))
+    }
+
+    /// Returns the byte slice inside `data_blob` for `range`.
+    #[inline]
+    pub fn data_slice(&self, range: StaticDataRange) -> &'static [u8] {
+        &self.data_blob[range.start..range.start + range.len]
+    }
+}
+
+/// Includes a build-time AOT module generated by [`emit_builtin`] in `build.rs`.
+///
+/// Expands to a module `$name` exposing `pub fn compiled_module() -> Arc<CompiledModule>`.
+#[macro_export]
+macro_rules! include_builtin {
+    ($vis:vis $name:ident) => {
+        $vis mod $name {
+            include!(concat!(
+                env!("OUT_DIR"),
+                "/sho_builtin_",
+                stringify!($name),
+                ".rs"
+            ));
+        }
+    };
+}
+
+/// Compiles `wasm_path` ahead of time into `out_dir`, generating:
+/// - `sho_builtin_<name>_code.bin` (100% PIC x86-64-v3 machine code for `.text`)
+/// - `sho_builtin_<name>_data.bin` (concatenated segment bytes for `.rodata`)
+/// - `sho_builtin_<name>.rs` (`global_asm!` + `const` `.rodata` metadata)
+///
+/// Intended to be called from a downstream crate's `build.rs`.
+pub fn emit_builtin(
+    name: &str,
+    wasm_path: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+) -> Result<PathBuf, AotError> {
+    let wasm_bytes = fs::read(wasm_path.as_ref())?;
+    emit_builtin_from_bytes(name, &wasm_bytes, out_dir)
+}
+
+/// Same as [`emit_builtin`], taking raw WebAssembly binary bytes directly.
+pub fn emit_builtin_from_bytes(
+    name: &str,
+    wasm_bytes: &[u8],
+    out_dir: impl AsRef<Path>,
+) -> Result<PathBuf, AotError> {
+    emit_builtin_from_bytes_with_config(name, wasm_bytes, out_dir, CompileConfig::default())
+}
+
+/// Same as [`emit_builtin_from_bytes`] with explicit [`CompileConfig`] budgets.
+pub fn emit_builtin_from_bytes_with_config(
+    name: &str,
+    wasm_bytes: &[u8],
+    out_dir: impl AsRef<Path>,
+    config: CompileConfig,
+) -> Result<PathBuf, AotError> {
+    validate_name(name)?;
+    let decoded =
+        decode_module_with_config(wasm_bytes, config.decode).map_err(CompileError::Decode)?;
+    let validated = validate_module_with_config(decoded, DecodeConfig { ..config.decode })
+        .map_err(CompileError::Validate)?;
+    let pic = compile_to_pic(&validated, config)?;
+    let module = validated.module();
+
+    // Ensure all imports are function imports (matching `Instance::instantiate`).
+    let mut static_imports = Vec::with_capacity(module.imports.len());
+    for imp in &module.imports {
+        match imp.desc {
+            ImportDesc::Func(ty_idx) => static_imports.push((&imp.module, &imp.name, ty_idx)),
+            _ => {
+                return Err(AotError::UnsupportedImportKind {
+                    module: imp.module.clone(),
+                    name: imp.name.clone(),
+                });
+            }
+        }
+    }
+
+    // Constant-fold all global initializers at compile time!
+    let mut folded_globals: Vec<RawVal> = Vec::with_capacity(module.globals.len());
+    for g in &module.globals {
+        let init = eval_const_expr(&g.init, &folded_globals);
+        folded_globals.push(init);
+    }
+
+    // Sort exports by name at compile time for zero-alloc binary search in `.rodata`.
+    let mut sorted_exports: Vec<(&str, ExportKind, u32)> = module
+        .exports
+        .iter()
+        .map(|e| (e.name.as_str(), e.kind, e.index))
+        .collect();
+    sorted_exports.sort_unstable_by_key(|(n, _, _)| *n);
+
+    // Pre-fold element segments (active offsets/values + passive value arrays).
+    let mut active_elems: Vec<(u32, u32, Vec<RawVal>)> = Vec::new();
+    let mut passive_elems: Vec<Option<Vec<RawVal>>> = Vec::with_capacity(module.elements.len());
+    for seg in &module.elements {
+        let values: Vec<RawVal> = match &seg.items {
+            ElemItems::FuncIndices(idxs) => idxs.iter().map(|&i| RawVal(u64::from(i))).collect(),
+            ElemItems::Exprs(exprs) => exprs
+                .iter()
+                .map(|e| eval_const_expr(e, &folded_globals))
+                .collect(),
+        };
+        match &seg.mode {
+            ElemMode::Active { table_idx, offset } => {
+                let off = eval_const_expr(offset, &folded_globals).as_u64() as u32;
+                active_elems.push((*table_idx, off, values));
+                passive_elems.push(None);
+            }
+            ElemMode::Passive => passive_elems.push(Some(values)),
+            ElemMode::Declarative => passive_elems.push(None),
+        }
+    }
+
+    // Pack all active + passive data segments into one contiguous binary `.rodata` blob.
+    let mut data_blob: Vec<u8> = Vec::new();
+    let mut active_data: Vec<(u32, u32, usize, usize)> = Vec::new();
+    let mut passive_data: Vec<Option<(usize, usize)>> = Vec::with_capacity(module.data.len());
+    for seg in &module.data {
+        let start = data_blob.len();
+        let len = seg.data.len();
+        data_blob.extend_from_slice(&seg.data);
+        match &seg.mode {
+            DataMode::Active { mem_idx, offset } => {
+                let off = eval_const_expr(offset, &folded_globals).as_u64() as u32;
+                active_data.push((*mem_idx, off, start, len));
+                passive_data.push(None);
+            }
+            DataMode::Passive => passive_data.push(Some((start, len))),
+        }
+    }
+
+    let max_params = module
+        .types
+        .iter()
+        .map(|t| t.params.len())
+        .max()
+        .unwrap_or(0)
+        .max(6);
+    let max_results = module
+        .types
+        .iter()
+        .map(|t| t.results.len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+
+    let out_dir = out_dir.as_ref();
+    fs::create_dir_all(out_dir)?;
+    let code_bin_path = out_dir.join(format!("sho_builtin_{name}_code.bin"));
+    let data_bin_path = out_dir.join(format!("sho_builtin_{name}_data.bin"));
+    let rs_path = out_dir.join(format!("sho_builtin_{name}.rs"));
+
+    fs::write(&code_bin_path, &pic.code)?;
+    fs::write(&data_bin_path, &data_blob)?;
+
+    let code_bin_str = code_bin_path.to_str().ok_or_else(|| {
+        AotError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-UTF-8 out_dir path",
+        ))
+    })?;
+    let data_bin_str = data_bin_path.to_str().ok_or_else(|| {
+        AotError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-UTF-8 out_dir path",
+        ))
+    })?;
+
+    let mut src = String::with_capacity(8192);
+    writeln!(
+        src,
+        "// Auto-generated by sho::aot::emit_builtin — do not edit."
+    )
+    .unwrap();
+    writeln!(src, "#[allow(dead_code)]").unwrap();
+    writeln!(src, "const _AOT_NAME: &str = {name:?};").unwrap();
+
+    // 1. Emit ELF `.text` machine code + `.data.rel.ro` linker-resolved function pointers.
+    let code_sym = format!("__sho_builtin_{name}_code");
+    let ptrs_sym = format!("__sho_builtin_{name}_func_ptrs");
+    let code_bin_escaped = escape_asm_string(code_bin_str);
+    writeln!(src, "::core::arch::global_asm!(").unwrap();
+    writeln!(
+        src,
+        "    \".section .text.sho_builtin_{name},\\\"ax\\\",@progbits\","
+    )
+    .unwrap();
+    writeln!(src, "    \".balign 16\",").unwrap();
+    writeln!(src, "    \".globl {code_sym}\",").unwrap();
+    writeln!(src, "    \".hidden {code_sym}\",").unwrap();
+    writeln!(src, "    \"{code_sym}:\",").unwrap();
+    if pic.code.is_empty() {
+        writeln!(src, "    \".byte 0xcc\",").unwrap();
+    } else {
+        writeln!(src, "    \".incbin \\\"{code_bin_escaped}\\\"\",").unwrap();
+    }
+    writeln!(src, "    \".size {code_sym}, . - {code_sym}\",").unwrap();
+    if !pic.func_offsets.is_empty() {
+        writeln!(
+            src,
+            "    \".section .data.rel.ro.sho_builtin_{name},\\\"aw\\\",@progbits\","
+        )
+        .unwrap();
+        writeln!(src, "    \".balign 8\",").unwrap();
+        writeln!(src, "    \".globl {ptrs_sym}\",").unwrap();
+        writeln!(src, "    \".hidden {ptrs_sym}\",").unwrap();
+        writeln!(src, "    \"{ptrs_sym}:\",").unwrap();
+        for off in &pic.func_offsets {
+            writeln!(src, "    \".quad {code_sym} + {}\",", off.as_usize()).unwrap();
+        }
+        writeln!(src, "    \".size {ptrs_sym}, . - {ptrs_sym}\",").unwrap();
+    }
+    writeln!(src, "    \".previous\",").unwrap();
+    writeln!(src, ");").unwrap();
+
+    writeln!(src, "unsafe extern \"C\" {{").unwrap();
+    writeln!(src, "    static {code_sym}: u8;").unwrap();
+    if !pic.func_offsets.is_empty() {
+        writeln!(src, "    static {ptrs_sym}: *const u8;").unwrap();
+    }
+    writeln!(src, "}}").unwrap();
+
+    // 2. Emit `.rodata` data blob.
+    writeln!(
+        src,
+        "static DATA_BLOB: &[u8] = include_bytes!({data_bin_str:?});"
+    )
+    .unwrap();
+
+    // 3. Emit `const`/`static` tables.
+    writeln!(src, "static TYPES: &[::sho::aot::StaticFuncType] = &[").unwrap();
+    for ft in &module.types {
+        write!(src, "    ::sho::aot::StaticFuncType {{ params: &[").unwrap();
+        for p in &ft.params {
+            write!(src, "{}, ", fmt_val_type(*p)).unwrap();
+        }
+        write!(src, "], results: &[").unwrap();
+        for r in &ft.results {
+            write!(src, "{}, ", fmt_val_type(*r)).unwrap();
+        }
+        writeln!(src, "] }},").unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static FUNC_TYPES: &[u32] = &[").unwrap();
+    for &ti in validated.func_types() {
+        write!(src, "{ti}, ").unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static FUNC_CANON_TYPES: &[u32] = &[").unwrap();
+    for &ci in &pic.func_canon_types {
+        write!(src, "{ci}, ").unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static IMPORTS: &[::sho::aot::StaticImport] = &[").unwrap();
+    for (m, n, ty_idx) in &static_imports {
+        writeln!(
+            src,
+            "    ::sho::aot::StaticImport {{ module: {m:?}, name: {n:?}, type_idx: {ty_idx} }},"
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static EXPORTS: &[::sho::aot::StaticExport] = &[").unwrap();
+    for (n, kind, idx) in &sorted_exports {
+        writeln!(
+            src,
+            "    ::sho::aot::StaticExport {{ name: {n:?}, kind: {}, index: {idx} }},",
+            fmt_export_kind(*kind)
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static MEMORIES: &[::sho::binary::MemType] = &[").unwrap();
+    for mt in &module.memories {
+        writeln!(
+            src,
+            "    ::sho::binary::MemType {{ limits: ::sho::binary::Limits {{ min: {}, max: {:?} }} }},",
+            mt.limits.min, mt.limits.max
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static TABLES: &[::sho::binary::TableType] = &[").unwrap();
+    for tt in &module.tables {
+        writeln!(
+            src,
+            "    ::sho::binary::TableType {{ elem_type: {}, limits: ::sho::binary::Limits {{ min: {}, max: {:?} }} }},",
+            fmt_ref_type(tt.elem_type),
+            tt.limits.min,
+            tt.limits.max
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static GLOBALS: &[::sho::aot::StaticGlobal] = &[").unwrap();
+    for (g, init) in module.globals.iter().zip(folded_globals.iter()) {
+        writeln!(
+            src,
+            "    ::sho::aot::StaticGlobal {{ val_type: {}, mutable: {}, init: ::sho::runtime::RawVal({:#x}u64) }},",
+            fmt_val_type(g.ty.val_type),
+            g.ty.mutable,
+            init.as_u64()
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(
+        src,
+        "static ACTIVE_ELEMS: &[::sho::aot::StaticActiveElem] = &["
+    )
+    .unwrap();
+    for (tidx, off, vals) in &active_elems {
+        write!(
+            src,
+            "    ::sho::aot::StaticActiveElem {{ table_idx: {tidx}, offset: {off}, values: &["
+        )
+        .unwrap();
+        for v in vals {
+            write!(src, "::sho::runtime::RawVal({:#x}u64), ", v.as_u64()).unwrap();
+        }
+        writeln!(src, "] }},").unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(
+        src,
+        "static PASSIVE_ELEMS: &[Option<&'static [::sho::runtime::RawVal]>] = &["
+    )
+    .unwrap();
+    for opt in &passive_elems {
+        match opt {
+            None => writeln!(src, "    None,").unwrap(),
+            Some(vals) => {
+                write!(src, "    Some(&[").unwrap();
+                for v in vals {
+                    write!(src, "::sho::runtime::RawVal({:#x}u64), ", v.as_u64()).unwrap();
+                }
+                writeln!(src, "]),").unwrap();
+            }
+        }
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(
+        src,
+        "static ACTIVE_DATA: &[::sho::aot::StaticActiveData] = &["
+    )
+    .unwrap();
+    for (midx, off, start, len) in &active_data {
+        writeln!(
+            src,
+            "    ::sho::aot::StaticActiveData {{ mem_idx: {midx}, offset: {off}, range: ::sho::aot::StaticDataRange {{ start: {start}, len: {len} }} }},"
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(
+        src,
+        "static PASSIVE_DATA: &[Option<::sho::aot::StaticDataRange>] = &["
+    )
+    .unwrap();
+    for opt in &passive_data {
+        match opt {
+            None => writeln!(src, "    None,").unwrap(),
+            Some((start, len)) => writeln!(
+                src,
+                "    Some(::sho::aot::StaticDataRange {{ start: {start}, len: {len} }}),"
+            )
+            .unwrap(),
+        }
+    }
+    writeln!(src, "];").unwrap();
+
+    let func_ptrs_expr = if pic.func_offsets.is_empty() {
+        "::core::ptr::null()".to_owned()
+    } else {
+        format!("&raw const {ptrs_sym}")
+    };
+    writeln!(
+        src,
+        "pub static STATIC_MODULE: ::sho::aot::StaticModuleData = ::sho::aot::StaticModuleData {{"
+    )
+    .unwrap();
+    writeln!(src, "    abi_version: {:#x}u64,", AOT_ABI_VERSION).unwrap();
+    writeln!(src, "    code_start: &raw const {code_sym},").unwrap();
+    writeln!(src, "    code_len: {},", pic.code.len()).unwrap();
+    writeln!(src, "    func_ptrs_ptr: {func_ptrs_expr},").unwrap();
+    writeln!(src, "    func_count: {},", pic.func_offsets.len()).unwrap();
+    writeln!(src, "    types: TYPES,").unwrap();
+    writeln!(src, "    func_types: FUNC_TYPES,").unwrap();
+    writeln!(src, "    func_canon_types: FUNC_CANON_TYPES,").unwrap();
+    writeln!(src, "    imports: IMPORTS,").unwrap();
+    writeln!(src, "    exports: EXPORTS,").unwrap();
+    writeln!(src, "    memories: MEMORIES,").unwrap();
+    writeln!(src, "    tables: TABLES,").unwrap();
+    writeln!(src, "    globals: GLOBALS,").unwrap();
+    writeln!(src, "    active_elems: ACTIVE_ELEMS,").unwrap();
+    writeln!(src, "    passive_elems: PASSIVE_ELEMS,").unwrap();
+    writeln!(src, "    data_blob: DATA_BLOB,").unwrap();
+    writeln!(src, "    active_data: ACTIVE_DATA,").unwrap();
+    writeln!(src, "    passive_data: PASSIVE_DATA,").unwrap();
+    writeln!(src, "    start: {:?},", module.start).unwrap();
+    writeln!(src, "    max_params: {max_params},").unwrap();
+    writeln!(src, "    max_results: {max_results},").unwrap();
+    writeln!(src, "}};").unwrap();
+
+    writeln!(
+        src,
+        "/// Returns the compiled-in [`::sho::compile::CompiledModule`] with zero cold-start compilation."
+    )
+    .unwrap();
+    writeln!(
+        src,
+        "pub fn compiled_module() -> ::std::sync::Arc<::sho::compile::CompiledModule> {{"
+    )
+    .unwrap();
+    writeln!(
+        src,
+        "    static CACHED: ::std::sync::OnceLock<::std::sync::Arc<::sho::compile::CompiledModule>> = ::std::sync::OnceLock::new();"
+    )
+    .unwrap();
+    writeln!(src, "    ::std::sync::Arc::clone(CACHED.get_or_init(|| {{").unwrap();
+    writeln!(
+        src,
+        "        // SAFETY: Generated `.text` and `.data.rel.ro` symbols are linked into this binary."
+    )
+    .unwrap();
+    writeln!(
+        src,
+        "        unsafe {{ ::sho::compile::CompiledModule::from_static(&STATIC_MODULE) }}"
+    )
+    .unwrap();
+    writeln!(
+        src,
+        "            .expect(\"compiled-in sho AOT module matches runtime ABI\")"
+    )
+    .unwrap();
+    writeln!(src, "    }}))").unwrap();
+    writeln!(src, "}}").unwrap();
+
+    fs::write(&rs_path, src)?;
+    Ok(rs_path)
+}
+
+fn validate_name(name: &str) -> Result<(), AotError> {
+    if name.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || name.as_bytes()[0].is_ascii_digit()
+    {
+        return Err(AotError::InvalidName(name.to_owned()));
+    }
+    Ok(())
+}
+
+fn escape_asm_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn fmt_val_type(ty: ValType) -> &'static str {
+    match ty {
+        ValType::I32 => "::sho::binary::ValType::I32",
+        ValType::I64 => "::sho::binary::ValType::I64",
+        ValType::F32 => "::sho::binary::ValType::F32",
+        ValType::F64 => "::sho::binary::ValType::F64",
+        ValType::FuncRef => "::sho::binary::ValType::FuncRef",
+        ValType::ExternRef => "::sho::binary::ValType::ExternRef",
+    }
+}
+
+fn fmt_ref_type(rt: crate::binary::RefType) -> &'static str {
+    match rt {
+        crate::binary::RefType::FuncRef => "::sho::binary::RefType::FuncRef",
+        crate::binary::RefType::ExternRef => "::sho::binary::RefType::ExternRef",
+    }
+}
+
+fn fmt_export_kind(k: ExportKind) -> &'static str {
+    match k {
+        ExportKind::Func => "::sho::binary::ExportKind::Func",
+        ExportKind::Table => "::sho::binary::ExportKind::Table",
+        ExportKind::Memory => "::sho::binary::ExportKind::Memory",
+        ExportKind::Global => "::sho::binary::ExportKind::Global",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::CompiledModule;
+    use crate::memory::CodeArena;
+    use crate::runtime::{Imports, Instance, InstanceConfig, Val};
+
+    #[test]
+    fn emit_builtin_generates_pic_code_data_and_sorted_exports() {
+        // Minimal valid WASM binary exporting `add(i32, i32) -> i32`.
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // type 0: (i32,i32)->i32
+            0x03, 0x02, 0x01, 0x00, // func 0 -> type 0
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export "add" -> func 0
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, // local.get 0+1
+        ];
+        let tmp = std::env::temp_dir().join(format!("sho-aot-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let rs_path = emit_builtin_from_bytes("sample_add", wasm, &tmp).expect("emit_builtin");
+        let rs = fs::read_to_string(&rs_path).expect("read generated rs");
+        assert!(rs.contains(".section .text.sho_builtin_sample_add"));
+        assert!(rs.contains(".section .data.rel.ro.sho_builtin_sample_add"));
+        assert!(rs.contains("STATIC_MODULE"));
+        assert!(rs.contains("name: \"add\""));
+        assert!(tmp.join("sho_builtin_sample_add_code.bin").exists());
+        assert!(tmp.join("sho_builtin_sample_add_data.bin").exists());
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Invalid module names are rejected cleanly.
+        assert!(matches!(
+            emit_builtin_from_bytes("bad-name", wasm, std::env::temp_dir()),
+            Err(AotError::InvalidName(_))
+        ));
+        assert!(matches!(
+            emit_builtin_from_bytes("1digit", wasm, std::env::temp_dir()),
+            Err(AotError::InvalidName(_))
+        ));
+    }
+
+    #[test]
+    fn static_module_executes_identically_to_dynamic_and_checks_abi_version() {
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // (i32, i32) -> i32
+            0x03, 0x02, 0x01, 0x00, // func 0
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export "add"
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ];
+        let vm = validate_module_with_config(
+            decode_module_with_config(wasm, DecodeConfig::default()).unwrap(),
+            DecodeConfig::default(),
+        )
+        .unwrap();
+        let pic = compile_to_pic(&vm, CompileConfig::default()).unwrap();
+        // Publish PIC bytes once into a leaked `'static` RX arena to simulate ELF `.text`.
+        let arena: &'static CodeArena = Box::leak(Box::new(CodeArena::publish(&pic.code).unwrap()));
+        let ptrs: &'static [*const u8] = Box::leak(
+            pic.func_offsets
+                .iter()
+                .map(|&off| arena.ptr_at(off))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        static TYPES: &[StaticFuncType] = &[StaticFuncType {
+            params: &[ValType::I32, ValType::I32],
+            results: &[ValType::I32],
+        }];
+        static FUNC_TYPES: &[u32] = &[0];
+        static FUNC_CANON: &[u32] = &[0];
+        static EXPORTS: &[StaticExport] = &[StaticExport {
+            name: "add",
+            kind: ExportKind::Func,
+            index: 0,
+        }];
+
+        let static_data: &'static StaticModuleData = Box::leak(Box::new(StaticModuleData {
+            abi_version: AOT_ABI_VERSION,
+            code_start: arena.base(),
+            code_len: arena.code_len(),
+            func_ptrs_ptr: ptrs.as_ptr(),
+            func_count: ptrs.len(),
+            types: TYPES,
+            func_types: FUNC_TYPES,
+            func_canon_types: FUNC_CANON,
+            imports: &[],
+            exports: EXPORTS,
+            memories: &[],
+            tables: &[],
+            globals: &[],
+            active_elems: &[],
+            passive_elems: &[],
+            data_blob: &[],
+            active_data: &[],
+            passive_data: &[],
+            start: None,
+            max_params: 6,
+            max_results: 4,
+        }));
+
+        let compiled =
+            unsafe { CompiledModule::from_static(static_data) }.expect("valid static module");
+        assert!(compiled.is_static());
+        let mut inst =
+            Instance::instantiate(compiled, &Imports::new(), InstanceConfig::default()).unwrap();
+        assert_eq!(
+            inst.call("add", &[Val::I32(19), Val::I32(23)]),
+            Ok(vec![Val::I32(42)])
+        );
+
+        // Corrupted ABI version must fail explicitly.
+        let bad_data: &'static StaticModuleData = Box::leak(Box::new(StaticModuleData {
+            abi_version: AOT_ABI_VERSION ^ 1,
+            code_start: arena.base(),
+            code_len: arena.code_len(),
+            func_ptrs_ptr: ptrs.as_ptr(),
+            func_count: ptrs.len(),
+            types: TYPES,
+            func_types: FUNC_TYPES,
+            func_canon_types: FUNC_CANON,
+            imports: &[],
+            exports: EXPORTS,
+            memories: &[],
+            tables: &[],
+            globals: &[],
+            active_elems: &[],
+            passive_elems: &[],
+            data_blob: &[],
+            active_data: &[],
+            passive_data: &[],
+            start: None,
+            max_params: 6,
+            max_results: 4,
+        }));
+        assert!(matches!(
+            unsafe { CompiledModule::from_static(bad_data) },
+            Err(CompileError::AbiVersionMismatch { .. })
+        ));
+    }
+}

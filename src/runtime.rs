@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::binary::{
     DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, ImportDesc, Instr,
-    PAGE_SIZE, RefType, ValType,
+    MemType, PAGE_SIZE, RefType, TableType, ValType,
 };
-use crate::compile::CompiledModule;
+use crate::compile::{CompiledBacking, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_switch};
 use crate::memory::{LinearMemory, MemoryError};
 use crate::trap::{
@@ -640,8 +640,8 @@ pub struct Instance {
     memory_views: Vec<MemoryView>,
     globals: Vec<RawVal>,
     tables: Vec<Table>,
-    data_segments: Vec<Option<Vec<u8>>>,
-    elem_segments: Vec<Option<Vec<RawVal>>>,
+    data_segments: Vec<Option<Cow<'static, [u8]>>>,
+    elem_segments: Vec<Option<Cow<'static, [RawVal]>>>,
     host_funcs: Box<[HostFuncEntry]>,
     call_args: Vec<RawVal>,
     call_rets: Vec<RawVal>,
@@ -686,161 +686,214 @@ impl Instance {
     ) -> Result<Box<Self>, LinkError> {
         install_signal_handler().map_err(LinkError::Memory)?;
 
-        let vm = compiled.validated();
-        let module = vm.module();
+        let (
+            host_funcs,
+            memories,
+            memory_views,
+            total_memory_pages,
+            globals,
+            tables,
+            total_table_elements,
+            elem_segments,
+            data_segments,
+            max_params,
+            max_results,
+        ) = match compiled.backing() {
+            CompiledBacking::Dynamic(d) => {
+                let module = d.validated.module();
 
-        // 1. Resolve imports (default-deny).
-        let mut host_funcs = Vec::new();
-        for imp in &module.imports {
-            match imp.desc {
-                ImportDesc::Func(ty_idx) => {
-                    let expected = &module.types[ty_idx as usize];
-                    let Some((got_ty, cb)) = imports.get_func(&imp.module, &imp.name) else {
+                // 1. Resolve imports (default-deny).
+                let mut host_funcs = Vec::new();
+                for imp in &module.imports {
+                    match imp.desc {
+                        ImportDesc::Func(ty_idx) => {
+                            let expected = &module.types[ty_idx as usize];
+                            let Some((got_ty, cb)) = imports.get_func(&imp.module, &imp.name)
+                            else {
+                                return Err(LinkError::MissingImport {
+                                    module: imp.module.clone(),
+                                    name: imp.name.clone(),
+                                });
+                            };
+                            if got_ty != expected {
+                                return Err(LinkError::ImportTypeMismatch {
+                                    module: imp.module.clone(),
+                                    name: imp.name.clone(),
+                                });
+                            }
+                            host_funcs.push(HostFuncEntry {
+                                params: expected.params.clone().into_boxed_slice(),
+                                results: expected.results.clone().into_boxed_slice(),
+                                callback: Arc::clone(cb),
+                            });
+                        }
+                        _ => {
+                            return Err(LinkError::UnsupportedImportKind {
+                                module: imp.module.clone(),
+                                name: imp.name.clone(),
+                            });
+                        }
+                    }
+                }
+
+                // 2. Allocate isolated 8 GiB guard-page linear memories within aggregate budget.
+                let (mut memories, memory_views, total_memory_pages) =
+                    alloc_memories(&module.memories, config)?;
+
+                // 3. Evaluate global initializers.
+                let mut globals = Vec::with_capacity(module.globals.len());
+                for g in &module.globals {
+                    let val = eval_const_expr(&g.init, &globals);
+                    globals.push(val);
+                }
+
+                // 4. Allocate tables initialized to NULL_REF within aggregate element budget.
+                let (mut tables, total_table_elements) = alloc_tables(&module.tables, config)?;
+
+                // 5. Prepare element segments and apply active ones.
+                let mut elem_segments = Vec::with_capacity(module.elements.len());
+                for seg in &module.elements {
+                    let values: Vec<RawVal> = match &seg.items {
+                        ElemItems::FuncIndices(idxs) => {
+                            idxs.iter().map(|&i| RawVal(u64::from(i))).collect()
+                        }
+                        ElemItems::Exprs(exprs) => {
+                            exprs.iter().map(|e| eval_const_expr(e, &globals)).collect()
+                        }
+                    };
+                    match &seg.mode {
+                        ElemMode::Active { table_idx, offset } => {
+                            let off = eval_const_expr(offset, &globals).as_u64() as u32 as usize;
+                            apply_active_elem(&mut tables[*table_idx as usize], off, &values)?;
+                            elem_segments.push(None);
+                        }
+                        ElemMode::Passive => elem_segments.push(Some(Cow::Owned(values))),
+                        ElemMode::Declarative => elem_segments.push(None),
+                    }
+                }
+
+                // 6. Prepare data segments and copy active ones into linear memory.
+                let mut data_segments = Vec::with_capacity(module.data.len());
+                for seg in &module.data {
+                    match &seg.mode {
+                        DataMode::Active { mem_idx, offset } => {
+                            let off = eval_const_expr(offset, &globals).as_u64() as u32 as usize;
+                            apply_active_data(&mut memories[*mem_idx as usize], off, &seg.data)?;
+                            data_segments.push(None);
+                        }
+                        DataMode::Passive => data_segments.push(Some(Cow::Owned(seg.data.clone()))),
+                    }
+                }
+
+                let max_params = module
+                    .types
+                    .iter()
+                    .map(|t| t.params.len())
+                    .max()
+                    .unwrap_or(0)
+                    .max(6);
+                let max_results = module
+                    .types
+                    .iter()
+                    .map(|t| t.results.len())
+                    .max()
+                    .unwrap_or(0)
+                    .max(4);
+
+                (
+                    host_funcs,
+                    memories,
+                    memory_views,
+                    total_memory_pages,
+                    globals,
+                    tables,
+                    total_table_elements,
+                    elem_segments,
+                    data_segments,
+                    max_params,
+                    max_results,
+                )
+            }
+            CompiledBacking::Static(s) => {
+                // 1. Resolve imports directly from `.rodata` slices.
+                let mut host_funcs = Vec::with_capacity(s.imports.len());
+                for imp in s.imports {
+                    let expected = s.types[imp.type_idx as usize];
+                    let Some((got_ty, cb)) = imports.get_func(imp.module, imp.name) else {
                         return Err(LinkError::MissingImport {
-                            module: imp.module.clone(),
-                            name: imp.name.clone(),
+                            module: imp.module.to_owned(),
+                            name: imp.name.to_owned(),
                         });
                     };
-                    if got_ty != expected {
+                    if got_ty.params.as_slice() != expected.params
+                        || got_ty.results.as_slice() != expected.results
+                    {
                         return Err(LinkError::ImportTypeMismatch {
-                            module: imp.module.clone(),
-                            name: imp.name.clone(),
+                            module: imp.module.to_owned(),
+                            name: imp.name.to_owned(),
                         });
                     }
                     host_funcs.push(HostFuncEntry {
-                        params: expected.params.clone().into_boxed_slice(),
-                        results: expected.results.clone().into_boxed_slice(),
+                        params: expected.params.to_vec().into_boxed_slice(),
+                        results: expected.results.to_vec().into_boxed_slice(),
                         callback: Arc::clone(cb),
                     });
                 }
-                _ => {
-                    return Err(LinkError::UnsupportedImportKind {
-                        module: imp.module.clone(),
-                        name: imp.name.clone(),
-                    });
+
+                // 2. Allocate linear memories.
+                let (mut memories, memory_views, total_memory_pages) =
+                    alloc_memories(s.memories, config)?;
+
+                // 3. Copy compile-time constant-folded globals (zero const-expr eval!).
+                let globals: Vec<RawVal> = s.globals.iter().map(|g| g.init).collect();
+
+                // 4. Allocate tables.
+                let (mut tables, total_table_elements) = alloc_tables(s.tables, config)?;
+
+                // 5. Apply pre-folded active element segments and borrow passive ones from `.rodata`.
+                for seg in s.active_elems {
+                    apply_active_elem(
+                        &mut tables[seg.table_idx as usize],
+                        seg.offset as usize,
+                        seg.values,
+                    )?;
                 }
-            }
-        }
+                let elem_segments: Vec<Option<Cow<'static, [RawVal]>>> = s
+                    .passive_elems
+                    .iter()
+                    .map(|opt| opt.map(Cow::Borrowed))
+                    .collect();
 
-        // 2. Allocate isolated 8 GiB guard-page linear memories within aggregate budget.
-        if module.memories.len() > config.max_memories {
-            return Err(LinkError::Memory(MemoryError::LimitExceeded));
-        }
-        let mut memories = Vec::with_capacity(module.memories.len());
-        let mut memory_views = Vec::with_capacity(module.memories.len());
-        let mut total_memory_pages: u32 = 0;
-        for mt in &module.memories {
-            let new_total = total_memory_pages
-                .checked_add(mt.limits.min)
-                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-            if new_total > config.max_memory_pages {
-                return Err(LinkError::Memory(MemoryError::LimitExceeded));
-            }
-            let mem = LinearMemory::new(mt.limits.min, mt.limits.max, config.max_memory_pages)
-                .map_err(LinkError::Memory)?;
-            total_memory_pages = new_total;
-            memory_views.push(MemoryView {
-                base: mem.base_ptr(),
-                byte_len: mem.byte_len(),
-            });
-            memories.push(mem);
-        }
-
-        // 3. Evaluate global initializers.
-        let mut globals = Vec::with_capacity(module.globals.len());
-        for g in &module.globals {
-            let val = eval_const_expr(&g.init, &globals);
-            globals.push(val);
-        }
-
-        // 4. Allocate tables initialized to NULL_REF within aggregate element budget.
-        let mut tables = Vec::with_capacity(module.tables.len());
-        let mut total_table_elements: u32 = 0;
-        for tt in &module.tables {
-            let new_total = total_table_elements
-                .checked_add(tt.limits.min)
-                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-            if new_total > config.max_table_elements {
-                return Err(LinkError::Memory(MemoryError::LimitExceeded));
-            }
-            let len = tt.limits.min as usize;
-            let mut elems = Vec::new();
-            elems
-                .try_reserve_exact(len)
-                .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-            elems.resize(len, RawVal::NULL_REF);
-            total_table_elements = new_total;
-            tables.push(Table {
-                elem_type: tt.elem_type,
-                max: tt.limits.max,
-                elems,
-            });
-        }
-
-        // 5. Prepare element segments and apply active ones.
-        let mut elem_segments = Vec::with_capacity(module.elements.len());
-        for seg in &module.elements {
-            let values: Vec<RawVal> = match &seg.items {
-                ElemItems::FuncIndices(idxs) => {
-                    idxs.iter().map(|&i| RawVal(u64::from(i))).collect()
+                // 6. Copy active data segments and borrow passive ones directly from `.rodata`!
+                for seg in s.active_data {
+                    apply_active_data(
+                        &mut memories[seg.mem_idx as usize],
+                        seg.offset as usize,
+                        s.data_slice(seg.range),
+                    )?;
                 }
-                ElemItems::Exprs(exprs) => {
-                    exprs.iter().map(|e| eval_const_expr(e, &globals)).collect()
-                }
-            };
-            match &seg.mode {
-                ElemMode::Active { table_idx, offset } => {
-                    let off = eval_const_expr(offset, &globals).as_u64() as u32 as usize;
-                    let tab = &mut tables[*table_idx as usize];
-                    let end = off
-                        .checked_add(values.len())
-                        .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
-                    if end > tab.elems.len() {
-                        return Err(LinkError::Trap(Trap::UndefinedElement));
-                    }
-                    tab.elems[off..end].copy_from_slice(&values);
-                    elem_segments.push(None);
-                }
-                ElemMode::Passive => elem_segments.push(Some(values)),
-                ElemMode::Declarative => elem_segments.push(None),
-            }
-        }
+                let data_segments: Vec<Option<Cow<'static, [u8]>>> = s
+                    .passive_data
+                    .iter()
+                    .map(|opt| opt.map(|r| Cow::Borrowed(s.data_slice(r))))
+                    .collect();
 
-        // 6. Prepare data segments and copy active ones into linear memory.
-        let mut data_segments = Vec::with_capacity(module.data.len());
-        for seg in &module.data {
-            match &seg.mode {
-                DataMode::Active { mem_idx, offset } => {
-                    let off = eval_const_expr(offset, &globals).as_u64() as u32 as usize;
-                    let mem = &mut memories[*mem_idx as usize];
-                    let end = off
-                        .checked_add(seg.data.len())
-                        .ok_or(LinkError::Trap(Trap::MemoryOutOfBounds))?;
-                    if end > mem.byte_len() {
-                        return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
-                    }
-                    mem.as_mut_slice()[off..end].copy_from_slice(&seg.data);
-                    data_segments.push(None);
-                }
-                DataMode::Passive => data_segments.push(Some(seg.data.clone())),
+                (
+                    host_funcs,
+                    memories,
+                    memory_views,
+                    total_memory_pages,
+                    globals,
+                    tables,
+                    total_table_elements,
+                    elem_segments,
+                    data_segments,
+                    s.max_params,
+                    s.max_results,
+                )
             }
-        }
+        };
 
-        // Determine scratch call_args / call_rets buffer sizes (at least 6 for rdi..r9).
-        let max_params = module
-            .types
-            .iter()
-            .map(|t| t.params.len())
-            .max()
-            .unwrap_or(0)
-            .max(6);
-        let max_results = module
-            .types
-            .iter()
-            .map(|t| t.results.len())
-            .max()
-            .unwrap_or(0)
-            .max(4);
         let call_args = vec![RawVal::ZERO; max_params];
         let call_rets = vec![RawVal::ZERO; max_results];
 
@@ -908,7 +961,7 @@ impl Instance {
             return Ok(());
         }
         self.start_executed = true;
-        if let Some(start_idx) = self.compiled.validated().module().start {
+        if let Some(start_idx) = self.compiled.start() {
             self.exec_func_idx_unchecked(start_idx, &[], &mut [])?;
         }
         Ok(())
@@ -979,13 +1032,13 @@ impl Instance {
         self.memories.get_mut(idx).map(LinearMemory::as_mut_slice)
     }
 
-    /// Reads a global variable by export name in O(1) time.
+    /// Reads a global variable by export name in O(1) time (dynamic) or binary search (static).
     pub fn get_global(&self, export_name: &str) -> Result<Val, LinkError> {
-        let idx = match self.compiled.validated().export(export_name) {
+        let idx = match self.compiled.export(export_name) {
             Some((ExportKind::Global, idx)) => idx as usize,
             _ => return Err(LinkError::ExportNotFound(export_name.to_owned())),
         };
-        let ty = self.compiled.validated().globals()[idx].val_type;
+        let ty = self.compiled.global_val_type(idx);
         Ok(Val::from_raw(ty, self.globals[idx]))
     }
 
@@ -1009,7 +1062,7 @@ impl Instance {
 
     #[inline]
     fn resolve_export_func(&self, export_name: &str) -> Result<u32, LinkError> {
-        match self.compiled.validated().export(export_name) {
+        match self.compiled.export(export_name) {
             Some((ExportKind::Func, idx)) => Ok(idx),
             _ => Err(LinkError::ExportNotFound(export_name.to_owned())),
         }
@@ -1046,21 +1099,20 @@ impl Instance {
     #[inline]
     fn validate_call_args(&self, func_idx: u32, args: &[Val]) -> Result<usize, LinkError> {
         let total_funcs = self.compiled.func_ptrs().len();
-        let sig = self
+        let (params, results) = self
             .compiled
-            .validated()
-            .func_type_opt(func_idx)
+            .func_type_slices(func_idx)
             .ok_or(LinkError::InvalidFuncIndex(func_idx))?;
-        if args.len() != sig.params.len() {
+        if args.len() != params.len() {
             return Err(LinkError::ArgumentMismatch {
-                expected: sig.params.len(),
+                expected: params.len(),
                 found: args.len(),
             });
         }
-        for (i, (&arg, &expected)) in args.iter().zip(sig.params.iter()).enumerate() {
+        for (i, (&arg, &expected)) in args.iter().zip(params.iter()).enumerate() {
             validate_host_val(i, arg, expected, total_funcs)?;
         }
-        Ok(sig.results.len())
+        Ok(results.len())
     }
 
     /// Internal unchecked function invocation (caller has verified `func_idx`, `args`, and `results`).
@@ -1140,16 +1192,99 @@ impl Instance {
             return Err(TrapCode::from_u64(code).into_trap(err));
         }
 
-        let sig = self.compiled.validated().func_type(func_idx);
+        let (_, result_tys) = self
+            .compiled
+            .func_type_slices(func_idx)
+            .expect("validated func_idx");
         for ((slot, &ty), &raw) in results
             .iter_mut()
-            .zip(sig.results.iter())
+            .zip(result_tys.iter())
             .zip(self.call_rets.iter())
         {
             *slot = Val::from_raw(ty, raw);
         }
         Ok(())
     }
+}
+
+fn alloc_memories(
+    mem_types: &[MemType],
+    config: InstanceConfig,
+) -> Result<(Vec<LinearMemory>, Vec<MemoryView>, u32), LinkError> {
+    if mem_types.len() > config.max_memories {
+        return Err(LinkError::Memory(MemoryError::LimitExceeded));
+    }
+    let mut memories = Vec::with_capacity(mem_types.len());
+    let mut memory_views = Vec::with_capacity(mem_types.len());
+    let mut total_memory_pages: u32 = 0;
+    for mt in mem_types {
+        let new_total = total_memory_pages
+            .checked_add(mt.limits.min)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_total > config.max_memory_pages {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let mem = LinearMemory::new(mt.limits.min, mt.limits.max, config.max_memory_pages)
+            .map_err(LinkError::Memory)?;
+        total_memory_pages = new_total;
+        memory_views.push(MemoryView {
+            base: mem.base_ptr(),
+            byte_len: mem.byte_len(),
+        });
+        memories.push(mem);
+    }
+    Ok((memories, memory_views, total_memory_pages))
+}
+
+fn alloc_tables(
+    table_types: &[TableType],
+    config: InstanceConfig,
+) -> Result<(Vec<Table>, u32), LinkError> {
+    let mut tables = Vec::with_capacity(table_types.len());
+    let mut total_table_elements: u32 = 0;
+    for tt in table_types {
+        let new_total = total_table_elements
+            .checked_add(tt.limits.min)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_total > config.max_table_elements {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let len = tt.limits.min as usize;
+        let mut elems = Vec::new();
+        elems
+            .try_reserve_exact(len)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        elems.resize(len, RawVal::NULL_REF);
+        total_table_elements = new_total;
+        tables.push(Table {
+            elem_type: tt.elem_type,
+            max: tt.limits.max,
+            elems,
+        });
+    }
+    Ok((tables, total_table_elements))
+}
+
+fn apply_active_elem(tab: &mut Table, off: usize, values: &[RawVal]) -> Result<(), LinkError> {
+    let end = off
+        .checked_add(values.len())
+        .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
+    if end > tab.elems.len() {
+        return Err(LinkError::Trap(Trap::UndefinedElement));
+    }
+    tab.elems[off..end].copy_from_slice(values);
+    Ok(())
+}
+
+fn apply_active_data(mem: &mut LinearMemory, off: usize, data: &[u8]) -> Result<(), LinkError> {
+    let end = off
+        .checked_add(data.len())
+        .ok_or(LinkError::Trap(Trap::MemoryOutOfBounds))?;
+    if end > mem.byte_len() {
+        return Err(LinkError::Trap(Trap::MemoryOutOfBounds));
+    }
+    mem.as_mut_slice()[off..end].copy_from_slice(data);
+    Ok(())
 }
 
 struct DirectCallArgs {

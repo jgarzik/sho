@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
 
+use crate::aot::{AOT_ABI_VERSION, StaticModuleData};
 use crate::binary::{
-    BlockType, DecodeConfig, FuncType, Instr, MemArg, ValType, decode_module_with_config,
+    BlockType, DecodeConfig, ExportKind, FuncType, Instr, MemArg, ValType,
+    decode_module_with_config,
 };
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
 use crate::runtime::{MemoryView, NULL_REF, RuntimeHelpers, VmCtx};
@@ -59,6 +61,7 @@ pub enum CompileError {
     Assemble(AsmError),
     LimitExceeded(&'static str),
     Memory(MemoryError),
+    AbiVersionMismatch { expected: u64, found: u64 },
 }
 
 impl std::fmt::Display for CompileError {
@@ -69,13 +72,33 @@ impl std::fmt::Display for CompileError {
             Self::Assemble(e) => write!(f, "assembly error: {e}"),
             Self::LimitExceeded(what) => write!(f, "compile resource limit exceeded: {what}"),
             Self::Memory(e) => write!(f, "code memory error: {e}"),
+            Self::AbiVersionMismatch { expected, found } => write!(
+                f,
+                "AOT ABI version mismatch: runtime expects {expected:#x}, artifact has {found:#x}"
+            ),
         }
     }
 }
 
 impl std::error::Error for CompileError {}
 
+pub(crate) struct DynamicCompiledData {
+    pub validated: ValidatedModule,
+    pub func_offsets: Vec<CodeOffset>,
+    pub func_ptrs: Box<[*const u8]>,
+    pub type_canon_ids: Vec<u32>,
+    pub func_canon_types: Vec<u32>,
+}
+
+pub(crate) enum CompiledBacking {
+    Dynamic(Box<DynamicCompiledData>),
+    Static(&'static StaticModuleData),
+}
+
 /// Immutable compiled WebAssembly module shareable across domains and SMP cores.
+///
+/// Backed either by a runtime-compiled W^X [`CodeArena`] (`from_bytes` / `compile`)
+/// or a zero-cold-start compiled-in ELF `.text`/`.rodata` artifact (`from_static`).
 ///
 /// All fields are private so safe callers cannot mutate published code metadata
 /// or offsets after compilation:
@@ -88,28 +111,36 @@ impl std::error::Error for CompileError {}
 /// let _ = compiled.func_offsets;
 /// ```
 pub struct CompiledModule {
-    validated: ValidatedModule,
     arena: CodeArena,
-    /// Byte offset inside `arena` for every function (imported stubs + local functions).
-    func_offsets: Vec<CodeOffset>,
-    /// Precomputed executable entry pointers into `arena` for all functions.
-    func_ptrs: Box<[*const u8]>,
-    /// Canonical structural type ID per entry in `validated.module().types`.
-    type_canon_ids: Vec<u32>,
-    /// Canonical structural type ID per function (imported + local).
-    func_canon_types: Vec<u32>,
+    backing: CompiledBacking,
 }
 
-// SAFETY: `func_ptrs` points exclusively into `self.arena`, which is an
-// immutable `PROT_READ | PROT_EXEC` mapping owned by the same `CompiledModule`.
+// SAFETY: `arena` is immutable RX (`Mmap` or `'static` ELF `.text`) and
+// `func_ptrs` points exclusively into `arena`.
 unsafe impl Send for CompiledModule {}
 unsafe impl Sync for CompiledModule {}
 
 impl CompiledModule {
-    /// Returns the validated module metadata by shared reference.
+    /// Returns the validated module metadata for dynamically compiled modules,
+    /// or `None` for compiled-in static AOT modules.
     #[inline]
-    pub fn validated(&self) -> &ValidatedModule {
-        &self.validated
+    pub fn validated(&self) -> Option<&ValidatedModule> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => Some(&d.validated),
+            CompiledBacking::Static(_) => None,
+        }
+    }
+
+    /// Returns `true` if this module is backed by a compile-time static ELF
+    /// `.text`/`.rodata` artifact rather than a runtime JIT `mmap`.
+    #[inline]
+    pub fn is_static(&self) -> bool {
+        matches!(self.backing, CompiledBacking::Static(_))
+    }
+
+    #[inline]
+    pub(crate) fn backing(&self) -> &CompiledBacking {
+        &self.backing
     }
 
     /// Returns the immutable executable code arena by shared reference.
@@ -118,22 +149,109 @@ impl CompiledModule {
         &self.arena
     }
 
-    /// Returns byte offsets inside [`Self::arena`] for all functions.
+    /// Returns byte offsets inside [`Self::arena`] for dynamically compiled modules.
     #[inline]
     pub fn func_offsets(&self) -> &[CodeOffset] {
-        &self.func_offsets
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.func_offsets,
+            CompiledBacking::Static(_) => &[],
+        }
     }
 
-    /// Returns canonical structural type IDs per declared module type.
+    /// Returns canonical structural type IDs per declared module type (dynamic modules).
     #[inline]
     pub fn type_canon_ids(&self) -> &[u32] {
-        &self.type_canon_ids
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.type_canon_ids,
+            CompiledBacking::Static(_) => &[],
+        }
     }
 
     /// Returns canonical structural type IDs per function (imported + local).
     #[inline]
     pub fn func_canon_types(&self) -> &[u32] {
-        &self.func_canon_types
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.func_canon_types,
+            CompiledBacking::Static(s) => s.func_canon_types,
+        }
+    }
+
+    /// Returns precomputed executable entry pointers for all functions
+    /// (imports followed by locals).
+    #[inline]
+    pub fn func_ptrs(&self) -> &[*const u8] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.func_ptrs,
+            CompiledBacking::Static(s) => s.func_ptrs(),
+        }
+    }
+
+    /// Resolves an export by name (O(1) hash lookup for dynamic, binary search for static).
+    #[inline]
+    pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.export(name),
+            CompiledBacking::Static(s) => s.export(name),
+        }
+    }
+
+    /// Returns borrowed `(params, results)` slices for `func_idx` if in range.
+    #[inline]
+    pub fn func_type_slices(&self, func_idx: u32) -> Option<(&[ValType], &[ValType])> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .func_type_opt(func_idx)
+                .map(|ft| (ft.params.as_slice(), ft.results.as_slice())),
+            CompiledBacking::Static(s) => s.func_type_slices(func_idx),
+        }
+    }
+
+    /// Returns the `start` function index if declared by the module.
+    #[inline]
+    pub fn start(&self) -> Option<u32> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.module().start,
+            CompiledBacking::Static(s) => s.start,
+        }
+    }
+
+    /// Returns the value type of global `idx`.
+    #[inline]
+    pub(crate) fn global_val_type(&self, idx: usize) -> ValType {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.globals()[idx].val_type,
+            CompiledBacking::Static(s) => s.globals[idx].val_type,
+        }
+    }
+
+    /// Wraps a compile-time static AOT module artifact generated by [`crate::aot::emit_builtin`]
+    /// with zero decoding, validation, compilation, or `mmap`.
+    ///
+    /// # Safety
+    /// `data` must have been generated by [`crate::aot::emit_builtin`] for this
+    /// target, with `code_start..code_start + code_len` mapped immutable RX and
+    /// `func_ptrs_ptr` containing `func_count` valid entry pointers into it.
+    pub unsafe fn from_static(data: &'static StaticModuleData) -> Result<Arc<Self>, CompileError> {
+        if data.abi_version != AOT_ABI_VERSION {
+            return Err(CompileError::AbiVersionMismatch {
+                expected: AOT_ABI_VERSION,
+                found: data.abi_version,
+            });
+        }
+        if data.func_count != data.func_types.len()
+            || data.func_count != data.func_canon_types.len()
+        {
+            return Err(CompileError::LimitExceeded(
+                "static module metadata mismatch",
+            ));
+        }
+        // SAFETY: Guaranteed by caller contract.
+        let arena = unsafe { CodeArena::from_static_text(data.code_start, data.code_len) };
+        Ok(Arc::new(Self {
+            arena,
+            backing: CompiledBacking::Static(data),
+        }))
     }
 
     /// Decodes, validates, and compiles raw WebAssembly binary bytes to x86-64-v3
@@ -175,20 +293,15 @@ impl CompiledModule {
             .collect();
 
         Ok(Arc::new(Self {
-            validated,
             arena,
-            func_offsets: pic.func_offsets,
-            func_ptrs,
-            type_canon_ids: pic.type_canon_ids,
-            func_canon_types: pic.func_canon_types,
+            backing: CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
+                validated,
+                func_offsets: pic.func_offsets,
+                func_ptrs,
+                type_canon_ids: pic.type_canon_ids,
+                func_canon_types: pic.func_canon_types,
+            })),
         }))
-    }
-
-    /// Returns precomputed executable entry pointers for all functions
-    /// (imports followed by locals).
-    #[inline]
-    pub fn func_ptrs(&self) -> &[*const u8] {
-        &self.func_ptrs
     }
 }
 

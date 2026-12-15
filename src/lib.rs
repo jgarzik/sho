@@ -7,6 +7,7 @@ compile_error!("sho targets x86-64-v3 Linux hosts only");
 
 use std::sync::OnceLock;
 
+pub mod aot;
 pub mod binary;
 pub mod compile;
 pub mod fiber;

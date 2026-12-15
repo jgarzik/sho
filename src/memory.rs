@@ -214,14 +214,24 @@ impl Drop for MmapRegion {
     }
 }
 
-/// Immutable W^X (`PROT_READ | PROT_EXEC`) machine-code mapping.
+enum CodeBacking {
+    Mmap(MmapRegion),
+    /// Immutable executable machine code linked directly into an ELF `.text`
+    /// section (zero `mmap`/`mprotect`, OS-shared across processes).
+    Static(*const u8),
+}
+
+/// Immutable W^X (`PROT_READ | PROT_EXEC`) machine-code mapping or static ELF
+/// `.text` section.
 pub struct CodeArena {
-    region: MmapRegion,
+    backing: CodeBacking,
     code_len: usize,
 }
 
-// SAFETY: After `publish`, `region` is immutable (`PROT_READ | PROT_EXEC`) and
-// safe to execute concurrently from multiple worker threads.
+// SAFETY: Both `MmapRegion` (published `PROT_READ | PROT_EXEC`) and `Static`
+// (immutable `'static` ELF `.text`) are safe to move and execute concurrently
+// across threads.
+unsafe impl Send for CodeArena {}
 unsafe impl Sync for CodeArena {}
 
 impl CodeArena {
@@ -241,21 +251,37 @@ impl CodeArena {
         region.protect(0, mapped_len, Prot::ReadExec)?;
 
         Ok(Self {
-            region,
+            backing: CodeBacking::Mmap(region),
             code_len: code.len(),
         })
+    }
+
+    /// Wraps an already-mapped immutable `'static` executable `.text` range.
+    ///
+    /// # Safety
+    /// `[base, base + code_len)` must remain mapped `PROT_READ | PROT_EXEC` and
+    /// immutable for `'static`.
+    #[inline]
+    pub(crate) unsafe fn from_static_text(base: *const u8, code_len: usize) -> Self {
+        Self {
+            backing: CodeBacking::Static(base),
+            code_len,
+        }
     }
 
     /// Base address of the executable code mapping.
     #[inline]
     pub fn base(&self) -> *const u8 {
-        self.region.as_ptr()
+        match &self.backing {
+            CodeBacking::Mmap(r) => r.as_ptr(),
+            CodeBacking::Static(base) => *base,
+        }
     }
 
     /// Exclusive end address of the published machine code (`base + code_len`).
     #[inline]
     pub fn end(&self) -> usize {
-        self.region.as_ptr() as usize + self.code_len
+        self.base() as usize + self.code_len
     }
 
     /// Byte length of the published machine code.
@@ -276,8 +302,8 @@ impl CodeArena {
             offset.0,
             self.code_len
         );
-        // SAFETY: Bounds checked above against `self.code_len <= self.region.len()`.
-        unsafe { self.region.as_ptr().add(offset.0) }
+        // SAFETY: Bounds checked above against `self.code_len`.
+        unsafe { self.base().add(offset.0) }
     }
 
     /// Casts the verified entry point at `offset` to a typed `extern "C"` function pointer.
