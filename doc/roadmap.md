@@ -7,19 +7,28 @@ lives in [DESIGN.md](../DESIGN.md).
 ## 1. Production JavaScript engine and ECMAScript compliance
 
 Grow the sandboxed JavaScript guest (`wasm/js`) into a spec-compliant
-[ECMAScript](https://tc39.es/ecma262/) runtime running inside `sho`:
+[ECMAScript](https://tc39.es/ecma262/) engine compiled directly to WebAssembly
+and executed natively on `sho`'s x86-64-v3 backend (keeping all JS machinery
+in WASM userspace and the trusted kernel language-agnostic):
 
-- **Core language completeness.** Full lexical, statement, and expression
-  grammar (scoping/TDZ, control flow, destructuring, spread/rest, classes,
-  generators, `async`/`await`, and `RegExp`).
-- **Object model and built-ins.** Prototype chains, property descriptors,
-  `Symbol`, `Proxy`/`Reflect`, collections (`Map`/`Set`), `Promise`, typed
-  arrays, `BigInt`, `Date`, `Error` subclasses, and full `JSON`.
-- **Bytecode VM and GC inside `wasm/js`.** Replace AST tree-walking with a
-  bytecode compiler and tracing GC inside the WASM domain for bounded memory
-  and higher throughput.
-- **Test262 compliance.** Wire official ECMAScript Test262 subsets into
-  automated testing and track pass rates monotonically.
+- **Direct JS-to-WASM compilation and dynamic loading.** Compile JS source to
+  validated WebAssembly inside `wasm/js`, loading compiled modules into the
+  domain's `Store` through capability-gated `sho.ring_enter` opcodes
+  (`OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`) linked
+  solely to the domain's authorized exports for zero-IPC native execution.
+  Only reconsider a secondary bytecode tier if benchmarks justify it.
+- **Guest runtime and tracing GC.** Aligned 128-bit `JsValue`, arena-based
+  mark-sweep tracing GC with linear-memory shadow-stack roots, compile-time
+  lexical slot resolution, interned property keys, shape-friendly object
+  layouts, prototype chains, property descriptors, accessors, dense arrays,
+  and inline fast paths / monomorphic ICs / lazy compilation.
+- **Core language and built-ins.** Full lexical, statement, and expression
+  grammar (scoping/TDZ, destructuring, spread/rest, classes, `eval`/`Function`,
+  generators, `async`/`await`, `RegExp`), plus `Symbol`, `Proxy`/`Reflect`,
+  collections (`Map`/`Set`), `Promise`, typed arrays, `BigInt`, `Date`,
+  `Error` subclasses, and full `JSON`.
+- **Test262 compliance.** Wire hash-locked upstream ECMAScript Test262 subsets
+  into automated testing and track pass rates monotonically.
 - **Host hooks and event loop.** Realms, microtask/Promise job queues, ES
   module loading, `OP_TIMEOUT` timers via `sho.ring_enter`, and the
   `WebAssembly` JS API.

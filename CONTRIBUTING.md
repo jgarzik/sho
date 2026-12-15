@@ -60,6 +60,8 @@ ECMAScript subset compliance and adversarial unit tests for `wasm/js`.
   only.
 - **Fail fast on missing features.** An unimplemented WebAssembly opcode or
   proposal must return an explicit error, never act as a no-op.
+- **Delete dead code.** Always delete obsolete code; never hide it behind
+  conditional compilation (`#[cfg(...)]`).
 - **Test every semantic change.** Pure functions get focused unit tests;
   runtime, trap, IPC, `io_uring`, SMP, CLI, and guest behaviors get
   integration tests under `tests/`.
