@@ -174,11 +174,12 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Reference types supported by the MVP Core 3.0 execution subset.
+/// Reference types supported by the Core 3.0 execution subset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RefType {
     FuncRef,
     ExternRef,
+    ExnRef,
 }
 
 /// WebAssembly value types.
@@ -190,6 +191,7 @@ pub enum ValType {
     F64,
     FuncRef,
     ExternRef,
+    ExnRef,
 }
 
 impl ValType {
@@ -198,6 +200,7 @@ impl ValType {
         match self {
             Self::FuncRef => Some(RefType::FuncRef),
             Self::ExternRef => Some(RefType::ExternRef),
+            Self::ExnRef => Some(RefType::ExnRef),
             _ => None,
         }
     }
@@ -207,6 +210,7 @@ impl ValType {
         match rt {
             RefType::FuncRef => Self::FuncRef,
             RefType::ExternRef => Self::ExternRef,
+            RefType::ExnRef => Self::ExnRef,
         }
     }
 }
@@ -292,6 +296,12 @@ pub struct GlobalType {
     pub mutable: bool,
 }
 
+/// Exception tag type descriptor (attribute `0x00` + `type_idx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagType {
+    pub type_idx: u32,
+}
+
 /// Import descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportDesc {
@@ -299,6 +309,7 @@ pub enum ImportDesc {
     Table(TableType),
     Memory(MemType),
     Global(GlobalType),
+    Tag(TagType),
 }
 
 /// Module import entry.
@@ -316,6 +327,7 @@ pub enum ExportKind {
     Table,
     Memory,
     Global,
+    Tag,
 }
 
 /// Module export entry.
@@ -399,6 +411,7 @@ pub struct Module {
     pub functions: Vec<u32>,
     pub tables: Vec<TableDef>,
     pub memories: Vec<MemType>,
+    pub tags: Vec<TagType>,
     pub globals: Vec<GlobalDef>,
     pub exports: Vec<Export>,
     pub start: Option<u32>,
@@ -408,7 +421,16 @@ pub struct Module {
     pub data: Vec<DataSegment>,
 }
 
-/// Decoded WebAssembly instructions for the MVP Core 3.0 execution subset.
+/// Catch clause inside a Core 3.0 `try_table` instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchClause {
+    Catch { tag_idx: u32, label_idx: u32 },
+    CatchRef { tag_idx: u32, label_idx: u32 },
+    CatchAll { label_idx: u32 },
+    CatchAllRef { label_idx: u32 },
+}
+
+/// Decoded WebAssembly instructions for the Core 3.0 execution subset.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Instr {
     // Control flow
@@ -418,15 +440,30 @@ pub enum Instr {
     Loop(BlockType),
     If(BlockType),
     Else,
+    Throw(u32),
+    ThrowRef,
+    TryTable {
+        block_type: BlockType,
+        catches: Vec<CatchClause>,
+    },
     End,
     Br(u32),
     BrIf(u32),
-    BrTable { targets: Vec<u32>, default: u32 },
+    BrTable {
+        targets: Vec<u32>,
+        default: u32,
+    },
     Return,
     Call(u32),
-    CallIndirect { type_idx: u32, table_idx: u32 },
+    CallIndirect {
+        type_idx: u32,
+        table_idx: u32,
+    },
     ReturnCall(u32),
-    ReturnCallIndirect { type_idx: u32, table_idx: u32 },
+    ReturnCallIndirect {
+        type_idx: u32,
+        table_idx: u32,
+    },
 
     // Reference instructions
     RefNull(RefType),
@@ -447,9 +484,15 @@ pub enum Instr {
     // Table operations
     TableGet(u32),
     TableSet(u32),
-    TableInit { elem_idx: u32, table_idx: u32 },
+    TableInit {
+        elem_idx: u32,
+        table_idx: u32,
+    },
     ElemDrop(u32),
-    TableCopy { dst: u32, src: u32 },
+    TableCopy {
+        dst: u32,
+        src: u32,
+    },
     TableGrow(u32),
     TableSize(u32),
     TableFill(u32),
@@ -480,9 +523,15 @@ pub enum Instr {
     I64Store32(MemArg),
     MemorySize(u32),
     MemoryGrow(u32),
-    MemoryInit { data_idx: u32, mem_idx: u32 },
+    MemoryInit {
+        data_idx: u32,
+        mem_idx: u32,
+    },
     DataDrop(u32),
-    MemoryCopy { dst: u32, src: u32 },
+    MemoryCopy {
+        dst: u32,
+        src: u32,
+    },
     MemoryFill(u32),
 
     // Constants
@@ -1004,6 +1053,39 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn read_tag_type(&mut self) -> Result<TagType, DecodeError> {
+        let attr = self.read_u8()?;
+        if attr != 0x00 {
+            return Err(DecodeError::InvalidReservedByte(attr));
+        }
+        let type_idx = self.read_u32()?;
+        Ok(TagType { type_idx })
+    }
+
+    fn read_catch_clause(&mut self) -> Result<CatchClause, DecodeError> {
+        match self.read_u8()? {
+            0x00 => {
+                let tag_idx = self.read_u32()?;
+                let label_idx = self.read_u32()?;
+                Ok(CatchClause::Catch { tag_idx, label_idx })
+            }
+            0x01 => {
+                let tag_idx = self.read_u32()?;
+                let label_idx = self.read_u32()?;
+                Ok(CatchClause::CatchRef { tag_idx, label_idx })
+            }
+            0x02 => {
+                let label_idx = self.read_u32()?;
+                Ok(CatchClause::CatchAll { label_idx })
+            }
+            0x03 => {
+                let label_idx = self.read_u32()?;
+                Ok(CatchClause::CatchAllRef { label_idx })
+            }
+            b => Err(DecodeError::InvalidOpcode(b)),
+        }
+    }
+
     fn read_memarg(&mut self) -> Result<MemArg, DecodeError> {
         let raw_align = self.read_u32()?;
         // Core 3.0 grammar: alignment flags must be < 128; bit 6 indicates an explicit memidx.
@@ -1032,7 +1114,7 @@ impl<'a> Reader<'a> {
             }
             let instr = self.read_instr()?;
             match instr {
-                Instr::Block(_) | Instr::Loop(_) | Instr::If(_) => {
+                Instr::Block(_) | Instr::Loop(_) | Instr::If(_) | Instr::TryTable { .. } => {
                     depth = depth
                         .checked_add(1)
                         .ok_or(DecodeError::LimitExceeded("control nesting depth"))?;
@@ -1059,8 +1141,15 @@ impl<'a> Reader<'a> {
             0x03 => Instr::Loop(self.read_block_type()?),
             0x04 => Instr::If(self.read_block_type()?),
             0x05 => Instr::Else,
-            0x08 | 0x0a | 0x1f => {
-                return Err(DecodeError::UnsupportedFeature("exception handling"));
+            0x08 => Instr::Throw(self.read_u32()?),
+            0x0a => Instr::ThrowRef,
+            0x1f => {
+                let block_type = self.read_block_type()?;
+                let catches = self.read_vec(Self::read_catch_clause)?;
+                Instr::TryTable {
+                    block_type,
+                    catches,
+                }
             }
             0x0b => Instr::End,
             0x0c => Instr::Br(self.read_u32()?),
@@ -1356,8 +1445,9 @@ pub fn decode_val_type(b: u8) -> Result<ValType, DecodeError> {
         0x7c => Ok(ValType::F64),
         0x70 => Ok(ValType::FuncRef),
         0x6f => Ok(ValType::ExternRef),
+        0x69 => Ok(ValType::ExnRef),
         0x7b => Err(DecodeError::UnsupportedFeature("v128 SIMD value type")),
-        0x63 | 0x64 | 0x69..=0x6e => Err(DecodeError::UnsupportedFeature(
+        0x63 | 0x64 | 0x6a..=0x6e => Err(DecodeError::UnsupportedFeature(
             "WasmGC / typed reference type",
         )),
         _ => Err(DecodeError::InvalidValType(b)),
@@ -1369,7 +1459,8 @@ pub fn decode_ref_type(b: u8) -> Result<RefType, DecodeError> {
     match b {
         0x70 => Ok(RefType::FuncRef),
         0x6f => Ok(RefType::ExternRef),
-        0x63 | 0x64 | 0x69..=0x6e => Err(DecodeError::UnsupportedFeature(
+        0x69 => Ok(RefType::ExnRef),
+        0x63 | 0x64 | 0x6a..=0x6e => Err(DecodeError::UnsupportedFeature(
             "WasmGC / typed reference type",
         )),
         _ => Err(DecodeError::InvalidRefType(b)),
@@ -1464,9 +1555,7 @@ pub fn decode_module_with_config(
                     sr.read_vec_bounded(config.max_memories, "memories", Reader::read_mem_type)?;
             }
             13 => {
-                return Err(DecodeError::UnsupportedFeature(
-                    "exception handling (tag section)",
-                ));
+                module.tags = sr.read_vec(Reader::read_tag_type)?;
             }
             6 => module.globals = decode_global_section(&mut sr)?,
             7 => module.exports = decode_export_section(&mut sr)?,
@@ -1544,11 +1633,7 @@ fn decode_import_section(r: &mut Reader<'_>) -> Result<Vec<Import>, DecodeError>
             0x01 => ImportDesc::Table(r.read_table_type()?),
             0x02 => ImportDesc::Memory(r.read_mem_type()?),
             0x03 => ImportDesc::Global(r.read_global_type()?),
-            0x04 => {
-                return Err(DecodeError::UnsupportedFeature(
-                    "exception handling (tag import)",
-                ));
-            }
+            0x04 => ImportDesc::Tag(r.read_tag_type()?),
             b => return Err(DecodeError::InvalidImportKind(b)),
         };
         Ok(Import { module, name, desc })
@@ -1571,11 +1656,7 @@ fn decode_export_section(r: &mut Reader<'_>) -> Result<Vec<Export>, DecodeError>
             0x01 => ExportKind::Table,
             0x02 => ExportKind::Memory,
             0x03 => ExportKind::Global,
-            0x04 => {
-                return Err(DecodeError::UnsupportedFeature(
-                    "exception handling (tag export)",
-                ));
-            }
+            0x04 => ExportKind::Tag,
             b => return Err(DecodeError::InvalidExportKind(b)),
         };
         let index = r.read_u32()?;
@@ -1883,15 +1964,14 @@ mod tests {
 
     #[test]
     fn reject_unsupported_core3_proposals_explicitly() {
-        // Tag section (13) fails explicitly.
+        // Tag section (13) decodes Core 3.0 exception tags.
         let tag_sec = &[
             0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
-            13, 0x01, 0x00, // empty tag section
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type () -> ()
+            13, 0x03, 0x01, 0x00, 0x00, // 1 tag: attr=0x00, type_idx=0
         ];
-        assert!(matches!(
-            decode_module(tag_sec),
-            Err(DecodeError::UnsupportedFeature(_))
-        ));
+        let decoded_tag = decode_module(tag_sec).expect("tag section decodes");
+        assert_eq!(decoded_tag.tags, vec![TagType { type_idx: 0 }]);
 
         // Memory64 flag (bit 2 = 0x04) decodes as 64-bit limits.
         let mem64 = &[
@@ -2046,10 +2126,8 @@ mod tests {
             Reader::new(&[0xfe, 0x00]).read_instr(),
             Err(DecodeError::UnsupportedFeature(_))
         ));
-        assert!(matches!(
-            Reader::new(&[0x08, 0x00]).read_instr(),
-            Err(DecodeError::UnsupportedFeature(_))
-        ));
+        assert_eq!(Reader::new(&[0x08, 0x00]).read_instr(), Ok(Instr::Throw(0)));
+        assert_eq!(Reader::new(&[0x0a]).read_instr(), Ok(Instr::ThrowRef));
         assert!(matches!(
             Reader::new(&[0x14, 0x00]).read_instr(),
             Err(DecodeError::UnsupportedFeature(_))

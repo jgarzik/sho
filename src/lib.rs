@@ -28,8 +28,8 @@ pub(crate) mod uring;
 pub(crate) mod x64;
 
 pub use binary::{
-    DecodeConfig, DecodeError, ExportKind, GlobalType, Limits, MemType, RefType, TableDef,
-    TableType, ValType,
+    CatchClause, DecodeConfig, DecodeError, ExportKind, GlobalType, Limits, MemType, RefType,
+    TableDef, TableType, TagType, ValType,
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
@@ -40,9 +40,9 @@ pub use kernel::{
     RING_ENOENT, RING_EPERM, RING_OK, RingError, Sqe,
 };
 pub use runtime::{
-    ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller, HostError,
-    Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal, Store,
-    TableHandle, Val,
+    ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
+    HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, RawVal,
+    Store, TableHandle, TagHandle, Val,
 };
 pub use trap::Trap;
 

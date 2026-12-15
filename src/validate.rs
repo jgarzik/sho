@@ -10,9 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::binary::{
-    BlockType, DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, FuncType, GlobalType,
-    ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemArg, MemType, Module, RefType,
-    TableType, ValType,
+    BlockType, CatchClause, DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, FuncType,
+    GlobalType, ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemArg, MemType,
+    Module, RefType, TableType, ValType,
 };
 
 #[inline]
@@ -28,6 +28,8 @@ pub enum ValidateError {
     TableIndexOutOfBounds(u32),
     MemoryIndexOutOfBounds(u32),
     GlobalIndexOutOfBounds(u32),
+    TagIndexOutOfBounds(u32),
+    NonEmptyTagResult,
     LocalIndexOutOfBounds(u32),
     ElemIndexOutOfBounds(u32),
     DataIndexOutOfBounds(u32),
@@ -62,6 +64,8 @@ impl fmt::Display for ValidateError {
             Self::TableIndexOutOfBounds(i) => write!(f, "table index {i} out of bounds"),
             Self::MemoryIndexOutOfBounds(i) => write!(f, "memory index {i} out of bounds"),
             Self::GlobalIndexOutOfBounds(i) => write!(f, "global index {i} out of bounds"),
+            Self::TagIndexOutOfBounds(i) => write!(f, "tag index {i} out of bounds"),
+            Self::NonEmptyTagResult => write!(f, "non-empty tag result type"),
             Self::LocalIndexOutOfBounds(i) => write!(f, "local index {i} out of bounds"),
             Self::ElemIndexOutOfBounds(i) => write!(f, "element segment index {i} out of bounds"),
             Self::DataIndexOutOfBounds(i) => write!(f, "data segment index {i} out of bounds"),
@@ -190,6 +194,10 @@ pub struct ValidatedModule {
     globals: Vec<GlobalType>,
     /// Number of imported globals.
     num_imported_globals: usize,
+    /// Tag type indices (imported followed by local).
+    tags: Vec<u32>,
+    /// Number of imported tags.
+    num_imported_tags: usize,
     /// Validated stack layouts for each local function (aligned with `module.codes`).
     func_layouts: Vec<FuncLayout>,
     /// Pre-indexed export lookup table (`name -> (kind, index)`) for O(1) resolution.
@@ -251,6 +259,25 @@ impl ValidatedModule {
         self.num_imported_globals
     }
 
+    /// Returns all tag type indices (imported followed by local).
+    #[inline]
+    pub fn tags(&self) -> &[u32] {
+        &self.tags
+    }
+
+    /// Returns the number of imported tags.
+    #[inline]
+    pub const fn num_imported_tags(&self) -> usize {
+        self.num_imported_tags
+    }
+
+    /// Returns the parameter types of validated tag `tag_idx`.
+    #[inline]
+    pub fn tag_params(&self, tag_idx: u32) -> &[ValType] {
+        let ty_idx = self.tags[tag_idx as usize] as usize;
+        &self.module.types[ty_idx].params
+    }
+
     /// Returns precomputed frame layouts for each local function.
     #[inline]
     pub fn func_layouts(&self) -> &[FuncLayout] {
@@ -308,6 +335,7 @@ pub fn validate_module_with_config(
     let mut tables = Vec::new();
     let mut memories = Vec::new();
     let mut globals = Vec::new();
+    let mut tags = Vec::new();
 
     for imp in &module.imports {
         match imp.desc {
@@ -326,6 +354,10 @@ pub fn validate_module_with_config(
             ImportDesc::Global(gt) => {
                 globals.push(gt);
             }
+            ImportDesc::Tag(tt) => {
+                check_tag_type(&module, tt.type_idx)?;
+                tags.push(tt.type_idx);
+            }
         }
     }
 
@@ -333,6 +365,7 @@ pub fn validate_module_with_config(
     let num_imported_tables = tables.len();
     let num_imported_memories = memories.len();
     let num_imported_globals = globals.len();
+    let num_imported_tags = tags.len();
 
     for &ty_idx in &module.functions {
         check_type_idx(&module, ty_idx)?;
@@ -345,6 +378,10 @@ pub fn validate_module_with_config(
     for &mt in &module.memories {
         check_mem_limits(mt.limits)?;
         memories.push(mt);
+    }
+    for &tt in &module.tags {
+        check_tag_type(&module, tt.type_idx)?;
+        tags.push(tt.type_idx);
     }
     if memories.len() > config.max_memories {
         return Err(ValidateError::LimitExceeded("memories"));
@@ -429,6 +466,7 @@ pub fn validate_module_with_config(
             ExportKind::Table => check_table_idx(tables.len(), exp.index)?,
             ExportKind::Memory => check_mem_idx(memories.len(), exp.index)?,
             ExportKind::Global => check_global_idx(globals.len(), exp.index)?,
+            ExportKind::Tag => check_tag_idx(tags.len(), exp.index)?,
         }
     }
 
@@ -500,6 +538,7 @@ pub fn validate_module_with_config(
         tables: &tables,
         memories: &memories,
         globals: &globals,
+        tags: &tags,
         elements: &module.elements,
         data_count: module.data_count,
         num_data: module.data.len(),
@@ -536,6 +575,8 @@ pub fn validate_module_with_config(
         num_imported_memories,
         globals,
         num_imported_globals,
+        tags,
+        num_imported_tags,
         func_layouts,
         exports,
     })
@@ -544,6 +585,21 @@ pub fn validate_module_with_config(
 fn check_type_idx(module: &Module, idx: u32) -> Result<(), ValidateError> {
     if (idx as usize) >= module.types.len() {
         return Err(ValidateError::TypeIndexOutOfBounds(idx));
+    }
+    Ok(())
+}
+
+fn check_tag_type(module: &Module, type_idx: u32) -> Result<(), ValidateError> {
+    check_type_idx(module, type_idx)?;
+    if !module.types[type_idx as usize].results.is_empty() {
+        return Err(ValidateError::NonEmptyTagResult);
+    }
+    Ok(())
+}
+
+fn check_tag_idx(len: usize, idx: u32) -> Result<(), ValidateError> {
+    if (idx as usize) >= len {
+        return Err(ValidateError::TagIndexOutOfBounds(idx));
     }
     Ok(())
 }
@@ -705,6 +761,7 @@ struct ModuleContext<'a> {
     tables: &'a [TableType],
     memories: &'a [MemType],
     globals: &'a [GlobalType],
+    tags: &'a [u32],
     elements: &'a [crate::binary::ElemSegment],
     data_count: Option<u32>,
     num_data: usize,
@@ -725,6 +782,7 @@ enum FrameKind {
     Loop,
     If,
     Else,
+    TryTable,
 }
 
 #[inline]
@@ -736,6 +794,7 @@ const fn single_val_slice(ty: ValType) -> &'static [ValType] {
         ValType::F64 => &[ValType::F64],
         ValType::FuncRef => &[ValType::FuncRef],
         ValType::ExternRef => &[ValType::ExternRef],
+        ValType::ExnRef => &[ValType::ExnRef],
     }
 }
 
@@ -947,13 +1006,19 @@ impl<'a> FuncValidator<'a> {
     }
 
     #[inline]
-    fn label_types(&self, depth: u32) -> Result<&'a [ValType], ValidateError> {
+    fn label_info(&self, depth: u32) -> Result<(&'a [ValType], usize), ValidateError> {
         let idx = self
             .ctrls
             .len()
             .checked_sub(1 + depth as usize)
             .ok_or(ValidateError::LabelIndexOutOfBounds(depth))?;
-        Ok(self.ctrls[idx].label_types())
+        let frame = self.ctrls[idx];
+        Ok((frame.label_types(), frame.height))
+    }
+
+    #[inline]
+    fn label_types(&self, depth: u32) -> Result<&'a [ValType], ValidateError> {
+        Ok(self.label_info(depth)?.0)
     }
 
     /// Validates that the top of the operand stack matches `expected` without
@@ -1069,6 +1134,76 @@ impl<'a> FuncValidator<'a> {
                 let frame = self.pop_ctrl()?;
                 self.push_vals(frame.params);
                 self.push_ctrl(FrameKind::Else, frame.params, frame.results)?;
+            }
+            Instr::TryTable {
+                block_type,
+                ref catches,
+            } => {
+                for &clause in catches {
+                    match clause {
+                        CatchClause::Catch { tag_idx, label_idx } => {
+                            check_tag_idx(self.ctx.tags.len(), tag_idx)?;
+                            let tag_params =
+                                &self.ctx.types[self.ctx.tags[tag_idx as usize] as usize].params;
+                            let (target_tys, target_height) = self.label_info(label_idx)?;
+                            if target_tys != tag_params.as_slice() {
+                                return Err(ValidateError::TypeMismatch {
+                                    expected: format!("{target_tys:?}"),
+                                    found: format!("{tag_params:?}"),
+                                });
+                            }
+                            self.max_stack = self.max_stack.max(target_height + target_tys.len());
+                        }
+                        CatchClause::CatchRef { tag_idx, label_idx } => {
+                            check_tag_idx(self.ctx.tags.len(), tag_idx)?;
+                            let tag_params =
+                                &self.ctx.types[self.ctx.tags[tag_idx as usize] as usize].params;
+                            let (target_tys, target_height) = self.label_info(label_idx)?;
+                            if target_tys.len() != tag_params.len() + 1
+                                || &target_tys[..tag_params.len()] != tag_params.as_slice()
+                                || target_tys[tag_params.len()] != ValType::ExnRef
+                            {
+                                return Err(ValidateError::TypeMismatch {
+                                    expected: format!("{target_tys:?}"),
+                                    found: format!("{tag_params:?} + [ExnRef]"),
+                                });
+                            }
+                            self.max_stack = self.max_stack.max(target_height + target_tys.len());
+                        }
+                        CatchClause::CatchAll { label_idx } => {
+                            let (target_tys, target_height) = self.label_info(label_idx)?;
+                            if !target_tys.is_empty() {
+                                return Err(ValidateError::TypeMismatch {
+                                    expected: format!("{target_tys:?}"),
+                                    found: "[]".to_owned(),
+                                });
+                            }
+                            self.max_stack = self.max_stack.max(target_height);
+                        }
+                        CatchClause::CatchAllRef { label_idx } => {
+                            let (target_tys, target_height) = self.label_info(label_idx)?;
+                            if target_tys != [ValType::ExnRef] {
+                                return Err(ValidateError::TypeMismatch {
+                                    expected: format!("{target_tys:?}"),
+                                    found: "[ExnRef]".to_owned(),
+                                });
+                            }
+                            self.max_stack = self.max_stack.max(target_height + 1);
+                        }
+                    }
+                }
+                let (p, r) = self.resolve_block_type(block_type)?;
+                self.push_ctrl(FrameKind::TryTable, p, r)?;
+            }
+            Instr::Throw(tag_idx) => {
+                check_tag_idx(self.ctx.tags.len(), tag_idx)?;
+                let tag_params = &self.ctx.types[self.ctx.tags[tag_idx as usize] as usize].params;
+                self.pop_expect_many(tag_params)?;
+                self.mark_unreachable();
+            }
+            Instr::ThrowRef => {
+                self.pop_expect(ValType::ExnRef)?;
+                self.mark_unreachable();
             }
             Instr::End => {
                 let frame = self.pop_ctrl()?;

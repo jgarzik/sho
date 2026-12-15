@@ -20,7 +20,7 @@ use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_swi
 use crate::memory::{LinearMemory, MemoryError};
 use crate::trap::{
     CodeRange, MemSlab, Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack,
-    enter_jit_fn, install_signal_handler, raise_trap,
+    enter_jit_fn, enter_jit_ret_addr, install_signal_handler, raise_trap, resume_catch,
 };
 
 /// Strongly-typed raw 64-bit WebAssembly ABI slot value shared between Rust
@@ -68,6 +68,7 @@ pub enum Val {
     F64(f64),
     FuncRef(Option<u32>),
     ExternRef(Option<u64>),
+    ExnRef(Option<ExnRef>),
 }
 
 impl Val {
@@ -81,6 +82,7 @@ impl Val {
             ValType::F64 => Self::F64(0.0),
             ValType::FuncRef => Self::FuncRef(None),
             ValType::ExternRef => Self::ExternRef(None),
+            ValType::ExnRef => Self::ExnRef(None),
         }
     }
 
@@ -92,6 +94,7 @@ impl Val {
             Self::F64(_) => ValType::F64,
             Self::FuncRef(_) => ValType::FuncRef,
             Self::ExternRef(_) => ValType::ExternRef,
+            Self::ExnRef(_) => ValType::ExnRef,
         }
     }
 
@@ -103,8 +106,11 @@ impl Val {
             Self::F32(v) => u64::from(v.to_bits()),
             Self::F64(v) => v.to_bits(),
             Self::FuncRef(Some(idx)) => u64::from(idx),
-            Self::FuncRef(None) | Self::ExternRef(None) => RawVal::NULL_REF.as_u64(),
+            Self::FuncRef(None) | Self::ExternRef(None) | Self::ExnRef(None) => {
+                RawVal::NULL_REF.as_u64()
+            }
             Self::ExternRef(Some(v)) => v,
+            Self::ExnRef(Some(ExnRef(id))) => u64::from(id),
         })
     }
 
@@ -128,6 +134,13 @@ impl Val {
                     Self::ExternRef(None)
                 } else {
                     Self::ExternRef(Some(bits))
+                }
+            }
+            ValType::ExnRef => {
+                if raw.is_null_ref() {
+                    Self::ExnRef(None)
+                } else {
+                    Self::ExnRef(Some(ExnRef(bits as u32)))
                 }
             }
         }
@@ -200,6 +213,9 @@ pub enum LinkError {
     InvalidExternRef {
         index: usize,
     },
+    InvalidExnRef {
+        index: usize,
+    },
     Memory(MemoryError),
     Trap(Trap),
 }
@@ -244,6 +260,9 @@ impl fmt::Display for LinkError {
                 f,
                 "argument {index} uses reserved externref null sentinel (u64::MAX)"
             ),
+            Self::InvalidExnRef { index } => {
+                write!(f, "argument {index} references an unknown exception handle")
+            }
             Self::Memory(e) => write!(f, "{e}"),
             Self::Trap(t) => write!(f, "{t}"),
         }
@@ -274,28 +293,54 @@ impl fmt::Display for GuestMemoryError {
 
 impl std::error::Error for GuestMemoryError {}
 
-/// Typed error returned by a host import callback to trap the guest with
-/// [`Trap::HostError`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostError(Cow<'static, str>);
+enum HostErrorKind {
+    Message(Cow<'static, str>),
+    Throw(ExnRef),
+}
+
+/// Typed error returned by a host import callback to trap the guest with
+/// [`Trap::HostError`] or throw a WebAssembly exception (`HostError::throw`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostError(HostErrorKind);
 
 impl HostError {
     pub fn new(message: impl Into<Cow<'static, str>>) -> Self {
-        Self(message.into())
+        Self(HostErrorKind::Message(message.into()))
+    }
+
+    /// Throws a WebAssembly exception from a host import callback into the
+    /// calling guest, where any enclosing `try_table` may catch it.
+    pub const fn throw(exn: ExnRef) -> Self {
+        Self(HostErrorKind::Throw(exn))
+    }
+
+    /// Returns the thrown [`ExnRef`] if this error represents a thrown exception.
+    pub const fn thrown_exception(&self) -> Option<ExnRef> {
+        match self.0 {
+            HostErrorKind::Throw(exn) => Some(exn),
+            HostErrorKind::Message(_) => None,
+        }
     }
 
     pub fn message(&self) -> &str {
-        &self.0
+        match &self.0 {
+            HostErrorKind::Message(s) => s,
+            HostErrorKind::Throw(_) => "thrown wasm exception",
+        }
     }
 
     pub fn into_string(self) -> String {
-        self.0.into_owned()
+        match self.0 {
+            HostErrorKind::Message(s) => s.into_owned(),
+            HostErrorKind::Throw(_) => "thrown wasm exception".to_owned(),
+        }
     }
 }
 
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.message())
     }
 }
 
@@ -303,30 +348,34 @@ impl std::error::Error for HostError {}
 
 impl From<&'static str> for HostError {
     fn from(msg: &'static str) -> Self {
-        Self(Cow::Borrowed(msg))
+        Self(HostErrorKind::Message(Cow::Borrowed(msg)))
     }
 }
 
 impl From<String> for HostError {
     fn from(msg: String) -> Self {
-        Self(Cow::Owned(msg))
+        Self(HostErrorKind::Message(Cow::Owned(msg)))
     }
 }
 
 impl From<GuestMemoryError> for HostError {
     fn from(err: GuestMemoryError) -> Self {
-        Self(Cow::Owned(err.to_string()))
+        Self(HostErrorKind::Message(Cow::Owned(err.to_string())))
     }
 }
 
 /// Safe view handed to registered host functions when invoked by guest WASM.
 ///
 /// Borrows only the disjoint store fields a host callback may touch
-/// (`caller_mem_ids`, `memories`, `ctx`, `pending_trap`) so `rt_call_host`
-/// invokes the callback directly without cloning `Arc`s or aliasing `Store`.
+/// (`caller_mem_ids`, `memories`, `tags`, `exns`, `ctx`, `pending_trap`) so
+/// `rt_call_host` invokes the callback directly without cloning `Arc`s or
+/// aliasing `Store`.
 pub struct HostCaller<'a> {
     caller_mem_ids: &'a [u32],
     memories: &'a mut [Box<MemoryEntity>],
+    tags: &'a [TagEntity],
+    exns: &'a mut Vec<ExnEntity>,
+    total_funcs: usize,
     ctx: &'a mut VmCtx,
     pending_trap: &'a mut Option<TrapCode>,
 }
@@ -386,6 +435,50 @@ impl<'a> HostCaller<'a> {
         }
     }
 
+    /// Allocates a new WebAssembly exception in this store with `tag` and `fields`
+    /// that the host callback can throw via `Err(HostError::throw(exn))`.
+    pub fn new_exception(&mut self, tag: TagHandle, fields: &[Val]) -> Result<ExnRef, LinkError> {
+        let Some(tag_entity) = self.tags.get(tag.0 as usize) else {
+            return Err(LinkError::ExportNotFound(format!("tag {}", tag.0)));
+        };
+        if fields.len() != tag_entity.params.len() {
+            return Err(LinkError::ArgumentMismatch {
+                expected: tag_entity.params.len(),
+                found: fields.len(),
+            });
+        }
+        let total_exns = self.exns.len();
+        let mut raw_fields = Vec::with_capacity(fields.len());
+        for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
+            validate_host_val(i, val, expected, self.total_funcs, total_exns)?;
+            raw_fields.push(val.to_raw());
+        }
+        let id = self.exns.len() as u32;
+        self.exns.push(ExnEntity {
+            tag_addr: tag.0,
+            fields: raw_fields.into_boxed_slice(),
+        });
+        Ok(ExnRef(id))
+    }
+
+    /// Returns the [`TagHandle`] of an existing exception in this store.
+    pub fn exception_tag(&self, exn: ExnRef) -> Option<TagHandle> {
+        self.exns.get(exn.0 as usize).map(|e| TagHandle(e.tag_addr))
+    }
+
+    /// Returns the typed payload values of an existing exception in this store.
+    pub fn exception_fields(&self, exn: ExnRef) -> Option<Vec<Val>> {
+        let e = self.exns.get(exn.0 as usize)?;
+        let tag = self.tags.get(e.tag_addr as usize)?;
+        Some(
+            tag.params
+                .iter()
+                .zip(e.fields.iter())
+                .map(|(&ty, &raw)| Val::from_raw(ty, raw))
+                .collect(),
+        )
+    }
+
     /// Returns true if the hosting kernel has requested cancellation of this domain.
     pub(crate) fn is_cancelled(&self) -> bool {
         // SAFETY: `ctx.store_rt` is valid for the duration of the host call.
@@ -418,6 +511,14 @@ pub struct TableHandle(pub(crate) u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GlobalHandle(pub(crate) u32);
 
+/// Opaque handle to a WebAssembly exception tag living inside a [`Store`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TagHandle(pub(crate) u32);
+
+/// Opaque handle to a live WebAssembly exception instance (`exnref`) inside a [`Store`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExnRef(pub(crate) u32);
+
 /// Externally linkable WebAssembly entity exported from or allocated in a [`Store`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExternVal {
@@ -425,6 +526,7 @@ pub enum ExternVal {
     Table(TableHandle),
     Memory(MemoryHandle),
     Global(GlobalHandle),
+    Tag(TagHandle),
 }
 
 #[derive(Clone)]
@@ -523,6 +625,11 @@ impl Imports {
         global: GlobalHandle,
     ) {
         self.add_extern(module, name, ExternVal::Global(global));
+    }
+
+    /// Registers a [`TagHandle`] from a [`Store`] under `(module, name)`.
+    pub fn add_tag(&mut self, module: impl Into<String>, name: impl Into<String>, tag: TagHandle) {
+        self.add_extern(module, name, ExternVal::Tag(tag));
     }
 
     /// Registers every export of `inst` in `store` under `module`.
@@ -639,7 +746,9 @@ impl ResolvedFunc {
 pub(crate) struct RuntimeHelpers {
     pub trap: unsafe extern "C" fn(*mut VmCtx, u64) -> !,
     pub fuel_check: unsafe extern "C" fn(*mut VmCtx) -> u64,
-    pub call_host: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
+    pub call_host: unsafe extern "C" fn(*mut VmCtx, u32, u64, u64, u32) -> u64,
+    pub throw: unsafe extern "C" fn(*mut VmCtx, u32, u64, u64) -> !,
+    pub throw_ref: unsafe extern "C" fn(*mut VmCtx, u64, u64, u64) -> !,
     pub resolve_indirect: unsafe extern "C" fn(*mut VmCtx, u32, u64, u32),
     pub memory_size: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
     pub memory_grow: unsafe extern "C" fn(*mut VmCtx, u32, u64) -> i64,
@@ -684,6 +793,8 @@ pub(crate) static RUNTIME_HELPERS: RuntimeHelpers = RuntimeHelpers {
     trap: rt_trap,
     fuel_check: rt_fuel_check,
     call_host: rt_call_host,
+    throw: rt_throw,
+    throw_ref: rt_throw_ref,
     resolve_indirect: rt_resolve_indirect,
     memory_size: rt_memory_size,
     memory_grow: rt_memory_grow,
@@ -802,6 +913,18 @@ struct FuncEntity {
     kind: FuncKind,
 }
 
+struct TagEntity {
+    params: Vec<ValType>,
+}
+
+struct ExnEntity {
+    tag_addr: u32,
+    fields: Box<[RawVal]>,
+}
+
+/// Default hard cap on allocated exception instances per store to prevent unbounded OOM.
+const MAX_STORE_EXCEPTIONS: usize = 1_048_576;
+
 struct InstanceState {
     compiled: Arc<CompiledModule>,
     memory_ids: Box<[u32]>,
@@ -809,6 +932,7 @@ struct InstanceState {
     table_ids: Box<[u32]>,
     global_ids: Box<[u32]>,
     _global_ptrs: Box<[*mut RawVal]>,
+    tag_ids: Box<[u32]>,
     func_addrs: Box<[u32]>,
     _import_targets: Box<[ResolvedFunc]>,
     data_segments: Vec<Option<Cow<'static, [u8]>>>,
@@ -818,7 +942,8 @@ struct InstanceState {
 }
 
 /// Shared-nothing WebAssembly store owning one or more linked module instances
-/// and their memories, tables, globals, and functions as a single `Send` unit.
+/// and their memories, tables, globals, tags, exceptions, and functions as a
+/// single `Send` unit.
 pub struct Store {
     instances: Vec<InstanceState>,
     // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
@@ -828,6 +953,8 @@ pub struct Store {
     // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
     #[allow(clippy::vec_box)]
     globals: Vec<Box<GlobalEntity>>,
+    tags: Vec<TagEntity>,
+    exns: Vec<ExnEntity>,
     funcs: Vec<FuncEntity>,
     code_ranges: Vec<CodeRange>,
     mem_slabs: Vec<MemSlab>,
@@ -837,6 +964,7 @@ pub struct Store {
     trap_frame: Box<TrapFrame>,
     last_host_error: Option<String>,
     pending_trap: Option<TrapCode>,
+    pending_exception: Option<ExnRef>,
     total_memory_pages: u32,
     max_memory_pages: u32,
     max_memories_per_instance: usize,
@@ -882,6 +1010,8 @@ impl Store {
             memories: Vec::new(),
             tables: Vec::new(),
             globals: Vec::new(),
+            tags: Vec::new(),
+            exns: Vec::new(),
             funcs: Vec::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
@@ -891,6 +1021,7 @@ impl Store {
             trap_frame,
             last_host_error: None,
             pending_trap: None,
+            pending_exception: None,
             total_memory_pages: 0,
             max_memory_pages: config.max_memory_pages,
             max_memories_per_instance: config.max_memories,
@@ -973,6 +1104,7 @@ impl Store {
             init,
             ValType::from_ref_type(ty.elem_type),
             self.funcs.len(),
+            self.exns.len(),
         )?;
         let min_elems = u32::try_from(ty.limits.min)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
@@ -1002,13 +1134,63 @@ impl Store {
 
     /// Allocates a standalone global in this store initialized to `init`.
     pub fn new_global(&mut self, ty: GlobalType, init: Val) -> Result<GlobalHandle, LinkError> {
-        validate_host_val(0, init, ty.val_type, self.funcs.len())?;
+        validate_host_val(0, init, ty.val_type, self.funcs.len(), self.exns.len())?;
         let addr = self.globals.len() as u32;
         self.globals.push(Box::new(GlobalEntity {
             val: init.to_raw(),
             ty,
         }));
         Ok(GlobalHandle(addr))
+    }
+
+    /// Allocates a standalone WebAssembly exception tag in this store.
+    pub fn new_tag(&mut self, params: Vec<ValType>) -> TagHandle {
+        let addr = self.tags.len() as u32;
+        self.tags.push(TagEntity { params });
+        TagHandle(addr)
+    }
+
+    /// Allocates a new WebAssembly exception instance in this store for `tag`
+    /// carrying typed payload `fields`.
+    pub fn new_exception(&mut self, tag: TagHandle, fields: &[Val]) -> Result<ExnRef, LinkError> {
+        let Some(tag_entity) = self.tags.get(tag.0 as usize) else {
+            return Err(LinkError::ExportNotFound(format!("tag {}", tag.0)));
+        };
+        if fields.len() != tag_entity.params.len() {
+            return Err(LinkError::ArgumentMismatch {
+                expected: tag_entity.params.len(),
+                found: fields.len(),
+            });
+        }
+        let mut raw_fields = Vec::with_capacity(fields.len());
+        for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
+            validate_host_val(i, val, expected, self.funcs.len(), self.exns.len())?;
+            raw_fields.push(val.to_raw());
+        }
+        let id = self.exns.len() as u32;
+        self.exns.push(ExnEntity {
+            tag_addr: tag.0,
+            fields: raw_fields.into_boxed_slice(),
+        });
+        Ok(ExnRef(id))
+    }
+
+    /// Returns the [`TagHandle`] of an exception allocated in this store.
+    pub fn exception_tag(&self, exn: ExnRef) -> Option<TagHandle> {
+        self.exns.get(exn.0 as usize).map(|e| TagHandle(e.tag_addr))
+    }
+
+    /// Returns the typed payload values of an exception allocated in this store.
+    pub fn exception_fields(&self, exn: ExnRef) -> Option<Vec<Val>> {
+        let e = self.exns.get(exn.0 as usize)?;
+        let tag = self.tags.get(e.tag_addr as usize)?;
+        Some(
+            tag.params
+                .iter()
+                .zip(e.fields.iter())
+                .map(|(&ty, &raw)| Val::from_raw(ty, raw))
+                .collect(),
+        )
     }
 
     /// Instantiates a compiled module in this store, resolving all imports and
@@ -1042,6 +1224,7 @@ impl Store {
         let mut imported_mems: Vec<u32> = Vec::new();
         let mut imported_tables: Vec<u32> = Vec::new();
         let mut imported_globals: Vec<u32> = Vec::new();
+        let mut imported_tags: Vec<u32> = Vec::new();
 
         match compiled.backing() {
             CompiledBacking::Dynamic(d) => {
@@ -1165,6 +1348,31 @@ impl Store {
                                     });
                                 }
                                 imported_globals.push(*addr);
+                            }
+                            _ => {
+                                return Err(LinkError::ImportTypeMismatch {
+                                    module: imp.module.clone(),
+                                    name: imp.name.clone(),
+                                });
+                            }
+                        },
+                        ImportDesc::Tag(expected_tag) => match entry {
+                            ImportEntry::Extern(ExternVal::Tag(TagHandle(addr))) => {
+                                let Some(t) = self.tags.get(*addr as usize) else {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.clone(),
+                                        name: imp.name.clone(),
+                                    });
+                                };
+                                let expected_params =
+                                    &module.types[expected_tag.type_idx as usize].params;
+                                if &t.params != expected_params {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.clone(),
+                                        name: imp.name.clone(),
+                                    });
+                                }
+                                imported_tags.push(*addr);
                             }
                             _ => {
                                 return Err(LinkError::ImportTypeMismatch {
@@ -1409,6 +1617,8 @@ impl Store {
 
         let mut table_ids: Vec<u32> = Vec::with_capacity(imported_tables.len() + local_table_count);
         table_ids.extend_from_slice(&imported_tables);
+        let mut tag_ids: Vec<u32> = Vec::with_capacity(imported_tags.len() + 4);
+        tag_ids.extend_from_slice(&imported_tags);
 
         let mut active_elems_to_apply: Vec<(usize, u64, Vec<RawVal>)> = Vec::new();
         let mut active_data_to_apply: Vec<(usize, u64, Cow<'static, [u8]>)> = Vec::new();
@@ -1427,6 +1637,13 @@ impl Store {
                     let addr = self.globals.len() as u32;
                     self.globals.push(Box::new(GlobalEntity { val, ty: g.ty }));
                     global_ids.push(addr);
+                }
+
+                for tt in &module.tags {
+                    let params = module.types[tt.type_idx as usize].params.clone();
+                    let addr = self.tags.len() as u32;
+                    self.tags.push(TagEntity { params });
+                    tag_ids.push(addr);
                 }
 
                 for td in &module.tables {
@@ -1548,6 +1765,13 @@ impl Store {
                     global_ids.push(addr);
                 }
 
+                for &ty_idx in s.tags {
+                    let params = s.types[ty_idx as usize].params.to_vec();
+                    let addr = self.tags.len() as u32;
+                    self.tags.push(TagEntity { params });
+                    tag_ids.push(addr);
+                }
+
                 for td in s.tables {
                     let init_val = if td.ty.elem_type == RefType::FuncRef {
                         remap_funcref(td.init)
@@ -1644,6 +1868,7 @@ impl Store {
             table_ids: table_ids.into_boxed_slice(),
             global_ids: global_ids.into_boxed_slice(),
             _global_ptrs: global_ptrs,
+            tag_ids: tag_ids.into_boxed_slice(),
             func_addrs,
             _import_targets: import_targets,
             data_segments,
@@ -1690,6 +1915,7 @@ impl Store {
             ExportKind::Table => ExternVal::Table(TableHandle(state.table_ids[idx])),
             ExportKind::Memory => ExternVal::Memory(MemoryHandle(state.memory_ids[idx])),
             ExportKind::Global => ExternVal::Global(GlobalHandle(state.global_ids[idx])),
+            ExportKind::Tag => ExternVal::Tag(TagHandle(state.tag_ids[idx])),
         })
     }
 
@@ -1739,6 +1965,7 @@ impl Store {
     /// Writes a new value to a mutable `global`.
     pub fn set_global(&mut self, global: GlobalHandle, val: Val) -> Result<(), LinkError> {
         let total_funcs = self.funcs.len();
+        let total_exns = self.exns.len();
         let g = self
             .globals
             .get_mut(global.0 as usize)
@@ -1749,7 +1976,7 @@ impl Store {
                 name: format!("immutable global {}", global.0),
             });
         }
-        validate_host_val(0, val, g.ty.val_type, total_funcs)?;
+        validate_host_val(0, val, g.ty.val_type, total_funcs, total_exns)?;
         g.val = val.to_raw();
         Ok(())
     }
@@ -1835,6 +2062,7 @@ impl Store {
 
     fn validate_func_call_args(&self, func_addr: u32, args: &[Val]) -> Result<usize, LinkError> {
         let total_funcs = self.funcs.len();
+        let total_exns = self.exns.len();
         let entry = self
             .funcs
             .get(func_addr as usize)
@@ -1846,7 +2074,7 @@ impl Store {
             });
         }
         for (i, (&arg, &expected)) in args.iter().zip(entry.ty.params.iter()).enumerate() {
-            validate_host_val(i, arg, expected, total_funcs)?;
+            validate_host_val(i, arg, expected, total_funcs, total_exns)?;
         }
         Ok(entry.ty.results.len())
     }
@@ -1918,6 +2146,9 @@ impl Store {
             let mut caller = HostCaller {
                 caller_mem_ids: &[],
                 memories: &mut self.memories,
+                tags: &self.tags,
+                exns: &mut self.exns,
+                total_funcs,
                 ctx: &mut dummy_ctx,
                 pending_trap: &mut self.pending_trap,
             };
@@ -1926,12 +2157,13 @@ impl Store {
         if let Some(code) = self.pending_trap.take() {
             return Err(code.into_trap(None));
         }
+        let total_exns = self.exns.len();
         match outcome {
             Ok(Ok(())) => {
                 for (i, (&val, &expected)) in
                     results.iter().zip(entry.ty.results.iter()).enumerate()
                 {
-                    if let Err(err) = validate_host_val(i, val, expected, total_funcs) {
+                    if let Err(err) = validate_host_val(i, val, expected, total_funcs, total_exns) {
                         return Err(Trap::HostError(format!(
                             "host import invalid return: {err}"
                         )));
@@ -1939,7 +2171,10 @@ impl Store {
                 }
                 Ok(())
             }
-            Ok(Err(err)) => Err(Trap::HostError(err.into_string())),
+            Ok(Err(err)) => match err.thrown_exception() {
+                Some(exn) => Err(Trap::UncaughtException(exn)),
+                None => Err(Trap::HostError(err.into_string())),
+            },
             Err(payload) => Err(Trap::HostError(format_panic_payload(payload))),
         }
     }
@@ -1968,6 +2203,7 @@ impl Store {
         }
         self.last_host_error = None;
         self.pending_trap = None;
+        self.pending_exception = None;
         self.trap_frame.has_trapped_fuel = 0;
         self.trap_frame.trapped_fuel = 0;
         for (i, v) in args.iter().enumerate() {
@@ -2024,8 +2260,13 @@ impl Store {
                 self.store_rt.fuel_remaining = self.trap_frame.trapped_fuel;
                 self.trap_frame.has_trapped_fuel = 0;
             }
+            let tc = TrapCode::from_u64(code);
+            if tc == TrapCode::UncaughtException {
+                let exn = self.pending_exception.take().unwrap_or(ExnRef(0));
+                return Err(Trap::UncaughtException(exn));
+            }
             let err = self.last_host_error.take();
-            return Err(TrapCode::from_u64(code).into_trap(err));
+            return Err(tc.into_trap(err));
         }
 
         let result_tys = &self.funcs[func_addr as usize].ty.results;
@@ -2288,12 +2529,13 @@ extern "C" fn direct_call_fiber_entry(arg: *mut u8) -> ! {
     unreachable!("direct call fiber resumed");
 }
 
-/// Validates a host-supplied [`Val`] against `expected` type and instance bounds.
+/// Validates a host-supplied [`Val`] against `expected` type and store bounds.
 fn validate_host_val(
     index: usize,
     val: Val,
     expected: ValType,
     total_funcs: usize,
+    total_exns: usize,
 ) -> Result<(), LinkError> {
     if val.val_type() != expected {
         return Err(LinkError::ArgumentTypeMismatch {
@@ -2311,6 +2553,9 @@ fn validate_host_val(
             })
         }
         Val::ExternRef(Some(raw)) if raw == NULL_REF => Err(LinkError::InvalidExternRef { index }),
+        Val::ExnRef(Some(ExnRef(id))) if (id as usize) >= total_exns => {
+            Err(LinkError::InvalidExnRef { index })
+        }
         _ => Ok(()),
     }
 }
@@ -2470,9 +2715,21 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
 ///
 /// Arguments are already placed in `store_rt.call_args[0..num_params]`.
 /// Writes results to `store_rt.call_rets[0..num_results]` and returns `call_rets[0]`.
-pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, func_addr: u32) -> u64 {
-    unsafe {
-        run_or_trap(ctx, || {
+/// If the host returns `Err(HostError::throw(exn))`, all Rust locals are dropped
+/// before unwinding into any enclosing guest `try_table` handler.
+pub(crate) unsafe extern "C" fn rt_call_host(
+    ctx: *mut VmCtx,
+    func_addr: u32,
+    caller_rbp: u64,
+    caller_pc: u64,
+    is_ret_addr: u32,
+) -> u64 {
+    enum HostCallOutcome {
+        Return(u64),
+        Throw(ExnRef),
+    }
+    let outcome = unsafe {
+        run_or_trap(ctx, || -> Result<HostCallOutcome, TrapCode> {
             let ctx_ref = &mut *ctx;
             let caller_inst_id = ctx_ref.instance_id as usize;
             let store_rt = &mut *ctx_ref.store_rt;
@@ -2484,7 +2741,8 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, func_addr: u32) ->
 
             // Disjoint borrows: `entry` borrows `store.funcs` immutably,
             // `caller_mem_ids` borrows `store.instances` immutably, while
-            // `HostCaller` borrows only `store.memories`, `ctx_ref`, and `store.pending_trap` mutably.
+            // `HostCaller` borrows only `store.memories`, `store.tags`,
+            // `store.exns`, `ctx_ref`, and `store.pending_trap`.
             let entry = &store.funcs[func_addr as usize];
             let FuncKind::Host { callback } = &entry.kind else {
                 return Err(TrapCode::HostError);
@@ -2531,6 +2789,9 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, func_addr: u32) ->
                 let mut caller = HostCaller {
                     caller_mem_ids,
                     memories: &mut store.memories,
+                    tags: &store.tags,
+                    exns: &mut store.exns,
+                    total_funcs,
                     ctx: ctx_ref,
                     pending_trap: &mut store.pending_trap,
                 };
@@ -2540,12 +2801,15 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, func_addr: u32) ->
             if let Some(code) = store.pending_trap.take() {
                 return Err(code);
             }
+            let total_exns = store.exns.len();
             match call_outcome {
                 Ok(Ok(())) => {
                     for (i, (&val, &expected)) in
                         rets.iter().zip(entry.ty.results.iter()).enumerate()
                     {
-                        if let Err(err) = validate_host_val(i, val, expected, total_funcs) {
+                        if let Err(err) =
+                            validate_host_val(i, val, expected, total_funcs, total_exns)
+                        {
                             store.last_host_error =
                                 Some(format!("host import invalid return: {err}"));
                             return Err(TrapCode::HostError);
@@ -2554,19 +2818,178 @@ pub(crate) unsafe extern "C" fn rt_call_host(ctx: *mut VmCtx, func_addr: u32) ->
                     for (i, &v) in rets.iter().enumerate() {
                         *call_rets_ptr.add(i) = v.to_raw();
                     }
-                    Ok(rets.first().map_or(0, |v| v.to_raw().as_u64()))
+                    Ok(HostCallOutcome::Return(
+                        rets.first().map_or(0, |v| v.to_raw().as_u64()),
+                    ))
                 }
-                Ok(Err(err)) => {
-                    store.last_host_error = Some(err.into_string());
-                    Err(TrapCode::HostError)
-                }
+                Ok(Err(err)) => match err.thrown_exception() {
+                    Some(exn) => {
+                        if (exn.0 as usize) >= total_exns {
+                            store.last_host_error =
+                                Some("host threw unknown exception handle".to_owned());
+                            return Err(TrapCode::HostError);
+                        }
+                        Ok(HostCallOutcome::Throw(exn))
+                    }
+                    None => {
+                        store.last_host_error = Some(err.into_string());
+                        Err(TrapCode::HostError)
+                    }
+                },
                 Err(payload) => {
                     store.last_host_error = Some(format_panic_payload(payload));
                     Err(TrapCode::HostError)
                 }
             }
         })
+    };
+    match outcome {
+        HostCallOutcome::Return(v) => v,
+        HostCallOutcome::Throw(exn) => unsafe {
+            unwind_exception(ctx, exn, caller_rbp, caller_pc, is_ret_addr != 0)
+        },
     }
+}
+
+/// Allocates a new exception for module-local `tag_idx` (payload already in
+/// `store_rt.call_args[0..arity]`) and unwinds through JIT frames.
+pub(crate) unsafe extern "C" fn rt_throw(
+    ctx: *mut VmCtx,
+    tag_idx: u32,
+    caller_rbp: u64,
+    throw_pc: u64,
+) -> ! {
+    let exn = unsafe {
+        run_or_trap(ctx, || -> Result<ExnRef, TrapCode> {
+            consume_fuel_units(ctx, 1)?;
+            let store = VmCtx::store_mut(ctx);
+            if store.exns.len() >= MAX_STORE_EXCEPTIONS {
+                store.last_host_error =
+                    Some("store exception allocation limit exceeded".to_owned());
+                return Err(TrapCode::HostError);
+            }
+            let inst_id = (*ctx).instance_id as usize;
+            let tag_addr = store.instances[inst_id].tag_ids[tag_idx as usize];
+            let arity = store.tags[tag_addr as usize].params.len();
+            let call_args_ptr = store.store_rt.call_args;
+            let mut fields = Vec::with_capacity(arity);
+            for i in 0..arity {
+                fields.push(*call_args_ptr.add(i));
+            }
+            let exn_id = store.exns.len() as u32;
+            store.exns.push(ExnEntity {
+                tag_addr,
+                fields: fields.into_boxed_slice(),
+            });
+            Ok(ExnRef(exn_id))
+        })
+    };
+    unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false) }
+}
+
+/// Rethrows an existing `exnref` (trapping with `NullExnReference` if null).
+pub(crate) unsafe extern "C" fn rt_throw_ref(
+    ctx: *mut VmCtx,
+    raw_exn: u64,
+    caller_rbp: u64,
+    throw_pc: u64,
+) -> ! {
+    let exn = unsafe {
+        run_or_trap(ctx, || -> Result<ExnRef, TrapCode> {
+            if raw_exn == NULL_REF {
+                return Err(TrapCode::NullExnReference);
+            }
+            consume_fuel_units(ctx, 1)?;
+            let store = VmCtx::store(ctx);
+            if (raw_exn as usize) >= store.exns.len() {
+                return Err(TrapCode::NullExnReference);
+            }
+            Ok(ExnRef(raw_exn as u32))
+        })
+    };
+    unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false) }
+}
+
+/// Walks active JIT frames via the `rbp` chain up to the `enter_jit_fn` boundary,
+/// transferring control directly to the innermost matching `try_table` catch
+/// clause or returning `Trap::UncaughtException` cleanly to Rust.
+///
+/// # Safety
+/// Must be called with zero owned Rust `Drop` locals live on the current stack.
+unsafe fn unwind_exception(
+    ctx: *mut VmCtx,
+    exn: ExnRef,
+    mut cur_rbp: u64,
+    mut cur_pc: u64,
+    mut is_ret_addr: bool,
+) -> ! {
+    let enter_ret = enter_jit_ret_addr();
+    let store = unsafe { VmCtx::store_mut(ctx) };
+    let exn_idx = exn.0 as usize;
+    let exn_tag_addr = store.exns[exn_idx].tag_addr;
+    let payload_len = store.exns[exn_idx].fields.len();
+
+    loop {
+        if is_ret_addr {
+            if cur_pc == enter_ret || cur_rbp == 0 {
+                break;
+            }
+            cur_pc = cur_pc.wrapping_sub(1);
+        }
+
+        // Every compiled WASM frame saves its own `VMCTX` at `[rbp - 8]` and `MEM0` at `[rbp - 16]`.
+        let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
+        let frame_mem0 = unsafe { *(cur_rbp.wrapping_sub(16) as *const *mut u8) };
+        let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
+        let inst = &store.instances[inst_id];
+        let code_base = inst.compiled.arena().base() as u64;
+        let code_len = inst.compiled.arena().code_len() as u64;
+
+        if cur_pc >= code_base && cur_pc < code_base.wrapping_add(code_len) {
+            let rel_pc = (cur_pc - code_base) as u32;
+            if let Some((entry, clause)) =
+                inst.compiled
+                    .find_catch(rel_pc, &inst.tag_ids, exn_tag_addr)
+            {
+                let mut slot_off = clause.dst_base_off as i64;
+                if clause.kind.pushes_payload() {
+                    for i in 0..payload_len {
+                        let val = store.exns[exn_idx].fields[i];
+                        let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
+                        unsafe { *dst = val };
+                        slot_off -= 8;
+                    }
+                }
+                if clause.kind.pushes_exnref() {
+                    let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
+                    unsafe { *dst = RawVal(u64::from(exn.0)) };
+                }
+                let target_rip = code_base + u64::from(clause.handler_pc);
+                let target_rsp = cur_rbp - u64::from(entry.frame_bytes);
+                let fuel = store.store_rt.fuel_remaining;
+                unsafe {
+                    resume_catch(
+                        target_rip,
+                        cur_rbp,
+                        target_rsp,
+                        frame_vmctx as u64,
+                        frame_mem0 as u64,
+                        fuel,
+                    )
+                }
+            }
+        }
+
+        let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+        let prev_ret = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
+        cur_rbp = prev_rbp;
+        cur_pc = prev_ret;
+        is_ret_addr = true;
+    }
+
+    store.pending_exception = Some(exn);
+    let trap_frame = store.store_rt.trap_frame;
+    unsafe { raise_trap(trap_frame, TrapCode::UncaughtException) }
 }
 
 /// Resolves an indirect call target, verifies its structural signature across
@@ -4976,6 +5399,286 @@ mod tests {
         assert_eq!(
             inst.call("call_tab64", &[Val::I64(i64::MAX)]),
             Err(LinkError::Trap(Trap::UndefinedElement))
+        );
+    }
+
+    #[test]
+    fn exception_handling_wasm_host_wasm_and_tail_call_unwind() {
+        let mut store = Store::new(InstanceConfig::default());
+        let shared_tag = store.new_tag(vec![ValType::I32, ValType::I64]);
+
+        // Host function 0: allocates a fresh exception with `shared_tag` and throws it into WASM.
+        let host_throw_new = store.new_func(
+            vec![ValType::I32, ValType::I64],
+            vec![],
+            move |caller, args, _| {
+                let exn = caller
+                    .new_exception(shared_tag, args)
+                    .map_err(|e| HostError::new(e.to_string()))?;
+                Err(HostError::throw(exn))
+            },
+        );
+
+        // Host function 1: inspects an incoming `exnref` and rethrows it via `HostError::throw`.
+        let host_rethrow = store.new_func(vec![ValType::ExnRef], vec![], move |caller, args, _| {
+            let Val::ExnRef(Some(exn)) = args[0] else {
+                return Err(HostError::new("expected non-null exnref"));
+            };
+            assert_eq!(caller.exception_tag(exn), Some(shared_tag));
+            Err(HostError::throw(exn))
+        });
+
+        let mut m = Module::default();
+        // Type 0: (i32, i64) -> ()   (tag type + host_throw_new)
+        // Type 1: (exnref) -> ()     (host_rethrow)
+        // Type 2: () -> (i32, i64)
+        // Type 3: (exnref) -> (i32, i64)
+        // Type 4: () -> ()
+        // Type 5: (i32) -> (i32)
+        m.types.extend([
+            FuncType {
+                params: vec![ValType::I32, ValType::I64],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![ValType::ExnRef],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32, ValType::I64],
+            },
+            FuncType {
+                params: vec![ValType::ExnRef],
+                results: vec![ValType::I32, ValType::I64],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+        ]);
+        m.imports.extend([
+            Import {
+                module: "env".into(),
+                name: "tag".into(),
+                desc: ImportDesc::Tag(crate::binary::TagType { type_idx: 0 }),
+            },
+            Import {
+                module: "env".into(),
+                name: "host_throw_new".into(),
+                desc: ImportDesc::Func(0),
+            },
+            Import {
+                module: "env".into(),
+                name: "host_rethrow".into(),
+                desc: ImportDesc::Func(1),
+            },
+        ]);
+        // Local functions (indices 2..7):
+        // 2: catch_from_host() -> (i32, i64)     -- calls host_throw_new(99, 777) inside try_table
+        // 3: throw_uncaught() -> ()              -- throws shared_tag(12, 345) uncaught to Rust
+        // 4: catch_host_rethrow(exnref) -> (i32, i64) -- calls host_rethrow inside try_table
+        // 5: tail_call_host_throw() -> ()        -- return_call host_throw_new inside try_table (MUST NOT catch!)
+        // 6: null_throw_ref_traps() -> ()        -- throw_ref(null) inside catch_all (MUST trap NullExnReference!)
+        // 7: catch_to_loop(n: i32) -> i32        -- catches back to enclosing loop label `n` times
+        m.functions.extend([2, 4, 3, 4, 4, 5]);
+        m.exports.extend([
+            Export {
+                name: "catch_from_host".into(),
+                kind: ExportKind::Func,
+                index: 2,
+            },
+            Export {
+                name: "throw_uncaught".into(),
+                kind: ExportKind::Func,
+                index: 3,
+            },
+            Export {
+                name: "catch_host_rethrow".into(),
+                kind: ExportKind::Func,
+                index: 4,
+            },
+            Export {
+                name: "tail_call_host_throw".into(),
+                kind: ExportKind::Func,
+                index: 5,
+            },
+            Export {
+                name: "null_throw_ref_traps".into(),
+                kind: ExportKind::Func,
+                index: 6,
+            },
+            Export {
+                name: "catch_to_loop".into(),
+                kind: ExportKind::Func,
+                index: 7,
+            },
+        ]);
+        m.codes.extend([
+            // 2: catch_from_host
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::Block(BlockType::TypeIdx(2)),
+                    Instr::TryTable {
+                        block_type: BlockType::Empty,
+                        catches: vec![crate::binary::CatchClause::Catch {
+                            tag_idx: 0,
+                            label_idx: 0,
+                        }],
+                    },
+                    Instr::I32Const(99),
+                    Instr::I64Const(777),
+                    Instr::Call(0),
+                    Instr::End,
+                    Instr::Unreachable,
+                    Instr::End,
+                    Instr::End,
+                ],
+            },
+            // 3: throw_uncaught
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::I32Const(12),
+                    Instr::I64Const(345),
+                    Instr::Throw(0),
+                    Instr::End,
+                ],
+            },
+            // 4: catch_host_rethrow
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::Block(BlockType::TypeIdx(2)),
+                    Instr::TryTable {
+                        block_type: BlockType::Empty,
+                        catches: vec![crate::binary::CatchClause::Catch {
+                            tag_idx: 0,
+                            label_idx: 0,
+                        }],
+                    },
+                    Instr::LocalGet(0),
+                    Instr::Call(1),
+                    Instr::End,
+                    Instr::Unreachable,
+                    Instr::End,
+                    Instr::End,
+                ],
+            },
+            // 5: tail_call_host_throw (return_call inside try_table must bypass local catch!)
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::Block(BlockType::Empty),
+                    Instr::TryTable {
+                        block_type: BlockType::Empty,
+                        catches: vec![crate::binary::CatchClause::CatchAll { label_idx: 0 }],
+                    },
+                    Instr::I32Const(1),
+                    Instr::I64Const(2),
+                    Instr::ReturnCall(0),
+                    Instr::End,
+                    Instr::End,
+                    Instr::End,
+                ],
+            },
+            // 6: null_throw_ref_traps (traps are NEVER caught by catch_all!)
+            FuncBody {
+                locals: vec![],
+                body: vec![
+                    Instr::Block(BlockType::Empty),
+                    Instr::TryTable {
+                        block_type: BlockType::Empty,
+                        catches: vec![crate::binary::CatchClause::CatchAll { label_idx: 0 }],
+                    },
+                    Instr::RefNull(RefType::ExnRef),
+                    Instr::ThrowRef,
+                    Instr::End,
+                    Instr::End,
+                    Instr::End,
+                ],
+            },
+            // 7: catch_to_loop(n: i32) -> i32
+            FuncBody {
+                locals: vec![ValType::I32], // local 1 = counter
+                body: vec![
+                    Instr::Loop(BlockType::Empty),
+                    Instr::LocalGet(1),
+                    Instr::LocalGet(0),
+                    Instr::I32GeS,
+                    Instr::If(BlockType::Empty),
+                    Instr::LocalGet(1),
+                    Instr::Return,
+                    Instr::End,
+                    Instr::LocalGet(1),
+                    Instr::I32Const(1),
+                    Instr::I32Add,
+                    Instr::LocalSet(1),
+                    Instr::TryTable {
+                        block_type: BlockType::Empty,
+                        catches: vec![crate::binary::CatchClause::CatchAll { label_idx: 0 }],
+                    },
+                    Instr::I32Const(0),
+                    Instr::I64Const(0),
+                    Instr::Throw(0),
+                    Instr::End,
+                    Instr::End,
+                    Instr::I32Const(-1),
+                    Instr::End,
+                ],
+            },
+        ]);
+
+        let mut imports = Imports::new();
+        imports.add_tag("env", "tag", shared_tag);
+        imports.add_func_handle("env", "host_throw_new", host_throw_new);
+        imports.add_func_handle("env", "host_rethrow", host_rethrow);
+
+        let inst = store.instantiate(compile(m), &imports).unwrap();
+
+        // 1. Host allocates and throws exception -> caught by WASM try_table.
+        assert_eq!(
+            store.call(inst, "catch_from_host", &[]),
+            Ok(vec![Val::I32(99), Val::I64(777)])
+        );
+
+        // 2. WASM throws uncaught -> Rust inspects tag & payload -> passes ExnRef to WASM ->
+        //    WASM calls Host -> Host rethrows -> WASM catches payload!
+        let err = store.call(inst, "throw_uncaught", &[]).unwrap_err();
+        let LinkError::Trap(Trap::UncaughtException(exn)) = err else {
+            panic!("expected UncaughtException, got {err:?}");
+        };
+        assert_eq!(store.exception_tag(exn), Some(shared_tag));
+        assert_eq!(
+            store.exception_fields(exn),
+            Some(vec![Val::I32(12), Val::I64(345)])
+        );
+        assert_eq!(
+            store.call(inst, "catch_host_rethrow", &[Val::ExnRef(Some(exn))]),
+            Ok(vec![Val::I32(12), Val::I64(345)])
+        );
+
+        // 3. `return_call` to throwing host function skips the tail-caller's `try_table`.
+        assert!(matches!(
+            store.call(inst, "tail_call_host_throw", &[]),
+            Err(LinkError::Trap(Trap::UncaughtException(_)))
+        ));
+
+        // 4. `throw_ref` on null `exnref` traps with `NullExnReference` (not caught by `catch_all`).
+        assert_eq!(
+            store.call(inst, "null_throw_ref_traps", &[]),
+            Err(LinkError::Trap(Trap::NullExnReference))
+        );
+
+        // 5. Catching directly to an enclosing `loop` label works and stays live across iterations.
+        assert_eq!(
+            store.call(inst, "catch_to_loop", &[Val::I32(10)]),
+            Ok(vec![Val::I32(10)])
         );
     }
 }

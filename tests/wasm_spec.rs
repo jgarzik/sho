@@ -38,8 +38,6 @@ const SKIP_WHOLE_FILES: &[&str] = &[
     "type-canon.wast",
     "type-equivalence.wast",
     "type-rec.wast",
-    // Uses Core 3.0 `tag` + `try_table` (enabled in Exception Handling phase).
-    "instance.wast",
     // Pure WAT text-format syntax tests (comments/tokens/annotations/obsolete WAT keywords).
     "annotations.wast",
     "comments.wast",
@@ -167,6 +165,10 @@ fn convert_arg(arg: &WastArg<'_>) -> Result<Val, String> {
                 ty: AbstractHeapType::Extern,
                 ..
             } => Ok(Val::ExternRef(None)),
+            HeapType::Abstract {
+                ty: AbstractHeapType::Exn,
+                ..
+            } => Ok(Val::ExnRef(None)),
             other => Err(format!("deferred_feature: ref.null {other:?}")),
         },
         WastArgCore::RefExtern(id) => Ok(Val::ExternRef(Some(u64::from(*id) + 1))),
@@ -211,7 +213,8 @@ fn matches_core_ret(actual: Val, expected: &WastRetCore<'_>) -> bool {
             }
         }
         (Val::FuncRef(None), WastRetCore::RefNull(None))
-        | (Val::ExternRef(None), WastRetCore::RefNull(None)) => true,
+        | (Val::ExternRef(None), WastRetCore::RefNull(None))
+        | (Val::ExnRef(None), WastRetCore::RefNull(None)) => true,
         (
             Val::FuncRef(None),
             WastRetCore::RefNull(Some(HeapType::Abstract {
@@ -223,6 +226,13 @@ fn matches_core_ret(actual: Val, expected: &WastRetCore<'_>) -> bool {
             Val::ExternRef(None),
             WastRetCore::RefNull(Some(HeapType::Abstract {
                 ty: AbstractHeapType::Extern,
+                ..
+            })),
+        ) => true,
+        (
+            Val::ExnRef(None),
+            WastRetCore::RefNull(Some(HeapType::Abstract {
+                ty: AbstractHeapType::Exn,
                 ..
             })),
         ) => true,
@@ -628,7 +638,11 @@ impl SpecRunner {
                         continue;
                     }
                     match self.run_execute(&mut exec) {
-                        ExecResult::Err(LinkError::Trap(_)) => self.passed += 1,
+                        ExecResult::Err(LinkError::Trap(t))
+                            if !matches!(t, Trap::UncaughtException(_)) =>
+                        {
+                            self.passed += 1;
+                        }
                         ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
                         ExecResult::Err(other) => {
                             self.failures.push(format!(
@@ -638,6 +652,28 @@ impl SpecRunner {
                         ExecResult::Ok(vals) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_trap ({message:?}) unexpectedly succeeded with {vals:?}"
+                            ));
+                        }
+                    }
+                }
+                WastDirective::AssertException { mut exec, .. } => {
+                    if self.exec_target_skipped(&exec) {
+                        self.skipped_deferred_features += 1;
+                        continue;
+                    }
+                    match self.run_execute(&mut exec) {
+                        ExecResult::Err(LinkError::Trap(Trap::UncaughtException(_))) => {
+                            self.passed += 1;
+                        }
+                        ExecResult::DeferredFeature => self.skipped_deferred_features += 1,
+                        ExecResult::Err(other) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_exception got non-exception error: {other}"
+                            ));
+                        }
+                        ExecResult::Ok(vals) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_exception unexpectedly succeeded with {vals:?}"
                             ));
                         }
                     }
@@ -778,7 +814,7 @@ fn collect_wast_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
 /// Subdirectories of the pinned Core 3.0 `test/core/` corpus that belong to
 /// proposals not yet implemented. Each directory is removed here as its phase
 /// lands.
-const DEFERRED_SUBDIRS: &[&str] = &["gc", "exceptions", "simd", "relaxed-simd"];
+const DEFERRED_SUBDIRS: &[&str] = &["gc", "simd", "relaxed-simd"];
 
 fn resolve_cached_spec_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/spec");

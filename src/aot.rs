@@ -17,6 +17,7 @@ use crate::binary::{
     DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, ImportDesc, MemType, TableType,
     ValType, decode_module_with_config,
 };
+pub use crate::compile::{CatchKind, CompiledCatchClause, TryTableEntry};
 use crate::compile::{CompileConfig, CompileError, compile_to_pic};
 use crate::runtime::{
     MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx, eval_const_expr,
@@ -35,7 +36,7 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 5); // format version
+    h = fnv_mix(h, 6); // format version
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
@@ -62,6 +63,8 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(RuntimeHelpers, trap) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, fuel_check) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, call_host) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, throw) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, throw_ref) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, resolve_indirect) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, memory_size) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, memory_grow) as u64);
@@ -225,7 +228,10 @@ pub struct StaticModuleData {
     pub exports: &'static [StaticExport],
     pub memories: &'static [MemType],
     pub tables: &'static [StaticTable],
+    pub tags: &'static [u32],
     pub globals: &'static [StaticGlobal],
+    pub try_tables: &'static [TryTableEntry],
+    pub catch_clauses: &'static [CompiledCatchClause],
     pub active_elems: &'static [StaticActiveElem],
     pub passive_elems: &'static [Option<&'static [RawVal]>],
     pub data_blob: &'static [u8],
@@ -609,6 +615,41 @@ pub fn emit_builtin_from_bytes_with_config(
     }
     writeln!(src, "];").unwrap();
 
+    writeln!(src, "static TAGS: &[u32] = &[").unwrap();
+    for tt in &module.tags {
+        write!(src, "{}, ", tt.type_idx).unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static TRY_TABLES: &[::sho::aot::TryTableEntry] = &[").unwrap();
+    for entry in &pic.try_tables {
+        writeln!(
+            src,
+            "    ::sho::aot::TryTableEntry {{ start_pc: {}, end_pc: {}, frame_bytes: {}, clause_start: {}, clause_len: {} }},",
+            entry.start_pc, entry.end_pc, entry.frame_bytes, entry.clause_start, entry.clause_len
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(
+        src,
+        "static CATCH_CLAUSES: &[::sho::aot::CompiledCatchClause] = &["
+    )
+    .unwrap();
+    for clause in &pic.catch_clauses {
+        writeln!(
+            src,
+            "    ::sho::aot::CompiledCatchClause {{ kind: {}, tag_idx: {}, handler_pc: {}, dst_base_off: {} }},",
+            fmt_catch_kind(clause.kind),
+            clause.tag_idx,
+            clause.handler_pc,
+            clause.dst_base_off
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
     writeln!(src, "static GLOBALS: &[::sho::aot::StaticGlobal] = &[").unwrap();
     for (g, init) in module.globals.iter().zip(folded_globals.iter()) {
         writeln!(
@@ -712,7 +753,10 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "    exports: EXPORTS,").unwrap();
     writeln!(src, "    memories: MEMORIES,").unwrap();
     writeln!(src, "    tables: TABLES,").unwrap();
+    writeln!(src, "    tags: TAGS,").unwrap();
     writeln!(src, "    globals: GLOBALS,").unwrap();
+    writeln!(src, "    try_tables: TRY_TABLES,").unwrap();
+    writeln!(src, "    catch_clauses: CATCH_CLAUSES,").unwrap();
     writeln!(src, "    active_elems: ACTIVE_ELEMS,").unwrap();
     writeln!(src, "    passive_elems: PASSIVE_ELEMS,").unwrap();
     writeln!(src, "    data_blob: DATA_BLOB,").unwrap();
@@ -795,6 +839,7 @@ fn fmt_val_type(ty: ValType) -> &'static str {
         ValType::F64 => "::sho::binary::ValType::F64",
         ValType::FuncRef => "::sho::binary::ValType::FuncRef",
         ValType::ExternRef => "::sho::binary::ValType::ExternRef",
+        ValType::ExnRef => "::sho::binary::ValType::ExnRef",
     }
 }
 
@@ -802,6 +847,7 @@ fn fmt_ref_type(rt: crate::binary::RefType) -> &'static str {
     match rt {
         crate::binary::RefType::FuncRef => "::sho::binary::RefType::FuncRef",
         crate::binary::RefType::ExternRef => "::sho::binary::RefType::ExternRef",
+        crate::binary::RefType::ExnRef => "::sho::binary::RefType::ExnRef",
     }
 }
 
@@ -811,6 +857,16 @@ fn fmt_export_kind(k: ExportKind) -> &'static str {
         ExportKind::Table => "::sho::binary::ExportKind::Table",
         ExportKind::Memory => "::sho::binary::ExportKind::Memory",
         ExportKind::Global => "::sho::binary::ExportKind::Global",
+        ExportKind::Tag => "::sho::binary::ExportKind::Tag",
+    }
+}
+
+fn fmt_catch_kind(k: CatchKind) -> &'static str {
+    match k {
+        CatchKind::Catch => "::sho::aot::CatchKind::Catch",
+        CatchKind::CatchRef => "::sho::aot::CatchKind::CatchRef",
+        CatchKind::CatchAll => "::sho::aot::CatchKind::CatchAll",
+        CatchKind::CatchAllRef => "::sho::aot::CatchKind::CatchAllRef",
     }
 }
 
@@ -903,7 +959,10 @@ mod tests {
             exports: EXPORTS,
             memories: &[],
             tables: &[],
+            tags: &[],
             globals: &[],
+            try_tables: &[],
+            catch_clauses: &[],
             active_elems: &[],
             passive_elems: &[],
             data_blob: &[],
@@ -938,7 +997,10 @@ mod tests {
             exports: EXPORTS,
             memories: &[],
             tables: &[],
+            tags: &[],
             globals: &[],
+            try_tables: &[],
+            catch_clauses: &[],
             active_elems: &[],
             passive_elems: &[],
             data_blob: &[],

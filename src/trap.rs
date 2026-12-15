@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering, compiler_fence};
 
 use crate::memory::{CodeArena, CodeOffset, MapKind, MemoryError, MmapRegion, Prot};
+use crate::runtime::ExnRef;
 use crate::x64::{Asm, Reg};
 
 /// WebAssembly runtime trap reasons.
@@ -29,6 +30,8 @@ pub enum Trap {
     CallStackExhausted,
     OutOfFuel,
     Cancelled,
+    NullExnReference,
+    UncaughtException(ExnRef),
     HostError(String),
 }
 
@@ -50,6 +53,8 @@ impl fmt::Display for Trap {
             Self::CallStackExhausted => write!(f, "wasm trap: call stack exhausted"),
             Self::OutOfFuel => write!(f, "wasm trap: execution fuel exhausted"),
             Self::Cancelled => write!(f, "wasm trap: domain cancelled"),
+            Self::NullExnReference => write!(f, "wasm trap: null exception reference"),
+            Self::UncaughtException(_) => write!(f, "wasm exception: uncaught exception"),
             Self::HostError(msg) => write!(f, "wasm trap: host error: {msg}"),
         }
     }
@@ -74,6 +79,8 @@ pub enum TrapCode {
     OutOfFuel = 10,
     HostError = 11,
     Cancelled = 12,
+    NullExnReference = 13,
+    UncaughtException = 14,
 }
 
 impl TrapCode {
@@ -91,6 +98,8 @@ impl TrapCode {
             10 => Self::OutOfFuel,
             11 => Self::HostError,
             12 => Self::Cancelled,
+            13 => Self::NullExnReference,
+            14 => Self::UncaughtException,
             _ => Self::None,
         }
     }
@@ -110,6 +119,8 @@ impl TrapCode {
             Self::OutOfFuel => Trap::OutOfFuel,
             Self::HostError => Trap::HostError(host_error.unwrap_or_default()),
             Self::Cancelled => Trap::Cancelled,
+            Self::NullExnReference => Trap::NullExnReference,
+            Self::UncaughtException => Trap::UncaughtException(ExnRef(0)),
         }
     }
 }
@@ -500,11 +511,13 @@ unsafe extern "C" fn segv_handler(
     }
 }
 
-/// Compiled trampolines for entering JIT code and unwinding software traps.
+/// Compiled trampolines for entering JIT code and unwinding traps / exceptions.
 struct Trampolines {
     _arena: CodeArena,
     enter: EnterJitFn,
+    enter_ret_addr: u64,
     raise: RaiseTrapFn,
+    resume_catch: ResumeCatchFn,
 }
 
 // SAFETY: Function pointers live inside the immutable `CodeArena`.
@@ -526,6 +539,18 @@ pub(crate) type EnterJitFn = unsafe extern "C" fn(
 /// Software trap unwind routine: restores callee-saved registers from `trap_frame`
 /// and jumps directly to `trap_frame.recover_rip` with `rax = code`.
 pub(crate) type RaiseTrapFn = unsafe extern "C" fn(trap_frame: *mut TrapFrame, code: u64) -> !;
+
+/// Exception handler resume trampoline: restores a catching JIT frame's pinned
+/// registers (`rbp`, `rsp`, `rbx = vmctx`, `r12 = mem0`, `r13 = fuel`) and jumps
+/// directly to `handler_rip`.
+pub(crate) type ResumeCatchFn = unsafe extern "C" fn(
+    handler_rip: u64,
+    frame_rbp: u64,
+    frame_rsp: u64,
+    vmctx: u64,
+    mem0: u64,
+    fuel: u64,
+) -> !;
 
 fn trampolines() -> &'static Trampolines {
     static TRAMPOLINES: OnceLock<Trampolines> = OnceLock::new();
@@ -593,7 +618,9 @@ fn build_trampolines() -> Trampolines {
     asm.load64(Reg::R9, Reg::R10, 40);
 
     // Invoke compiled WASM function.
+    let enter_ret_lbl = asm.label();
     asm.call_r(Reg::R11);
+    asm.bind(enter_ret_lbl);
 
     // Normal return: store primary return value `rax` to store_rt.call_rets[0]
     // and save remaining fuel. Works even if callee tail-called another instance
@@ -653,18 +680,39 @@ fn build_trampolines() -> Trampolines {
     asm.load64(Reg::R15, Reg::Rdi, offset_of!(TrapFrame, saved_r15) as i32);
     asm.jmp_r(Reg::Rcx);
 
+    // -----------------------------------------------------------------------
+    // 3. resume_catch(rdi=rip, rsi=rbp, rdx=rsp, rcx=vmctx, r8=mem0, r9=fuel) -> !
+    // -----------------------------------------------------------------------
+    let resume_catch_lbl = asm.label();
+    asm.bind(resume_catch_lbl);
+    asm.mov_rr64(Reg::Rbp, Reg::Rsi);
+    asm.mov_rr64(Reg::Rsp, Reg::Rdx);
+    asm.mov_rr64(Reg::Rbx, Reg::Rcx);
+    asm.mov_rr64(Reg::R12, Reg::R8);
+    asm.mov_rr64(Reg::R13, Reg::R9);
+    asm.jmp_r(Reg::Rdi);
+
     let enter_off = CodeOffset(asm.label_offset(enter_lbl).expect("bound enter"));
+    let enter_ret_off = CodeOffset(asm.label_offset(enter_ret_lbl).expect("bound enter_ret"));
     let raise_off = CodeOffset(asm.label_offset(raise_lbl).expect("bound raise"));
+    let resume_catch_off = CodeOffset(
+        asm.label_offset(resume_catch_lbl)
+            .expect("bound resume_catch"),
+    );
     let code = asm.finish();
     let arena = CodeArena::publish(code).expect("publish trap trampolines");
 
     // SAFETY: Emitted trampolines strictly follow SysV x86-64 ABI.
     let enter: EnterJitFn = unsafe { arena.fn_ptr(enter_off) };
+    let enter_ret_addr = arena.ptr_at(enter_ret_off) as usize as u64;
     let raise: RaiseTrapFn = unsafe { arena.fn_ptr(raise_off) };
+    let resume_catch: ResumeCatchFn = unsafe { arena.fn_ptr(resume_catch_off) };
     Trampolines {
         _arena: arena,
         enter,
+        enter_ret_addr,
         raise,
+        resume_catch,
     }
 }
 
@@ -672,6 +720,32 @@ fn build_trampolines() -> Trampolines {
 #[inline]
 pub(crate) fn enter_jit_fn() -> EnterJitFn {
     trampolines().enter
+}
+
+/// Returns the exact return address pushed onto the stack by `enter_jit_fn`'s
+/// `call r11` instruction, serving as the unwinding boundary for JIT exceptions.
+#[inline]
+pub(crate) fn enter_jit_ret_addr() -> u64 {
+    trampolines().enter_ret_addr
+}
+
+/// Restores a catching JIT frame's pinned registers and jumps directly to its
+/// `try_table` catch target label.
+///
+/// # Safety
+/// All register values must describe a live JIT frame above the current stack
+/// pointer inside the active `enter_jit_fn` invocation with no intervening Rust
+/// frames requiring unwinding.
+#[inline]
+pub(crate) unsafe fn resume_catch(
+    handler_rip: u64,
+    frame_rbp: u64,
+    frame_rsp: u64,
+    vmctx: u64,
+    mem0: u64,
+    fuel: u64,
+) -> ! {
+    unsafe { (trampolines().resume_catch)(handler_rip, frame_rbp, frame_rsp, vmctx, mem0, fuel) }
 }
 
 /// Unwinds immediately out of active JIT code into the trampoline with `code`.
