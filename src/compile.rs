@@ -46,18 +46,59 @@ impl std::fmt::Display for CompileError {
 impl std::error::Error for CompileError {}
 
 /// Immutable compiled WebAssembly module shareable across domains and SMP cores.
+///
+/// All fields are private so safe callers cannot mutate published code metadata
+/// or offsets after compilation:
+///
+/// ```compile_fail
+/// use sho::binary::Module;
+/// use sho::compile::CompiledModule;
+/// use sho::validate::validate_module;
+/// let compiled = CompiledModule::compile(validate_module(Module::default()).unwrap()).unwrap();
+/// let _ = compiled.func_offsets;
+/// ```
 pub struct CompiledModule {
-    pub validated: ValidatedModule,
-    pub arena: CodeArena,
+    validated: ValidatedModule,
+    arena: CodeArena,
     /// Byte offset inside `arena` for every function (imported stubs + local functions).
-    pub func_offsets: Vec<usize>,
-    /// Canonical structural type ID per entry in `validated.module.types`.
-    pub type_canon_ids: Vec<u32>,
+    func_offsets: Vec<usize>,
+    /// Canonical structural type ID per entry in `validated.module().types`.
+    type_canon_ids: Vec<u32>,
     /// Canonical structural type ID per function (imported + local).
-    pub func_canon_types: Vec<u32>,
+    func_canon_types: Vec<u32>,
 }
 
 impl CompiledModule {
+    /// Returns the validated module metadata by shared reference.
+    #[inline]
+    pub fn validated(&self) -> &ValidatedModule {
+        &self.validated
+    }
+
+    /// Returns the immutable executable code arena by shared reference.
+    #[inline]
+    pub fn arena(&self) -> &CodeArena {
+        &self.arena
+    }
+
+    /// Returns byte offsets inside [`Self::arena`] for all functions.
+    #[inline]
+    pub fn func_offsets(&self) -> &[usize] {
+        &self.func_offsets
+    }
+
+    /// Returns canonical structural type IDs per declared module type.
+    #[inline]
+    pub fn type_canon_ids(&self) -> &[u32] {
+        &self.type_canon_ids
+    }
+
+    /// Returns canonical structural type IDs per function (imported + local).
+    #[inline]
+    pub fn func_canon_types(&self) -> &[u32] {
+        &self.func_canon_types
+    }
+
     /// Decodes, validates, and compiles raw WebAssembly binary bytes to x86-64-v3.
     pub fn from_bytes(bytes: &[u8]) -> Result<Arc<Self>, CompileError> {
         let decoded = decode_module(bytes).map_err(CompileError::Decode)?;
@@ -68,19 +109,19 @@ impl CompiledModule {
     /// Compiles an already-validated module into an immutable W^X [`CodeArena`].
     pub fn compile(validated: ValidatedModule) -> Result<Arc<Self>, CompileError> {
         let mut canon_map: HashMap<&FuncType, u32> = HashMap::new();
-        let mut type_canon_ids = Vec::with_capacity(validated.module.types.len());
-        for ft in &validated.module.types {
+        let mut type_canon_ids = Vec::with_capacity(validated.module().types.len());
+        for ft in &validated.module().types {
             let next_id = canon_map.len() as u32;
             let id = *canon_map.entry(ft).or_insert(next_id);
             type_canon_ids.push(id);
         }
         let func_canon_types: Vec<u32> = validated
-            .func_types
+            .func_types()
             .iter()
             .map(|&ti| type_canon_ids[ti as usize])
             .collect();
 
-        let total_funcs = validated.func_types.len();
+        let total_funcs = validated.func_types().len();
         let mut asm = Asm::with_capacity(total_funcs * 128 + 256);
         let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
 
@@ -88,16 +129,16 @@ impl CompiledModule {
         for (import_idx, &label) in func_labels
             .iter()
             .enumerate()
-            .take(validated.num_imported_funcs)
+            .take(validated.num_imported_funcs())
         {
             emit_import_stub(&mut asm, label, import_idx as u32);
         }
 
         // 2. Emit every local function (`num_imported_funcs..total_funcs`).
-        for (local_i, body) in validated.module.codes.iter().enumerate() {
-            let func_idx = validated.num_imported_funcs + local_i;
+        for (local_i, body) in validated.module().codes.iter().enumerate() {
+            let func_idx = validated.num_imported_funcs() + local_i;
             let sig = validated.func_type(func_idx as u32);
-            let layout = validated.func_layouts[local_i];
+            let layout = validated.func_layouts()[local_i];
             let mut fc = FuncCompiler {
                 asm: &mut asm,
                 validated: &validated,
@@ -208,7 +249,7 @@ impl<'a> FuncCompiler<'a> {
 
     #[inline]
     fn stack_off(&self, slot: usize) -> i32 {
-        -8 * ((self.layout.num_locals + slot) as i32 + 1)
+        -8 * ((self.layout.num_locals() + slot) as i32 + 1)
     }
 
     #[inline]
@@ -264,7 +305,7 @@ impl<'a> FuncCompiler<'a> {
             BlockType::Empty => (0, 0),
             BlockType::Val(_) => (0, 1),
             BlockType::TypeIdx(idx) => {
-                let ft = &self.validated.module.types[idx as usize];
+                let ft = &self.validated.module().types[idx as usize];
                 (ft.params.len(), ft.results.len())
             }
         }
@@ -300,7 +341,7 @@ impl<'a> FuncCompiler<'a> {
         // frames so no guest function can step past the fiber stack guard slab.
         self.asm.push(Reg::Rbp);
         self.asm.mov_rr64(Reg::Rbp, Reg::Rsp);
-        let total_slots = self.layout.num_locals + self.layout.max_stack;
+        let total_slots = self.layout.num_locals() + self.layout.max_stack();
         let frame_bytes = ((total_slots * 8) + 15) & !15;
         if frame_bytes >= 4096 {
             let mut rem = frame_bytes;
@@ -317,13 +358,13 @@ impl<'a> FuncCompiler<'a> {
         }
 
         // Save incoming parameters into local slots.
-        for (i, &reg) in ARG_REGS.iter().enumerate().take(self.layout.num_params) {
+        for (i, &reg) in ARG_REGS.iter().enumerate().take(self.layout.num_params()) {
             self.asm.store64(Reg::Rbp, self.local_off(i as u32), reg);
         }
-        if self.layout.num_params > ARG_REGS.len() {
+        if self.layout.num_params() > ARG_REGS.len() {
             self.asm
                 .load64(Reg::R10, VMCTX, offset_of!(VmCtx, call_args) as i32);
-            for i in ARG_REGS.len()..self.layout.num_params {
+            for i in ARG_REGS.len()..self.layout.num_params() {
                 self.asm.load64(Reg::Rax, Reg::R10, (i as i32) * 8);
                 self.asm
                     .store64(Reg::Rbp, self.local_off(i as u32), Reg::Rax);
@@ -335,7 +376,7 @@ impl<'a> FuncCompiler<'a> {
             let mut has_zero = false;
             let mut has_null = false;
             for (k, &ty) in self.declared_locals.iter().enumerate() {
-                let local_idx = (self.layout.num_params + k) as u32;
+                let local_idx = (self.layout.num_params() + k) as u32;
                 let off = self.local_off(local_idx);
                 if ty.as_ref_type().is_some() {
                     if !has_null {
@@ -1316,7 +1357,7 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
-        let callee = &self.validated.module.types[type_idx as usize];
+        let callee = &self.validated.module().types[type_idx as usize];
         let num_params = callee.params.len();
         let num_results = callee.results.len();
         let canon = self.type_canon_ids[type_idx as usize];
@@ -1346,7 +1387,9 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_return_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
-        let num_params = self.validated.module.types[type_idx as usize].params.len();
+        let num_params = self.validated.module().types[type_idx as usize]
+            .params
+            .len();
         let canon = self.type_canon_ids[type_idx as usize];
 
         self.pop_slot32(Reg::Rdx); // elem_idx

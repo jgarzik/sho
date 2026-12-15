@@ -115,7 +115,7 @@ impl TrapCode {
 /// with zero locking or allocation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct TrapFrame {
+pub(crate) struct TrapFrame {
     pub active: u64,
     pub recover_rip: u64,
     pub saved_rsp: u64,
@@ -201,7 +201,7 @@ pub fn ensure_thread_alt_stack() {
 
 /// Swaps the calling thread's active [`TrapFrame`] pointer and returns the previous one.
 #[inline]
-pub fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFrame {
+pub(crate) fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFrame {
     ACTIVE_TRAP_FRAME.with(|cell| {
         compiler_fence(Ordering::SeqCst);
         // SAFETY: Thread-local pointer read/write.
@@ -292,7 +292,7 @@ unsafe impl Sync for Trampolines {}
 /// `(trap_frame, vmctx, func_ptr, mem0_base, initial_fuel, call_args_ptr, call_rets_ptr) -> trap_code`
 ///
 /// Uses `vmctx` offsets for `call_args`, `call_rets`, and `fuel_remaining`.
-pub type EnterJitFn = unsafe extern "C" fn(
+pub(crate) type EnterJitFn = unsafe extern "C" fn(
     trap_frame: *mut TrapFrame,
     vmctx: *mut u8,
     func_ptr: *const u8,
@@ -302,7 +302,7 @@ pub type EnterJitFn = unsafe extern "C" fn(
 
 /// Software trap unwind routine: restores callee-saved registers from `trap_frame`
 /// and jumps directly to `trap_frame.recover_rip` with `rax = code`.
-pub type RaiseTrapFn = unsafe extern "C" fn(trap_frame: *mut TrapFrame, code: u64) -> !;
+pub(crate) type RaiseTrapFn = unsafe extern "C" fn(trap_frame: *mut TrapFrame, code: u64) -> !;
 
 fn trampolines() -> &'static Trampolines {
     static TRAMPOLINES: OnceLock<Trampolines> = OnceLock::new();
@@ -431,7 +431,7 @@ fn build_trampolines() -> Trampolines {
 
 /// Returns the compiled JIT entry trampoline pointer.
 #[inline]
-pub fn enter_jit_fn() -> EnterJitFn {
+pub(crate) fn enter_jit_fn() -> EnterJitFn {
     trampolines().enter
 }
 
@@ -440,7 +440,7 @@ pub fn enter_jit_fn() -> EnterJitFn {
 /// # Safety
 /// `trap_frame` must point to the currently active [`TrapFrame`] on this thread.
 #[inline]
-pub unsafe fn raise_trap(trap_frame: *mut TrapFrame, code: TrapCode) -> ! {
+pub(crate) unsafe fn raise_trap(trap_frame: *mut TrapFrame, code: TrapCode) -> ! {
     // SAFETY: Caller guarantees `trap_frame` is active on the current stack.
     unsafe { (trampolines().raise)(trap_frame, code as u64) }
 }

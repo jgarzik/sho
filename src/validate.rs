@@ -43,6 +43,8 @@ pub enum ValidateError {
     InvalidSelectType,
     UndeclaredFuncRef(u32),
     InvalidMemOffset,
+    FunctionBodyCountMismatch { functions: usize, codes: usize },
+    TrailingInstructions,
 }
 
 impl fmt::Display for ValidateError {
@@ -103,6 +105,15 @@ impl fmt::Display for ValidateError {
                 write!(f, "ref.func {i} references an undeclared function")
             }
             Self::InvalidMemOffset => write!(f, "memory32 offset exceeds u32::MAX"),
+            Self::FunctionBodyCountMismatch { functions, codes } => {
+                write!(
+                    f,
+                    "function section count ({functions}) != code section count ({codes})"
+                )
+            }
+            Self::TrailingInstructions => {
+                write!(f, "trailing instructions after function body end")
+            }
         }
     }
 }
@@ -110,40 +121,144 @@ impl fmt::Display for ValidateError {
 impl std::error::Error for ValidateError {}
 
 /// Precomputed stack frame metadata for a validated local function.
+///
+/// Fields are private so callers cannot mutate validated layout invariants
+/// before compilation:
+///
+/// ```compile_fail
+/// use sho::binary::Module;
+/// use sho::validate::validate_module;
+/// let mut vm = validate_module(Module::default()).unwrap();
+/// vm.func_layouts[0].max_stack = 0;
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuncLayout {
-    pub num_params: usize,
-    pub num_locals: usize,
-    pub max_stack: usize,
+    num_params: usize,
+    num_locals: usize,
+    max_stack: usize,
+}
+
+impl FuncLayout {
+    #[inline]
+    pub const fn num_params(&self) -> usize {
+        self.num_params
+    }
+
+    #[inline]
+    pub const fn num_locals(&self) -> usize {
+        self.num_locals
+    }
+
+    #[inline]
+    pub const fn max_stack(&self) -> usize {
+        self.max_stack
+    }
 }
 
 /// Complete type index spaces and validated layouts for a module.
+///
+/// All fields are private so [`validate_module`] is the sole constructor and
+/// safe callers cannot break compiler invariants:
+///
+/// ```compile_fail
+/// use sho::binary::Module;
+/// use sho::validate::validate_module;
+/// let mut vm = validate_module(Module::default()).unwrap();
+/// vm.module.functions.push(0);
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidatedModule {
-    pub module: Module,
+    module: Module,
     /// Function type index for every function (imported followed by local).
-    pub func_types: Vec<u32>,
+    func_types: Vec<u32>,
     /// Number of imported functions.
-    pub num_imported_funcs: usize,
+    num_imported_funcs: usize,
     /// Table types (imported followed by local).
-    pub tables: Vec<TableType>,
+    tables: Vec<TableType>,
     /// Number of imported tables.
-    pub num_imported_tables: usize,
+    num_imported_tables: usize,
     /// Memory types (imported followed by local).
-    pub memories: Vec<MemType>,
+    memories: Vec<MemType>,
     /// Number of imported memories.
-    pub num_imported_memories: usize,
+    num_imported_memories: usize,
     /// Global types (imported followed by local).
-    pub globals: Vec<GlobalType>,
+    globals: Vec<GlobalType>,
     /// Number of imported globals.
-    pub num_imported_globals: usize,
+    num_imported_globals: usize,
     /// Validated stack layouts for each local function (aligned with `module.codes`).
-    pub func_layouts: Vec<FuncLayout>,
+    func_layouts: Vec<FuncLayout>,
 }
 
 impl ValidatedModule {
-    /// Returns the [`FuncType`] of any function (imported or local).
-    pub fn func_type(&self, func_idx: u32) -> &FuncType {
+    /// Returns the validated [`Module`] IR by shared reference.
+    #[inline]
+    pub fn module(&self) -> &Module {
+        &self.module
+    }
+
+    /// Returns the function type index list (imported followed by local).
+    #[inline]
+    pub fn func_types(&self) -> &[u32] {
+        &self.func_types
+    }
+
+    /// Returns the number of imported functions.
+    #[inline]
+    pub const fn num_imported_funcs(&self) -> usize {
+        self.num_imported_funcs
+    }
+
+    /// Returns all table types (imported followed by local).
+    #[inline]
+    pub fn tables(&self) -> &[TableType] {
+        &self.tables
+    }
+
+    /// Returns the number of imported tables.
+    #[inline]
+    pub const fn num_imported_tables(&self) -> usize {
+        self.num_imported_tables
+    }
+
+    /// Returns all memory types (imported followed by local).
+    #[inline]
+    pub fn memories(&self) -> &[MemType] {
+        &self.memories
+    }
+
+    /// Returns the number of imported memories.
+    #[inline]
+    pub const fn num_imported_memories(&self) -> usize {
+        self.num_imported_memories
+    }
+
+    /// Returns all global types (imported followed by local).
+    #[inline]
+    pub fn globals(&self) -> &[GlobalType] {
+        &self.globals
+    }
+
+    /// Returns the number of imported globals.
+    #[inline]
+    pub const fn num_imported_globals(&self) -> usize {
+        self.num_imported_globals
+    }
+
+    /// Returns precomputed frame layouts for each local function.
+    #[inline]
+    pub fn func_layouts(&self) -> &[FuncLayout] {
+        &self.func_layouts
+    }
+
+    /// Returns the [`FuncType`] of `func_idx` (imported or local) if in range.
+    #[inline]
+    pub fn func_type_opt(&self, func_idx: u32) -> Option<&FuncType> {
+        let &ty_idx = self.func_types.get(func_idx as usize)?;
+        self.module.types.get(ty_idx as usize)
+    }
+
+    /// Returns the [`FuncType`] of any validated function index (imported or local).
+    pub(crate) fn func_type(&self, func_idx: u32) -> &FuncType {
         let ty_idx = self.func_types[func_idx as usize] as usize;
         &self.module.types[ty_idx]
     }
@@ -151,6 +266,13 @@ impl ValidatedModule {
 
 /// Validates a decoded [`Module`] and computes per-function frame metadata.
 pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError> {
+    if module.functions.len() != module.codes.len() {
+        return Err(ValidateError::FunctionBodyCountMismatch {
+            functions: module.functions.len(),
+            codes: module.codes.len(),
+        });
+    }
+
     let mut func_types = Vec::new();
     let mut tables = Vec::new();
     let mut memories = Vec::new();
@@ -271,6 +393,12 @@ pub fn validate_module(module: Module) -> Result<ValidatedModule, ValidateError>
         }
         match &elem.items {
             ElemItems::FuncIndices(idxs) => {
+                if elem.elem_type != RefType::FuncRef {
+                    return Err(ValidateError::TableTypeMismatch {
+                        expected: RefType::FuncRef,
+                        found: elem.elem_type,
+                    });
+                }
                 for &idx in idxs {
                     check_func_idx(func_types.len(), idx)?;
                 }
@@ -1296,6 +1424,9 @@ fn validate_func_body(
 ) -> Result<FuncLayout, ValidateError> {
     let mut v = FuncValidator::new(ctx, sig, declared_locals);
     for instr in body {
+        if v.ctrls.is_empty() {
+            return Err(ValidateError::TrailingInstructions);
+        }
         v.step(instr)?;
     }
     if !v.ctrls.is_empty() {
@@ -1722,5 +1853,69 @@ mod tests {
             validate_module(m),
             Err(ValidateError::InvalidConstExpr(_))
         ));
+    }
+
+    #[test]
+    fn reject_malformed_programmatic_modules_and_allow_readonly_inspection() {
+        // 1. Extra body without function declaration.
+        let mut extra_body = Module::default();
+        extra_body.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![Instr::End],
+        });
+        assert_eq!(
+            validate_module(extra_body),
+            Err(ValidateError::FunctionBodyCountMismatch {
+                functions: 0,
+                codes: 1,
+            })
+        );
+
+        // 2. Missing body for declared function.
+        let mut missing_body = Module::default();
+        missing_body.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        });
+        missing_body.functions.push(0);
+        assert_eq!(
+            validate_module(missing_body),
+            Err(ValidateError::FunctionBodyCountMismatch {
+                functions: 1,
+                codes: 0,
+            })
+        );
+
+        // 3. Trailing instructions after final function End must not panic.
+        let trailing = simple_module(
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            vec![Instr::End, Instr::Nop],
+        );
+        assert_eq!(
+            validate_module(trailing),
+            Err(ValidateError::TrailingInstructions)
+        );
+
+        // 4. Positive read-only metadata inspection via accessors.
+        let valid = simple_module(
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            vec![Instr::LocalGet(0), Instr::End],
+        );
+        let vm = validate_module(valid).unwrap();
+        assert_eq!(vm.module().functions.len(), 1);
+        assert_eq!(vm.func_types(), &[0]);
+        assert_eq!(vm.num_imported_funcs(), 0);
+        assert_eq!(vm.func_layouts().len(), 1);
+        assert_eq!(vm.func_layouts()[0].num_params(), 1);
+        assert_eq!(vm.func_layouts()[0].num_locals(), 1);
+        assert_eq!(vm.func_layouts()[0].max_stack(), 1);
+        assert!(vm.func_type_opt(0).is_some());
+        assert!(vm.func_type_opt(99).is_none());
     }
 }

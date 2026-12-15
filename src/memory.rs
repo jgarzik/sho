@@ -131,10 +131,17 @@ impl CodeArena {
     }
 
     /// Returns a pointer to the instruction at `offset` bytes from the base.
+    ///
+    /// # Panics
+    /// Panics if `offset` lies outside the mapped executable region.
     #[inline]
     pub fn ptr_at(&self, offset: usize) -> *const u8 {
-        debug_assert!(offset < self.mapped_len);
-        // SAFETY: Caller passes a validated offset inside the published code.
+        assert!(
+            offset < self.mapped_len,
+            "code offset {offset} out of bounds for arena length {}",
+            self.mapped_len
+        );
+        // SAFETY: Bounds checked above against `self.mapped_len`.
         unsafe { self.ptr.as_ptr().add(offset) }
     }
 }
@@ -322,5 +329,14 @@ mod tests {
         // Exceeding max_pages must return None without mutating size.
         assert_eq!(mem.grow(1), None);
         assert_eq!(mem.pages(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn code_arena_ptr_at_rejects_out_of_bounds_offset() {
+        let mut asm = Asm::default();
+        asm.ret();
+        let arena = CodeArena::publish(asm.finish()).expect("publish W^X code");
+        let _ = arena.ptr_at(arena.end() - arena.base() as usize);
     }
 }
