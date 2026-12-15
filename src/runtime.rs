@@ -444,16 +444,15 @@ impl From<GuestMemoryError> for HostError {
 /// Safe view handed to registered host functions when invoked by guest WASM.
 ///
 /// Borrows only the disjoint store fields a host callback may touch
-/// (`caller_mem_ids`, `memories`, `tags`, `exns`, `total_exn_slots`,
-/// `store_rt`, `pending_trap`) so `rt_call_host` invokes the callback directly
-/// without cloning `Arc`s or aliasing `Store`.
+/// (`caller_mem_ids`, `memories`, `tags`, `exns`, `store_rt`, `pending_trap`)
+/// so `rt_call_host` invokes the callback directly without cloning `Arc`s or
+/// aliasing `Store`.
 pub struct HostCaller<'a> {
     store_id: u64,
     caller_mem_ids: &'a [u32],
     memories: &'a mut [Box<MemoryEntity>],
     tags: &'a [TagEntity],
-    exns: &'a mut Vec<ExnEntity>,
-    total_exn_slots: &'a mut usize,
+    exns: &'a mut ExnTable,
     total_funcs: usize,
     store_rt: &'a mut StoreRuntime,
     caller_ctx: *mut VmCtx,
@@ -521,7 +520,6 @@ impl<'a> HostCaller<'a> {
             self.store_id,
             self.tags,
             self.exns,
-            self.total_exn_slots,
             self.total_funcs,
             tag,
             fields,
@@ -533,7 +531,7 @@ impl<'a> HostCaller<'a> {
         if exn.store_id != self.store_id {
             return None;
         }
-        self.exns.get(exn.id as usize).map(|e| TagHandle {
+        self.exns.get(exn.id).map(|e| TagHandle {
             store_id: self.store_id,
             id: e.tag_addr,
         })
@@ -544,7 +542,7 @@ impl<'a> HostCaller<'a> {
         if exn.store_id != self.store_id {
             return None;
         }
-        let e = self.exns.get(exn.id as usize)?;
+        let e = self.exns.get(exn.id)?;
         let tag = self.tags.get(e.tag_addr as usize)?;
         Some(
             tag.params
@@ -1029,6 +1027,73 @@ struct ExnEntity {
     fields: Box<[ValSlot]>,
 }
 
+/// Bounded store exception table supporting O(1) slot reclamation for freshly
+/// thrown exceptions caught without escaping their `exnref`.
+#[derive(Default)]
+struct ExnTable {
+    slots: Vec<Option<ExnEntity>>,
+    free: Vec<u32>,
+    live_count: usize,
+    total_payload_slots: usize,
+}
+
+impl ExnTable {
+    #[inline]
+    fn get(&self, id: u32) -> Option<&ExnEntity> {
+        self.slots.get(id as usize).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn contains(&self, id: u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn alloc(&mut self, tag_addr: u32, fields: Box<[ValSlot]>) -> Result<u32, MemoryError> {
+        if self.live_count >= MAX_STORE_EXCEPTIONS {
+            return Err(MemoryError::LimitExceeded);
+        }
+        let new_payload = self
+            .total_payload_slots
+            .checked_add(fields.len())
+            .ok_or(MemoryError::LimitExceeded)?;
+        if new_payload > MAX_STORE_EXN_SLOTS {
+            return Err(MemoryError::LimitExceeded);
+        }
+        let id = if let Some(recycled) = self.free.pop() {
+            self.slots[recycled as usize] = Some(ExnEntity { tag_addr, fields });
+            recycled
+        } else {
+            if self.slots.len() >= u32::MAX as usize {
+                return Err(MemoryError::LimitExceeded);
+            }
+            self.slots
+                .try_reserve(1)
+                .map_err(|_| MemoryError::LimitExceeded)?;
+            let id = self.slots.len() as u32;
+            self.slots.push(Some(ExnEntity { tag_addr, fields }));
+            id
+        };
+        self.live_count += 1;
+        self.total_payload_slots = new_payload;
+        Ok(id)
+    }
+
+    /// Reclaims a freshly thrown exception whose `exnref` never escaped into
+    /// guest or host code (zero aliasing possible).
+    fn reclaim_unescaped(&mut self, id: u32) {
+        let idx = id as usize;
+        if let Some(entity) = self.slots.get_mut(idx).and_then(Option::take) {
+            self.live_count -= 1;
+            self.total_payload_slots -= entity.fields.len();
+            if idx + 1 == self.slots.len() {
+                self.slots.pop();
+            } else if self.free.try_reserve(1).is_ok() {
+                self.free.push(id);
+            }
+        }
+    }
+}
+
 /// Default hard cap on allocated exception instances per store to prevent unbounded OOM.
 const MAX_STORE_EXCEPTIONS: usize = 1_048_576;
 
@@ -1075,8 +1140,7 @@ pub struct Store {
     #[allow(clippy::vec_box)]
     globals: Vec<Box<GlobalEntity>>,
     tags: Vec<TagEntity>,
-    exns: Vec<ExnEntity>,
-    total_exn_slots: usize,
+    exns: ExnTable,
     funcs: Vec<FuncEntity>,
     code_ranges: Vec<CodeRange>,
     mem_slabs: Vec<MemSlab>,
@@ -1134,8 +1198,7 @@ impl Store {
             tables: Vec::new(),
             globals: Vec::new(),
             tags: Vec::new(),
-            exns: Vec::new(),
-            total_exn_slots: 0,
+            exns: ExnTable::default(),
             funcs: Vec::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
@@ -1237,7 +1300,7 @@ impl Store {
             ValType::from_ref_type(ty.elem_type),
             self.id,
             self.funcs.len(),
-            self.exns.len(),
+            &self.exns,
         )?;
         let min_elems = u32::try_from(ty.limits.min)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
@@ -1270,14 +1333,7 @@ impl Store {
 
     /// Allocates a standalone global in this store initialized to `init`.
     pub fn new_global(&mut self, ty: GlobalType, init: Val) -> Result<GlobalHandle, LinkError> {
-        validate_host_val(
-            0,
-            init,
-            ty.val_type,
-            self.id,
-            self.funcs.len(),
-            self.exns.len(),
-        )?;
+        validate_host_val(0, init, ty.val_type, self.id, self.funcs.len(), &self.exns)?;
         let addr = self.globals.len() as u32;
         self.globals.push(Box::new(GlobalEntity {
             val: init.to_slot(),
@@ -1308,7 +1364,6 @@ impl Store {
             self.id,
             &self.tags,
             &mut self.exns,
-            &mut self.total_exn_slots,
             self.funcs.len(),
             tag,
             fields,
@@ -1320,7 +1375,7 @@ impl Store {
         if exn.store_id != self.id {
             return None;
         }
-        self.exns.get(exn.id as usize).map(|e| TagHandle {
+        self.exns.get(exn.id).map(|e| TagHandle {
             store_id: self.id,
             id: e.tag_addr,
         })
@@ -1331,7 +1386,7 @@ impl Store {
         if exn.store_id != self.id {
             return None;
         }
-        let e = self.exns.get(exn.id as usize)?;
+        let e = self.exns.get(exn.id)?;
         let tag = self.tags.get(e.tag_addr as usize)?;
         Some(
             tag.params
@@ -2231,7 +2286,7 @@ impl Store {
         }
         let store_id = self.id;
         let total_funcs = self.funcs.len();
-        let total_exns = self.exns.len();
+        let exns = &self.exns;
         let g = self
             .globals
             .get_mut(global.id as usize)
@@ -2242,7 +2297,7 @@ impl Store {
                 name: format!("immutable global {}", global.id),
             });
         }
-        validate_host_val(0, val, g.ty.val_type, store_id, total_funcs, total_exns)?;
+        validate_host_val(0, val, g.ty.val_type, store_id, total_funcs, exns)?;
         g.val = val.to_slot();
         Ok(())
     }
@@ -2347,7 +2402,6 @@ impl Store {
     fn validate_func_call_args(&self, func_addr: u32, args: &[Val]) -> Result<usize, LinkError> {
         let store_id = self.id;
         let total_funcs = self.funcs.len();
-        let total_exns = self.exns.len();
         let entry = self
             .funcs
             .get(func_addr as usize)
@@ -2359,7 +2413,7 @@ impl Store {
             });
         }
         for (i, (&arg, &expected)) in args.iter().zip(entry.ty.params.iter()).enumerate() {
-            validate_host_val(i, arg, expected, store_id, total_funcs, total_exns)?;
+            validate_host_val(i, arg, expected, store_id, total_funcs, &self.exns)?;
         }
         Ok(entry.ty.results.len())
     }
@@ -2426,7 +2480,6 @@ impl Store {
                 memories: &mut self.memories,
                 tags: &self.tags,
                 exns: &mut self.exns,
-                total_exn_slots: &mut self.total_exn_slots,
                 total_funcs,
                 store_rt: &mut self.store_rt,
                 caller_ctx: ptr::null_mut(),
@@ -2437,14 +2490,13 @@ impl Store {
         if let Some(code) = self.pending_trap.take() {
             return Err(code.into_trap(None));
         }
-        let total_exns = self.exns.len();
         match outcome {
             Ok(Ok(())) => {
                 for (i, (&val, &expected)) in
                     results.iter().zip(entry.ty.results.iter()).enumerate()
                 {
                     if let Err(err) =
-                        validate_host_val(i, val, expected, store_id, total_funcs, total_exns)
+                        validate_host_val(i, val, expected, store_id, total_funcs, &self.exns)
                     {
                         return Err(Trap::HostError(format!(
                             "host import invalid return: {err}"
@@ -2455,7 +2507,7 @@ impl Store {
             }
             Ok(Err(err)) => match err.thrown_exception() {
                 Some(exn) => {
-                    if exn.store_id != store_id || (exn.id as usize) >= total_exns {
+                    if exn.store_id != store_id || !self.exns.contains(exn.id) {
                         return Err(Trap::HostError(
                             "host threw unknown exception handle".to_owned(),
                         ));
@@ -2831,7 +2883,7 @@ fn validate_host_val(
     expected: ValType,
     store_id: u64,
     total_funcs: usize,
-    total_exns: usize,
+    exns: &ExnTable,
 ) -> Result<(), LinkError> {
     if val.val_type() != expected {
         return Err(LinkError::ArgumentTypeMismatch {
@@ -2849,7 +2901,7 @@ fn validate_host_val(
             })
         }
         Val::ExternRef(Some(raw)) if raw == NULL_REF => Err(LinkError::InvalidExternRef { index }),
-        Val::ExnRef(Some(exn)) if exn.store_id != store_id || (exn.id as usize) >= total_exns => {
+        Val::ExnRef(Some(exn)) if exn.store_id != store_id || !exns.contains(exn.id) => {
             Err(LinkError::InvalidExnRef { index })
         }
         _ => Ok(()),
@@ -2896,8 +2948,7 @@ fn validate_table_limits(limits: Limits) -> Result<(), LinkError> {
 fn allocate_host_exception(
     store_id: u64,
     tags: &[TagEntity],
-    exns: &mut Vec<ExnEntity>,
-    total_exn_slots: &mut usize,
+    exns: &mut ExnTable,
     total_funcs: usize,
     tag: TagHandle,
     fields: &[Val],
@@ -2914,32 +2965,17 @@ fn allocate_host_exception(
             found: fields.len(),
         });
     }
-    let total_exns = exns.len();
-    if total_exns >= MAX_STORE_EXCEPTIONS || total_exns >= u32::MAX as usize {
-        return Err(LinkError::Memory(MemoryError::LimitExceeded));
-    }
-    let new_slots = total_exn_slots
-        .checked_add(fields.len())
-        .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-    if new_slots > MAX_STORE_EXN_SLOTS {
-        return Err(LinkError::Memory(MemoryError::LimitExceeded));
-    }
     let mut raw_fields = Vec::new();
     raw_fields
         .try_reserve_exact(fields.len())
         .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
     for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
-        validate_host_val(i, val, expected, store_id, total_funcs, total_exns)?;
+        validate_host_val(i, val, expected, store_id, total_funcs, exns)?;
         raw_fields.push(val.to_slot());
     }
-    exns.try_reserve(1)
-        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-    let id = exns.len() as u32;
-    exns.push(ExnEntity {
-        tag_addr: tag.id,
-        fields: raw_fields.into_boxed_slice(),
-    });
-    *total_exn_slots = new_slots;
+    let id = exns
+        .alloc(tag.id, raw_fields.into_boxed_slice())
+        .map_err(LinkError::Memory)?;
     Ok(ExnRef { store_id, id })
 }
 
@@ -3196,7 +3232,6 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                     memories: &mut store.memories,
                     tags: &store.tags,
                     exns: &mut store.exns,
-                    total_exn_slots: &mut store.total_exn_slots,
                     total_funcs,
                     store_rt: &mut store.store_rt,
                     caller_ctx: ctx,
@@ -3208,14 +3243,13 @@ pub(crate) unsafe extern "C" fn rt_call_host(
             if let Some(code) = store.pending_trap.take() {
                 return Err(code);
             }
-            let total_exns = store.exns.len();
             match call_outcome {
                 Ok(Ok(())) => {
                     for (i, (&val, &expected)) in
                         rets.iter().zip(entry.ty.results.iter()).enumerate()
                     {
                         if let Err(err) =
-                            validate_host_val(i, val, expected, store_id, total_funcs, total_exns)
+                            validate_host_val(i, val, expected, store_id, total_funcs, &store.exns)
                         {
                             store.last_host_error =
                                 Some(format!("host import invalid return: {err}"));
@@ -3231,7 +3265,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 }
                 Ok(Err(err)) => match err.thrown_exception() {
                     Some(exn) => {
-                        if exn.store_id != store_id || (exn.id as usize) >= total_exns {
+                        if exn.store_id != store_id || !store.exns.contains(exn.id) {
                             store.last_host_error =
                                 Some("host threw unknown exception handle".to_owned());
                             return Err(TrapCode::HostError);
@@ -3253,7 +3287,7 @@ pub(crate) unsafe extern "C" fn rt_call_host(
     match outcome {
         HostCallOutcome::Return(v) => v,
         HostCallOutcome::Throw(exn) => unsafe {
-            unwind_exception(ctx, exn, caller_rbp, caller_pc, is_ret_addr != 0)
+            unwind_exception(ctx, exn, caller_rbp, caller_pc, is_ret_addr != 0, false)
         },
     }
 }
@@ -3268,44 +3302,40 @@ pub(crate) unsafe extern "C" fn rt_throw(
 ) -> ! {
     let exn = unsafe {
         run_or_trap(ctx, || -> Result<ExnRef, TrapCode> {
-            consume_fuel_units(ctx, 1)?;
             let inst_id = (*ctx).instance_id as usize;
-            let store = VmCtx::store_mut(ctx);
-            if store.exns.len() >= MAX_STORE_EXCEPTIONS || store.exns.len() >= u32::MAX as usize {
-                store.last_host_error =
-                    Some("store exception allocation limit exceeded".to_owned());
-                return Err(TrapCode::HostError);
-            }
-            let tag_addr = store.instances[inst_id].tag_ids[tag_idx as usize];
-            let arity = store.tags[tag_addr as usize].params.len();
-            let Some(new_slots) = store.total_exn_slots.checked_add(arity) else {
-                store.last_host_error = Some("store exception payload limit exceeded".to_owned());
-                return Err(TrapCode::HostError);
+            let (tag_addr, arity) = {
+                let store = VmCtx::store(ctx);
+                let tag_addr = store.instances[inst_id].tag_ids[tag_idx as usize];
+                let arity = store.tags[tag_addr as usize].params.len();
+                (tag_addr, arity)
             };
-            if new_slots > MAX_STORE_EXN_SLOTS {
-                store.last_host_error = Some("store exception payload limit exceeded".to_owned());
-                return Err(TrapCode::HostError);
-            }
+            // Charge fuel proportional to payload size so wide-tag throws cannot bypass fuel limits.
+            let fuel_cost =
+                1u64.saturating_add((arity as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
+            consume_fuel_units(ctx, fuel_cost)?;
+
+            let store = VmCtx::store_mut(ctx);
             let mut fields = Vec::new();
-            if fields.try_reserve_exact(arity).is_err() || store.exns.try_reserve(1).is_err() {
+            if fields.try_reserve_exact(arity).is_err() {
                 store.last_host_error = Some("store exception allocation OOM".to_owned());
                 return Err(TrapCode::HostError);
             }
             fields.extend_from_slice(&store.call_args[..arity]);
-            let exn_id = store.exns.len() as u32;
             let store_id = store.id;
-            store.exns.push(ExnEntity {
-                tag_addr,
-                fields: fields.into_boxed_slice(),
-            });
-            store.total_exn_slots = new_slots;
-            Ok(ExnRef {
-                store_id,
-                id: exn_id,
-            })
+            match store.exns.alloc(tag_addr, fields.into_boxed_slice()) {
+                Ok(exn_id) => Ok(ExnRef {
+                    store_id,
+                    id: exn_id,
+                }),
+                Err(_) => {
+                    store.last_host_error =
+                        Some("store exception allocation limit exceeded".to_owned());
+                    Err(TrapCode::HostError)
+                }
+            }
         })
     };
-    unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false) }
+    unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false, true) }
 }
 
 /// Rethrows an existing `exnref` (trapping with `NullExnReference` if null).
@@ -3322,21 +3352,29 @@ pub(crate) unsafe extern "C" fn rt_throw_ref(
             }
             consume_fuel_units(ctx, 1)?;
             let store = VmCtx::store(ctx);
-            if (raw_exn as usize) >= store.exns.len() {
+            let Ok(id) = u32::try_from(raw_exn) else {
+                return Err(TrapCode::NullExnReference);
+            };
+            if !store.exns.contains(id) {
                 return Err(TrapCode::NullExnReference);
             }
             Ok(ExnRef {
                 store_id: store.id,
-                id: raw_exn as u32,
+                id,
             })
         })
     };
-    unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false) }
+    unsafe { unwind_exception(ctx, exn, caller_rbp, throw_pc, false, false) }
 }
 
 /// Walks active JIT frames via the `rbp` chain up to the `enter_jit_fn` boundary,
 /// transferring control directly to the innermost matching `try_table` catch
 /// clause or returning `Trap::UncaughtException` cleanly to Rust.
+///
+/// Charges proportional fuel for each unwound frame and catch entry visited so
+/// deep or clause-heavy unwinds yield between slices and respect fuel budgets.
+/// When `reclaim_if_unref` is `true` (fresh `rt_throw`) and the catching clause
+/// does not capture `exnref`, the temporary exception slot is reclaimed in O(1).
 ///
 /// # Safety
 /// Must be called with zero owned Rust `Drop` locals live on the current stack.
@@ -3346,13 +3384,13 @@ unsafe fn unwind_exception(
     mut cur_rbp: u64,
     mut cur_pc: u64,
     mut is_ret_addr: bool,
+    reclaim_if_unref: bool,
 ) -> ! {
     let enter_ret = enter_jit_ret_addr();
     let store_ptr: *mut Store = unsafe { (*(*ctx).store_rt).store };
-    let exn_idx = exn.id as usize;
     let (exn_tag_addr, payload_len) = {
         let store = unsafe { &*store_ptr };
-        let e = &store.exns[exn_idx];
+        let e = store.exns.get(exn.id).expect("live thrown exception");
         (e.tag_addr, e.fields.len())
     };
 
@@ -3370,7 +3408,7 @@ unsafe fn unwind_exception(
         // Dereference `frame_vmctx` BEFORE borrowing `store` to avoid aliasing `Box<VmCtx>`.
         let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
 
-        let catch_resume = {
+        let (matched_catch, work_units, code_base) = {
             let store = unsafe { &*store_ptr };
             let inst = &store.instances[inst_id];
             let code_base = inst.compiled.arena().base() as u64;
@@ -3378,42 +3416,56 @@ unsafe fn unwind_exception(
 
             if cur_pc >= code_base && cur_pc < code_base.wrapping_add(code_len) {
                 let rel_pc = (cur_pc - code_base) as u32;
-                inst.compiled
-                    .find_catch(rel_pc, &inst.tag_ids, exn_tag_addr)
-                    .map(|(entry, clause)| {
-                        let stride = i64::from(clause.slot_stride);
-                        let mut slot_off = clause.dst_base_off as i64;
-                        if clause.kind.pushes_payload() {
-                            for i in 0..payload_len {
-                                let slot = store.exns[exn_idx].fields[i];
-                                let dst = (cur_rbp as i64 + slot_off) as *mut u64;
-                                if stride == 16 {
-                                    unsafe {
-                                        *dst = slot.lo;
-                                        *dst.add(1) = slot.hi;
-                                    }
-                                } else {
-                                    unsafe { *dst = slot.lo };
-                                }
-                                slot_off -= stride;
-                            }
-                        }
-                        if clause.kind.pushes_exnref() {
-                            let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
-                            unsafe { *dst = RawVal(u64::from(exn.id)) };
-                        }
-                        (
-                            code_base + u64::from(clause.handler_pc),
-                            cur_rbp - u64::from(entry.frame_bytes),
-                            store.store_rt.fuel_remaining,
-                        )
-                    })
+                let (found, work) = inst
+                    .compiled
+                    .find_catch(rel_pc, &inst.tag_ids, exn_tag_addr);
+                (found, work, code_base)
             } else {
-                None
+                (None, 1, code_base)
             }
         };
 
-        if let Some((target_rip, target_rsp, fuel)) = catch_resume {
+        // Meter every unwound frame and catch entry visited; yields cleanly on slice exhaustion.
+        if let Err(code) = unsafe { consume_fuel_units(ctx, work_units) } {
+            if reclaim_if_unref {
+                unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };
+            }
+            unsafe { trap_now(ctx, code) }
+        }
+
+        if let Some((entry, clause)) = matched_catch {
+            let stride = i64::from(clause.slot_stride);
+            let mut slot_off = clause.dst_base_off as i64;
+            if clause.kind.pushes_payload() {
+                let store = unsafe { &*store_ptr };
+                let fields = &store
+                    .exns
+                    .get(exn.id)
+                    .expect("live thrown exception")
+                    .fields;
+                for &slot in fields.iter().take(payload_len) {
+                    let dst = (cur_rbp as i64 + slot_off) as *mut u64;
+                    if stride == 16 {
+                        unsafe {
+                            *dst = slot.lo;
+                            *dst.add(1) = slot.hi;
+                        }
+                    } else {
+                        unsafe { *dst = slot.lo };
+                    }
+                    slot_off -= stride;
+                }
+            }
+            if clause.kind.pushes_exnref() {
+                let dst = (cur_rbp as i64 + slot_off) as *mut RawVal;
+                unsafe { *dst = RawVal(u64::from(exn.id)) };
+            } else if reclaim_if_unref {
+                // `exnref` never escaped: reclaim slot & payload immediately in O(1).
+                unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };
+            }
+            let target_rip = code_base + u64::from(clause.handler_pc);
+            let target_rsp = cur_rbp - u64::from(entry.frame_bytes);
+            let fuel = unsafe { (*store_ptr).store_rt.fuel_remaining };
             unsafe {
                 resume_catch(
                     target_rip,
@@ -6644,5 +6696,224 @@ mod tests {
 
         // Both tags share the exact same underlying `Arc<[ValType]>` buffer.
         assert!(Arc::ptr_eq(&store.tags[0].params, &store.tags[1].params));
+    }
+
+    #[test]
+    fn exception_reclamation_and_proportional_unwind_payload_fuel() {
+        let mut m = Module::default();
+        // Type 0: () -> ()
+        // Type 1: (i64 x 64) -> ()   (wide tag payload)
+        // Type 2: (i32) -> (i32)     (loop count / recursion depth)
+        // Type 3: () -> (exnref)     (catch_ref escape)
+        m.types.extend([
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![ValType::I64; 64],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![ValType::ExnRef],
+            },
+        ]);
+        // Tag 0: 0 params; Tag 1: 64 i64 params.
+        m.tags.push(crate::binary::TagType { type_idx: 0 });
+        m.tags.push(crate::binary::TagType { type_idx: 1 });
+        m.functions.extend([2, 2, 3, 2]);
+        m.exports.extend([
+            Export {
+                name: "throw_wide_loop".into(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+            Export {
+                name: "throw_empty_loop".into(),
+                kind: ExportKind::Func,
+                index: 1,
+            },
+            Export {
+                name: "catch_ref_escape".into(),
+                kind: ExportKind::Func,
+                index: 2,
+            },
+            Export {
+                name: "deep_unwind".into(),
+                kind: ExportKind::Func,
+                index: 3,
+            },
+        ]);
+
+        // Func 0: throw_wide_loop(n: i32) -> i32
+        // Throws tag 1 (64 i64s) and catches via `catch_all` `n` times.
+        let mut wide_body = vec![Instr::Loop(BlockType::Empty)];
+        wide_body.push(Instr::Block(BlockType::Empty));
+        wide_body.push(Instr::TryTable {
+            block_type: BlockType::Empty,
+            catches: vec![crate::binary::CatchClause::CatchAll { label_idx: 0 }],
+        });
+        for i in 0..64 {
+            wide_body.push(Instr::I64Const(i));
+        }
+        wide_body.push(Instr::Throw(1));
+        wide_body.push(Instr::End); // try_table
+        wide_body.push(Instr::End); // block
+        wide_body.extend([
+            Instr::LocalGet(0),
+            Instr::I32Const(1),
+            Instr::I32Sub,
+            Instr::LocalTee(0),
+            Instr::BrIf(0),
+            Instr::End, // loop
+            Instr::I32Const(1),
+            Instr::End,
+        ]);
+
+        // Func 1: throw_empty_loop(n: i32) -> i32
+        let empty_body = vec![
+            Instr::Loop(BlockType::Empty),
+            Instr::Block(BlockType::Empty),
+            Instr::TryTable {
+                block_type: BlockType::Empty,
+                catches: vec![crate::binary::CatchClause::CatchAll { label_idx: 0 }],
+            },
+            Instr::Throw(0),
+            Instr::End,
+            Instr::End,
+            Instr::LocalGet(0),
+            Instr::I32Const(1),
+            Instr::I32Sub,
+            Instr::LocalTee(0),
+            Instr::BrIf(0),
+            Instr::End,
+            Instr::I32Const(1),
+            Instr::End,
+        ];
+
+        // Func 2: catch_ref_escape() -> exnref
+        let escape_body = vec![
+            Instr::Block(BlockType::Val(ValType::ExnRef)),
+            Instr::TryTable {
+                block_type: BlockType::Empty,
+                catches: vec![crate::binary::CatchClause::CatchAllRef { label_idx: 0 }],
+            },
+            Instr::Throw(0),
+            Instr::End,
+            Instr::Unreachable,
+            Instr::End,
+            Instr::End,
+        ];
+
+        // Func 3: deep_unwind(depth: i32) -> i32
+        // Recurses `depth` frames, throws tag 0 at the bottom, caught by outer `catch_all` at depth==0?
+        // Simpler: recurse `depth` times without catch; at depth == 0 throw tag 0!
+        let deep_body = vec![
+            Instr::LocalGet(0),
+            Instr::I32Eqz,
+            Instr::If(BlockType::Empty),
+            Instr::Throw(0),
+            Instr::End,
+            Instr::LocalGet(0),
+            Instr::I32Const(1),
+            Instr::I32Sub,
+            Instr::Call(3),
+            Instr::End,
+        ];
+
+        m.codes.extend([
+            FuncBody {
+                locals: vec![],
+                body: wide_body,
+            },
+            FuncBody {
+                locals: vec![],
+                body: empty_body,
+            },
+            FuncBody {
+                locals: vec![],
+                body: escape_body,
+            },
+            FuncBody {
+                locals: vec![],
+                body: deep_body,
+            },
+        ]);
+        let compiled = compile(m);
+
+        // 1. Throwing/catching 10,000 wide exceptions reclaims every slot in O(1).
+        let mut store = Store::new(InstanceConfig::default());
+        let inst = store
+            .instantiate(Arc::clone(&compiled), &Imports::new())
+            .unwrap();
+        assert_eq!(
+            store.call(inst, "throw_wide_loop", &[Val::I32(10_000)]),
+            Ok(vec![Val::I32(1)])
+        );
+        assert_eq!(store.exns.live_count, 0);
+        assert_eq!(store.exns.total_payload_slots, 0);
+        assert!(store.exns.slots.is_empty());
+
+        // 2. Escaped `catch_all_ref` retains its slot, and subsequent throws still reclaim cleanly.
+        let escaped = store.call(inst, "catch_ref_escape", &[]).unwrap();
+        let Val::ExnRef(Some(exn)) = escaped[0] else {
+            panic!("expected non-null exnref");
+        };
+        assert_eq!(store.exns.live_count, 1);
+        assert_eq!(
+            store.call(inst, "throw_wide_loop", &[Val::I32(1_000)]),
+            Ok(vec![Val::I32(1)])
+        );
+        assert_eq!(store.exns.live_count, 1);
+        assert!(store.exception_tag(exn).is_some());
+
+        // 3. Wide-payload throw charges strictly more fuel than empty-payload throw.
+        let mut s_wide = Store::new(InstanceConfig {
+            fuel_budget: 100_000,
+            ..InstanceConfig::default()
+        });
+        let i_wide = s_wide
+            .instantiate(Arc::clone(&compiled), &Imports::new())
+            .unwrap();
+        s_wide
+            .call(i_wide, "throw_wide_loop", &[Val::I32(50)])
+            .unwrap();
+        let used_wide = 100_000 - s_wide.fuel_remaining();
+
+        let mut s_empty = Store::new(InstanceConfig {
+            fuel_budget: 100_000,
+            ..InstanceConfig::default()
+        });
+        let i_empty = s_empty
+            .instantiate(Arc::clone(&compiled), &Imports::new())
+            .unwrap();
+        s_empty
+            .call(i_empty, "throw_empty_loop", &[Val::I32(50)])
+            .unwrap();
+        let used_empty = 100_000 - s_empty.fuel_remaining();
+        assert!(
+            used_wide > used_empty + 300,
+            "expected wide throw fuel ({used_wide}) >> empty throw fuel ({used_empty})"
+        );
+
+        // 4. Deep unwinding meters every unwound frame and traps OutOfFuel when budget is tight.
+        let mut s_deep = Store::new(InstanceConfig {
+            fuel_budget: 150,
+            fuel_slice: 32,
+            ..InstanceConfig::default()
+        });
+        let i_deep = s_deep.instantiate(compiled, &Imports::new()).unwrap();
+        // 100 recursive calls take ~101 fuel to reach the bottom, leaving ~49 fuel
+        // — not enough to unwind 100 frames (100+ unwind fuel units).
+        assert_eq!(
+            s_deep.call(i_deep, "deep_unwind", &[Val::I32(100)]),
+            Err(LinkError::Trap(Trap::OutOfFuel))
+        );
+        assert_eq!(s_deep.exns.live_count, 0);
     }
 }

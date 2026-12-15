@@ -17,7 +17,7 @@ use crate::binary::{
     DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, ImportDesc, MemType, TableType,
     ValType, decode_module_with_config,
 };
-pub use crate::compile::{CatchKind, CompiledCatchClause, TryTableEntry};
+pub use crate::compile::{CatchKind, CompiledCatchClause, TrySpan, TryTableEntry};
 use crate::compile::{CompileConfig, CompileError, compile_to_pic};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
@@ -37,8 +37,10 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 7); // format version
+    h = fnv_mix(h, 8); // format version
     h = fnv_mix(h, size_of::<ValSlot>() as u64);
+    h = fnv_mix(h, size_of::<TryTableEntry>() as u64);
+    h = fnv_mix(h, size_of::<TrySpan>() as u64);
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
@@ -236,6 +238,7 @@ pub struct StaticModuleData {
     pub tags: &'static [u32],
     pub globals: &'static [StaticGlobal],
     pub try_tables: &'static [TryTableEntry],
+    pub try_spans: &'static [TrySpan],
     pub catch_clauses: &'static [CompiledCatchClause],
     pub active_elems: &'static [StaticActiveElem],
     pub passive_elems: &'static [Option<&'static [RawVal]>],
@@ -632,8 +635,24 @@ pub fn emit_builtin_from_bytes_with_config(
     for entry in &pic.try_tables {
         writeln!(
             src,
-            "    ::sho::aot::TryTableEntry {{ start_pc: {}, end_pc: {}, frame_bytes: {}, clause_start: {}, clause_len: {} }},",
-            entry.start_pc, entry.end_pc, entry.frame_bytes, entry.clause_start, entry.clause_len
+            "    ::sho::aot::TryTableEntry {{ start_pc: {}, end_pc: {}, frame_bytes: {}, clause_start: {}, clause_len: {}, parent: {} }},",
+            entry.start_pc,
+            entry.end_pc,
+            entry.frame_bytes,
+            entry.clause_start,
+            entry.clause_len,
+            entry.parent
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static TRY_SPANS: &[::sho::aot::TrySpan] = &[").unwrap();
+    for span in &pic.try_spans {
+        writeln!(
+            src,
+            "    ::sho::aot::TrySpan {{ start_pc: {}, end_pc: {}, entry_idx: {} }},",
+            span.start_pc, span.end_pc, span.entry_idx
         )
         .unwrap();
     }
@@ -765,6 +784,7 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "    tags: TAGS,").unwrap();
     writeln!(src, "    globals: GLOBALS,").unwrap();
     writeln!(src, "    try_tables: TRY_TABLES,").unwrap();
+    writeln!(src, "    try_spans: TRY_SPANS,").unwrap();
     writeln!(src, "    catch_clauses: CATCH_CLAUSES,").unwrap();
     writeln!(src, "    active_elems: ACTIVE_ELEMS,").unwrap();
     writeln!(src, "    passive_elems: PASSIVE_ELEMS,").unwrap();
@@ -972,6 +992,7 @@ mod tests {
             tags: &[],
             globals: &[],
             try_tables: &[],
+            try_spans: &[],
             catch_clauses: &[],
             active_elems: &[],
             passive_elems: &[],
@@ -1010,6 +1031,7 @@ mod tests {
             tags: &[],
             globals: &[],
             try_tables: &[],
+            try_spans: &[],
             catch_clauses: &[],
             active_elems: &[],
             passive_elems: &[],
