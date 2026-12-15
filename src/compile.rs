@@ -12,7 +12,7 @@ use crate::binary::{
     BlockType, DecodeConfig, FuncType, Instr, MemArg, ValType, decode_module_with_config,
 };
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
-use crate::runtime::{self, MemoryView, NULL_REF, VmCtx};
+use crate::runtime::{MemoryView, NULL_REF, RuntimeHelpers, VmCtx};
 use crate::trap::TrapCode;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
 use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
@@ -166,77 +166,21 @@ impl CompiledModule {
         validated: ValidatedModule,
         config: CompileConfig,
     ) -> Result<Arc<Self>, CompileError> {
-        let mut canon_map: HashMap<&FuncType, u32> = HashMap::new();
-        let mut type_canon_ids = Vec::with_capacity(validated.module().types.len());
-        for ft in &validated.module().types {
-            let next_id = canon_map.len() as u32;
-            let id = *canon_map.entry(ft).or_insert(next_id);
-            type_canon_ids.push(id);
-        }
-        let func_canon_types: Vec<u32> = validated
-            .func_types()
+        let pic = compile_to_pic(&validated, config)?;
+        let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
+        let func_ptrs: Box<[*const u8]> = pic
+            .func_offsets
             .iter()
-            .map(|&ti| type_canon_ids[ti as usize])
+            .map(|&off| arena.ptr_at(off))
             .collect();
-
-        let total_funcs = validated.func_types().len();
-        let init_cap = total_funcs
-            .saturating_mul(128)
-            .saturating_add(256)
-            .min(config.max_code_bytes.max(256));
-        let mut asm = Asm::with_capacity(init_cap);
-        let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
-
-        // 1. Emit host-import dispatch stubs (`0..num_imported_funcs`).
-        for (import_idx, &label) in func_labels
-            .iter()
-            .enumerate()
-            .take(validated.num_imported_funcs())
-        {
-            emit_import_stub(&mut asm, label, import_idx as u32);
-            check_compile_budget(&asm, config)?;
-        }
-
-        // 2. Emit every local function (`num_imported_funcs..total_funcs`).
-        for (local_i, body) in validated.module().codes.iter().enumerate() {
-            let func_idx = validated.num_imported_funcs() + local_i;
-            let sig = validated.func_type(func_idx as u32);
-            let layout = validated.func_layouts()[local_i];
-            let mut fc = FuncCompiler {
-                asm: &mut asm,
-                validated: &validated,
-                type_canon_ids: &type_canon_ids,
-                func_labels: &func_labels,
-                sig,
-                declared_locals: &body.locals,
-                layout,
-                stack_height: 0,
-                ctrls: Vec::new(),
-                config,
-            };
-            fc.compile_function(func_labels[func_idx], &body.body)?;
-        }
-
-        check_compile_budget(&asm, config)?;
-        let mut func_offsets = Vec::with_capacity(func_labels.len());
-        for &l in &func_labels {
-            let off = asm
-                .label_offset(l)
-                .ok_or(CompileError::Assemble(AsmError::UnboundLabel))?;
-            func_offsets.push(CodeOffset(off));
-        }
-        let code = asm.try_finish().map_err(CompileError::Assemble)?;
-        let arena = CodeArena::publish(code).map_err(CompileError::Memory)?;
-        let func_ptrs: Box<[*const u8]> =
-            func_offsets.iter().map(|&off| arena.ptr_at(off)).collect();
 
         Ok(Arc::new(Self {
             validated,
             arena,
-            func_offsets,
+            func_offsets: pic.func_offsets,
             func_ptrs,
-            type_canon_ids,
-            func_canon_types,
+            type_canon_ids: pic.type_canon_ids,
+            func_canon_types: pic.func_canon_types,
         }))
     }
 
@@ -248,6 +192,89 @@ impl CompiledModule {
     }
 }
 
+/// Position-independent x86-64-v3 compilation artifact shared by both runtime
+/// JIT ([`CompiledModule::compile_with_config`]) and build-time AOT (`sho::aot`).
+pub(crate) struct PicCompilation {
+    pub code: Vec<u8>,
+    pub func_offsets: Vec<CodeOffset>,
+    pub type_canon_ids: Vec<u32>,
+    pub func_canon_types: Vec<u32>,
+}
+
+/// Compiles `validated` into 100% position-independent x86-64-v3 machine code
+/// containing zero process-specific absolute addresses.
+pub(crate) fn compile_to_pic(
+    validated: &ValidatedModule,
+    config: CompileConfig,
+) -> Result<PicCompilation, CompileError> {
+    let mut canon_map: HashMap<&FuncType, u32> = HashMap::new();
+    let mut type_canon_ids = Vec::with_capacity(validated.module().types.len());
+    for ft in &validated.module().types {
+        let next_id = canon_map.len() as u32;
+        let id = *canon_map.entry(ft).or_insert(next_id);
+        type_canon_ids.push(id);
+    }
+    let func_canon_types: Vec<u32> = validated
+        .func_types()
+        .iter()
+        .map(|&ti| type_canon_ids[ti as usize])
+        .collect();
+
+    let total_funcs = validated.func_types().len();
+    let init_cap = total_funcs
+        .saturating_mul(128)
+        .saturating_add(256)
+        .min(config.max_code_bytes.max(256));
+    let mut asm = Asm::with_capacity(init_cap);
+    let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
+
+    // 1. Emit host-import dispatch stubs (`0..num_imported_funcs`).
+    for (import_idx, &label) in func_labels
+        .iter()
+        .enumerate()
+        .take(validated.num_imported_funcs())
+    {
+        emit_import_stub(&mut asm, label, import_idx as u32);
+        check_compile_budget(&asm, config)?;
+    }
+
+    // 2. Emit every local function (`num_imported_funcs..total_funcs`).
+    for (local_i, body) in validated.module().codes.iter().enumerate() {
+        let func_idx = validated.num_imported_funcs() + local_i;
+        let sig = validated.func_type(func_idx as u32);
+        let layout = validated.func_layouts()[local_i];
+        let mut fc = FuncCompiler {
+            asm: &mut asm,
+            validated,
+            type_canon_ids: &type_canon_ids,
+            func_labels: &func_labels,
+            sig,
+            declared_locals: &body.locals,
+            layout,
+            stack_height: 0,
+            ctrls: Vec::new(),
+            config,
+        };
+        fc.compile_function(func_labels[func_idx], &body.body)?;
+    }
+
+    check_compile_budget(&asm, config)?;
+    let mut func_offsets = Vec::with_capacity(func_labels.len());
+    for &l in &func_labels {
+        let off = asm
+            .label_offset(l)
+            .ok_or(CompileError::Assemble(AsmError::UnboundLabel))?;
+        func_offsets.push(CodeOffset(off));
+    }
+    let code = asm.try_finish().map_err(CompileError::Assemble)?.to_vec();
+    Ok(PicCompilation {
+        code,
+        func_offsets,
+        type_canon_ids,
+        func_canon_types,
+    })
+}
+
 fn check_compile_budget(asm: &Asm, config: CompileConfig) -> Result<(), CompileError> {
     if asm.pos() > config.max_code_bytes {
         return Err(CompileError::LimitExceeded("emitted code size"));
@@ -256,6 +283,15 @@ fn check_compile_budget(asm: &Asm, config: CompileConfig) -> Result<(), CompileE
         return Err(CompileError::LimitExceeded("branch fixups"));
     }
     Ok(())
+}
+
+/// Emits a 100% position-independent indirect call to a runtime helper stored
+/// in `VmCtx.helpers` at byte offset `helper_offset`.
+#[inline]
+fn emit_call_helper(asm: &mut Asm, helper_offset: usize) {
+    asm.load64(Reg::Rax, VMCTX, offset_of!(VmCtx, helpers) as i32);
+    asm.load64(Reg::Rax, Reg::Rax, helper_offset as i32);
+    asm.call_r(Reg::Rax);
 }
 
 fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32) {
@@ -277,8 +313,7 @@ fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32) {
     // Call `rt_call_host(vmctx, import_idx) -> primary_ret_in_rax`.
     asm.mov_rr64(Reg::Rdi, VMCTX);
     asm.mov_ri32(Reg::Rsi, import_idx);
-    asm.mov_ri64(Reg::Rax, runtime::rt_call_host as *const () as usize as u64);
-    asm.call_r(Reg::Rax);
+    emit_call_helper(asm, offset_of!(RuntimeHelpers, call_host));
 
     asm.load64(FUEL, VMCTX, offset_of!(VmCtx, fuel_remaining) as i32);
 
@@ -381,9 +416,7 @@ impl<'a> FuncCompiler<'a> {
         self.emit_sync_fuel_to_ctx();
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, code as u32);
-        self.asm
-            .mov_ri64(Reg::Rax, runtime::rt_trap as *const () as usize as u64);
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, trap));
     }
 
     fn emit_fuel_check(&mut self) {
@@ -394,11 +427,7 @@ impl<'a> FuncCompiler<'a> {
         self.asm.sub_ri64(FUEL, 1);
         self.asm.jcc(Cc::Ge, ok);
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
-        self.asm.mov_ri64(
-            Reg::Rax,
-            runtime::rt_fuel_check as *const () as usize as u64,
-        );
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, fuel_check));
         self.asm.mov_rr64(FUEL, Reg::Rax);
         self.asm.bind(ok);
     }
@@ -781,9 +810,7 @@ impl<'a> FuncCompiler<'a> {
                 self.pop_slot32(Reg::Rdx);
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
-                self.asm
-                    .mov_ri64(Reg::Rax, runtime::rt_table_get as *const () as usize as u64);
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_get));
                 self.push_slot(Reg::Rax);
             }
             Instr::TableSet(table_idx) => {
@@ -792,18 +819,12 @@ impl<'a> FuncCompiler<'a> {
                 self.pop_slot32(Reg::Rdx); // idx
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
-                self.asm
-                    .mov_ri64(Reg::Rax, runtime::rt_table_set as *const () as usize as u64);
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_set));
             }
             Instr::TableSize(table_idx) => {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_table_size as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_size));
                 self.push_slot(Reg::Rax);
             }
             Instr::TableGrow(table_idx) => {
@@ -812,11 +833,7 @@ impl<'a> FuncCompiler<'a> {
                 self.pop_slot64(Reg::Rdx); // init_val
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_table_grow as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_grow));
                 self.emit_reload_fuel_from_ctx();
                 self.push_slot(Reg::Rax);
             }
@@ -827,11 +844,7 @@ impl<'a> FuncCompiler<'a> {
                 self.pop_slot32(Reg::Rdx); // dst
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, table_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_table_fill as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_fill));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::TableCopy { dst, src } => {
@@ -842,11 +855,7 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, dst);
                 self.asm.mov_ri32(Reg::Rdx, src);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_table_copy as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_copy));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::TableInit {
@@ -860,19 +869,13 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, elem_idx);
                 self.asm.mov_ri32(Reg::Rdx, table_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_table_init as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, table_init));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::ElemDrop(elem_idx) => {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, elem_idx);
-                self.asm
-                    .mov_ri64(Reg::Rax, runtime::rt_elem_drop as *const () as usize as u64);
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, elem_drop));
             }
 
             // Memory loads (guard-page SFI: zero bounds-check branch!)
@@ -952,22 +955,14 @@ impl<'a> FuncCompiler<'a> {
             Instr::MemorySize(mem_idx) => {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, mem_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_memory_size as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, memory_size));
                 self.push_slot(Reg::Rax);
             }
             Instr::MemoryGrow(mem_idx) => {
                 self.pop_slot32(Reg::Rdx);
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, mem_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_memory_grow as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, memory_grow));
                 self.push_slot(Reg::Rax);
             }
             Instr::MemoryCopy { dst, src } => {
@@ -978,11 +973,7 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, dst);
                 self.asm.mov_ri32(Reg::Rdx, src);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_memory_copy as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, memory_copy));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::MemoryFill(mem_idx) => {
@@ -992,11 +983,7 @@ impl<'a> FuncCompiler<'a> {
                 self.pop_slot32(Reg::Rdx); // dst_off
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, mem_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_memory_fill as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, memory_fill));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::MemoryInit { data_idx, mem_idx } => {
@@ -1007,19 +994,13 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, data_idx);
                 self.asm.mov_ri32(Reg::Rdx, mem_idx);
-                self.asm.mov_ri64(
-                    Reg::Rax,
-                    runtime::rt_memory_init as *const () as usize as u64,
-                );
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, memory_init));
                 self.emit_reload_fuel_from_ctx();
             }
             Instr::DataDrop(data_idx) => {
                 self.asm.mov_rr64(Reg::Rdi, VMCTX);
                 self.asm.mov_ri32(Reg::Rsi, data_idx);
-                self.asm
-                    .mov_ri64(Reg::Rax, runtime::rt_data_drop as *const () as usize as u64);
-                self.asm.call_r(Reg::Rax);
+                emit_call_helper(self.asm, offset_of!(RuntimeHelpers, data_drop));
             }
 
             // Constants
@@ -1188,8 +1169,8 @@ impl<'a> FuncCompiler<'a> {
             Instr::F32Sub => self.emit_f32_binop(|a| a.subss(Xmm::Xmm0, Xmm::Xmm1)),
             Instr::F32Mul => self.emit_f32_binop(|a| a.mulss(Xmm::Xmm0, Xmm::Xmm1)),
             Instr::F32Div => self.emit_f32_binop(|a| a.divss(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F32Min => self.emit_helper_bin32(runtime::rt_f32_min as *const () as usize),
-            Instr::F32Max => self.emit_helper_bin32(runtime::rt_f32_max as *const () as usize),
+            Instr::F32Min => self.emit_helper_bin32(offset_of!(RuntimeHelpers, f32_min)),
+            Instr::F32Max => self.emit_helper_bin32(offset_of!(RuntimeHelpers, f32_max)),
             Instr::F32Copysign => {
                 self.pop_slot32(Reg::Rcx); // rhs (sign)
                 self.pop_slot32(Reg::Rax); // lhs (mag)
@@ -1231,8 +1212,8 @@ impl<'a> FuncCompiler<'a> {
             Instr::F64Sub => self.emit_f64_binop(|a| a.subsd(Xmm::Xmm0, Xmm::Xmm1)),
             Instr::F64Mul => self.emit_f64_binop(|a| a.mulsd(Xmm::Xmm0, Xmm::Xmm1)),
             Instr::F64Div => self.emit_f64_binop(|a| a.divsd(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F64Min => self.emit_helper_bin64(runtime::rt_f64_min as *const () as usize),
-            Instr::F64Max => self.emit_helper_bin64(runtime::rt_f64_max as *const () as usize),
+            Instr::F64Min => self.emit_helper_bin64(offset_of!(RuntimeHelpers, f64_min)),
+            Instr::F64Max => self.emit_helper_bin64(offset_of!(RuntimeHelpers, f64_max)),
             Instr::F64Copysign => {
                 self.pop_slot64(Reg::Rcx); // rhs
                 self.pop_slot64(Reg::Rax); // lhs
@@ -1259,28 +1240,28 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::I32TruncF32S => {
-                self.emit_helper_ctx_u32(runtime::rt_i32_trunc_f32_s as *const () as usize);
+                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i32_trunc_f32_s));
             }
             Instr::I32TruncF32U => {
-                self.emit_helper_ctx_u32(runtime::rt_i32_trunc_f32_u as *const () as usize);
+                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i32_trunc_f32_u));
             }
             Instr::I32TruncF64S => {
-                self.emit_helper_ctx_u64(runtime::rt_i32_trunc_f64_s as *const () as usize);
+                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i32_trunc_f64_s));
             }
             Instr::I32TruncF64U => {
-                self.emit_helper_ctx_u64(runtime::rt_i32_trunc_f64_u as *const () as usize);
+                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i32_trunc_f64_u));
             }
             Instr::I64TruncF32S => {
-                self.emit_helper_ctx_u32(runtime::rt_i64_trunc_f32_s as *const () as usize);
+                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i64_trunc_f32_s));
             }
             Instr::I64TruncF32U => {
-                self.emit_helper_ctx_u32(runtime::rt_i64_trunc_f32_u as *const () as usize);
+                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i64_trunc_f32_u));
             }
             Instr::I64TruncF64S => {
-                self.emit_helper_ctx_u64(runtime::rt_i64_trunc_f64_s as *const () as usize);
+                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i64_trunc_f64_s));
             }
             Instr::I64TruncF64U => {
-                self.emit_helper_ctx_u64(runtime::rt_i64_trunc_f64_u as *const () as usize);
+                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i64_trunc_f64_u));
             }
             Instr::F32ConvertI32S => {
                 self.pop_slot32(Reg::Rax);
@@ -1301,7 +1282,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::F32ConvertI64U => {
-                self.emit_helper_un64(runtime::rt_f32_convert_i64_u as *const () as usize);
+                self.emit_helper_un64(offset_of!(RuntimeHelpers, f32_convert_i64_u));
             }
             Instr::F32DemoteF64 => {
                 self.pop_slot64(Reg::Rax);
@@ -1329,7 +1310,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot(Reg::Rax);
             }
             Instr::F64ConvertI64U => {
-                self.emit_helper_un64(runtime::rt_f64_convert_i64_u as *const () as usize);
+                self.emit_helper_un64(offset_of!(RuntimeHelpers, f64_convert_i64_u));
             }
             Instr::F64PromoteF32 => {
                 self.pop_slot32(Reg::Rax);
@@ -1374,28 +1355,28 @@ impl<'a> FuncCompiler<'a> {
 
             // Saturating float-to-int truncations
             Instr::I32TruncSatF32S => {
-                self.emit_helper_un32(runtime::rt_i32_trunc_sat_f32_s as *const () as usize);
+                self.emit_helper_un32(offset_of!(RuntimeHelpers, i32_trunc_sat_f32_s));
             }
             Instr::I32TruncSatF32U => {
-                self.emit_helper_un32(runtime::rt_i32_trunc_sat_f32_u as *const () as usize);
+                self.emit_helper_un32(offset_of!(RuntimeHelpers, i32_trunc_sat_f32_u));
             }
             Instr::I32TruncSatF64S => {
-                self.emit_helper_un64(runtime::rt_i32_trunc_sat_f64_s as *const () as usize);
+                self.emit_helper_un64(offset_of!(RuntimeHelpers, i32_trunc_sat_f64_s));
             }
             Instr::I32TruncSatF64U => {
-                self.emit_helper_un64(runtime::rt_i32_trunc_sat_f64_u as *const () as usize);
+                self.emit_helper_un64(offset_of!(RuntimeHelpers, i32_trunc_sat_f64_u));
             }
             Instr::I64TruncSatF32S => {
-                self.emit_helper_un32(runtime::rt_i64_trunc_sat_f32_s as *const () as usize);
+                self.emit_helper_un32(offset_of!(RuntimeHelpers, i64_trunc_sat_f32_s));
             }
             Instr::I64TruncSatF32U => {
-                self.emit_helper_un32(runtime::rt_i64_trunc_sat_f32_u as *const () as usize);
+                self.emit_helper_un32(offset_of!(RuntimeHelpers, i64_trunc_sat_f32_u));
             }
             Instr::I64TruncSatF64S => {
-                self.emit_helper_un64(runtime::rt_i64_trunc_sat_f64_s as *const () as usize);
+                self.emit_helper_un64(offset_of!(RuntimeHelpers, i64_trunc_sat_f64_s));
             }
             Instr::I64TruncSatF64U => {
-                self.emit_helper_un64(runtime::rt_i64_trunc_sat_f64_u as *const () as usize);
+                self.emit_helper_un64(offset_of!(RuntimeHelpers, i64_trunc_sat_f64_u));
             }
 
             Instr::Block(_) | Instr::Loop(_) | Instr::If(_) | Instr::Else | Instr::End => {
@@ -1519,11 +1500,7 @@ impl<'a> FuncCompiler<'a> {
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
         self.asm.mov_ri32(Reg::Rcx, canon);
-        self.asm.mov_ri64(
-            Reg::Rax,
-            runtime::rt_resolve_indirect as *const () as usize as u64,
-        );
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, resolve_indirect));
         self.asm.mov_rr64(Reg::R11, Reg::Rax);
 
         self.load_call_args(num_params);
@@ -1550,11 +1527,7 @@ impl<'a> FuncCompiler<'a> {
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, table_idx);
         self.asm.mov_ri32(Reg::Rcx, canon);
-        self.asm.mov_ri64(
-            Reg::Rax,
-            runtime::rt_resolve_indirect as *const () as usize as u64,
-        );
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, resolve_indirect));
         self.asm.mov_rr64(Reg::R11, Reg::Rax);
 
         self.load_call_args(num_params);
@@ -1780,51 +1753,45 @@ impl<'a> FuncCompiler<'a> {
         self.push_slot(Reg::Rax);
     }
 
-    fn emit_helper_un32(&mut self, addr: usize) {
+    fn emit_helper_un32(&mut self, helper_offset: usize) {
         self.pop_slot32(Reg::Rdi);
-        self.asm.mov_ri64(Reg::Rax, addr as u64);
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, helper_offset);
         self.push_slot(Reg::Rax);
     }
 
-    fn emit_helper_un64(&mut self, addr: usize) {
+    fn emit_helper_un64(&mut self, helper_offset: usize) {
         self.pop_slot64(Reg::Rdi);
-        self.asm.mov_ri64(Reg::Rax, addr as u64);
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, helper_offset);
         self.push_slot(Reg::Rax);
     }
 
-    fn emit_helper_bin32(&mut self, addr: usize) {
+    fn emit_helper_bin32(&mut self, helper_offset: usize) {
         self.pop_slot32(Reg::Rsi);
         self.pop_slot32(Reg::Rdi);
-        self.asm.mov_ri64(Reg::Rax, addr as u64);
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, helper_offset);
         self.push_slot(Reg::Rax);
     }
 
-    fn emit_helper_bin64(&mut self, addr: usize) {
+    fn emit_helper_bin64(&mut self, helper_offset: usize) {
         self.pop_slot64(Reg::Rsi);
         self.pop_slot64(Reg::Rdi);
-        self.asm.mov_ri64(Reg::Rax, addr as u64);
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, helper_offset);
         self.push_slot(Reg::Rax);
     }
 
-    fn emit_helper_ctx_u32(&mut self, addr: usize) {
+    fn emit_helper_ctx_u32(&mut self, helper_offset: usize) {
         self.emit_sync_fuel_to_ctx();
         self.pop_slot32(Reg::Rsi);
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
-        self.asm.mov_ri64(Reg::Rax, addr as u64);
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, helper_offset);
         self.push_slot(Reg::Rax);
     }
 
-    fn emit_helper_ctx_u64(&mut self, addr: usize) {
+    fn emit_helper_ctx_u64(&mut self, helper_offset: usize) {
         self.emit_sync_fuel_to_ctx();
         self.pop_slot64(Reg::Rsi);
         self.asm.mov_rr64(Reg::Rdi, VMCTX);
-        self.asm.mov_ri64(Reg::Rax, addr as u64);
-        self.asm.call_r(Reg::Rax);
+        emit_call_helper(self.asm, helper_offset);
         self.push_slot(Reg::Rax);
     }
 }
@@ -2522,5 +2489,57 @@ mod tests {
             res,
             Err(CompileError::LimitExceeded("emitted code size"))
         ));
+    }
+
+    #[test]
+    fn emitted_machine_code_is_pic_and_deterministic() {
+        let mut m = Module::default();
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        });
+        m.imports.push(Import {
+            module: "env".to_owned(),
+            name: "cb".to_owned(),
+            desc: ImportDesc::Func(0),
+        });
+        m.memories.push(MemType {
+            limits: Limits { min: 1, max: None },
+        });
+        m.functions.push(0);
+        m.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::Call(0),
+                Instr::MemorySize(0),
+                Instr::I32Add,
+                Instr::End,
+            ],
+        });
+        let vm = validate_module(m).unwrap();
+        let a = compile_to_pic(&vm, CompileConfig::default()).unwrap();
+        let b = compile_to_pic(&vm, CompileConfig::default()).unwrap();
+        assert_eq!(a.code, b.code);
+        assert_eq!(a.func_offsets, b.func_offsets);
+
+        // Verify none of the live process helper addresses appear verbatim in PIC bytes.
+        for addr in [
+            crate::runtime::rt_trap as *const () as usize as u64,
+            crate::runtime::rt_fuel_check as *const () as usize as u64,
+            crate::runtime::rt_call_host as *const () as usize as u64,
+            crate::runtime::rt_memory_size as *const () as usize as u64,
+        ] {
+            let needle = addr.to_le_bytes();
+            assert!(
+                !a.code.windows(8).any(|w| w == needle),
+                "found non-PIC absolute helper address {addr:#x} in emitted code"
+            );
+        }
     }
 }
