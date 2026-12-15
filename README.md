@@ -17,8 +17,9 @@ and kernel primitives directly:
   zero-cold-start compiled-in ELF modules (`sho::aot`).
 - 8 GiB `PROT_NONE` guard-page slabs for zero-branch 32-bit linear memory
   bounds checking, bounded `PROT_NONE` slabs with branchless Spectre v1
-  `cmov` clamping for Memory64/Table64, W^X (`PROT_READ | PROT_EXEC`) code
-  memory, and thread-local `SIGSEGV` trap recovery.
+  `cmov` index clamping for Memory64, 64-bit Table64 bounds enforcement, W^X
+  (`PROT_READ | PROT_EXEC`) code memory, and thread-local `SIGSEGV` trap
+  recovery.
 - Shared-nothing `Store` cross-module linking (memories, tables, globals,
   functions, tags, and table initializer expressions) and zero-cost
   PC-indexed WebAssembly exception handling (`try_table`, `throw`,

@@ -1021,7 +1021,7 @@ struct FuncEntity {
 }
 
 struct TagEntity {
-    params: Vec<ValType>,
+    params: Arc<[ValType]>,
 }
 
 struct ExnEntity {
@@ -1292,7 +1292,9 @@ impl Store {
     /// Allocates a standalone WebAssembly exception tag in this store.
     pub fn new_tag(&mut self, params: Vec<ValType>) -> TagHandle {
         let addr = self.tags.len() as u32;
-        self.tags.push(TagEntity { params });
+        self.tags.push(TagEntity {
+            params: Arc::from(params.into_boxed_slice()),
+        });
         TagHandle {
             store_id: self.id,
             id: addr,
@@ -1541,9 +1543,10 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 };
-                                let expected_params =
-                                    &module.types[expected_tag.type_idx as usize].params;
-                                if &t.params != expected_params {
+                                let expected_params = module.types[expected_tag.type_idx as usize]
+                                    .params
+                                    .as_slice();
+                                if t.params.as_ref() != expected_params {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1840,8 +1843,19 @@ impl Store {
                     global_ids.push(addr);
                 }
 
+                let mut shared_tag_params: HashMap<u32, Arc<[ValType]>> = HashMap::new();
                 for tt in &module.tags {
-                    let params = module.types[tt.type_idx as usize].params.clone();
+                    let params = shared_tag_params
+                        .entry(tt.type_idx)
+                        .or_insert_with(|| {
+                            Arc::from(
+                                module.types[tt.type_idx as usize]
+                                    .params
+                                    .clone()
+                                    .into_boxed_slice(),
+                            )
+                        })
+                        .clone();
                     let addr = self.tags.len() as u32;
                     self.tags.push(TagEntity { params });
                     tag_ids.push(addr);
@@ -1970,8 +1984,12 @@ impl Store {
                     global_ids.push(addr);
                 }
 
+                let mut shared_tag_params: HashMap<u32, Arc<[ValType]>> = HashMap::new();
                 for &ty_idx in s.tags {
-                    let params = s.types[ty_idx as usize].params.to_vec();
+                    let params = shared_tag_params
+                        .entry(ty_idx)
+                        .or_insert_with(|| Arc::from(s.types[ty_idx as usize].params))
+                        .clone();
                     let addr = self.tags.len() as u32;
                     self.tags.push(TagEntity { params });
                     tag_ids.push(addr);
@@ -2110,8 +2128,10 @@ impl Store {
         }
         state.start_executed = true;
         if let Some(start_idx) = state.compiled.start() {
-            let func_addr = state.func_addrs[start_idx as usize];
-            self.exec_func_addr_unchecked(func_addr, &[], &mut [])?;
+            // Execute via `inst`'s compiled function pointer so an imported host
+            // `start` function runs through `inst`'s stub with `inst`'s `VmCtx`
+            // (preserving access to `inst`'s linear memories).
+            self.exec_instance_func_idx_unchecked(inst, start_idx, &[], &mut [])?;
         }
         Ok(())
     }
@@ -2242,11 +2262,23 @@ impl Store {
         export_name: &str,
         args: &[Val],
     ) -> Result<Vec<Val>, LinkError> {
-        let func = match self.export(inst, export_name) {
-            Some(ExternVal::Func(f)) => f,
-            _ => return Err(LinkError::ExportNotFound(export_name.to_owned())),
+        if inst.store_id != self.id {
+            return Err(LinkError::ExportNotFound(export_name.to_owned()));
+        }
+        let Some(state) = self.instances.get(inst.id as usize) else {
+            return Err(LinkError::ExportNotFound(export_name.to_owned()));
         };
-        self.call_func(func, args)
+        let Some((ExportKind::Func, func_idx)) = state.compiled.export(export_name) else {
+            return Err(LinkError::ExportNotFound(export_name.to_owned()));
+        };
+        let func_addr = state.func_addrs[func_idx as usize];
+        let num_results = self.validate_func_call_args(func_addr, args)?;
+        let mut results = vec![Val::I32(0); num_results];
+        // Execute via `inst`'s compiled function table so a re-exported host
+        // import runs with `inst`'s `VmCtx` and sees `inst`'s linear memories.
+        self.exec_instance_func_idx_unchecked(inst, func_idx, args, &mut results)
+            .map_err(LinkError::Trap)?;
+        Ok(results)
     }
 
     /// Invokes a function handle in this store, allocating a result `Vec`.
@@ -6547,5 +6579,70 @@ mod tests {
             }
         }
         assert_eq!(allocated, MAX_STORE_EXN_SLOTS / 1024);
+    }
+
+    #[test]
+    fn imported_host_start_and_reexported_call_access_guest_memory_and_share_tag_params() {
+        let mut m = Module::default();
+        m.types.extend([
+            FuncType {
+                params: vec![],
+                results: vec![],
+            },
+            FuncType {
+                params: vec![ValType::I64; 16],
+                results: vec![],
+            },
+        ]);
+        m.imports.push(Import {
+            module: "env".into(),
+            name: "init_mem".into(),
+            desc: ImportDesc::Func(0),
+        });
+        m.memories.push(MemType {
+            limits: Limits::new(1, Some(1)),
+        });
+        // Two tags sharing type 1 must share a single `Arc<[ValType]>` allocation.
+        m.tags.push(crate::binary::TagType { type_idx: 1 });
+        m.tags.push(crate::binary::TagType { type_idx: 1 });
+        m.exports.extend([
+            Export {
+                name: "mem".into(),
+                kind: ExportKind::Memory,
+                index: 0,
+            },
+            Export {
+                name: "init_mem".into(),
+                kind: ExportKind::Func,
+                index: 0,
+            },
+        ]);
+        m.start = Some(0);
+
+        let mut store = Store::new(InstanceConfig::default());
+        let mut imports = Imports::new();
+        imports.add_func("env", "init_mem", vec![], vec![], |caller, _, _| {
+            let cur = caller
+                .memory(0)
+                .ok_or_else(|| HostError::from("missing mem0"))?[0];
+            caller
+                .write_bytes(0, &[cur.wrapping_add(1), 0xAB])
+                .map_err(HostError::from)
+        });
+
+        // `start` executes the imported host function with guest memory 0 visible.
+        let inst = store.instantiate(compile(m), &imports).unwrap();
+        let mem_h = match store.export(inst, "mem").unwrap() {
+            ExternVal::Memory(h) => h,
+            _ => unreachable!(),
+        };
+        assert_eq!(&store.memory(mem_h).unwrap()[..2], &[1, 0xAB]);
+
+        // Re-exported host import invoked via `Store::call` also sees guest memory 0.
+        store.call(inst, "init_mem", &[]).unwrap();
+        assert_eq!(&store.memory(mem_h).unwrap()[..2], &[2, 0xAB]);
+
+        // Both tags share the exact same underlying `Arc<[ValType]>` buffer.
+        assert!(Arc::ptr_eq(&store.tags[0].params, &store.tags[1].params));
     }
 }

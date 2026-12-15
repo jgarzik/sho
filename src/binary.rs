@@ -50,6 +50,9 @@ pub const DEFAULT_MAX_MEMORIES: usize = 16;
 /// Default cap on tables per module.
 pub const DEFAULT_MAX_TABLES: usize = 16;
 
+/// Default cap on exception tags per module (imported + defined).
+pub const DEFAULT_MAX_TAGS: usize = 10_000;
+
 /// Default cap on structured control nesting depth.
 pub const DEFAULT_MAX_NESTING: usize = 1_024;
 
@@ -65,6 +68,7 @@ pub struct DecodeConfig {
     pub max_br_table_targets: usize,
     pub max_memories: usize,
     pub max_tables: usize,
+    pub max_tags: usize,
     pub max_nesting: usize,
 }
 
@@ -80,6 +84,7 @@ impl Default for DecodeConfig {
             max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
             max_memories: DEFAULT_MAX_MEMORIES,
             max_tables: DEFAULT_MAX_TABLES,
+            max_tags: DEFAULT_MAX_TAGS,
             max_nesting: DEFAULT_MAX_NESTING,
         }
     }
@@ -1010,6 +1015,7 @@ impl<'a> Reader<'a> {
                 max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
                 max_memories: DEFAULT_MAX_MEMORIES,
                 max_tables: DEFAULT_MAX_TABLES,
+                max_tags: DEFAULT_MAX_TAGS,
                 max_nesting: DEFAULT_MAX_NESTING,
             },
         )
@@ -2153,7 +2159,8 @@ pub fn decode_module_with_config(
                     sr.read_vec_bounded(config.max_memories, "memories", Reader::read_mem_type)?;
             }
             13 => {
-                module.tags = sr.read_vec(Reader::read_tag_type)?;
+                module.tags =
+                    sr.read_vec_bounded(config.max_tags, "tags", Reader::read_tag_type)?;
             }
             6 => module.globals = decode_global_section(&mut sr)?,
             7 => module.exports = decode_export_section(&mut sr)?,
@@ -2189,6 +2196,14 @@ pub fn decode_module_with_config(
         .count();
     if imported_tables + module.tables.len() > config.max_tables {
         return Err(DecodeError::LimitExceeded("tables"));
+    }
+    let imported_tags = module
+        .imports
+        .iter()
+        .filter(|i| matches!(i.desc, ImportDesc::Tag(_)))
+        .count();
+    if imported_tags + module.tags.len() > config.max_tags {
+        return Err(DecodeError::LimitExceeded("tags"));
     }
 
     if module.functions.len() != module.codes.len() {
@@ -2875,6 +2890,21 @@ mod tests {
             Err(DecodeError::UnsupportedFeature(
                 "WasmGC / typed reference type"
             ))
+        );
+
+        // Tag count limit enforced in tag section and cumulatively with imported tags.
+        let three_tags: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
+            0x0d, 0x07, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 3 tags of type 0
+        ];
+        let tight = DecodeConfig {
+            max_tags: 2,
+            ..DecodeConfig::default()
+        };
+        assert_eq!(
+            decode_module_with_config(three_tags, tight),
+            Err(DecodeError::LimitExceeded("tags"))
         );
     }
 }

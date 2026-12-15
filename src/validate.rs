@@ -399,6 +399,9 @@ pub fn validate_module_with_config(
     if tables.len() > config.max_tables {
         return Err(ValidateError::LimitExceeded("tables"));
     }
+    if tags.len() > config.max_tags {
+        return Err(ValidateError::LimitExceeded("tags"));
+    }
 
     // Collect functions declared in globals, elements, and exports for `ref.func` checks.
     let mut declared_funcs = HashSet::new();
