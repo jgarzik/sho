@@ -5,6 +5,7 @@ compile_error!("sho targets x86-64-v3 Linux hosts only");
 
 pub mod binary;
 pub mod validate;
+pub mod x64;
 
 /// Returns the crate version string.
 pub fn version() -> &'static str {
