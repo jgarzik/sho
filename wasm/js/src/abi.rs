@@ -2,7 +2,7 @@
 //! dynamically compiled JS-to-WASM modules, plus the `eval_ipc` guest entrypoint.
 
 use crate::compiler::eval_script_source;
-use crate::gc::{GenResumeKind, JsEnv, ObjectKind, PropertyAttrs, PropertySlot};
+use crate::gc::{GenResumeKind, JsEnv, ObjectKind, PropertyAttrs};
 use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
     SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
@@ -590,13 +590,10 @@ pub extern "C" fn js_rt_define_accessor(
         let (mut getter, mut setter) = (JsValue::UNDEFINED, JsValue::UNDEFINED);
         let shape = rt.heap.get_object(obj_ref).shape;
         if let Some(prop) = rt.shapes.lookup(shape, sym)
-            && let PropertySlot::Accessor {
-                getter: g,
-                setter: s,
-            } = rt.heap.get_object(obj_ref).slots[prop.slot as usize]
+            && let Some(acc_ref) =
+                rt.heap.get_object(obj_ref).slots[prop.slot as usize].as_accessor_ref()
         {
-            getter = g;
-            setter = s;
+            (getter, setter) = rt.heap.get_accessor(acc_ref);
         }
         if is_getter != 0 {
             getter = fn_val;

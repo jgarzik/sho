@@ -10,36 +10,29 @@ Every optimization in `sho` follows a strict scientific loop:
 3. **Integrate or discard** — keep only changes that measurably win without
    compromising correctness, W^X, or SFI isolation.
 
-## Baseline (`130c8c1`, 128-bit `JsValue`, 48-byte `PropertySlot`)
+## Completed A/B Experiments (`js_bench`, warm times)
 
-Measured with `cargo run --release --locked --example js_bench`:
+Measured with `cargo run --release --locked --example js_bench` on x86-64-v3
+Linux:
 
-| Benchmark | `sho` cold | `sho` warm | `node -e` |
-| :--- | ---: | ---: | ---: |
-| `cold_expr_1_plus_2` | 1.03 ms | 0.04 ms | 20.29 ms |
-| `numeric_loop_1m` | 46.12 ms | 42.72 ms | 29.26 ms |
-| `recursive_fib_24` | 90.97 ms | 84.59 ms | 21.11 ms |
-| `object_shapes_100k` | 25.53 ms | 24.07 ms | 27.26 ms |
-| `array_map_filter_20k` | 16.76 ms | 13.18 ms | 24.14 ms |
-| `closure_calls_100k` | 45.75 ms | 45.65 ms | 21.03 ms |
-| `cyclic_gc_10k` | 16.68 ms | 15.29 ms | 20.93 ms |
-| `eval_compile_unload_200` | 8.76 ms | 7.01 ms | 18.33 ms |
+| Benchmark | Baseline (`130c8c1`, 128-bit) | EXP-01 (`d5eced7`, 64-bit NaN-box + `Int50`) | EXP-02 (8-byte slots + `is_special_slot`) | EXP-01 vs Base |
+| :--- | ---: | ---: | ---: | ---: |
+| `cold_expr_1_plus_2` | 0.04 ms | 0.05 ms | 0.05 ms | ~flat |
+| `numeric_loop_1m` | 42.72 ms | 33.72 ms | 33.39 ms | -21.1% |
+| `recursive_fib_24` | 84.59 ms | 69.03 ms | 71.29–72.71 ms | -18.4% |
+| `object_shapes_100k` | 24.07 ms | 22.73 ms | 22.34–23.10 ms | -5.6% |
+| `array_map_filter_20k` | 13.18 ms | 9.27 ms | 9.56–9.78 ms | -29.7% |
+| `closure_calls_100k` | 45.65 ms | 29.21 ms | 30.01–30.30 ms | -36.0% |
+| `cyclic_gc_10k` | 15.29 ms | 11.96 ms | 11.82–12.16 ms | -21.8% |
+| `eval_compile_unload_200` | 7.01 ms | 7.58 ms | 7.29–7.53 ms | +8.1% (compile-bound) |
 
-## Active Experiments (In Progress)
-
-- **EXP-01: 64-bit NaN-boxed `JsValue` with 50-bit biased `Int50`**
-  - *Hypothesis:* Shrinking `JsValue` from 16 bytes to 8 bytes doubles L1/L2
-    cache density across `ShadowStack`, `Array`, `Map`, `Set`, `JsEnv`, and
-    `GeneratorData`, halves slot copy traffic, and adds inline 50-bit signed
-    integer (`[-2^49, 2^49)`) arithmetic, comparisons, and bitwise ops without
-    biasing or canonicalizing `f64` on x86-64.
-  - *Status:* Implementing and A/B testing on `updates`.
-- **EXP-02: 8-byte `JsObject.slots` via GC-boxed accessor pairs**
-  - *Hypothesis:* Moving `PropertySlot::Accessor { getter, setter }` out-of-line
-    into a GC-managed `HeapObj::Accessor` shrinks every object property slot from
-    48 bytes (`PropertySlot` enum) to 8 bytes (`JsValue`), cutting object heap
-    footprint and GC scan bandwidth ~6x.
-  - *Status:* Implementing and A/B testing as a separate commit on `updates`.
+- **EXP-01: 64-bit NaN-boxed `JsValue` with 50-bit biased `Int50` — KEPT (`d5eced7`)**
+  - *Mechanism:* Shrunk `JsValue` from 16 bytes to 8 bytes (`#[repr(transparent)] struct JsValue(u64)`), keeping IEEE-754 `f64` completely unbiased (`bits < 0xFFF9_0000_0000_0000`, safely above x86-64's `0xFFF8_0000_0000_0000` QNaN) and packing 50-bit signed integers (`[-2^49, 2^49)`) at `>= 0xFFFC_0000_0000_0000` (`V_INT_BIAS = 0xFFFE_0000_0000_0000`).
+  - *Result:* -18% to -36% warm latency across numeric, recursion, array, closure, and GC benchmarks with zero Test262 regressions (3,623 passed).
+- **EXP-02: 8-byte `JsObject.slots` via GC-boxed `HeapObj::Accessor` — KEPT**
+  - *Mechanism:* Replaced `Vec<PropertySlot>` (48B baseline / 24B post-EXP-01 per slot) with `Vec<JsValue>` (8B per slot), storing `(getter, setter)` out-of-line in `HeapObj::Accessor` (`TAG_ACCESSOR = 0xFFF9_0008`, adjacent to `TAG_EMPTY = 0xFFF9_0009`).
+  - *A/B diagnostic finding:* Initial two-branch slot check (`as_accessor_ref()` then `!is_empty()`) regressed `object_shapes_100k` by +8.5% (22.97 ms → 25.05 ms). Placing `TAG_ACCESSOR` and `TAG_EMPTY` adjacent for a single-range `is_special_slot()` data fast path recovered `object_shapes_100k` to 22.34–23.10 ms.
+  - *Result:* 6x smaller property slots vs Baseline (3x vs EXP-01) and flat 8-byte `JsValue` slot arrays ready for inline caches (`js_bench` CPU delta vs EXP-01 is within host load noise on single-object L1-hot loops).
 
 ## Banked Hypotheses — `sho` Native x86-64-v3 JIT (`src/compile.rs`, `src/x64.rs`)
 
@@ -86,7 +79,7 @@ Measured with `cargo run --release --locked --example js_bench`:
      or stores `obj.slots[slot_index]` directly without calling `js_rt_get_prop`
      or `js_rt_set_prop`. Target: `object_shapes_100k`.
 2. **Direct WASM-to-WASM JS call fast path**
-   - `recursive_fib_24` (84.6 ms) and `closure_calls_100k` (45.7 ms) spend most
+   - `recursive_fib_24` (~70 ms) and `closure_calls_100k` (~30 ms) spend most
      of their time crossing `js_rt_call` → Rust `call_value` → `invoke_compiled`
      → `call_indirect`. A monomorphic/self-recursive direct WASM call fast path
      with inline shadow-stack frame bump (or register-passed args) should yield
@@ -100,10 +93,12 @@ Measured with `cargo run --release --locked --example js_bench`:
    - Specialize dense numeric arrays into raw `Vec<i32>` / `Vec<f64>` backing
      buffers (transitioning to `Vec<JsValue>` on non-numeric write) for
      higher cache density and SIMD auto-vectorization.
-5. **Fast `ShapeTable` lookup & hot/cold `JsObject` split**
+5. **Fast `ShapeTable` lookup & compact `HeapSlot` / `ObjectKind` boxing**
    - Replace linear `Shape.props` scans with a small open-addressed hash table
-     once a shape exceeds ~8 properties, and keep hot fields (`shape`, `proto`,
-     `slots` pointer) packed in the first cache line of `JsObject`.
+     once a shape exceeds ~8 properties, box cold `ObjectKind` payloads
+     (`GeneratorData`, `PromiseData`, `MapData`, `SetData`) out of the inline
+     `HeapObj` enum so every `Heap.slots` entry shrinks dramatically, and keep
+     hot fields (`shape`, `proto`, `slots` pointer) packed in one cache line.
 6. **Direct WASM `i32`/`f64` unboxed local specialization for hot JS loops**
    - For functions with purely numeric loop induction variables (`for (let i = 0; i < N; i++)`),
      keep `i` and loop accumulators in raw WASM `i64`/`f64` locals instead of

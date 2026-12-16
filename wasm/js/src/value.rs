@@ -82,15 +82,18 @@ pub const TAG_UNDEFINED: u32 = 0xFFF9_0000;
 pub const TAG_NULL: u32 = 0xFFF9_0001;
 pub const TAG_BOOL: u32 = 0xFFF9_0002;
 pub const TAG_SYMBOL: u32 = 0xFFF9_0003;
-/// Uninitialized lexical binding sentinel (Temporal Dead Zone).
-pub const TAG_EMPTY: u32 = 0xFFF9_0004;
 /// Generator internal `i32` state stored on `ShadowStack` (non-GC).
-pub const TAG_INTERNAL_I32: u32 = 0xFFF9_0005;
-/// Contiguous GC-reference tags (`TAG_STRING..=TAG_ENV`) for single-range checks.
-pub const TAG_STRING: u32 = 0xFFF9_0006;
-pub const TAG_OBJECT: u32 = 0xFFF9_0007;
+pub const TAG_INTERNAL_I32: u32 = 0xFFF9_0004;
+/// Contiguous GC-reference tags (`TAG_STRING..=TAG_ACCESSOR`) for single-range checks.
+pub const TAG_STRING: u32 = 0xFFF9_0005;
+pub const TAG_OBJECT: u32 = 0xFFF9_0006;
 /// Internal GC-rooted closure environment reference stored on `ShadowStack`.
-pub const TAG_ENV: u32 = 0xFFF9_0008;
+pub const TAG_ENV: u32 = 0xFFF9_0007;
+/// Internal GC-rooted `(getter, setter)` accessor pair stored inside `JsObject.slots`.
+/// Adjacent to `TAG_EMPTY` so `JsValue::is_special_slot` is a single range check.
+pub const TAG_ACCESSOR: u32 = 0xFFF9_0008;
+/// Uninitialized lexical binding / deleted-property / array-hole sentinel (non-GC).
+pub const TAG_EMPTY: u32 = 0xFFF9_0009;
 
 /// Lower bound of 50-bit biased signed integer immediates (`[-2^49, 2^49)`).
 pub const V_INT_LO: u64 = 0xFFFC_0000_0000_0000;
@@ -212,6 +215,11 @@ impl JsValue {
     }
 
     #[inline]
+    pub const fn from_accessor(r: GcRef) -> Self {
+        Self(((TAG_ACCESSOR as u64) << 32) | (r.0 as u64))
+    }
+
+    #[inline]
     pub const fn is_undefined(self) -> bool {
         self.0 == V_UNDEFINED
     }
@@ -266,6 +274,14 @@ impl JsValue {
         self.0 == V_EMPTY
     }
 
+    /// Returns `true` if `self` is a special object-property slot (`TAG_ACCESSOR`
+    /// or `TAG_EMPTY`), allowing hot data-property reads/writes to bypass both
+    /// cold cases in a single unsigned range comparison.
+    #[inline]
+    pub const fn is_special_slot(self) -> bool {
+        self.hi_tag().wrapping_sub(TAG_ACCESSOR) <= 1
+    }
+
     #[inline]
     pub const fn as_bool(self) -> Option<bool> {
         if self.hi_tag() == TAG_BOOL {
@@ -297,7 +313,7 @@ impl JsValue {
 
     #[inline]
     pub const fn as_gc_ref(self) -> Option<GcRef> {
-        if self.hi_tag().wrapping_sub(TAG_STRING) <= (TAG_ENV - TAG_STRING) {
+        if self.hi_tag().wrapping_sub(TAG_STRING) <= (TAG_ACCESSOR - TAG_STRING) {
             Some(GcRef(self.lo_u32()))
         } else {
             None
@@ -325,6 +341,15 @@ impl JsValue {
     #[inline]
     pub const fn as_env_ref(self) -> Option<GcRef> {
         if self.hi_tag() == TAG_ENV {
+            Some(GcRef(self.lo_u32()))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn as_accessor_ref(self) -> Option<GcRef> {
+        if self.hi_tag() == TAG_ACCESSOR {
             Some(GcRef(self.lo_u32()))
         } else {
             None
@@ -596,6 +621,14 @@ mod tests {
         assert!(JsValue::from_string(GcRef(7)).as_gc_ref() == Some(GcRef(7)));
         assert!(JsValue::from_object(GcRef(8)).as_gc_ref() == Some(GcRef(8)));
         assert!(JsValue::from_env(GcRef(9)).as_gc_ref() == Some(GcRef(9)));
+        assert!(JsValue::from_accessor(GcRef(11)).as_gc_ref() == Some(GcRef(11)));
+        assert!(JsValue::from_accessor(GcRef(11)).as_accessor_ref() == Some(GcRef(11)));
+        assert!(JsValue::from_accessor(GcRef(11)).is_special_slot());
+        assert!(JsValue::EMPTY.is_special_slot());
+        assert!(!JsValue::UNDEFINED.is_special_slot());
+        assert!(!JsValue::from_i32(42).is_special_slot());
+        assert!(!JsValue::from_object(GcRef(8)).is_special_slot());
+        assert!(!JsValue::from_env(GcRef(9)).is_special_slot());
         assert!(JsValue::from_symbol(10).as_gc_ref().is_none());
         assert!(JsValue::EMPTY.as_gc_ref().is_none());
 
