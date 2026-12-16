@@ -28,9 +28,14 @@ const MAX_CALL_DEPTH: usize = 128;
 const MAX_MICROTASKS_PER_TURN: usize = 100_000;
 pub const MAX_ITER_ELEMS: usize = 1_000_000;
 
-/// Callback invoked by `eval(...)` and `Function(...)` to compile and execute
-/// JavaScript source dynamically via `sho.ring_enter`.
+/// Callback invoked by indirect `eval(...)` and `Function(...)` to compile and
+/// execute JavaScript source dynamically via `sho.ring_enter`.
 pub type EvalCompilerFn = fn(&mut Runtime, &str, bool) -> JsResult<JsValue>;
+
+/// Callback invoked by direct `eval(...)` with the caller's live lexical `JsEnv`,
+/// strict-mode flag, and `this` binding.
+pub type DirectEvalCompilerFn =
+    fn(&mut Runtime, &str, Option<GcRef>, bool, JsValue) -> JsResult<JsValue>;
 
 /// Per-function metadata emitted alongside a compiled JS-to-WASM script module.
 #[derive(Clone, Debug)]
@@ -45,6 +50,9 @@ pub struct CompiledFuncMeta {
     pub name: String,
 }
 
+/// Per-site tagged template literal pool entry: `(cooked_strings, raw_strings, cached_frozen_obj)`.
+pub type TemplateSiteEntry = (Vec<Option<GcRef>>, Vec<GcRef>, Option<GcRef>);
+
 /// Active dynamically compiled JS-to-WASM script registered in this realm.
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
@@ -54,6 +62,10 @@ pub struct CompiledScript {
     pub const_strings: Vec<GcRef>,
     /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
     pub const_bigints: Vec<GcRef>,
+    /// Per-script GC-rooted tagged template literal sites (cached frozen objects).
+    pub template_sites: Vec<TemplateSiteEntry>,
+    /// Optional `JsEnv` variable-name metadata tables for functions containing direct `eval`.
+    pub env_metas: Vec<Vec<(SymId, bool)>>,
 }
 
 /// Preferred-type hint for ECMA-262 `ToPrimitive(input, preferredType)`.
@@ -136,6 +148,7 @@ pub struct Intrinsics {
     pub regexp_ctor: GcRef,
     pub regexp_string_iterator_proto: GcRef,
     pub array_proto_values: GcRef,
+    pub eval_fn: GcRef,
 }
 
 impl Intrinsics {
@@ -183,6 +196,7 @@ impl Intrinsics {
             self.regexp_ctor,
             self.regexp_string_iterator_proto,
             self.array_proto_values,
+            self.eval_fn,
         ];
         out.extend_from_slice(&self.typed_array_protos);
         out.extend_from_slice(&self.typed_array_ctors);
@@ -213,12 +227,16 @@ pub struct Runtime {
     pub global_lex: Vec<(SymId, JsValue, bool)>,
     /// FIFO ECMAScript Promise microtask job queue.
     pub microtasks: VecDeque<Microtask>,
-    /// Hook for dynamic `eval()` / `Function()` compilation.
+    /// Hook for indirect `eval()` / `Function()` compilation.
     pub eval_compiler: Option<EvalCompilerFn>,
+    /// Hook for direct `eval()` compilation with caller lexical scope.
+    pub direct_eval_compiler: Option<DirectEvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
     pub scripts: Vec<Option<CompiledScript>>,
     /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
     pub active_scripts: Vec<u32>,
+    /// Stack of active `new.target` values for non-arrow calls/constructions (GC-rooted).
+    pub new_target_stack: Vec<JsValue>,
     /// True strictly while dispatching a class `super(...)` constructor invocation.
     pub in_super_call: bool,
 }
@@ -343,6 +361,7 @@ impl Runtime {
             regexp_ctor: object_proto,
             regexp_string_iterator_proto,
             array_proto_values: object_proto,
+            eval_fn: object_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
@@ -366,8 +385,10 @@ impl Runtime {
             global_lex: Vec::new(),
             microtasks: VecDeque::new(),
             eval_compiler: None,
+            direct_eval_compiler: None,
             scripts: Vec::new(),
             active_scripts: Vec::new(),
+            new_target_stack: Vec::new(),
             in_super_call: false,
         };
         builtins::install_realm_builtins(&mut rt);
@@ -422,6 +443,20 @@ impl Runtime {
         for script in self.scripts.iter().flatten() {
             roots.extend_from_slice(&script.const_strings);
             roots.extend_from_slice(&script.const_bigints);
+            for (cooked, raw, cached) in &script.template_sites {
+                for r in cooked.iter().flatten() {
+                    roots.push(*r);
+                }
+                roots.extend_from_slice(raw);
+                if let Some(c) = cached {
+                    roots.push(*c);
+                }
+            }
+        }
+        for &nt in &self.new_target_stack {
+            if let Some(r) = nt.as_gc_ref() {
+                roots.push(r);
+            }
         }
         for job in &self.microtasks {
             match job {
@@ -533,6 +568,8 @@ impl Runtime {
         self.heap.alloc_env(JsEnv {
             parent,
             slots: vec![JsValue::EMPTY; count],
+            names: Vec::new(),
+            is_var_env: false,
         })
     }
 
@@ -3316,6 +3353,7 @@ impl Runtime {
                 script_id,
                 table_slot,
                 env,
+                is_arrow,
                 is_strict,
                 is_generator,
                 is_async,
@@ -3326,7 +3364,11 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                if is_async && !is_generator {
+                let pushed_nt = !is_arrow && !self.in_super_call;
+                if pushed_nt {
+                    self.new_target_stack.push(JsValue::UNDEFINED);
+                }
+                let call_res = if is_async && !is_generator {
                     self.start_async_function(script_id, table_slot, env, effective_this, args)
                 } else if is_async && is_generator {
                     let env_rooted = env
@@ -3460,7 +3502,11 @@ impl Runtime {
                         args.len() as u32,
                         env,
                     )
+                };
+                if pushed_nt {
+                    self.new_target_stack.pop();
                 }
+                call_res
             }
             JsFunction::PromiseResolve {
                 promise,
@@ -3806,7 +3852,9 @@ impl Runtime {
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
+        self.new_target_stack.push(callee);
         let ret = self.invoke_compiled(script_id, table_slot, instance, args, env);
+        self.new_target_stack.pop();
         self.shadow.pop_to(saved_sp);
         match ret {
             Ok(v) if v.is_object() => Ok(v),

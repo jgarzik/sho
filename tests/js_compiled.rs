@@ -2603,3 +2603,125 @@ fn es_arraybuffer_dataview_and_all_typed_arrays() {
     );
     assert_eq!(out, "[true,true,true,true,true]");
 }
+
+#[test]
+fn es_new_target_tagged_templates_and_direct_eval() {
+    let out = eval_one(
+        r#"
+        // 1. new.target in calls, constructors, derived classes, Reflect.construct, arrows, and SyntaxError
+        function Foo() {
+            this.nt = new.target;
+            this.arrow = () => new.target;
+        }
+        const callNt = (function f() { return new.target; })();
+        const fooInst = new Foo();
+        const escapedArrow = fooInst.arrow;
+        class Base {
+            constructor() {
+                this.seen = new.target;
+                this.fromEval = eval("new.target");
+            }
+        }
+        class Sub extends Base {}
+        const subInst = new Sub();
+        const reflInst = Reflect.construct(Base, [], Sub);
+        let topLevelNtErr = false;
+        try { (0, eval)("new.target"); } catch (e) { topLevelNtErr = e instanceof SyntaxError; }
+        const ntOk =
+            callNt === undefined &&
+            fooInst.nt === Foo &&
+            escapedArrow() === Foo &&
+            subInst.seen === Sub &&
+            subInst.fromEval === Sub &&
+            reflInst.seen === Sub &&
+            topLevelNtErr;
+
+        // 2. Tagged templates: cooked/raw, frozen identity cache, receiver `this`, ES2018 invalid escape, String.raw
+        const seenSites = [];
+        function collect(strings, ...vals) {
+            seenSites.push(strings);
+            return [strings[0], strings.raw[0], vals.join(",")];
+        }
+        const r1 = collect`a\nb${10 + 1}c`;
+        const r2 = (function loop() {
+            const arr = [];
+            for (let i = 0; i < 2; i++) {
+                arr.push((s => s)`cached\t${i}`);
+            }
+            return arr;
+        })();
+        const receiver = {
+            prefix: "R:",
+            tag(s, v) { return this.prefix + s[0] + v + s[1]; }
+        };
+        const methodRes = receiver.tag`x=${42}!`;
+        const badEsc = ((s) => [s[0] === undefined, s.raw[0] === "\\u{xyz}", Object.isFrozen(s), Object.isFrozen(s.raw)])`\u{xyz}`;
+        let untaggedBadEscErr = false;
+        try { (0, eval)("`\\u{xyz}`"); } catch (e) { untaggedBadEscErr = e instanceof SyntaxError; }
+        const rawRes = String.raw`Hi\n${2 + 3}\t!`;
+        const rawObj = String.raw({ raw: ["a", "b", "c"] }, 1, 2);
+        const tagOk =
+            r1[0] === "a\nb" &&
+            r1[1] === "a\\nb" &&
+            r1[2] === "11" &&
+            r2[0] === r2[1] &&
+            Object.isFrozen(seenSites[0]) &&
+            Object.isFrozen(seenSites[0].raw) &&
+            methodRes === "R:x=42!" &&
+            badEsc[0] && badEsc[1] && badEsc[2] && badEsc[3] &&
+            untaggedBadEscErr &&
+            rawRes === "Hi\\n5\\t!" &&
+            rawObj === "a1b2c";
+
+        // 3. Direct eval lexical scoping (sloppy + strict + block var hoisting + shadowing + indirect eval + this)
+        function sloppyScope(a) {
+            let b = 20;
+            const c = 3;
+            {
+                let inner = 7;
+                eval("var hoisted = a + b + c + inner; b = 100;");
+            }
+            return [a, b, hoisted, typeof hoisted];
+        }
+        const sloppyRes = sloppyScope(10);
+        const noGlobalLeak = typeof hoisted === "undefined";
+
+        function strictScope(a) {
+            "use strict";
+            let b = 5;
+            const res = eval("var secret = 99; a + b + secret");
+            return [res, typeof secret];
+        }
+        const strictRes = strictScope(1);
+
+        function evalSelfStrict() {
+            let x = 4;
+            const r = eval("'use strict'; var hidden = 77; x + hidden");
+            return [r, typeof hidden];
+        }
+        const selfStrictRes = evalSelfStrict();
+
+        function shadowedEval() {
+            const eval = (s) => "custom:" + s;
+            return eval("1+1");
+        }
+        globalThis.__indX = "global";
+        function indirectEval() {
+            let __indX = "local";
+            return [(0, eval)("__indX"), eval("__indX")];
+        }
+        const thisObj = { v: 123, run() { return eval("this.v"); } };
+        const evalOk =
+            sloppyRes[0] === 10 && sloppyRes[1] === 100 && sloppyRes[2] === 40 && sloppyRes[3] === "number" &&
+            noGlobalLeak &&
+            strictRes[0] === 105 && strictRes[1] === "undefined" &&
+            selfStrictRes[0] === 81 && selfStrictRes[1] === "undefined" &&
+            shadowedEval() === "custom:1+1" &&
+            indirectEval().join(",") === "global,local" &&
+            thisObj.run() === 123;
+
+        JSON.stringify([ntOk, tagOk, evalOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}

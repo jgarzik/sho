@@ -56,7 +56,15 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, global, "parseFloat", NativeFn::ParseFloat, 1);
     define_method(rt, global, "isNaN", NativeFn::IsNaN, 1);
     define_method(rt, global, "isFinite", NativeFn::IsFinite, 1);
-    define_method(rt, global, "eval", NativeFn::Eval, 1);
+    let eval_fn = rt.alloc_native_fn("eval", NativeFn::Eval, 1, false);
+    rt.intrinsics.eval_fn = eval_fn;
+    define_data(
+        rt,
+        global,
+        "eval",
+        JsValue::from_object(eval_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
 
     // `console`
     let console = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
@@ -296,6 +304,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         NativeFn::StringFromCodePoint,
         1,
     );
+    define_method(rt, str_ctor, "raw", NativeFn::StringRaw, 1);
     for (name, func, arity) in [
         ("charAt", NativeFn::StringProtoCharAt, 1),
         ("charCodeAt", NativeFn::StringProtoCharCodeAt, 1),
@@ -2541,6 +2550,53 @@ pub fn call_native(
                 units.push((to_int32(rt.to_number(a)?) & 0xffff) as u16);
             }
             Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(units)))
+        }
+        NativeFn::StringRaw => {
+            let template = arg(0);
+            if template.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            let saved = rt.shadow.sp();
+            let res = (|| -> JsResult<JsValue> {
+                if rt.shadow.push(template).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let sym_raw = rt.interner.intern("raw");
+                let raw = rt.get_property_sym(template, sym_raw)?;
+                if raw.is_nullish() {
+                    rt.throw_type_error("Cannot convert undefined or null to object");
+                    return Err(JsThrow);
+                }
+                if rt.shadow.push(raw).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let len_v = rt.get_property_sym(raw, SYM_LENGTH)?;
+                let len_f = to_integer_or_infinity(rt.to_number(len_v)?);
+                if len_f <= 0.0 {
+                    return Ok(rt.alloc_string(crate::js_string::JsString::empty()));
+                }
+                let literal_segs = len_f.min(1_000_000.0) as usize;
+                let mut out: Vec<u16> = Vec::new();
+                for next_index in 0..literal_segs {
+                    let seg_v =
+                        rt.get_property_val(raw, JsValue::from_number(next_index as f64))?;
+                    let seg = rt.to_js_string(seg_v)?;
+                    seg.push_units_to(&mut out);
+                    if next_index + 1 == literal_segs {
+                        break;
+                    }
+                    if let Some(&sub_v) = args.get(next_index + 1) {
+                        let sub = rt.to_js_string(sub_v)?;
+                        sub.push_units_to(&mut out);
+                    }
+                }
+                Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(out)))
+            })();
+            rt.shadow.pop_to(saved);
+            res
         }
         NativeFn::StringFromCodePoint => {
             let mut units = Vec::with_capacity(args.len());

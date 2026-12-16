@@ -11,14 +11,14 @@ pub enum TokenKind {
     BigInt(String),
     Str(JsString),
     RegExp(String, String),
-    /// `` `...` `` with no `${...}` interpolation.
-    TemplateNoSub(JsString),
-    /// `` `...${ `` start of an interpolated template literal.
-    TemplateHead(JsString),
-    /// `` }...${ `` middle chunk between `${...}` expressions.
-    TemplateMiddle(JsString),
-    /// `` }...` `` closing chunk after the last `${...}` expression.
-    TemplateTail(JsString),
+    /// `` `...` `` with no `${...}` interpolation (`(cooked, raw)`).
+    TemplateNoSub(Option<JsString>, JsString),
+    /// `` `...${ `` start of an interpolated template literal (`(cooked, raw)`).
+    TemplateHead(Option<JsString>, JsString),
+    /// `` }...${ `` middle chunk between `${...}` expressions (`(cooked, raw)`).
+    TemplateMiddle(Option<JsString>, JsString),
+    /// `` }...` `` closing chunk after the last `${...}` expression (`(cooked, raw)`).
+    TemplateTail(Option<JsString>, JsString),
 
     // Keywords
     Var,
@@ -356,8 +356,8 @@ impl<'a> Lexer<'a> {
             | TokenKind::BigInt(_)
             | TokenKind::Str(_)
             | TokenKind::RegExp(_, _)
-            | TokenKind::TemplateNoSub(_)
-            | TokenKind::TemplateTail(_)
+            | TokenKind::TemplateNoSub(_, _)
+            | TokenKind::TemplateTail(_, _)
             | TokenKind::True
             | TokenKind::False
             | TokenKind::Null
@@ -386,7 +386,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             // Template interpolation opens an expression.
-            TokenKind::TemplateHead(_) | TokenKind::TemplateMiddle(_) => {
+            TokenKind::TemplateHead(..) | TokenKind::TemplateMiddle(..) => {
                 self.allow_regexp = true;
                 self.at_stmt_start = false;
             }
@@ -535,37 +535,80 @@ impl<'a> Lexer<'a> {
 
     fn lex_template_chunk(&mut self, is_start: bool) -> Result<TokenKind, String> {
         self.pos += 1; // skip opening `` ` `` or closing `}`
-        let mut out: Vec<u16> = Vec::new();
+        let mut cooked: Option<Vec<u16>> = Some(Vec::new());
+        let mut raw: Vec<u16> = Vec::new();
         while let Some(ch) = self.bump_char() {
             if ch == '`' {
-                let js = JsString::from_utf16(out);
+                let c = cooked.map(JsString::from_utf16);
+                let r = JsString::from_utf16(raw);
                 return Ok(if is_start {
-                    TokenKind::TemplateNoSub(js)
+                    TokenKind::TemplateNoSub(c, r)
                 } else {
-                    TokenKind::TemplateTail(js)
+                    TokenKind::TemplateTail(c, r)
                 });
             }
             if ch == '$' && self.peek() == Some(b'{') {
                 self.pos += 1; // consume `{`
                 self.brace_depth += 1;
                 self.template_brace_stack.push(self.brace_depth);
-                let js = JsString::from_utf16(out);
+                let c = cooked.map(JsString::from_utf16);
+                let r = JsString::from_utf16(raw);
                 return Ok(if is_start {
-                    TokenKind::TemplateHead(js)
+                    TokenKind::TemplateHead(c, r)
                 } else {
-                    TokenKind::TemplateMiddle(js)
+                    TokenKind::TemplateMiddle(c, r)
                 });
             }
             if ch == '\r' {
-                // Normalize CRLF / CR to LF in template literals per ECMA-262.
+                // Normalize CRLF / CR to LF in BOTH cooked and raw per ECMA-262 12.9.6.1.
                 if self.peek() == Some(b'\n') {
                     self.pos += 1;
                 }
-                out.push(u16::from(b'\n'));
+                if let Some(ref mut cu) = cooked {
+                    cu.push(u16::from(b'\n'));
+                }
+                raw.push(u16::from(b'\n'));
             } else if ch == '\\' {
-                self.lex_escape_into_u16(&mut out)?;
+                raw.push(u16::from(b'\\'));
+                let esc_start = self.pos;
+                if let Some(ref mut cu) = cooked {
+                    if self.lex_escape_into_u16(cu).is_ok() {
+                        push_str_normalized_u16(&mut raw, &self.src[esc_start..self.pos]);
+                    } else {
+                        // ES2018 Template Literal Revision: invalid escape sets cooked = undefined
+                        // for tagged templates while preserving raw text.
+                        self.pos = esc_start;
+                        cooked = None;
+                        if let Some(next_ch) = self.bump_char() {
+                            if next_ch == '\r' {
+                                if self.peek() == Some(b'\n') {
+                                    self.pos += 1;
+                                }
+                                raw.push(u16::from(b'\n'));
+                            } else {
+                                push_char_u16(&mut raw, next_ch);
+                            }
+                        } else {
+                            return Err("SyntaxError: unterminated template literal".to_owned());
+                        }
+                    }
+                } else if let Some(next_ch) = self.bump_char() {
+                    if next_ch == '\r' {
+                        if self.peek() == Some(b'\n') {
+                            self.pos += 1;
+                        }
+                        raw.push(u16::from(b'\n'));
+                    } else {
+                        push_char_u16(&mut raw, next_ch);
+                    }
+                } else {
+                    return Err("SyntaxError: unterminated template literal".to_owned());
+                }
             } else {
-                push_char_u16(&mut out, ch);
+                if let Some(ref mut cu) = cooked {
+                    push_char_u16(cu, ch);
+                }
+                push_char_u16(&mut raw, ch);
             }
         }
         Err("SyntaxError: unterminated template literal".to_owned())
@@ -1111,6 +1154,20 @@ fn is_ident_start_char(ch: char) -> bool {
 fn push_char_u16(out: &mut Vec<u16>, ch: char) {
     let mut buf = [0u16; 2];
     out.extend_from_slice(ch.encode_utf16(&mut buf));
+}
+
+fn push_str_normalized_u16(out: &mut Vec<u16>, s: &str) {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(u16::from(b'\n'));
+        } else {
+            push_char_u16(out, ch);
+        }
+    }
 }
 
 #[inline]

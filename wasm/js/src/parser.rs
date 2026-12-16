@@ -11,8 +11,19 @@ use crate::lexer::{Token, TokenKind, tokenize};
 const MAX_PARSE_DEPTH: usize = 128;
 
 pub fn parse_program(src: &str, force_strict: bool) -> Result<Program, String> {
+    parse_eval_program(src, force_strict, false)
+}
+
+pub fn parse_eval_program(
+    src: &str,
+    force_strict: bool,
+    allow_new_target: bool,
+) -> Result<Program, String> {
     let tokens = tokenize(src)?;
     let mut parser = Parser::new(tokens, force_strict);
+    if allow_new_target {
+        parser.in_function = 1;
+    }
     parser.parse_program()
 }
 
@@ -1216,8 +1227,8 @@ impl Parser {
                         | TokenKind::RBracket
                         | TokenKind::Comma
                         | TokenKind::Colon
-                        | TokenKind::TemplateMiddle(_)
-                        | TokenKind::TemplateTail(_)
+                        | TokenKind::TemplateMiddle(..)
+                        | TokenKind::TemplateTail(..)
                         | TokenKind::Eof
                 )
             {
@@ -1609,10 +1620,24 @@ impl Parser {
 
     fn parse_left_hand_side_expr(&mut self) -> Result<Expr, String> {
         let mut expr = if self.eat(&TokenKind::New) {
-            self.parse_new_expr()?
+            if self.eat(&TokenKind::Dot) {
+                let name = self.parse_prop_name_ident()?;
+                if name != "target" {
+                    return Err(format!(
+                        "SyntaxError: unexpected meta property `new.{name}`"
+                    ));
+                }
+                if self.in_function == 0 {
+                    return Err("SyntaxError: new.target expression is not allowed here".to_owned());
+                }
+                Expr::NewTarget
+            } else {
+                self.parse_new_expr()?
+            }
         } else {
             self.parse_primary_expr()?
         };
+        let mut saw_optional = false;
         loop {
             match self.cur_kind() {
                 TokenKind::Dot => {
@@ -1642,7 +1667,17 @@ impl Parser {
                         optional: false,
                     };
                 }
+                TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _) => {
+                    if saw_optional {
+                        return Err(
+                            "SyntaxError: tagged template cannot be used with optional chain"
+                                .to_owned(),
+                        );
+                    }
+                    expr = self.parse_tagged_template(expr)?;
+                }
                 TokenKind::QuestionDot => {
+                    saw_optional = true;
                     self.bump();
                     if matches!(self.cur_kind(), TokenKind::LParen) {
                         let args = self.parse_call_args()?;
@@ -1659,6 +1694,14 @@ impl Parser {
                             prop: MemberProp::Computed(Box::new(idx)),
                             optional: true,
                         };
+                    } else if matches!(
+                        self.cur_kind(),
+                        TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _)
+                    ) {
+                        return Err(
+                            "SyntaxError: tagged template cannot be used with optional chain"
+                                .to_owned(),
+                        );
                     } else {
                         let name = self.parse_prop_name_ident()?;
                         expr = Expr::Member {
@@ -1674,9 +1717,66 @@ impl Parser {
         Ok(expr)
     }
 
+    fn parse_tagged_template(&mut self, tag: Expr) -> Result<Expr, String> {
+        match self.bump().kind {
+            TokenKind::TemplateNoSub(c, r) => Ok(Expr::TaggedTemplate {
+                tag: Box::new(tag),
+                cooked: vec![c],
+                raw: vec![r],
+                exprs: Vec::new(),
+            }),
+            TokenKind::TemplateHead(c, r) => {
+                let mut cooked = vec![c];
+                let mut raw = vec![r];
+                let mut exprs = Vec::new();
+                loop {
+                    exprs.push(self.parse_expr()?);
+                    match self.bump().kind {
+                        TokenKind::TemplateMiddle(mc, mr) => {
+                            cooked.push(mc);
+                            raw.push(mr);
+                        }
+                        TokenKind::TemplateTail(tc, tr) => {
+                            cooked.push(tc);
+                            raw.push(tr);
+                            break;
+                        }
+                        other => {
+                            return Err(format!(
+                                "SyntaxError: expected template continuation, found {other:?}"
+                            ));
+                        }
+                    }
+                }
+                Ok(Expr::TaggedTemplate {
+                    tag: Box::new(tag),
+                    cooked,
+                    raw,
+                    exprs,
+                })
+            }
+            other => Err(format!(
+                "SyntaxError: expected template literal, found {other:?}"
+            )),
+        }
+    }
+
     fn parse_new_expr(&mut self) -> Result<Expr, String> {
         let mut callee = if self.eat(&TokenKind::New) {
-            self.parse_new_expr()?
+            if self.eat(&TokenKind::Dot) {
+                let name = self.parse_prop_name_ident()?;
+                if name != "target" {
+                    return Err(format!(
+                        "SyntaxError: unexpected meta property `new.{name}`"
+                    ));
+                }
+                if self.in_function == 0 {
+                    return Err("SyntaxError: new.target expression is not allowed here".to_owned());
+                }
+                Expr::NewTarget
+            } else {
+                self.parse_new_expr()?
+            }
         } else {
             self.parse_primary_expr()?
         };
@@ -1700,6 +1800,9 @@ impl Parser {
                         prop: MemberProp::Computed(Box::new(idx)),
                         optional: false,
                     };
+                }
+                TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _) => {
+                    callee = self.parse_tagged_template(callee)?;
                 }
                 _ => break,
             }
@@ -1770,19 +1873,31 @@ impl Parser {
                 crate::regexp_bridge::validate(&pattern, &flags)?;
                 Ok(Expr::RegExp { pattern, flags })
             }
-            TokenKind::TemplateNoSub(s) => {
+            TokenKind::TemplateNoSub(cooked, _) => {
                 self.bump();
+                let s = cooked
+                    .ok_or_else(|| "SyntaxError: invalid escape sequence in template".to_owned())?;
                 Ok(Expr::Str(s))
             }
-            TokenKind::TemplateHead(head) => {
+            TokenKind::TemplateHead(head_c, _) => {
                 self.bump();
+                let head = head_c
+                    .ok_or_else(|| "SyntaxError: invalid escape sequence in template".to_owned())?;
                 let mut quasis = vec![head];
                 let mut exprs = Vec::new();
                 loop {
                     exprs.push(self.parse_expr()?);
                     match self.bump().kind {
-                        TokenKind::TemplateMiddle(mid) => quasis.push(mid),
-                        TokenKind::TemplateTail(tail) => {
+                        TokenKind::TemplateMiddle(mid_c, _) => {
+                            let mid = mid_c.ok_or_else(|| {
+                                "SyntaxError: invalid escape sequence in template".to_owned()
+                            })?;
+                            quasis.push(mid);
+                        }
+                        TokenKind::TemplateTail(tail_c, _) => {
+                            let tail = tail_c.ok_or_else(|| {
+                                "SyntaxError: invalid escape sequence in template".to_owned()
+                            })?;
                             quasis.push(tail);
                             break;
                         }

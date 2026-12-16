@@ -309,6 +309,7 @@ pub enum NativeFn {
     StringCtor,
     StringFromCharCode,
     StringFromCodePoint,
+    StringRaw,
     StringProtoCharAt,
     StringProtoCharCodeAt,
     StringProtoCodePointAt,
@@ -1083,10 +1084,13 @@ impl JsObject {
 }
 
 /// GC-managed closure capture environment holding indexed lexical cells.
+/// `names` is populated only for scopes containing direct `eval(...)`.
 #[derive(Clone, Debug)]
 pub struct JsEnv {
     pub parent: Option<GcRef>,
     pub slots: Vec<JsValue>,
+    pub names: Vec<(SymId, bool)>,
+    pub is_var_env: bool,
 }
 
 /// Tagged heap allocation stored in [`Heap`].

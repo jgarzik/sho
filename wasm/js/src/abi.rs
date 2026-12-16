@@ -79,6 +79,291 @@ pub extern "C" fn js_rt_stack_overflow(rt_ptr: u32) {
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_set_meta(
+    rt_ptr: u32,
+    env_ref: u32,
+    script_id: u32,
+    meta_idx: u32,
+    is_var_env: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        if env_ref == u32::MAX {
+            return;
+        }
+        let names = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .env_metas[meta_idx as usize]
+            .clone();
+        let env = rt.heap.get_env_mut(GcRef(env_ref));
+        env.names = names;
+        env.is_var_env = is_var_env != 0;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_add_var(rt_ptr: u32, env_ref: u32, sym_id: u32) {
+    with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        let mut target_var_env = None;
+        while let Some(er) = cur {
+            let env = rt.heap.get_env(er);
+            if env.is_var_env {
+                target_var_env = Some(er);
+                break;
+            }
+            cur = env.parent;
+        }
+        let Some(target) = target_var_env else {
+            if !rt.has_own_property(rt.global_obj, sym) {
+                rt.define_own_data_property(
+                    rt.global_obj,
+                    sym,
+                    JsValue::UNDEFINED,
+                    PropertyAttrs::new(true, true, true),
+                );
+            }
+            return;
+        };
+        let env = rt.heap.get_env_mut(target);
+        if !env.names.iter().any(|&(s, _)| s == sym) {
+            env.names.push((sym, false));
+            env.slots.push(JsValue::UNDEFINED);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_or_global_typeof(
+    rt_ptr: u32,
+    env_ref: u32,
+    sym_id: u32,
+    dst: u32,
+) -> i32 {
+    let r = with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        while let Some(er) = cur {
+            let env = rt.heap.get_env(er);
+            if let Some(pos) = env.names.iter().position(|&(s, _)| s == sym) {
+                let val = env.slots[pos];
+                if val.is_empty() {
+                    rt.throw_reference_error("Cannot access lexical binding before initialization");
+                    return 1;
+                }
+                let ty = rt.typeof_str(val).to_owned();
+                let s = rt.alloc_string(ty);
+                rt.shadow.set(dst as usize, s);
+                return 0;
+            }
+            cur = env.parent;
+        }
+        -1
+    });
+    if r < 0 {
+        js_rt_global_typeof(rt_ptr, sym_id, dst)
+    } else {
+        r
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_or_global_get(rt_ptr: u32, env_ref: u32, sym_id: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        while let Some(er) = cur {
+            let env = rt.heap.get_env(er);
+            if let Some(pos) = env.names.iter().position(|&(s, _)| s == sym) {
+                let val = env.slots[pos];
+                if val.is_empty() {
+                    rt.throw_reference_error("Cannot access lexical binding before initialization");
+                    return 1;
+                }
+                rt.shadow.set(dst as usize, val);
+                return 0;
+            }
+            cur = env.parent;
+        }
+        match rt.get_global_binding(sym) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_or_global_set(
+    rt_ptr: u32,
+    env_ref: u32,
+    sym_id: u32,
+    src: u32,
+    strict: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let val = rt.shadow.get(src as usize);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        while let Some(er) = cur {
+            let found = {
+                let env = rt.heap.get_env(er);
+                env.names
+                    .iter()
+                    .position(|&(s, _)| s == sym)
+                    .map(|pos| (pos, env.names[pos].1, env.slots[pos].is_empty()))
+            };
+            if let Some((pos, is_const, is_tdz)) = found {
+                if is_tdz {
+                    rt.throw_reference_error("Cannot access lexical binding before initialization");
+                    return 1;
+                }
+                if is_const {
+                    rt.throw_type_error("Assignment to constant variable");
+                    return 1;
+                }
+                rt.heap.get_env_mut(er).slots[pos] = val;
+                return 0;
+            }
+            cur = rt.heap.get_env(er).parent;
+        }
+        match rt.set_global_binding(sym, val, strict != 0) {
+            Ok(()) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_new_target(rt_ptr: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let nt = rt
+            .new_target_stack
+            .last()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED);
+        rt.shadow.set(dst as usize, nt);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_template_obj(rt_ptr: u32, script_id: u32, site_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        if let Some(cached) = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .template_sites[site_idx as usize]
+            .2
+        {
+            rt.shadow.set(dst as usize, JsValue::from_object(cached));
+            return;
+        }
+        let (cooked_refs, raw_refs) = {
+            let site = &rt.scripts[script_id as usize]
+                .as_ref()
+                .expect("script registered")
+                .template_sites[site_idx as usize];
+            (site.0.clone(), site.1.clone())
+        };
+        let cooked_elems: Vec<JsValue> = cooked_refs
+            .into_iter()
+            .map(|o| o.map_or(JsValue::UNDEFINED, JsValue::from_string))
+            .collect();
+        let raw_elems: Vec<JsValue> = raw_refs.into_iter().map(JsValue::from_string).collect();
+        let saved = rt.shadow.sp();
+        let raw_arr = rt.alloc_array(raw_elems);
+        let raw_ref = raw_arr.as_object_ref().unwrap();
+        let _ = rt.shadow.push(raw_arr);
+        rt.heap.get_object_mut(raw_ref).extensible = false;
+        let cooked_arr = rt.alloc_array(cooked_elems);
+        let cooked_ref = cooked_arr.as_object_ref().unwrap();
+        let sym_raw = rt.interner.intern("raw");
+        rt.define_own_data_property(cooked_ref, sym_raw, raw_arr, PropertyAttrs::CONST_HIDDEN);
+        rt.heap.get_object_mut(cooked_ref).extensible = false;
+        rt.shadow.pop_to(saved);
+        if let Some(script) = rt.scripts[script_id as usize].as_mut() {
+            script.template_sites[site_idx as usize].2 = Some(cooked_ref);
+        }
+        rt.shadow.set(dst as usize, cooked_arr);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_direct_eval(
+    rt_ptr: u32,
+    callee_slot: u32,
+    this_slot: u32,
+    args_arr_slot: u32,
+    env_ref: u32,
+    caller_strict: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let this_val = rt.shadow.get(this_slot as usize);
+        let args_arr = rt.shadow.get(args_arr_slot as usize);
+        let args: Vec<JsValue> = if let Some(r) = args_arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            elems.clone()
+        } else {
+            Vec::new()
+        };
+        // If `eval` was shadowed or replaced, invoke it as an ordinary function call!
+        if callee.to_bits() != JsValue::from_object(rt.intrinsics.eval_fn).to_bits() {
+            return match rt.call_value(callee, JsValue::UNDEFINED, &args) {
+                Ok(v) => {
+                    rt.shadow.set(dst as usize, v);
+                    0
+                }
+                Err(JsThrow) => 1,
+            };
+        }
+        let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        let Some(s_ref) = arg0.as_string_ref() else {
+            rt.shadow.set(dst as usize, arg0);
+            return 0;
+        };
+        let src = rt.heap.get_string(s_ref).to_rust_string_lossy();
+        let cur_env = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        let Some(compiler) = rt.direct_eval_compiler else {
+            rt.throw_type_error("direct eval compiler not initialized");
+            return 1;
+        };
+        match compiler(rt, &src, cur_env, caller_strict != 0, this_val) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_new(rt_ptr: u32, parent_env: u32, n_slots: u32, root_slot: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
         let parent = if parent_env == u32::MAX {
@@ -1772,9 +2057,20 @@ pub extern "C" fn js_rt_restore_exception(rt_ptr: u32, src: u32) {
 // Guest IPC Entrypoint (`eval_ipc`)
 // ---------------------------------------------------------------------------
 
-/// Realm eval hook registered on `Runtime::eval_compiler` for `eval(...)` and `Function(...)`.
+/// Realm eval hook registered on `Runtime::eval_compiler` for indirect `eval(...)` and `Function(...)`.
 pub fn runtime_eval_hook(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
     eval_script_source(rt, src, force_strict)
+}
+
+/// Realm direct-eval hook registered on `Runtime::direct_eval_compiler` for lexical-scope `eval(...)`.
+pub fn runtime_direct_eval_hook(
+    rt: &mut Runtime,
+    src: &str,
+    cur_env: Option<GcRef>,
+    caller_strict: bool,
+    this_val: JsValue,
+) -> JsResult<JsValue> {
+    crate::compiler::eval_direct_source(rt, src, cur_env, caller_strict, this_val)
 }
 
 /// Guest WASM entrypoint invoked by `sho` domains (`sho-cli` and integration tests).
@@ -1787,6 +2083,7 @@ pub fn runtime_eval_hook(rt: &mut Runtime, src: &str, force_strict: bool) -> JsR
 pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
     let mut rt = Box::new(Runtime::new());
     rt.eval_compiler = Some(runtime_eval_hook);
+    rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
     let mut buf = vec![0u8; 4096];
 
     loop {

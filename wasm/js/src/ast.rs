@@ -280,11 +280,18 @@ pub enum Expr {
         flags: String,
     },
     This,
+    NewTarget,
     Ident(String),
     Array(Vec<ArrayElem>),
     Object(Vec<ObjProp>),
     Template {
         quasis: Vec<JsString>,
+        exprs: Vec<Expr>,
+    },
+    TaggedTemplate {
+        tag: Box<Expr>,
+        cooked: Vec<Option<JsString>>,
+        raw: Vec<JsString>,
         exprs: Vec<Expr>,
     },
     Function(FuncNode),
