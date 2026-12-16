@@ -1414,3 +1414,78 @@ fn es_nan_boxing_int50_overflow_neg_zero_and_bitwise_edge_cases() {
         r#"[562949953421312,-562949953421313,562949953421311,562949953421312,-562949953421312,-562949953421313,562949953421312,10000000000000000,true,true,true,705032704,4294967295,-4,-2147483648,-1]"#
     );
 }
+
+#[test]
+fn es_map_set_hash_index_churn_same_value_zero_and_gc_rebuild() {
+    let out = eval_one(
+        r#"
+        const m = new Map();
+        const s = new Set();
+
+        // SameValueZero edge cases: -0.0 === +0.0, NaN === NaN, equal distinct strings,
+        // distinct object references, Symbols, and large f64 vs Int50 numbers.
+        m.set(-0, 'zero');
+        const negZeroOk = m.get(0) === 'zero' && m.has(+0) && m.size === 1;
+        m.set(NaN, 'nan1');
+        m.set(0 / 0, 'nan2');
+        const nanOk = m.get(NaN) === 'nan2' && m.has(NaN);
+        const s1 = 'foo' + 'bar';
+        const s2 = 'fo' + 'obar';
+        m.set(s1, 99);
+        const strOk = m.get(s2) === 99;
+        const o1 = {};
+        const o2 = {};
+        m.set(o1, 'a');
+        m.set(o2, 'b');
+        const objOk = m.get(o1) === 'a' && m.get(o2) === 'b' && m.size === 5;
+        const sym = Symbol('k');
+        m.set(sym, 7);
+        const symOk = m.get(sym) === 7;
+
+        // Heavy insert/delete churn forcing multiple rehashes & GC compaction + lazy rebuild.
+        m.clear();
+        let acc = 0;
+        for (let i = 0; i < 4000; i++) {
+            const k = i & 127;
+            m.set(k, i);
+            s.add(k);
+            if ((i & 1) === 0) {
+                acc += m.get(k);
+                m.delete(k);
+                s.delete(k);
+            }
+            if ((i & 63) === 0) {
+                // Allocate garbage to trigger GC compaction of Map/Set tombstones.
+                let g = { a: i, b: 'k' + i };
+                if (g.a < 0) acc -= 1;
+            }
+        }
+        // Verify insertion order & lookup after GC compaction.
+        const order = [];
+        for (const [k] of m) order.push(k);
+        const sOrder = [];
+        for (const v of s) sOrder.push(v);
+
+        JSON.stringify([
+            negZeroOk,
+            nanOk,
+            strOk,
+            objOk,
+            symOk,
+            m.size,
+            s.size,
+            m.get(1),
+            m.has(0),
+            s.has(1),
+            s.has(0),
+            order.length === m.size,
+            sOrder.length === s.size,
+            acc
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,true,true,true,true,64,64,3969,false,true,false,true,true,3998000]"#
+    );
+}

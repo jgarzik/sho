@@ -572,22 +572,37 @@ pub struct PromiseData {
     pub reject_reactions: Vec<PromiseReaction>,
 }
 
+/// Empty bucket sentinel in [`MapData::buckets`] / [`SetData::buckets`].
+pub const COLLECTION_BUCKET_EMPTY: u32 = u32::MAX;
+/// Deleted-key tombstone sentinel in [`MapData::buckets`] / [`SetData::buckets`].
+pub const COLLECTION_BUCKET_TOMBSTONE: u32 = u32::MAX - 1;
+
 /// Insertion-ordered, tombstone-preserving storage for ES6 `Map` so live
 /// iterators and `forEach` observe concurrent `delete`/`clear`/`set` mutations
-/// per ECMA-262 23.1.5.2.1 without skipping entries.
+/// per ECMA-262 23.1.5.2.1 without skipping entries, paired with an
+/// open-addressed hash index (`buckets`) for O(1) lookup, insert, and delete.
 #[derive(Clone, Debug, Default)]
 pub struct MapData {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub live_len: usize,
+    /// Open-addressed power-of-2 hash table storing indices into `entries`.
+    pub buckets: Vec<u32>,
+    /// Number of occupied slots in `buckets` (live entries plus tombstones).
+    pub bucket_used: usize,
     /// Active `Map.prototype.forEach` frames pinning indices against GC compaction.
     pub iter_depth: u32,
 }
 
-/// Insertion-ordered, tombstone-preserving storage for ES6 `Set`.
+/// Insertion-ordered, tombstone-preserving storage for ES6 `Set` with an
+/// open-addressed hash index (`buckets`) for O(1) lookup, insert, and delete.
 #[derive(Clone, Debug, Default)]
 pub struct SetData {
     pub entries: Vec<Option<JsValue>>,
     pub live_len: usize,
+    /// Open-addressed power-of-2 hash table storing indices into `entries`.
+    pub buckets: Vec<u32>,
+    /// Number of occupied slots in `buckets` (live entries plus tombstones).
+    pub bucket_used: usize,
     /// Active `Set.prototype.forEach` frames pinning indices against GC compaction.
     pub iter_depth: u32,
 }
@@ -1196,6 +1211,8 @@ impl Heap {
                                     && pinned_collections.binary_search(&(idx as u32)).is_err() =>
                             {
                                 m.entries.retain(Option::is_some);
+                                m.buckets.clear();
+                                m.bucket_used = 0;
                             }
                             ObjectKind::Set(set)
                                 if set.iter_depth == 0
@@ -1203,6 +1220,8 @@ impl Heap {
                                     && pinned_collections.binary_search(&(idx as u32)).is_err() =>
                             {
                                 set.entries.retain(Option::is_some);
+                                set.buckets.clear();
+                                set.bucket_used = 0;
                             }
                             _ => {}
                         }

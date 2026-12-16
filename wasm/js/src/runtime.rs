@@ -2130,6 +2130,43 @@ impl Runtime {
         self.strict_eq(a, b)
     }
 
+    /// Computes a deterministic hash strictly consistent with [`Self::same_value_zero`]:
+    /// if `same_value_zero(a, b)` is true, `hash_same_value_zero(a) == hash_same_value_zero(b)`.
+    #[inline]
+    pub fn hash_same_value_zero(&self, v: JsValue) -> u64 {
+        #[inline]
+        const fn splitmix64(mut x: u64) -> u64 {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        }
+        if v.is_number() {
+            let bits = if let Some(i) = v.as_int() {
+                if i == 0 { 0u64 } else { (i as f64).to_bits() }
+            } else {
+                let n = v.as_number().unwrap();
+                if n.is_nan() {
+                    0x7ff8_0000_0000_0000u64
+                } else if n == 0.0 {
+                    0u64
+                } else {
+                    n.to_bits()
+                }
+            };
+            return splitmix64(bits ^ 0x4e55_4d42_4552_0001);
+        }
+        if let Some(s_ref) = v.as_string_ref() {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in self.heap.get_string(s_ref).as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            return splitmix64(h ^ 0x5354_5249_4e47_0002);
+        }
+        splitmix64(v.to_bits())
+    }
+
     pub fn abstract_eq(&mut self, a: JsValue, b: JsValue) -> JsResult<bool> {
         if a.is_number() && b.is_number() {
             return Ok(self.strict_eq(a, b));

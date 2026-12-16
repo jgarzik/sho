@@ -1,8 +1,8 @@
 //! ECMAScript standard built-in constructors, prototypes, and global functions.
 
 use crate::gc::{
-    BuiltinIterator, GenResumeKind, IterKind, JsFunction, JsObject, MapData, NativeFn, ObjectKind,
-    PropertyAttrs, SetData,
+    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, GenResumeKind, IterKind,
+    JsFunction, JsObject, MapData, NativeFn, ObjectKind, PropertyAttrs, SetData,
 };
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
@@ -2875,17 +2875,11 @@ pub fn call_native(
                 rt.throw_type_error("Map.prototype.get requires Map");
                 return Err(JsThrow);
             };
-            let key = arg(0);
-            let ObjectKind::Map(m) = &rt.heap.get_object(r).kind else {
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Map(_)) {
                 rt.throw_type_error("Map.prototype.get requires Map");
                 return Err(JsThrow);
-            };
-            for &(k, v) in m.entries.iter().flatten() {
-                if rt.same_value_zero(k, key) {
-                    return Ok(v);
-                }
             }
-            Ok(JsValue::UNDEFINED)
+            Ok(map_get(rt, r, arg(0)).unwrap_or(JsValue::UNDEFINED))
         }
         NativeFn::MapProtoSet => {
             let Some(r) = this_arg.as_object_ref() else {
@@ -2904,42 +2898,22 @@ pub fn call_native(
                 rt.throw_type_error("Map.prototype.has requires Map");
                 return Err(JsThrow);
             };
-            let key = arg(0);
-            let ObjectKind::Map(m) = &rt.heap.get_object(r).kind else {
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Map(_)) {
                 rt.throw_type_error("Map.prototype.has requires Map");
                 return Err(JsThrow);
-            };
-            Ok(JsValue::from_bool(
-                m.entries
-                    .iter()
-                    .flatten()
-                    .any(|&(k, _)| rt.same_value_zero(k, key)),
-            ))
+            }
+            Ok(JsValue::from_bool(map_get(rt, r, arg(0)).is_some()))
         }
         NativeFn::MapProtoDelete => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Map.prototype.delete requires Map");
                 return Err(JsThrow);
             };
-            let key = arg(0);
-            let pos = match &rt.heap.get_object(r).kind {
-                ObjectKind::Map(m) => m
-                    .entries
-                    .iter()
-                    .position(|slot| slot.is_some_and(|(k, _)| rt.same_value_zero(k, key))),
-                _ => {
-                    rt.throw_type_error("Map.prototype.delete requires Map");
-                    return Err(JsThrow);
-                }
-            };
-            if let Some(i) = pos
-                && let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind
-            {
-                m.entries[i] = None;
-                m.live_len = m.live_len.saturating_sub(1);
-                return Ok(JsValue::TRUE);
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Map(_)) {
+                rt.throw_type_error("Map.prototype.delete requires Map");
+                return Err(JsThrow);
             }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(map_delete(rt, r, arg(0))))
         }
         NativeFn::MapProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
@@ -2947,6 +2921,8 @@ pub fn call_native(
             {
                 m.entries.fill(None);
                 m.live_len = 0;
+                m.buckets.clear();
+                m.bucket_used = 0;
                 return Ok(JsValue::UNDEFINED);
             }
             rt.throw_type_error("Map.prototype.clear requires Map");
@@ -3107,42 +3083,22 @@ pub fn call_native(
                 rt.throw_type_error("Set.prototype.has requires Set");
                 return Err(JsThrow);
             };
-            let val = arg(0);
-            let ObjectKind::Set(s) = &rt.heap.get_object(r).kind else {
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Set(_)) {
                 rt.throw_type_error("Set.prototype.has requires Set");
                 return Err(JsThrow);
-            };
-            Ok(JsValue::from_bool(
-                s.entries
-                    .iter()
-                    .flatten()
-                    .any(|&v| rt.same_value_zero(v, val)),
-            ))
+            }
+            Ok(JsValue::from_bool(set_has(rt, r, arg(0))))
         }
         NativeFn::SetProtoDelete => {
             let Some(r) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Set.prototype.delete requires Set");
                 return Err(JsThrow);
             };
-            let val = arg(0);
-            let pos = match &rt.heap.get_object(r).kind {
-                ObjectKind::Set(s) => s
-                    .entries
-                    .iter()
-                    .position(|slot| slot.is_some_and(|v| rt.same_value_zero(v, val))),
-                _ => {
-                    rt.throw_type_error("Set.prototype.delete requires Set");
-                    return Err(JsThrow);
-                }
-            };
-            if let Some(i) = pos
-                && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind
-            {
-                s.entries[i] = None;
-                s.live_len = s.live_len.saturating_sub(1);
-                return Ok(JsValue::TRUE);
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Set(_)) {
+                rt.throw_type_error("Set.prototype.delete requires Set");
+                return Err(JsThrow);
             }
-            Ok(JsValue::FALSE)
+            Ok(JsValue::from_bool(set_delete(rt, r, arg(0))))
         }
         NativeFn::SetProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
@@ -3150,6 +3106,8 @@ pub fn call_native(
             {
                 s.entries.fill(None);
                 s.live_len = 0;
+                s.buckets.clear();
+                s.bucket_used = 0;
                 return Ok(JsValue::UNDEFINED);
             }
             rt.throw_type_error("Set.prototype.clear requires Set");
@@ -3462,6 +3420,94 @@ fn make_error_instance(
     Ok(rt.alloc_error(proto, name, &msg))
 }
 
+fn map_rebuild_index(rt: &mut Runtime, r: GcRef, min_cap: usize) {
+    let (live_len, hashed_entries): (usize, Vec<(u32, u64)>) = match &rt.heap.get_object(r).kind {
+        ObjectKind::Map(m) => {
+            let mut pairs = Vec::with_capacity(m.live_len);
+            for (idx, slot) in m.entries.iter().enumerate() {
+                if let Some((k, _)) = *slot {
+                    pairs.push((idx as u32, rt.hash_same_value_zero(k)));
+                }
+            }
+            (m.live_len, pairs)
+        }
+        _ => return,
+    };
+    let cap = live_len
+        .saturating_mul(2)
+        .max(min_cap)
+        .next_power_of_two()
+        .max(8);
+    let mask = cap - 1;
+    let mut buckets = vec![COLLECTION_BUCKET_EMPTY; cap];
+    for (entry_idx, h) in hashed_entries {
+        let mut slot = (h as usize) & mask;
+        while buckets[slot] != COLLECTION_BUCKET_EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        buckets[slot] = entry_idx;
+    }
+    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
+        m.buckets = buckets;
+        m.bucket_used = live_len;
+    }
+}
+
+fn map_find(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<(usize, usize)> {
+    let needs_rebuild = match &rt.heap.get_object(r).kind {
+        ObjectKind::Map(m) => {
+            if m.live_len == 0 {
+                return None;
+            }
+            m.buckets.is_empty()
+        }
+        _ => return None,
+    };
+    if needs_rebuild {
+        map_rebuild_index(rt, r, 8);
+    }
+    let h = rt.hash_same_value_zero(key);
+    let ObjectKind::Map(m) = &rt.heap.get_object(r).kind else {
+        return None;
+    };
+    let mask = m.buckets.len() - 1;
+    let mut slot = (h as usize) & mask;
+    loop {
+        let b = m.buckets[slot];
+        if b == COLLECTION_BUCKET_EMPTY {
+            return None;
+        }
+        if b != COLLECTION_BUCKET_TOMBSTONE
+            && let Some((k, _)) = m.entries[b as usize]
+            && rt.same_value_zero(k, key)
+        {
+            return Some((slot, b as usize));
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn map_get(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<JsValue> {
+    let (_, entry_idx) = map_find(rt, r, key)?;
+    match &rt.heap.get_object(r).kind {
+        ObjectKind::Map(m) => m.entries[entry_idx].map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn map_delete(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
+    let Some((bucket_slot, entry_idx)) = map_find(rt, r, key) else {
+        return false;
+    };
+    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
+        m.entries[entry_idx] = None;
+        m.buckets[bucket_slot] = COLLECTION_BUCKET_TOMBSTONE;
+        m.live_len = m.live_len.saturating_sub(1);
+        return true;
+    }
+    false
+}
+
 fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
     // Normalize -0.0 to +0.0 per ECMA-262 Map key semantics.
     if let Some(n) = key.as_number()
@@ -3469,23 +3515,144 @@ fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
     {
         key = JsValue::from_number(0.0);
     }
-    let existing = match &rt.heap.get_object(r).kind {
-        ObjectKind::Map(m) => m
-            .entries
-            .iter()
-            .position(|slot| slot.is_some_and(|(k, _)| rt.same_value_zero(k, key))),
-        _ => None,
+    let need_rehash = match &rt.heap.get_object(r).kind {
+        ObjectKind::Map(m) => {
+            m.buckets.is_empty() || (m.bucket_used + 1) * 4 >= m.buckets.len() * 3
+        }
+        _ => return,
+    };
+    if need_rehash {
+        map_rebuild_index(rt, r, 8);
+    }
+    let h = rt.hash_same_value_zero(key);
+    let probe = match &rt.heap.get_object(r).kind {
+        ObjectKind::Map(m) => {
+            let mask = m.buckets.len() - 1;
+            let mut slot = (h as usize) & mask;
+            let mut first_tombstone: Option<usize> = None;
+            loop {
+                let b = m.buckets[slot];
+                if b == COLLECTION_BUCKET_EMPTY {
+                    break Err((first_tombstone, slot));
+                }
+                if b == COLLECTION_BUCKET_TOMBSTONE {
+                    if first_tombstone.is_none() {
+                        first_tombstone = Some(slot);
+                    }
+                } else if let Some((k, _)) = m.entries[b as usize]
+                    && rt.same_value_zero(k, key)
+                {
+                    break Ok(b as usize);
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        _ => return,
     };
     if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
-        if let Some(idx) = existing {
-            if let Some((_, v)) = &mut m.entries[idx] {
-                *v = val;
+        match probe {
+            Ok(entry_idx) => {
+                if let Some((_, v)) = &mut m.entries[entry_idx] {
+                    *v = val;
+                }
             }
-        } else {
-            m.entries.push(Some((key, val)));
-            m.live_len += 1;
+            Err((first_tombstone, empty_slot)) => {
+                let entry_idx = m.entries.len() as u32;
+                m.entries.push(Some((key, val)));
+                m.live_len += 1;
+                if let Some(ts) = first_tombstone {
+                    m.buckets[ts] = entry_idx;
+                } else {
+                    m.buckets[empty_slot] = entry_idx;
+                    m.bucket_used += 1;
+                }
+            }
         }
     }
+}
+
+fn set_rebuild_index(rt: &mut Runtime, r: GcRef, min_cap: usize) {
+    let (live_len, hashed_entries): (usize, Vec<(u32, u64)>) = match &rt.heap.get_object(r).kind {
+        ObjectKind::Set(s) => {
+            let mut pairs = Vec::with_capacity(s.live_len);
+            for (idx, slot) in s.entries.iter().enumerate() {
+                if let Some(v) = *slot {
+                    pairs.push((idx as u32, rt.hash_same_value_zero(v)));
+                }
+            }
+            (s.live_len, pairs)
+        }
+        _ => return,
+    };
+    let cap = live_len
+        .saturating_mul(2)
+        .max(min_cap)
+        .next_power_of_two()
+        .max(8);
+    let mask = cap - 1;
+    let mut buckets = vec![COLLECTION_BUCKET_EMPTY; cap];
+    for (entry_idx, h) in hashed_entries {
+        let mut slot = (h as usize) & mask;
+        while buckets[slot] != COLLECTION_BUCKET_EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        buckets[slot] = entry_idx;
+    }
+    if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+        s.buckets = buckets;
+        s.bucket_used = live_len;
+    }
+}
+
+fn set_find(rt: &mut Runtime, r: GcRef, val: JsValue) -> Option<(usize, usize)> {
+    let needs_rebuild = match &rt.heap.get_object(r).kind {
+        ObjectKind::Set(s) => {
+            if s.live_len == 0 {
+                return None;
+            }
+            s.buckets.is_empty()
+        }
+        _ => return None,
+    };
+    if needs_rebuild {
+        set_rebuild_index(rt, r, 8);
+    }
+    let h = rt.hash_same_value_zero(val);
+    let ObjectKind::Set(s) = &rt.heap.get_object(r).kind else {
+        return None;
+    };
+    let mask = s.buckets.len() - 1;
+    let mut slot = (h as usize) & mask;
+    loop {
+        let b = s.buckets[slot];
+        if b == COLLECTION_BUCKET_EMPTY {
+            return None;
+        }
+        if b != COLLECTION_BUCKET_TOMBSTONE
+            && let Some(v) = s.entries[b as usize]
+            && rt.same_value_zero(v, val)
+        {
+            return Some((slot, b as usize));
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn set_has(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
+    set_find(rt, r, val).is_some()
+}
+
+fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
+    let Some((bucket_slot, entry_idx)) = set_find(rt, r, val) else {
+        return false;
+    };
+    if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+        s.entries[entry_idx] = None;
+        s.buckets[bucket_slot] = COLLECTION_BUCKET_TOMBSTONE;
+        s.live_len = s.live_len.saturating_sub(1);
+        return true;
+    }
+    false
 }
 
 fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
@@ -3494,17 +3661,52 @@ fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
     {
         val = JsValue::from_number(0.0);
     }
-    let exists = match &rt.heap.get_object(r).kind {
-        ObjectKind::Set(s) => s
-            .entries
-            .iter()
-            .flatten()
-            .any(|&v| rt.same_value_zero(v, val)),
-        _ => false,
+    let need_rehash = match &rt.heap.get_object(r).kind {
+        ObjectKind::Set(s) => {
+            s.buckets.is_empty() || (s.bucket_used + 1) * 4 >= s.buckets.len() * 3
+        }
+        _ => return,
     };
-    if !exists && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+    if need_rehash {
+        set_rebuild_index(rt, r, 8);
+    }
+    let h = rt.hash_same_value_zero(val);
+    let probe = match &rt.heap.get_object(r).kind {
+        ObjectKind::Set(s) => {
+            let mask = s.buckets.len() - 1;
+            let mut slot = (h as usize) & mask;
+            let mut first_tombstone: Option<usize> = None;
+            loop {
+                let b = s.buckets[slot];
+                if b == COLLECTION_BUCKET_EMPTY {
+                    break Err((first_tombstone, slot));
+                }
+                if b == COLLECTION_BUCKET_TOMBSTONE {
+                    if first_tombstone.is_none() {
+                        first_tombstone = Some(slot);
+                    }
+                } else if let Some(v) = s.entries[b as usize]
+                    && rt.same_value_zero(v, val)
+                {
+                    break Ok(());
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        _ => return,
+    };
+    if let Err((first_tombstone, empty_slot)) = probe
+        && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind
+    {
+        let entry_idx = s.entries.len() as u32;
         s.entries.push(Some(val));
         s.live_len += 1;
+        if let Some(ts) = first_tombstone {
+            s.buckets[ts] = entry_idx;
+        } else {
+            s.buckets[empty_slot] = entry_idx;
+            s.bucket_used += 1;
+        }
     }
 }
 
