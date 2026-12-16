@@ -557,6 +557,28 @@ impl<'a> HostCaller<'a> {
         self.store.exception_fields(exn)
     }
 
+    /// Returns a shared reference to the owning [`Store`].
+    #[inline]
+    pub fn store(&self) -> &Store {
+        self.store
+    }
+
+    /// Returns an exclusive reference to the owning [`Store`] (e.g., to trigger
+    /// [`Store::collect_gc`] or perform re-entrant guest calls).
+    #[inline]
+    pub fn store_mut(&mut self) -> &mut Store {
+        self.store
+    }
+
+    /// Returns the [`InstanceId`] of the guest instance that invoked this host callback.
+    #[inline]
+    pub fn caller_instance(&self) -> Option<InstanceId> {
+        self.caller_inst_id.map(|id| InstanceId {
+            store_id: self.store.id,
+            id: id as u32,
+        })
+    }
+
     /// Returns true if the hosting kernel has requested cancellation of this domain.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.store.store_rt.is_cancelled()
@@ -1295,6 +1317,7 @@ struct FuncEntity {
 }
 
 struct TagEntity {
+    canon_type_id: CanonicalTypeId,
     params: Arc<[ValType]>,
     canon_params: Box<[CanonValType]>,
 }
@@ -2169,6 +2192,14 @@ impl Store {
 
     /// Allocates a standalone WebAssembly exception tag in this store.
     pub fn new_tag(&mut self, params: Vec<ValType>) -> TagHandle {
+        let ft = FuncType {
+            params: params.clone(),
+            results: Vec::new(),
+        };
+        let canon_type_id = self
+            .types
+            .register_func_type(&ft)
+            .expect("standalone host tag uses abstract/primitive types");
         let canon_params: Box<[CanonValType]> = params
             .iter()
             .map(|&vt| {
@@ -2179,6 +2210,7 @@ impl Store {
             .collect();
         let addr = self.tags.len() as u32;
         self.tags.push(TagEntity {
+            canon_type_id,
             params: Arc::from(params.into_boxed_slice()),
             canon_params,
         });
@@ -2508,13 +2540,7 @@ impl Store {
                                     });
                                 };
                                 let expected_cid = store_type_ids[expected_tag.type_idx as usize];
-                                let expected_params = &self
-                                    .types
-                                    .get(expected_cid)
-                                    .and_then(|e| e.as_func())
-                                    .expect("validated tag import is func")
-                                    .params;
-                                if t.canon_params.as_ref() != expected_params.as_ref() {
+                                if t.canon_type_id != expected_cid {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -2865,8 +2891,10 @@ impl Store {
                             (vparams, cparams)
                         })
                         .clone();
+                    let canon_type_id = store_type_ids[tt.type_idx as usize];
                     let addr = self.tags.len() as u32;
                     self.tags.push(TagEntity {
+                        canon_type_id,
                         params,
                         canon_params,
                     });
@@ -2994,10 +3022,15 @@ impl Store {
                 let max_array_fixed = module
                     .codes
                     .iter()
-                    .flat_map(|b| b.body.iter())
-                    .filter_map(|i| match *i {
-                        Instr::Gc(GcInstr::ArrayNewFixed { len, .. }) => Some(len as usize),
-                        _ => None,
+                    .enumerate()
+                    .flat_map(|(local_i, b)| {
+                        let max_s = d.validated.func_layouts()[local_i].max_stack();
+                        b.body.iter().filter_map(move |i| match *i {
+                            Instr::Gc(GcInstr::ArrayNewFixed { len, .. }) => {
+                                Some((len as usize).min(max_s))
+                            }
+                            _ => None,
+                        })
                     })
                     .max()
                     .unwrap_or(0);
@@ -3067,8 +3100,10 @@ impl Store {
                             (Arc::from(s.types[ty_idx as usize].params), cparams)
                         })
                         .clone();
+                    let canon_type_id = store_type_ids[ty_idx as usize];
                     let addr = self.tags.len() as u32;
                     self.tags.push(TagEntity {
+                        canon_type_id,
                         params,
                         canon_params,
                     });
@@ -4455,7 +4490,10 @@ pub(crate) unsafe extern "C" fn rt_call_host(
 
             // Anchor the caller's native JIT frame chain and root any GC args
             // across re-entrant calls or GC collections triggered by the host.
-            let chain_pushed = if is_ret_addr != 0 && caller_rbp != 0 && caller_pc != 0 {
+            // Both `is_ret_addr != 0` (import stub / return_call) and
+            // `is_ret_addr == 0` (`call_indirect` / `call_ref` host site) pass
+            // a valid `(caller_rbp, caller_pc)` matching a recorded stack map.
+            let chain_pushed = if caller_rbp != 0 && caller_pc != 0 {
                 store.active_jit_chains.push((caller_rbp, caller_pc));
                 true
             } else {
@@ -5571,7 +5609,6 @@ pub(crate) extern "C" fn rt_f64_convert_i64_u(v: u64) -> u64 {
 const HT_IMM_ABSTRACT_BIT: u32 = 0x8000_0000;
 
 /// Encodes a module-local [`HeapType`] into a 32-bit PIC immediate for `rt_gc_ref_test`.
-#[allow(dead_code)]
 #[inline]
 pub(crate) const fn encode_heap_type_imm(ht: HeapType) -> u32 {
     match ht {
@@ -5705,8 +5742,15 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32)
             let incoming = GcHeap::struct_bytes(num_fields);
             if store.gc.should_collect(incoming) {
                 let base = store.active_temp_roots.len();
-                for i in 0..num_fields {
-                    store.active_temp_roots.push(store.call_args[i].as_raw());
+                let st = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .expect("validated struct type");
+                for (i, f) in st.fields.iter().enumerate() {
+                    if storage_may_hold_gc_ref(&store.types, f.storage) {
+                        store.active_temp_roots.push(store.call_args[i].as_raw());
+                    }
                 }
                 store.collect_gc();
                 store.active_temp_roots.truncate(base);
@@ -5956,7 +6000,9 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, 
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 let base = store.active_temp_roots.len();
-                store.active_temp_roots.push(init.as_raw());
+                if trace_refs {
+                    store.active_temp_roots.push(init.as_raw());
+                }
                 store.collect_gc();
                 store.active_temp_roots.truncate(base);
             }
@@ -6048,8 +6094,10 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_fixed(
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 let base = store.active_temp_roots.len();
-                for i in 0..len_usize {
-                    store.active_temp_roots.push(store.call_args[i].as_raw());
+                if trace_refs {
+                    for i in 0..len_usize {
+                        store.active_temp_roots.push(store.call_args[i].as_raw());
+                    }
                 }
                 store.collect_gc();
                 store.active_temp_roots.truncate(base);

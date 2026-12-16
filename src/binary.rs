@@ -646,6 +646,18 @@ impl Module {
         self.types.get(type_idx as usize).and_then(SubType::as_func)
     }
 
+    pub fn struct_type(&self, type_idx: u32) -> Option<&StructType> {
+        self.types
+            .get(type_idx as usize)
+            .and_then(SubType::as_struct)
+    }
+
+    pub fn array_type(&self, type_idx: u32) -> Option<&ArrayType> {
+        self.types
+            .get(type_idx as usize)
+            .and_then(SubType::as_array)
+    }
+
     /// Populates `rec_groups` with one singleton group per entry in `types` if
     /// `rec_groups` is empty (helper for programmatically constructed modules).
     pub fn ensure_rec_groups(&self) -> std::borrow::Cow<'_, [RecGroup]> {

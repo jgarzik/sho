@@ -1,13 +1,10 @@
 //! Official WebAssembly Core 3.0 specification `.wast` compliance test suite.
 //!
-//! Executes the upstream WebAssembly Core 3.0 `.wast` corpus (`WebAssembly/spec`
-//! `test/core`, including `bulk-memory`, `multi-memory`, `memory64`,
-//! `exceptions`, `simd`, and `relaxed-simd`) directly on `sho`'s decoder,
-//! validator, x86-64-v3 JIT, and runtime.
-//!
-//! Explicitly deferred Core 3.0 proposals (WasmGC / typed function references)
-//! fail fast with `DecodeError::UnsupportedFeature` and are counted separately
-//! as skipped until implemented.
+//! Executes the entire upstream WebAssembly Core 3.0 `.wast` corpus
+//! (`WebAssembly/spec` `test/core`, including `bulk-memory`, `multi-memory`,
+//! `memory64`, `exceptions`, `simd`, `relaxed-simd`, `gc`, and typed function
+//! references) directly on `sho`'s decoder, validator, x86-64-v3 JIT, and
+//! runtime.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,21 +22,9 @@ use wast::lexer::Lexer;
 use wast::parser::{self, ParseBuffer};
 use wast::{QuoteWat, Wast, WastArg, WastDirective, WastExecute, WastInvoke, WastRet};
 
-/// Files that exclusively test deferred Core 3.0 proposals (WasmGC / typed
-/// function references) or pure WAT text-lexer grammar rules.
+/// Pure WAT text-format syntax tests (comments/tokens/annotations/obsolete WAT
+/// keywords) that test text-parser grammar rather than binary WASM execution.
 const SKIP_WHOLE_FILES: &[&str] = &[
-    // Deferred Core 3.0 WasmGC / typed-function-reference proposal files.
-    "br_on_non_null.wast",
-    "br_on_null.wast",
-    "call_ref.wast",
-    "local_init.wast",
-    "ref.wast",
-    "ref_as_non_null.wast",
-    "return_call_ref.wast",
-    "type-canon.wast",
-    "type-equivalence.wast",
-    "type-rec.wast",
-    // Pure WAT text-format syntax tests (comments/tokens/annotations/obsolete WAT keywords).
     "annotations.wast",
     "comments.wast",
     "id.wast",
@@ -56,7 +41,6 @@ fn is_deferred_core3_feature(err: &CompileError) -> bool {
     matches!(
         err,
         CompileError::Decode(DecodeError::UnsupportedFeature(_))
-            | CompileError::UnsupportedFeature(_)
     )
 }
 
@@ -149,7 +133,7 @@ fn make_spectest_imports(store: &mut Store) -> Imports {
     imports
 }
 
-fn convert_arg(arg: &WastArg<'_>) -> Result<Val, String> {
+fn convert_arg(store: &mut Store, arg: &WastArg<'_>) -> Result<Val, String> {
     let WastArg::Core(core) = arg else {
         return Err(format!("unsupported non-core arg: {arg:?}"));
     };
@@ -161,21 +145,37 @@ fn convert_arg(arg: &WastArg<'_>) -> Result<Val, String> {
         WastArgCore::V128(v) => Ok(Val::V128(u128::from_le_bytes(v.to_le_bytes()))),
         WastArgCore::RefNull(ht) => match ht {
             HeapType::Abstract {
-                ty: AbstractHeapType::Func,
+                ty: AbstractHeapType::Func | AbstractHeapType::NoFunc,
                 ..
             } => Ok(Val::FuncRef(None)),
             HeapType::Abstract {
-                ty: AbstractHeapType::Extern,
+                ty: AbstractHeapType::Extern | AbstractHeapType::NoExtern,
                 ..
             } => Ok(Val::ExternRef(None)),
             HeapType::Abstract {
-                ty: AbstractHeapType::Exn,
+                ty: AbstractHeapType::Exn | AbstractHeapType::NoExn,
                 ..
             } => Ok(Val::ExnRef(None)),
-            other => Err(format!("deferred_feature: ref.null {other:?}")),
+            HeapType::Abstract {
+                ty:
+                    AbstractHeapType::Any
+                    | AbstractHeapType::Eq
+                    | AbstractHeapType::I31
+                    | AbstractHeapType::Struct
+                    | AbstractHeapType::Array
+                    | AbstractHeapType::None,
+                ..
+            } => Ok(Val::GcRef(None)),
+            other => Err(format!("unsupported ref.null arg {other:?}")),
         },
         WastArgCore::RefExtern(id) => Ok(Val::ExternRef(Some(u64::from(*id) + 1))),
-        other => Err(format!("deferred_feature: arg {other:?}")),
+        WastArgCore::RefHost(id) => {
+            let r = store
+                .new_host_any(u64::from(*id) + 1)
+                .map_err(|e| format!("new_host_any: {e}"))?;
+            let _ = store.root_gc_ref(r);
+            Ok(Val::GcRef(Some(r)))
+        }
     }
 }
 
@@ -195,7 +195,7 @@ fn f64_is_arithmetic_nan(bits: u64) -> bool {
     (bits & 0x7ff8_0000_0000_0000) == 0x7ff8_0000_0000_0000
 }
 
-fn matches_core_ret(actual: Val, expected: &WastRetCore<'_>) -> bool {
+fn matches_core_ret(store: &Store, actual: Val, expected: &WastRetCore<'_>) -> bool {
     match (actual, expected) {
         (Val::I32(a), WastRetCore::I32(e)) => a == *e,
         (Val::I64(a), WastRetCore::I64(e)) => a == *e,
@@ -279,41 +279,66 @@ fn matches_core_ret(actual: Val, expected: &WastRetCore<'_>) -> bool {
         }
         (Val::FuncRef(None), WastRetCore::RefNull(None))
         | (Val::ExternRef(None), WastRetCore::RefNull(None))
-        | (Val::ExnRef(None), WastRetCore::RefNull(None)) => true,
+        | (Val::ExnRef(None), WastRetCore::RefNull(None))
+        | (Val::GcRef(None), WastRetCore::RefNull(None)) => true,
         (
             Val::FuncRef(None),
             WastRetCore::RefNull(Some(HeapType::Abstract {
-                ty: AbstractHeapType::Func,
+                ty: AbstractHeapType::Func | AbstractHeapType::NoFunc,
                 ..
             })),
         ) => true,
         (
             Val::ExternRef(None),
             WastRetCore::RefNull(Some(HeapType::Abstract {
-                ty: AbstractHeapType::Extern,
+                ty: AbstractHeapType::Extern | AbstractHeapType::NoExtern,
                 ..
             })),
         ) => true,
         (
             Val::ExnRef(None),
             WastRetCore::RefNull(Some(HeapType::Abstract {
-                ty: AbstractHeapType::Exn,
+                ty: AbstractHeapType::Exn | AbstractHeapType::NoExn,
+                ..
+            })),
+        ) => true,
+        (
+            Val::GcRef(None),
+            WastRetCore::RefNull(Some(HeapType::Abstract {
+                ty:
+                    AbstractHeapType::Any
+                    | AbstractHeapType::Eq
+                    | AbstractHeapType::I31
+                    | AbstractHeapType::Struct
+                    | AbstractHeapType::Array
+                    | AbstractHeapType::None,
                 ..
             })),
         ) => true,
         (Val::FuncRef(Some(_)), WastRetCore::RefFunc(_)) => true,
         (Val::ExternRef(Some(a)), WastRetCore::RefExtern(Some(e))) => a == u64::from(*e) + 1,
         (Val::ExternRef(Some(_)), WastRetCore::RefExtern(None)) => true,
-        (a, WastRetCore::Either(alts)) => alts.iter().any(|alt| matches_core_ret(a, alt)),
+        (Val::GcRef(Some(_)), WastRetCore::RefExtern(None)) => true,
+        (Val::GcRef(Some(r)), WastRetCore::RefHost(e)) => {
+            store.gc_ref_host_extern(r) == Some(u64::from(*e) + 1)
+        }
+        (Val::I31(_), WastRetCore::RefI31 | WastRetCore::RefEq | WastRetCore::RefAny) => true,
+        (Val::GcRef(Some(r)), WastRetCore::RefStruct) => store.gc_ref_is_struct(r),
+        (Val::GcRef(Some(r)), WastRetCore::RefArray) => store.gc_ref_is_array(r),
+        (Val::GcRef(Some(r)), WastRetCore::RefEq) => {
+            store.gc_ref_is_struct(r) || store.gc_ref_is_array(r)
+        }
+        (Val::GcRef(Some(_)), WastRetCore::RefAny) => true,
+        (a, WastRetCore::Either(alts)) => alts.iter().any(|alt| matches_core_ret(store, a, alt)),
         _ => false,
     }
 }
 
-fn matches_ret(actual: Val, expected: &WastRet<'_>) -> bool {
+fn matches_ret(store: &Store, actual: Val, expected: &WastRet<'_>) -> bool {
     let WastRet::Core(core) = expected else {
         return false;
     };
-    matches_core_ret(actual, core)
+    matches_core_ret(store, actual, core)
 }
 
 fn spec_engine() -> Engine {
@@ -438,7 +463,7 @@ impl SpecRunner {
     fn run_invoke(&mut self, inv: &WastInvoke<'_>) -> ExecResult {
         let mut args = Vec::with_capacity(inv.args.len());
         for a in &inv.args {
-            match convert_arg(a) {
+            match convert_arg(&mut self.store, a) {
                 Ok(v) => args.push(v),
                 Err(e) if e.starts_with("deferred_feature:") => return ExecResult::DeferredFeature,
                 Err(e) => return ExecResult::HarnessError(e),
@@ -704,7 +729,7 @@ impl SpecRunner {
                                 && actual
                                     .iter()
                                     .zip(results.iter())
-                                    .all(|(a, e)| matches_ret(*a, e));
+                                    .all(|(a, e)| matches_ret(&self.store, *a, e));
                             if ok {
                                 self.passed += 1;
                             } else {
@@ -952,9 +977,8 @@ fn collect_wast_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
 }
 
 /// Subdirectories of the pinned Core 3.0 `test/core/` corpus that belong to
-/// proposals not yet implemented. Each directory is removed here as its phase
-/// lands.
-const DEFERRED_SUBDIRS: &[&str] = &["gc"];
+/// deferred proposals (empty: 100% of Core 3.0 proposals are enabled).
+const DEFERRED_SUBDIRS: &[&str] = &[];
 
 fn resolve_cached_spec_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/spec");
@@ -1045,160 +1069,15 @@ fn official_wasm_core3_spec_suite() {
         "WebAssembly Core 3.0 spec summary: {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {total_text_only} text-only skipped, {} failures",
         all_failures.len()
     );
+    assert_eq!(
+        total_deferred, 0,
+        "expected 0 deferred Core 3.0 features across the official spec suite"
+    );
     if !all_failures.is_empty() {
         let sample = all_failures.iter().take(60).cloned().collect::<Vec<_>>();
         panic!(
             "{} spec failures (showing first {}):\n{}",
             all_failures.len(),
-            sample.len(),
-            sample.join("\n")
-        );
-    }
-}
-
-/// Validates every `Module`, `AssertInvalid`, and `AssertMalformed` across all
-/// 27 WasmGC and typed-function-reference `.wast` suites (Phase 2 gate).
-#[test]
-fn official_wasm_core3_gc_decode_and_validate() {
-    use sho::binary::decode_module_with_config;
-    use sho::validate::validate_module_with_config;
-
-    let spec_dir = resolve_cached_spec_dir();
-    let mut files = Vec::new();
-    collect_wast_files(&spec_dir, &spec_dir, &mut files);
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let gc_top_level: &[&str] = &[
-        "br_on_non_null.wast",
-        "br_on_null.wast",
-        "call_ref.wast",
-        "local_init.wast",
-        "ref.wast",
-        "ref_as_non_null.wast",
-        "return_call_ref.wast",
-        "type-canon.wast",
-        "type-equivalence.wast",
-        "type-rec.wast",
-    ];
-
-    let cfg = DecodeConfig {
-        max_br_table_targets: 200_000,
-        ..DecodeConfig::default()
-    };
-
-    let mut files_checked = 0usize;
-    let mut passed = 0usize;
-    let mut failures = Vec::new();
-
-    for (rel, path) in files {
-        let is_gc_subdir = rel.starts_with("gc/");
-        let is_gc_top = gc_top_level.contains(&rel.as_str());
-        if !is_gc_subdir && !is_gc_top {
-            continue;
-        }
-        files_checked += 1;
-        let src = fs::read_to_string(&path).expect("read gc .wast");
-        let mut lexer = Lexer::new(&src);
-        lexer.allow_confusing_unicode(true);
-        let buf = ParseBuffer::new_with_lexer(lexer).expect("lex gc .wast");
-        let wast: Wast<'_> = parser::parse(&buf).expect("parse gc .wast");
-
-        for directive in wast.directives {
-            let line = directive.span().linecol_in(&src).0 + 1;
-            match directive {
-                WastDirective::Module(mut qwat) | WastDirective::ModuleDefinition(mut qwat) => {
-                    let bytes = match qwat.encode() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            failures.push(format!("{rel}:{line}: encode error: {e}"));
-                            continue;
-                        }
-                    };
-                    match decode_module_with_config(&bytes, cfg)
-                        .map_err(|e| format!("decode: {e}"))
-                        .and_then(|m| {
-                            validate_module_with_config(m, cfg)
-                                .map_err(|e| format!("validate: {e}"))
-                        }) {
-                        Ok(_) => passed += 1,
-                        Err(e) => failures.push(format!("{rel}:{line}: valid module failed: {e}")),
-                    }
-                }
-                WastDirective::AssertInvalid {
-                    mut module,
-                    message,
-                    ..
-                } => {
-                    let bytes = match module.encode() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            failures
-                                .push(format!("{rel}:{line}: assert_invalid encode error: {e}"));
-                            continue;
-                        }
-                    };
-                    let res = decode_module_with_config(&bytes, cfg)
-                        .map_err(|e| format!("decode: {e}"))
-                        .and_then(|m| {
-                            validate_module_with_config(m, cfg)
-                                .map_err(|e| format!("validate: {e}"))
-                        });
-                    if res.is_err() {
-                        passed += 1;
-                    } else {
-                        failures.push(format!(
-                            "{rel}:{line}: assert_invalid ({message:?}) unexpectedly validated!"
-                        ));
-                    }
-                }
-                WastDirective::AssertMalformed {
-                    mut module,
-                    message,
-                    ..
-                } => {
-                    if matches!(module, QuoteWat::QuoteModule(_, _)) {
-                        continue;
-                    }
-                    let bytes = match module.encode() {
-                        Ok(b) => b,
-                        Err(e) => {
-                            failures
-                                .push(format!("{rel}:{line}: assert_malformed encode error: {e}"));
-                            continue;
-                        }
-                    };
-                    let res = decode_module_with_config(&bytes, cfg)
-                        .map_err(|e| format!("decode: {e}"))
-                        .and_then(|m| {
-                            validate_module_with_config(m, cfg)
-                                .map_err(|e| format!("validate: {e}"))
-                        });
-                    if res.is_err() {
-                        passed += 1;
-                    } else {
-                        failures.push(format!(
-                            "{rel}:{line}: assert_malformed ({message:?}) unexpectedly decoded!"
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    eprintln!(
-        "Core 3.0 WasmGC decode+validate summary: {files_checked} files, {passed} passed, {} failures",
-        failures.len()
-    );
-    assert_eq!(
-        files_checked, 27,
-        "expected all 27 WasmGC / typed-ref .wast files"
-    );
-    if !failures.is_empty() {
-        let sample = failures.iter().take(60).cloned().collect::<Vec<_>>();
-        panic!(
-            "{} WasmGC decode/validate failures (showing first {}):\n{}",
-            failures.len(),
             sample.len(),
             sample.join("\n")
         );
