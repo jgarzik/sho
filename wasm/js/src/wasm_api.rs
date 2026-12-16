@@ -600,8 +600,25 @@ fn parse_wasm_metadata(bytes: &[u8]) -> ParsedWasmMetadata {
 }
 
 fn compile_wasm_module_obj(rt: &mut Runtime, bytes: &[u8]) -> JsResult<GcRef> {
+    const RING_ELIMIT: i32 = -4;
     let mod_id = match host_module_compile(bytes) {
         Ok(id) => id,
+        Err(RING_ELIMIT) => {
+            // Reclaim unreachable `WebAssembly.Module` handles via GC (`OP_MODULE_UNLOAD`)
+            // and retry once before surfacing `CompileError`.
+            rt.gc_collect();
+            match host_module_compile(bytes) {
+                Ok(id) => id,
+                Err(rc) => {
+                    return Err(throw_wasm_error(
+                        rt,
+                        rt.intrinsics.wasm_compile_error_proto,
+                        "CompileError",
+                        &format!("WebAssembly module failed validation/compilation (status {rc})"),
+                    ));
+                }
+            }
+        }
         Err(rc) => {
             return Err(throw_wasm_error(
                 rt,
@@ -641,9 +658,14 @@ fn instantiate_wasm_module_obj(rt: &mut Runtime, mod_ref: GcRef) -> JsResult<GcR
         ));
     }
 
-    let exports_obj = rt.alloc_object_with_proto(None);
     let saved = rt.shadow.sp();
+    if rt.shadow.push(JsValue::from_object(mod_ref)).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let exports_obj = rt.alloc_object_with_proto(None);
     if rt.shadow.push(JsValue::from_object(exports_obj)).is_none() {
+        rt.shadow.pop_to(saved);
         rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
@@ -658,14 +680,17 @@ fn instantiate_wasm_module_obj(rt: &mut Runtime, mod_ref: GcRef) -> JsResult<GcR
                 results: Vec::new(),
             });
             let arity = sig.params.len() as f64;
+            // Allocate `name_val` before `heap.alloc_object` so no GC runs while
+            // `fn_ref` is unattached.
+            let name_val = rt.alloc_string(exp.name.clone());
             let fn_ref = rt.heap.alloc_object(JsObject::new_function(
                 Some(rt.intrinsics.function_proto),
                 JsFunction::WasmExportFn {
+                    mod_ref,
                     table_slot,
                     sig: Box::new(sig),
                 },
             ));
-            let name_val = rt.alloc_string(exp.name.clone());
             rt.define_own_data_property(
                 fn_ref,
                 SYM_LENGTH,
@@ -690,6 +715,7 @@ fn instantiate_wasm_module_obj(rt: &mut Runtime, mod_ref: GcRef) -> JsResult<GcR
     rt.heap.get_object_mut(exports_obj).extensible = false;
 
     let inst_ref = rt.alloc_object_with_proto(Some(rt.intrinsics.wasm_instance_proto));
+    rt.heap.get_object_mut(inst_ref).kind = ObjectKind::WasmInstance(mod_ref);
     let sym_exports = rt.interner.intern("exports");
     rt.define_own_data_property(
         inst_ref,
@@ -734,7 +760,10 @@ pub fn wasm_compile(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
     let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(prom_val);
+    if rt.shadow.push(prom_val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
     let res =
         extract_buffer_source(rt, bytes_val).and_then(|bytes| compile_wasm_module_obj(rt, &bytes));
     match res {
@@ -770,7 +799,10 @@ pub fn wasm_instantiate(rt: &mut Runtime, first_arg: JsValue) -> JsResult<JsValu
     let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let prom_val = JsValue::from_object(prom_ref);
     let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(prom_val);
+    if rt.shadow.push(prom_val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
 
     let is_mod = first_arg
         .as_object_ref()
@@ -782,9 +814,15 @@ pub fn wasm_instantiate(rt: &mut Runtime, first_arg: JsValue) -> JsResult<JsValu
     } else {
         extract_buffer_source(rt, first_arg).and_then(|bytes| {
             let mod_ref = compile_wasm_module_obj(rt, &bytes)?;
-            let _ = rt.shadow.push(JsValue::from_object(mod_ref));
+            if rt.shadow.push(JsValue::from_object(mod_ref)).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let inst_ref = instantiate_wasm_module_obj(rt, mod_ref)?;
-            let _ = rt.shadow.push(JsValue::from_object(inst_ref));
+            if rt.shadow.push(JsValue::from_object(inst_ref)).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let pair = rt.alloc_ordinary_object();
             let pair_ref = pair.as_object_ref().unwrap();
             let sym_m = rt.interner.intern("module");
@@ -825,20 +863,26 @@ pub fn wasm_module_exports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
             return Err(JsThrow);
         }
     };
+    let arr = rt.alloc_array(Vec::with_capacity(exports.len()));
+    let arr_ref = arr.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    let mut items = Vec::with_capacity(exports.len());
+    if rt.shadow.push(arr).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let sym_kind = rt.interner.intern("kind");
     for e in exports {
         let o = rt.alloc_ordinary_object();
         let oref = o.as_object_ref().unwrap();
-        let _ = rt.shadow.push(o);
+        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+            elems.push(o);
+        }
+        // Attach each string immediately so it is transitively rooted through `arr -> o`.
         let n = rt.alloc_string(e.name);
-        let k = rt.alloc_string(e.kind);
-        let sym_kind = rt.interner.intern("kind");
         rt.define_own_data_property(oref, SYM_NAME, n, PropertyAttrs::DATA_DEFAULT);
+        let k = rt.alloc_string(e.kind);
         rt.define_own_data_property(oref, sym_kind, k, PropertyAttrs::DATA_DEFAULT);
-        items.push(o);
     }
-    let arr = rt.alloc_array(items);
     rt.shadow.pop_to(saved);
     Ok(arr)
 }
@@ -851,23 +895,28 @@ pub fn wasm_module_imports(rt: &mut Runtime, mod_val: JsValue) -> JsResult<JsVal
             return Err(JsThrow);
         }
     };
+    let arr = rt.alloc_array(Vec::with_capacity(imports.len()));
+    let arr_ref = arr.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    let mut items = Vec::with_capacity(imports.len());
+    if rt.shadow.push(arr).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let sym_mod = rt.interner.intern("module");
+    let sym_kind = rt.interner.intern("kind");
     for imp in imports {
         let o = rt.alloc_ordinary_object();
         let oref = o.as_object_ref().unwrap();
-        let _ = rt.shadow.push(o);
+        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+            elems.push(o);
+        }
         let m = rt.alloc_string(imp.module);
-        let n = rt.alloc_string(imp.name);
-        let k = rt.alloc_string(imp.kind);
-        let sym_mod = rt.interner.intern("module");
-        let sym_kind = rt.interner.intern("kind");
         rt.define_own_data_property(oref, sym_mod, m, PropertyAttrs::DATA_DEFAULT);
+        let n = rt.alloc_string(imp.name);
         rt.define_own_data_property(oref, SYM_NAME, n, PropertyAttrs::DATA_DEFAULT);
+        let k = rt.alloc_string(imp.kind);
         rt.define_own_data_property(oref, sym_kind, k, PropertyAttrs::DATA_DEFAULT);
-        items.push(o);
     }
-    let arr = rt.alloc_array(items);
     rt.shadow.pop_to(saved);
     Ok(arr)
 }
@@ -885,22 +934,27 @@ pub fn wasm_module_custom_sections(
         }
     };
     let target = rt.to_string_rust(name_val)?;
+    let arr = rt.alloc_array(Vec::new());
+    let arr_ref = arr.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
-    let mut items = Vec::new();
+    if rt.shadow.push(arr).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
     for (name, data) in sections {
         if name == target {
+            rt.maybe_gc();
             let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
             ab_obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
                 data,
                 detached: false,
             });
             let ab_ref = rt.heap.alloc_object(ab_obj);
-            let v = JsValue::from_object(ab_ref);
-            let _ = rt.shadow.push(v);
-            items.push(v);
+            if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+                elems.push(JsValue::from_object(ab_ref));
+            }
         }
     }
-    let arr = rt.alloc_array(items);
     rt.shadow.pop_to(saved);
     Ok(arr)
 }

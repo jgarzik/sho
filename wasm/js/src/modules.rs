@@ -333,43 +333,47 @@ pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
         rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
-    for (name, target) in entries {
-        let sym = rt.interner.intern(&name);
-        match target {
-            ResolvedExport::Cell(env, slot) => {
-                let getter_ref = rt.heap.alloc_object(JsObject::new_function(
-                    Some(rt.intrinsics.function_proto),
-                    JsFunction::ModuleGetter { env, slot },
-                ));
-                rt.define_own_accessor_property(
-                    ns_ref,
-                    sym,
-                    JsValue::from_object(getter_ref),
-                    JsValue::UNDEFINED,
-                    PropertyAttrs::accessor(true, false),
-                );
+    let build_res = (|| -> JsResult<()> {
+        for (name, target) in entries {
+            let sym = rt.interner.intern(&name);
+            match target {
+                ResolvedExport::Cell(env, slot) => {
+                    let getter_ref = rt.heap.alloc_object(JsObject::new_function(
+                        Some(rt.intrinsics.function_proto),
+                        JsFunction::ModuleGetter { env, slot },
+                    ));
+                    rt.define_own_accessor_property(
+                        ns_ref,
+                        sym,
+                        JsValue::from_object(getter_ref),
+                        JsValue::UNDEFINED,
+                        PropertyAttrs::accessor(true, false),
+                    );
+                }
+                ResolvedExport::Namespace(target_mod) => {
+                    let target_ns = get_or_build_namespace(rt, &target_mod)?;
+                    rt.define_own_data_property(
+                        ns_ref,
+                        sym,
+                        JsValue::from_object(target_ns),
+                        PropertyAttrs::new(false, true, false),
+                    );
+                }
+                ResolvedExport::Ambiguous => {}
             }
-            ResolvedExport::Namespace(target_mod) => {
-                let target_ns = get_or_build_namespace(rt, &target_mod)?;
-                rt.define_own_data_property(
-                    ns_ref,
-                    sym,
-                    JsValue::from_object(target_ns),
-                    PropertyAttrs::new(false, true, false),
-                );
-            }
-            ResolvedExport::Ambiguous => {}
         }
-    }
-    let tag_str = rt.alloc_string("Module");
-    rt.define_own_data_property(
-        ns_ref,
-        SYM_WK_TO_STRING_TAG,
-        tag_str,
-        PropertyAttrs::new(false, false, false),
-    );
-    rt.heap.get_object_mut(ns_ref).extensible = false;
+        let tag_str = rt.alloc_string("Module");
+        rt.define_own_data_property(
+            ns_ref,
+            SYM_WK_TO_STRING_TAG,
+            tag_str,
+            PropertyAttrs::new(false, false, false),
+        );
+        rt.heap.get_object_mut(ns_ref).extensible = false;
+        Ok(())
+    })();
     rt.shadow.pop_to(saved);
+    build_res?;
 
     if let Some(rec) = rt.module_records.get_mut(spec) {
         rec.namespace_obj = Some(ns_ref);

@@ -3879,9 +3879,9 @@ impl Runtime {
             JsFunction::ParentRealmFn { target } => {
                 crate::shadow_realm::call_wrapped_parent_fn(self, target, args)
             }
-            JsFunction::WasmExportFn { table_slot, sig } => {
-                crate::wasm_api::call_wasm_export_fn(self, table_slot, &sig, args)
-            }
+            JsFunction::WasmExportFn {
+                table_slot, sig, ..
+            } => crate::wasm_api::call_wasm_export_fn(self, table_slot, &sig, args),
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;

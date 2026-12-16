@@ -694,6 +694,7 @@ pub enum JsFunction {
     ParentRealmFn { target: GcRef },
     /// Exported WebAssembly function backed by `__indirect_function_table` slot.
     WasmExportFn {
+        mod_ref: GcRef,
         table_slot: u32,
         sig: Box<crate::wasm_api::WasmFuncSig>,
     },
@@ -1066,6 +1067,8 @@ pub enum ObjectKind {
     /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
     ShadowRealm(u32),
     WasmModule(Box<crate::wasm_api::WasmModuleData>),
+    /// Keeps the backing `WebAssembly.Module` alive for as long as the instance lives.
+    WasmInstance(GcRef),
     WasmMemory(crate::wasm_api::WasmMemoryData),
     WasmTable(crate::wasm_api::WasmTableData),
     WasmGlobal(crate::wasm_api::WasmGlobalData),
@@ -1616,9 +1619,13 @@ impl Heap {
                                 }
                                 ObjectKind::Function(
                                     JsFunction::WrappedRealmFn { .. }
-                                    | JsFunction::ParentRealmFn { .. }
-                                    | JsFunction::WasmExportFn { .. },
+                                    | JsFunction::ParentRealmFn { .. },
                                 ) => {}
+                                ObjectKind::Function(JsFunction::WasmExportFn {
+                                    mod_ref, ..
+                                }) => {
+                                    children.push(*mod_ref);
+                                }
                                 ObjectKind::Proxy(p) => {
                                     if let Some(t) = p.target {
                                         children.push(t);
@@ -1733,6 +1740,9 @@ impl Heap {
                                 | ObjectKind::ArrayBuffer(_)
                                 | ObjectKind::ShadowRealm(_)
                                 | ObjectKind::WasmModule(_) => {}
+                                ObjectKind::WasmInstance(mod_ref) => {
+                                    children.push(*mod_ref);
+                                }
                                 ObjectKind::WasmMemory(m) => {
                                     children.push(m.buffer);
                                 }
@@ -1916,10 +1926,14 @@ impl Heap {
                         }
                     }
                 } else {
-                    if let HeapObj::Object(obj) = &s.obj
-                        && let ObjectKind::RegExp(re) = &obj.kind
-                    {
-                        crate::regexp_bridge::free(re.handle);
+                    if let HeapObj::Object(obj) = &s.obj {
+                        match &obj.kind {
+                            ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
+                            ObjectKind::WasmModule(wm) => {
+                                let _ = crate::host::host_module_unload(wm.mod_id);
+                            }
+                            _ => {}
+                        }
                     }
                     *slot = None;
                     self.free.push(idx as u32);
@@ -1990,10 +2004,14 @@ fn trace_generator_data(g: &GeneratorData, children: &mut Vec<GcRef>) {
 impl Drop for Heap {
     fn drop(&mut self) {
         for slot in self.slots.iter().flatten() {
-            if let HeapObj::Object(obj) = &slot.obj
-                && let ObjectKind::RegExp(re) = &obj.kind
-            {
-                crate::regexp_bridge::free(re.handle);
+            if let HeapObj::Object(obj) = &slot.obj {
+                match &obj.kind {
+                    ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
+                    ObjectKind::WasmModule(wm) => {
+                        let _ = crate::host::host_module_unload(wm.mod_id);
+                    }
+                    _ => {}
+                }
             }
         }
     }

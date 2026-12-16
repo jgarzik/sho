@@ -128,13 +128,13 @@ fn wrapped_fn_meta(rt: &mut Runtime, target: GcRef) -> (f64, String) {
 }
 
 fn alloc_wrapped_fn(rt: &mut Runtime, func: JsFunction, len: f64, name: &str) -> JsValue {
+    // Allocate `name_val` first because `alloc_string` may trigger GC, whereas
+    // `heap.alloc_object` and `define_own_data_property` do not trigger GC.
+    let name_val = rt.alloc_string(name.to_owned());
     let fref = rt.heap.alloc_object(JsObject::new_function(
         Some(rt.intrinsics.function_proto),
         func,
     ));
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(JsValue::from_object(fref));
-    let name_val = rt.alloc_string(name.to_owned());
     rt.define_own_data_property(
         fref,
         SYM_LENGTH,
@@ -147,7 +147,6 @@ fn alloc_wrapped_fn(rt: &mut Runtime, func: JsFunction, len: f64, name: &str) ->
         name_val,
         PropertyAttrs::new(false, false, true),
     );
-    rt.shadow.pop_to(saved);
     JsValue::from_object(fref)
 }
 
@@ -449,19 +448,27 @@ pub fn call_wrapped_child_fn(
         let child = &mut *child_ptr;
         let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
         let saved_sp = child.shadow.sp();
+        let mut stack_ok = true;
         for &wa in &wrapped_args {
-            let _ = child.shadow.push(wa);
+            if child.shadow.push(wa).is_none() {
+                stack_ok = false;
+                break;
+            }
         }
-        let res = match child.call_value(
-            JsValue::from_object(target),
-            JsValue::UNDEFINED,
-            &wrapped_args,
-        ) {
-            Ok(v) => Ok(v),
-            Err(JsThrow) => {
-                let exc = child.pending_exception;
-                child.pending_exception = JsValue::UNDEFINED;
-                Err(child.format_display(exc))
+        let res = if !stack_ok {
+            Err("Maximum call stack size exceeded".to_owned())
+        } else {
+            match child.call_value(
+                JsValue::from_object(target),
+                JsValue::UNDEFINED,
+                &wrapped_args,
+            ) {
+                Ok(v) => Ok(v),
+                Err(JsThrow) => {
+                    let exc = child.pending_exception;
+                    child.pending_exception = JsValue::UNDEFINED;
+                    Err(child.format_display(exc))
+                }
             }
         };
         child.shadow.pop_to(saved_sp);
@@ -509,19 +516,27 @@ pub fn call_wrapped_parent_fn(
     let call_res: Result<JsValue, String> = unsafe {
         let parent = &mut *parent_ptr;
         let saved_sp = parent.shadow.sp();
+        let mut stack_ok = true;
         for &wa in &wrapped_args {
-            let _ = parent.shadow.push(wa);
+            if parent.shadow.push(wa).is_none() {
+                stack_ok = false;
+                break;
+            }
         }
-        let res = match parent.call_value(
-            JsValue::from_object(target_in_parent),
-            JsValue::UNDEFINED,
-            &wrapped_args,
-        ) {
-            Ok(v) => Ok(v),
-            Err(JsThrow) => {
-                let exc = parent.pending_exception;
-                parent.pending_exception = JsValue::UNDEFINED;
-                Err(parent.format_display(exc))
+        let res = if !stack_ok {
+            Err("Maximum call stack size exceeded".to_owned())
+        } else {
+            match parent.call_value(
+                JsValue::from_object(target_in_parent),
+                JsValue::UNDEFINED,
+                &wrapped_args,
+            ) {
+                Ok(v) => Ok(v),
+                Err(JsThrow) => {
+                    let exc = parent.pending_exception;
+                    parent.pending_exception = JsValue::UNDEFINED;
+                    Err(parent.format_display(exc))
+                }
             }
         };
         parent.shadow.pop_to(saved_sp);

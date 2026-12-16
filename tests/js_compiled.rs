@@ -3038,8 +3038,19 @@ fn webassembly_js_api_backed_by_ring_enter() {
             g.value === 55 && +g === 55 && gi64.value === 99n && immutErr &&
             Object.prototype.toString.call(WebAssembly) === "[object WebAssembly]";
 
-        // 4. Async compile + instantiate
-        globalThis.__wasmRes = { valOk, execOk, compErrOk, objsOk };
+        // 4. GC reclamation of unreachable WebAssembly.Module handles via OP_MODULE_UNLOAD
+        //    (DEFAULT_MAX_DYNAMIC_MODULES = 256; allocating 300 ephemeral modules forces GC
+        //    reclamation while keeping `liveAdd` alive via WasmExportFn -> mod_ref tracing).
+        const liveAdd = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes)).exports.add;
+        let gcCount = 0;
+        for (let i = 0; i < 300; i++) {
+            const tmp = new WebAssembly.Module(wasmBytes);
+            if (tmp instanceof WebAssembly.Module) gcCount++;
+        }
+        const gcUnloadOk = gcCount === 300 && liveAdd(19, 23) === 42 && inst.exports.add(20, 22) === 42;
+
+        // 5. Async compile + instantiate
+        globalThis.__wasmRes = { valOk, execOk, compErrOk, objsOk, gcUnloadOk };
         WebAssembly.instantiate(wasmBytes).then(({ module, instance }) => {
             globalThis.__wasmRes.asyncOk =
                 module instanceof WebAssembly.Module &&
@@ -3051,6 +3062,6 @@ fn webassembly_js_api_backed_by_ring_enter() {
     ]);
     assert_eq!(
         replies[1],
-        r#"{"valOk":true,"execOk":true,"compErrOk":true,"objsOk":true,"asyncOk":true}"#
+        r#"{"valOk":true,"execOk":true,"compErrOk":true,"objsOk":true,"gcUnloadOk":true,"asyncOk":true}"#
     );
 }
