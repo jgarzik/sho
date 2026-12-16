@@ -765,14 +765,26 @@ impl Runtime {
         // String exotic own properties: `length` and integer character indices.
         if let Some(s_ref) = val.as_string_ref() {
             if key == SYM_LENGTH {
-                let len = self.heap.get_string(s_ref).encode_utf16().count();
+                let s = self.heap.get_string(s_ref);
+                let len = if s.is_ascii() {
+                    s.len()
+                } else {
+                    s.encode_utf16().count()
+                };
                 return Ok(JsValue::from_number(len as f64));
             }
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && let Some(ch) = self.heap.get_string(s_ref).chars().nth(idx)
             {
-                return Ok(self.alloc_string(ch.to_string()));
+                let s = self.heap.get_string(s_ref);
+                let ch = if s.is_ascii() {
+                    s.as_bytes().get(idx).map(|&b| (b as char).to_string())
+                } else {
+                    s.chars().nth(idx).map(|c| c.to_string())
+                };
+                if let Some(ch_s) = ch {
+                    return Ok(self.alloc_string(ch_s));
+                }
             }
         }
 
@@ -855,10 +867,16 @@ impl Runtime {
             {
                 return Ok(v);
             }
-            if let Some(s_ref) = val.as_string_ref()
-                && let Some(ch) = self.heap.get_string(s_ref).chars().nth(idx)
-            {
-                return Ok(self.alloc_string(ch.to_string()));
+            if let Some(s_ref) = val.as_string_ref() {
+                let s = self.heap.get_string(s_ref);
+                let ch = if s.is_ascii() {
+                    s.as_bytes().get(idx).map(|&b| (b as char).to_string())
+                } else {
+                    s.chars().nth(idx).map(|c| c.to_string())
+                };
+                if let Some(ch_s) = ch {
+                    return Ok(self.alloc_string(ch_s));
+                }
             }
         }
         let sym = self.to_property_key(key_val)?;
@@ -2212,6 +2230,33 @@ impl Runtime {
         if let (Some(a), Some(b)) = (lhs.as_number(), rhs.as_number()) {
             return Ok(JsValue::from_number(a + b));
         }
+        // Fast zero-temporary paths for common String + String / String + Int50 concatenations.
+        if let (Some(ls_ref), Some(rs_ref)) = (lhs.as_string_ref(), rhs.as_string_ref()) {
+            let ls = self.heap.get_string(ls_ref);
+            let rs = self.heap.get_string(rs_ref);
+            let mut out = String::with_capacity(ls.len() + rs.len());
+            out.push_str(ls);
+            out.push_str(rs);
+            return Ok(self.alloc_string(out));
+        }
+        if let (Some(ls_ref), Some(ri)) = (lhs.as_string_ref(), rhs.as_int()) {
+            let mut buf = [0u8; 24];
+            let num_s = fmt_i64_stack(ri, &mut buf);
+            let ls = self.heap.get_string(ls_ref);
+            let mut out = String::with_capacity(ls.len() + num_s.len());
+            out.push_str(ls);
+            out.push_str(num_s);
+            return Ok(self.alloc_string(out));
+        }
+        if let (Some(li), Some(rs_ref)) = (lhs.as_int(), rhs.as_string_ref()) {
+            let mut buf = [0u8; 24];
+            let num_s = fmt_i64_stack(li, &mut buf);
+            let rs = self.heap.get_string(rs_ref);
+            let mut out = String::with_capacity(num_s.len() + rs.len());
+            out.push_str(num_s);
+            out.push_str(rs);
+            return Ok(self.alloc_string(out));
+        }
         let saved_sp = self.shadow.sp();
         let lp = self.to_primitive_hint(lhs, ToPrimitiveHint::Default)?;
         if self.shadow.push(lp).is_none() {
@@ -3403,6 +3448,27 @@ impl Runtime {
             self.pending_exception = saved_exc;
         }
     }
+}
+
+/// Formats a signed 64-bit integer into a stack buffer with zero heap allocation.
+fn fmt_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    // SAFETY: `buf[i..]` contains only ASCII '-' and '0'..'9'.
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
 }
 
 #[cfg(test)]

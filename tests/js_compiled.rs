@@ -1489,3 +1489,44 @@ fn es_map_set_hash_index_churn_same_value_zero_and_gc_rebuild() {
         r#"[true,true,true,true,true,64,64,3969,false,true,false,true,true,3998000]"#
     );
 }
+
+#[test]
+fn es_string_ascii_and_unicode_fast_paths_and_concat() {
+    let out = eval_one(
+        r#"
+        const a = 'sho-wasm-' + 42;
+        const b = (-7) + '-neg';
+        const c = a + ':' + b;
+        const asciiOk =
+            a === 'sho-wasm-42' &&
+            b === '-7-neg' &&
+            c.length === 18 &&
+            a.slice(4, 8) === 'wasm' &&
+            a.slice(-2) === '42' &&
+            a.substring(8, 4) === 'wasm' &&
+            a.charAt(4) === 'w' &&
+            a.charCodeAt(4) === 119 &&
+            a.indexOf('wasm') === 4 &&
+            a.indexOf('wasm', 5) === -1 &&
+            'ababa'.lastIndexOf('ba') === 3 &&
+            'ababa'.lastIndexOf('ba', 2) === 1 &&
+            a.includes('wasm') &&
+            a.startsWith('sho') &&
+            a.endsWith('42') &&
+            a[4] === 'w';
+
+        const u = 'αβγδ-αβ';
+        const uniOk =
+            u.length === 7 &&
+            u.slice(1, 4) === 'βγδ' &&
+            u.substring(4, 1) === 'βγδ' &&
+            u.charAt(2) === 'γ' &&
+            u.charCodeAt(0) === 945 &&
+            u.indexOf('αβ', 1) === 5 &&
+            u.lastIndexOf('αβ', 4) === 0;
+
+        JSON.stringify([asciiOk, uniOk]);
+        "#,
+    );
+    assert_eq!(out, r#"[true,true]"#);
+}
