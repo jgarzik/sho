@@ -934,12 +934,16 @@ pub fn call_native(
             } else if v.is_object() {
                 Ok(v)
             } else {
-                let proto = match v.tag {
-                    crate::value::TAG_STRING => rt.intrinsics.string_proto,
-                    crate::value::TAG_NUMBER => rt.intrinsics.number_proto,
-                    crate::value::TAG_BOOL => rt.intrinsics.boolean_proto,
-                    crate::value::TAG_SYMBOL => rt.intrinsics.symbol_proto,
-                    _ => rt.intrinsics.object_proto,
+                let proto = if v.is_number() {
+                    rt.intrinsics.number_proto
+                } else if v.is_string() {
+                    rt.intrinsics.string_proto
+                } else if v.is_bool() {
+                    rt.intrinsics.boolean_proto
+                } else if v.is_symbol() {
+                    rt.intrinsics.symbol_proto
+                } else {
+                    rt.intrinsics.object_proto
                 };
                 let mut obj = JsObject::new_ordinary(Some(proto));
                 obj.kind = ObjectKind::BoxedPrimitive(v);
@@ -3645,12 +3649,16 @@ fn create_array_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) ->
     let target = if let Some(r) = this_arg.as_object_ref() {
         r
     } else {
-        let proto = match this_arg.tag {
-            crate::value::TAG_STRING => rt.intrinsics.string_proto,
-            crate::value::TAG_NUMBER => rt.intrinsics.number_proto,
-            crate::value::TAG_BOOL => rt.intrinsics.boolean_proto,
-            crate::value::TAG_SYMBOL => rt.intrinsics.symbol_proto,
-            _ => rt.intrinsics.object_proto,
+        let proto = if this_arg.is_number() {
+            rt.intrinsics.number_proto
+        } else if this_arg.is_string() {
+            rt.intrinsics.string_proto
+        } else if this_arg.is_bool() {
+            rt.intrinsics.boolean_proto
+        } else if this_arg.is_symbol() {
+            rt.intrinsics.symbol_proto
+        } else {
+            rt.intrinsics.object_proto
         };
         let mut boxed = JsObject::new_ordinary(Some(proto));
         boxed.kind = ObjectKind::BoxedPrimitive(this_arg);

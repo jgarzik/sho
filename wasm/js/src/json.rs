@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::gc::{ObjectKind, PropertySlot};
+use crate::gc::ObjectKind;
 use crate::intern::SYM_TO_JSON;
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, format_number};
@@ -124,10 +124,10 @@ fn stringify_value_rooted(
                 .iter()
                 .filter(|p| {
                     p.attrs.enumerable()
-                        && !matches!(
-                            obj.slots.get(p.slot as usize),
-                            None | Some(PropertySlot::Deleted)
-                        )
+                        && obj
+                            .slots
+                            .get(p.slot as usize)
+                            .is_some_and(|v| !v.is_empty())
                         && !p.key.is_symbol()
                 })
                 .map(|p| (rt.interner.get(p.key).to_owned(), p.key))

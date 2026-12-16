@@ -6,8 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::builtins;
 use crate::gc::{
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
-    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, PropertySlot,
-    ShadowStack, ShapeTable,
+    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, ShadowStack, ShapeTable,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
@@ -17,8 +16,8 @@ use crate::intern::{
     SYM_WK_ITERATOR, SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
-    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER,
-    TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
+    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_OBJECT,
+    TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
     parse_array_index_str, string_to_number, to_int32, to_uint32,
 };
 
@@ -629,15 +628,15 @@ impl Runtime {
             };
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
-            obj.slots[prop.slot as usize] = PropertySlot::Data(val);
+            obj.slots[prop.slot as usize] = val;
         } else {
             let (new_shape, slot) = self.shapes.transition_add(shape, key, attrs);
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
             if slot >= obj.slots.len() {
-                obj.slots.resize(slot + 1, PropertySlot::Deleted);
+                obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
-            obj.slots[slot] = PropertySlot::Data(val);
+            obj.slots[slot] = val;
         }
     }
 
@@ -652,18 +651,33 @@ impl Runtime {
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
         let shape = self.heap.get_object(obj_ref).shape;
         if let Some(prop) = self.shapes.lookup(shape, key) {
-            let new_shape = self.shapes.transition_reconfigure(shape, key, acc_attrs);
-            let obj = self.heap.get_object_mut(obj_ref);
-            obj.shape = new_shape;
-            obj.slots[prop.slot as usize] = PropertySlot::Accessor { getter, setter };
+            let new_shape = if prop.attrs == acc_attrs {
+                shape
+            } else {
+                self.shapes.transition_reconfigure(shape, key, acc_attrs)
+            };
+            let existing_acc =
+                self.heap.get_object(obj_ref).slots[prop.slot as usize].as_accessor_ref();
+            if let Some(acc_ref) = existing_acc {
+                self.heap.get_object_mut(obj_ref).shape = new_shape;
+                self.heap.set_accessor(acc_ref, getter, setter);
+            } else {
+                self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
+                let acc_ref = self.heap.alloc_accessor(getter, setter);
+                let obj = self.heap.get_object_mut(obj_ref);
+                obj.shape = new_shape;
+                obj.slots[prop.slot as usize] = JsValue::from_accessor(acc_ref);
+            }
         } else {
+            self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
+            let acc_ref = self.heap.alloc_accessor(getter, setter);
             let (new_shape, slot) = self.shapes.transition_add(shape, key, acc_attrs);
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
             if slot >= obj.slots.len() {
-                obj.slots.resize(slot + 1, PropertySlot::Deleted);
+                obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
-            obj.slots[slot] = PropertySlot::Accessor { getter, setter };
+            obj.slots[slot] = JsValue::from_accessor(acc_ref);
         }
     }
 
@@ -717,10 +731,12 @@ impl Runtime {
 
     /// Returns the effective prototype chain entry point for any non-nullish value.
     fn prototype_for_value(&self, val: JsValue) -> Option<GcRef> {
-        match val.tag {
+        if val.is_number() {
+            return Some(self.intrinsics.number_proto);
+        }
+        match val.hi_tag() {
             TAG_OBJECT => val.as_object_ref(),
             TAG_STRING => Some(self.intrinsics.string_proto),
-            TAG_NUMBER => Some(self.intrinsics.number_proto),
             TAG_BOOL => Some(self.intrinsics.boolean_proto),
             TAG_SYMBOL => Some(self.intrinsics.symbol_proto),
             _ => None,
@@ -806,15 +822,15 @@ impl Runtime {
             };
             if let Some(prop) = self.shapes.lookup(shape, key) {
                 let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
-                match slot {
-                    PropertySlot::Data(v) => return Ok(v),
-                    PropertySlot::Accessor { getter, .. } => {
-                        if getter.is_undefined() {
-                            return Ok(JsValue::UNDEFINED);
-                        }
-                        return self.call_value(getter, receiver, &[]);
+                if !slot.is_special_slot() {
+                    return Ok(slot);
+                }
+                if let Some(acc_ref) = slot.as_accessor_ref() {
+                    let (getter, _) = self.heap.get_accessor(acc_ref);
+                    if getter.is_undefined() {
+                        return Ok(JsValue::UNDEFINED);
                     }
-                    PropertySlot::Deleted => {}
+                    return self.call_value(getter, receiver, &[]);
                 }
             }
             cur = proto;
@@ -926,37 +942,34 @@ impl Runtime {
         let own_shape = self.heap.get_object(obj_ref).shape;
         if let Some(prop) = self.shapes.lookup(own_shape, key) {
             let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
-            match slot {
-                PropertySlot::Data(_) => {
-                    if !prop.attrs.writable() {
-                        if strict {
-                            let k = self.format_key(key);
-                            self.throw_type_error(&format!(
-                                "Cannot assign to read only property '{k}'"
-                            ));
-                            return Err(JsThrow);
-                        }
-                        return Ok(false);
+            if !slot.is_special_slot() {
+                if !prop.attrs.writable() {
+                    if strict {
+                        let k = self.format_key(key);
+                        self.throw_type_error(&format!(
+                            "Cannot assign to read only property '{k}'"
+                        ));
+                        return Err(JsThrow);
                     }
-                    self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] =
-                        PropertySlot::Data(new_val);
-                    return Ok(true);
+                    return Ok(false);
                 }
-                PropertySlot::Accessor { setter, .. } => {
-                    if setter.is_undefined() {
-                        if strict {
-                            let k = self.format_key(key);
-                            self.throw_type_error(&format!(
-                                "Cannot set property '{k}' which has only a getter"
-                            ));
-                            return Err(JsThrow);
-                        }
-                        return Ok(false);
+                self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
+                return Ok(true);
+            }
+            if let Some(acc_ref) = slot.as_accessor_ref() {
+                let (_, setter) = self.heap.get_accessor(acc_ref);
+                if setter.is_undefined() {
+                    if strict {
+                        let k = self.format_key(key);
+                        self.throw_type_error(&format!(
+                            "Cannot set property '{k}' which has only a getter"
+                        ));
+                        return Err(JsThrow);
                     }
-                    self.call_value(setter, val, &[new_val])?;
-                    return Ok(true);
+                    return Ok(false);
                 }
-                PropertySlot::Deleted => {}
+                self.call_value(setter, val, &[new_val])?;
+                return Ok(true);
             }
         }
 
@@ -974,35 +987,33 @@ impl Runtime {
             };
             if let Some(prop) = self.shapes.lookup(shape, key) {
                 let slot = self.heap.get_object(proto_ref).slots[prop.slot as usize];
-                match slot {
-                    PropertySlot::Accessor { setter, .. } => {
-                        if setter.is_undefined() {
-                            if strict {
-                                let k = self.format_key(key);
-                                self.throw_type_error(&format!(
-                                    "Cannot set property '{k}' which has only a getter"
-                                ));
-                                return Err(JsThrow);
-                            }
-                            return Ok(false);
+                if !slot.is_special_slot() {
+                    if !prop.attrs.writable() {
+                        if strict {
+                            let k = self.format_key(key);
+                            self.throw_type_error(&format!(
+                                "Cannot assign to read only property '{k}'"
+                            ));
+                            return Err(JsThrow);
                         }
-                        self.call_value(setter, val, &[new_val])?;
-                        return Ok(true);
+                        return Ok(false);
                     }
-                    PropertySlot::Data(_) => {
-                        if !prop.attrs.writable() {
-                            if strict {
-                                let k = self.format_key(key);
-                                self.throw_type_error(&format!(
-                                    "Cannot assign to read only property '{k}'"
-                                ));
-                                return Err(JsThrow);
-                            }
-                            return Ok(false);
+                    break;
+                }
+                if let Some(acc_ref) = slot.as_accessor_ref() {
+                    let (_, setter) = self.heap.get_accessor(acc_ref);
+                    if setter.is_undefined() {
+                        if strict {
+                            let k = self.format_key(key);
+                            self.throw_type_error(&format!(
+                                "Cannot set property '{k}' which has only a getter"
+                            ));
+                            return Err(JsThrow);
                         }
-                        break;
+                        return Ok(false);
                     }
-                    PropertySlot::Deleted => {}
+                    self.call_value(setter, val, &[new_val])?;
+                    return Ok(true);
                 }
             }
             cur = next_proto;
@@ -1118,7 +1129,7 @@ impl Runtime {
         let obj = self.heap.get_object_mut(obj_ref);
         obj.shape = new_shape;
         if let Some(s) = deleted_slot {
-            obj.slots[s] = PropertySlot::Deleted;
+            obj.slots[s] = JsValue::EMPTY;
         }
         Ok(true)
     }
@@ -1480,10 +1491,10 @@ impl Runtime {
         for p in &shape.props {
             if p.attrs.enumerable()
                 && !p.key.is_symbol()
-                && !matches!(
-                    obj.slots.get(p.slot as usize),
-                    None | Some(PropertySlot::Deleted)
-                )
+                && obj
+                    .slots
+                    .get(p.slot as usize)
+                    .is_some_and(|v| !v.is_empty())
             {
                 keys.push(self.interner.get(p.key).to_owned());
             }
@@ -1508,10 +1519,10 @@ impl Runtime {
         let mut sym_keys = Vec::new();
         for p in &shape.props {
             if p.attrs.enumerable()
-                && !matches!(
-                    obj.slots.get(p.slot as usize),
-                    None | Some(PropertySlot::Deleted)
-                )
+                && obj
+                    .slots
+                    .get(p.slot as usize)
+                    .is_some_and(|v| !v.is_empty())
             {
                 if p.key.is_symbol() {
                     sym_keys.push(p.key);
@@ -1531,10 +1542,10 @@ impl Runtime {
         let mut out = Vec::new();
         for p in &shape.props {
             if let Some(sym_id) = p.key.as_js_symbol()
-                && !matches!(
-                    obj.slots.get(p.slot as usize),
-                    None | Some(PropertySlot::Deleted)
-                )
+                && obj
+                    .slots
+                    .get(p.slot as usize)
+                    .is_some_and(|v| !v.is_empty())
             {
                 out.push(sym_id);
             }
@@ -1640,10 +1651,10 @@ impl Runtime {
                 }
                 g
             } else if let Some(ex) = existing
-                && let PropertySlot::Accessor { getter, .. } =
-                    self.heap.get_object(obj_ref).slots[ex.slot as usize]
+                && let Some(acc_ref) =
+                    self.heap.get_object(obj_ref).slots[ex.slot as usize].as_accessor_ref()
             {
-                getter
+                self.heap.get_accessor(acc_ref).0
             } else {
                 JsValue::UNDEFINED
             };
@@ -1666,10 +1677,10 @@ impl Runtime {
                 }
                 s
             } else if let Some(ex) = existing
-                && let PropertySlot::Accessor { setter, .. } =
-                    self.heap.get_object(obj_ref).slots[ex.slot as usize]
+                && let Some(acc_ref) =
+                    self.heap.get_object(obj_ref).slots[ex.slot as usize].as_accessor_ref()
             {
-                setter
+                self.heap.get_accessor(acc_ref).1
             } else {
                 JsValue::UNDEFINED
             };
@@ -1690,10 +1701,13 @@ impl Runtime {
             };
             let value = if has_value {
                 self.get_property_sym(desc, SYM_VALUE)?
-            } else if let Some(ex) = existing
-                && let PropertySlot::Data(v) = self.heap.get_object(obj_ref).slots[ex.slot as usize]
-            {
-                v
+            } else if let Some(ex) = existing {
+                let s = self.heap.get_object(obj_ref).slots[ex.slot as usize];
+                if !s.is_special_slot() {
+                    s
+                } else {
+                    JsValue::UNDEFINED
+                }
             } else {
                 JsValue::UNDEFINED
             };
@@ -1705,10 +1719,8 @@ impl Runtime {
                     self.throw_type_error("Cannot redefine non-configurable property");
                     return Err(JsThrow);
                 }
-                if let PropertySlot::Data(old) =
-                    self.heap.get_object(obj_ref).slots[ex.slot as usize]
-                    && !self.same_value(old, value)
-                {
+                let old = self.heap.get_object(obj_ref).slots[ex.slot as usize];
+                if !old.is_special_slot() && !self.same_value(old, value) {
                     self.throw_type_error("Cannot redefine non-configurable property");
                     return Err(JsThrow);
                 }
@@ -1790,23 +1802,28 @@ impl Runtime {
             return JsValue::UNDEFINED;
         };
         let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
+        if slot.is_empty() {
+            return JsValue::UNDEFINED;
+        }
+        let saved_sp = self.shadow.sp();
+        let pushed = self.shadow.push(slot).is_some();
         let d = self.alloc_ordinary_object();
         let dr = d.as_object_ref().unwrap();
-        match slot {
-            PropertySlot::Data(v) => {
-                self.define_own_data_property(dr, SYM_VALUE, v, PropertyAttrs::DATA_DEFAULT);
-                self.define_own_data_property(
-                    dr,
-                    SYM_WRITABLE,
-                    JsValue::from_bool(prop.attrs.writable()),
-                    PropertyAttrs::DATA_DEFAULT,
-                );
-            }
-            PropertySlot::Accessor { getter, setter } => {
-                self.define_own_data_property(dr, SYM_GET, getter, PropertyAttrs::DATA_DEFAULT);
-                self.define_own_data_property(dr, SYM_SET, setter, PropertyAttrs::DATA_DEFAULT);
-            }
-            PropertySlot::Deleted => return JsValue::UNDEFINED,
+        if let Some(acc_ref) = slot.as_accessor_ref() {
+            let (getter, setter) = self.heap.get_accessor(acc_ref);
+            self.define_own_data_property(dr, SYM_GET, getter, PropertyAttrs::DATA_DEFAULT);
+            self.define_own_data_property(dr, SYM_SET, setter, PropertyAttrs::DATA_DEFAULT);
+        } else {
+            self.define_own_data_property(dr, SYM_VALUE, slot, PropertyAttrs::DATA_DEFAULT);
+            self.define_own_data_property(
+                dr,
+                SYM_WRITABLE,
+                JsValue::from_bool(prop.attrs.writable()),
+                PropertyAttrs::DATA_DEFAULT,
+            );
+        }
+        if pushed {
+            self.shadow.pop_to(saved_sp);
         }
         self.define_own_data_property(
             dr,
@@ -1889,11 +1906,13 @@ impl Runtime {
 
     #[inline]
     pub fn typeof_str(&self, val: JsValue) -> &'static str {
-        match val.tag {
+        if val.is_number() {
+            return "number";
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED => "undefined",
             TAG_NULL => "object",
             TAG_BOOL => "boolean",
-            TAG_NUMBER => "number",
             TAG_STRING => "string",
             TAG_SYMBOL => "symbol",
             TAG_OBJECT => {
@@ -1909,14 +1928,17 @@ impl Runtime {
 
     #[inline]
     pub fn to_boolean(&self, val: JsValue) -> bool {
-        match val.tag {
+        if let Some(i) = val.as_int() {
+            return i != 0;
+        }
+        if val.is_f64() {
+            let n = f64::from_bits(val.to_bits());
+            return n != 0.0 && !n.is_nan();
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED | TAG_NULL | TAG_EMPTY => false,
-            TAG_BOOL => val.payload != 0,
-            TAG_NUMBER => {
-                let n = f64::from_bits(val.payload);
-                n != 0.0 && !n.is_nan()
-            }
-            TAG_STRING => !self.heap.get_string(GcRef(val.payload as u32)).is_empty(),
+            TAG_BOOL => val.lo_u32() != 0,
+            TAG_STRING => !self.heap.get_string(GcRef(val.lo_u32())).is_empty(),
             TAG_OBJECT | TAG_SYMBOL => true,
             _ => false,
         }
@@ -1993,14 +2015,14 @@ impl Runtime {
     }
 
     pub fn to_number(&mut self, val: JsValue) -> JsResult<f64> {
-        match val.tag {
+        if let Some(n) = val.as_number() {
+            return Ok(n);
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED => Ok(f64::NAN),
             TAG_NULL => Ok(0.0),
-            TAG_BOOL => Ok(if val.payload != 0 { 1.0 } else { 0.0 }),
-            TAG_NUMBER => Ok(f64::from_bits(val.payload)),
-            TAG_STRING => Ok(string_to_number(
-                self.heap.get_string(GcRef(val.payload as u32)),
-            )),
+            TAG_BOOL => Ok(if val.lo_u32() != 0 { 1.0 } else { 0.0 }),
+            TAG_STRING => Ok(string_to_number(self.heap.get_string(GcRef(val.lo_u32())))),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a number");
                 Err(JsThrow)
@@ -2014,12 +2036,17 @@ impl Runtime {
     }
 
     pub fn to_string_rust(&mut self, val: JsValue) -> JsResult<String> {
-        match val.tag {
+        if let Some(i) = val.as_int() {
+            return Ok(i.to_string());
+        }
+        if val.is_f64() {
+            return Ok(format_number(f64::from_bits(val.to_bits())));
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED => Ok("undefined".to_owned()),
             TAG_NULL => Ok("null".to_owned()),
-            TAG_BOOL => Ok(if val.payload != 0 { "true" } else { "false" }.to_owned()),
-            TAG_NUMBER => Ok(format_number(f64::from_bits(val.payload))),
-            TAG_STRING => Ok(self.heap.get_string(GcRef(val.payload as u32)).to_owned()),
+            TAG_BOOL => Ok(if val.lo_u32() != 0 { "true" } else { "false" }.to_owned()),
+            TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).to_owned()),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a string");
                 Err(JsThrow)
@@ -2054,40 +2081,47 @@ impl Runtime {
     }
 
     pub fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
-        if a.tag != b.tag {
+        if a.is_number() && b.is_number() {
+            if a.is_int() && b.is_int() {
+                return a.to_bits() == b.to_bits();
+            }
+            return a.as_number().unwrap() == b.as_number().unwrap();
+        }
+        if a.hi_tag() != b.hi_tag() {
             return false;
         }
-        match a.tag {
+        match a.hi_tag() {
             TAG_UNDEFINED | TAG_NULL => true,
-            TAG_BOOL | TAG_OBJECT | TAG_SYMBOL => a.payload == b.payload,
-            TAG_NUMBER => f64::from_bits(a.payload) == f64::from_bits(b.payload),
+            TAG_BOOL | TAG_OBJECT | TAG_SYMBOL => a.to_bits() == b.to_bits(),
             TAG_STRING => {
-                self.heap.get_string(GcRef(a.payload as u32))
-                    == self.heap.get_string(GcRef(b.payload as u32))
+                self.heap.get_string(GcRef(a.lo_u32())) == self.heap.get_string(GcRef(b.lo_u32()))
             }
             _ => false,
         }
     }
 
     pub fn same_value(&self, a: JsValue, b: JsValue) -> bool {
-        if a.tag != b.tag {
-            return false;
-        }
-        if a.tag == TAG_NUMBER {
-            let na = f64::from_bits(a.payload);
-            let nb = f64::from_bits(b.payload);
+        if a.is_number() && b.is_number() {
+            if a.is_int() && b.is_int() {
+                return a.to_bits() == b.to_bits();
+            }
+            let na = a.as_number().unwrap();
+            let nb = b.as_number().unwrap();
             if na.is_nan() && nb.is_nan() {
                 return true;
             }
-            return a.payload == b.payload;
+            return na.to_bits() == nb.to_bits();
         }
         self.strict_eq(a, b)
     }
 
     pub fn same_value_zero(&self, a: JsValue, b: JsValue) -> bool {
-        if a.tag == TAG_NUMBER && b.tag == TAG_NUMBER {
-            let na = f64::from_bits(a.payload);
-            let nb = f64::from_bits(b.payload);
+        if a.is_number() && b.is_number() {
+            if a.is_int() && b.is_int() {
+                return a.to_bits() == b.to_bits();
+            }
+            let na = a.as_number().unwrap();
+            let nb = b.as_number().unwrap();
             if na.is_nan() && nb.is_nan() {
                 return true;
             }
@@ -2097,7 +2131,10 @@ impl Runtime {
     }
 
     pub fn abstract_eq(&mut self, a: JsValue, b: JsValue) -> JsResult<bool> {
-        if a.tag == b.tag {
+        if a.is_number() && b.is_number() {
+            return Ok(self.strict_eq(a, b));
+        }
+        if !a.is_number() && !b.is_number() && a.hi_tag() == b.hi_tag() {
             return Ok(self.strict_eq(a, b));
         }
         if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
@@ -2111,12 +2148,12 @@ impl Runtime {
             let na = self.to_number(a)?;
             return Ok(na == b.as_number().unwrap());
         }
-        if a.is_bool() {
-            let na = JsValue::from_number(if a.payload != 0 { 1.0 } else { 0.0 });
+        if let Some(ba) = a.as_bool() {
+            let na = JsValue::from_i32(i32::from(ba));
             return self.abstract_eq(na, b);
         }
-        if b.is_bool() {
-            let nb = JsValue::from_number(if b.payload != 0 { 1.0 } else { 0.0 });
+        if let Some(bb) = b.as_bool() {
+            let nb = JsValue::from_i32(i32::from(bb));
             return self.abstract_eq(a, nb);
         }
         if (a.is_string() || a.is_number() || a.is_symbol()) && b.is_object() {
@@ -3337,9 +3374,9 @@ mod tests {
     use crate::json;
 
     #[test]
-    fn js_value_128bit_alignment_and_ieee754_semantics() {
-        assert_eq!(std::mem::size_of::<JsValue>(), 16);
-        assert_eq!(std::mem::align_of::<JsValue>(), 16);
+    fn js_value_64bit_nan_boxing_and_ieee754_semantics() {
+        assert_eq!(std::mem::size_of::<JsValue>(), 8);
+        assert_eq!(std::mem::align_of::<JsValue>(), 8);
 
         let rt = Runtime::new();
         let pos_zero = JsValue::from_number(0.0);
@@ -3400,6 +3437,98 @@ mod tests {
         rt.shadow.pop_to(saved_sp);
         let freed2 = rt.gc_collect();
         assert_eq!(freed2, 2);
+        assert_eq!(rt.heap.live_count(), baseline);
+    }
+
+    #[test]
+    fn boxed_accessor_slots_trace_and_collect_cycles() {
+        let mut rt = Runtime::new();
+        rt.gc_collect();
+        let baseline = rt.heap.live_count();
+
+        let sym_prop = rt.interner.intern("prop");
+        let saved_sp = rt.shadow.sp();
+
+        // Rooted object with a boxed accessor whose getter/setter closures close over a string.
+        let host = rt.alloc_ordinary_object();
+        let host_ref = host.as_object_ref().unwrap();
+        let env_ref = rt.alloc_env(None, 1);
+        let secret = rt.alloc_string("kept-via-accessor".to_owned());
+        rt.heap.get_env_mut(env_ref).slots[0] = secret;
+        let getter_ref =
+            rt.alloc_compiled_fn(0, 10, 0, Some(env_ref), false, false, true, false, "get");
+        let setter_ref =
+            rt.alloc_compiled_fn(0, 11, 1, Some(env_ref), false, false, true, false, "set");
+        rt.define_own_accessor_property(
+            host_ref,
+            sym_prop,
+            JsValue::from_object(getter_ref),
+            JsValue::from_object(setter_ref),
+            PropertyAttrs::new(false, true, true),
+        );
+        rt.shadow.push(host).unwrap();
+
+        // Unreachable object with an accessor whose getter closes back over the object (cycle).
+        let dead = rt.alloc_ordinary_object();
+        let dead_ref = dead.as_object_ref().unwrap();
+        let dead_env = rt.alloc_env(None, 1);
+        rt.heap.get_env_mut(dead_env).slots[0] = dead;
+        let dead_get =
+            rt.alloc_compiled_fn(0, 12, 0, Some(dead_env), false, false, true, false, "dead");
+        rt.define_own_accessor_property(
+            dead_ref,
+            sym_prop,
+            JsValue::from_object(dead_get),
+            JsValue::UNDEFINED,
+            PropertyAttrs::new(false, true, true),
+        );
+
+        let acc_ref = rt.heap.get_object(host_ref).slots[0]
+            .as_accessor_ref()
+            .expect("accessor slot holds HeapObj::Accessor ref");
+        let dead_acc_ref = rt.heap.get_object(dead_ref).slots[0]
+            .as_accessor_ref()
+            .expect("dead accessor slot holds HeapObj::Accessor ref");
+
+        // GC must keep host, its HeapObj::Accessor, getter, setter, env, and captured string alive,
+        // while reclaiming the dead accessor cycle (object + accessor + getter + name + env).
+        let freed = rt.gc_collect();
+        assert_eq!(freed, 5);
+        assert!(rt.heap.is_live(host_ref));
+        assert!(rt.heap.is_live(acc_ref));
+        assert!(rt.heap.is_live(getter_ref));
+        assert!(rt.heap.is_live(setter_ref));
+        assert!(rt.heap.is_live(env_ref));
+        assert!(rt.heap.is_live(secret.as_string_ref().unwrap()));
+        assert!(!rt.heap.is_live(dead_ref));
+        assert!(!rt.heap.is_live(dead_acc_ref));
+        assert!(!rt.heap.is_live(dead_get));
+        assert!(!rt.heap.is_live(dead_env));
+
+        // Redefining an existing accessor with matching attributes must update in place
+        // without leaking new `HeapObj::Accessor` entries or shapes.
+        let live_before = rt.heap.live_count();
+        let shape_before = rt.heap.get_object(host_ref).shape;
+        for _ in 0..16 {
+            rt.define_own_accessor_property(
+                host_ref,
+                sym_prop,
+                JsValue::from_object(getter_ref),
+                JsValue::from_object(setter_ref),
+                PropertyAttrs::new(false, true, true),
+            );
+        }
+        assert_eq!(rt.heap.live_count(), live_before);
+        assert_eq!(rt.heap.get_object(host_ref).shape, shape_before);
+        assert_eq!(
+            rt.heap.get_object(host_ref).slots[0].as_accessor_ref(),
+            Some(acc_ref)
+        );
+
+        // Unroot host -> all live objects (host + accessor + getter + setter + 2 names + env + secret) collected.
+        rt.shadow.pop_to(saved_sp);
+        let freed2 = rt.gc_collect();
+        assert_eq!(freed2, 8);
         assert_eq!(rt.heap.live_count(), baseline);
     }
 

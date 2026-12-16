@@ -1343,3 +1343,74 @@ fn es_map_set_live_mutation_during_iteration_and_foreach() {
         r#"[[1,2,3,4],0,[1,3,4,2],[1,99],1,["a:1","b:2","c:3","d:4"],0,[10,20,30,40],0,["x=1","z=3","w=4"],3,["survivor"],1]"#
     );
 }
+
+#[test]
+fn es_nan_boxing_int50_overflow_neg_zero_and_bitwise_edge_cases() {
+    let out = eval_one(
+        r#"
+        const INT50_MAX = 562949953421311;  // 2^49 - 1
+        const INT50_MIN = -562949953421312; // -2^49
+
+        // 1. Int50 overflow promotion on +, -, ++, --, *, unary -
+        const addOv = INT50_MAX + 1;
+        const subOv = INT50_MIN - 1;
+        let incOv = INT50_MAX;
+        const incPre = incOv++;
+        let decOv = INT50_MIN;
+        const decPre = decOv--;
+        const negMin = -INT50_MIN;
+        const mulBig = 100000000 * 100000000;
+
+        // 2. Negative zero preservation across unary -, *, /, and Object.is
+        const z = 0;
+        const negZ1 = -z;
+        const negZ2 = (-1) * 0;
+        const negZ3 = 0 * (-5);
+        const negZ4 = 0 / (-1);
+        const negZOk = Object.is(negZ1, -0)
+            && !Object.is(negZ1, 0)
+            && (negZ1 === 0)
+            && Object.is(negZ2, -0)
+            && Object.is(negZ3, -0)
+            && Object.is(negZ4, -0)
+            && (1 / negZ1 === -Infinity);
+
+        // 3. Mixed Int50 / f64 equality & NaN semantics (including hardware QNaN from 0/0)
+        const f42 = 41.5 + 0.5;
+        const mixedEq = (42 === f42) && Object.is(42, f42) && (42 == f42) && !(42 !== f42);
+        const hwNan = 0 / 0;
+        const nanOk = Object.is(hwNan, NaN) && !(hwNan === hwNan) && Number.isNaN(hwNan) && Number.isNaN(-hwNan);
+
+        // 4. Bitwise ops on negative and >32-bit Int50 values
+        const big = 5000000000; // 0x1_2A05_F200 -> low32 = 0x2A05_F200 = 705032704
+        const bitAnd = big & 0xffffffff;
+        const bitUshr = (-1) >>> 0;
+        const bitShr = (-8) >> 1;
+        const bitShl = 1 << 31;
+        const bitXor = (-1) ^ 0;
+
+        JSON.stringify([
+            addOv,
+            subOv,
+            incPre,
+            incOv,
+            decPre,
+            decOv,
+            negMin,
+            mulBig,
+            negZOk,
+            mixedEq,
+            nanOk,
+            bitAnd,
+            bitUshr,
+            bitShr,
+            bitShl,
+            bitXor
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[562949953421312,-562949953421313,562949953421311,562949953421312,-562949953421312,-562949953421313,562949953421312,10000000000000000,true,true,true,705032704,4294967295,-4,-2147483648,-1]"#
+    );
+}

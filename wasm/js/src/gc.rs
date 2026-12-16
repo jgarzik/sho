@@ -6,8 +6,8 @@
 
 use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
-/// Fixed capacity of the 16-byte-aligned linear-memory shadow root stack
-/// (`16_384 * 16 = 256 KiB`). Because the backing buffer never reallocates,
+/// Fixed capacity of the 8-byte-aligned linear-memory shadow root stack
+/// (`16_384 * 8 = 128 KiB`). Because the backing buffer never reallocates,
 /// compiled WASM functions cache its linear-memory base address in their
 /// prologue for direct inline slot loads/stores while keeping every live
 /// value precisely GC-rooted.
@@ -84,14 +84,6 @@ impl PropertyAttrs {
     pub const fn is_accessor(self) -> bool {
         (self.0 & Self::ACCESSOR.0) != 0
     }
-}
-
-/// Property storage slot inside a [`JsObject`].
-#[derive(Clone, Copy, Debug)]
-pub enum PropertySlot {
-    Data(JsValue),
-    Accessor { getter: JsValue, setter: JsValue },
-    Deleted,
 }
 
 /// Property entry stored in a [`Shape`].
@@ -622,12 +614,14 @@ pub enum ObjectKind {
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
-/// own property slots, extensibility flag, and optional specialized payload.
+/// compact 8-byte property slots (`JsValue`, with `JsValue::EMPTY` for deleted
+/// properties and `TAG_ACCESSOR` pointing to a GC-boxed [`HeapObj::Accessor`]),
+/// extensibility flag, and optional specialized payload.
 #[derive(Clone, Debug)]
 pub struct JsObject {
     pub shape: ShapeId,
     pub proto: Option<GcRef>,
-    pub slots: Vec<PropertySlot>,
+    pub slots: Vec<JsValue>,
     pub extensible: bool,
     pub kind: ObjectKind,
 }
@@ -687,6 +681,7 @@ pub enum HeapObj {
     String(String),
     Object(JsObject),
     Env(JsEnv),
+    Accessor { getter: JsValue, setter: JsValue },
 }
 
 struct HeapSlot {
@@ -694,7 +689,7 @@ struct HeapSlot {
     obj: HeapObj,
 }
 
-/// Fixed-capacity 16-byte-aligned linear-memory shadow stack for precise GC
+/// Fixed-capacity 8-byte-aligned linear-memory shadow stack for precise GC
 /// rooting of active compiled JS frames, locals, temporaries, and arguments.
 ///
 /// Backed by a raw heap allocation (`NonNull<JsValue>`) accessed exclusively
@@ -725,7 +720,7 @@ impl ShadowStack {
     pub fn new() -> Self {
         let cap = SHADOW_STACK_CAPACITY;
         let layout = std::alloc::Layout::array::<JsValue>(cap).expect("shadow stack layout");
-        // SAFETY: `cap > 0` and `size_of::<JsValue>() == 16`, so layout size is non-zero.
+        // SAFETY: `cap > 0` and `size_of::<JsValue>() == 8`, so layout size is non-zero.
         let raw = unsafe { std::alloc::alloc(layout).cast::<JsValue>() };
         let ptr =
             std::ptr::NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
@@ -879,6 +874,11 @@ impl Heap {
     }
 
     #[inline]
+    pub fn alloc_accessor(&mut self, getter: JsValue, setter: JsValue) -> GcRef {
+        self.alloc(HeapObj::Accessor { getter, setter })
+    }
+
+    #[inline]
     pub fn get(&self, r: GcRef) -> &HeapObj {
         &self.slots[r.0 as usize]
             .as_ref()
@@ -939,6 +939,25 @@ impl Heap {
         }
     }
 
+    #[inline]
+    pub fn get_accessor(&self, r: GcRef) -> (JsValue, JsValue) {
+        match self.get(r) {
+            HeapObj::Accessor { getter, setter } => (*getter, *setter),
+            _ => panic!("expected HeapObj::Accessor"),
+        }
+    }
+
+    #[inline]
+    pub fn set_accessor(&mut self, r: GcRef, new_getter: JsValue, new_setter: JsValue) {
+        match self.get_mut(r) {
+            HeapObj::Accessor { getter, setter } => {
+                *getter = new_getter;
+                *setter = new_setter;
+            }
+            _ => panic!("expected HeapObj::Accessor"),
+        }
+    }
+
     /// Executes a complete stop-the-world mark-sweep collection from `roots`,
     /// reclaiming unreachable objects (including arbitrary reference cycles)
     /// and returning the number of freed heap slots.
@@ -960,6 +979,14 @@ impl Heap {
             if let Some(Some(slot)) = self.slots.get(r.0 as usize) {
                 match &slot.obj {
                     HeapObj::String(_) => {}
+                    HeapObj::Accessor { getter, setter } => {
+                        if let Some(c) = getter.as_gc_ref() {
+                            children.push(c);
+                        }
+                        if let Some(c) = setter.as_gc_ref() {
+                            children.push(c);
+                        }
+                    }
                     HeapObj::Env(env) => {
                         if let Some(p) = env.parent {
                             children.push(p);
@@ -974,22 +1001,9 @@ impl Heap {
                         if let Some(p) = obj.proto {
                             children.push(p);
                         }
-                        for prop in &obj.slots {
-                            match *prop {
-                                PropertySlot::Data(v) => {
-                                    if let Some(c) = v.as_gc_ref() {
-                                        children.push(c);
-                                    }
-                                }
-                                PropertySlot::Accessor { getter, setter } => {
-                                    if let Some(c) = getter.as_gc_ref() {
-                                        children.push(c);
-                                    }
-                                    if let Some(c) = setter.as_gc_ref() {
-                                        children.push(c);
-                                    }
-                                }
-                                PropertySlot::Deleted => {}
+                        for &v in &obj.slots {
+                            if let Some(c) = v.as_gc_ref() {
+                                children.push(c);
                             }
                         }
                         match &obj.kind {

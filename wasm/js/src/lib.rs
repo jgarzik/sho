@@ -4,8 +4,8 @@
 //! Compiles ES6+ JavaScript directly to validated WebAssembly binaries inside
 //! the sandbox, loads them dynamically via capability-gated `sho.ring_enter`
 //! opcodes (`OP_MODULE_COMPILE` / `OP_MODULE_INSTANTIATE` / `OP_MODULE_UNLOAD`),
-//! and executes them natively on `sho`'s x86-64-v3 backend using an aligned
-//! 128-bit `JsValue` ABI and a guest-managed arena tracing mark-sweep GC.
+//! and executes them natively on `sho`'s x86-64-v3 backend using a 64-bit
+//! NaN-boxed `JsValue` ABI and a guest-managed arena tracing mark-sweep GC.
 
 pub mod abi;
 pub mod ast;

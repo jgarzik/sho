@@ -187,8 +187,16 @@ impl FuncBody {
         self.op(0x49);
     }
 
+    pub fn i32_le_u(&mut self) {
+        self.op(0x4D);
+    }
+
     pub fn i32_add(&mut self) {
         self.op(0x6A);
+    }
+
+    pub fn i32_sub(&mut self) {
+        self.op(0x6B);
     }
 
     pub fn i32_and(&mut self) {
@@ -199,16 +207,76 @@ impl FuncBody {
         self.op(0x72);
     }
 
+    pub fn i32_xor(&mut self) {
+        self.op(0x73);
+    }
+
     pub fn i32_shl(&mut self) {
         self.op(0x74);
+    }
+
+    pub fn i32_shr_s(&mut self) {
+        self.op(0x75);
+    }
+
+    pub fn i32_shr_u(&mut self) {
+        self.op(0x76);
+    }
+
+    pub fn i64_eq(&mut self) {
+        self.op(0x51);
     }
 
     pub fn i64_ne(&mut self) {
         self.op(0x52);
     }
 
+    pub fn i64_lt_u(&mut self) {
+        self.op(0x54);
+    }
+
+    pub fn i64_gt_u(&mut self) {
+        self.op(0x56);
+    }
+
+    pub fn i64_le_u(&mut self) {
+        self.op(0x58);
+    }
+
+    pub fn i64_ge_u(&mut self) {
+        self.op(0x5A);
+    }
+
+    pub fn i64_add(&mut self) {
+        self.op(0x7C);
+    }
+
+    pub fn i64_sub(&mut self) {
+        self.op(0x7D);
+    }
+
+    pub fn i64_mul(&mut self) {
+        self.op(0x7E);
+    }
+
+    pub fn i64_or(&mut self) {
+        self.op(0x84);
+    }
+
+    pub fn i32_wrap_i64(&mut self) {
+        self.op(0xA7);
+    }
+
+    pub fn i64_extend_i32_s(&mut self) {
+        self.op(0xAC);
+    }
+
     pub fn i64_extend_i32_u(&mut self) {
         self.op(0xAD);
+    }
+
+    pub fn f64_convert_i64_s(&mut self) {
+        self.op(0xB9);
     }
 
     pub fn f64_eq(&mut self) {
