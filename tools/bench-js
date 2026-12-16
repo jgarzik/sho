@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Reproducible Node.js vs sho A/B benchmark and hardware perf attribution suite.
+
+Measures four matched modes on a pinned P-core with alternating rounds and
+exact oracle result verification:
+  1. cold   : fresh CLI process (`sho -e` vs `node -e`), wall time + peak RSS
+  2. warm   : persistent runtime fresh script compile+exec (`eval_ipc` vs indirect eval)
+  3. steady : pre-compiled hot function timed over N inner iterations (warmup excluded)
+  4. wasm   : Layer-A isolation — identical raw `.wasm` kernels on `sho` vs `node` WebAssembly
+
+Optional `--perf` collects hardware `perf stat` PMU counters (`cycles`,
+`instructions`, IPC, `branches`, `branch-misses`, `cache-references`,
+`cache-misses`) and `perf record` symbol breakdowns using `SHO_DEBUG=perfmap`
+and `node --perf-basic-prof`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SHO_BIN = ROOT / "target" / "release" / "sho"
+JS_BENCH_BIN = ROOT / "target" / "release" / "examples" / "js_bench"
+SHO_JS_WASM = ROOT / "wasm" / "js" / "target" / "wasm32-unknown-unknown" / "release" / "sho_js.wasm"
+
+DEFAULT_PERF_CASES = [
+    "numeric_loop_1m",
+    "recursive_fib_24",
+    "object_shapes_100k",
+    "closure_calls_100k",
+    "array_map_filter_20k",
+    "string_concat_slice_20k",
+    "map_set_churn_20k",
+    "macro_nbody_f64",
+    "wasm_numeric_loop_1m",
+    "wasm_recursive_fib_24",
+    "wasm_mem_sum_100k",
+    "wasm_call_indirect_100k",
+]
+
+PERF_EVENTS = "cycles,instructions,branches,branch-misses,cache-references,cache-misses"
+
+
+def detect_pcore() -> int:
+    """Select the highest max-frequency CPU (P-core on hybrid Intel CPUs)."""
+    candidates: list[tuple[int, int]] = []
+    for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"):
+        try:
+            cpu_str = path.split("/cpu")[2].split("/")[0]
+            freq = int(Path(path).read_text().strip())
+            candidates.append((freq, int(cpu_str)))
+        except (ValueError, OSError):
+            continue
+    if candidates:
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        return candidates[0][1]
+    return 0
+
+
+def host_metadata(cpu: int) -> dict[str, Any]:
+    cpu_model = "unknown"
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+
+    governor = "unknown"
+    gov_path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor")
+    if gov_path.exists():
+        try:
+            governor = gov_path.read_text().strip()
+        except OSError:
+            pass
+
+    node_ver = subprocess.check_output(["node", "--version"], text=True).strip()
+    git_rev = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True
+    ).strip()
+
+    return {
+        "cpu_model": cpu_model,
+        "pinned_cpu": cpu,
+        "governor": governor,
+        "kernel": platform.release(),
+        "node_version": node_ver,
+        "sho_commit": git_rev,
+        "sho_js_wasm_bytes": SHO_JS_WASM.stat().st_size if SHO_JS_WASM.exists() else 0,
+    }
+
+
+def build_artifacts() -> None:
+    print("Building wasm/js (wasm32-unknown-unknown --release)...", file=sys.stderr)
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--manifest-path",
+            str(ROOT / "wasm" / "js" / "Cargo.toml"),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--locked",
+        ],
+        cwd=ROOT / "wasm" / "js",
+        check=True,
+    )
+    print("Building sho-cli and examples/js_bench (--release)...", file=sys.stderr)
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "sho-cli",
+            "--bin",
+            "sho",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "sho",
+            "--example",
+            "js_bench",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+
+
+def load_catalog() -> dict[str, Any]:
+    raw = subprocess.check_output([str(JS_BENCH_BIN), "--list-json"], text=True)
+    return json.loads(raw)
+
+
+def taskset_cmd(cpu: int, cmd: list[str]) -> list[str]:
+    if shutil.which("taskset"):
+        return ["taskset", "-c", str(cpu)] + cmd
+    return cmd
+
+
+def run_child_timed(cmd: list[str], env: dict[str, str] | None = None) -> tuple[float, int, str]:
+    """Run one child process and return (elapsed_ms, peak_rss_kib, stdout)."""
+    t0 = time.perf_counter_ns()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+    )
+    # Read pipes before wait4 so large output cannot deadlock.
+    assert proc.stdout is not None and proc.stderr is not None
+    out = proc.stdout.read()
+    err = proc.stderr.read()
+    proc.stdout.close()
+    proc.stderr.close()
+    _, status, rusage = os.wait4(proc.pid, 0)
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+    # Mark waited on Popen so __del__ does not reap again.
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({proc.returncode}): {' '.join(cmd)}\nstdout: {out}\nstderr: {err}"
+        )
+    return elapsed_ms, int(rusage.ru_maxrss), out.strip()
+
+
+def summarize(samples: list[float]) -> dict[str, float]:
+    ordered = sorted(samples)
+    med = statistics.median(ordered)
+    q1 = ordered[len(ordered) // 4]
+    q3 = ordered[(3 * len(ordered)) // 4]
+    return {
+        "median_ms": med,
+        "min_ms": ordered[0],
+        "max_ms": ordered[-1],
+        "iqr_ms": q3 - q1,
+    }
+
+
+def bench_cold_cli(cases: list[dict[str, Any]], runs: int, cpu: int) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="sho_bench_cold_") as td:
+        for case in cases:
+            name = case["name"]
+            expected = case["expected"]
+            if case["is_async"]:
+                sho_src = case["script"] + "; console.log(globalThis.__p_out);"
+                # Wait: in sho, console.log runs before top-level microtask drain,
+                # so log inside .then(...) identically on both engines!
+                common_src = (
+                    "let p = Promise.resolve(0); "
+                    "for (let i = 0; i < 5000; i++) { p = p.then(v => v + 1); } "
+                    "p.then(v => console.log(v));"
+                )
+                sho_file = Path(td) / f"{name}_sho.js"
+                node_file = Path(td) / f"{name}_node.js"
+                sho_file.write_text(common_src)
+                node_file.write_text(common_src)
+            else:
+                common_src = f"console.log({case['script']});\n"
+                sho_file = Path(td) / f"{name}_sho.js"
+                node_file = Path(td) / f"{name}_node.js"
+                sho_file.write_text(common_src)
+                node_file.write_text(common_src)
+
+            sho_cmd = taskset_cmd(cpu, [str(SHO_BIN), str(sho_file)])
+            node_cmd = taskset_cmd(cpu, ["node", str(node_file)])
+
+            sho_ms: list[float] = []
+            node_ms: list[float] = []
+            sho_rss: list[int] = []
+            node_rss: list[int] = []
+
+            for r in range(runs):
+                order = ("sho", "node") if (r % 2 == 0) else ("node", "sho")
+                for eng in order:
+                    cmd = sho_cmd if eng == "sho" else node_cmd
+                    ms, rss, out = run_child_timed(cmd)
+                    if out != expected:
+                        raise RuntimeError(
+                            f"cold oracle mismatch on {name} ({eng}): got {out!r}, expected {expected!r}"
+                        )
+                    if eng == "sho":
+                        sho_ms.append(ms)
+                        sho_rss.append(rss)
+                    else:
+                        node_ms.append(ms)
+                        node_rss.append(rss)
+
+            s_sum = summarize(sho_ms)
+            n_sum = summarize(node_ms)
+            ratio = s_sum["median_ms"] / n_sum["median_ms"] if n_sum["median_ms"] > 0 else 0.0
+            results.append(
+                {
+                    "mode": "cold",
+                    "name": name,
+                    "category": case["category"],
+                    "expected": expected,
+                    "sho": {**s_sum, "rss_kib": int(statistics.median(sho_rss)), "samples_ms": sho_ms},
+                    "node": {**n_sum, "rss_kib": int(statistics.median(node_rss)), "samples_ms": node_ms},
+                    "ratio_sho_over_node": ratio,
+                }
+            )
+    return results
+
+
+NODE_WARM_DRIVER = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const runs = Number(process.argv[3]);
+
+(async () => {
+  // Warm up indirect eval once (matches sho eval_ipc warmup).
+  (0, eval)('1 + 1');
+  const samples = [];
+  let last = '';
+  for (let r = 0; r < runs; r++) {
+    const t0 = process.hrtime.bigint();
+    const val = (0, eval)(payload.script);
+    if (payload.is_async) {
+      await new Promise((resolve) => setImmediate(resolve));
+      const dt = Number(process.hrtime.bigint() - t0) / 1e6;
+      last = String(globalThis.__p_out);
+      samples.push(dt);
+    } else {
+      const dt = Number(process.hrtime.bigint() - t0) / 1e6;
+      last = String(val);
+      samples.push(dt);
+    }
+    if (last !== payload.expected) {
+      throw new Error(`node warm mismatch on ${payload.name}: ${last} !== ${payload.expected}`);
+    }
+  }
+  console.log(JSON.stringify({ samples_ms: samples, result: last }));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+NODE_STEADY_DRIVER = r"""
+const fs = require('fs');
+const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const runs = Number(process.argv[3]);
+const warmup = Number(process.argv[4]);
+const iters = Number(process.argv[5]);
+
+(async () => {
+  // Compile setup once in the persistent realm.
+  (0, eval)(payload.setup);
+  if (payload.is_async) {
+    (0, eval)(`function __run_once() { return ${payload.run_expr}; }`);
+    const w = Math.max(warmup, 3);
+    for (let i = 0; i < w; i++) {
+      __run_once();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const samples = [];
+    let last = '';
+    for (let r = 0; r < runs; r++) {
+      const t0 = process.hrtime.bigint();
+      for (let k = 0; k < iters; k++) {
+        __run_once();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      const dt = (Number(process.hrtime.bigint() - t0) / 1e6) / iters;
+      last = String(globalThis.__p_out);
+      if (last !== payload.expected) {
+        throw new Error(`node steady async mismatch on ${payload.name}: ${last} !== ${payload.expected}`);
+      }
+      samples.push(dt);
+    }
+    console.log(JSON.stringify({ samples_ms: samples, result: last }));
+  } else {
+    (0, eval)(`function __run_loop(n) { let __r; for (let __k = 0; __k < n; __k++) { __r = ${payload.run_expr}; } return __r; }`);
+    // Give V8 enough warmup calls to tier up to TurboFan cleanly.
+    const w = Math.max(warmup, payload.steady_iters >= 1000 ? 10000 : 5);
+    __run_loop(w);
+    const samples = [];
+    let last = '';
+    // For sub-microsecond cases, run at least enough inner iters to avoid timer quantization.
+    const effIters = Math.max(iters, payload.steady_iters);
+    for (let r = 0; r < runs; r++) {
+      const t0 = process.hrtime.bigint();
+      const val = __run_loop(effIters);
+      const dt = (Number(process.hrtime.bigint() - t0) / 1e6) / effIters;
+      last = String(val);
+      if (last !== payload.expected) {
+        throw new Error(`node steady mismatch on ${payload.name}: ${last} !== ${payload.expected}`);
+      }
+      samples.push(dt);
+    }
+    console.log(JSON.stringify({ samples_ms: samples, result: last }));
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+NODE_WASM_DRIVER = r"""
+const fs = require('fs');
+const wasmPath = process.argv[2];
+const runs = Number(process.argv[3]);
+const warmup = Number(process.argv[4]);
+const iters = Number(process.argv[5]);
+const expected = BigInt(process.argv[6]);
+
+const bytes = fs.readFileSync(wasmPath);
+const tc0 = process.hrtime.bigint();
+const mod = new WebAssembly.Module(bytes);
+const compileMs = Number(process.hrtime.bigint() - tc0) / 1e6;
+const inst = new WebAssembly.Instance(mod);
+const run = inst.exports.run;
+
+// Warm up enough calls so V8 Liftoff tiers up to TurboFan WASM.
+const w = Math.max(warmup, 25);
+for (let i = 0; i < w; i++) {
+  const res = run();
+  if (res !== expected) {
+    throw new Error(`node wasm warmup mismatch: ${res} !== ${expected}`);
+  }
+}
+
+const samples = [];
+let last = 0n;
+for (let r = 0; r < runs; r++) {
+  const t0 = process.hrtime.bigint();
+  for (let k = 0; k < iters; k++) {
+    last = run();
+  }
+  const dt = (Number(process.hrtime.bigint() - t0) / 1e6) / iters;
+  if (last !== expected) {
+    throw new Error(`node wasm mismatch: ${last} !== ${expected}`);
+  }
+  samples.push(dt);
+}
+console.log(JSON.stringify({ compile_ms: compileMs, samples_ms: samples, result: last.toString() }));
+"""
+
+
+def bench_warm_or_steady(
+    mode: str, cases: list[dict[str, Any]], runs: int, warmup: int, cpu: int
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix=f"sho_bench_{mode}_") as td:
+        driver = Path(td) / f"node_{mode}.js"
+        driver.write_text(NODE_WARM_DRIVER if mode == "warm" else NODE_STEADY_DRIVER)
+
+        for idx, case in enumerate(cases):
+            name = case["name"]
+            payload_path = Path(td) / f"{name}.json"
+            payload_path.write_text(json.dumps(case))
+
+            sho_cmd = taskset_cmd(
+                cpu,
+                [
+                    str(JS_BENCH_BIN),
+                    "--mode",
+                    mode,
+                    "--case",
+                    name,
+                    "--runs",
+                    str(runs),
+                    "--warmup",
+                    str(warmup),
+                    "--wasm-path",
+                    str(SHO_JS_WASM),
+                    "--json",
+                ],
+            )
+            node_args = ["node", str(driver), str(payload_path), str(runs)]
+            if mode == "steady":
+                node_args.extend([str(warmup), str(case["steady_iters"])])
+            node_cmd = taskset_cmd(cpu, node_args)
+
+            # Alternate engine order across cases to avoid thermal/frequency bias.
+            sho_data: dict[str, Any] = {}
+            node_data: dict[str, Any] = {}
+            order = ("sho", "node") if (idx % 2 == 0) else ("node", "sho")
+            for eng in order:
+                if eng == "sho":
+                    out = subprocess.check_output(sho_cmd, text=True).strip()
+                    sho_data = json.loads(out)
+                else:
+                    out = subprocess.check_output(node_cmd, text=True).strip()
+                    node_data = json.loads(out)
+
+            s_sum = summarize(sho_data["samples_ms"])
+            n_sum = summarize(node_data["samples_ms"])
+            ratio = s_sum["median_ms"] / n_sum["median_ms"] if n_sum["median_ms"] > 0 else 0.0
+            results.append(
+                {
+                    "mode": mode,
+                    "name": name,
+                    "category": case["category"],
+                    "expected": case["expected"],
+                    "sho": {
+                        **s_sum,
+                        "samples_ms": sho_data["samples_ms"],
+                        "fuel_consumed": sho_data["fuel_consumed"],
+                        "dynamic_compiles": sho_data["dynamic_compiles"],
+                        "dynamic_wasm_bytes": sho_data["dynamic_wasm_bytes"],
+                        "dynamic_x64_bytes": sho_data["dynamic_x64_bytes"],
+                        "dynamic_compile_ns": sho_data["dynamic_compile_ns"],
+                        "dynamic_instantiate_ns": sho_data["dynamic_instantiate_ns"],
+                        "dynamic_unload_ns": sho_data["dynamic_unload_ns"],
+                    },
+                    "node": {
+                        **n_sum,
+                        "samples_ms": node_data["samples_ms"],
+                    },
+                    "ratio_sho_over_node": ratio,
+                }
+            )
+    return results
+
+
+def bench_layer_a_wasm(
+    wasm_cases: list[dict[str, Any]], runs: int, warmup: int, cpu: int
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="sho_bench_wasm_") as td:
+        wasm_dir = Path(td) / "bin"
+        subprocess.run(
+            [str(JS_BENCH_BIN), "--emit-wasm", str(wasm_dir)],
+            check=True,
+        )
+        driver = Path(td) / "node_wasm.js"
+        driver.write_text(NODE_WASM_DRIVER)
+
+        for idx, wc in enumerate(wasm_cases):
+            name = wc["name"]
+            wasm_path = wasm_dir / f"{name}.wasm"
+            sho_cmd = taskset_cmd(
+                cpu,
+                [
+                    str(JS_BENCH_BIN),
+                    "--mode",
+                    "wasm",
+                    "--case",
+                    name,
+                    "--runs",
+                    str(runs),
+                    "--warmup",
+                    str(warmup),
+                    "--json",
+                ],
+            )
+            node_cmd = taskset_cmd(
+                cpu,
+                [
+                    "node",
+                    str(driver),
+                    str(wasm_path),
+                    str(runs),
+                    str(warmup),
+                    str(wc["steady_iters"]),
+                    str(wc["expected"]),
+                ],
+            )
+
+            sho_data: dict[str, Any] = {}
+            node_data: dict[str, Any] = {}
+            order = ("sho", "node") if (idx % 2 == 0) else ("node", "sho")
+            for eng in order:
+                if eng == "sho":
+                    out = subprocess.check_output(sho_cmd, text=True).strip()
+                    sho_data = json.loads(out)
+                else:
+                    out = subprocess.check_output(node_cmd, text=True).strip()
+                    node_data = json.loads(out)
+
+            s_sum = summarize(sho_data["samples_ms"])
+            n_sum = summarize(node_data["samples_ms"])
+            ratio = s_sum["median_ms"] / n_sum["median_ms"] if n_sum["median_ms"] > 0 else 0.0
+            results.append(
+                {
+                    "mode": "wasm",
+                    "name": name,
+                    "paired_js": wc["paired_js"],
+                    "wasm_bytes": sho_data["wasm_bytes"],
+                    "sho_x64_bytes": sho_data["x64_bytes"],
+                    "sho_fuel_per_call": sho_data["fuel_per_call"],
+                    "sho": {
+                        **s_sum,
+                        "compile_ms": sho_data["compile_ms"],
+                        "samples_ms": sho_data["samples_ms"],
+                    },
+                    "node": {
+                        **n_sum,
+                        "compile_ms": node_data["compile_ms"],
+                        "samples_ms": node_data["samples_ms"],
+                    },
+                    "ratio_sho_over_node": ratio,
+                }
+            )
+    return results
+
+
+def parse_perf_stat_csv(stderr_text: str) -> dict[str, Any]:
+    metrics: dict[str, Any] = {}
+    for line in stderr_text.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        val_str, _, event = parts[0], parts[1], parts[2]
+        if not val_str or val_str.startswith("<"):
+            continue
+        try:
+            metrics[event] = int(val_str)
+        except ValueError:
+            try:
+                metrics[event] = float(val_str)
+            except ValueError:
+                pass
+    cycles = metrics.get("cycles", 0)
+    insns = metrics.get("instructions", 0)
+    branches = metrics.get("branches", 0)
+    bmisses = metrics.get("branch-misses", 0)
+    crefs = metrics.get("cache-references", 0)
+    cmisses = metrics.get("cache-misses", 0)
+    metrics["ipc"] = round(insns / cycles, 3) if cycles else 0.0
+    metrics["branch_miss_pct"] = round(100.0 * bmisses / branches, 3) if branches else 0.0
+    metrics["cache_miss_pct"] = round(100.0 * cmisses / crefs, 3) if crefs else 0.0
+    return metrics
+
+
+def parse_perf_report_top(report_text: str, limit: int = 12) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line in report_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "%" not in s:
+            continue
+        parts = s.split(None, 4)
+        if len(parts) < 5 or not parts[0].endswith("%"):
+            continue
+        try:
+            pct = float(parts[0].rstrip("%"))
+        except ValueError:
+            continue
+        rows.append(
+            {
+                "pct": pct,
+                "command": parts[1],
+                "dso": parts[2],
+                "symbol": parts[4],
+            }
+        )
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def run_perf_profile(
+    js_cases: list[dict[str, Any]],
+    wasm_cases: list[dict[str, Any]],
+    selected: list[str],
+    cpu: int,
+) -> list[dict[str, Any]]:
+    if not shutil.which("perf"):
+        print("perf not found; skipping --perf phase", file=sys.stderr)
+        return []
+
+    js_by_name = {c["name"]: c for c in js_cases}
+    wasm_by_name = {w["name"]: w for w in wasm_cases}
+    out: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="sho_bench_perf_") as td:
+        td_path = Path(td)
+        wasm_dir = td_path / "wasm"
+        subprocess.run([str(JS_BENCH_BIN), "--emit-wasm", str(wasm_dir)], check=True)
+        node_steady_driver = td_path / "node_steady.js"
+        node_steady_driver.write_text(NODE_STEADY_DRIVER)
+        node_wasm_driver = td_path / "node_wasm.js"
+        node_wasm_driver.write_text(NODE_WASM_DRIVER)
+
+        for name in selected:
+            is_wasm = name in wasm_by_name
+            if not is_wasm and name not in js_by_name:
+                continue
+
+            if is_wasm:
+                wc = wasm_by_name[name]
+                # Choose enough iterations so perf captures ~200-500ms of pure steady execution.
+                iters = max(wc["steady_iters"] * 10, 200)
+                if "numeric" in name:
+                    iters = 200
+                elif "fib" in name:
+                    iters = 800
+                elif "mem_sum" in name:
+                    iters = 1000
+                elif "call_indirect" in name:
+                    iters = 400
+                sho_cmd = [
+                    str(JS_BENCH_BIN),
+                    "--mode",
+                    "wasm",
+                    "--case",
+                    name,
+                    "--runs",
+                    "1",
+                    "--warmup",
+                    "5",
+                    "--iters",
+                    str(iters),
+                    "--json",
+                ]
+                node_cmd = [
+                    "node",
+                    "--perf-basic-prof",
+                    str(node_wasm_driver),
+                    str(wasm_dir / f"{name}.wasm"),
+                    "1",
+                    "25",
+                    str(iters),
+                    str(wc["expected"]),
+                ]
+                scale = iters
+            else:
+                case = js_by_name[name]
+                payload_path = td_path / f"{name}.json"
+                payload_path.write_text(json.dumps(case))
+                # Size steady iterations so sho runs ~150-350ms (well above 19ms sho_js JIT startup).
+                if name == "map_set_churn_20k":
+                    sho_iters, node_iters = 2, 50
+                elif name == "macro_nbody_f64":
+                    sho_iters, node_iters = 3, 200
+                elif name == "string_concat_slice_20k":
+                    sho_iters, node_iters = 5, 100
+                else:
+                    sho_iters, node_iters = 12, 200
+                sho_cmd = [
+                    str(JS_BENCH_BIN),
+                    "--mode",
+                    "steady",
+                    "--case",
+                    name,
+                    "--runs",
+                    "1",
+                    "--warmup",
+                    "1",
+                    "--iters",
+                    str(sho_iters),
+                    "--wasm-path",
+                    str(SHO_JS_WASM),
+                    "--json",
+                ]
+                node_cmd = [
+                    "node",
+                    "--perf-basic-prof",
+                    str(node_steady_driver),
+                    str(payload_path),
+                    "1",
+                    "5",
+                    str(node_iters),
+                ]
+                scale = sho_iters
+
+            entry: dict[str, Any] = {"name": name, "is_wasm": is_wasm}
+            for eng, cmd, it_count in (
+                ("sho", sho_cmd, scale if is_wasm else sho_iters),
+                ("node", node_cmd, scale if is_wasm else node_iters),
+            ):
+                env = os.environ.copy()
+                if eng == "sho":
+                    env["SHO_DEBUG"] = "perfmap"
+
+                # 1. Hardware PMU counters via perf stat.
+                stat_cmd = taskset_cmd(
+                    cpu, ["perf", "stat", "-x,", "-e", PERF_EVENTS, "--"] + cmd
+                )
+                stat_res = subprocess.run(
+                    stat_cmd, env=env, capture_output=True, text=True, check=True
+                )
+                pmu = parse_perf_stat_csv(stat_res.stderr)
+                pmu["iters"] = it_count
+                pmu["cycles_per_iter"] = round(pmu.get("cycles", 0) / it_count, 1)
+                pmu["insns_per_iter"] = round(pmu.get("instructions", 0) / it_count, 1)
+
+                # 2. Symbol-level hotspot sampling via perf record + report.
+                perf_data = td_path / f"{name}_{eng}.perf.data"
+                rec_cmd = taskset_cmd(
+                    cpu,
+                    ["perf", "record", "-F", "999", "-o", str(perf_data), "--"] + cmd,
+                )
+                subprocess.run(
+                    rec_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+                )
+                rep = subprocess.check_output(
+                    [
+                        "perf",
+                        "report",
+                        "-i",
+                        str(perf_data),
+                        "--stdio",
+                        "--no-children",
+                        "--percent-limit",
+                        "0.8",
+                    ],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                entry[eng] = {
+                    "pmu": pmu,
+                    "hotspots": parse_perf_report_top(rep, limit=12),
+                }
+            out.append(entry)
+    return out
+
+
+def print_tables(report: dict[str, Any]) -> None:
+    meta = report["meta"]
+    print(
+        f"\n=== sho vs Node A/B Benchmark ===\n"
+        f"CPU: {meta['cpu_model']} (pinned cpu{meta['pinned_cpu']}, gov={meta['governor']}) | "
+        f"Linux {meta['kernel']} | Node {meta['node_version']} | sho@{meta['sho_commit']}\n"
+    )
+
+    for mode in ("cold", "warm", "steady"):
+        rows = report.get(mode, [])
+        if not rows:
+            continue
+        print(f"--- Mode: {mode.upper()} (median ms, lower is better) ---")
+        if mode == "cold":
+            print(
+                f"{'benchmark':<26} {'cat':<11} {'sho ms':>9} {'node ms':>9} {'sho/node':>9} "
+                f"{'sho RSS':>9} {'node RSS':>9}"
+            )
+            print("-" * 88)
+            for r in rows:
+                print(
+                    f"{r['name']:<26} {r['category']:<11} "
+                    f"{r['sho']['median_ms']:>9.2f} {r['node']['median_ms']:>9.2f} "
+                    f"{r['ratio_sho_over_node']:>8.2f}x "
+                    f"{r['sho']['rss_kib']/1024:>7.1f}M {r['node']['rss_kib']/1024:>7.1f}M"
+                )
+        else:
+            print(
+                f"{'benchmark':<26} {'cat':<11} {'sho ms':>10} {'node ms':>10} {'sho/node':>9} "
+                f"{'x64 B':>8} {'comp ms':>8}"
+            )
+            print("-" * 88)
+            for r in rows:
+                comp_ms = r["sho"]["dynamic_compile_ns"] / 1e6
+                x64_one = r["sho"]["dynamic_x64_bytes"] // max(r["sho"]["dynamic_compiles"], 1)
+                print(
+                    f"{r['name']:<26} {r['category']:<11} "
+                    f"{r['sho']['median_ms']:>10.4f} {r['node']['median_ms']:>10.4f} "
+                    f"{r['ratio_sho_over_node']:>8.1f}x {x64_one:>8d} {comp_ms:>8.3f}"
+                )
+        print()
+
+    wasm_rows = report.get("wasm", [])
+    if wasm_rows:
+        print("--- Mode: LAYER-A RAW WASM (identical .wasm binary: sho JIT vs Node WebAssembly) ---")
+        print(
+            f"{'kernel':<26} {'paired JS':<20} {'sho ms':>9} {'v8 ms':>9} {'sho/v8':>8} "
+            f"{'wasm B':>7} {'x64 B':>7}"
+        )
+        print("-" * 92)
+        for r in wasm_rows:
+            print(
+                f"{r['name']:<26} {r['paired_js']:<20} "
+                f"{r['sho']['median_ms']:>9.4f} {r['node']['median_ms']:>9.4f} "
+                f"{r['ratio_sho_over_node']:>7.2f}x {r['wasm_bytes']:>7d} {r['sho_x64_bytes']:>7d}"
+            )
+        print()
+
+    perf_rows = report.get("perf", [])
+    if perf_rows:
+        print("--- Hardware PMU Summary (perf stat, per-iteration normalized) ---")
+        print(
+            f"{'benchmark':<26} {'sho insn/it':>13} {'node insn/it':>13} {'insn ratio':>10} "
+            f"{'sho IPC':>8} {'node IPC':>8} {'sho br%':>8} {'node br%':>8}"
+        )
+        print("-" * 102)
+        for p in perf_rows:
+            sp = p["sho"]["pmu"]
+            np = p["node"]["pmu"]
+            ir = sp["insns_per_iter"] / np["insns_per_iter"] if np["insns_per_iter"] > 0 else 0.0
+            print(
+                f"{p['name']:<26} {sp['insns_per_iter']:>13,.0f} {np['insns_per_iter']:>13,.0f} "
+                f"{ir:>9.1f}x {sp['ipc']:>8.2f} {np['ipc']:>8.2f} "
+                f"{sp['branch_miss_pct']:>7.2f}% {np['branch_miss_pct']:>7.2f}%"
+            )
+        print()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Node.js vs sho A/B benchmark & perf harness")
+    ap.add_argument(
+        "--modes",
+        default="cold,warm,steady,wasm",
+        help="Comma-separated modes: cold,warm,steady,wasm",
+    )
+    ap.add_argument("--runs", type=int, default=5, help="Timed rounds per case (default: 5)")
+    ap.add_argument("--warmup", type=int, default=3, help="Warmup iterations (default: 3)")
+    ap.add_argument("--cases", default="", help="Optional comma-separated case name filter")
+    ap.add_argument("--cpu", type=int, default=None, help="Pin execution to CPU ID (default: auto P-core)")
+    ap.add_argument("--no-build", action="store_true", help="Skip cargo release build")
+    ap.add_argument("--perf", action="store_true", help="Run hardware perf stat + perf record")
+    ap.add_argument(
+        "--perf-cases",
+        default=",".join(DEFAULT_PERF_CASES),
+        help="Comma-separated cases for --perf",
+    )
+    ap.add_argument("--json-out", default="", help="Write full JSON report to this path")
+    args = ap.parse_args()
+
+    if not args.no_build:
+        build_artifacts()
+
+    cpu = args.cpu if args.cpu is not None else detect_pcore()
+    catalog = load_catalog()
+    case_filter = {c.strip() for c in args.cases.split(",") if c.strip()}
+    js_cases = [
+        c for c in catalog["js_cases"] if not case_filter or c["name"] in case_filter
+    ]
+    wasm_cases = [
+        w for w in catalog["wasm_cases"] if not case_filter or w["name"] in case_filter
+    ]
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+
+    report: dict[str, Any] = {"meta": host_metadata(cpu)}
+    if "cold" in modes and js_cases:
+        print(f"Running COLD CLI ({len(js_cases)} cases x {args.runs} rounds on cpu{cpu})...", file=sys.stderr)
+        report["cold"] = bench_cold_cli(js_cases, args.runs, cpu)
+    if "warm" in modes and js_cases:
+        print(f"Running WARM EVAL ({len(js_cases)} cases x {args.runs} rounds on cpu{cpu})...", file=sys.stderr)
+        report["warm"] = bench_warm_or_steady("warm", js_cases, args.runs, args.warmup, cpu)
+    if "steady" in modes and js_cases:
+        print(f"Running STEADY HOT ({len(js_cases)} cases x {args.runs} rounds on cpu{cpu})...", file=sys.stderr)
+        report["steady"] = bench_warm_or_steady("steady", js_cases, args.runs, args.warmup, cpu)
+    if "wasm" in modes and wasm_cases:
+        print(f"Running LAYER-A WASM ({len(wasm_cases)} kernels x {args.runs} rounds on cpu{cpu})...", file=sys.stderr)
+        report["wasm"] = bench_layer_a_wasm(wasm_cases, args.runs, args.warmup, cpu)
+    if args.perf:
+        perf_sel = [c.strip() for c in args.perf_cases.split(",") if c.strip()]
+        if case_filter:
+            perf_sel = [c for c in perf_sel if c in case_filter]
+        print(f"Running HARDWARE PERF ({len(perf_sel)} cases on cpu{cpu})...", file=sys.stderr)
+        report["perf"] = run_perf_profile(
+            catalog["js_cases"], catalog["wasm_cases"], perf_sel, cpu
+        )
+
+    print_tables(report)
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"Wrote JSON report to {out_path}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
