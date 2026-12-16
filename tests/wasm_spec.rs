@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use sho::validate::ValidateError;
 use sho::{
     CompileConfig, CompileError, DecodeConfig, DecodeError, Engine, GlobalType, Imports,
     InstanceConfig, InstanceId, Limits, LinkError, MemType, Module, RefType, Store, TableType,
@@ -57,7 +56,7 @@ fn is_deferred_core3_feature(err: &CompileError) -> bool {
     matches!(
         err,
         CompileError::Decode(DecodeError::UnsupportedFeature(_))
-            | CompileError::Validate(ValidateError::UnsupportedFeature(_))
+            | CompileError::UnsupportedFeature(_)
     )
 }
 
@@ -1044,6 +1043,155 @@ fn official_wasm_core3_spec_suite() {
         panic!(
             "{} spec failures (showing first {}):\n{}",
             all_failures.len(),
+            sample.len(),
+            sample.join("\n")
+        );
+    }
+}
+
+/// Validates every `Module`, `AssertInvalid`, and `AssertMalformed` across all
+/// 27 WasmGC and typed-function-reference `.wast` suites (Phase 2 gate).
+#[test]
+fn official_wasm_core3_gc_decode_and_validate() {
+    use sho::binary::decode_module_with_config;
+    use sho::validate::validate_module_with_config;
+
+    let spec_dir = resolve_cached_spec_dir();
+    let mut files = Vec::new();
+    collect_wast_files(&spec_dir, &spec_dir, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let gc_top_level: &[&str] = &[
+        "br_on_non_null.wast",
+        "br_on_null.wast",
+        "call_ref.wast",
+        "local_init.wast",
+        "ref.wast",
+        "ref_as_non_null.wast",
+        "return_call_ref.wast",
+        "type-canon.wast",
+        "type-equivalence.wast",
+        "type-rec.wast",
+    ];
+
+    let cfg = DecodeConfig {
+        max_br_table_targets: 200_000,
+        ..DecodeConfig::default()
+    };
+
+    let mut files_checked = 0usize;
+    let mut passed = 0usize;
+    let mut failures = Vec::new();
+
+    for (rel, path) in files {
+        let is_gc_subdir = rel.starts_with("gc/");
+        let is_gc_top = gc_top_level.contains(&rel.as_str());
+        if !is_gc_subdir && !is_gc_top {
+            continue;
+        }
+        files_checked += 1;
+        let src = fs::read_to_string(&path).expect("read gc .wast");
+        let mut lexer = Lexer::new(&src);
+        lexer.allow_confusing_unicode(true);
+        let buf = ParseBuffer::new_with_lexer(lexer).expect("lex gc .wast");
+        let wast: Wast<'_> = parser::parse(&buf).expect("parse gc .wast");
+
+        for directive in wast.directives {
+            let line = directive.span().linecol_in(&src).0 + 1;
+            match directive {
+                WastDirective::Module(mut qwat) | WastDirective::ModuleDefinition(mut qwat) => {
+                    let bytes = match qwat.encode() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            failures.push(format!("{rel}:{line}: encode error: {e}"));
+                            continue;
+                        }
+                    };
+                    match decode_module_with_config(&bytes, cfg)
+                        .map_err(|e| format!("decode: {e}"))
+                        .and_then(|m| {
+                            validate_module_with_config(m, cfg)
+                                .map_err(|e| format!("validate: {e}"))
+                        }) {
+                        Ok(_) => passed += 1,
+                        Err(e) => failures.push(format!("{rel}:{line}: valid module failed: {e}")),
+                    }
+                }
+                WastDirective::AssertInvalid {
+                    mut module,
+                    message,
+                    ..
+                } => {
+                    let bytes = match module.encode() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            failures
+                                .push(format!("{rel}:{line}: assert_invalid encode error: {e}"));
+                            continue;
+                        }
+                    };
+                    let res = decode_module_with_config(&bytes, cfg)
+                        .map_err(|e| format!("decode: {e}"))
+                        .and_then(|m| {
+                            validate_module_with_config(m, cfg)
+                                .map_err(|e| format!("validate: {e}"))
+                        });
+                    if res.is_err() {
+                        passed += 1;
+                    } else {
+                        failures.push(format!(
+                            "{rel}:{line}: assert_invalid ({message:?}) unexpectedly validated!"
+                        ));
+                    }
+                }
+                WastDirective::AssertMalformed {
+                    mut module,
+                    message,
+                    ..
+                } => {
+                    if matches!(module, QuoteWat::QuoteModule(_, _)) {
+                        continue;
+                    }
+                    let bytes = match module.encode() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            failures
+                                .push(format!("{rel}:{line}: assert_malformed encode error: {e}"));
+                            continue;
+                        }
+                    };
+                    let res = decode_module_with_config(&bytes, cfg)
+                        .map_err(|e| format!("decode: {e}"))
+                        .and_then(|m| {
+                            validate_module_with_config(m, cfg)
+                                .map_err(|e| format!("validate: {e}"))
+                        });
+                    if res.is_err() {
+                        passed += 1;
+                    } else {
+                        failures.push(format!(
+                            "{rel}:{line}: assert_malformed ({message:?}) unexpectedly decoded!"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    eprintln!(
+        "Core 3.0 WasmGC decode+validate summary: {files_checked} files, {passed} passed, {} failures",
+        failures.len()
+    );
+    assert_eq!(
+        files_checked, 27,
+        "expected all 27 WasmGC / typed-ref .wast files"
+    );
+    if !failures.is_empty() {
+        let sample = failures.iter().take(60).cloned().collect::<Vec<_>>();
+        panic!(
+            "{} WasmGC decode/validate failures (showing first {}):\n{}",
+            failures.len(),
             sample.len(),
             sample.join("\n")
         );

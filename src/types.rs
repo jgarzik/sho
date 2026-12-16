@@ -156,10 +156,36 @@ impl CanonRefType {
         nullable: true,
         heap: CanonHeapType::I31,
     };
+    pub const STRUCTREF: Self = Self {
+        nullable: true,
+        heap: CanonHeapType::Struct,
+    };
+    pub const ARRAYREF: Self = Self {
+        nullable: true,
+        heap: CanonHeapType::Array,
+    };
 
     #[inline]
     pub const fn new(nullable: bool, heap: CanonHeapType) -> Self {
         Self { nullable, heap }
+    }
+
+    #[inline]
+    pub const fn non_null(self) -> Self {
+        Self {
+            nullable: false,
+            heap: self.heap,
+        }
+    }
+
+    /// Core 3.0 cast-failure difference type `diff(from, to)`:
+    /// `from` with nullability cleared if `to` accepts null.
+    #[inline]
+    pub const fn diff(from: Self, to: Self) -> Self {
+        Self {
+            nullable: from.nullable && !to.nullable,
+            heap: from.heap,
+        }
     }
 }
 
@@ -178,6 +204,11 @@ impl CanonValType {
     pub const FUNCREF: Self = Self::Ref(CanonRefType::FUNCREF);
     pub const EXTERNREF: Self = Self::Ref(CanonRefType::EXTERNREF);
     pub const EXNREF: Self = Self::Ref(CanonRefType::EXNREF);
+    pub const ANYREF: Self = Self::Ref(CanonRefType::ANYREF);
+    pub const EQREF: Self = Self::Ref(CanonRefType::EQREF);
+    pub const I31REF: Self = Self::Ref(CanonRefType::I31REF);
+    pub const STRUCTREF: Self = Self::Ref(CanonRefType::STRUCTREF);
+    pub const ARRAYREF: Self = Self::Ref(CanonRefType::ARRAYREF);
 
     #[inline]
     pub const fn as_ref(self) -> Option<CanonRefType> {
@@ -293,7 +324,7 @@ pub struct CanonRecGroup {
 }
 
 /// Fully resolved canonical type entry stored in [`TypeRegistry`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTypeEntry {
     pub is_final: bool,
     pub super_type: Option<CanonicalTypeId>,
@@ -339,7 +370,7 @@ impl CanonicalTypeEntry {
 
 /// Bounded canonical iso-recursive type registry supporting cross-module type
 /// equivalence and O(1) runtime/validation subtype queries.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeRegistry {
     entries: Vec<CanonicalTypeEntry>,
     groups: HashMap<CanonRecGroup, CanonicalTypeId>,

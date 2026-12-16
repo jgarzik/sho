@@ -223,6 +223,7 @@ pub enum CompileError {
     LimitExceeded(&'static str),
     Memory(MemoryError),
     AbiVersionMismatch { expected: u64, found: u64 },
+    UnsupportedFeature(&'static str),
 }
 
 impl std::fmt::Display for CompileError {
@@ -237,6 +238,9 @@ impl std::fmt::Display for CompileError {
                 f,
                 "AOT ABI version mismatch: runtime expects {expected:#x}, artifact has {found:#x}"
             ),
+            Self::UnsupportedFeature(feat) => {
+                write!(f, "unsupported WebAssembly feature during compile: {feat}")
+            }
         }
     }
 }
@@ -732,12 +736,126 @@ struct PendingTryTable {
     clauses: Vec<PendingCatchClause>,
 }
 
+/// Temporary Phase 2/3 gate rejecting WasmGC / typed-funcref lowering until
+/// Phase 4 implements full x86-64-v3 codegen and GC runtime helpers.
+fn check_phase2_compile_support(validated: &ValidatedModule) -> Result<(), CompileError> {
+    use crate::binary::RefType;
+    let is_legacy_ref =
+        |rt: RefType| rt == RefType::FUNCREF || rt == RefType::EXTERNREF || rt == RefType::EXNREF;
+    let is_legacy_val = |vt: ValType| match vt {
+        ValType::Ref(rt) => is_legacy_ref(rt),
+        _ => true,
+    };
+    let module = validated.module();
+    if module.rec_groups.iter().any(|rg| rg.types.len() != 1) {
+        return Err(CompileError::UnsupportedFeature(
+            "WasmGC / typed references",
+        ));
+    }
+    for st in &module.types {
+        if !st.is_final || !st.supers.is_empty() {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+        let Some(ft) = st.as_func() else {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        };
+        if !ft
+            .params
+            .iter()
+            .chain(ft.results.iter())
+            .all(|&t| is_legacy_val(t))
+        {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    for tt in validated.tables() {
+        if !is_legacy_ref(tt.elem_type) {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    for gt in validated.globals() {
+        if !is_legacy_val(gt.val_type) {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    for elem in &module.elements {
+        if !is_legacy_ref(elem.elem_type)
+            && elem.elem_type != RefType::new(false, crate::binary::HeapType::Func)
+        {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    let has_gc_instr = |instrs: &[Instr]| {
+        instrs.iter().any(|i| {
+            matches!(
+                i,
+                Instr::CallRef(_)
+                    | Instr::ReturnCallRef(_)
+                    | Instr::RefEq
+                    | Instr::RefAsNonNull
+                    | Instr::BrOnNull(_)
+                    | Instr::BrOnNonNull(_)
+                    | Instr::Gc(_)
+            ) || matches!(
+                i,
+                Instr::RefNull(ht) if !matches!(ht, crate::binary::HeapType::Func | crate::binary::HeapType::Extern | crate::binary::HeapType::Exn)
+            )
+        })
+    };
+    for g in &module.globals {
+        if has_gc_instr(&g.init) {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    for td in &module.tables {
+        if let Some(init) = &td.init
+            && has_gc_instr(init)
+        {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    for elem in &module.elements {
+        if let crate::binary::ElemItems::Exprs(exprs) = &elem.items
+            && exprs.iter().any(|e| has_gc_instr(e))
+        {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    for body in &module.codes {
+        if !body.locals.iter().all(|&t| is_legacy_val(t)) || has_gc_instr(&body.body) {
+            return Err(CompileError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Compiles `validated` into 100% position-independent x86-64-v3 machine code
 /// containing zero process-specific absolute addresses.
 pub(crate) fn compile_to_pic(
     validated: &ValidatedModule,
     config: CompileConfig,
 ) -> Result<PicCompilation, CompileError> {
+    check_phase2_compile_support(validated)?;
     let mut canon_map: HashMap<&crate::binary::SubType, u32> = HashMap::new();
     let mut type_canon_ids = Vec::with_capacity(validated.module().types.len());
     for st in &validated.module().types {

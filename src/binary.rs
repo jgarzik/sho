@@ -2854,6 +2854,7 @@ fn decode_export_section(r: &mut Reader<'_>) -> Result<Vec<Export>, DecodeError>
 }
 
 fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, DecodeError> {
+    const NON_NULL_FUNC: RefType = RefType::new(false, HeapType::Func);
     r.read_vec(|r| {
         let flags = r.read_u32()?;
         match flags {
@@ -2861,7 +2862,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 let offset = r.read_expr()?;
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FUNCREF,
+                    elem_type: NON_NULL_FUNC,
                     mode: ElemMode::Active {
                         table_idx: 0,
                         offset,
@@ -2876,7 +2877,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 }
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FUNCREF,
+                    elem_type: NON_NULL_FUNC,
                     mode: ElemMode::Passive,
                     items: ElemItems::FuncIndices(funcs),
                 })
@@ -2890,7 +2891,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 }
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FUNCREF,
+                    elem_type: NON_NULL_FUNC,
                     mode: ElemMode::Active { table_idx, offset },
                     items: ElemItems::FuncIndices(funcs),
                 })
@@ -2902,7 +2903,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 }
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FUNCREF,
+                    elem_type: NON_NULL_FUNC,
                     mode: ElemMode::Declarative,
                     items: ElemItems::FuncIndices(funcs),
                 })
