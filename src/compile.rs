@@ -758,6 +758,12 @@ pub(crate) fn compile_to_pic(
         .saturating_add(256)
         .min(config.max_code_bytes.max(256));
     let mut asm = Asm::with_capacity(init_cap);
+    let fuel_tramp_lbl = asm.label();
+    let trap_tramp_lbl = asm.label();
+    if total_funcs > 0 {
+        emit_shared_module_trampolines(&mut asm, fuel_tramp_lbl, trap_tramp_lbl);
+        check_compile_budget(&asm, config)?;
+    }
     let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
 
     // 1. Emit host-import dispatch stubs (`0..num_imported_funcs`).
@@ -781,6 +787,8 @@ pub(crate) fn compile_to_pic(
             asm: &mut asm,
             validated,
             func_labels: &func_labels,
+            fuel_tramp_lbl,
+            trap_tramp_lbl,
             sig,
             declared_locals: &body.locals,
             layout,
@@ -788,6 +796,7 @@ pub(crate) fn compile_to_pic(
             stack_height: 0,
             ctrls: Vec::new(),
             pending_try_tables: &mut pending_try_tables,
+            cold_fuel_stubs: Vec::new(),
             oob_trap_lbl: None,
             config,
         };
@@ -1045,10 +1054,78 @@ impl CtrlEntry {
     }
 }
 
+/// Emits two shared per-module PIC trampolines at the base of the code arena:
+///
+/// 1. `fuel_tramp_lbl` (`PreserveAll` for all 9 volatile GPRs + `xmm0..xmm7`):
+///    invoked via 5-byte `call rel32` from out-of-line cold fuel stubs so hot
+///    prologues and loop headers stay compact (10 bytes) and loop-resident
+///    registers survive slice refills without hot-path spills.
+/// 2. `trap_tramp_lbl`: expects `TrapCode` in `esi`, reconciles live `FUEL`
+///    into `store_rt.fuel_remaining`, sets `rdi = VMCTX`, and calls `rt_trap`.
+fn emit_shared_module_trampolines(asm: &mut Asm, fuel_tramp_lbl: Label, trap_tramp_lbl: Label) {
+    // 1. PreserveAll fuel refill trampoline.
+    // Entered via `call` from a 16-byte-aligned function frame (`rsp % 16 == 8`).
+    // Pushing 9 volatile GPRs (72 bytes) restores 16-byte alignment (`8 + 72 = 80`).
+    const VOLATILE_GPRS: [Reg; 9] = [
+        Reg::Rax,
+        Reg::Rcx,
+        Reg::Rdx,
+        Reg::Rsi,
+        Reg::Rdi,
+        Reg::R8,
+        Reg::R9,
+        Reg::R10,
+        Reg::R11,
+    ];
+    const VOLATILE_XMMS: [Xmm; 8] = [
+        Xmm::Xmm0,
+        Xmm::Xmm1,
+        Xmm::Xmm2,
+        Xmm::Xmm3,
+        Xmm::Xmm4,
+        Xmm::Xmm5,
+        Xmm::Xmm6,
+        Xmm::Xmm7,
+    ];
+
+    asm.bind(fuel_tramp_lbl);
+    for &r in &VOLATILE_GPRS {
+        asm.push(r);
+    }
+    asm.sub_ri64(Reg::Rsp, 128);
+    for (i, &x) in VOLATILE_XMMS.iter().enumerate() {
+        asm.movdqu_mx(Reg::Rsp, (i as i32) * 16, x);
+    }
+    asm.mov_rr64(Reg::Rdi, VMCTX);
+    emit_call_helper(asm, offset_of!(RuntimeHelpers, fuel_check));
+    asm.mov_rr64(FUEL, Reg::Rax);
+    for (i, &x) in VOLATILE_XMMS.iter().enumerate() {
+        asm.movdqu_xm(x, Reg::Rsp, (i as i32) * 16);
+    }
+    asm.add_ri64(Reg::Rsp, 128);
+    for &r in VOLATILE_GPRS.iter().rev() {
+        asm.pop(r);
+    }
+    asm.ret();
+
+    // 2. Shared trap trampoline (`esi` holds `TrapCode as u32`, `rsp % 16 == 0`).
+    asm.bind(trap_tramp_lbl);
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+    asm.store64(
+        Reg::R10,
+        offset_of!(StoreRuntime, fuel_remaining) as i32,
+        FUEL,
+    );
+    asm.mov_rr64(Reg::Rdi, VMCTX);
+    emit_call_helper(asm, offset_of!(RuntimeHelpers, trap));
+}
+
 struct FuncCompiler<'a> {
     asm: &'a mut Asm,
     validated: &'a ValidatedModule,
     func_labels: &'a [Label],
+    fuel_tramp_lbl: Label,
+    trap_tramp_lbl: Label,
     sig: &'a FuncType,
     declared_locals: &'a [ValType],
     layout: FuncLayout,
@@ -1056,6 +1133,7 @@ struct FuncCompiler<'a> {
     stack_height: usize,
     ctrls: Vec<CtrlEntry>,
     pending_try_tables: &'a mut Vec<PendingTryTable>,
+    cold_fuel_stubs: Vec<(Label, Label)>,
     oob_trap_lbl: Option<Label>,
     config: CompileConfig,
 }
@@ -1214,23 +1292,21 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_trap(&mut self, code: TrapCode) {
-        self.emit_sync_fuel_to_ctx();
-        self.asm.mov_rr64(Reg::Rdi, VMCTX);
         self.asm.mov_ri32(Reg::Rsi, code as u32);
-        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, trap));
+        self.asm.jmp(self.trap_tramp_lbl);
     }
 
     fn emit_fuel_check(&mut self) {
         // Exact slice-invariant metering: 1 fuel unit pays for 1 check.
         // `r13` is always in `0..=i64::MAX`, so `sub r13, 1` stays >= 0 iff
         // at least 1 unit was available in the current slice.
-        let ok = self.asm.label();
+        // Hot path falls straight through (10 bytes); cold refill lives after `ret`.
+        let stub = self.asm.label();
+        let resume = self.asm.label();
         self.asm.sub_ri64(FUEL, 1);
-        self.asm.jcc(Cc::Ge, ok);
-        self.asm.mov_rr64(Reg::Rdi, VMCTX);
-        emit_call_helper(self.asm, offset_of!(RuntimeHelpers, fuel_check));
-        self.asm.mov_rr64(FUEL, Reg::Rax);
-        self.asm.bind(ok);
+        self.asm.jcc(Cc::L, stub);
+        self.asm.bind(resume);
+        self.cold_fuel_stubs.push((stub, resume));
     }
 
     fn resolve_block_arity(&self, bt: BlockType) -> (usize, usize) {
@@ -1451,6 +1527,13 @@ impl<'a> FuncCompiler<'a> {
         self.asm.pop(Reg::Rbp);
         self.asm.ret();
 
+        // Cold out-of-line fuel-refill stubs (never touched on the hot fall-through path).
+        let fuel_tramp = self.fuel_tramp_lbl;
+        for (stub, resume) in std::mem::take(&mut self.cold_fuel_stubs) {
+            self.asm.bind(stub);
+            self.asm.call_label(fuel_tramp);
+            self.asm.jmp(resume);
+        }
         // Cold stack-overflow trap path (`rsp` is 16-byte aligned and above host headroom).
         self.asm.bind(stack_overflow_lbl);
         self.emit_trap(TrapCode::CallStackExhausted);
@@ -5224,7 +5307,7 @@ mod tests {
         assert_eq!(m.func_count(), 1);
         assert!(m.code_len() > 0);
         let code = m.func_machine_code(0).expect("func 0 machine code");
-        assert_eq!(code.len(), m.code_len());
+        assert!(!code.is_empty() && code.len() < m.code_len());
         assert!(m.func_machine_code(1).is_none());
     }
 }

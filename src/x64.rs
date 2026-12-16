@@ -343,6 +343,14 @@ impl Asm {
     }
 
     pub fn jmp(&mut self, target: Label) {
+        if let Some(pos) = self.labels[target.0] {
+            let disp = (pos as isize) - ((self.buf.len() + 2) as isize);
+            if let Ok(d8) = i8::try_from(disp) {
+                self.u8(0xeb);
+                self.u8(d8 as u8);
+                return;
+            }
+        }
         self.u8(0xe9);
         let patch_pos = self.pos();
         self.i32(0);
@@ -350,6 +358,14 @@ impl Asm {
     }
 
     pub fn jcc(&mut self, cc: Cc, target: Label) {
+        if let Some(pos) = self.labels[target.0] {
+            let disp = (pos as isize) - ((self.buf.len() + 2) as isize);
+            if let Ok(d8) = i8::try_from(disp) {
+                self.u8(0x70 | (cc as u8));
+                self.u8(d8 as u8);
+                return;
+            }
+        }
         self.u8(0x0f);
         self.u8(0x80 | (cc as u8));
         let patch_pos = self.pos();
@@ -1649,16 +1665,42 @@ mod tests {
         let top = a.label();
         let exit = a.label();
         a.bind(top);
-        a.jcc(Cc::E, exit); // 6 bytes
-        a.jmp(top); // 5 bytes -> disp = -(6 + 5) = -11
+        a.jcc(Cc::E, exit); // forward -> 6 bytes (0f 84 rel32)
+        a.jmp(top); // backward short -> 2 bytes (eb rel8), disp = -(6 + 2) = -8
+        a.jcc(Cc::Ne, top); // backward short -> 2 bytes (75 rel8), disp = -(6 + 2 + 2) = -10
         a.bind(exit);
         a.ret();
         let code = a.finish();
         assert_eq!(&code[0..2], &[0x0f, 0x84]);
-        assert_eq!(i32::from_le_bytes(code[2..6].try_into().unwrap()), 5);
-        assert_eq!(code[6], 0xe9);
-        assert_eq!(i32::from_le_bytes(code[7..11].try_into().unwrap()), -11);
-        assert_eq!(code[11], 0xc3);
+        assert_eq!(i32::from_le_bytes(code[2..6].try_into().unwrap()), 4);
+        assert_eq!(&code[6..8], &[0xeb, (-8i8) as u8]);
+        assert_eq!(&code[8..10], &[0x75, (-10i8) as u8]);
+        assert_eq!(code[10], 0xc3);
+    }
+
+    #[test]
+    fn encode_backward_branch_falls_back_to_rel32_beyond_i8() {
+        let mut a = Asm::default();
+        let top = a.label();
+        a.bind(top);
+        for _ in 0..130 {
+            a.ret(); // 1-byte filler beyond -128 displacement
+        }
+        let jmp_pos = a.pos();
+        a.jmp(top);
+        let jcc_pos = a.pos();
+        a.jcc(Cc::L, top);
+        let code = a.finish();
+        assert_eq!(code[jmp_pos], 0xe9);
+        assert_eq!(
+            i32::from_le_bytes(code[jmp_pos + 1..jmp_pos + 5].try_into().unwrap()),
+            -((jmp_pos + 5) as i32)
+        );
+        assert_eq!(&code[jcc_pos..jcc_pos + 2], &[0x0f, 0x8c]);
+        assert_eq!(
+            i32::from_le_bytes(code[jcc_pos + 2..jcc_pos + 6].try_into().unwrap()),
+            -((jcc_pos + 6) as i32)
+        );
     }
 
     #[test]
