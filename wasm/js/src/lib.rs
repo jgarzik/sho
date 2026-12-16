@@ -153,4 +153,110 @@ mod compiler_tests {
         rt.gc_collect();
         assert_eq!(crate::regexp_bridge::live_count(), before);
     }
+
+    #[test]
+    fn parser_supports_async_await_and_async_iteration_syntax() {
+        // Valid async declarations, expressions, arrows, methods, and for-await-of.
+        let valid = [
+            "async function f(a, b = 1) { return await a + b; }",
+            "async function* g(x) { yield await x; yield* x; }",
+            "const f = async function() { return await 1; };",
+            "const g = async function* gen() { yield await 2; };",
+            "const a1 = async x => await x;",
+            "const a2 = async (x, y = 1) => { return await x + y; };",
+            "const a3 = async ({ a = 1 }, ...rest) => await a;",
+            "const o = { async m() { return await 1; }, async *g() { yield await 2; }, async() {}, async: 3, async };",
+            "class C { async m() { return await 1; } async *g() { yield await 2; } static async s() {} static async *sg() {} async() {} }",
+            "async function f(xs) { for await (const x of xs) {} for await (let y of xs) {} for await (var z of xs) {} let w; for await (w of xs) {} }",
+            // RegExp contexts around async/await
+            "async function f() { return await /abc/gi; }",
+            "async function f() {} /abc/g;",
+            // Non-async uses of contextual `async` / `await`
+            "const async = 1; async(2); async\nfunction f() {}",
+            "async\n(x);",
+            "async;\n() => 1;",
+            "async\nx => x;",
+            "function sync(await) { return await + 1; }",
+            "async function f() { function inner(a = await) { return a; } return inner; }",
+            // Parenthesized await as exponentiation base
+            "async function f() { return (await 2) ** 3; }",
+            "async function f() { return await (2 ** 3); }",
+        ];
+        for src in valid {
+            assert!(
+                parse_program(src, false).is_ok(),
+                "expected valid JS to parse: {src}"
+            );
+        }
+
+        // Early SyntaxErrors required by ECMA-262.
+        let invalid = [
+            "async\n() => 1;",
+            "async function f(a = await 1) {}",
+            "async function f(a = await) {}",
+            "async function f(await) {}",
+            "const f = async (a = await 1) => {};",
+            "const f = async (a = await) => {};",
+            "const f = async (await) => {};",
+            "const f = async await => {};",
+            "async function f() { let x = await; }",
+            "async function f() { let x = a\\u0077ait; }",
+            "async function f() { return { await }; }",
+            "async function f() { return await 2 ** 3; }",
+            "async function f() { const g = (a = await 1) => {}; }",
+            "async function* g(a = yield) {}",
+            "async function* g(a = await) {}",
+            "if (true) async function f() {}",
+            "if (true) async function* g() {}",
+            "class C { async constructor() {} }",
+            "class C { async *constructor() {} }",
+            "function f(xs) { for await (const x of xs) {} }",
+            "async function f(xs) { for await (const x in xs) {} }",
+            "async function f() { for await (let i = 0; i < 1; i++) {} }",
+            "async ()\n=> 1;",
+            "a\\u0073ync function f() {}",
+            "async function f() { a\\u0077ait 1; }",
+        ];
+        for src in invalid {
+            assert!(
+                parse_program(src, false).is_err(),
+                "expected SyntaxError for: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn compiler_emits_valid_wasm_for_async_await_and_async_generators() {
+        let wasm = compile_src(
+            r#"
+            async function fetchAndSum(xs, base = 0) {
+                let total = base;
+                try {
+                    for await (const x of xs) {
+                        if (x < 0) break;
+                        total += await x;
+                    }
+                } catch (e) {
+                    total = -1;
+                } finally {
+                    total += await 0;
+                }
+                return total;
+            }
+            const arrow = async (a, b) => (await a) + (await b);
+            async function* gen(xs) {
+                yield await 1;
+                yield* xs;
+                return await 2;
+            }
+            class Svc {
+                async run(x) { return await this.work(x); }
+                async *stream(xs) { for await (const x of xs) yield x; }
+            }
+            [fetchAndSum, arrow, gen, Svc];
+            "#,
+        );
+        assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+        assert!(wasm.len() > 256);
+    }
 }

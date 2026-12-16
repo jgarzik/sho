@@ -24,7 +24,7 @@ use crate::ast::{
     ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase,
     UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
-use crate::gc::{PropertyAttrs, ShapeTable};
+use crate::gc::{PropertyAttrs, ShapeTable, SuspendKind};
 use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
 use crate::parser::parse_program;
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime};
@@ -56,6 +56,7 @@ pub struct PendingFuncMeta {
     pub is_constructor: bool,
     pub is_strict: bool,
     pub is_generator: bool,
+    pub is_async: bool,
     pub name: String,
 }
 
@@ -127,6 +128,7 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
             is_constructor: m.is_constructor,
             is_strict: m.is_strict,
             is_generator: m.is_generator,
+            is_async: m.is_async,
             name: m.name,
         })
         .collect();
@@ -240,6 +242,7 @@ impl<'a> ModuleCompiler<'a> {
             is_constructor: false,
             is_strict: prog.strict,
             is_generator: false,
+            is_async: false,
             name: String::new(),
         });
         let slot_idx = self
@@ -252,6 +255,7 @@ impl<'a> ModuleCompiler<'a> {
             &prog.body,
             prog.strict,
             true,
+            false,
             false,
             false,
             None,
@@ -275,12 +279,19 @@ impl<'a> ModuleCompiler<'a> {
         is_constructor: bool,
         is_fn_expr: bool,
     ) -> Result<u32, String> {
+        // ECMA-262 ExpectedArgumentCount: count params before the first default initializer.
+        let arity = func
+            .params
+            .iter()
+            .take_while(|p| !matches!(p, Pattern::Default { .. }))
+            .count() as u32;
         let fn_idx = self.reserve_func(PendingFuncMeta {
-            arity: func.params.len() as u32,
+            arity,
             is_arrow: func.is_arrow,
-            is_constructor: is_constructor && !func.is_generator,
+            is_constructor: is_constructor && !func.is_generator && !func.is_async,
             is_strict: func.is_strict,
             is_generator: func.is_generator,
+            is_async: func.is_async,
             name: func.name.clone().unwrap_or_default(),
         });
         let slot_idx = self
@@ -295,6 +306,7 @@ impl<'a> ModuleCompiler<'a> {
             false,
             func.is_arrow,
             func.is_generator,
+            func.is_async,
             if is_fn_expr && !func.is_arrow && !func.is_method {
                 func.name.as_deref()
             } else {
@@ -317,6 +329,7 @@ impl<'a> ModuleCompiler<'a> {
         is_script: bool,
         is_arrow: bool,
         is_generator: bool,
+        is_async: bool,
         self_expr_name: Option<&str>,
         outer_envs: &[Vec<EnvVarInfo>],
     ) -> Result<FuncBody, String> {
@@ -346,6 +359,7 @@ impl<'a> ModuleCompiler<'a> {
             is_script,
             is_arrow,
             is_generator,
+            is_async,
             captured_names,
             outer_envs.to_vec(),
         );
@@ -433,7 +447,10 @@ fn collect_captures_in_stmt(
             }
             collect_captures_in_stmt(body, in_nested, out, arrow_this);
         }
-        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
             match left {
                 ForEachLeft::Var(_, p) => {
                     collect_captures_in_pattern(p, in_nested, out, arrow_this);
@@ -659,7 +676,9 @@ fn collect_captures_in_expr(
                         }
                         collect_captures_in_func(f, out, arrow_this);
                     }
-                    ObjProp::Spread(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
+                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                        collect_captures_in_expr(e, in_nested, out, arrow_this)
+                    }
                 }
             }
         }
@@ -728,6 +747,9 @@ fn collect_captures_in_expr(
             if let Some(e) = arg {
                 collect_captures_in_expr(e, in_nested, out, arrow_this);
             }
+        }
+        Expr::Await(e) => {
+            collect_captures_in_expr(e, in_nested, out, arrow_this);
         }
     }
 }
@@ -834,7 +856,9 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
             ArrayElem::Hole => false,
         }),
         Expr::Object(ps) => ps.iter().any(|p| match p {
-            ObjProp::Prop(_, e) | ObjProp::Spread(e) => expr_references_ident(e, target),
+            ObjProp::Prop(_, e) | ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                expr_references_ident(e, target)
+            }
             _ => false,
         }),
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
@@ -886,6 +910,7 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
         Expr::Yield { arg, .. } => arg
             .as_deref()
             .is_some_and(|e| expr_references_ident(e, target)),
+        Expr::Await(e) => expr_references_ident(e, target),
     }
 }
 
@@ -909,6 +934,21 @@ fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
             }
         }
         Pattern::Default { pat, .. } => collect_pattern_names(pat, out),
+    }
+}
+
+fn pattern_has_default(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Ident(_) => false,
+        Pattern::Default { .. } => true,
+        Pattern::Array { elems, rest } => {
+            elems.iter().flatten().any(pattern_has_default)
+                || rest.as_deref().is_some_and(pattern_has_default)
+        }
+        Pattern::Object { props, rest } => {
+            props.iter().any(|(_, p)| pattern_has_default(p))
+                || rest.as_deref().is_some_and(pattern_has_default)
+        }
     }
 }
 
@@ -1151,6 +1191,7 @@ struct FuncCompiler<'a, 'b> {
     is_script: bool,
     is_arrow: bool,
     is_generator: bool,
+    is_async: bool,
     captured_names: HashSet<String>,
     /// Outer function `JsEnv` layers (index 0 = outermost, last = immediate parent `P_ENV`).
     outer_envs: Vec<Vec<EnvVarInfo>>,
@@ -1186,7 +1227,7 @@ struct FuncCompiler<'a, 'b> {
     next_jump_id: i32,
     pending_label: Option<String>,
 
-    // Compiled generator state-machine CFG (`is_generator == true`)
+    // Compiled suspendable state-machine CFG (`is_generator || is_async`)
     gen_blocks: Vec<Vec<u8>>,
     gen_cur_bb: usize,
     gen_targets: Vec<GenCtrlTarget>,
@@ -1196,6 +1237,11 @@ struct FuncCompiler<'a, 'b> {
 }
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
+    #[inline]
+    fn is_suspendable(&self) -> bool {
+        self.is_generator || self.is_async
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         mc: &'a mut ModuleCompiler<'b>,
@@ -1204,6 +1250,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         is_script: bool,
         is_arrow: bool,
         is_generator: bool,
+        is_async: bool,
         captured_names: HashSet<String>,
         outer_envs: Vec<Vec<EnvVarInfo>>,
     ) -> Self {
@@ -1220,6 +1267,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let l_tmp_f64_a = body.add_local(JS_PARAM_COUNT, WasmType::F64);
         let l_gen_pc = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let l_gen_num_slots = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let is_suspendable = is_generator || is_async;
 
         Self {
             mc,
@@ -1228,6 +1276,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             is_script,
             is_arrow,
             is_generator,
+            is_async,
             captured_names,
             outer_envs,
             local_envs: Vec::new(),
@@ -1252,7 +1301,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             targets: Vec::new(),
             next_jump_id: 3,
             pending_label: None,
-            gen_blocks: if is_generator {
+            gen_blocks: if is_suspendable {
                 vec![Vec::new()]
             } else {
                 Vec::new()
@@ -1288,7 +1337,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn restore_temps(&mut self, mark: u32) {
-        if !self.is_generator {
+        if !self.is_suspendable() {
             self.next_slot = mark;
         }
     }
@@ -1370,8 +1419,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.br(self.wasm_depth);
     }
 
-    /// Suspends the generator with `val_slot` and sets `resume_pc` for the next `.next()/.return()/.throw()`.
-    fn emit_gen_suspend(&mut self, val_slot: u32, resume_pc: u32, raw_result: bool) {
+    /// Suspends the state machine with `val_slot` and sets `resume_pc` for the next resumption.
+    fn emit_gen_suspend(&mut self, val_slot: u32, resume_pc: u32, kind: SuspendKind) {
         let f_yield = self.mc.import_fn("js_rt_gen_yield", 8, false);
         self.body.local_get(P_RT);
         self.body.local_get(P_THIS);
@@ -1380,7 +1429,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(resume_pc as i32);
         self.emit_abs_slot(val_slot);
         self.body.local_get(self.l_cur_env);
-        self.body.i32_const(i32::from(raw_result));
+        self.body.i32_const(kind as i32);
         self.body.call(f_yield);
         // Inline shadow-stack frame exit: `rt.shadow.sp = l_frame_base`.
         self.body.local_get(P_RT);
@@ -1388,6 +1437,33 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_store(2, 0);
         self.body.i32_const(0);
         self.body.return_op();
+    }
+
+    /// Awaits the value in `val_slot`, writing the fulfilled value to `dst` or
+    /// unwinding with `ABRUPT_THROW` if the awaited promise rejects.
+    fn emit_await_slot(&mut self, val_slot: u32, dst: u32) {
+        let resume_bb = self.new_gen_block();
+        self.emit_gen_suspend(val_slot, resume_bb, SuspendKind::Await);
+
+        self.switch_gen_block(resume_bb);
+        let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+        self.body.local_get(P_RT);
+        self.body.local_get(P_THIS);
+        self.emit_abs_slot(dst);
+        self.body.call(f_info);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // kind == 2 => rejected promise (`pending_exception` already set by `js_rt_gen_resume_info`)
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.end();
+        self.wasm_depth -= 1;
     }
 
     fn add_i32_local(&mut self) -> u32 {
@@ -1539,7 +1615,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_check_throw(&mut self) {
         self.body.if_void();
         self.wasm_depth += 1;
-        if self.is_generator {
+        if self.is_suspendable() {
             self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
             let target_pc = self.nearest_gen_unwind_pc();
             self.emit_gen_goto(target_pc);
@@ -1636,7 +1712,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             });
             return None;
         }
-        let (saved_env_local, saved_env_slot) = if self.is_generator {
+        let (saved_env_local, saved_env_slot) = if self.is_suspendable() {
             let slot = self.alloc_slot();
             self.emit_gen_save_env(slot);
             (None, Some(slot))
@@ -1932,7 +2008,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Reserve the prologue placeholder by compiling the body into `self.body`
         // and prepending the exact inline shadow-stack prologue in `finish()`.
         self.ret_tmp_slot = self.alloc_slot();
-        if self.is_generator {
+        if self.is_suspendable() {
             self.gen_this_slot = self.alloc_slot();
             self.gen_abrupt_slot = self.alloc_slot();
             self.gen_exit_pc = self.new_gen_block();
@@ -2020,7 +2096,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Bind captured `$this` if any inner arrow function uses `this`.
         if arrow_uses_this && !self.is_arrow {
             let tmp = self.alloc_slot();
-            if self.is_generator {
+            if self.is_suspendable() {
                 self.emit_copy_rel_to_rel(self.gen_this_slot, tmp);
             } else {
                 self.emit_copy_abs_param_to_rel(P_THIS, tmp);
@@ -2029,12 +2105,27 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         // Allocate remaining non-captured function bindings.
+        let has_param_defaults = params.iter().any(pattern_has_default);
+        let mut param_names_set = HashSet::new();
+        if has_param_defaults {
+            let mut pnames = Vec::new();
+            for p in params {
+                collect_pattern_names(p, &mut pnames);
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(r, &mut pnames);
+            }
+            param_names_set.extend(pnames);
+        }
         for n in &var_names {
+            let is_tdz_param = param_names_set.contains(n);
             if self.scopes.last().unwrap().vars.contains_key(n) {
-                // Already in JsEnv; initialize `var`/param to `undefined` (not TDZ).
-                let tmp = self.alloc_slot();
-                self.emit_store_undefined(tmp);
-                self.emit_var_init(n, tmp)?;
+                // Already in JsEnv; keep default-bearing params in TDZ until bound left-to-right.
+                if !is_tdz_param {
+                    let tmp = self.alloc_slot();
+                    self.emit_store_undefined(tmp);
+                    self.emit_var_init(n, tmp)?;
+                }
                 continue;
             }
             if self.is_script {
@@ -2046,19 +2137,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.declare_in_current_scope(n.clone(), VarStorage::GlobalVar { sym });
             } else {
                 let slot = self.alloc_slot();
-                self.emit_store_undefined(slot);
+                if is_tdz_param {
+                    self.emit_store_empty(slot);
+                } else {
+                    self.emit_store_undefined(slot);
+                }
                 let shadowed_by_param = params.iter().any(|p| {
                     let mut pn = Vec::new();
                     collect_pattern_names(p, &mut pn);
                     pn.contains(n)
                 });
-                let is_const = self_expr_name == Some(n.as_str()) && !shadowed_by_param;
+                let is_const =
+                    self_expr_name == Some(n.as_str()) && !shadowed_by_param && self.is_strict;
                 self.declare_in_current_scope(
                     n.clone(),
                     VarStorage::Local {
                         slot,
                         is_const,
-                        tdz: false,
+                        tdz: is_tdz_param,
                     },
                 );
             }
@@ -2165,13 +2261,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
 
+        // ECMA-262 15.5.4 / 15.6.4: suspend generators at `SuspendedStart` right after
+        // synchronous formal-parameter binding, before executing any body statement.
+        if self.is_generator {
+            let body_start_bb = self.new_gen_block();
+            let dummy = self.alloc_slot();
+            self.emit_store_undefined(dummy);
+            self.emit_gen_suspend(dummy, body_start_bb, SuspendKind::InitialStart);
+            self.switch_gen_block(body_start_bb);
+        }
+
         // Emit body statements.
         for s in stmts {
             self.compile_stmt(s)?;
         }
 
         self.pop_scope();
-        if self.is_generator {
+        if self.is_suspendable() {
             self.gen_targets.pop();
             // Normal fallthrough completes the generator with `undefined`.
             self.emit_store_undefined(self.ret_tmp_slot);
@@ -2233,7 +2339,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     /// Prepends the exact inline shadow-stack frame prologue using `self.max_slots`.
     fn finish(self) -> Result<FuncBody, String> {
-        if self.is_generator {
+        if self.is_suspendable() {
             return self.finish_generator();
         }
         let mut full = FuncBody::new();
@@ -2277,7 +2383,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
         let n = self.gen_blocks.len();
         if n > 900 {
-            return Err("SyntaxError: generator function too complex".to_owned());
+            return Err("SyntaxError: generator or async function too complex".to_owned());
         }
 
         let f_overflow = self.mc.import_fn("js_rt_stack_overflow", 1, false);
@@ -2357,7 +2463,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
-        if self.is_generator {
+        if self.is_suspendable() {
             return self.compile_gen_stmt_inner(stmt);
         }
         match stmt {
@@ -2500,7 +2606,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 body,
             } => self.compile_for(init.as_deref(), test.as_deref(), update.as_deref(), body),
             Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body),
-            Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body),
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    return Err(
+                        "TypeError: for-await-of compilation not yet implemented".to_owned()
+                    );
+                }
+                self.compile_for_of(left, right, body)
+            }
             Stmt::Switch { disc, cases } => self.compile_switch(disc, cases),
             Stmt::Labeled { label, body } => {
                 if matches!(
@@ -3673,7 +3791,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 body,
             } => self.compile_gen_for(init.as_deref(), test.as_deref(), update.as_deref(), body),
             Stmt::ForIn { left, right, body } => self.compile_gen_for_in(left, right, body),
-            Stmt::ForOf { left, right, body } => self.compile_gen_for_of(left, right, body),
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    self.compile_gen_for_await_of(left, right, body)
+                } else {
+                    self.compile_gen_for_of(left, right, body)
+                }
+            }
             Stmt::Switch { disc, cases } => self.compile_gen_switch(disc, cases),
             Stmt::Labeled { label, body } => {
                 if matches!(
@@ -3711,7 +3840,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Stmt::Continue(label) => self.compile_gen_break_continue(label.as_deref(), false),
             Stmt::Return(arg) => {
                 if let Some(expr) = arg {
-                    self.compile_expr(expr, self.ret_tmp_slot)?;
+                    let tmp = self.alloc_slot();
+                    self.compile_expr(expr, tmp)?;
+                    if self.is_async && self.is_generator {
+                        self.emit_await_slot(tmp, self.ret_tmp_slot);
+                    } else {
+                        self.emit_copy_rel_to_rel(tmp, self.ret_tmp_slot);
+                    }
                 } else {
                     self.emit_store_undefined(self.ret_tmp_slot);
                 }
@@ -4144,6 +4279,281 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    fn compile_gen_for_await_of(
+        &mut self,
+        left: &ForEachLeft,
+        right: &Expr,
+        body: &Stmt,
+    ) -> Result<(), String> {
+        if !self.is_async {
+            return Err("SyntaxError: for-await-of is only valid in async functions".to_owned());
+        }
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let continue_id = self.fresh_jump_id();
+
+        let rhs_slot = self.alloc_slot();
+        let iter_slot = self.alloc_slot();
+        let next_slot = self.alloc_slot();
+        let res_slot = self.alloc_slot();
+        let item_slot = self.alloc_slot();
+        let open_slot = self.alloc_slot();
+        self.compile_expr(right, rhs_slot)?;
+
+        let f_open = self.mc.import_fn("js_rt_async_iter_open", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.body.call(f_open);
+        self.emit_check_throw();
+        self.emit_slot_i32_set_const(open_slot, 0);
+
+        let saved_env_slot = self.alloc_slot();
+        self.emit_gen_save_env(saved_env_slot);
+
+        let step_bb = self.new_gen_block();
+        let cont_bb = self.new_gen_block();
+        let unwind_bb = self.new_gen_block();
+        let after_bb = self.new_gen_block();
+
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(step_bb);
+        self.gen_targets.push(GenCtrlTarget::Unwind {
+            unwind_pc: unwind_bb,
+        });
+
+        // Iterator is NOT closed if next() / await / done / value throws (ECMA-262 14.7.5.6).
+        self.emit_slot_i32_set_const(open_slot, 0);
+        let f_call_next = self.mc.import_fn("js_rt_async_iter_call_next", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.emit_abs_slot(res_slot);
+        self.body.call(f_call_next);
+        self.emit_check_throw();
+
+        self.emit_await_slot(res_slot, res_slot);
+
+        // Unpack IteratorResult without reading `.value` when `done == true`.
+        let f_unpack = self.mc.import_fn("js_rt_iter_unpack", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(res_slot);
+        self.emit_abs_slot(item_slot);
+        self.body.i32_const(0); // read_val_on_done = 0
+        self.body.call(f_unpack);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 2 => threw
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        self.emit_gen_goto(unwind_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 1 => done
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_goto(unwind_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // From here through LHS binding & body execution, abrupt exits must close the iterator.
+        self.emit_slot_i32_set_const(open_slot, 1);
+
+        let has_lex = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _));
+        if let ForEachLeft::Var(kind @ (VarKind::Let | VarKind::Const), pat) = left {
+            let mut names = Vec::new();
+            collect_pattern_names(pat, &mut names);
+            let mut env_vars = Vec::new();
+            for n in &names {
+                if self.captured_names.contains(n) {
+                    env_vars.push((n.clone(), *kind == VarKind::Const));
+                }
+            }
+            self.push_scope(env_vars);
+            for n in names {
+                if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                    let slot = self.alloc_slot();
+                    self.emit_store_empty(slot);
+                    self.declare_in_current_scope(
+                        n,
+                        VarStorage::Local {
+                            slot,
+                            is_const: *kind == VarKind::Const,
+                            tdz: true,
+                        },
+                    );
+                }
+            }
+            self.compile_pattern_bind(pat, item_slot, true)?;
+        } else if let ForEachLeft::Var(VarKind::Var, pat) = left {
+            self.compile_pattern_bind(pat, item_slot, false)?;
+        } else if let ForEachLeft::Target(target) = left {
+            self.compile_assign_target_store(target, item_slot)?;
+        }
+
+        self.gen_targets.push(GenCtrlTarget::Loop {
+            label,
+            break_pc: unwind_bb,
+            continue_pc: cont_bb,
+            break_id,
+            continue_id,
+        });
+        self.compile_stmt(body)?;
+        self.gen_targets.pop();
+        if has_lex {
+            self.pop_scope();
+        }
+        self.emit_gen_goto(cont_bb);
+
+        self.switch_gen_block(cont_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        self.emit_gen_goto(step_bb);
+
+        self.gen_targets.pop(); // pop Unwind
+
+        self.switch_gen_block(unwind_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        self.emit_gen_async_iter_close_if_open(iter_slot, open_slot);
+        self.emit_gen_propagate_abrupt();
+        self.emit_gen_goto(after_bb);
+
+        self.switch_gen_block(after_bb);
+        Ok(())
+    }
+
+    /// Emits ECMA-262 7.4.7 `AsyncIteratorClose(iter, completion)` across basic blocks.
+    fn emit_gen_async_iter_close_if_open(&mut self, iter_slot: u32, open_slot: u32) {
+        let do_close_bb = self.new_gen_block();
+        let await_close_bb = self.new_gen_block();
+        let after_close_bb = self.new_gen_block();
+
+        self.emit_slot_i32_get(open_slot);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_goto(do_close_bb);
+        self.body.else_op();
+        self.emit_gen_goto(after_close_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.switch_gen_block(do_close_bb);
+        let was_throw_slot = self.alloc_slot();
+        let saved_exc_slot = self.alloc_slot();
+        let close_res_slot = self.alloc_slot();
+        let close_threw_slot = self.alloc_slot();
+        self.emit_slot_i32_set_const(close_threw_slot, 0);
+
+        // Save whether we entered close with an active throw, and stash `pending_exception`.
+        self.emit_slot_i32_get(self.gen_abrupt_slot);
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.i32_eq();
+        self.body.local_set(self.l_tmp_i32_a);
+        self.emit_slot_i32_set_local(was_throw_slot, self.l_tmp_i32_a);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        let f_take = self.mc.import_fn("js_rt_take_exception", 2, false);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(saved_exc_slot);
+        self.body.call(f_take);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        let f_close_start = self.mc.import_fn("js_rt_async_iter_close_start", 3, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(close_res_slot);
+        self.body.call(f_close_start);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 1 => invoked return(); suspend & await `close_res_slot`
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_suspend(close_res_slot, await_close_bb, SuspendKind::Await);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 2 => GetMethod or return() threw synchronously
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(close_threw_slot, 1);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // Reconcile for the synchronous 0/2 paths.
+        let reconcile_bb = self.new_gen_block();
+        self.emit_gen_goto(reconcile_bb);
+
+        // Resumed after awaiting `iter.return()` result.
+        self.switch_gen_block(await_close_bb);
+        let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+        self.body.local_get(P_RT);
+        self.body.local_get(P_THIS);
+        self.emit_abs_slot(close_res_slot);
+        self.body.call(f_info);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // If rejected (`kind == 2`), mark close_threw = 1.
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(close_threw_slot, 1);
+        self.body.else_op();
+        // Fulfilled: validate result is an Object (only matters if `!was_throw`, checked in reconcile).
+        let f_check_obj = self.mc.import_fn("js_rt_check_is_object", 2, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(close_res_slot);
+        self.body.call(f_check_obj);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(close_threw_slot, 1);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.emit_gen_goto(reconcile_bb);
+
+        // Reconcile original completion vs AsyncIteratorClose completion (ECMA-262 7.4.7).
+        self.switch_gen_block(reconcile_bb);
+        self.emit_slot_i32_get(was_throw_slot);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        let f_restore = self.mc.import_fn("js_rt_restore_exception", 2, false);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(saved_exc_slot);
+        self.body.call(f_restore);
+        self.body.else_op();
+        self.emit_slot_i32_get(close_threw_slot);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.emit_gen_goto(after_close_bb);
+
+        self.switch_gen_block(after_close_bb);
+    }
+
     fn compile_gen_switch(&mut self, disc: &Expr, cases: &[SwitchCase]) -> Result<(), String> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
@@ -4570,7 +4980,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Pattern::Default { pat, default } => {
                 let effective = self.alloc_slot();
                 self.emit_copy_rel_to_rel(val_slot, effective);
-                if self.is_generator {
+                if self.is_suspendable() {
                     let eval_bb = self.new_gen_block();
                     let join_bb = self.new_gen_block();
                     self.body.local_get(self.l_faddr);
@@ -4616,7 +5026,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.call(f_open);
                 self.emit_check_throw();
 
-                if self.is_generator {
+                if self.is_suspendable() {
                     let open_slot = self.alloc_slot();
                     self.emit_slot_i32_set_const(open_slot, 1);
                     let unwind_bb = self.new_gen_block();
@@ -4878,7 +5288,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::This => {
                 if self.is_arrow && self.resolve_var("$this").is_some() {
                     self.emit_var_get("$this", dst)
-                } else if self.is_generator {
+                } else if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, dst);
                     Ok(())
                 } else {
@@ -5060,6 +5470,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.body.call(f);
                             self.emit_check_throw();
                         }
+                        ObjProp::CoverInit(..) => {
+                            return Err(
+                                "SyntaxError: invalid shorthand property initializer".to_owned()
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -5128,7 +5543,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Logical(op, lhs, rhs) => {
                 self.compile_expr(lhs, dst)?;
-                if self.is_generator {
+                if self.is_suspendable() {
                     let rhs_bb = self.new_gen_block();
                     let join_bb = self.new_gen_block();
                     match op {
@@ -5192,7 +5607,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::Conditional { test, cons, alt } => {
                 let c = self.alloc_slot();
                 self.compile_expr(test, c)?;
-                if self.is_generator {
+                if self.is_suspendable() {
                     let then_bb = self.new_gen_block();
                     let else_bb = self.new_gen_block();
                     let join_bb = self.new_gen_block();
@@ -5240,7 +5655,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let obj_slot = self.alloc_slot();
                 self.compile_expr(obj, obj_slot)?;
                 if *optional {
-                    if self.is_generator {
+                    if self.is_suspendable() {
                         let non_null_bb = self.new_gen_block();
                         let join_bb = self.new_gen_block();
                         self.emit_is_nullish_i32(obj_slot);
@@ -5283,7 +5698,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let sup_slot = self.alloc_slot();
                 self.emit_var_get("$super", sup_slot)?;
                 let this_slot = self.alloc_slot();
-                if self.is_generator {
+                if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
                 } else {
                     self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
@@ -5313,7 +5728,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_abs_slot(sup_slot);
                 if let Some(s) = arrow_this_slot {
                     self.emit_abs_slot(s);
-                } else if self.is_generator {
+                } else if self.is_suspendable() {
                     self.emit_abs_slot(self.gen_this_slot);
                 } else {
                     self.body.local_get(P_THIS);
@@ -5325,7 +5740,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Yield { arg, delegate } => self.compile_yield(arg.as_deref(), *delegate, dst),
+            Expr::Await(expr) => self.compile_await(expr, dst),
         }
+    }
+
+    fn compile_await(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+        if !self.is_async {
+            return Err(
+                "SyntaxError: await expression is only valid inside an async function".to_owned(),
+            );
+        }
+        let val_slot = self.alloc_slot();
+        self.compile_expr(expr, val_slot)?;
+        self.emit_await_slot(val_slot, dst);
+        Ok(())
     }
 
     fn compile_yield(
@@ -5346,8 +5774,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } else {
                 self.emit_store_undefined(val_slot);
             }
+            // Per ECMA-262 15.6.5, `yield expr` in `async function*` awaits `expr` before yielding.
+            if self.is_async {
+                self.emit_await_slot(val_slot, val_slot);
+            }
             let resume_bb = self.new_gen_block();
-            self.emit_gen_suspend(val_slot, resume_bb, false);
+            self.emit_gen_suspend(val_slot, resume_bb, SuspendKind::Yield);
 
             self.switch_gen_block(resume_bb);
             let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
@@ -5358,34 +5790,75 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_set(self.l_tmp_i32_a);
 
             // kind == 1 => Return(v)
-            self.body.local_get(self.l_tmp_i32_a);
-            self.body.i32_const(1);
-            self.body.i32_eq();
-            self.body.if_void();
-            self.wasm_depth += 1;
-            self.emit_copy_rel_to_rel(dst, self.ret_tmp_slot);
-            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
-            let unwind_pc = self.nearest_gen_unwind_pc();
-            self.emit_gen_goto(unwind_pc);
-            self.body.end();
-            self.wasm_depth -= 1;
+            if self.is_async {
+                // AsyncGeneratorUnwrapYieldResumption: await the `.return(v)` argument BEFORE
+                // unwinding `finally` blocks (if it rejects, throws into enclosing try/catch!).
+                let return_bb = self.new_gen_block();
+                let check_throw_bb = self.new_gen_block();
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(1);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_gen_goto(return_bb);
+                self.body.else_op();
+                self.emit_gen_goto(check_throw_bb);
+                self.body.end();
+                self.wasm_depth -= 1;
 
-            // kind == 2 => Throw(e) (`pending_exception` already set by `js_rt_gen_resume_info`)
-            self.body.local_get(self.l_tmp_i32_a);
-            self.body.i32_const(2);
-            self.body.i32_eq();
-            self.body.if_void();
-            self.wasm_depth += 1;
-            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
-            let unwind_pc = self.nearest_gen_unwind_pc();
-            self.emit_gen_goto(unwind_pc);
-            self.body.end();
-            self.wasm_depth -= 1;
+                self.switch_gen_block(return_bb);
+                self.emit_await_slot(dst, self.ret_tmp_slot);
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+
+                self.switch_gen_block(check_throw_bb);
+                self.body.local_get(P_RT);
+                self.body.local_get(P_THIS);
+                self.emit_abs_slot(dst);
+                self.body.call(f_info);
+                self.body.i32_const(2);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+                self.body.end();
+                self.wasm_depth -= 1;
+            } else {
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(1);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_copy_rel_to_rel(dst, self.ret_tmp_slot);
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                // kind == 2 => Throw(e) (`pending_exception` already set by `js_rt_gen_resume_info`)
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(2);
+                self.body.i32_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+                let unwind_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(unwind_pc);
+                self.body.end();
+                self.wasm_depth -= 1;
+            }
             return Ok(());
         }
 
-        // `yield* expr` (ECMA-262 14.4.14)
+        // `yield* expr` (ECMA-262 15.5.5)
         let expr = arg.ok_or_else(|| "SyntaxError: yield* requires an expression".to_owned())?;
+        if self.is_async {
+            return self.compile_async_yield_star(expr, dst);
+        }
         let rhs_slot = self.alloc_slot();
         let iter_slot = self.alloc_slot();
         let next_slot = self.alloc_slot();
@@ -5426,7 +5899,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_eqz();
         self.body.if_void();
         self.wasm_depth += 1;
-        self.emit_gen_suspend(out_slot, resume_bb, true);
+        self.emit_gen_suspend(out_slot, resume_bb, SuspendKind::YieldRaw);
         self.body.end();
         self.wasm_depth -= 1;
 
@@ -5459,6 +5932,178 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let unwind_pc = self.nearest_gen_unwind_pc();
         self.emit_gen_goto(unwind_pc);
 
+        self.switch_gen_block(resume_bb);
+        let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+        self.body.local_get(P_RT);
+        self.body.local_get(P_THIS);
+        self.emit_abs_slot(send_slot);
+        self.body.call(f_info);
+        self.body.local_set(self.l_tmp_i32_a);
+        self.emit_slot_i32_set_local(kind_slot, self.l_tmp_i32_a);
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(after_bb);
+        Ok(())
+    }
+
+    /// Compiles ES2018 `yield* expr` inside an `async function*` (ECMA-262 15.5.5).
+    fn compile_async_yield_star(&mut self, expr: &Expr, dst: u32) -> Result<(), String> {
+        let rhs_slot = self.alloc_slot();
+        let iter_slot = self.alloc_slot();
+        let next_slot = self.alloc_slot();
+        let send_slot = self.alloc_slot();
+        let kind_slot = self.alloc_slot();
+        let res_slot = self.alloc_slot();
+        let out_slot = self.alloc_slot();
+        let is_ret_slot = self.alloc_slot();
+        self.compile_expr(expr, rhs_slot)?;
+
+        let f_open = self.mc.import_fn("js_rt_async_iter_open", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.body.call(f_open);
+        self.emit_check_throw();
+
+        self.emit_store_undefined(send_slot);
+        self.emit_slot_i32_set_const(kind_slot, 0);
+
+        let step_bb = self.new_gen_block();
+        let await_res_bb = self.new_gen_block();
+        let await_send_ret_bb = self.new_gen_block();
+        let await_close_throw_bb = self.new_gen_block();
+        let resume_bb = self.new_gen_block();
+        let after_bb = self.new_gen_block();
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(step_bb);
+        let f_dcall = self.mc.import_fn("js_rt_async_delegate_call", 6, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.emit_slot_i32_get(kind_slot);
+        self.emit_abs_slot(send_slot);
+        self.emit_abs_slot(res_slot);
+        self.body.call(f_dcall);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 0 => Next/Throw called -> await res_slot (is_ret = 0)
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(is_ret_slot, 0);
+        self.emit_gen_goto(await_res_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 1 => Return called -> await res_slot (is_ret = 1)
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(is_ret_slot, 1);
+        self.emit_gen_goto(await_res_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 2 => threw synchronously -> unwind outer generator
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 3 => Return with no inner `return` method -> await send_slot and return
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(3);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_goto(await_send_ret_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 4 => Throw with no inner `throw`, started AsyncIteratorClose -> await res_slot then throw TypeError
+        self.emit_gen_goto(await_close_throw_bb);
+
+        // Path 0/1: await inner result, unpack done/value, either finish or yield value.
+        self.switch_gen_block(await_res_bb);
+        self.emit_await_slot(res_slot, res_slot);
+        let f_unpack = self.mc.import_fn("js_rt_iter_unpack", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(res_slot);
+        self.emit_abs_slot(out_slot);
+        self.body.i32_const(1); // read_val_on_done = 1
+        self.body.call(f_unpack);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 2 => unpack threw
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 1 => done
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_get(is_ret_slot);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_copy_rel_to_rel(out_slot, self.ret_tmp_slot);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.else_op();
+        self.emit_copy_rel_to_rel(out_slot, dst);
+        self.emit_gen_goto(after_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 0 => not done -> yield `out_slot` directly (ES2019+: no extra await on inner value)
+        self.emit_gen_suspend(out_slot, resume_bb, SuspendKind::Yield);
+
+        // Path 3: inner iterator lacks `.return()` -> await `send_slot` and return from outer generator.
+        self.switch_gen_block(await_send_ret_bb);
+        self.emit_await_slot(send_slot, self.ret_tmp_slot);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+
+        // Path 4: inner iterator lacks `.throw()` -> finish AsyncIteratorClose then throw TypeError.
+        self.switch_gen_block(await_close_throw_bb);
+        self.emit_await_slot(res_slot, res_slot);
+        let f_check_obj = self.mc.import_fn("js_rt_check_is_object", 2, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(res_slot);
+        self.body.call(f_check_obj);
+        self.emit_check_throw();
+        let f_no_throw = self.mc.import_fn("js_rt_throw_no_iter_throw", 1, false);
+        self.body.local_get(P_RT);
+        self.body.call(f_no_throw);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+
+        // Resumed after yielding a delegated value.
         self.switch_gen_block(resume_bb);
         let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
         self.body.local_get(P_RT);
@@ -5511,6 +6156,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 is_strict: true,
                 is_method: false,
                 is_generator: false,
+                is_async: false,
             };
             &default_ctor
         };
@@ -6361,7 +7007,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         match op {
             AssignOp::And | AssignOp::Or | AssignOp::Nullish => {
                 self.emit_copy_rel_to_rel(cur_slot, dst);
-                if self.is_generator {
+                if self.is_suspendable() {
                     let rhs_bb = self.new_gen_block();
                     let join_bb = self.new_gen_block();
                     match op {
@@ -6497,7 +7143,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } => {
                 self.compile_expr(obj, this_slot)?;
                 if *mem_opt {
-                    if self.is_generator {
+                    if self.is_suspendable() {
                         let non_null_bb = self.new_gen_block();
                         let join_bb = self.new_gen_block();
                         self.emit_is_nullish_i32(this_slot);
@@ -6540,7 +7186,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::SuperMember(prop) => {
                 if self.is_arrow && self.resolve_var("$this").is_some() {
                     self.emit_var_get("$this", this_slot)?;
-                } else if self.is_generator {
+                } else if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
                 } else {
                     self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
@@ -6565,7 +7211,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         dst: u32,
     ) -> Result<(), String> {
         if optional {
-            if self.is_generator {
+            if self.is_suspendable() {
                 let call_bb = self.new_gen_block();
                 let join_bb = self.new_gen_block();
                 self.emit_is_nullish_i32(callee_slot);

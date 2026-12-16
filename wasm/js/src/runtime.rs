@@ -5,17 +5,18 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::builtins;
 use crate::gc::{
+    AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData,
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
     ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, RegExpData, ShadowStack,
-    ShapeTable,
+    ShapeTable, SuspendKind,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
     FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_DONE, SYM_ENUMERABLE,
     SYM_GET, SYM_LAST_INDEX, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE,
-    SYM_RETURN, SYM_SET, SYM_SIZE, SYM_THEN, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
-    SYM_WK_HAS_INSTANCE, SYM_WK_ITERATOR, SYM_WK_MATCH, SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE,
-    SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
+    SYM_RETURN, SYM_SET, SYM_SIZE, SYM_THEN, SYM_THROW, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
+    SYM_WK_ASYNC_ITERATOR, SYM_WK_HAS_INSTANCE, SYM_WK_ITERATOR, SYM_WK_MATCH, SYM_WK_SPECIES,
+    SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_OBJECT,
@@ -40,6 +41,7 @@ pub struct CompiledFuncMeta {
     pub is_constructor: bool,
     pub is_strict: bool,
     pub is_generator: bool,
+    pub is_async: bool,
     pub name: String,
 }
 
@@ -111,6 +113,12 @@ pub struct Intrinsics {
     pub set_iterator_proto: GcRef,
     pub generator_function_proto: GcRef,
     pub generator_proto: GcRef,
+    pub async_function_proto: GcRef,
+    pub async_iterator_proto: GcRef,
+    pub async_from_sync_iterator_proto: GcRef,
+    pub async_generator_function_proto: GcRef,
+    pub async_generator_proto: GcRef,
+    pub function_ctor: GcRef,
     pub promise_proto: GcRef,
     pub promise_ctor: GcRef,
     pub regexp_proto: GcRef,
@@ -120,7 +128,7 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 29] {
+    fn all_roots(&self) -> [GcRef; 35] {
         [
             self.object_proto,
             self.function_proto,
@@ -145,6 +153,12 @@ impl Intrinsics {
             self.set_iterator_proto,
             self.generator_function_proto,
             self.generator_proto,
+            self.async_function_proto,
+            self.async_iterator_proto,
+            self.async_from_sync_iterator_proto,
+            self.async_generator_function_proto,
+            self.async_generator_proto,
+            self.function_ctor,
             self.promise_proto,
             self.promise_ctor,
             self.regexp_proto,
@@ -238,6 +252,14 @@ impl Runtime {
         let generator_function_proto =
             heap.alloc_object(JsObject::new_ordinary(Some(function_proto)));
         let generator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let async_function_proto = heap.alloc_object(JsObject::new_ordinary(Some(function_proto)));
+        let async_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let async_from_sync_iterator_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(async_iterator_proto)));
+        let async_generator_function_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(function_proto)));
+        let async_generator_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(async_iterator_proto)));
         let promise_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let regexp_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let regexp_string_iterator_proto =
@@ -268,8 +290,14 @@ impl Runtime {
             set_iterator_proto,
             generator_function_proto,
             generator_proto,
-            promise_proto,
+            async_function_proto,
+            async_iterator_proto,
+            async_from_sync_iterator_proto,
+            async_generator_function_proto,
+            async_generator_proto,
             // Replaced during `install_realm_builtins`.
+            function_ctor: object_proto,
+            promise_proto,
             promise_ctor: object_proto,
             regexp_proto,
             regexp_ctor: object_proto,
@@ -506,6 +534,7 @@ impl Runtime {
         is_constructor: bool,
         is_strict: bool,
         is_generator: bool,
+        is_async: bool,
         name: &str,
     ) -> GcRef {
         if let Some(e) = env {
@@ -514,10 +543,11 @@ impl Runtime {
             self.maybe_gc();
         }
         let name_sym = self.interner.intern(name);
-        let fn_proto = if is_generator {
-            self.intrinsics.generator_function_proto
-        } else {
-            self.intrinsics.function_proto
+        let fn_proto = match (is_async, is_generator) {
+            (true, true) => self.intrinsics.async_generator_function_proto,
+            (true, false) => self.intrinsics.async_function_proto,
+            (false, true) => self.intrinsics.generator_function_proto,
+            (false, false) => self.intrinsics.function_proto,
         };
         let fn_ref = self.heap.alloc_object(JsObject::new_function(
             Some(fn_proto),
@@ -527,9 +557,10 @@ impl Runtime {
                 arity,
                 env,
                 is_arrow,
-                is_constructor: is_constructor && !is_generator,
+                is_constructor: is_constructor && !is_generator && !is_async,
                 is_strict,
                 is_generator,
+                is_async,
                 name: name_sym,
             },
         ));
@@ -547,16 +578,21 @@ impl Runtime {
             PropertyAttrs::new(false, false, true),
         );
         if is_generator {
-            let gen_proto_obj = self.heap.alloc_object(JsObject::new_ordinary(Some(
-                self.intrinsics.generator_proto,
-            )));
+            let gen_proto_base = if is_async {
+                self.intrinsics.async_generator_proto
+            } else {
+                self.intrinsics.generator_proto
+            };
+            let gen_proto_obj = self
+                .heap
+                .alloc_object(JsObject::new_ordinary(Some(gen_proto_base)));
             self.define_own_data_property(
                 fn_ref,
                 SYM_PROTOTYPE,
                 JsValue::from_object(gen_proto_obj),
                 PropertyAttrs::new(true, false, false),
             );
-        } else if is_constructor {
+        } else if is_constructor && !is_async {
             let proto_obj = self
                 .heap
                 .alloc_object(JsObject::new_ordinary(Some(self.intrinsics.object_proto)));
@@ -2562,6 +2598,7 @@ impl Runtime {
                 env,
                 is_strict,
                 is_generator,
+                is_async,
                 ..
             } => {
                 let effective_this = if !is_strict && this_arg.is_nullish() {
@@ -2569,7 +2606,72 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                if is_generator {
+                if is_async && !is_generator {
+                    self.start_async_function(script_id, table_slot, env, effective_this, args)
+                } else if is_async && is_generator {
+                    let env_rooted = env
+                        .is_none_or(|e| self.shadow.push(JsValue::from_env(e)).is_some())
+                        && self.shadow.push(effective_this).is_some();
+                    if !env_rooted {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        Err(JsThrow)
+                    } else {
+                        match self.get_property_sym(callee, SYM_PROTOTYPE) {
+                            Ok(proto_val) => {
+                                let gen_proto = proto_val
+                                    .as_object_ref()
+                                    .unwrap_or(self.intrinsics.async_generator_proto);
+                                let mut obj = JsObject::new_ordinary(Some(gen_proto));
+                                obj.kind =
+                                    ObjectKind::AsyncGenerator(Box::new(AsyncGeneratorData {
+                                        frame: GeneratorData {
+                                            script_id,
+                                            table_slot,
+                                            status: GenStatus::Executing,
+                                            pc: 0,
+                                            saved_env: env,
+                                            saved_slots: Vec::new(),
+                                            this_val: effective_this,
+                                            args: Vec::new(),
+                                            outer_env: env,
+                                            resume_kind: GenResumeKind::Next,
+                                            resume_val: JsValue::UNDEFINED,
+                                            yield_val: JsValue::UNDEFINED,
+                                            did_yield: false,
+                                            suspend_kind: SuspendKind::InitialStart,
+                                        },
+                                        state: AsyncGenState::Executing,
+                                        queue: VecDeque::new(),
+                                    }));
+                                let gen_ref = self.heap.alloc_object(obj);
+                                let gen_val = JsValue::from_object(gen_ref);
+                                if self.shadow.push(gen_val).is_none() {
+                                    self.throw_range_error("Maximum call stack size exceeded");
+                                    Err(JsThrow)
+                                } else {
+                                    // ECMA-262 15.6.4: evaluate formal parameters synchronously before SuspendedStart.
+                                    match self
+                                        .invoke_compiled(script_id, table_slot, gen_val, args, env)
+                                    {
+                                        Err(JsThrow) => Err(JsThrow),
+                                        Ok(_) => {
+                                            if let ObjectKind::AsyncGenerator(ag) =
+                                                &mut self.heap.get_object_mut(gen_ref).kind
+                                            {
+                                                ag.state = AsyncGenState::SuspendedStart;
+                                                ag.frame.status = GenStatus::SuspendedStart;
+                                                ag.frame.did_yield = false;
+                                                ag.frame.yield_val = JsValue::UNDEFINED;
+                                            }
+                                            Ok(gen_val)
+                                        }
+                                    }
+                                }
+                            }
+                            Err(JsThrow) => Err(JsThrow),
+                        }
+                    }
+                } else if is_generator {
                     let env_rooted = env
                         .is_none_or(|e| self.shadow.push(JsValue::from_env(e)).is_some())
                         && self.shadow.push(effective_this).is_some();
@@ -2586,21 +2688,42 @@ impl Runtime {
                                 obj.kind = ObjectKind::Generator(GeneratorData {
                                     script_id,
                                     table_slot,
-                                    status: GenStatus::SuspendedStart,
+                                    status: GenStatus::Executing,
                                     pc: 0,
                                     saved_env: env,
                                     saved_slots: Vec::new(),
                                     this_val: effective_this,
-                                    args: args.to_vec(),
+                                    args: Vec::new(),
                                     outer_env: env,
                                     resume_kind: GenResumeKind::Next,
                                     resume_val: JsValue::UNDEFINED,
                                     yield_val: JsValue::UNDEFINED,
                                     did_yield: false,
-                                    yield_raw_result: false,
+                                    suspend_kind: SuspendKind::InitialStart,
                                 });
                                 let gen_ref = self.heap.alloc_object(obj);
-                                Ok(JsValue::from_object(gen_ref))
+                                let gen_val = JsValue::from_object(gen_ref);
+                                if self.shadow.push(gen_val).is_none() {
+                                    self.throw_range_error("Maximum call stack size exceeded");
+                                    Err(JsThrow)
+                                } else {
+                                    // ECMA-262 15.5.4: evaluate formal parameters synchronously before SuspendedStart.
+                                    match self
+                                        .invoke_compiled(script_id, table_slot, gen_val, args, env)
+                                    {
+                                        Err(JsThrow) => Err(JsThrow),
+                                        Ok(_) => {
+                                            if let ObjectKind::Generator(g) =
+                                                &mut self.heap.get_object_mut(gen_ref).kind
+                                            {
+                                                g.status = GenStatus::SuspendedStart;
+                                                g.did_yield = false;
+                                                g.yield_val = JsValue::UNDEFINED;
+                                            }
+                                            Ok(gen_val)
+                                        }
+                                    }
+                                }
                             }
                             Err(JsThrow) => Err(JsThrow),
                         }
@@ -2764,6 +2887,32 @@ impl Runtime {
                     Ok(JsValue::UNDEFINED)
                 }
             }
+            JsFunction::AsyncResume { frame, is_throw } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.resume_async_frame(frame, is_throw, val);
+                Ok(JsValue::UNDEFINED)
+            }
+            JsFunction::AsyncGenAwaitResume { gen_ref, is_throw } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.resume_async_generator_await(gen_ref, is_throw, val);
+                Ok(JsValue::UNDEFINED)
+            }
+            JsFunction::AsyncGenAwaitReturnResume { gen_ref, is_throw } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.complete_async_generator_await_return(gen_ref, is_throw, val);
+                Ok(JsValue::UNDEFINED)
+            }
+            JsFunction::AsyncFromSyncContinuation { done } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.alloc_iter_result(val, done)
+            }
+            JsFunction::AsyncFromSyncCloseOnReject { sync_iter } => {
+                let err = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.pending_exception = err;
+                let _ = self.iterator_close(sync_iter, true);
+                self.pending_exception = err;
+                Err(JsThrow)
+            }
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
@@ -2829,7 +2978,12 @@ impl Runtime {
             | JsFunction::PromiseAllElement { .. }
             | JsFunction::PromiseFinallyThunk { .. }
             | JsFunction::PromiseValueThunk { .. }
-            | JsFunction::PromiseCapabilityExecutor { .. } => {
+            | JsFunction::PromiseCapabilityExecutor { .. }
+            | JsFunction::AsyncResume { .. }
+            | JsFunction::AsyncGenAwaitResume { .. }
+            | JsFunction::AsyncGenAwaitReturnResume { .. }
+            | JsFunction::AsyncFromSyncContinuation { .. }
+            | JsFunction::AsyncFromSyncCloseOnReject { .. } => {
                 self.throw_type_error("Function is not a constructor");
                 Err(JsThrow)
             }
@@ -3113,7 +3267,7 @@ impl Runtime {
             g.resume_kind = kind;
             g.resume_val = arg_val;
             g.did_yield = false;
-            g.yield_raw_result = false;
+            g.suspend_kind = SuspendKind::Yield;
             g.yield_val = JsValue::UNDEFINED;
         }
 
@@ -3130,12 +3284,12 @@ impl Runtime {
                     match &mut self.heap.get_object_mut(gen_ref).kind {
                         ObjectKind::Generator(g) => {
                             let dy = g.did_yield;
-                            let raw = g.yield_raw_result;
+                            let raw = g.suspend_kind == SuspendKind::YieldRaw;
                             let val = g.yield_val;
                             g.args.clear();
                             g.resume_val = JsValue::UNDEFINED;
                             g.yield_val = JsValue::UNDEFINED;
-                            g.yield_raw_result = false;
+                            g.suspend_kind = SuspendKind::Yield;
                             if dy {
                                 g.status = GenStatus::SuspendedYield;
                             } else {
@@ -3164,7 +3318,967 @@ impl Runtime {
         g.resume_val = JsValue::UNDEFINED;
         g.yield_val = JsValue::UNDEFINED;
         g.did_yield = false;
-        g.yield_raw_result = false;
+        g.suspend_kind = SuspendKind::Yield;
+    }
+
+    /// Borrows the underlying state-machine frame of a `Generator`, `AsyncFrame`, or `AsyncGenerator`.
+    pub fn gen_data(&self, r: GcRef) -> Option<&GeneratorData> {
+        match &self.heap.get_object(r).kind {
+            ObjectKind::Generator(g) => Some(g),
+            ObjectKind::AsyncFrame(f) => Some(&f.frame),
+            ObjectKind::AsyncGenerator(ag) => Some(&ag.frame),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows the underlying state-machine frame of a `Generator`, `AsyncFrame`, or `AsyncGenerator`.
+    pub fn gen_data_mut(&mut self, r: GcRef) -> Option<&mut GeneratorData> {
+        match &mut self.heap.get_object_mut(r).kind {
+            ObjectKind::Generator(g) => Some(g),
+            ObjectKind::AsyncFrame(f) => Some(&mut f.frame),
+            ObjectKind::AsyncGenerator(ag) => Some(&mut ag.frame),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ES2017 AsyncFunction Driver (ECMA-262 27.7)
+    // -----------------------------------------------------------------------
+
+    fn start_async_function(
+        &mut self,
+        script_id: u32,
+        table_slot: u32,
+        env: Option<GcRef>,
+        effective_this: JsValue,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        let saved_sp = self.shadow.sp();
+        if env.is_some_and(|e| self.shadow.push(JsValue::from_env(e)).is_none())
+            || self.shadow.push(effective_this).is_none()
+        {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let promise_ref = self.alloc_promise(self.intrinsics.promise_proto);
+        let promise_val = JsValue::from_object(promise_ref);
+        if self.shadow.push(promise_val).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let (resolve, reject) = self.create_resolving_functions(promise_ref);
+        if self.shadow.push(resolve).is_none() || self.shadow.push(reject).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let mut frame_obj = JsObject::new_ordinary(None);
+        frame_obj.kind = ObjectKind::AsyncFrame(Box::new(AsyncFrameData {
+            frame: GeneratorData {
+                script_id,
+                table_slot,
+                status: GenStatus::SuspendedStart,
+                pc: 0,
+                saved_env: env,
+                saved_slots: Vec::new(),
+                this_val: effective_this,
+                args: Vec::new(),
+                outer_env: env,
+                resume_kind: GenResumeKind::Next,
+                resume_val: JsValue::UNDEFINED,
+                yield_val: JsValue::UNDEFINED,
+                did_yield: false,
+                suspend_kind: SuspendKind::Await,
+            },
+            resolve,
+            reject,
+        }));
+        let frame_ref = self.heap.alloc_object(frame_obj);
+        if self.shadow.push(JsValue::from_object(frame_ref)).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        self.step_async_frame(frame_ref, args);
+        self.shadow.pop_to(saved_sp);
+        Ok(promise_val)
+    }
+
+    fn resume_async_frame(&mut self, frame_ref: GcRef, is_throw: bool, val: JsValue) {
+        if let ObjectKind::AsyncFrame(f) = &mut self.heap.get_object_mut(frame_ref).kind {
+            if f.frame.status == GenStatus::Completed {
+                return;
+            }
+            f.frame.resume_kind = if is_throw {
+                GenResumeKind::Throw
+            } else {
+                GenResumeKind::Next
+            };
+            f.frame.resume_val = val;
+            f.frame.did_yield = false;
+            f.frame.yield_val = JsValue::UNDEFINED;
+        }
+        self.step_async_frame(frame_ref, &[]);
+    }
+
+    fn step_async_frame(&mut self, frame_ref: GcRef, first_args: &[JsValue]) {
+        let saved_sp = self.shadow.sp();
+        let frame_val = JsValue::from_object(frame_ref);
+        if self.shadow.push(frame_val).is_none() {
+            return;
+        }
+        let loop_sp = self.shadow.sp();
+        let mut init_args = first_args;
+        loop {
+            self.shadow.pop_to(loop_sp);
+            let (script_id, table_slot, outer_env) =
+                match &mut self.heap.get_object_mut(frame_ref).kind {
+                    ObjectKind::AsyncFrame(f) => {
+                        if f.frame.status == GenStatus::Completed {
+                            break;
+                        }
+                        f.frame.status = GenStatus::Executing;
+                        f.frame.did_yield = false;
+                        f.frame.yield_val = JsValue::UNDEFINED;
+                        (f.frame.script_id, f.frame.table_slot, f.frame.outer_env)
+                    }
+                    _ => break,
+                };
+
+            let call_res =
+                self.invoke_compiled(script_id, table_slot, frame_val, init_args, outer_env);
+            init_args = &[];
+            match call_res {
+                Err(JsThrow) => {
+                    let exc = self.pending_exception;
+                    self.pending_exception = JsValue::UNDEFINED;
+                    let reject = match &mut self.heap.get_object_mut(frame_ref).kind {
+                        ObjectKind::AsyncFrame(f) => {
+                            Self::complete_generator(&mut f.frame);
+                            let rej = f.reject;
+                            f.resolve = JsValue::UNDEFINED;
+                            f.reject = JsValue::UNDEFINED;
+                            rej
+                        }
+                        _ => JsValue::UNDEFINED,
+                    };
+                    if !reject.is_undefined() {
+                        let _ = self.shadow.push(exc);
+                        let _ = self.shadow.push(reject);
+                        let _ = self.call_value(reject, JsValue::UNDEFINED, &[exc]);
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    let (did_yield, out_val, resolve) =
+                        match &mut self.heap.get_object_mut(frame_ref).kind {
+                            ObjectKind::AsyncFrame(f) => {
+                                let dy = f.frame.did_yield;
+                                let val = f.frame.yield_val;
+                                f.frame.args.clear();
+                                f.frame.resume_val = JsValue::UNDEFINED;
+                                f.frame.yield_val = JsValue::UNDEFINED;
+                                if dy {
+                                    f.frame.status = GenStatus::SuspendedYield;
+                                    (true, val, JsValue::UNDEFINED)
+                                } else {
+                                    Self::complete_generator(&mut f.frame);
+                                    let res = f.resolve;
+                                    f.resolve = JsValue::UNDEFINED;
+                                    f.reject = JsValue::UNDEFINED;
+                                    (false, val, res)
+                                }
+                            }
+                            _ => break,
+                        };
+                    if !did_yield {
+                        if !resolve.is_undefined() {
+                            let _ = self.shadow.push(out_val);
+                            let _ = self.shadow.push(resolve);
+                            let _ = self.call_value(resolve, JsValue::UNDEFINED, &[out_val]);
+                        }
+                        break;
+                    }
+                    // ES2019 `Await(out_val)`: `PromiseResolve(%Promise%, out_val)` + `PerformPromiseThen`.
+                    let _ = self.shadow.push(out_val);
+                    let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
+                    match self.promise_resolve_ctor(prom_ctor, out_val) {
+                        Err(JsThrow) => {
+                            // Per ECMA-262 27.7.5.3 `Await` step 2, a synchronous throw from
+                            // `PromiseResolve(%Promise%, value)` throws into the async body's `try/catch`
+                            // iteratively (without Rust call-stack or ShadowStack growth).
+                            let exc = self.pending_exception;
+                            self.pending_exception = JsValue::UNDEFINED;
+                            if let ObjectKind::AsyncFrame(f) =
+                                &mut self.heap.get_object_mut(frame_ref).kind
+                            {
+                                f.frame.resume_kind = GenResumeKind::Throw;
+                                f.frame.resume_val = exc;
+                                f.frame.did_yield = false;
+                                f.frame.yield_val = JsValue::UNDEFINED;
+                            }
+                            continue;
+                        }
+                        Ok(awaited_prom) => {
+                            let _ = self.shadow.push(awaited_prom);
+                            let on_ful = self.heap.alloc_object(JsObject::new_function(
+                                Some(self.intrinsics.function_proto),
+                                JsFunction::AsyncResume {
+                                    frame: frame_ref,
+                                    is_throw: false,
+                                },
+                            ));
+                            let on_ful_val = JsValue::from_object(on_ful);
+                            let _ = self.shadow.push(on_ful_val);
+                            let on_rej = self.heap.alloc_object(JsObject::new_function(
+                                Some(self.intrinsics.function_proto),
+                                JsFunction::AsyncResume {
+                                    frame: frame_ref,
+                                    is_throw: true,
+                                },
+                            ));
+                            let on_rej_val = JsValue::from_object(on_rej);
+                            let _ = self.shadow.push(on_rej_val);
+                            if let Some(p_ref) = awaited_prom.as_object_ref() {
+                                self.perform_promise_then(
+                                    p_ref,
+                                    on_ful_val,
+                                    on_rej_val,
+                                    JsValue::UNDEFINED,
+                                    JsValue::UNDEFINED,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.shadow.pop_to(saved_sp);
+    }
+
+    // -----------------------------------------------------------------------
+    // ES2018 AsyncGenerator Driver (ECMA-262 27.6.3)
+    // -----------------------------------------------------------------------
+
+    /// Enqueues a `.next(v)` / `.return(v)` / `.throw(e)` request onto an AsyncGenerator,
+    /// returning a fresh `%Promise%` (rejecting with TypeError if receiver is invalid).
+    pub fn async_generator_enqueue(
+        &mut self,
+        this_arg: JsValue,
+        kind: GenResumeKind,
+        value: JsValue,
+    ) -> JsResult<JsValue> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(this_arg).is_none() || self.shadow.push(value).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let promise_ref = self.alloc_promise(self.intrinsics.promise_proto);
+        let promise_val = JsValue::from_object(promise_ref);
+        if self.shadow.push(promise_val).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let (resolve, reject) = self.create_resolving_functions(promise_ref);
+        if self.shadow.push(resolve).is_none() || self.shadow.push(reject).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+
+        let Some(gen_ref) = this_arg.as_object_ref() else {
+            let err = self.alloc_error(
+                self.intrinsics.type_error_proto,
+                "TypeError",
+                "AsyncGenerator.prototype method requires an AsyncGenerator",
+            );
+            let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+            self.shadow.pop_to(saved_sp);
+            return Ok(promise_val);
+        };
+        let should_resume = match &mut self.heap.get_object_mut(gen_ref).kind {
+            ObjectKind::AsyncGenerator(ag) => {
+                ag.queue.push_back(AsyncGenRequest {
+                    kind,
+                    value,
+                    resolve,
+                    reject,
+                });
+                ag.state != AsyncGenState::Executing
+            }
+            _ => {
+                let err = self.alloc_error(
+                    self.intrinsics.type_error_proto,
+                    "TypeError",
+                    "AsyncGenerator.prototype method requires an AsyncGenerator",
+                );
+                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                self.shadow.pop_to(saved_sp);
+                return Ok(promise_val);
+            }
+        };
+        if should_resume {
+            self.async_generator_resume_next(gen_ref);
+        }
+        self.shadow.pop_to(saved_sp);
+        Ok(promise_val)
+    }
+
+    /// Roots a popped `AsyncGenRequest`'s `resolve`, `reject`, and `value` across allocations
+    /// and resolves it with `{ value, done }`.
+    fn resolve_async_gen_request(&mut self, req: AsyncGenRequest, value: JsValue, done: bool) {
+        let sp = self.shadow.sp();
+        let _ = self.shadow.push(req.resolve);
+        let _ = self.shadow.push(value);
+        if let Ok(iter_res) = self.alloc_iter_result(value, done) {
+            let _ = self.shadow.push(iter_res);
+            let _ = self.call_value(req.resolve, JsValue::UNDEFINED, &[iter_res]);
+        }
+        self.shadow.pop_to(sp);
+    }
+
+    /// Roots a popped `AsyncGenRequest`'s `reject` and `reason` across `call_value`.
+    fn reject_async_gen_request(&mut self, req: AsyncGenRequest, reason: JsValue) {
+        let sp = self.shadow.sp();
+        let _ = self.shadow.push(req.reject);
+        let _ = self.shadow.push(reason);
+        let _ = self.call_value(req.reject, JsValue::UNDEFINED, &[reason]);
+        self.shadow.pop_to(sp);
+    }
+
+    /// ECMA-262 27.6.3.5 `AsyncGeneratorResumeNext(generator)`.
+    fn async_generator_resume_next(&mut self, gen_ref: GcRef) {
+        let saved_sp = self.shadow.sp();
+        let gen_val = JsValue::from_object(gen_ref);
+        if self.shadow.push(gen_val).is_none() {
+            return;
+        }
+        let loop_sp = self.shadow.sp();
+        while let Some((state, front)) = match &self.heap.get_object(gen_ref).kind {
+            ObjectKind::AsyncGenerator(ag) => Some((ag.state, ag.queue.front().copied())),
+            _ => None,
+        } {
+            self.shadow.pop_to(loop_sp);
+            if matches!(
+                state,
+                AsyncGenState::Executing | AsyncGenState::AwaitingReturn
+            ) {
+                break;
+            }
+            let Some(req) = front else {
+                break;
+            };
+            if req.kind != GenResumeKind::Next {
+                let eff_state = if state == AsyncGenState::SuspendedStart {
+                    if let ObjectKind::AsyncGenerator(ag) =
+                        &mut self.heap.get_object_mut(gen_ref).kind
+                    {
+                        ag.state = AsyncGenState::Completed;
+                        Self::complete_generator(&mut ag.frame);
+                    }
+                    AsyncGenState::Completed
+                } else {
+                    state
+                };
+                if eff_state == AsyncGenState::Completed {
+                    if req.kind == GenResumeKind::Return {
+                        if !self.async_generator_await_return(gen_ref, req.value) {
+                            // Synchronous error rejected front request; continue draining queue.
+                            continue;
+                        }
+                        break;
+                    }
+                    // Throw on Completed / SuspendedStart
+                    let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+                        ObjectKind::AsyncGenerator(ag) => ag.queue.pop_front(),
+                        _ => None,
+                    };
+                    if let Some(p) = popped {
+                        self.reject_async_gen_request(p, p.value);
+                    }
+                    continue;
+                }
+            } else if state == AsyncGenState::Completed {
+                let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+                    ObjectKind::AsyncGenerator(ag) => ag.queue.pop_front(),
+                    _ => None,
+                };
+                if let Some(p) = popped {
+                    self.resolve_async_gen_request(p, JsValue::UNDEFINED, true);
+                }
+                continue;
+            }
+
+            // Start or resume execution of the async generator state machine.
+            if let ObjectKind::AsyncGenerator(ag) = &mut self.heap.get_object_mut(gen_ref).kind {
+                ag.state = AsyncGenState::Executing;
+                ag.frame.status = GenStatus::Executing;
+                ag.frame.resume_kind = req.kind;
+                ag.frame.resume_val = req.value;
+                ag.frame.did_yield = false;
+                ag.frame.suspend_kind = SuspendKind::Yield;
+                ag.frame.yield_val = JsValue::UNDEFINED;
+            } else {
+                break;
+            }
+            if !self.step_async_generator(gen_ref) {
+                break;
+            }
+        }
+        self.shadow.pop_to(saved_sp);
+    }
+
+    /// ECMA-262 27.6.3.6 `AsyncGeneratorAwaitReturn(generator)`.
+    /// Returns `true` if awaiting asynchronously, or `false` if rejected synchronously.
+    fn async_generator_await_return(&mut self, gen_ref: GcRef, ret_val: JsValue) -> bool {
+        let saved_sp = self.shadow.sp();
+        let _ = self.shadow.push(JsValue::from_object(gen_ref));
+        let _ = self.shadow.push(ret_val);
+        if let ObjectKind::AsyncGenerator(ag) = &mut self.heap.get_object_mut(gen_ref).kind {
+            ag.state = AsyncGenState::AwaitingReturn;
+        }
+        let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
+        match self.promise_resolve_ctor(prom_ctor, ret_val) {
+            Err(JsThrow) => {
+                let err = self.pending_exception;
+                self.pending_exception = JsValue::UNDEFINED;
+                let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+                    ObjectKind::AsyncGenerator(ag) => {
+                        ag.state = AsyncGenState::Completed;
+                        ag.queue.pop_front()
+                    }
+                    _ => None,
+                };
+                if let Some(req) = popped {
+                    self.reject_async_gen_request(req, err);
+                }
+                self.shadow.pop_to(saved_sp);
+                false
+            }
+            Ok(prom) => {
+                let _ = self.shadow.push(prom);
+                let on_ful = self.heap.alloc_object(JsObject::new_function(
+                    Some(self.intrinsics.function_proto),
+                    JsFunction::AsyncGenAwaitReturnResume {
+                        gen_ref,
+                        is_throw: false,
+                    },
+                ));
+                let on_ful_val = JsValue::from_object(on_ful);
+                let _ = self.shadow.push(on_ful_val);
+                let on_rej = self.heap.alloc_object(JsObject::new_function(
+                    Some(self.intrinsics.function_proto),
+                    JsFunction::AsyncGenAwaitReturnResume {
+                        gen_ref,
+                        is_throw: true,
+                    },
+                ));
+                let on_rej_val = JsValue::from_object(on_rej);
+                let _ = self.shadow.push(on_rej_val);
+                if let Some(p_ref) = prom.as_object_ref() {
+                    self.perform_promise_then(
+                        p_ref,
+                        on_ful_val,
+                        on_rej_val,
+                        JsValue::UNDEFINED,
+                        JsValue::UNDEFINED,
+                    );
+                }
+                self.shadow.pop_to(saved_sp);
+                true
+            }
+        }
+    }
+
+    fn complete_async_generator_await_return(
+        &mut self,
+        gen_ref: GcRef,
+        is_throw: bool,
+        val: JsValue,
+    ) {
+        let saved_sp = self.shadow.sp();
+        let _ = self.shadow.push(JsValue::from_object(gen_ref));
+        let _ = self.shadow.push(val);
+        let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+            ObjectKind::AsyncGenerator(ag) => {
+                ag.state = AsyncGenState::Completed;
+                ag.queue.pop_front()
+            }
+            _ => None,
+        };
+        if let Some(req) = popped {
+            if is_throw {
+                self.reject_async_gen_request(req, val);
+            } else {
+                self.resolve_async_gen_request(req, val, true);
+            }
+        }
+        self.async_generator_resume_next(gen_ref);
+        self.shadow.pop_to(saved_sp);
+    }
+
+    fn resume_async_generator_await(&mut self, gen_ref: GcRef, is_throw: bool, val: JsValue) {
+        if let ObjectKind::AsyncGenerator(ag) = &mut self.heap.get_object_mut(gen_ref).kind {
+            if ag.state == AsyncGenState::Completed {
+                return;
+            }
+            ag.frame.status = GenStatus::Executing;
+            ag.frame.resume_kind = if is_throw {
+                GenResumeKind::Throw
+            } else {
+                GenResumeKind::Next
+            };
+            ag.frame.resume_val = val;
+            ag.frame.did_yield = false;
+            ag.frame.yield_val = JsValue::UNDEFINED;
+        }
+        if self.step_async_generator(gen_ref) {
+            self.async_generator_resume_next(gen_ref);
+        }
+    }
+
+    /// Runs the compiled async generator state machine until it suspends on an async
+    /// `await`, yields a value, or completes. Returns `true` if the caller should
+    /// continue draining `[[AsyncGeneratorQueue]]` via `async_generator_resume_next`.
+    fn step_async_generator(&mut self, gen_ref: GcRef) -> bool {
+        let saved_sp = self.shadow.sp();
+        let gen_val = JsValue::from_object(gen_ref);
+        if self.shadow.push(gen_val).is_none() {
+            return false;
+        }
+        let loop_sp = self.shadow.sp();
+        let should_resume_next = loop {
+            self.shadow.pop_to(loop_sp);
+            let (script_id, table_slot, outer_env) = match &self.heap.get_object(gen_ref).kind {
+                ObjectKind::AsyncGenerator(ag) => {
+                    (ag.frame.script_id, ag.frame.table_slot, ag.frame.outer_env)
+                }
+                _ => break false,
+            };
+
+            let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &[], outer_env);
+            match call_res {
+                Err(JsThrow) => {
+                    let exc = self.pending_exception;
+                    self.pending_exception = JsValue::UNDEFINED;
+                    let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+                        ObjectKind::AsyncGenerator(ag) => {
+                            ag.state = AsyncGenState::Completed;
+                            Self::complete_generator(&mut ag.frame);
+                            ag.queue.pop_front()
+                        }
+                        _ => None,
+                    };
+                    if let Some(req) = popped {
+                        self.reject_async_gen_request(req, exc);
+                    }
+                    break true;
+                }
+                Ok(_) => {
+                    let (did_yield, suspend_kind, out_val) =
+                        match &mut self.heap.get_object_mut(gen_ref).kind {
+                            ObjectKind::AsyncGenerator(ag) => {
+                                let dy = ag.frame.did_yield;
+                                let sk = ag.frame.suspend_kind;
+                                let val = ag.frame.yield_val;
+                                ag.frame.args.clear();
+                                ag.frame.resume_val = JsValue::UNDEFINED;
+                                ag.frame.yield_val = JsValue::UNDEFINED;
+                                ag.frame.suspend_kind = SuspendKind::Yield;
+                                (dy, sk, val)
+                            }
+                            _ => break false,
+                        };
+                    let _ = self.shadow.push(out_val);
+                    if !did_yield {
+                        let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+                            ObjectKind::AsyncGenerator(ag) => {
+                                ag.state = AsyncGenState::Completed;
+                                Self::complete_generator(&mut ag.frame);
+                                ag.queue.pop_front()
+                            }
+                            _ => None,
+                        };
+                        if let Some(req) = popped {
+                            self.resolve_async_gen_request(req, out_val, true);
+                        }
+                        break true;
+                    } else if suspend_kind == SuspendKind::Await {
+                        // Stay in `AsyncGenState::Executing` while awaiting the internal Promise!
+                        if let ObjectKind::AsyncGenerator(ag) =
+                            &mut self.heap.get_object_mut(gen_ref).kind
+                        {
+                            ag.frame.status = GenStatus::SuspendedYield;
+                        }
+                        let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
+                        match self.promise_resolve_ctor(prom_ctor, out_val) {
+                            Err(JsThrow) => {
+                                // Per ECMA-262 `Await` step 2, a synchronous throw from
+                                // `PromiseResolve` throws back into the async generator's
+                                // `try/catch` iteratively without stack/ShadowStack growth!
+                                let exc = self.pending_exception;
+                                self.pending_exception = JsValue::UNDEFINED;
+                                if let ObjectKind::AsyncGenerator(ag) =
+                                    &mut self.heap.get_object_mut(gen_ref).kind
+                                {
+                                    ag.frame.status = GenStatus::Executing;
+                                    ag.frame.resume_kind = GenResumeKind::Throw;
+                                    ag.frame.resume_val = exc;
+                                    ag.frame.did_yield = false;
+                                    ag.frame.yield_val = JsValue::UNDEFINED;
+                                }
+                                continue;
+                            }
+                            Ok(awaited_prom) => {
+                                let _ = self.shadow.push(awaited_prom);
+                                let on_ful = self.heap.alloc_object(JsObject::new_function(
+                                    Some(self.intrinsics.function_proto),
+                                    JsFunction::AsyncGenAwaitResume {
+                                        gen_ref,
+                                        is_throw: false,
+                                    },
+                                ));
+                                let on_ful_val = JsValue::from_object(on_ful);
+                                let _ = self.shadow.push(on_ful_val);
+                                let on_rej = self.heap.alloc_object(JsObject::new_function(
+                                    Some(self.intrinsics.function_proto),
+                                    JsFunction::AsyncGenAwaitResume {
+                                        gen_ref,
+                                        is_throw: true,
+                                    },
+                                ));
+                                let on_rej_val = JsValue::from_object(on_rej);
+                                let _ = self.shadow.push(on_rej_val);
+                                if let Some(p_ref) = awaited_prom.as_object_ref() {
+                                    self.perform_promise_then(
+                                        p_ref,
+                                        on_ful_val,
+                                        on_rej_val,
+                                        JsValue::UNDEFINED,
+                                        JsValue::UNDEFINED,
+                                    );
+                                }
+                                break false;
+                            }
+                        }
+                    } else {
+                        // `SuspendKind::Yield`: yield `out_val` to the front queued request.
+                        let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+                            ObjectKind::AsyncGenerator(ag) => {
+                                ag.state = AsyncGenState::SuspendedYield;
+                                ag.frame.status = GenStatus::SuspendedYield;
+                                ag.queue.pop_front()
+                            }
+                            _ => None,
+                        };
+                        if let Some(req) = popped {
+                            self.resolve_async_gen_request(req, out_val, false);
+                        }
+                        break true;
+                    }
+                }
+            }
+        };
+        self.shadow.pop_to(saved_sp);
+        should_resume_next
+    }
+
+    // -----------------------------------------------------------------------
+    // ES2018 GetIterator(obj, async) & CreateAsyncFromSyncIterator (ECMA-262 27.1.4)
+    // -----------------------------------------------------------------------
+
+    /// ECMA-262 7.4.1 `GetIterator(obj, async)`.
+    pub fn get_async_iterator(&mut self, obj: JsValue) -> JsResult<(JsValue, JsValue)> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(obj).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let method = match self.get_method(obj, SYM_WK_ASYNC_ITERATOR) {
+            Ok(m) => m,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if let Some(m) = method {
+            let iter = match self.call_value(m, obj, &[]) {
+                Ok(it) => it,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            if !iter.is_object() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_type_error("Async iterator must be an object");
+                return Err(JsThrow);
+            }
+            if self.shadow.push(iter).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let next_fn = self.get_property_sym(iter, SYM_NEXT);
+            self.shadow.pop_to(saved_sp);
+            return Ok((iter, next_fn?));
+        }
+
+        // Fall back to sync `[Symbol.iterator]` wrapped in `CreateAsyncFromSyncIterator`.
+        let sync_method = match self.get_method(obj, SYM_WK_ITERATOR) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                self.shadow.pop_to(saved_sp);
+                self.throw_type_error("Object is not async iterable");
+                return Err(JsThrow);
+            }
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let sync_iter = match self.call_value(sync_method, obj, &[]) {
+            Ok(it) => it,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if !sync_iter.is_object() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_type_error("Iterator must be an object");
+            return Err(JsThrow);
+        }
+        if self.shadow.push(sync_iter).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let sync_next = match self.get_property_sym(sync_iter, SYM_NEXT) {
+            Ok(n) => n,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if self.shadow.push(sync_next).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let async_iter = self.create_async_from_sync_iterator(sync_iter, sync_next);
+        if self.shadow.push(async_iter).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let next_fn = self.get_property_sym(async_iter, SYM_NEXT);
+        self.shadow.pop_to(saved_sp);
+        Ok((async_iter, next_fn?))
+    }
+
+    pub fn create_async_from_sync_iterator(
+        &mut self,
+        sync_iter: JsValue,
+        sync_next: JsValue,
+    ) -> JsValue {
+        self.maybe_gc_with_extra(&[sync_iter, sync_next], &[]);
+        let mut obj = JsObject::new_ordinary(Some(self.intrinsics.async_from_sync_iterator_proto));
+        obj.kind = ObjectKind::AsyncFromSyncIterator(AsyncFromSyncIterData {
+            sync_iter,
+            sync_next,
+        });
+        JsValue::from_object(self.heap.alloc_object(obj))
+    }
+
+    /// Implements `%AsyncFromSyncIteratorPrototype%.{next, return, throw}` (ECMA-262 27.1.4.2).
+    pub fn async_from_sync_iterator_method(
+        &mut self,
+        this_arg: JsValue,
+        kind: GenResumeKind,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        let saved_sp = self.shadow.sp();
+        let _ = self.shadow.push(this_arg);
+        let promise_ref = self.alloc_promise(self.intrinsics.promise_proto);
+        let promise_val = JsValue::from_object(promise_ref);
+        if self.shadow.push(promise_val).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let (resolve, reject) = self.create_resolving_functions(promise_ref);
+        if self.shadow.push(resolve).is_none() || self.shadow.push(reject).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+
+        let (sync_iter, sync_next) = match this_arg
+            .as_object_ref()
+            .map(|r| &self.heap.get_object(r).kind)
+        {
+            Some(ObjectKind::AsyncFromSyncIterator(it)) => (it.sync_iter, it.sync_next),
+            _ => {
+                let err = self.alloc_error(
+                    self.intrinsics.type_error_proto,
+                    "TypeError",
+                    "AsyncFromSyncIterator method requires an AsyncFromSyncIterator",
+                );
+                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                self.shadow.pop_to(saved_sp);
+                return Ok(promise_val);
+            }
+        };
+        let _ = self.shadow.push(sync_iter);
+        let _ = self.shadow.push(sync_next);
+
+        let step_result = match kind {
+            GenResumeKind::Next => {
+                if args.is_empty() {
+                    self.call_value(sync_next, sync_iter, &[])
+                } else {
+                    self.call_value(sync_next, sync_iter, &[args[0]])
+                }
+            }
+            GenResumeKind::Return => match self.get_method(sync_iter, SYM_RETURN) {
+                Err(JsThrow) => Err(JsThrow),
+                Ok(None) => {
+                    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    if let Ok(iter_res) = self.alloc_iter_result(v, true) {
+                        let _ = self.call_value(resolve, JsValue::UNDEFINED, &[iter_res]);
+                    }
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(promise_val);
+                }
+                Ok(Some(ret_fn)) => {
+                    if args.is_empty() {
+                        self.call_value(ret_fn, sync_iter, &[])
+                    } else {
+                        self.call_value(ret_fn, sync_iter, &[args[0]])
+                    }
+                }
+            },
+            GenResumeKind::Throw => match self.get_method(sync_iter, SYM_THROW) {
+                Err(JsThrow) => Err(JsThrow),
+                Ok(None) => {
+                    if self.iterator_close(sync_iter, false).is_err() {
+                        let err = self.pending_exception;
+                        self.pending_exception = JsValue::UNDEFINED;
+                        let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                    } else {
+                        let err = self.alloc_error(
+                            self.intrinsics.type_error_proto,
+                            "TypeError",
+                            "The iterator does not provide a 'throw' method",
+                        );
+                        let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                    }
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(promise_val);
+                }
+                Ok(Some(throw_fn)) => {
+                    if args.is_empty() {
+                        self.call_value(throw_fn, sync_iter, &[])
+                    } else {
+                        self.call_value(throw_fn, sync_iter, &[args[0]])
+                    }
+                }
+            },
+        };
+
+        let result = match step_result {
+            Ok(r) => r,
+            Err(JsThrow) => {
+                let err = self.pending_exception;
+                self.pending_exception = JsValue::UNDEFINED;
+                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                self.shadow.pop_to(saved_sp);
+                return Ok(promise_val);
+            }
+        };
+
+        if !result.is_object() {
+            let err = self.alloc_error(
+                self.intrinsics.type_error_proto,
+                "TypeError",
+                "Iterator result is not an object",
+            );
+            let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+            self.shadow.pop_to(saved_sp);
+            return Ok(promise_val);
+        }
+        let _ = self.shadow.push(result);
+
+        // ECMA-262 27.1.4.4 `AsyncFromSyncIteratorContinuation(result, promiseCapability, syncIteratorRecord, closeOnRejection)`.
+        let done_val = match self.get_property_sym(result, SYM_DONE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                let err = self.pending_exception;
+                self.pending_exception = JsValue::UNDEFINED;
+                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                self.shadow.pop_to(saved_sp);
+                return Ok(promise_val);
+            }
+        };
+        let done = self.to_boolean(done_val);
+        let value = match self.get_property_sym(result, SYM_VALUE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                let err = self.pending_exception;
+                self.pending_exception = JsValue::UNDEFINED;
+                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                self.shadow.pop_to(saved_sp);
+                return Ok(promise_val);
+            }
+        };
+        let _ = self.shadow.push(value);
+
+        let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
+        let value_wrapper = match self.promise_resolve_ctor(prom_ctor, value) {
+            Ok(p) => p,
+            Err(JsThrow) => {
+                let err = self.pending_exception;
+                self.pending_exception = JsValue::UNDEFINED;
+                let _ = self.shadow.push(err);
+                if !done {
+                    let _ = self.iterator_close(sync_iter, true);
+                    self.pending_exception = JsValue::UNDEFINED;
+                }
+                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                self.shadow.pop_to(saved_sp);
+                return Ok(promise_val);
+            }
+        };
+        let _ = self.shadow.push(value_wrapper);
+
+        let on_ful = self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::AsyncFromSyncContinuation { done },
+        ));
+        let on_ful_val = JsValue::from_object(on_ful);
+        let _ = self.shadow.push(on_ful_val);
+        let on_rej_val = if !done {
+            let on_rej = self.heap.alloc_object(JsObject::new_function(
+                Some(self.intrinsics.function_proto),
+                JsFunction::AsyncFromSyncCloseOnReject { sync_iter },
+            ));
+            let v = JsValue::from_object(on_rej);
+            let _ = self.shadow.push(v);
+            v
+        } else {
+            JsValue::UNDEFINED
+        };
+        if let Some(vw_ref) = value_wrapper.as_object_ref() {
+            self.perform_promise_then(vw_ref, on_ful_val, on_rej_val, resolve, reject);
+        }
+        self.shadow.pop_to(saved_sp);
+        Ok(promise_val)
     }
 
     // -----------------------------------------------------------------------
@@ -3729,8 +4843,18 @@ mod tests {
         rt.set_property_sym(b, sym_next, a, true).unwrap();
 
         let env_ref = rt.alloc_env(None, 2);
-        let fn_ref =
-            rt.alloc_compiled_fn(0, 99, 1, Some(env_ref), false, true, true, false, "cyclic");
+        let fn_ref = rt.alloc_compiled_fn(
+            0,
+            99,
+            1,
+            Some(env_ref),
+            false,
+            true,
+            true,
+            false,
+            false,
+            "cyclic",
+        );
         rt.heap.get_env_mut(env_ref).slots[0] = JsValue::from_object(fn_ref);
 
         // Build a rooted object chain on the shadow stack that MUST survive GC.
@@ -3779,10 +4903,30 @@ mod tests {
         let env_ref = rt.alloc_env(None, 1);
         let secret = rt.alloc_string("kept-via-accessor".to_owned());
         rt.heap.get_env_mut(env_ref).slots[0] = secret;
-        let getter_ref =
-            rt.alloc_compiled_fn(0, 10, 0, Some(env_ref), false, false, true, false, "get");
-        let setter_ref =
-            rt.alloc_compiled_fn(0, 11, 1, Some(env_ref), false, false, true, false, "set");
+        let getter_ref = rt.alloc_compiled_fn(
+            0,
+            10,
+            0,
+            Some(env_ref),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "get",
+        );
+        let setter_ref = rt.alloc_compiled_fn(
+            0,
+            11,
+            1,
+            Some(env_ref),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "set",
+        );
         rt.define_own_accessor_property(
             host_ref,
             sym_prop,
@@ -3797,8 +4941,18 @@ mod tests {
         let dead_ref = dead.as_object_ref().unwrap();
         let dead_env = rt.alloc_env(None, 1);
         rt.heap.get_env_mut(dead_env).slots[0] = dead;
-        let dead_get =
-            rt.alloc_compiled_fn(0, 12, 0, Some(dead_env), false, false, true, false, "dead");
+        let dead_get = rt.alloc_compiled_fn(
+            0,
+            12,
+            0,
+            Some(dead_env),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "dead",
+        );
         rt.define_own_accessor_property(
             dead_ref,
             sym_prop,
