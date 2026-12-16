@@ -106,6 +106,31 @@ pub enum Cc {
     G = 0xf,
 }
 
+impl Cc {
+    /// Returns the logical negation of this condition code (`cc ^ 1`).
+    #[inline]
+    pub const fn invert(self) -> Cc {
+        match self {
+            Cc::O => Cc::No,
+            Cc::No => Cc::O,
+            Cc::B => Cc::Ae,
+            Cc::Ae => Cc::B,
+            Cc::E => Cc::Ne,
+            Cc::Ne => Cc::E,
+            Cc::Be => Cc::A,
+            Cc::A => Cc::Be,
+            Cc::S => Cc::Ns,
+            Cc::Ns => Cc::S,
+            Cc::P => Cc::Np,
+            Cc::Np => Cc::P,
+            Cc::L => Cc::Ge,
+            Cc::Ge => Cc::L,
+            Cc::Le => Cc::G,
+            Cc::G => Cc::Le,
+        }
+    }
+}
+
 /// SSE4.1 `roundss` / `roundsd` rounding control immediates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -472,6 +497,13 @@ impl Asm {
         self.modrm_mem(src.lo(), base, disp);
     }
 
+    /// `mov dword ptr [base + disp], src32`
+    pub fn store32(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.rex(false, src.hi(), 0, base.hi());
+        self.u8(0x89);
+        self.modrm_mem(src.lo(), base, disp);
+    }
+
     /// `movsxd dst, dword ptr [base + index*4]` (for jump-table lookup).
     pub fn load_s32_scaled4(&mut self, dst: Reg, base: Reg, index: Reg) {
         self.rex(true, dst.hi(), index.hi(), base.hi());
@@ -486,95 +518,95 @@ impl Asm {
         self.modrm_sib(dst.lo(), base, index, 8, 0);
     }
 
-    // Indexed linear-memory loads/stores `[base + index]`
+    // Indexed linear-memory loads/stores `[base + index + disp]`
 
-    pub fn load64_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load64_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(true, dst.hi(), index.hi(), base.hi());
         self.u8(0x8b);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load32_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load32_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(false, dst.hi(), index.hi(), base.hi());
         self.u8(0x8b);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load_u8_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load_u8_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(false, dst.hi(), index.hi(), base.hi());
         self.u8(0x0f);
         self.u8(0xb6);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load_u16_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load_u16_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(false, dst.hi(), index.hi(), base.hi());
         self.u8(0x0f);
         self.u8(0xb7);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load_s8_32_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load_s8_32_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(false, dst.hi(), index.hi(), base.hi());
         self.u8(0x0f);
         self.u8(0xbe);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load_s16_32_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load_s16_32_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(false, dst.hi(), index.hi(), base.hi());
         self.u8(0x0f);
         self.u8(0xbf);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load_s8_64_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load_s8_64_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(true, dst.hi(), index.hi(), base.hi());
         self.u8(0x0f);
         self.u8(0xbe);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load_s16_64_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load_s16_64_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(true, dst.hi(), index.hi(), base.hi());
         self.u8(0x0f);
         self.u8(0xbf);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn load_s32_64_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
+    pub fn load_s32_64_idx(&mut self, dst: Reg, base: Reg, index: Reg, disp: i32) {
         self.rex(true, dst.hi(), index.hi(), base.hi());
         self.u8(0x63);
-        self.modrm_sib(dst.lo(), base, index, 1, 0);
+        self.modrm_sib(dst.lo(), base, index, 1, disp);
     }
 
-    pub fn store64_idx(&mut self, base: Reg, index: Reg, src: Reg) {
+    pub fn store64_idx(&mut self, base: Reg, index: Reg, disp: i32, src: Reg) {
         self.rex(true, src.hi(), index.hi(), base.hi());
         self.u8(0x89);
-        self.modrm_sib(src.lo(), base, index, 1, 0);
+        self.modrm_sib(src.lo(), base, index, 1, disp);
     }
 
-    pub fn store32_idx(&mut self, base: Reg, index: Reg, src: Reg) {
+    pub fn store32_idx(&mut self, base: Reg, index: Reg, disp: i32, src: Reg) {
         self.rex(false, src.hi(), index.hi(), base.hi());
         self.u8(0x89);
-        self.modrm_sib(src.lo(), base, index, 1, 0);
+        self.modrm_sib(src.lo(), base, index, 1, disp);
     }
 
-    pub fn store16_idx(&mut self, base: Reg, index: Reg, src: Reg) {
+    pub fn store16_idx(&mut self, base: Reg, index: Reg, disp: i32, src: Reg) {
         self.u8(0x66);
         self.rex(false, src.hi(), index.hi(), base.hi());
         self.u8(0x89);
-        self.modrm_sib(src.lo(), base, index, 1, 0);
+        self.modrm_sib(src.lo(), base, index, 1, disp);
     }
 
-    pub fn store8_idx(&mut self, base: Reg, index: Reg, src: Reg) {
+    pub fn store8_idx(&mut self, base: Reg, index: Reg, disp: i32, src: Reg) {
         if src.code() >= 4 {
             self.rex_force(false, src.hi(), index.hi(), base.hi());
         } else {
             self.rex(false, src.hi(), index.hi(), base.hi());
         }
         self.u8(0x88);
-        self.modrm_sib(src.lo(), base, index, 1, 0);
+        self.modrm_sib(src.lo(), base, index, 1, disp);
     }
 
     // -----------------------------------------------------------------------
@@ -696,17 +728,38 @@ impl Asm {
         self.alu_rr(true, 0x85, a, b);
     }
 
+    pub fn add_ri32(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 0, dst, imm);
+    }
+    pub fn sub_ri32(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 5, dst, imm);
+    }
+    pub fn and_ri32(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 4, dst, imm);
+    }
+    pub fn or_ri32(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 1, dst, imm);
+    }
+    pub fn xor_ri32(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 6, dst, imm);
+    }
+    pub fn cmp_ri32(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(false, 7, dst, imm);
+    }
     pub fn add_ri64(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(true, 0, dst, imm);
     }
     pub fn sub_ri64(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(true, 5, dst, imm);
     }
-    pub fn cmp_ri32(&mut self, dst: Reg, imm: i32) {
-        self.alu_ri(false, 7, dst, imm);
+    pub fn and_ri64(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(true, 4, dst, imm);
     }
-    pub fn and_ri32(&mut self, dst: Reg, imm: i32) {
-        self.alu_ri(false, 4, dst, imm);
+    pub fn or_ri64(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(true, 1, dst, imm);
+    }
+    pub fn xor_ri64(&mut self, dst: Reg, imm: i32) {
+        self.alu_ri(true, 6, dst, imm);
     }
     pub fn cmp_ri64(&mut self, dst: Reg, imm: i32) {
         self.alu_ri(true, 7, dst, imm);
@@ -724,6 +777,27 @@ impl Asm {
         self.u8(0x0f);
         self.u8(0xaf);
         self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    fn imul_ri(&mut self, w: bool, dst: Reg, src: Reg, imm: i32) {
+        self.rex(w, dst.hi(), 0, src.hi());
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.u8(0x6b);
+            self.modrm_rr(dst.lo(), src.lo());
+            self.u8(i8v as u8);
+        } else {
+            self.u8(0x69);
+            self.modrm_rr(dst.lo(), src.lo());
+            self.i32(imm);
+        }
+    }
+
+    pub fn imul_ri32(&mut self, dst: Reg, src: Reg, imm: i32) {
+        self.imul_ri(false, dst, src, imm);
+    }
+
+    pub fn imul_ri64(&mut self, dst: Reg, src: Reg, imm: i32) {
+        self.imul_ri(true, dst, src, imm);
     }
 
     pub fn cdq(&mut self) {
@@ -796,11 +870,42 @@ impl Asm {
         self.shift_cl(true, 1, dst);
     }
 
-    pub fn shl_ri64(&mut self, dst: Reg, imm: u8) {
-        self.rex(true, 0, 0, dst.hi());
+    fn shift_ri(&mut self, w: bool, subop: u8, dst: Reg, imm: u8) {
+        self.rex(w, 0, 0, dst.hi());
         self.u8(0xc1);
-        self.modrm_rr(4, dst.lo());
+        self.modrm_rr(subop, dst.lo());
         self.u8(imm);
+    }
+
+    pub fn shl_ri32(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(false, 4, dst, imm);
+    }
+    pub fn shr_ri32(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(false, 5, dst, imm);
+    }
+    pub fn sar_ri32(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(false, 7, dst, imm);
+    }
+    pub fn rol_ri32(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(false, 0, dst, imm);
+    }
+    pub fn ror_ri32(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(false, 1, dst, imm);
+    }
+    pub fn shl_ri64(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(true, 4, dst, imm);
+    }
+    pub fn shr_ri64(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(true, 5, dst, imm);
+    }
+    pub fn sar_ri64(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(true, 7, dst, imm);
+    }
+    pub fn rol_ri64(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(true, 0, dst, imm);
+    }
+    pub fn ror_ri64(&mut self, dst: Reg, imm: u8) {
+        self.shift_ri(true, 1, dst, imm);
     }
 
     pub fn setcc(&mut self, cc: Cc, dst: Reg) {
@@ -1626,7 +1731,7 @@ mod tests {
     fn encode_sib_and_special_base_registers() {
         let mut a = Asm::default();
         // mov rax, [r12 + rax]  -> REX.W + REX.B = 0x49, 0x8b, ModRM=0x04, SIB=0x04
-        a.load64_idx(Reg::Rax, Reg::R12, Reg::Rax);
+        a.load64_idx(Reg::Rax, Reg::R12, Reg::Rax, 0);
         // mov rax, [rbp + 0] -> needs mod=01 disp8=0: 48 8b 45 00
         a.load64(Reg::Rax, Reg::Rbp, 0);
         // mov rax, [rsp + 0] -> needs SIB 0x24: 48 8b 04 24
@@ -1707,7 +1812,7 @@ mod tests {
     fn encode_byte_store_with_sil_and_setcc_with_dil() {
         let mut a = Asm::default();
         // store8 [r12 + rax], rsi -> REX=0x41 (B=1 for r12, forced REX for sil!)
-        a.store8_idx(Reg::R12, Reg::Rax, Reg::Rsi);
+        a.store8_idx(Reg::R12, Reg::Rax, 0, Reg::Rsi);
         // setne dil -> 40 0f 95 c7
         a.setcc(Cc::Ne, Reg::Rdi);
         assert_eq!(
@@ -1744,5 +1849,31 @@ mod tests {
                 0xc4, 0xe2, 0xf9, 0xbc, 0xd1, // vfnmadd231pd xmm2, xmm0, xmm1
             ]
         );
+    }
+
+    #[test]
+    fn encode_t1_immediate_alu_shifts_and_disp_sib() {
+        let mut a = Asm::default();
+        // add r14d, 1 -> 41 83 c6 01
+        a.add_ri32(Reg::R14, 1);
+        // shl eax, 2 -> c1 e0 02
+        a.shl_ri32(Reg::Rax, 2);
+        // imul r15, r14, 3 -> 4d 6b fe 03
+        a.imul_ri64(Reg::R15, Reg::R14, 3);
+        // mov eax, [r12 + rcx + 16] -> 41 8b 44 0c 10
+        a.load32_idx(Reg::Rax, Reg::R12, Reg::Rcx, 16);
+        assert_eq!(
+            a.finish(),
+            &[
+                0x41, 0x83, 0xc6, 0x01, // add r14d, 1
+                0xc1, 0xe0, 0x02, // shl eax, 2
+                0x4d, 0x6b, 0xfe, 0x03, // imul r15, r14, 3
+                0x41, 0x8b, 0x44, 0x0c, 0x10, // mov eax, [r12 + rcx + 16]
+            ]
+        );
+        assert_eq!(Cc::L.invert(), Cc::Ge);
+        assert_eq!(Cc::A.invert(), Cc::Be);
+        assert_eq!(Cc::Ae.invert(), Cc::B);
+        assert_eq!(Cc::E.invert(), Cc::Ne);
     }
 }
