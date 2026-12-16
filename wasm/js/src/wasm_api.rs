@@ -7,14 +7,19 @@ use crate::intern::{SYM_LENGTH, SYM_NAME, SYM_VALUE, SYM_WK_TO_STRING_TAG};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_int32};
 
-/// Core WebAssembly scalar value type.
+/// Core WebAssembly value type (preserving unsupported types for accurate arity
+/// and explicit runtime `TypeError` rejection instead of silent drops).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WasmValType {
     I32,
     I64,
     F32,
     F64,
+    Unsupported(u8),
 }
+
+/// Hard upper bound on `WebAssembly.Table` length (8 MiB of `JsValue` slots).
+const MAX_WASM_TABLE_ELEMENTS: u32 = 1_000_000;
 
 /// Decoded WebAssembly function signature `(params) -> (results)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -431,13 +436,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn decode_val_type(b: u8) -> Option<WasmValType> {
+fn decode_val_type(b: u8) -> WasmValType {
     match b {
-        0x7F => Some(WasmValType::I32),
-        0x7E => Some(WasmValType::I64),
-        0x7D => Some(WasmValType::F32),
-        0x7C => Some(WasmValType::F64),
-        _ => None,
+        0x7F => WasmValType::I32,
+        0x7E => WasmValType::I64,
+        0x7D => WasmValType::F32,
+        0x7C => WasmValType::F64,
+        other => WasmValType::Unsupported(other),
     }
 }
 
@@ -487,19 +492,15 @@ fn parse_wasm_metadata(bytes: &[u8]) -> ParsedWasmMetadata {
                         let Some(np) = sc.read_u32_leb() else { break };
                         let mut params = Vec::with_capacity(np as usize);
                         for _ in 0..np {
-                            if let Some(b) = sc.read_u8()
-                                && let Some(vt) = decode_val_type(b)
-                            {
-                                params.push(vt);
+                            if let Some(b) = sc.read_u8() {
+                                params.push(decode_val_type(b));
                             }
                         }
                         let Some(nr) = sc.read_u32_leb() else { break };
                         let mut results = Vec::with_capacity(nr as usize);
                         for _ in 0..nr {
-                            if let Some(b) = sc.read_u8()
-                                && let Some(vt) = decode_val_type(b)
-                            {
-                                results.push(vt);
+                            if let Some(b) = sc.read_u8() {
+                                results.push(decode_val_type(b));
                             }
                         }
                         types.push(WasmFuncSig { params, results });
@@ -732,11 +733,22 @@ fn instantiate_wasm_module_obj(rt: &mut Runtime, mod_ref: GcRef) -> JsResult<GcR
 // ---------------------------------------------------------------------------
 
 pub fn wasm_validate(rt: &mut Runtime, bytes_val: JsValue) -> JsResult<JsValue> {
+    const RING_ELIMIT: i32 = -4;
     let bytes = extract_buffer_source(rt, bytes_val)?;
     match host_module_compile(&bytes) {
         Ok(id) => {
             let _ = host_module_unload(id);
             Ok(JsValue::TRUE)
+        }
+        Err(RING_ELIMIT) => {
+            rt.gc_collect();
+            match host_module_compile(&bytes) {
+                Ok(id) => {
+                    let _ = host_module_unload(id);
+                    Ok(JsValue::TRUE)
+                }
+                Err(_) => Ok(JsValue::FALSE),
+            }
         }
         Err(_) => Ok(JsValue::FALSE),
     }
@@ -1031,21 +1043,21 @@ pub fn wasm_memory_grow(
         rt.throw_type_error("WebAssembly.Memory.prototype.grow called on incompatible receiver");
         return Err(JsThrow);
     };
-    let (old_pages, max_pages, old_buf) = match &rt.heap.get_object(r).kind {
-        ObjectKind::WasmMemory(m) => (m.pages, m.maximum, m.buffer),
-        _ => {
-            rt.throw_type_error(
-                "WebAssembly.Memory.prototype.grow called on incompatible receiver",
-            );
-            return Err(JsThrow);
-        }
-    };
+    if !matches!(rt.heap.get_object(r).kind, ObjectKind::WasmMemory(_)) {
+        rt.throw_type_error("WebAssembly.Memory.prototype.grow called on incompatible receiver");
+        return Err(JsThrow);
+    }
     let delta_n = rt.to_number(delta_val)?;
     if !delta_n.is_finite() || delta_n < 0.0 || delta_n > 65536.0 {
         rt.throw_range_error("Invalid WebAssembly.Memory.grow delta");
         return Err(JsThrow);
     }
     let delta = delta_n as u32;
+    // Re-read after `to_number` in case `valueOf` recursively grew this memory.
+    let (old_pages, max_pages, old_buf) = match &rt.heap.get_object(r).kind {
+        ObjectKind::WasmMemory(m) => (m.pages, m.maximum, m.buffer),
+        _ => unreachable!(),
+    };
     let new_pages = old_pages.saturating_add(delta);
     if max_pages.is_some_and(|m| new_pages > m) || new_pages > 1024 {
         rt.throw_range_error("WebAssembly.Memory.grow exceeds maximum pages");
@@ -1072,6 +1084,20 @@ pub fn wasm_memory_grow(
     Ok(JsValue::from_number(f64::from(old_pages)))
 }
 
+fn to_wasm_table_u32(rt: &mut Runtime, val: JsValue, msg: &str) -> JsResult<u32> {
+    let n = rt.to_number(val)?;
+    if !n.is_finite() {
+        rt.throw_range_error(msg);
+        return Err(JsThrow);
+    }
+    let t = n.trunc();
+    if t < 0.0 || t > f64::from(u32::MAX) {
+        rt.throw_range_error(msg);
+        return Err(JsThrow);
+    }
+    Ok(t as u32)
+}
+
 pub fn wasm_table_ctor(
     rt: &mut Runtime,
     is_construct: bool,
@@ -1089,18 +1115,22 @@ pub fn wasm_table_ctor(
     let sym_init = rt.interner.intern("initial");
     let sym_max = rt.interner.intern("maximum");
     let init_v = rt.get_property_sym(desc, sym_init)?;
-    let init = rt.to_number(init_v)? as u32;
+    let init = to_wasm_table_u32(rt, init_v, "Invalid WebAssembly.Table initial size")?;
     let max_v = rt.get_property_sym(desc, sym_max)?;
     let maximum = if max_v.is_undefined() {
         None
     } else {
-        let m = rt.to_number(max_v)? as u32;
+        let m = to_wasm_table_u32(rt, max_v, "Invalid WebAssembly.Table maximum size")?;
         if m < init {
             rt.throw_range_error("WebAssembly.Table maximum < initial");
             return Err(JsThrow);
         }
         Some(m)
     };
+    if init > MAX_WASM_TABLE_ELEMENTS {
+        rt.throw_range_error("WebAssembly.Table initial size exceeds maximum limit");
+        return Err(JsThrow);
+    }
     let fill = if init_elem.is_undefined() {
         JsValue::NULL
     } else {
@@ -1125,7 +1155,7 @@ pub fn wasm_table_get_length(rt: &mut Runtime, this_arg: JsValue) -> JsResult<Js
 }
 
 pub fn wasm_table_get(rt: &mut Runtime, this_arg: JsValue, idx_val: JsValue) -> JsResult<JsValue> {
-    let idx = to_int32(rt.to_number(idx_val)?) as u32 as usize;
+    let idx = to_wasm_table_u32(rt, idx_val, "WebAssembly.Table.get index out of bounds")? as usize;
     if let Some(r) = this_arg.as_object_ref()
         && let ObjectKind::WasmTable(t) = &rt.heap.get_object(r).kind
     {
@@ -1147,7 +1177,7 @@ pub fn wasm_table_set(
     idx_val: JsValue,
     val: JsValue,
 ) -> JsResult<JsValue> {
-    let idx = to_int32(rt.to_number(idx_val)?) as u32 as usize;
+    let idx = to_wasm_table_u32(rt, idx_val, "WebAssembly.Table.set index out of bounds")? as usize;
     if let Some(r) = this_arg.as_object_ref()
         && let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind
     {
@@ -1168,7 +1198,7 @@ pub fn wasm_table_grow(
     delta_val: JsValue,
     init_val: JsValue,
 ) -> JsResult<JsValue> {
-    let delta = to_int32(rt.to_number(delta_val)?) as u32 as usize;
+    let delta = to_wasm_table_u32(rt, delta_val, "Invalid WebAssembly.Table.grow delta")? as usize;
     let fill = if init_val.is_undefined() {
         JsValue::NULL
     } else {
@@ -1179,7 +1209,9 @@ pub fn wasm_table_grow(
     {
         let old_len = t.elements.len();
         let new_len = old_len.saturating_add(delta);
-        if t.maximum.is_some_and(|m| new_len > m as usize) {
+        if t.maximum.is_some_and(|m| new_len > m as usize)
+            || new_len > MAX_WASM_TABLE_ELEMENTS as usize
+        {
             rt.throw_range_error("WebAssembly.Table.grow exceeds maximum");
             return Err(JsThrow);
         }
@@ -1224,6 +1256,10 @@ fn coerce_wasm_global_val(rt: &mut Runtime, vt: WasmValType, val: JsValue) -> Js
                 rt.to_number(val)?
             };
             Ok(JsValue::from_number(n))
+        }
+        WasmValType::Unsupported(code) => {
+            rt.throw_type_error(&format!("Unsupported WebAssembly value type 0x{code:02x}"));
+            Err(JsThrow)
         }
     }
 }
@@ -1327,6 +1363,15 @@ pub fn call_wasm_export_fn(
     sig: &WasmFuncSig,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
+    if sig
+        .params
+        .iter()
+        .chain(sig.results.iter())
+        .any(|t| matches!(t, WasmValType::Unsupported(_)))
+    {
+        rt.throw_type_error("WebAssembly exported function uses unsupported value type");
+        return Err(JsThrow);
+    }
     let mut wasm_args = Vec::with_capacity(sig.params.len());
     for (i, &pt) in sig.params.iter().enumerate() {
         let a = args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
@@ -1338,6 +1383,7 @@ pub fn call_wasm_export_fn(
             }
             WasmValType::F32 => WasmScalar::F32(rt.to_number(a)? as f32),
             WasmValType::F64 => WasmScalar::F64(rt.to_number(a)?),
+            WasmValType::Unsupported(_) => unreachable!(),
         };
         wasm_args.push(scalar);
     }

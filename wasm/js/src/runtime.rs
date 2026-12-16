@@ -326,8 +326,14 @@ pub struct Runtime {
     pub module_stack: Vec<String>,
     /// Isolated child `ShadowRealm` instances owned by this realm.
     pub shadow_realms: Vec<Option<Box<Runtime>>>,
-    /// Cross-realm pinned GC roots (e.g. callables exported through a `ShadowRealm` boundary).
-    pub pinned_roots: Vec<GcRef>,
+    /// Free-list of reusable `shadow_realms` slot indices after GC collection.
+    pub shadow_realm_free: Vec<u32>,
+    /// Reusable handle table rooting callables exported across a `ShadowRealm` boundary.
+    pub realm_exports: Vec<Option<GcRef>>,
+    /// Free-list of reusable `realm_exports` slot indices.
+    pub realm_export_free: Vec<u32>,
+    /// Parent `realm_exports` slots currently held by `ParentRealmFn`s inside this child realm.
+    pub parent_export_slots: Vec<u32>,
     /// Active caller realm pointer during a `ShadowRealm` call (0 outside cross-realm calls).
     pub parent_realm_ptr: usize,
 }
@@ -505,7 +511,10 @@ impl Runtime {
             module_records: HashMap::new(),
             module_stack: Vec::new(),
             shadow_realms: Vec::new(),
-            pinned_roots: Vec::new(),
+            shadow_realm_free: Vec::new(),
+            realm_exports: Vec::new(),
+            realm_export_free: Vec::new(),
+            parent_export_slots: Vec::new(),
             parent_realm_ptr: 0,
         };
         builtins::install_realm_builtins(&mut rt);
@@ -527,6 +536,36 @@ impl Runtime {
     fn maybe_gc_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRef]) {
         if self.heap.should_collect() {
             self.gc_collect_with_extra(extra_vals, extra_refs);
+        }
+    }
+
+    pub fn alloc_realm_export(&mut self, target: GcRef) -> u32 {
+        if let Some(slot) = self.realm_export_free.pop() {
+            self.realm_exports[slot as usize] = Some(target);
+            slot
+        } else {
+            let slot = self.realm_exports.len() as u32;
+            self.realm_exports.push(Some(target));
+            slot
+        }
+    }
+
+    pub fn free_realm_export(&mut self, slot: u32) {
+        if let Some(entry) = self.realm_exports.get_mut(slot as usize)
+            && entry.take().is_some()
+        {
+            self.realm_export_free.push(slot);
+        }
+    }
+
+    /// Reclaims any parent `realm_exports` slots whose `ParentRealmFn` wrappers
+    /// were swept in child realm `child`.
+    pub fn reclaim_child_parent_exports(&mut self, child: &mut Runtime) {
+        for slot in child.heap.dead_wrapped_parent_fns.drain(..) {
+            if let Some(pos) = child.parent_export_slots.iter().position(|&s| s == slot) {
+                child.parent_export_slots.swap_remove(pos);
+            }
+            self.free_realm_export(slot);
         }
     }
 
@@ -596,7 +635,9 @@ impl Runtime {
                 roots.push(r);
             }
         }
-        roots.extend_from_slice(&self.pinned_roots);
+        for r in self.realm_exports.iter().flatten() {
+            roots.push(*r);
+        }
         for job in &self.microtasks {
             match job {
                 Microtask::Reaction { reaction, argument } => {
@@ -650,6 +691,39 @@ impl Runtime {
         }
         roots.extend_from_slice(extra_refs);
         let freed = self.heap.collect(&roots);
+        // Release child-realm export slots for swept `WrappedRealmFn` wrappers.
+        let dead_child_fns: Vec<(u32, u32)> = std::mem::take(&mut self.heap.dead_wrapped_child_fns);
+        for (realm_id, export_slot) in dead_child_fns {
+            if let Some(Some(child)) = self.shadow_realms.get_mut(realm_id as usize) {
+                child.free_realm_export(export_slot);
+            }
+        }
+        // Reclaim dead `ParentRealmFn` slots from surviving child realms.
+        let mut parent_slots_to_free = Vec::new();
+        for child in self.shadow_realms.iter_mut().flatten() {
+            for slot in child.heap.dead_wrapped_parent_fns.drain(..) {
+                if let Some(pos) = child.parent_export_slots.iter().position(|&s| s == slot) {
+                    child.parent_export_slots.swap_remove(pos);
+                }
+                parent_slots_to_free.push(slot);
+            }
+        }
+        for slot in parent_slots_to_free {
+            self.free_realm_export(slot);
+        }
+        // Drop unreachable `ShadowRealm` child runtimes and free all parent slots they held.
+        let dead_realms: Vec<u32> = std::mem::take(&mut self.heap.dead_shadow_realms);
+        for realm_id in dead_realms {
+            if let Some(entry) = self.shadow_realms.get_mut(realm_id as usize)
+                && let Some(child) = entry.take()
+            {
+                for &slot in &child.parent_export_slots {
+                    self.free_realm_export(slot);
+                }
+                drop(child);
+                self.shadow_realm_free.push(realm_id);
+            }
+        }
         self.unload_dead_scripts();
         freed
     }
@@ -3879,11 +3953,19 @@ impl Runtime {
                 }
                 Ok(val)
             }
-            JsFunction::WrappedRealmFn { realm_id, target } => {
-                crate::shadow_realm::call_wrapped_child_fn(self, realm_id, target, args)
-            }
-            JsFunction::ParentRealmFn { target } => {
-                crate::shadow_realm::call_wrapped_parent_fn(self, target, args)
+            JsFunction::WrappedRealmFn {
+                realm_obj,
+                realm_id,
+                export_slot,
+            } => crate::shadow_realm::call_wrapped_child_fn(
+                self,
+                realm_obj,
+                realm_id,
+                export_slot,
+                args,
+            ),
+            JsFunction::ParentRealmFn { export_slot } => {
+                crate::shadow_realm::call_wrapped_parent_fn(self, export_slot, args)
             }
             JsFunction::WasmExportFn {
                 table_slot, sig, ..

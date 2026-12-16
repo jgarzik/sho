@@ -2968,8 +2968,30 @@ fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
         try { r.evaluate(123); } catch (e) { nonStrErr = e instanceof TypeError; }
         const boundaryOk = objLeakErr && runtimeThrowErr && syntaxErr && noNewErr && nonStrErr;
 
-        // 4. ShadowRealm.prototype.importValue (wrapped function, primitive, and rejected non-callable object)
-        globalThis.__srRes = { isoOk, wrapOk, boundaryOk };
+        // 4. Incremental argument GC rooting across large string transfers + GC reclamation
+        //    of ephemeral ShadowRealms and wrapped closures.
+        const joinLen = r.evaluate("(a, b) => a.length + b.length + (a[0] === 'a' && b[0] === 'b' ? 1 : 0)");
+        const bigArgOk = joinLen("aaaa".repeat(700000), "bbbb".repeat(700000)) === 5600001;
+
+        const sink = r.evaluate("(cb) => cb(1)");
+        let cbSum = 0;
+        for (let i = 0; i < 400; i++) {
+            cbSum += sink((x) => x + 1);
+        }
+        // Surviving wrapped function keeps its ShadowRealm alive after realm ref drops;
+        // ephemeral ShadowRealms without live refs get collected without OOM.
+        let orphanFn;
+        {
+            const tmpR = new ShadowRealm();
+            orphanFn = tmpR.evaluate("() => 987");
+        }
+        for (let i = 0; i < 30; i++) {
+            new ShadowRealm();
+        }
+        const gcRealmOk = cbSum === 800 && orphanFn() === 987;
+
+        // 5. ShadowRealm.prototype.importValue (wrapped function, primitive, and rejected non-callable object)
+        globalThis.__srRes = { isoOk, wrapOk, boundaryOk, bigArgOk, gcRealmOk };
         Promise.all([
             r.importValue("/secret.mjs", "addSecret").then(fn => fn(23)),
             r.importValue("/secret.mjs", "label"),
@@ -2983,7 +3005,7 @@ fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
     ]);
     assert_eq!(
         replies[2],
-        r#"{"isoOk":true,"wrapOk":true,"boundaryOk":true,"impOk":true}"#
+        r#"{"isoOk":true,"wrapOk":true,"boundaryOk":true,"bigArgOk":true,"gcRealmOk":true,"impOk":true}"#
     );
 }
 
@@ -3062,7 +3084,28 @@ fn webassembly_js_api_backed_by_ring_enter() {
             g.value === 55 && +g === 55 && gi64.value === 99n && immutErr &&
             Object.prototype.toString.call(WebAssembly) === "[object WebAssembly]";
 
-        // 4. GC reclamation of unreachable WebAssembly.Module handles via OP_MODULE_UNLOAD
+        // 4. Table bounds checks + unsupported externref signature throws TypeError (no trap)
+        let tblHugeErr = false;
+        try { new WebAssembly.Table({ initial: 4e9, element: "anyfunc" }); } catch (e) { tblHugeErr = e instanceof RangeError; }
+        let tblNegGrowErr = false;
+        try { tbl.grow(-1); } catch (e) { tblNegGrowErr = e instanceof RangeError; }
+        let tblHugeGrowErr = false;
+        try { tbl.grow(4e9); } catch (e) { tblHugeGrowErr = e instanceof RangeError; }
+
+        // Valid module exporting `idRef(externref) -> externref` (0x6F).
+        const extRefBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x06, 0x01, 0x60, 0x01, 0x6f, 0x01, 0x6f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x09, 0x01, 0x05, 0x69, 0x64, 0x52, 0x65, 0x66, 0x00, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
+        ]);
+        const extInst = new WebAssembly.Instance(new WebAssembly.Module(extRefBytes));
+        let extTypeErr = false;
+        try { extInst.exports.idRef({}); } catch (e) { extTypeErr = e instanceof TypeError; }
+        const boundsOk = tblHugeErr && tblNegGrowErr && tblHugeGrowErr && extInst.exports.idRef.length === 1 && extTypeErr;
+
+        // 5. GC reclamation of unreachable WebAssembly.Module handles via OP_MODULE_UNLOAD
         //    (DEFAULT_MAX_DYNAMIC_MODULES = 256; allocating 300 ephemeral modules forces GC
         //    reclamation while keeping `liveAdd` alive via WasmExportFn -> mod_ref tracing).
         const liveAdd = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes)).exports.add;
@@ -3071,10 +3114,11 @@ fn webassembly_js_api_backed_by_ring_enter() {
             const tmp = new WebAssembly.Module(wasmBytes);
             if (tmp instanceof WebAssembly.Module) gcCount++;
         }
-        const gcUnloadOk = gcCount === 300 && liveAdd(19, 23) === 42 && inst.exports.add(20, 22) === 42;
+        const validateAfterGc = WebAssembly.validate(wasmBytes) === true;
+        const gcUnloadOk = gcCount === 300 && validateAfterGc && liveAdd(19, 23) === 42 && inst.exports.add(20, 22) === 42;
 
-        // 5. Async compile + instantiate
-        globalThis.__wasmRes = { valOk, execOk, compErrOk, objsOk, gcUnloadOk };
+        // 6. Async compile + instantiate
+        globalThis.__wasmRes = { valOk, execOk, compErrOk, objsOk, boundsOk, gcUnloadOk };
         WebAssembly.instantiate(wasmBytes).then(({ module, instance }) => {
             globalThis.__wasmRes.asyncOk =
                 module instanceof WebAssembly.Module &&
@@ -3086,6 +3130,6 @@ fn webassembly_js_api_backed_by_ring_enter() {
     ]);
     assert_eq!(
         replies[1],
-        r#"{"valOk":true,"execOk":true,"compErrOk":true,"objsOk":true,"gcUnloadOk":true,"asyncOk":true}"#
+        r#"{"valOk":true,"execOk":true,"compErrOk":true,"objsOk":true,"boundsOk":true,"gcUnloadOk":true,"asyncOk":true}"#
     );
 }

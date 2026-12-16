@@ -154,6 +154,7 @@ fn alloc_wrapped_fn(rt: &mut Runtime, func: JsFunction, len: f64, name: &str) ->
 fn wrap_from_child(
     parent_rt: &mut Runtime,
     child_rt: &mut Runtime,
+    realm_obj: GcRef,
     realm_id: u32,
     val: JsValue,
 ) -> JsResult<JsValue> {
@@ -163,17 +164,30 @@ fn wrap_from_child(
     if child_rt.is_callable(val)
         && let Some(target_ref) = val.as_object_ref()
     {
-        child_rt.pinned_roots.push(target_ref);
+        let export_slot = child_rt.alloc_realm_export(target_ref);
         let (len, name) = wrapped_fn_meta(child_rt, target_ref);
-        return Ok(alloc_wrapped_fn(
+        let saved = parent_rt.shadow.sp();
+        if parent_rt
+            .shadow
+            .push(JsValue::from_object(realm_obj))
+            .is_none()
+        {
+            child_rt.free_realm_export(export_slot);
+            parent_rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let wrapped = alloc_wrapped_fn(
             parent_rt,
             JsFunction::WrappedRealmFn {
+                realm_obj,
                 realm_id,
-                target: target_ref,
+                export_slot,
             },
             len,
             &name,
-        ));
+        );
+        parent_rt.shadow.pop_to(saved);
+        return Ok(wrapped);
     }
     parent_rt.throw_type_error("ShadowRealm cannot transfer non-callable object across boundary");
     Err(JsThrow)
@@ -191,11 +205,12 @@ fn wrap_from_parent(
     if parent_rt.is_callable(val)
         && let Some(target_ref) = val.as_object_ref()
     {
-        parent_rt.pinned_roots.push(target_ref);
+        let export_slot = parent_rt.alloc_realm_export(target_ref);
+        child_rt.parent_export_slots.push(export_slot);
         let (len, name) = wrapped_fn_meta(parent_rt, target_ref);
         return Ok(alloc_wrapped_fn(
             child_rt,
-            JsFunction::ParentRealmFn { target: target_ref },
+            JsFunction::ParentRealmFn { export_slot },
             len,
             &name,
         ));
@@ -224,12 +239,20 @@ pub fn shadow_realm_ctor(rt: &mut Runtime, is_construct: bool) -> JsResult<JsVal
         rt.throw_type_error("Constructor ShadowRealm requires 'new'");
         return Err(JsThrow);
     }
+    // Reclaim any unreachable child runtimes before allocating a new one.
+    rt.maybe_gc();
     let mut child = Box::new(Runtime::new());
     child.eval_compiler = rt.eval_compiler;
     child.direct_eval_compiler = rt.direct_eval_compiler;
     child.module_sources = rt.module_sources.clone();
-    let realm_id = rt.shadow_realms.len() as u32;
-    rt.shadow_realms.push(Some(child));
+    let realm_id = if let Some(reused) = rt.shadow_realm_free.pop() {
+        rt.shadow_realms[reused as usize] = Some(child);
+        reused
+    } else {
+        let id = rt.shadow_realms.len() as u32;
+        rt.shadow_realms.push(Some(child));
+        id
+    };
 
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.shadow_realm_proto));
     obj.kind = ObjectKind::ShadowRealm(realm_id);
@@ -237,11 +260,11 @@ pub fn shadow_realm_ctor(rt: &mut Runtime, is_construct: bool) -> JsResult<JsVal
     Ok(JsValue::from_object(r))
 }
 
-fn get_realm_id(rt: &mut Runtime, this_arg: JsValue, method: &str) -> JsResult<u32> {
+fn get_realm_handle(rt: &mut Runtime, this_arg: JsValue, method: &str) -> JsResult<(GcRef, u32)> {
     if let Some(r) = this_arg.as_object_ref()
         && let ObjectKind::ShadowRealm(id) = rt.heap.get_object(r).kind
     {
-        return Ok(id);
+        return Ok((r, id));
     }
     rt.throw_type_error(&format!(
         "ShadowRealm.prototype.{method} called on incompatible receiver"
@@ -255,7 +278,7 @@ pub fn shadow_realm_evaluate(
     this_arg: JsValue,
     source_val: JsValue,
 ) -> JsResult<JsValue> {
-    let realm_id = get_realm_id(rt, this_arg, "evaluate")?;
+    let (realm_obj, realm_id) = get_realm_handle(rt, this_arg, "evaluate")?;
     let Some(sref) = source_val.as_string_ref() else {
         rt.throw_type_error("ShadowRealm.prototype.evaluate requires a string sourceText");
         return Err(JsThrow);
@@ -300,11 +323,17 @@ pub fn shadow_realm_evaluate(
         }
     };
 
+    // Reclaim any parent export slots whose wrappers were swept inside `child`.
+    {
+        let child = unsafe { &mut *child_ptr };
+        rt.reclaim_child_parent_exports(child);
+    }
+
     match eval_res {
         Ok(val) => {
             // SAFETY: `child_ptr` is disjoint from `rt` (`parent`).
             let child = unsafe { &mut *child_ptr };
-            wrap_from_child(rt, child, realm_id, val)
+            wrap_from_child(rt, child, realm_obj, realm_id, val)
         }
         Err(JsThrow) => {
             if was_syntax_err {
@@ -324,7 +353,7 @@ pub fn shadow_realm_import_value(
     spec_val: JsValue,
     export_val: JsValue,
 ) -> JsResult<JsValue> {
-    let realm_id = get_realm_id(rt, this_arg, "importValue")?;
+    let (realm_obj, realm_id) = get_realm_handle(rt, this_arg, "importValue")?;
     let spec_str = rt.to_string_rust(spec_val)?;
     let Some(eref) = export_val.as_string_ref() else {
         rt.throw_type_error("ShadowRealm.prototype.importValue exportName must be a string");
@@ -394,10 +423,15 @@ pub fn shadow_realm_import_value(
         res
     };
 
+    {
+        let child = unsafe { &mut *child_ptr };
+        rt.reclaim_child_parent_exports(child);
+    }
+
     match child_val_res {
         Ok(val) => {
             let child = unsafe { &mut *child_ptr };
-            match wrap_from_child(rt, child, realm_id, val) {
+            match wrap_from_child(rt, child, realm_obj, realm_id, val) {
                 Ok(wrapped) => rt.fulfill_promise(prom_ref, wrapped),
                 Err(JsThrow) => {
                     let exc = rt.pending_exception;
@@ -418,11 +452,13 @@ pub fn shadow_realm_import_value(
     Ok(prom_val)
 }
 
-/// Invokes a `WrappedFunction` created in `parent_rt` targeting `target` in `shadow_realms[realm_id]`.
+/// Invokes a `WrappedFunction` created in `parent_rt` targeting `export_slot`
+/// in `shadow_realms[realm_id]`.
 pub fn call_wrapped_child_fn(
     parent_rt: &mut Runtime,
+    realm_obj: GcRef,
     realm_id: u32,
-    target: GcRef,
+    export_slot: u32,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     let parent_ptr = (parent_rt as *mut Runtime) as usize;
@@ -436,39 +472,52 @@ pub fn call_wrapped_child_fn(
         return Err(JsThrow);
     };
 
-    // Wrap arguments from parent -> child.
+    let Some(target) = (unsafe {
+        (&*child_ptr)
+            .realm_exports
+            .get(export_slot as usize)
+            .copied()
+            .flatten()
+    }) else {
+        parent_rt.throw_type_error("WrappedFunction target is no longer available");
+        return Err(JsThrow);
+    };
+
+    // Wrap arguments from parent -> child, pushing each onto `child.shadow`
+    // immediately so GC triggered by a later argument cannot sweep an earlier one.
+    let saved_sp = unsafe { (&*child_ptr).shadow.sp() };
     let mut wrapped_args = Vec::with_capacity(args.len());
     for &a in args {
         let child = unsafe { &mut *child_ptr };
-        wrapped_args.push(wrap_from_parent(parent_rt, child, a)?);
+        let wa = match wrap_from_parent(parent_rt, child, a) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                child.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if child.shadow.push(wa).is_none() {
+            child.shadow.pop_to(saved_sp);
+            parent_rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        wrapped_args.push(wa);
     }
 
     // Invoke target in child realm with `this = undefined`.
     let call_res: Result<JsValue, String> = unsafe {
         let child = &mut *child_ptr;
         let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
-        let saved_sp = child.shadow.sp();
-        let mut stack_ok = true;
-        for &wa in &wrapped_args {
-            if child.shadow.push(wa).is_none() {
-                stack_ok = false;
-                break;
-            }
-        }
-        let res = if !stack_ok {
-            Err("Maximum call stack size exceeded".to_owned())
-        } else {
-            match child.call_value(
-                JsValue::from_object(target),
-                JsValue::UNDEFINED,
-                &wrapped_args,
-            ) {
-                Ok(v) => Ok(v),
-                Err(JsThrow) => {
-                    let exc = child.pending_exception;
-                    child.pending_exception = JsValue::UNDEFINED;
-                    Err(child.format_display(exc))
-                }
+        let res = match child.call_value(
+            JsValue::from_object(target),
+            JsValue::UNDEFINED,
+            &wrapped_args,
+        ) {
+            Ok(v) => Ok(v),
+            Err(JsThrow) => {
+                let exc = child.pending_exception;
+                child.pending_exception = JsValue::UNDEFINED;
+                Err(child.format_display(exc))
             }
         };
         child.shadow.pop_to(saved_sp);
@@ -477,10 +526,15 @@ pub fn call_wrapped_child_fn(
         res
     };
 
+    {
+        let child = unsafe { &mut *child_ptr };
+        parent_rt.reclaim_child_parent_exports(child);
+    }
+
     match call_res {
         Ok(val) => {
             let child = unsafe { &mut *child_ptr };
-            wrap_from_child(parent_rt, child, realm_id, val)
+            wrap_from_child(parent_rt, child, realm_obj, realm_id, val)
         }
         Err(msg) => {
             parent_rt.throw_type_error(&format!("WrappedFunction call threw: {msg}"));
@@ -492,7 +546,7 @@ pub fn call_wrapped_child_fn(
 /// Invokes a reverse-wrapped parent callback from inside a `ShadowRealm` child runtime.
 pub fn call_wrapped_parent_fn(
     child_rt: &mut Runtime,
-    target_in_parent: GcRef,
+    export_slot: u32,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
     if child_rt.parent_realm_ptr == 0 {
@@ -500,43 +554,57 @@ pub fn call_wrapped_parent_fn(
         return Err(JsThrow);
     }
     let parent_ptr = child_rt.parent_realm_ptr as *mut Runtime;
+    let Some(target_in_parent) = (unsafe {
+        (&*parent_ptr)
+            .realm_exports
+            .get(export_slot as usize)
+            .copied()
+            .flatten()
+    }) else {
+        child_rt.throw_type_error("WrappedFunction parent target is no longer available");
+        return Err(JsThrow);
+    };
+
+    // Push each transferred argument onto `parent.shadow` immediately as it is
+    // allocated so GC triggered by a later argument cannot sweep an earlier one.
+    let saved_sp = unsafe { (&*parent_ptr).shadow.sp() };
     let mut wrapped_args = Vec::with_capacity(args.len());
     for &a in args {
         let parent = unsafe { &mut *parent_ptr };
-        if let Some(prim) = transfer_primitive(child_rt, parent, a)? {
-            wrapped_args.push(prim);
-        } else {
-            child_rt.throw_type_error(
-                "WrappedFunction cannot transfer non-callable object to parent realm",
-            );
+        let prim = match transfer_primitive(child_rt, parent, a) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                parent.shadow.pop_to(saved_sp);
+                child_rt.throw_type_error(
+                    "WrappedFunction cannot transfer non-callable object to parent realm",
+                );
+                return Err(JsThrow);
+            }
+            Err(JsThrow) => {
+                parent.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if parent.shadow.push(prim).is_none() {
+            parent.shadow.pop_to(saved_sp);
+            child_rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
+        wrapped_args.push(prim);
     }
 
     let call_res: Result<JsValue, String> = unsafe {
         let parent = &mut *parent_ptr;
-        let saved_sp = parent.shadow.sp();
-        let mut stack_ok = true;
-        for &wa in &wrapped_args {
-            if parent.shadow.push(wa).is_none() {
-                stack_ok = false;
-                break;
-            }
-        }
-        let res = if !stack_ok {
-            Err("Maximum call stack size exceeded".to_owned())
-        } else {
-            match parent.call_value(
-                JsValue::from_object(target_in_parent),
-                JsValue::UNDEFINED,
-                &wrapped_args,
-            ) {
-                Ok(v) => Ok(v),
-                Err(JsThrow) => {
-                    let exc = parent.pending_exception;
-                    parent.pending_exception = JsValue::UNDEFINED;
-                    Err(parent.format_display(exc))
-                }
+        let res = match parent.call_value(
+            JsValue::from_object(target_in_parent),
+            JsValue::UNDEFINED,
+            &wrapped_args,
+        ) {
+            Ok(v) => Ok(v),
+            Err(JsThrow) => {
+                let exc = parent.pending_exception;
+                parent.pending_exception = JsValue::UNDEFINED;
+                Err(parent.format_display(exc))
             }
         };
         parent.shadow.pop_to(saved_sp);
@@ -551,11 +619,12 @@ pub fn call_wrapped_parent_fn(
             } else if parent.is_callable(val)
                 && let Some(tref) = val.as_object_ref()
             {
-                parent.pinned_roots.push(tref);
+                let slot = parent.alloc_realm_export(tref);
+                child_rt.parent_export_slots.push(slot);
                 let (len, name) = wrapped_fn_meta(parent, tref);
                 Ok(alloc_wrapped_fn(
                     child_rt,
-                    JsFunction::ParentRealmFn { target: tref },
+                    JsFunction::ParentRealmFn { export_slot: slot },
                     len,
                     &name,
                 ))

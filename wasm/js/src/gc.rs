@@ -689,9 +689,14 @@ pub enum JsFunction {
     /// Live getter for a Module Namespace Object export cell.
     ModuleGetter { env: GcRef, slot: u32 },
     /// Wrapped callable exported across a `ShadowRealm` boundary (parent -> child).
-    WrappedRealmFn { realm_id: u32, target: GcRef },
+    /// Traces `realm_obj` so the owning `ShadowRealm` stays alive while this wrapper lives.
+    WrappedRealmFn {
+        realm_obj: GcRef,
+        realm_id: u32,
+        export_slot: u32,
+    },
     /// Reverse-wrapped callable passed into a `ShadowRealm` (child -> parent).
-    ParentRealmFn { target: GcRef },
+    ParentRealmFn { export_slot: u32 },
     /// Exported WebAssembly function backed by `__indirect_function_table` slot.
     WasmExportFn {
         mod_ref: GcRef,
@@ -1284,6 +1289,12 @@ pub struct Heap {
     bytes_since_gc: usize,
     pub collections: u64,
     pub total_allocated: u64,
+    /// `ShadowRealm` IDs swept during GC, awaiting drop of their child `Runtime`.
+    pub dead_shadow_realms: Vec<u32>,
+    /// `(realm_id, export_slot)` pairs for swept `WrappedRealmFn` wrappers.
+    pub dead_wrapped_child_fns: Vec<(u32, u32)>,
+    /// `export_slot`s in the parent realm for swept `ParentRealmFn` wrappers.
+    pub dead_wrapped_parent_fns: Vec<u32>,
 }
 
 impl Default for Heap {
@@ -1302,6 +1313,9 @@ impl Heap {
             bytes_since_gc: 0,
             collections: 0,
             total_allocated: 0,
+            dead_shadow_realms: Vec::new(),
+            dead_wrapped_child_fns: Vec::new(),
+            dead_wrapped_parent_fns: Vec::new(),
         }
     }
 
@@ -1329,6 +1343,14 @@ impl Heap {
                 }
                 ObjectKind::ArrayBuffer(ab) => {
                     self.bytes_since_gc = self.bytes_since_gc.saturating_add(ab.data.len());
+                }
+                ObjectKind::WasmTable(t) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(t.elements.len() * 8);
+                }
+                ObjectKind::ShadowRealm(_) => {
+                    // Account for the owned child `Box<Runtime>` native footprint so
+                    // loops creating ephemeral `ShadowRealm`s trigger GC promptly.
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(512 * 1024);
                 }
                 _ => {}
             },
@@ -1617,10 +1639,13 @@ impl Heap {
                                 ObjectKind::Function(JsFunction::ModuleGetter { env, .. }) => {
                                     children.push(*env);
                                 }
-                                ObjectKind::Function(
-                                    JsFunction::WrappedRealmFn { .. }
-                                    | JsFunction::ParentRealmFn { .. },
-                                ) => {}
+                                ObjectKind::Function(JsFunction::WrappedRealmFn {
+                                    realm_obj,
+                                    ..
+                                }) => {
+                                    children.push(*realm_obj);
+                                }
+                                ObjectKind::Function(JsFunction::ParentRealmFn { .. }) => {}
                                 ObjectKind::Function(JsFunction::WasmExportFn {
                                     mod_ref, ..
                                 }) => {
@@ -1931,6 +1956,19 @@ impl Heap {
                             ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
                             ObjectKind::WasmModule(wm) => {
                                 let _ = crate::host::host_module_unload(wm.mod_id);
+                            }
+                            ObjectKind::ShadowRealm(id) => {
+                                self.dead_shadow_realms.push(*id);
+                            }
+                            ObjectKind::Function(JsFunction::WrappedRealmFn {
+                                realm_id,
+                                export_slot,
+                                ..
+                            }) => {
+                                self.dead_wrapped_child_fns.push((*realm_id, *export_slot));
+                            }
+                            ObjectKind::Function(JsFunction::ParentRealmFn { export_slot }) => {
+                                self.dead_wrapped_parent_fns.push(*export_slot);
                             }
                             _ => {}
                         }
