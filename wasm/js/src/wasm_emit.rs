@@ -41,6 +41,14 @@ impl FuncBody {
         self.code.push(b);
     }
 
+    pub fn append_raw(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    pub fn swap_code(&mut self, other: &mut Vec<u8>) {
+        std::mem::swap(&mut self.code, other);
+    }
+
     pub fn block_void(&mut self) {
         self.op(0x02);
         self.op(0x40);
@@ -77,6 +85,15 @@ impl FuncBody {
     pub fn br_if(&mut self, depth: u32) {
         self.op(0x0D);
         push_uleb32(&mut self.code, depth);
+    }
+
+    pub fn br_table(&mut self, targets: &[u32], default: u32) {
+        self.op(0x0E);
+        push_uleb32(&mut self.code, targets.len() as u32);
+        for &t in targets {
+            push_uleb32(&mut self.code, t);
+        }
+        push_uleb32(&mut self.code, default);
     }
 
     pub fn return_op(&mut self) {

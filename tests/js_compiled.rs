@@ -798,3 +798,172 @@ fn es_iterator_protocol_closing_and_builtin_iterators() {
         r#"[[1,2,3],0,[1,2,3],1,20,2,[1,3],3,[1,[2,3,4]],3,true,"body-err",false,"next-err",[1,2,3],6,[10,21,32],[0,1],["a","b"],[[0,"a"],[1,"b"]],["a","😀","b"],["k1","k2"],[10,20],[["k1",10],["k2",20]],[[1,1],[2,2],[3,3]],[1,2,3],[7,8,9],true,true,"[object Array Iterator]","[object String Iterator]","[object Map Iterator]","[object Set Iterator]"]"#
     );
 }
+
+#[test]
+fn es_generators_yield_delegation_try_finally_and_closures() {
+    let out = eval_one(
+        r#"
+        // 1. Two-way next(v) + nested expression yields + final return value
+        function* adder(start) {
+            const sum = start + (yield "a") + (yield "b");
+            return sum;
+        }
+        const g1 = adder(10);
+        const r1 = [g1.next(), g1.next(5), g1.next(7), g1.next(99)];
+
+        // 2. Generator methods in object literal, class, static, [Symbol.iterator], `this`, arrow `this`, `super`
+        class Base {
+            tag() { return "B"; }
+        }
+        class Range extends Base {
+            constructor(lo, hi) { super(); this.lo = lo; this.hi = hi; }
+            *[Symbol.iterator]() {
+                const arrowLo = () => this.lo;
+                yield super.tag() + ":" + arrowLo();
+                for (let i = this.lo; i <= this.hi; i++) yield i;
+            }
+            static *pair(x) { yield x; yield x * 2; }
+        }
+        const objGen = { *g() { yield 1; yield 2; } };
+        const rangeVals = [...new Range(2, 4)];
+        const staticVals = [...Range.pair(5)];
+        const objVals = [...objGen.g()];
+
+        // 3. Constructor guard, re-entrancy guard, SuspendedStart return/throw
+        let newGenThrew = false;
+        try { new adder(1); } catch (e) { newGenThrew = e instanceof TypeError; }
+        let reentThrew = false;
+        let selfG;
+        function* selfCall() {
+            try { selfG.next(); } catch (e) { reentThrew = e instanceof TypeError; }
+            yield 1;
+        }
+        selfG = selfCall();
+        selfG.next();
+
+        let bodyRanOnEarlyReturn = false;
+        function* neverRun() { bodyRanOnEarlyReturn = true; yield 1; }
+        const earlyG = neverRun();
+        const earlyRet = earlyG.return(42);
+        let earlyThrowCaught = "";
+        try { neverRun().throw("boom"); } catch (e) { earlyThrowCaught = e; }
+
+        // 4. try/catch/finally across yields with .throw() and .return()
+        function* withTry() {
+            try {
+                yield "t1";
+                yield "t2";
+            } catch (e) {
+                yield "c:" + e;
+            } finally {
+                yield "fin";
+            }
+        }
+        const gt = withTry();
+        const throwSeq = [gt.next(), gt.throw("E"), gt.next(), gt.next()];
+
+        const gr = withTry();
+        const retSeq = [gr.next(), gr.return(99), gr.next()];
+
+        // 5. `yield*` delegation to generator + array + .throw() + .return() + completion value
+        function* inner() {
+            try {
+                const x = yield 10;
+                yield x + 1;
+                return "inner-done";
+            } finally {
+                yield "inner-fin";
+            }
+        }
+        function* outer() {
+            const ret = yield* inner();
+            yield ret;
+            yield* [100, 200];
+        }
+        const go = outer();
+        const delSeq = [go.next(), go.next(20), go.next(), go.next(), go.next(), go.next(), go.next()];
+
+        // When inner's `finally` intercepts `.return(777)` with `yield`, a subsequent `.next()`
+        // finishes `inner` with `{ value: 777, done: true }`, which becomes the normal result of `yield*`!
+        const goRet = outer();
+        const delRetSeq = [goRet.next(), goRet.return(777), goRet.next()];
+
+        // When inner does NOT yield in `finally`, `.return(777)` completes `outer` directly!
+        function* simpleInner() { yield 1; yield 2; }
+        function* simpleOuter() { yield* simpleInner(); yield 99; }
+        const goRet2 = simpleOuter();
+        const delRetDirect = [goRet2.next(), goRet2.return(777), goRet2.next()];
+
+        // 6. Infinite Fibonacci generator + for..of break running generator's finally + destructuring
+        let fibClosed = false;
+        function* fib() {
+            let a = 0, b = 1;
+            try {
+                while (true) {
+                    yield a;
+                    const next = a + b;
+                    a = b;
+                    b = next;
+                }
+            } finally {
+                fibClosed = true;
+            }
+        }
+        const fibs = [];
+        for (const n of fib()) {
+            fibs.push(n);
+            if (fibs.length === 6) break;
+        }
+        const [f0, f1, f2, f3] = fib();
+
+        // 7. Closures capturing lexical bindings across yields + GC churn
+        function* captureGen() {
+            const fns = [];
+            for (const x of [1, 2, 3]) {
+                fns.push(() => x);
+                yield x;
+            }
+            return fns.map(f => f());
+        }
+        const cg = captureGen();
+        cg.next();
+        for (let i = 0; i < 600; i++) ({ a: i, b: [i, i + 1] });
+        cg.next();
+        cg.next();
+        const capResult = cg.next();
+
+        // 8. %GeneratorFunction% constructor & toStringTag
+        const GenFn = Object.getPrototypeOf(function* () {}).constructor;
+        const dynGen = GenFn("x", "yield x; yield x + 1;");
+        const dynVals = [...dynGen(10)];
+
+        JSON.stringify([
+            r1,
+            rangeVals,
+            staticVals,
+            objVals,
+            newGenThrew,
+            reentThrew,
+            bodyRanOnEarlyReturn,
+            earlyRet,
+            earlyThrowCaught,
+            throwSeq,
+            retSeq,
+            delSeq,
+            delRetSeq,
+            delRetDirect,
+            fibs,
+            fibClosed,
+            [f0, f1, f2, f3],
+            capResult,
+            dynVals,
+            Object.prototype.toString.call(g1),
+            g1[Symbol.iterator]() === g1
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[[{"value":"a","done":false},{"value":"b","done":false},{"value":22,"done":true},{"done":true}],["B:2",2,3,4],[5,10],[1,2],true,true,false,{"value":42,"done":true},"boom",[{"value":"t1","done":false},{"value":"c:E","done":false},{"value":"fin","done":false},{"done":true}],[{"value":"t1","done":false},{"value":"fin","done":false},{"value":99,"done":true}],[{"value":10,"done":false},{"value":21,"done":false},{"value":"inner-fin","done":false},{"value":"inner-done","done":false},{"value":100,"done":false},{"value":200,"done":false},{"done":true}],[{"value":10,"done":false},{"value":"inner-fin","done":false},{"value":777,"done":false}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true}],[0,1,1,2,3,5],true,[0,1,1,2],{"value":[1,2,3],"done":true},[10,11],"[object Generator]",true]"#
+    );
+}

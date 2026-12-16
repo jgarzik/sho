@@ -52,6 +52,7 @@ pub struct PendingFuncMeta {
     pub is_arrow: bool,
     pub is_constructor: bool,
     pub is_strict: bool,
+    pub is_generator: bool,
     pub name: String,
 }
 
@@ -122,6 +123,7 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
             is_arrow: m.is_arrow,
             is_constructor: m.is_constructor,
             is_strict: m.is_strict,
+            is_generator: m.is_generator,
             name: m.name,
         })
         .collect();
@@ -234,6 +236,7 @@ impl<'a> ModuleCompiler<'a> {
             is_arrow: false,
             is_constructor: false,
             is_strict: prog.strict,
+            is_generator: false,
             name: String::new(),
         });
         let slot_idx = self
@@ -246,6 +249,7 @@ impl<'a> ModuleCompiler<'a> {
             &prog.body,
             prog.strict,
             true,
+            false,
             false,
             None,
             &[],
@@ -271,8 +275,9 @@ impl<'a> ModuleCompiler<'a> {
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity: func.params.len() as u32,
             is_arrow: func.is_arrow,
-            is_constructor,
+            is_constructor: is_constructor && !func.is_generator,
             is_strict: func.is_strict,
+            is_generator: func.is_generator,
             name: func.name.clone().unwrap_or_default(),
         });
         let slot_idx = self
@@ -286,6 +291,7 @@ impl<'a> ModuleCompiler<'a> {
             func.is_strict,
             false,
             func.is_arrow,
+            func.is_generator,
             if is_fn_expr && !func.is_arrow && !func.is_method {
                 func.name.as_deref()
             } else {
@@ -307,6 +313,7 @@ impl<'a> ModuleCompiler<'a> {
         is_strict: bool,
         is_script: bool,
         is_arrow: bool,
+        is_generator: bool,
         self_expr_name: Option<&str>,
         outer_envs: &[Vec<EnvVarInfo>],
     ) -> Result<FuncBody, String> {
@@ -335,6 +342,7 @@ impl<'a> ModuleCompiler<'a> {
             is_strict,
             is_script,
             is_arrow,
+            is_generator,
             captured_names,
             outer_envs.to_vec(),
         );
@@ -347,7 +355,7 @@ impl<'a> ModuleCompiler<'a> {
             uses_arguments,
             arrow_uses_this,
         )?;
-        Ok(fc.finish())
+        fc.finish()
     }
 }
 
@@ -713,6 +721,11 @@ fn collect_captures_in_expr(
                 collect_captures_in_expr(e, in_nested, out, arrow_this);
             }
         }
+        Expr::Yield { arg, .. } => {
+            if let Some(e) = arg {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
     }
 }
 
@@ -862,6 +875,9 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
         }),
         Expr::SuperMember(MemberProp::Computed(e)) => expr_references_ident(e, target),
         Expr::SuperMember(MemberProp::Named(_)) => false,
+        Expr::Yield { arg, .. } => arg
+            .as_deref()
+            .is_some_and(|e| expr_references_ident(e, target)),
     }
 }
 
@@ -1055,10 +1071,37 @@ enum VarStorage {
 
 struct ScopeFrame {
     vars: HashMap<String, VarStorage>,
-    /// If this scope allocated a `JsEnv`, index into `env_stack` and saved outer env local.
+    /// If this scope allocated a `JsEnv`, index into `env_stack` and saved outer env local/slot.
     env_idx: Option<usize>,
     saved_env_local: Option<u32>,
+    saved_env_slot: Option<u32>,
     env_root_slot: Option<u32>,
+}
+
+enum GenCtrlTarget {
+    FuncExit {
+        exit_pc: u32,
+    },
+    Unwind {
+        unwind_pc: u32,
+    },
+    Loop {
+        label: Option<String>,
+        break_pc: u32,
+        continue_pc: u32,
+        break_id: i32,
+        continue_id: i32,
+    },
+    Switch {
+        label: Option<String>,
+        break_pc: u32,
+        break_id: i32,
+    },
+    LabeledBlock {
+        label: String,
+        break_pc: u32,
+        break_id: i32,
+    },
 }
 
 enum CtrlTarget {
@@ -1099,6 +1142,7 @@ struct FuncCompiler<'a, 'b> {
     is_strict: bool,
     is_script: bool,
     is_arrow: bool,
+    is_generator: bool,
     captured_names: HashSet<String>,
     /// Outer function `JsEnv` layers (index 0 = outermost, last = immediate parent `P_ENV`).
     outer_envs: Vec<Vec<EnvVarInfo>>,
@@ -1116,6 +1160,8 @@ struct FuncCompiler<'a, 'b> {
     l_tmp_i32_a: u32,
     l_tmp_i32_b: u32,
     l_tmp_f64_a: u32,
+    l_gen_pc: u32,
+    l_gen_num_slots: u32,
 
     // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
     next_slot: u32,
@@ -1129,15 +1175,25 @@ struct FuncCompiler<'a, 'b> {
     targets: Vec<CtrlTarget>,
     next_jump_id: i32,
     pending_label: Option<String>,
+
+    // Compiled generator state-machine CFG (`is_generator == true`)
+    gen_blocks: Vec<Vec<u8>>,
+    gen_cur_bb: usize,
+    gen_targets: Vec<GenCtrlTarget>,
+    gen_this_slot: u32,
+    gen_abrupt_slot: u32,
+    gen_exit_pc: u32,
 }
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mc: &'a mut ModuleCompiler<'b>,
         fn_idx: u32,
         is_strict: bool,
         is_script: bool,
         is_arrow: bool,
+        is_generator: bool,
         captured_names: HashSet<String>,
         outer_envs: Vec<Vec<EnvVarInfo>>,
     ) -> Self {
@@ -1150,6 +1206,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let l_tmp_i32_a = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let l_tmp_i32_b = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let l_tmp_f64_a = body.add_local(JS_PARAM_COUNT, WasmType::F64);
+        let l_gen_pc = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_gen_num_slots = body.add_local(JS_PARAM_COUNT, WasmType::I32);
 
         Self {
             mc,
@@ -1157,6 +1215,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             is_strict,
             is_script,
             is_arrow,
+            is_generator,
             captured_names,
             outer_envs,
             local_envs: Vec::new(),
@@ -1170,6 +1229,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_tmp_i32_a,
             l_tmp_i32_b,
             l_tmp_f64_a,
+            l_gen_pc,
+            l_gen_num_slots,
             next_slot: 0,
             max_slots: 0,
             ret_tmp_slot: 0,
@@ -1177,6 +1238,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             targets: Vec::new(),
             next_jump_id: 3,
             pending_label: None,
+            gen_blocks: if is_generator {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            },
+            gen_cur_bb: 0,
+            gen_targets: Vec::new(),
+            gen_this_slot: 0,
+            gen_abrupt_slot: 0,
+            gen_exit_pc: 0,
         }
     }
 
@@ -1203,7 +1274,107 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn restore_temps(&mut self, mark: u32) {
-        self.next_slot = mark;
+        if !self.is_generator {
+            self.next_slot = mark;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Compiled Generator State-Machine CFG Helpers
+    // -----------------------------------------------------------------------
+
+    fn new_gen_block(&mut self) -> u32 {
+        let id = self.gen_blocks.len() as u32;
+        self.gen_blocks.push(Vec::new());
+        id
+    }
+
+    fn switch_gen_block(&mut self, bb: u32) {
+        self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
+        self.gen_cur_bb = bb as usize;
+        self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
+    }
+
+    /// Stores an internal `i32` state value in `slot`'s `aux` word (`tag = TAG_UNDEFINED`,
+    /// ignored by GC and preserved verbatim across generator suspensions).
+    fn emit_slot_i32_set_const(&mut self, slot: u32, v: i32) {
+        let off = slot * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_UNDEFINED as i32);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(v);
+        self.body.i32_store(2, off + 4);
+    }
+
+    /// Stores `i32` currently in `val_local` into `slot`'s `aux` word.
+    fn emit_slot_i32_set_local(&mut self, slot: u32, val_local: u32) {
+        let off = slot * 16;
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_UNDEFINED as i32);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(val_local);
+        self.body.i32_store(2, off + 4);
+    }
+
+    /// Pushes the `i32` stored in `slot`'s `aux` word onto the WASM stack.
+    fn emit_slot_i32_get(&mut self, slot: u32) {
+        self.body.local_get(self.l_faddr);
+        self.body.i32_load(2, slot * 16 + 4);
+    }
+
+    fn emit_gen_save_env(&mut self, slot: u32) {
+        let f = self.mc.import_fn("js_rt_env_save_slot", 3, false);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_cur_env);
+        self.emit_abs_slot(slot);
+        self.body.call(f);
+    }
+
+    fn emit_gen_restore_env(&mut self, slot: u32) {
+        let f = self.mc.import_fn("js_rt_env_load_slot", 2, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(slot);
+        self.body.call(f);
+        self.body.local_set(self.l_cur_env);
+    }
+
+    fn nearest_gen_unwind_pc(&self) -> u32 {
+        for t in self.gen_targets.iter().rev() {
+            match *t {
+                GenCtrlTarget::Unwind { unwind_pc } => return unwind_pc,
+                GenCtrlTarget::FuncExit { exit_pc } => return exit_pc,
+                _ => {}
+            }
+        }
+        self.gen_exit_pc
+    }
+
+    /// Jumps to generator basic block `target_pc` via the outer `br_table` loop.
+    fn emit_gen_goto(&mut self, target_pc: u32) {
+        self.body.i32_const(target_pc as i32);
+        self.body.local_set(self.l_gen_pc);
+        self.body.br(self.wasm_depth);
+    }
+
+    /// Suspends the generator with `val_slot` and sets `resume_pc` for the next `.next()/.return()/.throw()`.
+    fn emit_gen_suspend(&mut self, val_slot: u32, resume_pc: u32) {
+        let f_yield = self.mc.import_fn("js_rt_gen_yield", 7, false);
+        let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
+        self.body.local_get(P_RT);
+        self.body.local_get(P_THIS);
+        self.body.local_get(self.l_frame_base);
+        self.body.local_get(self.l_gen_num_slots);
+        self.body.i32_const(resume_pc as i32);
+        self.emit_abs_slot(val_slot);
+        self.body.local_get(self.l_cur_env);
+        self.body.call(f_yield);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_frame_base);
+        self.body.call(f_exit);
+        self.body.i32_const(0);
+        self.body.return_op();
     }
 
     fn add_i32_local(&mut self) -> u32 {
@@ -1380,10 +1551,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_check_throw(&mut self) {
         self.body.if_void();
         self.wasm_depth += 1;
-        self.body.i32_const(ABRUPT_THROW);
-        self.body.local_set(self.l_abrupt);
-        let target = self.nearest_unwind_depth();
-        self.body.br(self.wasm_depth - target);
+        if self.is_generator {
+            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+            let target_pc = self.nearest_gen_unwind_pc();
+            self.emit_gen_goto(target_pc);
+        } else {
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.local_set(self.l_abrupt);
+            let target = self.nearest_unwind_depth();
+            self.body.br(self.wasm_depth - target);
+        }
         self.body.end();
         self.wasm_depth -= 1;
     }
@@ -1461,13 +1638,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 vars: HashMap::new(),
                 env_idx: None,
                 saved_env_local: None,
+                saved_env_slot: None,
                 env_root_slot: None,
             });
             return None;
         }
-        let saved_env = self.add_i32_local();
-        self.body.local_get(self.l_cur_env);
-        self.body.local_set(saved_env);
+        let (saved_env_local, saved_env_slot) = if self.is_generator {
+            let slot = self.alloc_slot();
+            self.emit_gen_save_env(slot);
+            (None, Some(slot))
+        } else {
+            let saved_env = self.add_i32_local();
+            self.body.local_get(self.l_cur_env);
+            self.body.local_set(saved_env);
+            (Some(saved_env), None)
+        };
 
         let root_slot = self.alloc_slot();
         let n_slots = env_vars.len() as u32;
@@ -1501,7 +1686,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.scopes.push(ScopeFrame {
             vars,
             env_idx: Some(env_idx),
-            saved_env_local: Some(saved_env),
+            saved_env_local,
+            saved_env_slot,
             env_root_slot: Some(root_slot),
         });
         Some((env_idx, root_slot))
@@ -1512,7 +1698,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if frame.env_idx.is_some() {
                 self.local_envs.pop();
             }
-            if let Some(saved) = frame.saved_env_local {
+            if let Some(slot) = frame.saved_env_slot {
+                self.emit_gen_restore_env(slot);
+            } else if let Some(saved) = frame.saved_env_local {
                 self.body.local_get(saved);
                 self.body.local_set(self.l_cur_env);
             }
@@ -1750,18 +1938,34 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     ) -> Result<(), String> {
         // Reserve the prologue placeholder by compiling the body into `self.body`
         // and prepending the exact `js_rt_frame_enter(N)` prologue in `finish()`.
-        self.body.local_get(P_ENV);
-        self.body.local_set(self.l_cur_env);
-        self.body.i32_const(ABRUPT_NORMAL);
-        self.body.local_set(self.l_abrupt);
         self.ret_tmp_slot = self.alloc_slot();
+        if self.is_generator {
+            self.gen_this_slot = self.alloc_slot();
+            self.gen_abrupt_slot = self.alloc_slot();
+            self.gen_exit_pc = self.new_gen_block();
+            self.gen_targets.push(GenCtrlTarget::FuncExit {
+                exit_pc: self.gen_exit_pc,
+            });
+            // Block 0: initialize `gen_this_slot` from `GeneratorData.this_val` and abrupt = NORMAL.
+            let f_this = self.mc.import_fn("js_rt_gen_get_this", 3, false);
+            self.body.local_get(P_RT);
+            self.body.local_get(P_THIS);
+            self.emit_abs_slot(self.gen_this_slot);
+            self.body.call(f_this);
+            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_NORMAL);
+        } else {
+            self.body.local_get(P_ENV);
+            self.body.local_set(self.l_cur_env);
+            self.body.i32_const(ABRUPT_NORMAL);
+            self.body.local_set(self.l_abrupt);
 
-        // Outer function exit block (target of `return` and uncaught `throw`).
-        self.body.block_void();
-        self.wasm_depth += 1;
-        self.targets.push(CtrlTarget::FuncExit {
-            wasm_depth: self.wasm_depth,
-        });
+            // Outer function exit block (target of `return` and uncaught `throw`).
+            self.body.block_void();
+            self.wasm_depth += 1;
+            self.targets.push(CtrlTarget::FuncExit {
+                wasm_depth: self.wasm_depth,
+            });
+        }
 
         // Collect all function-scoped variables (params, hoisted `var`, hoisted `function`,
         // optional `arguments`, optional named-fn-expr self binding, optional captured `$this`).
@@ -1823,7 +2027,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Bind captured `$this` if any inner arrow function uses `this`.
         if arrow_uses_this && !self.is_arrow {
             let tmp = self.alloc_slot();
-            self.emit_copy_abs_param_to_rel(P_THIS, tmp);
+            if self.is_generator {
+                self.emit_copy_rel_to_rel(self.gen_this_slot, tmp);
+            } else {
+                self.emit_copy_abs_param_to_rel(P_THIS, tmp);
+            }
             self.emit_var_init("$this", tmp)?;
         }
 
@@ -1970,6 +2178,40 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         self.pop_scope();
+        if self.is_generator {
+            self.gen_targets.pop();
+            // Normal fallthrough completes the generator with `undefined`.
+            self.emit_store_undefined(self.ret_tmp_slot);
+            self.emit_gen_goto(self.gen_exit_pc);
+
+            // Emit the generator exit block (`gen_exit_pc`).
+            self.switch_gen_block(self.gen_exit_pc);
+            let f_complete = self.mc.import_fn("js_rt_gen_complete", 3, false);
+            let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
+            self.emit_slot_i32_get(self.gen_abrupt_slot);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.body.local_get(P_RT);
+            self.body.local_get(self.l_frame_base);
+            self.body.call(f_exit);
+            self.body.i32_const(1);
+            self.body.return_op();
+            self.body.end();
+
+            // If we fell through normally without `return`, `ret_tmp_slot` is `undefined`.
+            self.body.local_get(P_RT);
+            self.body.local_get(P_THIS);
+            self.emit_abs_slot(self.ret_tmp_slot);
+            self.body.call(f_complete);
+            self.body.local_get(P_RT);
+            self.body.local_get(self.l_frame_base);
+            self.body.call(f_exit);
+            self.body.i32_const(0);
+            self.body.return_op();
+            return Ok(());
+        }
+
         self.targets.pop();
         self.body.end(); // FuncExit block
         self.wasm_depth -= 1;
@@ -1999,7 +2241,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     /// Prepends the exact shadow-stack frame prologue using `self.max_slots`.
-    fn finish(self) -> FuncBody {
+    fn finish(self) -> Result<FuncBody, String> {
+        if self.is_generator {
+            return self.finish_generator();
+        }
         let mut full = FuncBody::new();
         // Recreate exact same local declarations in identical order!
         let l_frame_base = full.add_local(JS_PARAM_COUNT, WasmType::I32);
@@ -2010,6 +2255,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let _l_tmp_i32_a = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_tmp_i32_b = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_tmp_f64_a = full.add_local(JS_PARAM_COUNT, WasmType::F64);
+        let _l_gen_pc = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let _l_gen_num_slots = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         // Any extra i32 locals added during body compilation:
         let body_encoded = self.body.encode();
 
@@ -2042,7 +2289,92 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         full.local_set(l_faddr);
 
         // Splice prologue before `self.body` preserving all extra locals from `self.body`.
-        splice_prologue_and_body(full, body_encoded)
+        Ok(splice_prologue_and_body(full, body_encoded))
+    }
+
+    /// Assembles a compiled ES6 Generator state machine as a `loop` + `br_table`
+    /// basic-block dispatcher with shadow-frame snapshot/restore prologue.
+    fn finish_generator(mut self) -> Result<FuncBody, String> {
+        // Flush active basic block back into `self.gen_blocks`.
+        self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
+        let n = self.gen_blocks.len();
+        if n > 900 {
+            return Err("SyntaxError: generator function too complex".to_owned());
+        }
+
+        let f_frame_enter = self.mc.import_fn("js_rt_frame_enter", 2, true);
+        let f_sbase = self.mc.import_fn("js_rt_shadow_base", 1, true);
+        let f_gen_enter = self.mc.import_fn("js_rt_gen_enter", 4, true);
+        let f_gen_env = self.mc.import_fn("js_rt_gen_saved_env", 2, true);
+
+        let num_slots = self.max_slots.max(1) as i32;
+        // Assemble directly into `self.body` (which already carries all local declarations!).
+        self.body.i32_const(num_slots);
+        self.body.local_set(self.l_gen_num_slots);
+
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_gen_num_slots);
+        self.body.call(f_frame_enter);
+        self.body.local_tee(self.l_frame_base);
+        self.body.i32_const(-1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.body.i32_const(1);
+        self.body.return_op();
+        self.body.end();
+
+        self.body.local_get(P_RT);
+        self.body.call(f_sbase);
+        self.body.local_tee(self.l_sbase);
+        self.body.local_get(self.l_frame_base);
+        self.body.i32_const(4);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_set(self.l_faddr);
+
+        // pc = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
+        self.body.local_get(P_RT);
+        self.body.local_get(P_THIS);
+        self.body.local_get(self.l_frame_base);
+        self.body.local_get(self.l_gen_num_slots);
+        self.body.call(f_gen_enter);
+        self.body.local_set(self.l_gen_pc);
+
+        // Restore `l_cur_env`: on resume (`pc > 0`) load saved env, on initial start use `P_ENV`.
+        self.body.local_get(self.l_gen_pc);
+        self.body.if_void();
+        self.body.local_get(P_RT);
+        self.body.local_get(P_THIS);
+        self.body.call(f_gen_env);
+        self.body.local_set(self.l_cur_env);
+        self.body.else_op();
+        self.body.local_get(P_ENV);
+        self.body.local_set(self.l_cur_env);
+        self.body.end();
+
+        // Emit `loop $dispatch { block $step { block $b_{n-1} ... block $b_0 { br_table } end ... } end br 0 } end`.
+        self.body.loop_void();
+        self.body.block_void(); // $step
+        for _ in 0..n {
+            self.body.block_void();
+        }
+        let targets: Vec<u32> = (0..n as u32).collect();
+        let default_target = (n - 1) as u32;
+        self.body.local_get(self.l_gen_pc);
+        self.body.br_table(&targets, default_target);
+        for (k, block_code) in self.gen_blocks.iter().enumerate() {
+            self.body.end(); // ends $b_k
+            self.body.block_void(); // $bb_k (depth 0 inside block_code)
+            self.body.append_raw(block_code);
+            self.body.end(); // ends $bb_k
+            // Jump to end of $step -> loops to $dispatch.
+            self.body.br((n - 1 - k) as u32);
+        }
+        self.body.end(); // ends $step
+        self.body.br(0); // back to $dispatch
+        self.body.end(); // ends $dispatch
+        self.body.i32_const(0);
+        Ok(self.body)
     }
 
     // -----------------------------------------------------------------------
@@ -2057,6 +2389,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
+        if self.is_generator {
+            return self.compile_gen_stmt_inner(stmt);
+        }
         match stmt {
             Stmt::Empty => Ok(()),
             Stmt::FuncDecl(_) => {
@@ -3226,6 +3561,996 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     // -----------------------------------------------------------------------
+    // Generator State-Machine Statement Lowering (Flat CFG Basic Blocks)
+    // -----------------------------------------------------------------------
+
+    fn compile_gen_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::Empty | Stmt::FuncDecl(_) => Ok(()),
+            Stmt::Expr(expr) => {
+                let dst = self.alloc_slot();
+                self.compile_expr(expr, dst)
+            }
+            Stmt::Block(stmts) => self.compile_block_stmts(stmts),
+            Stmt::VarDecl { kind, decls } => self.compile_var_decl(*kind, decls),
+            Stmt::ClassDecl(class) => {
+                let tmp = self.alloc_slot();
+                self.compile_class(class, tmp)?;
+                if let Some(name) = &class.name {
+                    self.emit_var_init(name, tmp)?;
+                }
+                Ok(())
+            }
+            Stmt::If { test, cons, alt } => {
+                let cond = self.alloc_slot();
+                self.compile_expr(test, cond)?;
+                let then_bb = self.new_gen_block();
+                let else_bb = self.new_gen_block();
+                let join_bb = self.new_gen_block();
+
+                self.emit_to_bool_i32(cond);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_gen_goto(then_bb);
+                self.body.else_op();
+                self.emit_gen_goto(if alt.is_some() { else_bb } else { join_bb });
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                self.switch_gen_block(then_bb);
+                self.compile_stmt(cons)?;
+                self.emit_gen_goto(join_bb);
+
+                if let Some(alt_stmt) = alt {
+                    self.switch_gen_block(else_bb);
+                    self.compile_stmt(alt_stmt)?;
+                    self.emit_gen_goto(join_bb);
+                }
+
+                self.switch_gen_block(join_bb);
+                Ok(())
+            }
+            Stmt::While { test, body } => {
+                let label = self.pending_label.take();
+                let break_id = self.fresh_jump_id();
+                let continue_id = self.fresh_jump_id();
+                let saved_env_slot = self.alloc_slot();
+                self.emit_gen_save_env(saved_env_slot);
+
+                let cond_bb = self.new_gen_block();
+                let body_bb = self.new_gen_block();
+                let cont_bb = self.new_gen_block();
+                let break_bb = self.new_gen_block();
+
+                self.emit_gen_goto(cond_bb);
+
+                self.switch_gen_block(cond_bb);
+                let cond = self.alloc_slot();
+                self.compile_expr(test, cond)?;
+                self.emit_to_bool_i32(cond);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_gen_goto(body_bb);
+                self.body.else_op();
+                self.emit_gen_goto(break_bb);
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                self.switch_gen_block(body_bb);
+                self.gen_targets.push(GenCtrlTarget::Loop {
+                    label,
+                    break_pc: break_bb,
+                    continue_pc: cont_bb,
+                    break_id,
+                    continue_id,
+                });
+                self.compile_stmt(body)?;
+                self.gen_targets.pop();
+                self.emit_gen_goto(cont_bb);
+
+                self.switch_gen_block(cont_bb);
+                self.emit_gen_restore_env(saved_env_slot);
+                self.emit_gen_goto(cond_bb);
+
+                self.switch_gen_block(break_bb);
+                self.emit_gen_restore_env(saved_env_slot);
+                Ok(())
+            }
+            Stmt::DoWhile { body, test } => {
+                let label = self.pending_label.take();
+                let break_id = self.fresh_jump_id();
+                let continue_id = self.fresh_jump_id();
+                let saved_env_slot = self.alloc_slot();
+                self.emit_gen_save_env(saved_env_slot);
+
+                let body_bb = self.new_gen_block();
+                let cont_bb = self.new_gen_block();
+                let break_bb = self.new_gen_block();
+
+                self.emit_gen_goto(body_bb);
+
+                self.switch_gen_block(body_bb);
+                self.gen_targets.push(GenCtrlTarget::Loop {
+                    label,
+                    break_pc: break_bb,
+                    continue_pc: cont_bb,
+                    break_id,
+                    continue_id,
+                });
+                self.compile_stmt(body)?;
+                self.gen_targets.pop();
+                self.emit_gen_goto(cont_bb);
+
+                self.switch_gen_block(cont_bb);
+                self.emit_gen_restore_env(saved_env_slot);
+                let cond = self.alloc_slot();
+                self.compile_expr(test, cond)?;
+                self.emit_to_bool_i32(cond);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_gen_goto(body_bb);
+                self.body.else_op();
+                self.emit_gen_goto(break_bb);
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                self.switch_gen_block(break_bb);
+                self.emit_gen_restore_env(saved_env_slot);
+                Ok(())
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => self.compile_gen_for(init.as_deref(), test.as_deref(), update.as_deref(), body),
+            Stmt::ForIn { left, right, body } => self.compile_gen_for_in(left, right, body),
+            Stmt::ForOf { left, right, body } => self.compile_gen_for_of(left, right, body),
+            Stmt::Switch { disc, cases } => self.compile_gen_switch(disc, cases),
+            Stmt::Labeled { label, body } => {
+                if matches!(
+                    body.as_ref(),
+                    Stmt::While { .. }
+                        | Stmt::DoWhile { .. }
+                        | Stmt::For { .. }
+                        | Stmt::ForIn { .. }
+                        | Stmt::ForOf { .. }
+                        | Stmt::Switch { .. }
+                ) {
+                    self.pending_label = Some(label.clone());
+                    let res = self.compile_stmt(body);
+                    self.pending_label = None;
+                    res
+                } else {
+                    let break_id = self.fresh_jump_id();
+                    let saved_env_slot = self.alloc_slot();
+                    self.emit_gen_save_env(saved_env_slot);
+                    let break_bb = self.new_gen_block();
+                    self.gen_targets.push(GenCtrlTarget::LabeledBlock {
+                        label: label.clone(),
+                        break_pc: break_bb,
+                        break_id,
+                    });
+                    self.compile_stmt(body)?;
+                    self.gen_targets.pop();
+                    self.emit_gen_goto(break_bb);
+                    self.switch_gen_block(break_bb);
+                    self.emit_gen_restore_env(saved_env_slot);
+                    Ok(())
+                }
+            }
+            Stmt::Break(label) => self.compile_gen_break_continue(label.as_deref(), true),
+            Stmt::Continue(label) => self.compile_gen_break_continue(label.as_deref(), false),
+            Stmt::Return(arg) => {
+                if let Some(expr) = arg {
+                    self.compile_expr(expr, self.ret_tmp_slot)?;
+                } else {
+                    self.emit_store_undefined(self.ret_tmp_slot);
+                }
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+                let target_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(target_pc);
+                Ok(())
+            }
+            Stmt::Throw(expr) => {
+                let tmp = self.alloc_slot();
+                self.compile_expr(expr, tmp)?;
+                let f = self.mc.import_fn("js_rt_throw", 2, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(tmp);
+                self.body.call(f);
+                self.body.op(0x1A); // drop
+                self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+                let target_pc = self.nearest_gen_unwind_pc();
+                self.emit_gen_goto(target_pc);
+                Ok(())
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => self.compile_gen_try(
+                body,
+                catch.as_ref().map(|(p, b)| (p.as_ref(), b.as_slice())),
+                finally.as_deref(),
+            ),
+        }
+    }
+
+    fn compile_gen_for(
+        &mut self,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &Stmt,
+    ) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let continue_id = self.fresh_jump_id();
+
+        let has_lex_init = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
+        if let Some(ForInit::Var(kind @ (VarKind::Let | VarKind::Const), decls)) = init {
+            let mut names = Vec::new();
+            for d in decls {
+                collect_pattern_names(&d.pat, &mut names);
+            }
+            let mut env_vars = Vec::new();
+            for n in &names {
+                if self.captured_names.contains(n) {
+                    env_vars.push((n.clone(), *kind == VarKind::Const));
+                }
+            }
+            self.push_scope(env_vars);
+            for n in names {
+                if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                    let slot = self.alloc_slot();
+                    self.emit_store_empty(slot);
+                    self.declare_in_current_scope(
+                        n,
+                        VarStorage::Local {
+                            slot,
+                            is_const: *kind == VarKind::Const,
+                            tdz: true,
+                        },
+                    );
+                }
+            }
+            self.compile_var_decl(*kind, decls)?;
+        } else if let Some(ForInit::Var(VarKind::Var, decls)) = init {
+            self.compile_var_decl(VarKind::Var, decls)?;
+        } else if let Some(ForInit::Expr(e)) = init {
+            let tmp = self.alloc_slot();
+            self.compile_expr(e, tmp)?;
+        }
+
+        let saved_env_slot = self.alloc_slot();
+        self.emit_gen_save_env(saved_env_slot);
+
+        let cond_bb = self.new_gen_block();
+        let body_bb = self.new_gen_block();
+        let cont_bb = self.new_gen_block();
+        let break_bb = self.new_gen_block();
+
+        self.emit_gen_goto(cond_bb);
+
+        self.switch_gen_block(cond_bb);
+        if let Some(t) = test {
+            let cond = self.alloc_slot();
+            self.compile_expr(t, cond)?;
+            self.emit_to_bool_i32(cond);
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_gen_goto(body_bb);
+            self.body.else_op();
+            self.emit_gen_goto(break_bb);
+            self.body.end();
+            self.wasm_depth -= 1;
+        } else {
+            self.emit_gen_goto(body_bb);
+        }
+
+        self.switch_gen_block(body_bb);
+        self.gen_targets.push(GenCtrlTarget::Loop {
+            label,
+            break_pc: break_bb,
+            continue_pc: cont_bb,
+            break_id,
+            continue_id,
+        });
+        self.compile_stmt(body)?;
+        self.gen_targets.pop();
+        self.emit_gen_goto(cont_bb);
+
+        self.switch_gen_block(cont_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        if let Some(u) = update {
+            let tmp = self.alloc_slot();
+            self.compile_expr(u, tmp)?;
+        }
+        self.emit_gen_goto(cond_bb);
+
+        self.switch_gen_block(break_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        if has_lex_init {
+            self.pop_scope();
+        }
+        Ok(())
+    }
+
+    fn compile_gen_for_in(
+        &mut self,
+        left: &ForEachLeft,
+        right: &Expr,
+        body: &Stmt,
+    ) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let continue_id = self.fresh_jump_id();
+
+        let rhs_slot = self.alloc_slot();
+        let arr_slot = self.alloc_slot();
+        let item_slot = self.alloc_slot();
+        let idx_slot = self.alloc_slot();
+        let len_slot = self.alloc_slot();
+        self.compile_expr(right, rhs_slot)?;
+
+        let f_iter = self.mc.import_fn("js_rt_for_in_keys", 3, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(arr_slot);
+        self.body.call(f_iter);
+        self.emit_check_throw();
+
+        let f_len = self.mc.import_fn("js_rt_array_len", 2, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(arr_slot);
+        self.body.call(f_len);
+        self.body.local_set(self.l_tmp_i32_a);
+        self.emit_slot_i32_set_local(len_slot, self.l_tmp_i32_a);
+        self.emit_slot_i32_set_const(idx_slot, 0);
+
+        let saved_env_slot = self.alloc_slot();
+        self.emit_gen_save_env(saved_env_slot);
+
+        let cond_bb = self.new_gen_block();
+        let body_bb = self.new_gen_block();
+        let cont_bb = self.new_gen_block();
+        let break_bb = self.new_gen_block();
+
+        self.emit_gen_goto(cond_bb);
+
+        self.switch_gen_block(cond_bb);
+        self.emit_slot_i32_get(idx_slot);
+        self.emit_slot_i32_get(len_slot);
+        self.body.i32_lt_u();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_goto(body_bb);
+        self.body.else_op();
+        self.emit_gen_goto(break_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.switch_gen_block(body_bb);
+        let f_get = self.mc.import_fn("js_rt_array_get_unchecked", 4, false);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(arr_slot);
+        self.emit_slot_i32_get(idx_slot);
+        self.emit_abs_slot(item_slot);
+        self.body.call(f_get);
+
+        let has_lex = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _));
+        if let ForEachLeft::Var(kind @ (VarKind::Let | VarKind::Const), pat) = left {
+            let mut names = Vec::new();
+            collect_pattern_names(pat, &mut names);
+            let mut env_vars = Vec::new();
+            for n in &names {
+                if self.captured_names.contains(n) {
+                    env_vars.push((n.clone(), *kind == VarKind::Const));
+                }
+            }
+            self.push_scope(env_vars);
+            for n in names {
+                if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                    let slot = self.alloc_slot();
+                    self.emit_store_empty(slot);
+                    self.declare_in_current_scope(
+                        n,
+                        VarStorage::Local {
+                            slot,
+                            is_const: *kind == VarKind::Const,
+                            tdz: true,
+                        },
+                    );
+                }
+            }
+            self.compile_pattern_bind(pat, item_slot, true)?;
+        } else if let ForEachLeft::Var(VarKind::Var, pat) = left {
+            self.compile_pattern_bind(pat, item_slot, false)?;
+        } else if let ForEachLeft::Target(target) = left {
+            self.compile_assign_target_store(target, item_slot)?;
+        }
+
+        self.gen_targets.push(GenCtrlTarget::Loop {
+            label,
+            break_pc: break_bb,
+            continue_pc: cont_bb,
+            break_id,
+            continue_id,
+        });
+        self.compile_stmt(body)?;
+        self.gen_targets.pop();
+        if has_lex {
+            self.pop_scope();
+        }
+        self.emit_gen_goto(cont_bb);
+
+        self.switch_gen_block(cont_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        self.emit_slot_i32_get(idx_slot);
+        self.body.i32_const(1);
+        self.body.i32_add();
+        self.body.local_set(self.l_tmp_i32_a);
+        self.emit_slot_i32_set_local(idx_slot, self.l_tmp_i32_a);
+        self.emit_gen_goto(cond_bb);
+
+        self.switch_gen_block(break_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        Ok(())
+    }
+
+    fn compile_gen_for_of(
+        &mut self,
+        left: &ForEachLeft,
+        right: &Expr,
+        body: &Stmt,
+    ) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let continue_id = self.fresh_jump_id();
+
+        let rhs_slot = self.alloc_slot();
+        let iter_slot = self.alloc_slot();
+        let next_slot = self.alloc_slot();
+        let item_slot = self.alloc_slot();
+        let open_slot = self.alloc_slot();
+        self.compile_expr(right, rhs_slot)?;
+
+        let f_open = self.mc.import_fn("js_rt_iter_open", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.body.call(f_open);
+        self.emit_check_throw();
+        self.emit_slot_i32_set_const(open_slot, 1);
+
+        let saved_env_slot = self.alloc_slot();
+        self.emit_gen_save_env(saved_env_slot);
+
+        let step_bb = self.new_gen_block();
+        let cont_bb = self.new_gen_block();
+        let unwind_bb = self.new_gen_block();
+        let after_bb = self.new_gen_block();
+
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(step_bb);
+        self.gen_targets.push(GenCtrlTarget::Unwind {
+            unwind_pc: unwind_bb,
+        });
+
+        let f_step = self.mc.import_fn("js_rt_iter_step", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.emit_abs_slot(item_slot);
+        self.body.call(f_step);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(open_slot, 0);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        self.emit_gen_goto(unwind_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.emit_gen_goto(unwind_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        let has_lex = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _));
+        if let ForEachLeft::Var(kind @ (VarKind::Let | VarKind::Const), pat) = left {
+            let mut names = Vec::new();
+            collect_pattern_names(pat, &mut names);
+            let mut env_vars = Vec::new();
+            for n in &names {
+                if self.captured_names.contains(n) {
+                    env_vars.push((n.clone(), *kind == VarKind::Const));
+                }
+            }
+            self.push_scope(env_vars);
+            for n in names {
+                if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                    let slot = self.alloc_slot();
+                    self.emit_store_empty(slot);
+                    self.declare_in_current_scope(
+                        n,
+                        VarStorage::Local {
+                            slot,
+                            is_const: *kind == VarKind::Const,
+                            tdz: true,
+                        },
+                    );
+                }
+            }
+            self.compile_pattern_bind(pat, item_slot, true)?;
+        } else if let ForEachLeft::Var(VarKind::Var, pat) = left {
+            self.compile_pattern_bind(pat, item_slot, false)?;
+        } else if let ForEachLeft::Target(target) = left {
+            self.compile_assign_target_store(target, item_slot)?;
+        }
+
+        self.gen_targets.push(GenCtrlTarget::Loop {
+            label,
+            break_pc: unwind_bb,
+            continue_pc: cont_bb,
+            break_id,
+            continue_id,
+        });
+        self.compile_stmt(body)?;
+        self.gen_targets.pop();
+        if has_lex {
+            self.pop_scope();
+        }
+        self.emit_gen_goto(cont_bb);
+
+        self.switch_gen_block(cont_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        self.emit_gen_goto(step_bb);
+
+        self.gen_targets.pop(); // pop Unwind
+
+        self.switch_gen_block(unwind_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        self.emit_gen_iter_close_if_open(iter_slot, open_slot);
+        self.emit_gen_propagate_abrupt();
+        self.emit_gen_goto(after_bb);
+
+        self.switch_gen_block(after_bb);
+        Ok(())
+    }
+
+    fn emit_gen_iter_close_if_open(&mut self, iter_slot: u32, open_slot: u32) {
+        let f_close = self.mc.import_fn("js_rt_iter_close", 3, true);
+        self.emit_slot_i32_get(open_slot);
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        self.emit_slot_i32_get(self.gen_abrupt_slot);
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.i32_eq();
+        self.body.local_set(self.l_tmp_i32_a);
+
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.call(f_close);
+        self.body.local_set(self.l_tmp_i32_b);
+
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(self.l_tmp_i32_b);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    fn compile_gen_switch(&mut self, disc: &Expr, cases: &[SwitchCase]) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let disc_slot = self.alloc_slot();
+        self.compile_expr(disc, disc_slot)?;
+
+        let mut lex_decls = Vec::new();
+        for c in cases {
+            lex_decls.extend(collect_block_lex_names(&c.body));
+        }
+        let mut env_vars: Vec<(String, bool)> = Vec::new();
+        for (n, is_const, is_fn) in &lex_decls {
+            if !*is_fn && self.captured_names.contains(n) {
+                env_vars.push((n.clone(), *is_const));
+            }
+        }
+        self.push_scope(env_vars);
+        let mut lex_seen = HashSet::new();
+        for (n, is_const, is_fn) in &lex_decls {
+            if *is_fn {
+                continue;
+            }
+            if !lex_seen.insert(n.clone()) {
+                return Err(format!(
+                    "SyntaxError: Identifier '{n}' has already been declared"
+                ));
+            }
+            if !self.scopes.last().unwrap().vars.contains_key(n) {
+                let slot = self.alloc_slot();
+                self.emit_store_empty(slot);
+                self.declare_in_current_scope(
+                    n.clone(),
+                    VarStorage::Local {
+                        slot,
+                        is_const: *is_const,
+                        tdz: true,
+                    },
+                );
+            }
+        }
+
+        let saved_env_slot = self.alloc_slot();
+        self.emit_gen_save_env(saved_env_slot);
+        let break_bb = self.new_gen_block();
+
+        let case_bbs: Vec<u32> = (0..cases.len()).map(|_| self.new_gen_block()).collect();
+        let default_idx = cases.iter().position(|c| c.test.is_none());
+
+        // Evaluate case tests sequentially in source order, jumping to matching case body.
+        let test_slot = self.alloc_slot();
+        let f_eq = self.mc.import_fn("js_rt_strict_eq", 3, true);
+        for (i, c) in cases.iter().enumerate() {
+            if let Some(t) = &c.test {
+                self.compile_expr(t, test_slot)?;
+                let next_test_bb = self.new_gen_block();
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(disc_slot);
+                self.emit_abs_slot(test_slot);
+                self.body.call(f_eq);
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_gen_goto(case_bbs[i]);
+                self.body.else_op();
+                self.emit_gen_goto(next_test_bb);
+                self.body.end();
+                self.wasm_depth -= 1;
+                self.switch_gen_block(next_test_bb);
+            }
+        }
+        if let Some(def_i) = default_idx {
+            self.emit_gen_goto(case_bbs[def_i]);
+        } else {
+            self.emit_gen_goto(break_bb);
+        }
+
+        self.gen_targets.push(GenCtrlTarget::Switch {
+            label,
+            break_pc: break_bb,
+            break_id,
+        });
+        for (i, c) in cases.iter().enumerate() {
+            self.switch_gen_block(case_bbs[i]);
+            for s in &c.body {
+                self.compile_stmt(s)?;
+            }
+            let next_bb = if i + 1 < case_bbs.len() {
+                case_bbs[i + 1]
+            } else {
+                break_bb
+            };
+            self.emit_gen_goto(next_bb);
+        }
+        self.gen_targets.pop();
+
+        self.switch_gen_block(break_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        self.pop_scope();
+        Ok(())
+    }
+
+    fn compile_gen_try(
+        &mut self,
+        try_body: &[Stmt],
+        catch: Option<(Option<&Pattern>, &[Stmt])>,
+        finally: Option<&[Stmt]>,
+    ) -> Result<(), String> {
+        let saved_env_slot = self.alloc_slot();
+        self.emit_gen_save_env(saved_env_slot);
+
+        let catch_bb = self.new_gen_block();
+        let finally_bb = self.new_gen_block();
+        let after_bb = self.new_gen_block();
+
+        let try_unwind = if catch.is_some() {
+            catch_bb
+        } else {
+            finally_bb
+        };
+
+        // 1. Try body
+        self.gen_targets.push(GenCtrlTarget::Unwind {
+            unwind_pc: try_unwind,
+        });
+        self.compile_block_stmts(try_body)?;
+        self.gen_targets.pop();
+        self.emit_gen_goto(try_unwind);
+
+        // 2. Catch block
+        if let Some((pat, cbody)) = catch {
+            self.switch_gen_block(catch_bb);
+            self.emit_gen_restore_env(saved_env_slot);
+
+            let catch_run_bb = self.new_gen_block();
+            self.emit_slot_i32_get(self.gen_abrupt_slot);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_gen_goto(catch_run_bb);
+            self.body.else_op();
+            self.emit_gen_goto(finally_bb);
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.switch_gen_block(catch_run_bb);
+            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_NORMAL);
+
+            let exc_slot = self.alloc_slot();
+            let f_take = self.mc.import_fn("js_rt_take_exception", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(exc_slot);
+            self.body.call(f_take);
+
+            self.gen_targets.push(GenCtrlTarget::Unwind {
+                unwind_pc: finally_bb,
+            });
+            if let Some(p) = pat {
+                let mut names = Vec::new();
+                collect_pattern_names(p, &mut names);
+                let mut env_vars = Vec::new();
+                for n in &names {
+                    if self.captured_names.contains(n) {
+                        env_vars.push((n.clone(), false));
+                    }
+                }
+                self.push_scope(env_vars);
+                for n in names {
+                    if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                        let slot = self.alloc_slot();
+                        self.emit_store_undefined(slot);
+                        self.declare_in_current_scope(
+                            n,
+                            VarStorage::Local {
+                                slot,
+                                is_const: false,
+                                tdz: false,
+                            },
+                        );
+                    }
+                }
+                self.compile_pattern_bind(p, exc_slot, true)?;
+                self.compile_block_stmts(cbody)?;
+                self.pop_scope();
+            } else {
+                self.compile_block_stmts(cbody)?;
+            }
+            self.gen_targets.pop();
+            self.emit_gen_goto(finally_bb);
+        }
+
+        // 3. Finally block
+        self.switch_gen_block(finally_bb);
+        self.emit_gen_restore_env(saved_env_slot);
+        if let Some(fbody) = finally {
+            let saved_abrupt_slot = self.alloc_slot();
+            let saved_exc_slot = self.alloc_slot();
+            let saved_ret_slot = self.alloc_slot();
+
+            self.emit_slot_i32_get(self.gen_abrupt_slot);
+            self.body.local_set(self.l_tmp_i32_a);
+            self.emit_slot_i32_set_local(saved_abrupt_slot, self.l_tmp_i32_a);
+            self.emit_copy_rel_to_rel(self.ret_tmp_slot, saved_ret_slot);
+
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            let f_take = self.mc.import_fn("js_rt_take_exception", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(saved_exc_slot);
+            self.body.call(f_take);
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_NORMAL);
+
+            let fin_end_bb = self.new_gen_block();
+            self.gen_targets.push(GenCtrlTarget::Unwind {
+                unwind_pc: fin_end_bb,
+            });
+            self.compile_block_stmts(fbody)?;
+            self.gen_targets.pop();
+            self.emit_gen_goto(fin_end_bb);
+
+            self.switch_gen_block(fin_end_bb);
+            self.emit_gen_restore_env(saved_env_slot);
+
+            // If finally completed normally, restore previous abrupt completion + ret/exception.
+            self.emit_slot_i32_get(self.gen_abrupt_slot);
+            self.body.i32_eqz();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_slot_i32_get(saved_abrupt_slot);
+            self.body.local_set(self.l_tmp_i32_a);
+            self.emit_slot_i32_set_local(self.gen_abrupt_slot, self.l_tmp_i32_a);
+            self.emit_copy_rel_to_rel(saved_ret_slot, self.ret_tmp_slot);
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            let f_restore = self.mc.import_fn("js_rt_restore_exception", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(saved_exc_slot);
+            self.body.call(f_restore);
+            self.body.end();
+            self.wasm_depth -= 1;
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+
+        self.emit_gen_propagate_abrupt();
+        self.emit_gen_goto(after_bb);
+
+        self.switch_gen_block(after_bb);
+        Ok(())
+    }
+
+    fn compile_gen_break_continue(
+        &mut self,
+        label: Option<&str>,
+        is_break: bool,
+    ) -> Result<(), String> {
+        let mut first_unwind: Option<u32> = None;
+        for t in self.gen_targets.iter().rev() {
+            match t {
+                GenCtrlTarget::Unwind { unwind_pc } => {
+                    if first_unwind.is_none() {
+                        first_unwind = Some(*unwind_pc);
+                    }
+                }
+                GenCtrlTarget::Loop {
+                    label: t_label,
+                    break_pc,
+                    continue_pc,
+                    break_id,
+                    continue_id,
+                } => {
+                    let matches = match label {
+                        Some(l) => t_label.as_deref() == Some(l),
+                        None => true,
+                    };
+                    if matches {
+                        let (pc, jid) = if is_break {
+                            (*break_pc, *break_id)
+                        } else {
+                            (*continue_pc, *continue_id)
+                        };
+                        if let Some(u_pc) = first_unwind {
+                            self.emit_slot_i32_set_const(self.gen_abrupt_slot, jid);
+                            self.emit_gen_goto(u_pc);
+                        } else {
+                            self.emit_gen_goto(pc);
+                        }
+                        return Ok(());
+                    }
+                }
+                GenCtrlTarget::Switch {
+                    label: t_label,
+                    break_pc,
+                    break_id,
+                } if is_break => {
+                    let matches = match label {
+                        Some(l) => t_label.as_deref() == Some(l),
+                        None => true,
+                    };
+                    if matches {
+                        if let Some(u_pc) = first_unwind {
+                            self.emit_slot_i32_set_const(self.gen_abrupt_slot, *break_id);
+                            self.emit_gen_goto(u_pc);
+                        } else {
+                            self.emit_gen_goto(*break_pc);
+                        }
+                        return Ok(());
+                    }
+                }
+                GenCtrlTarget::LabeledBlock {
+                    label: t_label,
+                    break_pc,
+                    break_id,
+                } if is_break && label == Some(t_label.as_str()) => {
+                    if let Some(u_pc) = first_unwind {
+                        self.emit_slot_i32_set_const(self.gen_abrupt_slot, *break_id);
+                        self.emit_gen_goto(u_pc);
+                    } else {
+                        self.emit_gen_goto(*break_pc);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        Err("SyntaxError: illegal break/continue target".to_owned())
+    }
+
+    fn emit_gen_propagate_abrupt(&mut self) {
+        self.emit_slot_i32_get(self.gen_abrupt_slot);
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        let mut outer_unwind = self.gen_exit_pc;
+        let mut direct_jumps: Vec<(i32, u32)> = Vec::new();
+        for t in self.gen_targets.iter().rev() {
+            match *t {
+                GenCtrlTarget::Unwind { unwind_pc } => {
+                    outer_unwind = unwind_pc;
+                    break;
+                }
+                GenCtrlTarget::FuncExit { exit_pc } => {
+                    outer_unwind = exit_pc;
+                    break;
+                }
+                GenCtrlTarget::Loop {
+                    break_pc,
+                    continue_pc,
+                    break_id,
+                    continue_id,
+                    ..
+                } => {
+                    direct_jumps.push((break_id, break_pc));
+                    direct_jumps.push((continue_id, continue_pc));
+                }
+                GenCtrlTarget::Switch {
+                    break_pc, break_id, ..
+                }
+                | GenCtrlTarget::LabeledBlock {
+                    break_pc, break_id, ..
+                } => {
+                    direct_jumps.push((break_id, break_pc));
+                }
+            }
+        }
+        for (jid, jpc) in direct_jumps {
+            self.emit_slot_i32_get(self.gen_abrupt_slot);
+            self.body.i32_const(jid);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_NORMAL);
+            self.emit_gen_goto(jpc);
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+        self.emit_gen_goto(outer_unwind);
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    // -----------------------------------------------------------------------
     // Destructuring Pattern Binding
     // -----------------------------------------------------------------------
 
@@ -3246,15 +4571,37 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Pattern::Default { pat, default } => {
                 let effective = self.alloc_slot();
                 self.emit_copy_rel_to_rel(val_slot, effective);
-                self.body.local_get(self.l_faddr);
-                self.body.i32_load(2, effective * 16);
-                self.body.i32_const(TAG_UNDEFINED as i32);
-                self.body.i32_eq();
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.compile_expr(default, effective)?;
-                self.body.end();
-                self.wasm_depth -= 1;
+                if self.is_generator {
+                    let eval_bb = self.new_gen_block();
+                    let join_bb = self.new_gen_block();
+                    self.body.local_get(self.l_faddr);
+                    self.body.i32_load(2, effective * 16);
+                    self.body.i32_const(TAG_UNDEFINED as i32);
+                    self.body.i32_eq();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.emit_gen_goto(eval_bb);
+                    self.body.else_op();
+                    self.emit_gen_goto(join_bb);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+
+                    self.switch_gen_block(eval_bb);
+                    self.compile_expr(default, effective)?;
+                    self.emit_gen_goto(join_bb);
+
+                    self.switch_gen_block(join_bb);
+                } else {
+                    self.body.local_get(self.l_faddr);
+                    self.body.i32_load(2, effective * 16);
+                    self.body.i32_const(TAG_UNDEFINED as i32);
+                    self.body.i32_eq();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.compile_expr(default, effective)?;
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                }
                 self.compile_pattern_bind(pat, effective, is_init)
             }
             Pattern::Array { elems, rest } => {
@@ -3269,6 +4616,82 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_abs_slot(next_slot);
                 self.body.call(f_open);
                 self.emit_check_throw();
+
+                if self.is_generator {
+                    let open_slot = self.alloc_slot();
+                    self.emit_slot_i32_set_const(open_slot, 1);
+                    let unwind_bb = self.new_gen_block();
+                    let after_bb = self.new_gen_block();
+                    self.gen_targets.push(GenCtrlTarget::Unwind {
+                        unwind_pc: unwind_bb,
+                    });
+
+                    let f_step = self.mc.import_fn("js_rt_iter_step", 4, true);
+                    for opt_pat in elems {
+                        self.emit_store_undefined(elem_slot);
+                        self.emit_slot_i32_get(open_slot);
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(iter_slot);
+                        self.emit_abs_slot(next_slot);
+                        self.emit_abs_slot(elem_slot);
+                        self.body.call(f_step);
+                        self.body.local_set(self.l_tmp_i32_a);
+                        self.body.local_get(self.l_tmp_i32_a);
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.emit_slot_i32_set_const(open_slot, 0);
+                        self.body.local_get(self.l_tmp_i32_a);
+                        self.body.i32_const(2);
+                        self.body.i32_eq();
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+                        self.emit_gen_goto(unwind_bb);
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                        self.emit_store_undefined(elem_slot);
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                        self.body.end();
+                        self.wasm_depth -= 1;
+
+                        if let Some(sub) = opt_pat {
+                            self.compile_pattern_bind(sub, elem_slot, is_init)?;
+                        }
+                    }
+                    if let Some(rest_pat) = rest {
+                        let f_new_arr = self.mc.import_fn("js_rt_new_array", 2, false);
+                        let f_drain = self.mc.import_fn("js_rt_iter_drain", 4, true);
+                        self.emit_slot_i32_get(open_slot);
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.emit_slot_i32_set_const(open_slot, 0);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(iter_slot);
+                        self.emit_abs_slot(next_slot);
+                        self.emit_abs_slot(elem_slot);
+                        self.body.call(f_drain);
+                        self.emit_check_throw();
+                        self.body.else_op();
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(elem_slot);
+                        self.body.call(f_new_arr);
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                        self.compile_pattern_bind(rest_pat, elem_slot, is_init)?;
+                    }
+
+                    self.gen_targets.pop();
+                    self.emit_gen_goto(unwind_bb);
+                    self.switch_gen_block(unwind_bb);
+                    self.emit_gen_iter_close_if_open(iter_slot, open_slot);
+                    self.emit_gen_propagate_abrupt();
+                    self.emit_gen_goto(after_bb);
+                    self.switch_gen_block(after_bb);
+                    return Ok(());
+                }
 
                 let l_iter_open = self.add_i32_local();
                 let l_step_status = self.add_i32_local();
@@ -3443,6 +4866,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::This => {
                 if self.is_arrow && self.resolve_var("$this").is_some() {
                     self.emit_var_get("$this", dst)
+                } else if self.is_generator {
+                    self.emit_copy_rel_to_rel(self.gen_this_slot, dst);
+                    Ok(())
                 } else {
                     self.emit_copy_abs_param_to_rel(P_THIS, dst);
                     Ok(())
@@ -3627,6 +5053,44 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Logical(op, lhs, rhs) => {
                 self.compile_expr(lhs, dst)?;
+                if self.is_generator {
+                    let rhs_bb = self.new_gen_block();
+                    let join_bb = self.new_gen_block();
+                    match op {
+                        LogicOp::And => {
+                            self.emit_to_bool_i32(dst);
+                        }
+                        LogicOp::Or => {
+                            self.emit_to_bool_i32(dst);
+                            self.body.i32_eqz();
+                        }
+                        LogicOp::Nullish => {
+                            self.body.local_get(self.l_faddr);
+                            self.body.i32_load(2, dst * 16);
+                            self.body.local_tee(self.l_tmp_i32_a);
+                            self.body.i32_const(TAG_UNDEFINED as i32);
+                            self.body.i32_eq();
+                            self.body.local_get(self.l_tmp_i32_a);
+                            self.body.i32_const(TAG_NULL as i32);
+                            self.body.i32_eq();
+                            self.body.i32_or();
+                        }
+                    }
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.emit_gen_goto(rhs_bb);
+                    self.body.else_op();
+                    self.emit_gen_goto(join_bb);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+
+                    self.switch_gen_block(rhs_bb);
+                    self.compile_expr(rhs, dst)?;
+                    self.emit_gen_goto(join_bb);
+
+                    self.switch_gen_block(join_bb);
+                    return Ok(());
+                }
                 match op {
                     LogicOp::And => {
                         self.emit_to_bool_i32(dst);
@@ -3669,6 +5133,30 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::Conditional { test, cons, alt } => {
                 let c = self.alloc_slot();
                 self.compile_expr(test, c)?;
+                if self.is_generator {
+                    let then_bb = self.new_gen_block();
+                    let else_bb = self.new_gen_block();
+                    let join_bb = self.new_gen_block();
+                    self.emit_to_bool_i32(c);
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.emit_gen_goto(then_bb);
+                    self.body.else_op();
+                    self.emit_gen_goto(else_bb);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+
+                    self.switch_gen_block(then_bb);
+                    self.compile_expr(cons, dst)?;
+                    self.emit_gen_goto(join_bb);
+
+                    self.switch_gen_block(else_bb);
+                    self.compile_expr(alt, dst)?;
+                    self.emit_gen_goto(join_bb);
+
+                    self.switch_gen_block(join_bb);
+                    return Ok(());
+                }
                 self.emit_to_bool_i32(c);
                 self.body.if_void();
                 self.wasm_depth += 1;
@@ -3693,6 +5181,34 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let obj_slot = self.alloc_slot();
                 self.compile_expr(obj, obj_slot)?;
                 if *optional {
+                    if self.is_generator {
+                        let non_null_bb = self.new_gen_block();
+                        let join_bb = self.new_gen_block();
+                        self.body.local_get(self.l_faddr);
+                        self.body.i32_load(2, obj_slot * 16);
+                        self.body.local_tee(self.l_tmp_i32_a);
+                        self.body.i32_const(TAG_UNDEFINED as i32);
+                        self.body.i32_eq();
+                        self.body.local_get(self.l_tmp_i32_a);
+                        self.body.i32_const(TAG_NULL as i32);
+                        self.body.i32_eq();
+                        self.body.i32_or();
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.emit_store_undefined(dst);
+                        self.emit_gen_goto(join_bb);
+                        self.body.else_op();
+                        self.emit_gen_goto(non_null_bb);
+                        self.body.end();
+                        self.wasm_depth -= 1;
+
+                        self.switch_gen_block(non_null_bb);
+                        self.emit_member_get(obj_slot, prop, dst)?;
+                        self.emit_gen_goto(join_bb);
+
+                        self.switch_gen_block(join_bb);
+                        return Ok(());
+                    }
                     self.body.local_get(self.l_faddr);
                     self.body.i32_load(2, obj_slot * 16);
                     self.body.local_tee(self.l_tmp_i32_a);
@@ -3724,7 +5240,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let sup_slot = self.alloc_slot();
                 self.emit_var_get("$super", sup_slot)?;
                 let this_slot = self.alloc_slot();
-                self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                if self.is_generator {
+                    self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
+                } else {
+                    self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                }
                 self.emit_invoke_with_args(sup_slot, this_slot, args, dst, false)?;
                 Ok(())
             }
@@ -3741,14 +5261,163 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_get_super_prop", 5, true);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(sup_slot);
-                self.body.local_get(P_THIS);
+                if self.is_generator {
+                    self.emit_abs_slot(self.gen_this_slot);
+                } else {
+                    self.body.local_get(P_THIS);
+                }
                 self.emit_abs_slot(key_slot);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
                 self.emit_check_throw();
                 Ok(())
             }
+            Expr::Yield { arg, delegate } => self.compile_yield(arg.as_deref(), *delegate, dst),
         }
+    }
+
+    fn compile_yield(
+        &mut self,
+        arg: Option<&Expr>,
+        delegate: bool,
+        dst: u32,
+    ) -> Result<(), String> {
+        if !self.is_generator {
+            return Err(
+                "SyntaxError: yield expression is only valid inside a generator".to_owned(),
+            );
+        }
+        if !delegate {
+            let val_slot = self.alloc_slot();
+            if let Some(e) = arg {
+                self.compile_expr(e, val_slot)?;
+            } else {
+                self.emit_store_undefined(val_slot);
+            }
+            let resume_bb = self.new_gen_block();
+            self.emit_gen_suspend(val_slot, resume_bb);
+
+            self.switch_gen_block(resume_bb);
+            let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+            self.body.local_get(P_RT);
+            self.body.local_get(P_THIS);
+            self.emit_abs_slot(dst);
+            self.body.call(f_info);
+            self.body.local_set(self.l_tmp_i32_a);
+
+            // kind == 1 => Return(v)
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_const(1);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_copy_rel_to_rel(dst, self.ret_tmp_slot);
+            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+            let unwind_pc = self.nearest_gen_unwind_pc();
+            self.emit_gen_goto(unwind_pc);
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            // kind == 2 => Throw(e) (`pending_exception` already set by `js_rt_gen_resume_info`)
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_const(2);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+            let unwind_pc = self.nearest_gen_unwind_pc();
+            self.emit_gen_goto(unwind_pc);
+            self.body.end();
+            self.wasm_depth -= 1;
+            return Ok(());
+        }
+
+        // `yield* expr` (ECMA-262 14.4.14)
+        let expr = arg.ok_or_else(|| "SyntaxError: yield* requires an expression".to_owned())?;
+        let rhs_slot = self.alloc_slot();
+        let iter_slot = self.alloc_slot();
+        let next_slot = self.alloc_slot();
+        let send_slot = self.alloc_slot();
+        let kind_slot = self.alloc_slot();
+        let out_slot = self.alloc_slot();
+        self.compile_expr(expr, rhs_slot)?;
+
+        let f_open = self.mc.import_fn("js_rt_iter_open", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.body.call(f_open);
+        self.emit_check_throw();
+
+        self.emit_store_undefined(send_slot);
+        self.emit_slot_i32_set_const(kind_slot, 0);
+
+        let step_bb = self.new_gen_block();
+        let resume_bb = self.new_gen_block();
+        let after_bb = self.new_gen_block();
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(step_bb);
+        let f_dstep = self.mc.import_fn("js_rt_gen_delegate_step", 5, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_slot_i32_get(kind_slot);
+        self.emit_abs_slot(send_slot);
+        self.emit_abs_slot(out_slot);
+        self.body.call(f_dstep);
+        self.body.local_set(self.l_tmp_i32_a);
+
+        // 0 => delegate yielded -> suspend outer generator
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_gen_suspend(out_slot, resume_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 1 => delegate completed normally -> `yield*` expression result is `out_slot`
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(1);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_copy_rel_to_rel(out_slot, dst);
+        self.emit_gen_goto(after_bb);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 2 => threw -> unwind outer generator
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // 3 => delegate completed via `.return()` -> outer generator returns `out_slot`
+        self.emit_copy_rel_to_rel(out_slot, self.ret_tmp_slot);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_RETURN);
+        let unwind_pc = self.nearest_gen_unwind_pc();
+        self.emit_gen_goto(unwind_pc);
+
+        self.switch_gen_block(resume_bb);
+        let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
+        self.body.local_get(P_RT);
+        self.body.local_get(P_THIS);
+        self.emit_abs_slot(send_slot);
+        self.body.call(f_info);
+        self.body.local_set(self.l_tmp_i32_a);
+        self.emit_slot_i32_set_local(kind_slot, self.l_tmp_i32_a);
+        self.emit_gen_goto(step_bb);
+
+        self.switch_gen_block(after_bb);
+        Ok(())
     }
 
     fn compile_class(&mut self, class: &ClassNode, dst: u32) -> Result<(), String> {
@@ -3788,6 +5457,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 is_arrow: false,
                 is_strict: true,
                 is_method: false,
+                is_generator: false,
             };
             &default_ctor
         };

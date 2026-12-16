@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use crate::builtins;
 use crate::gc::{
-    Heap, JsEnv, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs, PropertySlot,
-    ShadowStack, ShapeTable,
+    GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
+    ObjectKind, PropertyAttrs, PropertySlot, ShadowStack, ShapeTable,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
@@ -35,6 +35,7 @@ pub struct CompiledFuncMeta {
     pub is_arrow: bool,
     pub is_constructor: bool,
     pub is_strict: bool,
+    pub is_generator: bool,
     pub name: String,
 }
 
@@ -90,11 +91,13 @@ pub struct Intrinsics {
     pub string_iterator_proto: GcRef,
     pub map_iterator_proto: GcRef,
     pub set_iterator_proto: GcRef,
+    pub generator_function_proto: GcRef,
+    pub generator_proto: GcRef,
     pub array_proto_values: GcRef,
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 22] {
+    fn all_roots(&self) -> [GcRef; 24] {
         [
             self.object_proto,
             self.function_proto,
@@ -117,6 +120,8 @@ impl Intrinsics {
             self.string_iterator_proto,
             self.map_iterator_proto,
             self.set_iterator_proto,
+            self.generator_function_proto,
+            self.generator_proto,
             self.array_proto_values,
         ]
     }
@@ -191,6 +196,9 @@ impl Runtime {
         let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let map_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let set_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let generator_function_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(function_proto)));
+        let generator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -215,6 +223,8 @@ impl Runtime {
             string_iterator_proto,
             map_iterator_proto,
             set_iterator_proto,
+            generator_function_proto,
+            generator_proto,
             // Replaced with the real `Array.prototype.values` function during `install_realm_builtins`.
             array_proto_values: object_proto,
         };
@@ -414,6 +424,7 @@ impl Runtime {
         is_arrow: bool,
         is_constructor: bool,
         is_strict: bool,
+        is_generator: bool,
         name: &str,
     ) -> GcRef {
         if let Some(e) = env {
@@ -422,16 +433,22 @@ impl Runtime {
             self.maybe_gc();
         }
         let name_sym = self.interner.intern(name);
+        let fn_proto = if is_generator {
+            self.intrinsics.generator_function_proto
+        } else {
+            self.intrinsics.function_proto
+        };
         let fn_ref = self.heap.alloc_object(JsObject::new_function(
-            Some(self.intrinsics.function_proto),
+            Some(fn_proto),
             JsFunction::Compiled {
                 script_id,
                 table_slot,
                 arity,
                 env,
                 is_arrow,
-                is_constructor,
+                is_constructor: is_constructor && !is_generator,
                 is_strict,
+                is_generator,
                 name: name_sym,
             },
         ));
@@ -448,7 +465,17 @@ impl Runtime {
             name_val,
             PropertyAttrs::new(false, false, true),
         );
-        if is_constructor {
+        if is_generator {
+            let gen_proto_obj = self.heap.alloc_object(JsObject::new_ordinary(Some(
+                self.intrinsics.generator_proto,
+            )));
+            self.define_own_data_property(
+                fn_ref,
+                SYM_PROTOTYPE,
+                JsValue::from_object(gen_proto_obj),
+                PropertyAttrs::new(true, false, false),
+            );
+        } else if is_constructor {
             let proto_obj = self
                 .heap
                 .alloc_object(JsObject::new_ordinary(Some(self.intrinsics.object_proto)));
@@ -2260,6 +2287,7 @@ impl Runtime {
                 table_slot,
                 env,
                 is_strict,
+                is_generator,
                 ..
             } => {
                 let effective_this = if !is_strict && this_arg.is_nullish() {
@@ -2267,7 +2295,53 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                self.invoke_compiled(script_id, table_slot, effective_this, args, env)
+                if is_generator {
+                    let saved_sp = self.shadow.sp();
+                    let mut root_ok = self.shadow.push(effective_this).is_some()
+                        && self.shadow.push(callee).is_some();
+                    if let Some(e) = env {
+                        root_ok = root_ok && self.shadow.push(JsValue::from_env(e)).is_some();
+                    }
+                    for &a in args {
+                        root_ok = root_ok && self.shadow.push(a).is_some();
+                    }
+                    if !root_ok {
+                        self.shadow.pop_to(saved_sp);
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let proto_val = match self.get_property_sym(callee, SYM_PROTOTYPE) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            self.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    let gen_proto = proto_val
+                        .as_object_ref()
+                        .unwrap_or(self.intrinsics.generator_proto);
+                    let mut obj = JsObject::new_ordinary(Some(gen_proto));
+                    obj.kind = ObjectKind::Generator(GeneratorData {
+                        script_id,
+                        table_slot,
+                        status: GenStatus::SuspendedStart,
+                        pc: 0,
+                        saved_env: env,
+                        saved_slots: Vec::new(),
+                        this_val: effective_this,
+                        args: args.to_vec(),
+                        outer_env: env,
+                        resume_kind: GenResumeKind::Next,
+                        resume_val: JsValue::UNDEFINED,
+                        yield_val: JsValue::UNDEFINED,
+                        did_yield: false,
+                    });
+                    let gen_ref = self.heap.alloc_object(obj);
+                    self.shadow.pop_to(saved_sp);
+                    Ok(JsValue::from_object(gen_ref))
+                } else {
+                    self.invoke_compiled(script_id, table_slot, effective_this, args, env)
+                }
             }
         };
         self.call_depth -= 1;
@@ -2433,6 +2507,116 @@ impl Runtime {
             Err(JsThrow)
         }
     }
+
+    /// Resumes an ES6 Generator instance via `.next(v)`, `.return(v)`, or `.throw(e)`.
+    pub fn resume_generator(
+        &mut self,
+        gen_val: JsValue,
+        kind: GenResumeKind,
+        arg_val: JsValue,
+    ) -> JsResult<JsValue> {
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            self.throw_type_error("Generator.prototype method requires a Generator");
+            return Err(JsThrow);
+        };
+        let (status, script_id, table_slot, outer_env, init_args) =
+            match &self.heap.get_object(gen_ref).kind {
+                ObjectKind::Generator(g) => (
+                    g.status,
+                    g.script_id,
+                    g.table_slot,
+                    g.outer_env,
+                    if g.status == GenStatus::SuspendedStart {
+                        g.args.clone()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+                _ => {
+                    self.throw_type_error("Generator.prototype method requires a Generator");
+                    return Err(JsThrow);
+                }
+            };
+
+        match status {
+            GenStatus::Executing => {
+                self.throw_type_error("Generator is already running");
+                return Err(JsThrow);
+            }
+            GenStatus::Completed => {
+                return match kind {
+                    GenResumeKind::Next => self.alloc_iter_result(JsValue::UNDEFINED, true),
+                    GenResumeKind::Return => self.alloc_iter_result(arg_val, true),
+                    GenResumeKind::Throw => {
+                        self.pending_exception = arg_val;
+                        Err(JsThrow)
+                    }
+                };
+            }
+            GenStatus::SuspendedStart => {
+                if kind == GenResumeKind::Return {
+                    if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+                        g.status = GenStatus::Completed;
+                        g.saved_slots.clear();
+                        g.args.clear();
+                        g.saved_env = None;
+                    }
+                    return self.alloc_iter_result(arg_val, true);
+                }
+                if kind == GenResumeKind::Throw {
+                    if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+                        g.status = GenStatus::Completed;
+                        g.saved_slots.clear();
+                        g.args.clear();
+                        g.saved_env = None;
+                    }
+                    self.pending_exception = arg_val;
+                    return Err(JsThrow);
+                }
+            }
+            GenStatus::SuspendedYield => {}
+        }
+
+        if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+            g.status = GenStatus::Executing;
+            g.resume_kind = kind;
+            g.resume_val = arg_val;
+            g.did_yield = false;
+            g.yield_val = JsValue::UNDEFINED;
+        }
+
+        let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &init_args, outer_env);
+        match call_res {
+            Err(JsThrow) => {
+                if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+                    g.status = GenStatus::Completed;
+                    g.saved_slots.clear();
+                    g.args.clear();
+                    g.saved_env = None;
+                }
+                Err(JsThrow)
+            }
+            Ok(_) => {
+                let (did_yield, out_val) = match &mut self.heap.get_object_mut(gen_ref).kind {
+                    ObjectKind::Generator(g) => {
+                        let dy = g.did_yield;
+                        let val = g.yield_val;
+                        g.args.clear();
+                        if dy {
+                            g.status = GenStatus::SuspendedYield;
+                        } else {
+                            g.status = GenStatus::Completed;
+                            g.saved_slots.clear();
+                            g.saved_env = None;
+                        }
+                        (dy, val)
+                    }
+                    _ => unreachable!(),
+                };
+                self.alloc_iter_result(out_val, !did_yield)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2472,7 +2656,8 @@ mod tests {
         rt.set_property_sym(b, sym_next, a, true).unwrap();
 
         let env_ref = rt.alloc_env(None, 2);
-        let fn_ref = rt.alloc_compiled_fn(0, 99, 1, Some(env_ref), false, true, true, "cyclic");
+        let fn_ref =
+            rt.alloc_compiled_fn(0, 99, 1, Some(env_ref), false, true, true, false, "cyclic");
         rt.heap.get_env_mut(env_ref).slots[0] = JsValue::from_object(fn_ref);
 
         // Build a rooted object chain on the shadow stack that MUST survive GC.

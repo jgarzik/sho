@@ -72,6 +72,7 @@ pub struct FuncNode {
     pub is_arrow: bool,
     pub is_strict: bool,
     pub is_method: bool,
+    pub is_generator: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,4 +314,8 @@ pub enum Expr {
     },
     SuperCall(Vec<CallArg>),
     SuperMember(MemberProp),
+    Yield {
+        arg: Option<Box<Expr>>,
+        delegate: bool,
+    },
 }

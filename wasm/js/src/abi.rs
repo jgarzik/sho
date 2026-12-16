@@ -2,9 +2,12 @@
 //! dynamically compiled JS-to-WASM modules, plus the `eval_ipc` guest entrypoint.
 
 use crate::compiler::eval_script_source;
-use crate::gc::{JsEnv, ObjectKind, PropertyAttrs, PropertySlot};
+use crate::gc::{GenResumeKind, JsEnv, ObjectKind, PropertyAttrs, PropertySlot};
 use crate::host::{host_ipc_recv, host_ipc_send};
-use crate::intern::{SYM_LENGTH, SYM_PROTOTYPE, SYM_WK_ITERATOR};
+use crate::intern::{
+    SYM_DONE, SYM_LENGTH, SYM_NEXT, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE,
+    SYM_WK_ITERATOR,
+};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
@@ -213,6 +216,7 @@ pub extern "C" fn js_rt_make_closure(
             meta.is_arrow,
             meta.is_constructor,
             meta.is_strict,
+            meta.is_generator,
             &meta.name,
         );
         rt.shadow.set(dst as usize, JsValue::from_object(fn_ref));
@@ -862,6 +866,255 @@ pub extern "C" fn js_rt_iter_close(rt_ptr: u32, iter_slot: u32, is_throw: u32) -
     with_rt(rt_ptr, |rt| {
         let iter = rt.shadow.get(iter_slot as usize);
         to_status(rt.iterator_close(iter, is_throw != 0))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Compiled ES6 Generator State-Machine Runtime Helpers
+// ---------------------------------------------------------------------------
+
+/// Enters or resumes a compiled ES6 Generator state machine.
+///
+/// Returns the next basic-block PC (`0` on initial start; `>= 1` on resume).
+/// When `pc > 0`, restores the generator's saved shadow-stack frame into
+/// `shadow[f_base .. f_base + num_slots]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_slots: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let gen_val = rt.shadow.get(gen_slot as usize);
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            return 0;
+        };
+        let (pc, saved) = match &rt.heap.get_object(gen_ref).kind {
+            ObjectKind::Generator(g) => (g.pc, g.saved_slots.clone()),
+            _ => return 0,
+        };
+        if pc > 0 {
+            let n = saved.len().min(num_slots as usize);
+            for (i, &v) in saved.iter().take(n).enumerate() {
+                rt.shadow.set(f_base as usize + i, v);
+            }
+        }
+        pc as i32
+    })
+}
+
+/// Returns the saved `JsEnv` `GcRef.0` (`u32::MAX` if `None`) for a resuming generator.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gen_saved_env(rt_ptr: u32, gen_slot: u32) -> u32 {
+    with_rt(rt_ptr, |rt| {
+        let gen_val = rt.shadow.get(gen_slot as usize);
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            return u32::MAX;
+        };
+        match &rt.heap.get_object(gen_ref).kind {
+            ObjectKind::Generator(g) => g.saved_env.map_or(u32::MAX, |r| r.0),
+            _ => u32::MAX,
+        }
+    })
+}
+
+/// Copies the original receiver `this` captured at generator call time into `dst_slot`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gen_get_this(rt_ptr: u32, gen_slot: u32, dst_slot: u32) {
+    with_rt(rt_ptr, |rt| {
+        let gen_val = rt.shadow.get(gen_slot as usize);
+        let this_v = gen_val
+            .as_object_ref()
+            .and_then(|r| match &rt.heap.get_object(r).kind {
+                ObjectKind::Generator(g) => Some(g.this_val),
+                _ => None,
+            })
+            .unwrap_or(JsValue::UNDEFINED);
+        rt.shadow.set(dst_slot as usize, this_v);
+    });
+}
+
+/// Suspends the generator at `yield`: snapshots the active shadow frame and
+/// `cur_env` into `GeneratorData` and records `resume_pc` and `yield_val`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gen_yield(
+    rt_ptr: u32,
+    gen_slot: u32,
+    f_base: u32,
+    num_slots: u32,
+    resume_pc: u32,
+    val_slot: u32,
+    cur_env: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        let gen_val = rt.shadow.get(gen_slot as usize);
+        let yield_val = rt.shadow.get(val_slot as usize);
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            return;
+        };
+        let mut snapshot = Vec::with_capacity(num_slots as usize);
+        for i in 0..num_slots as usize {
+            snapshot.push(rt.shadow.get(f_base as usize + i));
+        }
+        let saved_env = if cur_env == u32::MAX {
+            None
+        } else {
+            Some(GcRef(cur_env))
+        };
+        if let ObjectKind::Generator(g) = &mut rt.heap.get_object_mut(gen_ref).kind {
+            g.pc = resume_pc;
+            g.saved_slots = snapshot;
+            g.saved_env = saved_env;
+            g.yield_val = yield_val;
+            g.did_yield = true;
+        }
+    });
+}
+
+/// Reads the incoming resume kind (`0` = Next, `1` = Return, `2` = Throw) and
+/// writes the resume argument into `dst_slot` (and `pending_exception` on Throw).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gen_resume_info(rt_ptr: u32, gen_slot: u32, dst_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let gen_val = rt.shadow.get(gen_slot as usize);
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            return 0;
+        };
+        let (kind, val) = match &rt.heap.get_object(gen_ref).kind {
+            ObjectKind::Generator(g) => (g.resume_kind, g.resume_val),
+            _ => return 0,
+        };
+        rt.shadow.set(dst_slot as usize, val);
+        if kind == GenResumeKind::Throw {
+            rt.pending_exception = val;
+        }
+        kind as i32
+    })
+}
+
+/// Marks a generator state machine as normally completed with `val_slot`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gen_complete(rt_ptr: u32, gen_slot: u32, val_slot: u32) {
+    with_rt(rt_ptr, |rt| {
+        let gen_val = rt.shadow.get(gen_slot as usize);
+        let ret_val = rt.shadow.get(val_slot as usize);
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            return;
+        };
+        if let ObjectKind::Generator(g) = &mut rt.heap.get_object_mut(gen_ref).kind {
+            g.did_yield = false;
+            g.yield_val = ret_val;
+        }
+    });
+}
+
+/// Saves a `cur_env` handle (`u32::MAX` for `None`) into a GC-rooted shadow slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_save_slot(rt_ptr: u32, env_ref: u32, dst_slot: u32) {
+    with_rt(rt_ptr, |rt| {
+        let v = if env_ref == u32::MAX {
+            JsValue::UNDEFINED
+        } else {
+            JsValue::from_env(GcRef(env_ref))
+        };
+        rt.shadow.set(dst_slot as usize, v);
+    });
+}
+
+/// Loads a `cur_env` handle (`u32::MAX` for `None`) from a GC-rooted shadow slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_load_slot(rt_ptr: u32, src_slot: u32) -> u32 {
+    with_rt(rt_ptr, |rt| {
+        let v = rt.shadow.get(src_slot as usize);
+        if v.tag == crate::value::TAG_ENV {
+            v.payload as u32
+        } else {
+            u32::MAX
+        }
+    })
+}
+
+/// Executes one ECMA-262 14.4.14 `yield*` delegation step against `iter_slot`.
+///
+/// `kind`: `0` = Next, `1` = Return, `2` = Throw.
+/// Returns:
+/// - `0`: delegate yielded a value (written to `out_slot`) -> outer generator must suspend
+/// - `1`: delegate finished normally (final value in `out_slot`) -> `yield*` expression evaluates to `out_slot`
+/// - `2`: threw an exception (`pending_exception` set) -> unwind outer generator
+/// - `3`: delegate completed via `.return()` (final return value in `out_slot`) -> outer generator must return `out_slot`
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_gen_delegate_step(
+    rt_ptr: u32,
+    iter_slot: u32,
+    kind: u32,
+    send_slot: u32,
+    out_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let iter = rt.shadow.get(iter_slot as usize);
+        let send_val = rt.shadow.get(send_slot as usize);
+        let saved_sp = rt.shadow.sp();
+        let step_res: JsResult<i32> = (|| {
+            if kind == GenResumeKind::Next as u32 {
+                let next_fn = rt.get_property_sym(iter, SYM_NEXT)?;
+                let res = rt.call_value(next_fn, iter, &[send_val])?;
+                if !res.is_object() {
+                    rt.throw_type_error("Iterator result is not an object");
+                    return Err(JsThrow);
+                }
+                if rt.shadow.push(res).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let done_v = rt.get_property_sym(res, SYM_DONE)?;
+                let done = rt.to_boolean(done_v);
+                let val = rt.get_property_sym(res, SYM_VALUE)?;
+                rt.shadow.set(out_slot as usize, val);
+                return Ok(if done { 1 } else { 0 });
+            }
+            if kind == GenResumeKind::Throw as u32 {
+                // Clear pending_exception before invoking inner .throw()
+                rt.pending_exception = JsValue::UNDEFINED;
+                let throw_method = rt.get_method(iter, SYM_THROW)?;
+                if let Some(throw_fn) = throw_method {
+                    let res = rt.call_value(throw_fn, iter, &[send_val])?;
+                    if !res.is_object() {
+                        rt.throw_type_error("Iterator result is not an object");
+                        return Err(JsThrow);
+                    }
+                    if rt.shadow.push(res).is_none() {
+                        rt.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let done_v = rt.get_property_sym(res, SYM_DONE)?;
+                    let done = rt.to_boolean(done_v);
+                    let val = rt.get_property_sym(res, SYM_VALUE)?;
+                    rt.shadow.set(out_slot as usize, val);
+                    return Ok(if done { 1 } else { 0 });
+                }
+                rt.iterator_close(iter, false)?;
+                rt.throw_type_error("The iterator does not provide a 'throw' method");
+                return Err(JsThrow);
+            }
+            // GenResumeKind::Return
+            let ret_method = rt.get_method(iter, SYM_RETURN)?;
+            let Some(ret_fn) = ret_method else {
+                rt.shadow.set(out_slot as usize, send_val);
+                return Ok(3);
+            };
+            let res = rt.call_value(ret_fn, iter, &[send_val])?;
+            if !res.is_object() {
+                rt.throw_type_error("Iterator result is not an object");
+                return Err(JsThrow);
+            }
+            if rt.shadow.push(res).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let done_v = rt.get_property_sym(res, SYM_DONE)?;
+            let done = rt.to_boolean(done_v);
+            let val = rt.get_property_sym(res, SYM_VALUE)?;
+            rt.shadow.set(out_slot as usize, val);
+            Ok(if done { 3 } else { 0 })
+        })();
+        rt.shadow.pop_to(saved_sp);
+        step_res.unwrap_or(2)
     })
 }
 

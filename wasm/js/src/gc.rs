@@ -396,6 +396,11 @@ pub enum NativeFn {
     StringIterProtoNext,
     MapIterProtoNext,
     SetIterProtoNext,
+    // Generators
+    GeneratorFunctionCtor,
+    GeneratorProtoNext,
+    GeneratorProtoReturn,
+    GeneratorProtoThrow,
     // Symbol
     SymbolCtor,
     SymbolFor,
@@ -418,6 +423,7 @@ pub enum JsFunction {
         is_arrow: bool,
         is_constructor: bool,
         is_strict: bool,
+        is_generator: bool,
         name: SymId,
     },
     /// Built-in native runtime function.
@@ -459,6 +465,51 @@ pub struct BuiltinIterator {
     pub kind: IterKind,
 }
 
+/// Execution state of an ES6 Generator object (ECMA-262 25.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenStatus {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+/// Incoming resume operation for an ES6 Generator (`.next`, `.return`, `.throw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GenResumeKind {
+    Next = 0,
+    Return = 1,
+    Throw = 2,
+}
+
+/// Heap-allocated, GC-traced state for a compiled ES6 Generator instance.
+#[derive(Clone, Debug)]
+pub struct GeneratorData {
+    pub script_id: u32,
+    pub table_slot: u32,
+    pub status: GenStatus,
+    /// Next state-machine basic-block PC (`0` = initial start, `>= 1` = resume label).
+    pub pc: u32,
+    /// Active closure `JsEnv` saved across yields.
+    pub saved_env: Option<GcRef>,
+    /// Snapshot of the generator frame's shadow-stack slots across yields.
+    pub saved_slots: Vec<JsValue>,
+    /// Original receiver `this` captured when the generator function was called.
+    pub this_val: JsValue,
+    /// Original call arguments captured for initial parameter binding on first `.next()`.
+    pub args: Vec<JsValue>,
+    /// Outer closure environment of the generator function.
+    pub outer_env: Option<GcRef>,
+    /// Pending resume kind and value passed to `.next(v)` / `.return(v)` / `.throw(e)`.
+    pub resume_kind: GenResumeKind,
+    pub resume_val: JsValue,
+    /// Value yielded or returned by the compiled WASM state machine.
+    pub yield_val: JsValue,
+    /// `true` if the last step suspended at a `yield`, `false` if it returned/completed.
+    pub did_yield: bool,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -470,6 +521,7 @@ pub enum ObjectKind {
     Map(Vec<(JsValue, JsValue)>),
     Set(Vec<JsValue>),
     BuiltinIterator(BuiltinIterator),
+    Generator(GeneratorData),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -898,6 +950,33 @@ impl Heap {
                                     children.push(t);
                                 }
                             }
+                            ObjectKind::Generator(g) => {
+                                if let Some(e) = g.saved_env {
+                                    children.push(e);
+                                }
+                                if let Some(e) = g.outer_env {
+                                    children.push(e);
+                                }
+                                if let Some(c) = g.this_val.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                if let Some(c) = g.resume_val.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                if let Some(c) = g.yield_val.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                for &v in &g.saved_slots {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                for &v in &g.args {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -931,14 +1010,20 @@ impl Heap {
         freed
     }
 
-    /// Collects all `script_id`s still referenced by live compiled closures.
+    /// Collects all `script_id`s still referenced by live compiled closures or generators.
     pub fn collect_live_script_ids(&self, out: &mut Vec<u32>) {
         out.clear();
         for slot in self.slots.iter().flatten() {
-            if let HeapObj::Object(obj) = &slot.obj
-                && let ObjectKind::Function(JsFunction::Compiled { script_id, .. }) = &obj.kind
-            {
-                out.push(*script_id);
+            if let HeapObj::Object(obj) = &slot.obj {
+                match &obj.kind {
+                    ObjectKind::Function(JsFunction::Compiled { script_id, .. }) => {
+                        out.push(*script_id);
+                    }
+                    ObjectKind::Generator(g) if g.status != GenStatus::Completed => {
+                        out.push(g.script_id);
+                    }
+                    _ => {}
+                }
             }
         }
     }

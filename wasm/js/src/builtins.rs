@@ -1,7 +1,8 @@
 //! ECMAScript standard built-in constructors, prototypes, and global functions.
 
 use crate::gc::{
-    BuiltinIterator, IterKind, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs,
+    BuiltinIterator, GenResumeKind, IterKind, JsFunction, JsObject, NativeFn, ObjectKind,
+    PropertyAttrs,
 };
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
@@ -629,6 +630,45 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         define_to_string_tag(rt, proto, tag);
     }
 
+    // `%GeneratorFunction%`, `%GeneratorFunction.prototype%`, `%GeneratorPrototype%`
+    let gen_fn_proto = rt.intrinsics.generator_function_proto;
+    let gen_proto = rt.intrinsics.generator_proto;
+    let gen_fn_ctor = rt.alloc_native_fn(
+        "GeneratorFunction",
+        NativeFn::GeneratorFunctionCtor,
+        1,
+        true,
+    );
+    rt.define_own_data_property(
+        gen_fn_ctor,
+        SYM_PROTOTYPE,
+        JsValue::from_object(gen_fn_proto),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    rt.define_own_data_property(
+        gen_fn_proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(gen_fn_ctor),
+        PropertyAttrs::new(false, false, true),
+    );
+    rt.define_own_data_property(
+        gen_fn_proto,
+        SYM_PROTOTYPE,
+        JsValue::from_object(gen_proto),
+        PropertyAttrs::new(false, false, true),
+    );
+    define_to_string_tag(rt, gen_fn_proto, "GeneratorFunction");
+    rt.define_own_data_property(
+        gen_proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(gen_fn_proto),
+        PropertyAttrs::new(false, false, true),
+    );
+    define_method(rt, gen_proto, "next", NativeFn::GeneratorProtoNext, 1);
+    define_method(rt, gen_proto, "return", NativeFn::GeneratorProtoReturn, 1);
+    define_method(rt, gen_proto, "throw", NativeFn::GeneratorProtoThrow, 1);
+    define_to_string_tag(rt, gen_proto, "Generator");
+
     // `Symbol` & `Symbol.prototype`
     let sym_proto = rt.intrinsics.symbol_proto;
     let sym_ctor = rt.alloc_native_fn("Symbol", NativeFn::SymbolCtor, 0, false);
@@ -756,7 +796,7 @@ pub fn call_native(
                 Err(JsThrow)
             }
         }
-        NativeFn::FunctionCtor => {
+        NativeFn::FunctionCtor | NativeFn::GeneratorFunctionCtor => {
             let mut params = Vec::new();
             let body = if args.is_empty() {
                 String::new()
@@ -766,7 +806,12 @@ pub fn call_native(
                 }
                 rt.to_string_rust(*args.last().unwrap())?
             };
-            let src = format!("(function({}) {{\n{}\n}})", params.join(", "), body);
+            let kw = if matches!(func, NativeFn::GeneratorFunctionCtor) {
+                "function*"
+            } else {
+                "function"
+            };
+            let src = format!("({kw}({}) {{\n{}\n}})", params.join(", "), body);
             if let Some(compiler) = rt.eval_compiler {
                 compiler(rt, &src, false)
             } else {
@@ -2878,6 +2923,13 @@ pub fn call_native(
         NativeFn::StringIterProtoNext => string_iterator_next(rt, this_arg),
         NativeFn::MapIterProtoNext => map_iterator_next(rt, this_arg),
         NativeFn::SetIterProtoNext => set_iterator_next(rt, this_arg),
+        NativeFn::GeneratorProtoNext => rt.resume_generator(this_arg, GenResumeKind::Next, arg(0)),
+        NativeFn::GeneratorProtoReturn => {
+            rt.resume_generator(this_arg, GenResumeKind::Return, arg(0))
+        }
+        NativeFn::GeneratorProtoThrow => {
+            rt.resume_generator(this_arg, GenResumeKind::Throw, arg(0))
+        }
         NativeFn::SymbolCtor => {
             let desc = if arg(0).is_undefined() {
                 None
