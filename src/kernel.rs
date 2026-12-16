@@ -178,12 +178,36 @@ const HOST_TIMER_TAG_BASE: u64 = 1u64 << 62;
 /// Optional live streaming callback for accepted `OP_LOG` messages.
 pub type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Cold-path execution and dynamic-compilation telemetry collected for a domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DomainStats {
+    /// Total fuel units consumed across execution, bulk ops, and ring ops.
+    pub fuel_consumed: u64,
+    /// Number of successful `OP_MODULE_COMPILE` requests.
+    pub dynamic_compiles: u64,
+    /// Number of successful `OP_MODULE_INSTANTIATE` requests.
+    pub dynamic_instantiates: u64,
+    /// Number of successful `OP_MODULE_UNLOAD` requests.
+    pub dynamic_unloads: u64,
+    /// Cumulative input `.wasm` bytes compiled via `OP_MODULE_COMPILE`.
+    pub dynamic_wasm_bytes: u64,
+    /// Cumulative emitted x86-64 machine-code bytes from `OP_MODULE_COMPILE`.
+    pub dynamic_x64_bytes: u64,
+    /// Cumulative wall-clock nanoseconds spent in `OP_MODULE_COMPILE`.
+    pub dynamic_compile_ns: u64,
+    /// Cumulative wall-clock nanoseconds spent in `OP_MODULE_INSTANTIATE`.
+    pub dynamic_instantiate_ns: u64,
+    /// Cumulative wall-clock nanoseconds spent in `OP_MODULE_UNLOAD`.
+    pub dynamic_unload_ns: u64,
+}
+
 /// Final outcome of a completed or trapped domain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DomainOutcome {
     pub result: Result<Vec<Val>, Trap>,
     pub logs: Vec<String>,
     pub yields: u64,
+    pub stats: DomainStats,
 }
 
 /// Configuration for spawning a new isolated domain on a [`Kernel`].
@@ -269,6 +293,14 @@ struct DomainDynamicCodeState {
     max_code_bytes: usize,
     max_instances: usize,
     max_instance_bytes: usize,
+    compile_count: u64,
+    instantiate_count: u64,
+    unload_count: u64,
+    total_wasm_bytes: u64,
+    total_x64_bytes: u64,
+    compile_ns: u64,
+    instantiate_ns: u64,
+    unload_ns: u64,
 }
 
 impl DomainDynamicCodeState {
@@ -285,6 +317,28 @@ impl DomainDynamicCodeState {
             max_code_bytes,
             max_instances: DEFAULT_MAX_DYNAMIC_INSTANCES,
             max_instance_bytes: DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES,
+            compile_count: 0,
+            instantiate_count: 0,
+            unload_count: 0,
+            total_wasm_bytes: 0,
+            total_x64_bytes: 0,
+            compile_ns: 0,
+            instantiate_ns: 0,
+            unload_ns: 0,
+        }
+    }
+
+    fn snapshot_stats(&self, fuel_consumed: u64) -> DomainStats {
+        DomainStats {
+            fuel_consumed,
+            dynamic_compiles: self.compile_count,
+            dynamic_instantiates: self.instantiate_count,
+            dynamic_unloads: self.unload_count,
+            dynamic_wasm_bytes: self.total_wasm_bytes,
+            dynamic_x64_bytes: self.total_x64_bytes,
+            dynamic_compile_ns: self.compile_ns,
+            dynamic_instantiate_ns: self.instantiate_ns,
+            dynamic_unload_ns: self.unload_ns,
         }
     }
 }
@@ -492,6 +546,7 @@ struct DomainExec {
     caps: Arc<Mutex<CapTable>>,
     logs: Arc<Mutex<LogBuffer>>,
     ring_state: Arc<Mutex<DomainRingState>>,
+    dynamic_code: Arc<Mutex<DomainDynamicCodeState>>,
     _cancelled: Arc<AtomicBool>,
 }
 
@@ -890,7 +945,7 @@ impl Kernel {
             Arc::clone(&caps),
             Arc::clone(&logs),
             Arc::clone(&ring_state),
-            dynamic_code,
+            Arc::clone(&dynamic_code),
         );
 
         let mut instance = Instance::instantiate_unstarted(spec.module, &imports, spec.config)?;
@@ -916,6 +971,7 @@ impl Kernel {
             caps,
             logs,
             ring_state,
+            dynamic_code,
             _cancelled: Arc::clone(&cancelled),
         });
         let exec_raw = exec.as_ptr();
@@ -1080,10 +1136,17 @@ fn finish_domain(
     exec.ring_state.lock().unwrap().clear_all(slot.id);
     exec.caps.lock().unwrap().close_all();
     let logs = std::mem::take(&mut exec.logs.lock().unwrap().entries);
+    let fuel_consumed = exec.instance.fuel_consumed();
+    let stats = exec
+        .dynamic_code
+        .lock()
+        .unwrap()
+        .snapshot_stats(fuel_consumed);
     let outcome = DomainOutcome {
         result,
         logs,
         yields: exec.yields,
+        stats,
     };
     // Drop `exec` (linear memory + fiber stack) before notifying waiters.
     drop(exec);
@@ -1395,6 +1458,7 @@ fn handle_guest_module_compile(
         }
     };
 
+    let t0 = Instant::now();
     let compile_cfg = CompileConfig {
         decode: DecodeConfig {
             max_module_bytes,
@@ -1420,6 +1484,8 @@ fn handle_guest_module_compile(
             });
         }
     };
+    let compile_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let x64_code_bytes = compiled.code_len() as u64;
     // Charge full mapped W^X page bytes (at least 1 Linux page = 4 KiB) so
     // empty/tiny modules cannot bypass cumulative code quotas or exhaust VMAs.
     let arena = compiled.arena();
@@ -1451,6 +1517,10 @@ fn handle_guest_module_compile(
     };
     dc.next_id = next;
     dc.total_code_bytes += mapped_bytes;
+    dc.compile_count = dc.compile_count.saturating_add(1);
+    dc.total_wasm_bytes = dc.total_wasm_bytes.saturating_add(byte_len as u64);
+    dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
+    dc.compile_ns = dc.compile_ns.saturating_add(compile_elapsed_ns);
     dc.modules.insert(
         id,
         DynamicModuleEntry {
@@ -1542,11 +1612,17 @@ fn handle_guest_module_instantiate(
         .saturating_add(footprint_bytes.div_ceil(FUEL_BYTES_PER_UNIT) as u64);
     caller.consume_fuel(inst_fuel)?;
 
+    let t0 = Instant::now();
     let mut free_slots = std::mem::take(&mut dynamic_code.lock().unwrap().free_table_slots);
     let inst_res = caller.instantiate_linked_to_caller(compiled, &mut free_slots);
+    let inst_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     {
         let mut dc = dynamic_code.lock().unwrap();
         dc.free_table_slots.extend(free_slots);
+        if inst_res.is_ok() {
+            dc.instantiate_count = dc.instantiate_count.saturating_add(1);
+            dc.instantiate_ns = dc.instantiate_ns.saturating_add(inst_elapsed_ns);
+        }
     }
 
     let inst = match inst_res {
@@ -1652,6 +1728,7 @@ fn handle_guest_module_unload(
         entry.allocated_slots.len()
     };
     caller.consume_fuel((slot_count.div_ceil(16).max(1)) as u64)?;
+    let t0 = Instant::now();
     let Some(entry) = dynamic_code.lock().unwrap().modules.remove(&sqe.handle) else {
         return Ok(GuestCqe {
             user_data: sqe.user_data,
@@ -1661,11 +1738,13 @@ fn handle_guest_module_unload(
     };
     if !entry.allocated_slots.is_empty() {
         caller.clear_dynamic_table_slots(&entry.allocated_slots);
-        dynamic_code
-            .lock()
-            .unwrap()
-            .free_table_slots
-            .extend(entry.allocated_slots);
+    }
+    let unload_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    {
+        let mut dc = dynamic_code.lock().unwrap();
+        dc.free_table_slots.extend(entry.allocated_slots);
+        dc.unload_count = dc.unload_count.saturating_add(1);
+        dc.unload_ns = dc.unload_ns.saturating_add(unload_elapsed_ns);
     }
     Ok(GuestCqe {
         user_data: sqe.user_data,
@@ -5175,9 +5254,10 @@ mod tests {
         s3.args = vec![Val::I32(3)];
         s3.caps.set_allow_code_load(true);
         s3.max_dynamic_code_bytes = 8192; // fits 2 pages, 3rd hits RING_ELIMIT
-        assert_eq!(
-            kernel.spawn(s3).unwrap().join().result,
-            Ok(vec![Val::I32(RING_ELIMIT)])
-        );
+        let outcome = kernel.spawn(s3).unwrap().join();
+        assert_eq!(outcome.result, Ok(vec![Val::I32(RING_ELIMIT)]));
+        assert_eq!(outcome.stats.dynamic_compiles, 2);
+        assert!(outcome.stats.dynamic_wasm_bytes > 0);
+        assert!(outcome.stats.fuel_consumed > 0);
     }
 }

@@ -1084,6 +1084,8 @@ pub(crate) struct StoreRuntime {
     pub cancelled: *const AtomicBool,
     pub indirect_target: ResolvedFunc,
     pub store: *mut Store,
+    /// Cumulative fuel units granted into `fuel_remaining` across all slices.
+    pub fuel_granted: u64,
 }
 
 impl StoreRuntime {
@@ -1317,6 +1319,7 @@ impl Store {
             cancelled: ptr::null(),
             indirect_target: ResolvedFunc::null(),
             store: ptr::null_mut(),
+            fuel_granted: initial_slice,
         });
         Self {
             id: next_store_id(),
@@ -2507,6 +2510,13 @@ impl Store {
         }
     }
 
+    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    pub fn fuel_consumed(&self) -> u64 {
+        self.store_rt
+            .fuel_granted
+            .saturating_sub(self.store_rt.fuel_remaining)
+    }
+
     fn sync_runtime_pointers(&mut self) {
         let self_ptr: *mut Self = &raw mut *self;
         self.store_rt.call_args = self.call_args.as_mut_ptr();
@@ -2836,6 +2846,11 @@ impl Instance {
     /// Returns remaining total fuel (current slice + banked budget).
     pub fn fuel_remaining(&self) -> u64 {
         self.store.fuel_remaining()
+    }
+
+    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    pub fn fuel_consumed(&self) -> u64 {
+        self.store.fuel_consumed()
     }
 
     /// Reads linear memory `idx` bytes.
@@ -3246,6 +3261,7 @@ unsafe fn refill_fuel_slice_rt(
         rt.fuel_budget -= g;
         g
     };
+    rt.fuel_granted = rt.fuel_granted.saturating_add(grant);
     rt.fuel_remaining = grant;
     Ok(grant)
 }

@@ -4,14 +4,17 @@
 //! code using [`crate::x64::Asm`] and publishes it into an immutable W^X
 //! [`CodeArena`]. There is no bytecode interpreter layer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
 use std::mem::{offset_of, size_of};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::aot::{AOT_ABI_VERSION, StaticModuleData};
 use crate::binary::{
-    BlockType, CatchClause, DecodeConfig, ExportKind, FuncType, Instr, MemArg, SimdInstr, ValType,
-    decode_module_with_config,
+    BlockType, CatchClause, DecodeConfig, ExportKind, FuncType, ImportDesc, Instr, MemArg,
+    SimdInstr, ValType, decode_module_with_config,
 };
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
 use crate::runtime::{MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx};
@@ -29,6 +32,160 @@ const VMCTX: Reg = Reg::Rbx;
 const MEM0: Reg = Reg::R12;
 /// Pinned remaining slice-fuel register (callee-saved).
 const FUEL: Reg = Reg::R13;
+
+/// Runtime debug flags parsed once from `SHO_DEBUG` (comma-separated).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DebugFlags {
+    /// Write Linux `perf` JIT symbol map entries to `/tmp/perf-<pid>.map`.
+    perfmap: bool,
+}
+
+fn parse_debug_flags(raw: &str) -> Result<DebugFlags, String> {
+    let mut flags = DebugFlags::default();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match token {
+            "perfmap" => flags.perfmap = true,
+            other => {
+                return Err(format!(
+                    "unknown SHO_DEBUG flag {other:?} (expected: perfmap)"
+                ));
+            }
+        }
+    }
+    Ok(flags)
+}
+
+fn debug_flags() -> &'static DebugFlags {
+    static FLAGS: OnceLock<DebugFlags> = OnceLock::new();
+    FLAGS.get_or_init(|| match std::env::var("SHO_DEBUG") {
+        Ok(raw) => match parse_debug_flags(&raw) {
+            Ok(f) => f,
+            Err(msg) => panic!("{msg}"),
+        },
+        Err(_) => DebugFlags::default(),
+    })
+}
+
+struct PerfMapWriter {
+    file: File,
+    emitted_static_bases: HashSet<usize>,
+}
+
+fn perfmap_writer() -> Option<&'static Mutex<PerfMapWriter>> {
+    static WRITER: OnceLock<Option<Mutex<PerfMapWriter>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            if !debug_flags().perfmap {
+                return None;
+            }
+            let path = format!("/tmp/perf-{}.map", std::process::id());
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok()?;
+            Some(Mutex::new(PerfMapWriter {
+                file,
+                emitted_static_bases: HashSet::new(),
+            }))
+        })
+        .as_ref()
+}
+
+fn sanitize_perfmap_symbol(sym: &str) -> String {
+    sym.chars()
+        .map(|c| {
+            if c.is_ascii_whitespace() || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn format_perfmap_line(addr: usize, len: usize, symbol: &str) -> String {
+    format!("{addr:x} {len:x} {}\n", sanitize_perfmap_symbol(symbol))
+}
+
+fn next_perfmap_mod_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn emit_perfmap_for_module(module: &CompiledModule) {
+    let Some(writer_lock) = perfmap_writer() else {
+        return;
+    };
+    let Ok(mut writer) = writer_lock.lock() else {
+        return;
+    };
+    let is_static = matches!(module.backing, CompiledBacking::Static(_));
+    let base = module.arena.base() as usize;
+    if is_static && !writer.emitted_static_bases.insert(base) {
+        return;
+    }
+
+    let seq = next_perfmap_mod_seq();
+    let prefix = if is_static { "sho_aot" } else { "sho_jit" };
+    let ptrs = module.func_ptrs();
+    let code_end = module.arena.end();
+
+    // Build per-function display names: prefer export name, then WASM `"name"`
+    // custom section name, then import `mod.name`, else `fn_<idx>`.
+    let mut names: HashMap<u32, String> = HashMap::new();
+    match &module.backing {
+        CompiledBacking::Dynamic(d) => {
+            let m = d.validated.module();
+            let mut imp_func_idx = 0u32;
+            for imp in &m.imports {
+                if matches!(imp.desc, ImportDesc::Func(_)) {
+                    names.insert(imp_func_idx, format!("imp_{}.{}", imp.module, imp.name));
+                    imp_func_idx += 1;
+                }
+            }
+            for (idx, name) in &m.func_names {
+                names.insert(*idx, name.clone());
+            }
+            for exp in &m.exports {
+                if exp.kind == ExportKind::Func {
+                    names.insert(exp.index, exp.name.clone());
+                }
+            }
+        }
+        CompiledBacking::Static(s) => {
+            for (imp_func_idx, imp) in s.imports.iter().enumerate() {
+                names.insert(
+                    imp_func_idx as u32,
+                    format!("imp_{}.{}", imp.module, imp.name),
+                );
+            }
+            for exp in s.exports {
+                if exp.kind == ExportKind::Func {
+                    names.insert(exp.index, exp.name.to_owned());
+                }
+            }
+        }
+    }
+
+    for (i, &ptr) in ptrs.iter().enumerate() {
+        let start = ptr as usize;
+        let end = ptrs
+            .get(i + 1)
+            .map_or(code_end, |&next_ptr| next_ptr as usize);
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            continue;
+        }
+        let label = match names.get(&(i as u32)) {
+            Some(n) => format!("{prefix}#{seq}::{n}"),
+            None => format!("{prefix}#{seq}::fn_{i}"),
+        };
+        let line = format_perfmap_line(start, len, &label);
+        let _ = writer.file.write_all(line.as_bytes());
+    }
+    let _ = writer.file.flush();
+}
 
 /// Default hard cap on emitted x86-64 machine code per compiled module (64 MiB).
 pub const DEFAULT_MAX_CODE_BYTES: usize = 64 * 1024 * 1024;
@@ -257,6 +414,34 @@ impl CompiledModule {
         }
     }
 
+    /// Returns the total emitted x86-64 machine-code length in bytes.
+    #[inline]
+    pub fn code_len(&self) -> usize {
+        self.arena.code_len()
+    }
+
+    /// Returns the total number of functions (imported stubs plus locals).
+    #[inline]
+    pub fn func_count(&self) -> usize {
+        self.func_ptrs().len()
+    }
+
+    /// Returns the emitted x86-64 machine code bytes for function `func_idx`.
+    pub fn func_machine_code(&self, func_idx: usize) -> Option<&[u8]> {
+        let ptrs = self.func_ptrs();
+        let start = *ptrs.get(func_idx)? as usize;
+        let end = ptrs
+            .get(func_idx + 1)
+            .map_or(self.arena.end(), |&p| p as usize);
+        let base = self.arena.base() as usize;
+        if start < base || end > self.arena.end() || end < start {
+            return None;
+        }
+        // SAFETY: `self.arena` keeps `[base, self.arena.end())` mapped readable
+        // and immutable (`PROT_READ | PROT_EXEC`) for the lifetime of `&self`.
+        Some(unsafe { std::slice::from_raw_parts(start as *const u8, end - start) })
+    }
+
     /// Resolves an export by name (O(1) hash lookup for dynamic, binary search for static).
     #[inline]
     pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
@@ -445,10 +630,12 @@ impl CompiledModule {
         }
         // SAFETY: Guaranteed by caller contract.
         let arena = unsafe { CodeArena::from_static_text(data.code_start, data.code_len) };
-        Ok(Arc::new(Self {
+        let module = Arc::new(Self {
             arena,
             backing: CompiledBacking::Static(data),
-        }))
+        });
+        emit_perfmap_for_module(&module);
+        Ok(module)
     }
 
     /// Decodes, validates, and compiles raw WebAssembly binary bytes to x86-64-v3
@@ -489,7 +676,7 @@ impl CompiledModule {
             .map(|&off| arena.ptr_at(off))
             .collect();
 
-        Ok(Arc::new(Self {
+        let module = Arc::new(Self {
             arena,
             backing: CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
                 validated,
@@ -501,7 +688,9 @@ impl CompiledModule {
                 try_spans: pic.try_spans,
                 catch_clauses: pic.catch_clauses,
             })),
-        }))
+        });
+        emit_perfmap_for_module(&module);
+        Ok(module)
     }
 }
 
@@ -4762,5 +4951,37 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn sho_debug_flag_parsing_and_perfmap_formatting() {
+        assert_eq!(parse_debug_flags(""), Ok(DebugFlags { perfmap: false }));
+        assert_eq!(
+            parse_debug_flags(" perfmap , "),
+            Ok(DebugFlags { perfmap: true })
+        );
+        assert!(parse_debug_flags("bogus").is_err());
+
+        assert_eq!(
+            format_perfmap_line(0x7f12_3400_1000, 0x1a0, "sho_jit#1::js_rt get\nprop"),
+            "7f1234001000 1a0 sho_jit#1::js_rt_get_prop\n"
+        );
+    }
+
+    #[test]
+    fn compiled_module_exposes_code_len_and_func_machine_code() {
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // (i32, i32) -> i32
+            0x03, 0x02, 0x01, 0x00, // func 0
+            0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00, // export "add"
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ];
+        let m = CompiledModule::from_bytes(wasm).expect("compile add");
+        assert_eq!(m.func_count(), 1);
+        assert!(m.code_len() > 0);
+        let code = m.func_machine_code(0).expect("func 0 machine code");
+        assert_eq!(code.len(), m.code_len());
+        assert!(m.func_machine_code(1).is_none());
     }
 }
