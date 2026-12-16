@@ -575,32 +575,6 @@ impl<'a> HostCaller<'a> {
         let target_table_addr = if num_exported_funcs > 0 {
             let addr = find_caller_funcref_table(self.store, caller_inst)
                 .ok_or_else(|| LinkError::ExportNotFound("__indirect_function_table".to_owned()))?;
-            let reusable = free_slots.iter().filter(|&&(t, _)| t == addr).count();
-            let growth_needed = num_exported_funcs.saturating_sub(reusable);
-            if growth_needed > 0 {
-                let tab = &self.store.tables[addr as usize];
-                let new_len = (tab.elems.len() as u64)
-                    .checked_add(growth_needed as u64)
-                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                if !tab.is_64 && new_len > u64::from(u32::MAX) {
-                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
-                }
-                if let Some(max) = tab.max
-                    && new_len > max
-                {
-                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
-                }
-                let growth_u32 = u32::try_from(growth_needed)
-                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-                let new_total = self
-                    .store
-                    .total_table_elements
-                    .checked_add(growth_u32)
-                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                if new_total > self.store.max_table_elements {
-                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
-                }
-            }
             Some(addr)
         } else {
             None
@@ -623,8 +597,41 @@ impl<'a> HostCaller<'a> {
             })
             .collect();
 
+        // Re-validate table capacity & limits AFTER `instantiate_unstarted` and
+        // `run_start` (closing TOCTOU windows) and reserve upfront so slot
+        // registration is atomic and infallible.
         let mut slots = Vec::with_capacity(exported_funcs.len());
         if let Some(table_addr) = target_table_addr {
+            let reusable = free_slots.iter().filter(|&&(t, _)| t == table_addr).count();
+            let growth_needed = exported_funcs.len().saturating_sub(reusable);
+            if growth_needed > 0 {
+                let tab = &mut self.store.tables[table_addr as usize];
+                let new_len = (tab.elems.len() as u64)
+                    .checked_add(growth_needed as u64)
+                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+                // Wire ABI reports slot indices as `u32`, so enforce `u32::MAX` even on Table64.
+                if new_len > u64::from(u32::MAX) {
+                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
+                }
+                if let Some(max) = tab.max
+                    && new_len > max
+                {
+                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
+                }
+                let growth_u32 = u32::try_from(growth_needed)
+                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+                let new_total = self
+                    .store
+                    .total_table_elements
+                    .checked_add(growth_u32)
+                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+                if new_total > self.store.max_table_elements {
+                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
+                }
+                tab.elems
+                    .try_reserve(growth_needed)
+                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+            }
             let tab = &mut self.store.tables[table_addr as usize];
             for func_addr in exported_funcs {
                 if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
@@ -632,9 +639,6 @@ impl<'a> HostCaller<'a> {
                     tab.elems[slot_idx as usize] = RawVal(u64::from(func_addr));
                     slots.push(slot_idx);
                 } else {
-                    tab.elems
-                        .try_reserve(1)
-                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
                     let slot_idx = tab.elems.len() as u32;
                     tab.elems.push(RawVal(u64::from(func_addr)));
                     self.store.total_table_elements += 1;
@@ -2649,7 +2653,13 @@ impl Store {
         results: &mut [Val],
     ) -> Result<(), Trap> {
         ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
-        if !self.on_external_fiber && self.owned_stack.is_none() {
+        // Snapshot the outer `TrapFrame` recovery registers so re-entrant
+        // execution (such as a dynamic module's `start` function inside
+        // `OP_MODULE_INSTANTIATE`) restores the caller's live recovery context
+        // instead of clobbering it or re-initializing `owned_stack`.
+        let prev_tf = *self.trap_frame;
+        let on_guarded_stack = self.on_external_fiber || prev_tf.active != 0;
+        if !on_guarded_stack && self.owned_stack.is_none() {
             let stack =
                 FiberStack::new(self.stack_bytes).map_err(|e| Trap::HostError(e.to_string()))?;
             self.apply_stack_bounds(stack.bounds());
@@ -2675,10 +2685,10 @@ impl Store {
         // `self` mutations so provenance is fresh under Stacked/Tree Borrows.
         self.sync_runtime_pointers();
 
-        let code = if self.on_external_fiber {
+        let code = if on_guarded_stack {
             let trap_frame_ptr = self.store_rt.trap_frame;
             let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
-            // SAFETY: Already executing on the kernel's guarded `FiberStack`.
+            // SAFETY: Already executing on a guarded fiber stack.
             unsafe {
                 (enter_jit_fn())(
                     trap_frame_ptr,
@@ -2715,10 +2725,28 @@ impl Store {
             call_state.code
         };
 
+        let trapped_fuel =
+            (self.trap_frame.has_trapped_fuel != 0).then_some(self.trap_frame.trapped_fuel);
+        self.trap_frame.has_trapped_fuel = 0;
+
+        // Restore outer recovery context if this was a re-entrant call, preserving
+        // any newly registered `code_ranges` / `mem_slabs`.
+        if prev_tf.active != 0 {
+            self.trap_frame.active = prev_tf.active;
+            self.trap_frame.recover_rip = prev_tf.recover_rip;
+            self.trap_frame.saved_rsp = prev_tf.saved_rsp;
+            self.trap_frame.saved_rbp = prev_tf.saved_rbp;
+            self.trap_frame.saved_rbx = prev_tf.saved_rbx;
+            self.trap_frame.saved_r12 = prev_tf.saved_r12;
+            self.trap_frame.saved_r13 = prev_tf.saved_r13;
+            self.trap_frame.saved_r14 = prev_tf.saved_r14;
+            self.trap_frame.saved_r15 = prev_tf.saved_r15;
+            self.sync_runtime_pointers();
+        }
+
         if code != 0 {
-            if self.trap_frame.has_trapped_fuel != 0 {
-                self.store_rt.fuel_remaining = self.trap_frame.trapped_fuel;
-                self.trap_frame.has_trapped_fuel = 0;
+            if let Some(tfuel) = trapped_fuel {
+                self.store_rt.fuel_remaining = tfuel;
             }
             let tc = TrapCode::from_u64(code);
             if tc == TrapCode::UncaughtException {
@@ -3350,48 +3378,66 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 callback(&mut caller, args, rets)
             }));
 
-            if let Some(code) = store.pending_trap.take() {
-                return Err(code);
-            }
-            let total_funcs = store.funcs.len();
-            match call_outcome {
-                Ok(Ok(())) => {
-                    let result_tys = &store.funcs[func_addr as usize].ty.results;
-                    for (i, (&val, &expected)) in rets.iter().zip(result_tys.iter()).enumerate() {
-                        if let Err(err) =
-                            validate_host_val(i, val, expected, store_id, total_funcs, &store.exns)
+            let outcome = if let Some(code) = store.pending_trap.take() {
+                Err(code)
+            } else {
+                let total_funcs = store.funcs.len();
+                match call_outcome {
+                    Ok(Ok(())) => {
+                        let result_tys = &store.funcs[func_addr as usize].ty.results;
+                        let mut valid_err = None;
+                        for (i, (&val, &expected)) in rets.iter().zip(result_tys.iter()).enumerate()
                         {
+                            if let Err(err) = validate_host_val(
+                                i,
+                                val,
+                                expected,
+                                store_id,
+                                total_funcs,
+                                &store.exns,
+                            ) {
+                                valid_err = Some(err);
+                                break;
+                            }
+                        }
+                        if let Some(err) = valid_err {
                             store.last_host_error =
                                 Some(format!("host import invalid return: {err}"));
-                            return Err(TrapCode::HostError);
+                            Err(TrapCode::HostError)
+                        } else {
+                            for (i, &v) in rets.iter().enumerate() {
+                                store.call_rets[i] = v.to_slot();
+                            }
+                            Ok(HostCallOutcome::Return(
+                                rets.first().map_or(0, |v| v.to_slot().lo),
+                            ))
                         }
                     }
-                    for (i, &v) in rets.iter().enumerate() {
-                        store.call_rets[i] = v.to_slot();
-                    }
-                    Ok(HostCallOutcome::Return(
-                        rets.first().map_or(0, |v| v.to_slot().lo),
-                    ))
-                }
-                Ok(Err(err)) => match err.thrown_exception() {
-                    Some(exn) => {
-                        if exn.store_id != store_id || !store.exns.contains(exn.id) {
-                            store.last_host_error =
-                                Some("host threw unknown exception handle".to_owned());
-                            return Err(TrapCode::HostError);
+                    Ok(Err(err)) => match err.thrown_exception() {
+                        Some(exn) => {
+                            if exn.store_id != store_id || !store.exns.contains(exn.id) {
+                                store.last_host_error =
+                                    Some("host threw unknown exception handle".to_owned());
+                                Err(TrapCode::HostError)
+                            } else {
+                                Ok(HostCallOutcome::Throw(exn))
+                            }
                         }
-                        Ok(HostCallOutcome::Throw(exn))
-                    }
-                    None => {
-                        store.last_host_error = Some(err.into_string());
+                        None => {
+                            store.last_host_error = Some(err.into_string());
+                            Err(TrapCode::HostError)
+                        }
+                    },
+                    Err(payload) => {
+                        store.last_host_error = Some(format_panic_payload(payload));
                         Err(TrapCode::HostError)
                     }
-                },
-                Err(payload) => {
-                    store.last_host_error = Some(format_panic_payload(payload));
-                    Err(TrapCode::HostError)
                 }
-            }
+            };
+            // Final operation on `store`: refresh raw pointers in `store_rt` so
+            // JIT code observes valid provenance after any child reborrow inside `callback`.
+            store.sync_runtime_pointers();
+            outcome
         })
     };
     match outcome {

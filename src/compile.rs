@@ -323,6 +323,27 @@ impl CompiledModule {
         }
     }
 
+    /// Estimates per-instantiation heap footprint (cloned data segments plus
+    /// entity metadata) for bounded dynamic instantiation accounting and fuel.
+    #[inline]
+    pub(crate) fn instantiation_footprint_bytes(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => {
+                let m = d.validated.module();
+                let data_bytes: usize = m.data.iter().map(|seg| seg.data.len()).sum();
+                let entities = m.functions.len()
+                    + m.globals.len()
+                    + m.tables.len()
+                    + m.memories.len()
+                    + m.tags.len();
+                data_bytes
+                    .saturating_add(entities.saturating_mul(64))
+                    .max(64)
+            }
+            CompiledBacking::Static(s) => s.func_count.saturating_mul(64).max(64),
+        }
+    }
+
     /// Returns the PC-indexed `try_table` entries (ordered innermost first).
     #[inline]
     pub(crate) fn try_tables(&self) -> &[TryTableEntry] {
