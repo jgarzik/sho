@@ -490,6 +490,37 @@ pub enum NativeFn {
     BigIntAsUintN,
     BigIntProtoToString,
     BigIntProtoValueOf,
+    // Date
+    DateCtor,
+    DateNow,
+    DateParse,
+    DateUTC,
+    DateProtoGetTime,
+    DateProtoGetTimezoneOffset,
+    DateProtoGetFullYear,
+    DateProtoGetYear,
+    DateProtoGetMonth,
+    DateProtoGetDate,
+    DateProtoGetDay,
+    DateProtoGetHours,
+    DateProtoGetMinutes,
+    DateProtoGetSeconds,
+    DateProtoGetMilliseconds,
+    DateProtoSetTime,
+    DateProtoSetFullYear,
+    DateProtoSetMonth,
+    DateProtoSetDate,
+    DateProtoSetHours,
+    DateProtoSetMinutes,
+    DateProtoSetSeconds,
+    DateProtoSetMilliseconds,
+    DateProtoToISOString,
+    DateProtoToUTCString,
+    DateProtoToString,
+    DateProtoToDateString,
+    DateProtoToTimeString,
+    DateProtoToJSON,
+    DateProtoToPrimitive,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -825,6 +856,7 @@ pub enum ObjectKind {
     AsyncFromSyncIterator(AsyncFromSyncIterData),
     Promise(PromiseData),
     Proxy(Box<ProxyData>),
+    Date(f64),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
@@ -1444,7 +1476,9 @@ impl Heap {
                                     children.push(it.regexp);
                                     children.push(it.string);
                                 }
-                                ObjectKind::BoolCell(_) | ObjectKind::PromiseAllCounter(_) => {}
+                                ObjectKind::BoolCell(_)
+                                | ObjectKind::PromiseAllCounter(_)
+                                | ObjectKind::Date(_) => {}
                             }
                         }
                     }

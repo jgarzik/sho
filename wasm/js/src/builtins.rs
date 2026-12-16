@@ -1000,6 +1000,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
 
     crate::regexp_builtins::install_regexp_builtins(rt);
     crate::proxy::install_proxy_and_reflect(rt, global);
+    crate::date::install_date_builtins(rt, global);
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
@@ -1670,6 +1671,7 @@ pub fn call_native(
                     ObjectKind::Map(_) => "Map".to_owned(),
                     ObjectKind::Set(_) => "Set".to_owned(),
                     ObjectKind::RegExp(_) => "RegExp".to_owned(),
+                    ObjectKind::Date(_) => "Date".to_owned(),
                     ObjectKind::BoxedPrimitive(v) => {
                         if v.is_bool() {
                             "Boolean".to_owned()
@@ -4012,6 +4014,38 @@ pub fn call_native(
             }
             rt.throw_type_error("BigInt.prototype.valueOf requires a BigInt");
             Err(JsThrow)
+        }
+        NativeFn::DateCtor
+        | NativeFn::DateNow
+        | NativeFn::DateParse
+        | NativeFn::DateUTC
+        | NativeFn::DateProtoGetTime
+        | NativeFn::DateProtoGetTimezoneOffset
+        | NativeFn::DateProtoGetFullYear
+        | NativeFn::DateProtoGetYear
+        | NativeFn::DateProtoGetMonth
+        | NativeFn::DateProtoGetDate
+        | NativeFn::DateProtoGetDay
+        | NativeFn::DateProtoGetHours
+        | NativeFn::DateProtoGetMinutes
+        | NativeFn::DateProtoGetSeconds
+        | NativeFn::DateProtoGetMilliseconds
+        | NativeFn::DateProtoSetTime
+        | NativeFn::DateProtoSetFullYear
+        | NativeFn::DateProtoSetMonth
+        | NativeFn::DateProtoSetDate
+        | NativeFn::DateProtoSetHours
+        | NativeFn::DateProtoSetMinutes
+        | NativeFn::DateProtoSetSeconds
+        | NativeFn::DateProtoSetMilliseconds
+        | NativeFn::DateProtoToISOString
+        | NativeFn::DateProtoToUTCString
+        | NativeFn::DateProtoToString
+        | NativeFn::DateProtoToDateString
+        | NativeFn::DateProtoToTimeString
+        | NativeFn::DateProtoToJSON
+        | NativeFn::DateProtoToPrimitive => {
+            crate::date::call_date_native(rt, func, this_arg, args, is_construct)
         }
         NativeFn::ProxyCtor
         | NativeFn::ProxyRevocable

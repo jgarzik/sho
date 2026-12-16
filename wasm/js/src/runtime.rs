@@ -111,6 +111,7 @@ pub struct Intrinsics {
     pub set_proto: GcRef,
     pub weak_map_proto: GcRef,
     pub weak_set_proto: GcRef,
+    pub date_proto: GcRef,
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub string_iterator_proto: GcRef,
@@ -133,7 +134,7 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 38] {
+    fn all_roots(&self) -> [GcRef; 39] {
         [
             self.object_proto,
             self.function_proto,
@@ -154,6 +155,7 @@ impl Intrinsics {
             self.set_proto,
             self.weak_map_proto,
             self.weak_set_proto,
+            self.date_proto,
             self.iterator_proto,
             self.array_iterator_proto,
             self.string_iterator_proto,
@@ -255,6 +257,7 @@ impl Runtime {
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let date_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
@@ -297,6 +300,7 @@ impl Runtime {
             set_proto,
             weak_map_proto,
             weak_set_proto,
+            date_proto,
             iterator_proto,
             array_iterator_proto,
             string_iterator_proto,

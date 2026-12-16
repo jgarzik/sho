@@ -2424,3 +2424,74 @@ fn es2020_bigint_arithmetic_bitwise_and_comparisons() {
     );
     assert_eq!(out, "[true,true,true,true,true]");
 }
+
+#[test]
+fn es_date_builtin_clock_calendar_and_parsing() {
+    let out = eval_one(
+        r#"
+        // 1. Date.now() / new Date() backed by OP_CLOCK_NOW UTC wall clock
+        const nowMs = Date.now();
+        const nowDate = new Date();
+        const clockOk =
+            typeof nowMs === "number" &&
+            nowMs > 1_700_000_000_000 &&
+            Math.abs(nowDate.getTime() - nowMs) < 5000 &&
+            typeof Date() === "string" &&
+            nowDate.getTimezoneOffset() === 0 &&
+            Object.prototype.toString.call(nowDate) === "[object Date]";
+
+        // 2. Calendar math, leap years, UTC constructors, getters & setters
+        const d0 = new Date(0);
+        const leap = new Date(Date.UTC(2000, 1, 29, 12, 34, 56, 789));
+        const preEpoch = new Date("1969-12-31T23:59:59.500Z");
+        const calOk =
+            d0.toISOString() === "1970-01-01T00:00:00.000Z" &&
+            d0.toUTCString() === "Thu, 01 Jan 1970 00:00:00 GMT" &&
+            d0.getUTCDay() === 4 &&
+            leap.getUTCFullYear() === 2000 &&
+            leap.getUTCMonth() === 1 &&
+            leap.getUTCDate() === 29 &&
+            leap.getUTCDay() === 2 &&
+            leap.getUTCHours() === 12 &&
+            leap.getUTCMinutes() === 34 &&
+            leap.getUTCSeconds() === 56 &&
+            leap.getUTCMilliseconds() === 789 &&
+            leap.toISOString() === "2000-02-29T12:34:56.789Z" &&
+            preEpoch.getTime() === -500 &&
+            preEpoch.getUTCFullYear() === 1969 &&
+            preEpoch.getUTCMonth() === 11 &&
+            preEpoch.getUTCDate() === 31 &&
+            preEpoch.getUTCMilliseconds() === 500;
+
+        // 3. Setters + rollover + invalid date / TimeClip + toJSON + Symbol.toPrimitive
+        const m = new Date(Date.UTC(2024, 0, 31, 0, 0, 0, 0));
+        m.setUTCMonth(1, 29);
+        m.setUTCHours(25, 30, 15, 250); // rolls over into March 1
+        const inv = new Date(8.64e15 + 1);
+        let isoErr = false;
+        try { inv.toISOString(); } catch (e) { isoErr = e instanceof RangeError; }
+        const mutOk =
+            m.toISOString() === "2024-03-01T01:30:15.250Z" &&
+            Number.isNaN(inv.getTime()) &&
+            inv.toString() === "Invalid Date" &&
+            inv.toJSON() === null &&
+            JSON.stringify(d0) === '"1970-01-01T00:00:00.000Z"' &&
+            isoErr &&
+            (d0 + "") === d0.toString() &&
+            (+d0) === 0 &&
+            (new Date(Date.UTC(2026, 5, 1)) - new Date(Date.UTC(2026, 5, 1))) === 0;
+
+        // 4. Date.parse ISO-8601 (tz offsets, extended years) + RFC 2822 round-trip
+        const parseOk =
+            Date.parse("2026-12-16T14:30:00+02:00") === Date.UTC(2026, 11, 16, 12, 30, 0) &&
+            Date.parse("2026-12-16") === Date.UTC(2026, 11, 16) &&
+            Date.parse(d0.toUTCString()) === 0 &&
+            Date.parse(leap.toString()) === Date.UTC(2000, 1, 29, 12, 34, 56) &&
+            new Date(Date.UTC(99, 0, 1)).getUTCFullYear() === 1999 &&
+            new Date("+010000-01-01T00:00:00.000Z").toISOString() === "+010000-01-01T00:00:00.000Z";
+
+        JSON.stringify([clockOk, calOk, mutOk, parseOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true]");
+}

@@ -12,6 +12,7 @@ pub mod ast;
 pub mod bigint;
 pub mod builtins;
 pub mod compiler;
+pub mod date;
 pub mod gc;
 pub mod host;
 pub mod intern;
