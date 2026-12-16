@@ -18,6 +18,7 @@ pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod regexp_bridge;
+pub mod regexp_builtins;
 pub mod runtime;
 pub mod value;
 pub mod wasm_emit;
