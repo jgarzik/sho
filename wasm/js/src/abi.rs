@@ -413,7 +413,12 @@ pub extern "C" fn js_rt_module_meta(rt_ptr: u32, script_id: u32, dst: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_dynamic_import(rt_ptr: u32, spec_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_dynamic_import(
+    rt_ptr: u32,
+    script_id: u32,
+    spec_slot: u32,
+    dst: u32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
         let spec_val = rt.shadow.get(spec_slot as usize);
         let spec_str = match rt.to_string_rust(spec_val) {
@@ -428,7 +433,12 @@ pub extern "C" fn js_rt_dynamic_import(rt_ptr: u32, spec_slot: u32, dst: u32) ->
                 return 0;
             }
         };
-        match crate::modules::dynamic_import(rt, &spec_str) {
+        let referrer = rt
+            .scripts
+            .get(script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.module_specifier.clone());
+        match crate::modules::dynamic_import(rt, referrer.as_deref(), &spec_str) {
             Ok(prom) => {
                 rt.shadow.set(dst as usize, prom);
                 0

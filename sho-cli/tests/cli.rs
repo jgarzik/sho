@@ -278,4 +278,32 @@ fn es_module_mjs_files_and_input_type_module() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "/stdin.mjs 99\n");
+
+    // Comments with apostrophes, regex literals with quotes, template-literal dynamic
+    // `import()`, and imports through a symlinked directory must all bundle cleanly.
+    let real_dir = tmp.path().join("real_lib");
+    fs::create_dir(&real_dir).unwrap();
+    fs::write(real_dir.join("sym.mjs"), "export const symVal = 321;\n").unwrap();
+    let link_dir = tmp.path().join("link_lib");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let tricky_path = tmp.path().join("tricky.mjs");
+    fs::write(
+        &tricky_path,
+        concat!(
+            "// it's the entry module\n",
+            "/* don't break on block comments either */\n",
+            "const rx = /['\"]/;\n",
+            "import { symVal } from './link_lib/sym.mjs';\n",
+            "import(`./math.mjs`).then(m => console.log(rx.test(\"'\"), symVal, m.factor));\n",
+        ),
+    )
+    .unwrap();
+    let out = run_sho(&[tricky_path.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "true 321 2\n");
 }

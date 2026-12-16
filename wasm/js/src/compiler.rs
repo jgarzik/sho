@@ -81,12 +81,23 @@ fn reserve_script_id(rt: &mut Runtime) -> u32 {
     }
 }
 
+#[derive(Default)]
+struct ScriptModuleContext {
+    import_cells: Vec<(GcRef, u32)>,
+    import_names: Vec<String>,
+    import_namespaces: Vec<GcRef>,
+    import_ns_names: Vec<String>,
+    module_meta: Option<GcRef>,
+    module_specifier: Option<String>,
+}
+
 fn instantiate_and_run_compiled(
     rt: &mut Runtime,
     script_id: u32,
     compiled: CompiledProgram,
     this_val: JsValue,
     env: Option<GcRef>,
+    mod_ctx: ScriptModuleContext,
 ) -> JsResult<JsValue> {
     let mod_id = match host_module_compile(&compiled.wasm) {
         Ok(id) => id,
@@ -163,9 +174,12 @@ fn instantiate_and_run_compiled(
         const_bigints,
         template_sites,
         env_metas,
-        import_cells: Vec::new(),
-        import_namespaces: Vec::new(),
-        module_meta: None,
+        import_cells: mod_ctx.import_cells,
+        import_names: mod_ctx.import_names,
+        import_namespaces: mod_ctx.import_namespaces,
+        import_ns_names: mod_ctx.import_ns_names,
+        module_meta: mod_ctx.module_meta,
+        module_specifier: mod_ctx.module_specifier,
     });
 
     let res = rt.invoke_compiled(script_id, entry_slot, this_val, &[], env);
@@ -203,7 +217,14 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
     };
 
     let global_this = JsValue::from_object(rt.global_obj);
-    instantiate_and_run_compiled(rt, script_id, compiled, global_this, None)
+    instantiate_and_run_compiled(
+        rt,
+        script_id,
+        compiled,
+        global_this,
+        None,
+        ScriptModuleContext::default(),
+    )
 }
 
 /// Evaluates a direct `eval(src)` call in the caller's lexical environment,
@@ -228,7 +249,9 @@ pub fn eval_direct_source(
     // Reconstruct outer closure environment metadata from `cur_env` chain.
     let mut outer_envs: Vec<Vec<EnvVarInfo>> = Vec::new();
     let mut cur = cur_env;
+    let mut root_env: Option<GcRef> = None;
     while let Some(er) = cur {
+        root_env = Some(er);
         let env = rt.heap.get_env(er);
         let mut infos = Vec::with_capacity(env.names.len());
         for (slot_idx, &(sym, is_const)) in env.names.iter().enumerate() {
@@ -243,9 +266,43 @@ pub fn eval_direct_source(
     }
     outer_envs.reverse();
 
+    // If direct `eval` runs inside an ES module, inherit its live imports,
+    // namespace imports, `import.meta`, and lexical specifier for `import()`.
+    let mod_ctx = root_env
+        .and_then(|re| {
+            rt.module_records
+                .values()
+                .find(|rec| rec.env == Some(re))
+                .map(|rec| (rec.specifier.clone(), rec.script_id, rec.meta_obj))
+        })
+        .map(|(specifier, mod_sid, meta_obj)| {
+            let (import_cells, import_names, import_namespaces, import_ns_names) = mod_sid
+                .and_then(|sid| rt.scripts.get(sid as usize).and_then(|s| s.as_ref()))
+                .map(|s| {
+                    (
+                        s.import_cells.clone(),
+                        s.import_names.clone(),
+                        s.import_namespaces.clone(),
+                        s.import_ns_names.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            ScriptModuleContext {
+                import_cells,
+                import_names,
+                import_namespaces,
+                import_ns_names,
+                module_meta: meta_obj,
+                module_specifier: Some(specifier),
+            }
+        })
+        .unwrap_or_default();
+
     let script_id = reserve_script_id(rt);
     let compiled = {
         let mut mc = ModuleCompiler::new(rt, script_id);
+        mc.module_imports = mod_ctx.import_names.clone();
+        mc.module_ns_imports = mod_ctx.import_ns_names.clone();
         match mc.compile_direct_eval(&prog, &outer_envs) {
             Ok(()) => mc.finish(),
             Err(msg) => {
@@ -256,12 +313,13 @@ pub fn eval_direct_source(
         }
     };
 
-    instantiate_and_run_compiled(rt, script_id, compiled, this_val, cur_env)
+    instantiate_and_run_compiled(rt, script_id, compiled, this_val, cur_env, mod_ctx)
 }
 
 /// Compiles and instantiates an ES module into two table slots `(init_funcs_slot, entry_slot)`.
 pub fn compile_and_instantiate_module(
     rt: &mut Runtime,
+    specifier: &str,
     prog: &Program,
     locals: &[crate::modules::ModuleLocalBinding],
     live_imports: &[crate::modules::ModuleImportBinding],
@@ -374,8 +432,11 @@ pub fn compile_and_instantiate_module(
             .iter()
             .map(|i| (i.target_env, i.target_slot))
             .collect(),
+        import_names: live_imports.iter().map(|i| i.local_name.clone()).collect(),
         import_namespaces: ns_imports.iter().map(|i| i.ns_obj).collect(),
+        import_ns_names: ns_imports.iter().map(|i| i.local_name.clone()).collect(),
         module_meta: meta_obj,
+        module_specifier: Some(specifier.to_owned()),
     });
     Ok((script_id, init_slot, entry_slot))
 }
@@ -6242,8 +6303,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::DynamicImport(spec_expr) => {
                 let spec_slot = self.alloc_slot();
                 self.compile_expr(spec_expr, spec_slot)?;
-                let f = self.mc.import_fn("js_rt_dynamic_import", 3, true);
+                let f = self.mc.import_fn("js_rt_dynamic_import", 4, true);
                 self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
                 self.emit_abs_slot(spec_slot);
                 self.emit_abs_slot(dst);
                 self.body.call(f);

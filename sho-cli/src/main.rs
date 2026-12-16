@@ -449,19 +449,69 @@ fn run_js_script(
     }
 }
 
-/// Scans `src` for quoted relative module specifiers (`./...` or `../...`) used
-/// by `import`/`export ... from` or `import(...)` so the host CLI can pre-bundle
-/// only explicitly referenced files into the sandboxed guest domain over IPC.
+/// Scans `src` for quoted or static-template relative module specifiers
+/// (`./...` or `../...`) used by `import`/`export ... from` or `import(...)`
+/// while skipping line comments (`//`), block comments (`/* ... */`), and
+/// RegExp literals so apostrophes/quotes in comments or regexes cannot desync
+/// the scanner.
 fn extract_relative_specifiers(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = src.as_bytes();
     let mut i = 0usize;
+    let mut prev_allows_regex = true;
     while i < bytes.len() {
-        let q = bytes[i];
-        if q == b'"' || q == b'\'' {
+        let b = bytes[i];
+        // Line comment `// ...`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // RegExp literal `/pattern/flags`
+        if b == b'/' && prev_allows_regex {
+            i += 1;
+            let mut in_class = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if c == b'[' {
+                    in_class = true;
+                    i += 1;
+                } else if c == b']' {
+                    in_class = false;
+                    i += 1;
+                } else if c == b'/' && !in_class {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    break;
+                } else if c == b'\n' || c == b'\r' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            prev_allows_regex = false;
+            continue;
+        }
+        // Single/double quoted string literal
+        if b == b'"' || b == b'\'' {
             let start = i + 1;
             i += 1;
-            while i < bytes.len() && bytes[i] != q {
+            while i < bytes.len() && bytes[i] != b {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 2;
                 } else {
@@ -475,8 +525,124 @@ fn extract_relative_specifiers(src: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-        } else {
+            prev_allows_regex = false;
+            continue;
+        }
+        // Template literal `` `...` `` (handles static `` import(`./x.mjs`) ``
+        // and skips nested `${ ... }` expressions cleanly)
+        if b == b'`' {
+            let start = i + 1;
             i += 1;
+            let mut has_expr = false;
+            while i < bytes.len() && bytes[i] != b'`' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    has_expr = true;
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < bytes.len() && depth > 0 {
+                        match bytes[i] {
+                            b'{' => {
+                                depth += 1;
+                                i += 1;
+                            }
+                            b'}' => {
+                                depth -= 1;
+                                i += 1;
+                            }
+                            b'"' | b'\'' => {
+                                let q = bytes[i];
+                                i += 1;
+                                while i < bytes.len() && bytes[i] != q {
+                                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                        i += 2;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                if i < bytes.len() {
+                                    i += 1;
+                                }
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() {
+                if !has_expr {
+                    let lit = &src[start..i];
+                    if lit.starts_with("./") || lit.starts_with("../") {
+                        out.push(lit.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            prev_allows_regex = false;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let word = &src[start..i];
+            prev_allows_regex = matches!(
+                word,
+                "return"
+                    | "throw"
+                    | "case"
+                    | "delete"
+                    | "void"
+                    | "typeof"
+                    | "yield"
+                    | "await"
+                    | "in"
+                    | "instanceof"
+                    | "of"
+                    | "new"
+                    | "else"
+                    | "do"
+            );
+            continue;
+        }
+        prev_allows_regex = !matches!(b, b')' | b']' | b'}');
+        i += 1;
+    }
+    out
+}
+
+/// Lexically normalizes a filesystem path (resolving `.` and `..` without
+/// dereferencing symlinks) so host-bundled module keys match the guest's
+/// lexical `resolve_specifier` even when imports traverse symlinked directories.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
         }
     }
     out
@@ -486,15 +652,11 @@ fn collect_disk_module_graph(
     entry_path: &Path,
     entry_source: &str,
 ) -> Result<(String, Vec<(String, String)>), String> {
-    let canon_entry = fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
-    let entry_spec = canon_entry.to_string_lossy().into_owned();
+    let lex_entry = normalize_lexical_path(entry_path);
+    let entry_spec = lex_entry.to_string_lossy().into_owned();
     let mut visited = HashSet::new();
     let mut bundle = Vec::new();
-    let mut queue = vec![(
-        canon_entry,
-        entry_spec.clone(),
-        Some(entry_source.to_owned()),
-    )];
+    let mut queue = vec![(lex_entry, entry_spec.clone(), Some(entry_source.to_owned()))];
 
     while let Some((disk_path, spec, preloaded)) = queue.pop() {
         if !visited.insert(spec.clone()) {
@@ -507,12 +669,11 @@ fn collect_disk_module_graph(
         };
         if let Some(parent) = disk_path.parent() {
             for rel in extract_relative_specifiers(&src) {
-                let candidate = parent.join(&rel);
+                let candidate = normalize_lexical_path(&parent.join(&rel));
                 if candidate.is_file() {
-                    let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
-                    let dep_spec = canon.to_string_lossy().into_owned();
+                    let dep_spec = candidate.to_string_lossy().into_owned();
                     if !visited.contains(&dep_spec) {
-                        queue.push((canon, dep_spec, None));
+                        queue.push((candidate, dep_spec, None));
                     }
                 }
             }

@@ -7,7 +7,7 @@ use crate::gc::{JsFunction, JsObject, PropertyAttrs};
 use crate::intern::SYM_WK_TO_STRING_TAG;
 use crate::parser::parse_module;
 use crate::runtime::{ModuleExportTarget, ModuleRecord, ModuleStatus, Runtime};
-use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
 /// Local module binding slot metadata passed to the compiler.
 #[derive(Clone, Debug)]
@@ -386,6 +386,25 @@ fn link_new_modules(
     parsed: &HashMap<String, Program>,
     order: &[String],
 ) -> JsResult<()> {
+    let mut inserted_specs: Vec<String> = Vec::new();
+    let res = link_new_modules_inner(rt, parsed, order, &mut inserted_specs);
+    if res.is_err() {
+        // Roll back any partially linked `ModuleRecord`s inserted during this
+        // call so subsequent imports retry linking cleanly instead of hitting
+        // stale `Linking` records without `script_id`.
+        for s in inserted_specs {
+            rt.module_records.remove(&s);
+        }
+    }
+    res
+}
+
+fn link_new_modules_inner(
+    rt: &mut Runtime,
+    parsed: &HashMap<String, Program>,
+    order: &[String],
+    inserted_specs: &mut Vec<String>,
+) -> JsResult<()> {
     // Pass 1: Allocate `JsEnv`, `import.meta`, and export tables for every new module.
     let mut local_tables: HashMap<String, Vec<ModuleLocalBinding>> = HashMap::new();
     let mut import_maps: HashMap<String, HashMap<String, (String, Option<String>)>> =
@@ -617,17 +636,36 @@ fn link_new_modules(
         }
 
         // Allocate the live module `JsEnv` (var slots = undefined, lex slots = EMPTY for TDZ).
+        // Populate `env.names` so direct `eval(...)` inside module code sees module bindings.
+        let env_names: Vec<(SymId, bool)> = locals
+            .iter()
+            .map(|lb| (rt.interner.intern(&lb.name), lb.is_const))
+            .collect();
         let env = rt.alloc_env(None, locals.len());
         {
             let env_obj = rt.heap.get_env_mut(env);
+            env_obj.names = env_names;
+            env_obj.is_var_env = true;
             for lb in &locals {
                 if lb.is_var {
                     env_obj.slots[lb.slot as usize] = JsValue::UNDEFINED;
                 }
             }
         }
+        // Root `env` and `meta_ref` across GC-triggering allocations until inserted into
+        // `rt.module_records`.
+        let saved = rt.shadow.sp();
+        if rt.shadow.push(JsValue::from_object(env)).is_none() {
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
         // Allocate `import.meta` (`{ url: spec }`).
         let meta_ref = rt.alloc_object_with_proto(None);
+        if rt.shadow.push(JsValue::from_object(meta_ref)).is_none() {
+            rt.shadow.pop_to(saved);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
         let url_sym = rt.interner.intern("url");
         let url_val = rt.alloc_string(spec.clone());
         rt.define_own_data_property(meta_ref, url_sym, url_val, PropertyAttrs::DATA_DEFAULT);
@@ -649,6 +687,8 @@ fn link_new_modules(
                 entry_slot: None,
             },
         );
+        rt.shadow.pop_to(saved);
+        inserted_specs.push(spec.clone());
         local_tables.insert(spec.clone(), locals);
         import_maps.insert(spec.clone(), imp_map);
     }
@@ -739,6 +779,7 @@ fn link_new_modules(
         let meta_obj = rt.module_records[spec].meta_obj;
         let (script_id, init_slot, entry_slot) = crate::compiler::compile_and_instantiate_module(
             rt,
+            spec,
             prog,
             locals,
             &live_imports,
@@ -759,22 +800,31 @@ fn link_new_modules(
 }
 
 fn evaluate_linked_module(rt: &mut Runtime, spec: &str) -> JsResult<()> {
-    let status = rt.module_records[spec].status;
-    match status {
-        ModuleStatus::Evaluated | ModuleStatus::Evaluating => return Ok(()),
-        ModuleStatus::Errored => {
-            rt.pending_exception = rt.module_records[spec].error;
+    let (deps, script_id, entry_slot, env) = {
+        let Some(rec) = rt.module_records.get(spec) else {
+            rt.throw_type_error(&format!("Cannot find linked module '{spec}'"));
             return Err(JsThrow);
+        };
+        match rec.status {
+            ModuleStatus::Evaluated | ModuleStatus::Evaluating => return Ok(()),
+            ModuleStatus::Errored => {
+                rt.pending_exception = rec.error;
+                return Err(JsThrow);
+            }
+            ModuleStatus::Linked => {}
+            ModuleStatus::Unlinked | ModuleStatus::Linking => {
+                rt.throw_syntax_error(&format!("Module '{spec}' is not linked"));
+                return Err(JsThrow);
+            }
         }
-        ModuleStatus::Unlinked | ModuleStatus::Linking | ModuleStatus::Linked => {}
-    }
-
-    let deps = rt.module_records[spec].deps.clone();
-    let script_id = rt.module_records[spec].script_id.expect("linked script_id");
-    let entry_slot = rt.module_records[spec]
-        .entry_slot
-        .expect("linked entry_slot");
-    let env = rt.module_records[spec].env.expect("linked env");
+        let (Some(script_id), Some(entry_slot), Some(env)) =
+            (rec.script_id, rec.entry_slot, rec.env)
+        else {
+            rt.throw_syntax_error(&format!("Module '{spec}' is missing compiled link state"));
+            return Err(JsThrow);
+        };
+        (rec.deps.clone(), script_id, entry_slot, env)
+    };
 
     rt.module_records.get_mut(spec).unwrap().status = ModuleStatus::Evaluating;
     rt.module_stack.push(spec.to_owned());
@@ -819,8 +869,12 @@ pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcR
 /// Evaluates an ES2020 dynamic `import(specifier)` expression, returning a
 /// `Promise` that fulfills with the frozen Module Namespace Object or rejects
 /// with any resolution/parse/link/evaluation error.
-pub fn dynamic_import(rt: &mut Runtime, raw_specifier: &str) -> JsResult<JsValue> {
-    let referrer = rt.module_stack.last().map(String::as_str);
+pub fn dynamic_import(
+    rt: &mut Runtime,
+    lexical_referrer: Option<&str>,
+    raw_specifier: &str,
+) -> JsResult<JsValue> {
+    let referrer = lexical_referrer.or_else(|| rt.module_stack.last().map(String::as_str));
     let resolved = resolve_specifier(referrer, raw_specifier);
     let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let promise_val = JsValue::from_object(promise_ref);

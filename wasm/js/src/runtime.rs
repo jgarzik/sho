@@ -68,10 +68,16 @@ pub struct CompiledScript {
     pub env_metas: Vec<Vec<(SymId, bool)>>,
     /// Live ES module import binding cells `(exporting_env, slot)` (GC-rooted).
     pub import_cells: Vec<(GcRef, u32)>,
+    /// Local names corresponding 1:1 to `import_cells` (used by direct `eval` inside modules).
+    pub import_names: Vec<String>,
     /// Cached ES module namespace objects for `import * as ns` (GC-rooted).
     pub import_namespaces: Vec<GcRef>,
+    /// Local names corresponding 1:1 to `import_namespaces` (used by direct `eval` inside modules).
+    pub import_ns_names: Vec<String>,
     /// Cached `import.meta` object for this module (GC-rooted).
     pub module_meta: Option<GcRef>,
+    /// Canonical module specifier for lexical dynamic `import()` resolution.
+    pub module_specifier: Option<String>,
 }
 
 /// Target of an ES module export entry.

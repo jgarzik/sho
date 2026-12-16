@@ -2873,12 +2873,27 @@ fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
         // Mutual recursion across cyclic modules (a.mjs <-> b.mjs):
         "\0MOD\n/cyc_a.mjs\nimport { isOdd } from './cyc_b.mjs';\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\nexport const tagA = 'A:' + isOdd(3);\n",
         "\0MOD\n/cyc_b.mjs\nimport { isEven } from './cyc_a.mjs';\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\nexport const tagB = 'B:' + isEven(4);\n",
-        // Entry module testing live bindings, frozen namespace, immutable import error, import.meta, cycles, and dynamic import():
+        "\0MOD\n/bad_link.mjs\nimport { nope } from './counter.mjs';\nexport const x = nope;\n",
+        "\0MOD\n/app/leaf.mjs\nexport const leafVal = 777;\n",
+        "\0MOD\n/app/caller.mjs\n\
+        export function loadLeafLater() {\n\
+            return new Promise((resolve) => {\n\
+                setTimeout(() => import('./leaf.mjs').then(ns => resolve(ns.leafVal)), 1);\n\
+            });\n\
+        }\n\
+        export async function loadLeafAsync() {\n\
+            await 0;\n\
+            const ns = await import('./leaf.mjs');\n\
+            return ns.leafVal;\n\
+        }\n",
+        // Entry module testing live bindings, frozen namespace, immutable import error, import.meta, cycles, direct eval, failed-link retry, and async/timer dynamic import():
         "\0MOD\n/main.mjs\n\
         import defVal, { count, inc } from './counter.mjs';\n\
         import * as barrel from './barrel.mjs';\n\
         import { tagA, isEven } from './cyc_a.mjs';\n\
         import { tagB } from './cyc_b.mjs';\n\
+        import { loadLeafLater, loadLeafAsync } from './app/caller.mjs';\n\
+        const modLocal = 5;\n\
         const before = [defVal, count, barrel.total, barrel.counterNs.count];\n\
         inc();\n\
         const after = [count, barrel.total, barrel.counterNs.count];\n\
@@ -2891,20 +2906,29 @@ fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
             !('default' in barrel);\n\
         const metaOk = import.meta.url === '/main.mjs';\n\
         const cycOk = tagA === 'A:true' && tagB === 'B:true' && isEven(10) === true;\n\
-        globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk };\n\
+        const evalOk = eval('modLocal + count + barrel.total') === 27;\n\
+        globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk, evalOk };\n\
         import('./counter.mjs').then(ns => {\n\
             globalThis.__modOut.dynOk = ns.default === 99 && ns.count === 11 && ns[Symbol.toStringTag] === 'Module';\n\
         });\n\
         import('./does_not_exist.mjs').catch(e => {\n\
             globalThis.__modOut.dynErr = e instanceof SyntaxError;\n\
+        });\n\
+        import('./bad_link.mjs').catch(e1 => {\n\
+            return import('./bad_link.mjs').catch(e2 => {\n\
+                globalThis.__modOut.badLinkRetryOk = (e1 instanceof SyntaxError) && (e2 instanceof SyntaxError);\n\
+            });\n\
+        });\n\
+        Promise.all([loadLeafLater(), loadLeafAsync()]).then(([v1, v2]) => {\n\
+            globalThis.__modOut.lexDynOk = (v1 === 777 && v2 === 777);\n\
         });\n",
         "\0RUN_MOD\n/main.mjs",
         "JSON.stringify(globalThis.__modOut)",
     ]);
-    assert_eq!(replies[5], "undefined");
+    assert_eq!(replies[8], "undefined");
     assert_eq!(
-        replies[6],
-        r#"{"before":[99,1,1,1],"after":[11,11,11],"mutImportErr":true,"nsOk":true,"metaOk":true,"cycOk":true,"dynOk":true,"dynErr":true}"#
+        replies[9],
+        r#"{"before":[99,1,1,1],"after":[11,11,11],"mutImportErr":true,"nsOk":true,"metaOk":true,"cycOk":true,"evalOk":true,"dynOk":true,"dynErr":true,"badLinkRetryOk":true,"lexDynOk":true}"#
     );
 }
 
