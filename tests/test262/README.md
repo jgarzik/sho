@@ -14,11 +14,12 @@ vendoring upstream test sources into git.
   `~/.cache/sho/test262/<tree_sha256>`), verifies the canonical tree hash
   under an exclusive `flock`, and atomically renames the verified directory
   into place.
-- `tests/test262.rs` parses Test262 YAML frontmatter (`negative`, `flags`,
-  `features`, `includes`), runs each test inside an isolated `sho` domain on
-  the compiled JS-to-WASM engine, reports `passed / failed / skipped /
-  unsupported` counts separately, enforces zero unexpected failures on gated
-  expression directories, and guards a monotonic overall pass floor.
+- `tests/test262.rs` parses Test262 YAML frontmatter (`negative`, `flags`
+  including `async` via `$DONE`, `features`, `includes`), runs each test inside
+  an isolated `sho` domain on the compiled JS-to-WASM engine, reports
+  `passed / failed / skipped / unsupported` counts separately (plus optional
+  per-directory breakdown via `SHO_TEST262_STATS=1`), enforces zero unexpected
+  failures on gated directories, and guards a monotonic overall pass floor.
 
 ## Running
 

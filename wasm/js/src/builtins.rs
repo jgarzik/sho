@@ -134,6 +134,22 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, obj_ctor, "assign", NativeFn::ObjectAssign, 2);
     define_method(rt, obj_ctor, "freeze", NativeFn::ObjectFreeze, 1);
     define_method(rt, obj_ctor, "isFrozen", NativeFn::ObjectIsFrozen, 1);
+    define_method(rt, obj_ctor, "seal", NativeFn::ObjectSeal, 1);
+    define_method(rt, obj_ctor, "isSealed", NativeFn::ObjectIsSealed, 1);
+    define_method(
+        rt,
+        obj_ctor,
+        "preventExtensions",
+        NativeFn::ObjectPreventExtensions,
+        1,
+    );
+    define_method(
+        rt,
+        obj_ctor,
+        "isExtensible",
+        NativeFn::ObjectIsExtensible,
+        1,
+    );
     define_method(rt, obj_ctor, "hasOwn", NativeFn::ObjectHasOwn, 2);
     define_method(rt, obj_ctor, "is", NativeFn::ObjectIs, 2);
     define_method(
@@ -141,6 +157,20 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         obj_proto,
         "hasOwnProperty",
         NativeFn::ObjectProtoHasOwnProperty,
+        1,
+    );
+    define_method(
+        rt,
+        obj_proto,
+        "isPrototypeOf",
+        NativeFn::ObjectProtoIsPrototypeOf,
+        1,
+    );
+    define_method(
+        rt,
+        obj_proto,
+        "propertyIsEnumerable",
+        NativeFn::ObjectProtoPropertyIsEnumerable,
         1,
     );
     define_method(rt, obj_proto, "toString", NativeFn::ObjectProtoToString, 0);
@@ -512,6 +542,15 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     let map_proto = rt.intrinsics.map_proto;
     let map_ctor = rt.alloc_native_fn("Map", NativeFn::MapCtor, 0, true);
     link_ctor_proto(rt, map_ctor, map_proto);
+    let map_species =
+        rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
+    rt.define_own_accessor_property(
+        map_ctor,
+        SYM_WK_SPECIES,
+        JsValue::from_object(map_species),
+        JsValue::UNDEFINED,
+        PropertyAttrs::accessor(false, true),
+    );
     for (name, func, arity) in [
         ("get", NativeFn::MapProtoGet, 1),
         ("set", NativeFn::MapProtoSet, 2),
@@ -550,6 +589,15 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     let set_proto = rt.intrinsics.set_proto;
     let set_ctor = rt.alloc_native_fn("Set", NativeFn::SetCtor, 0, true);
     link_ctor_proto(rt, set_ctor, set_proto);
+    let set_species =
+        rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
+    rt.define_own_accessor_property(
+        set_ctor,
+        SYM_WK_SPECIES,
+        JsValue::from_object(set_species),
+        JsValue::UNDEFINED,
+        PropertyAttrs::accessor(false, true),
+    );
     for (name, func, arity) in [
         ("add", NativeFn::SetProtoAdd, 1),
         ("has", NativeFn::SetProtoHas, 1),
@@ -1183,6 +1231,55 @@ pub fn call_native(
                 });
             Ok(JsValue::from_bool(all_frozen))
         }
+        NativeFn::ObjectSeal => {
+            let v = arg(0);
+            if let Some(obj_ref) = v.as_object_ref() {
+                let shape = rt.heap.get_object(obj_ref).shape;
+                let props = rt.shapes.get(shape).props.clone();
+                let mut cur_shape = shape;
+                for p in props {
+                    let sealed = if p.attrs.is_accessor() {
+                        PropertyAttrs::accessor(p.attrs.enumerable(), false)
+                    } else {
+                        PropertyAttrs::new(p.attrs.writable(), p.attrs.enumerable(), false)
+                    };
+                    cur_shape = rt.shapes.transition_reconfigure(cur_shape, p.key, sealed);
+                }
+                let obj = rt.heap.get_object_mut(obj_ref);
+                obj.shape = cur_shape;
+                obj.extensible = false;
+            }
+            Ok(v)
+        }
+        NativeFn::ObjectIsSealed => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                return Ok(JsValue::TRUE);
+            };
+            let obj = rt.heap.get_object(obj_ref);
+            if obj.extensible {
+                return Ok(JsValue::FALSE);
+            }
+            let all_sealed = rt
+                .shapes
+                .get(obj.shape)
+                .props
+                .iter()
+                .all(|p| !p.attrs.configurable());
+            Ok(JsValue::from_bool(all_sealed))
+        }
+        NativeFn::ObjectPreventExtensions => {
+            let v = arg(0);
+            if let Some(obj_ref) = v.as_object_ref() {
+                rt.heap.get_object_mut(obj_ref).extensible = false;
+            }
+            Ok(v)
+        }
+        NativeFn::ObjectIsExtensible => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                return Ok(JsValue::FALSE);
+            };
+            Ok(JsValue::from_bool(rt.heap.get_object(obj_ref).extensible))
+        }
         NativeFn::ObjectHasOwn => {
             let Some(obj_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Cannot convert undefined or null to object");
@@ -1193,11 +1290,87 @@ pub fn call_native(
         }
         NativeFn::ObjectIs => Ok(JsValue::from_bool(rt.same_value(arg(0), arg(1)))),
         NativeFn::ObjectProtoHasOwnProperty => {
-            let Some(obj_ref) = this_arg.as_object_ref() else {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            let sym = rt.to_property_key(arg(0))?;
+            if let Some(obj_ref) = this_arg.as_object_ref() {
+                Ok(JsValue::from_bool(rt.has_own_property(obj_ref, sym)))
+            } else if let Some(s_ref) = this_arg.as_string_ref() {
+                if sym == SYM_LENGTH {
+                    return Ok(JsValue::TRUE);
+                }
+                if let Some(ks) = rt.interner.try_get(sym)
+                    && let Some(idx) = crate::value::parse_array_index_str(ks)
+                    && idx < rt.heap.get_string(s_ref).chars().count()
+                {
+                    return Ok(JsValue::TRUE);
+                }
+                Ok(JsValue::FALSE)
+            } else {
+                Ok(JsValue::FALSE)
+            }
+        }
+        NativeFn::ObjectProtoIsPrototypeOf => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            let Some(target) = this_arg.as_object_ref() else {
                 return Ok(JsValue::FALSE);
             };
+            let Some(mut cur) = arg(0)
+                .as_object_ref()
+                .and_then(|r| rt.heap.get_object(r).proto)
+            else {
+                return Ok(JsValue::FALSE);
+            };
+            for _ in 0..512 {
+                if cur == target {
+                    return Ok(JsValue::TRUE);
+                }
+                let Some(next) = rt.heap.get_object(cur).proto else {
+                    break;
+                };
+                cur = next;
+            }
+            Ok(JsValue::FALSE)
+        }
+        NativeFn::ObjectProtoPropertyIsEnumerable => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
             let sym = rt.to_property_key(arg(0))?;
-            Ok(JsValue::from_bool(rt.has_own_property(obj_ref, sym)))
+            if let Some(obj_ref) = this_arg.as_object_ref() {
+                let obj = rt.heap.get_object(obj_ref);
+                if let ObjectKind::Array(elems) = &obj.kind {
+                    if sym == SYM_LENGTH {
+                        return Ok(JsValue::FALSE);
+                    }
+                    if let Some(ks) = rt.interner.try_get(sym)
+                        && let Some(idx) = crate::value::parse_array_index_str(ks)
+                        && idx < elems.len()
+                    {
+                        return Ok(JsValue::TRUE);
+                    }
+                }
+                if let Some(prop) = rt.shapes.lookup(obj.shape, sym) {
+                    return Ok(JsValue::from_bool(prop.attrs.enumerable()));
+                }
+                Ok(JsValue::FALSE)
+            } else if let Some(s_ref) = this_arg.as_string_ref() {
+                if let Some(ks) = rt.interner.try_get(sym)
+                    && let Some(idx) = crate::value::parse_array_index_str(ks)
+                    && idx < rt.heap.get_string(s_ref).chars().count()
+                {
+                    return Ok(JsValue::TRUE);
+                }
+                Ok(JsValue::FALSE)
+            } else {
+                Ok(JsValue::FALSE)
+            }
         }
         NativeFn::ObjectProtoToString => {
             if this_arg.is_undefined() {
@@ -2567,14 +2740,24 @@ pub fn call_native(
 
         // ---- Map & Set ----
         NativeFn::MapCtor => {
-            if !is_construct {
+            let derived_ref = if !is_construct {
+                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.map_proto)
+            } else {
+                None
+            };
+            if !is_construct && derived_ref.is_none() {
                 rt.throw_type_error("Constructor Map requires 'new'");
                 return Err(JsThrow);
             }
             let saved_sp = rt.shadow.sp();
-            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
-            obj.kind = ObjectKind::Map(Vec::new());
-            let r = rt.heap.alloc_object(obj);
+            let r = if let Some(existing) = derived_ref {
+                rt.heap.get_object_mut(existing).kind = ObjectKind::Map(Vec::new());
+                existing
+            } else {
+                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
+                obj.kind = ObjectKind::Map(Vec::new());
+                rt.heap.alloc_object(obj)
+            };
             let map_val = JsValue::from_object(r);
             if rt.shadow.push(map_val).is_none() {
                 rt.throw_range_error("Maximum call stack size exceeded");
@@ -2790,14 +2973,24 @@ pub fn call_native(
         NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
         NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
         NativeFn::SetCtor => {
-            if !is_construct {
+            let derived_ref = if !is_construct {
+                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.set_proto)
+            } else {
+                None
+            };
+            if !is_construct && derived_ref.is_none() {
                 rt.throw_type_error("Constructor Set requires 'new'");
                 return Err(JsThrow);
             }
             let saved_sp = rt.shadow.sp();
-            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
-            obj.kind = ObjectKind::Set(Vec::new());
-            let r = rt.heap.alloc_object(obj);
+            let r = if let Some(existing) = derived_ref {
+                rt.heap.get_object_mut(existing).kind = ObjectKind::Set(Vec::new());
+                existing
+            } else {
+                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
+                obj.kind = ObjectKind::Set(Vec::new());
+                rt.heap.alloc_object(obj)
+            };
             let set_val = JsValue::from_object(r);
             if rt.shadow.push(set_val).is_none() {
                 rt.throw_range_error("Maximum call stack size exceeded");
@@ -2961,7 +3154,12 @@ pub fn call_native(
             rt.resume_generator(this_arg, GenResumeKind::Throw, arg(0))
         }
         NativeFn::PromiseCtor => {
-            if !is_construct {
+            let derived_ref = if !is_construct {
+                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.promise_proto)
+            } else {
+                None
+            };
+            if !is_construct && derived_ref.is_none() {
                 rt.throw_type_error("Promise constructor cannot be invoked without 'new'");
                 return Err(JsThrow);
             }
@@ -2971,7 +3169,19 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             let saved_sp = rt.shadow.sp();
-            let p_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
+            let p_ref = if let Some(existing) = derived_ref {
+                rt.heap.get_object_mut(existing).kind =
+                    ObjectKind::Promise(crate::gc::PromiseData {
+                        state: crate::gc::PromiseState::Pending,
+                        result: JsValue::UNDEFINED,
+                        fulfill_reactions: Vec::new(),
+                        reject_reactions: Vec::new(),
+                        handled: false,
+                    });
+                existing
+            } else {
+                rt.alloc_promise(rt.intrinsics.promise_proto)
+            };
             let p_val = JsValue::from_object(p_ref);
             let (resolve_fn, reject_fn) = rt.create_resolving_functions(p_ref);
             if rt.shadow.push(p_val).is_none()
@@ -3604,6 +3814,26 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
         }
         _ => unreachable!(),
     }
+}
+
+fn derived_ordinary_receiver(
+    rt: &Runtime,
+    this_arg: JsValue,
+    target_proto: GcRef,
+) -> Option<GcRef> {
+    let r = this_arg.as_object_ref()?;
+    let obj = rt.heap.get_object(r);
+    if !matches!(obj.kind, ObjectKind::Ordinary) {
+        return None;
+    }
+    let mut cur = obj.proto?;
+    for _ in 0..512 {
+        if cur == target_proto {
+            return Some(r);
+        }
+        cur = rt.heap.get_object(cur).proto?;
+    }
+    None
 }
 
 fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<JsValue> {
