@@ -248,6 +248,7 @@ impl<'a> ModuleCompiler<'a> {
         func: &FuncNode,
         outer_envs: &[Vec<EnvVarInfo>],
         is_constructor: bool,
+        is_fn_expr: bool,
     ) -> Result<u32, String> {
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity: func.params.len() as u32,
@@ -267,7 +268,7 @@ impl<'a> ModuleCompiler<'a> {
             func.is_strict,
             false,
             func.is_arrow,
-            if !func.is_arrow && !func.is_method {
+            if is_fn_expr && !func.is_arrow && !func.is_method {
                 func.name.as_deref()
             } else {
                 None
@@ -1903,7 +1904,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         for hf in &hoisted_funcs {
             if let Some(name) = &hf.name {
                 let env_snap = self.all_envs_snapshot();
-                let child_idx = self.mc.compile_nested_function(hf, &env_snap, true)?;
+                let child_idx = self
+                    .mc
+                    .compile_nested_function(hf, &env_snap, true, false)?;
                 let tmp = self.alloc_slot();
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
@@ -2237,7 +2240,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 && let Some(name) = &f.name
             {
                 let env_snap = self.all_envs_snapshot();
-                let child_idx = self.mc.compile_nested_function(f, &env_snap, true)?;
+                let child_idx = self.mc.compile_nested_function(f, &env_snap, true, false)?;
                 let tmp = self.alloc_slot();
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
@@ -3095,7 +3098,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         ObjProp::Method(k, func) => {
                             self.compile_prop_key_to_slot(k, key_slot)?;
                             let env_snap = self.all_envs_snapshot();
-                            let child = self.mc.compile_nested_function(func, &env_snap, false)?;
+                            let child = self
+                                .mc
+                                .compile_nested_function(func, &env_snap, false, false)?;
                             let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                             self.body.local_get(P_RT);
                             self.body.i32_const(self.mc.script_id as i32);
@@ -3116,7 +3121,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let is_get = matches!(p, ObjProp::Getter(_, _));
                             self.compile_prop_key_to_slot(k, key_slot)?;
                             let env_snap = self.all_envs_snapshot();
-                            let child = self.mc.compile_nested_function(func, &env_snap, false)?;
+                            let child = self
+                                .mc
+                                .compile_nested_function(func, &env_snap, false, false)?;
                             let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                             self.body.local_get(P_RT);
                             self.body.i32_const(self.mc.script_id as i32);
@@ -3181,7 +3188,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Function(func) => {
                 let env_snap = self.all_envs_snapshot();
-                let child = self.mc.compile_nested_function(func, &env_snap, true)?;
+                let child = self
+                    .mc
+                    .compile_nested_function(func, &env_snap, true, true)?;
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
@@ -3193,7 +3202,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Arrow(func) => {
                 let env_snap = self.all_envs_snapshot();
-                let child = self.mc.compile_nested_function(func, &env_snap, false)?;
+                let child = self
+                    .mc
+                    .compile_nested_function(func, &env_snap, false, false)?;
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
@@ -3381,7 +3392,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let env_snap = self.all_envs_snapshot();
         let ctor_idx = self
             .mc
-            .compile_nested_function(ctor_node, &env_snap, true)?;
+            .compile_nested_function(ctor_node, &env_snap, true, false)?;
         let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
         self.body.local_get(P_RT);
         self.body.i32_const(self.mc.script_id as i32);
@@ -3416,7 +3427,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let env_snap = self.all_envs_snapshot();
             let child = self
                 .mc
-                .compile_nested_function(&el.func, &env_snap, false)?;
+                .compile_nested_function(&el.func, &env_snap, false, false)?;
             self.body.local_get(P_RT);
             self.body.i32_const(self.mc.script_id as i32);
             self.body.i32_const(child as i32);

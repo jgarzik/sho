@@ -282,6 +282,20 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_data(
         rt,
         num_ctor,
+        "MAX_VALUE",
+        JsValue::from_number(f64::MAX),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "MIN_VALUE",
+        JsValue::from_number(f64::from_bits(1)),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_data(
+        rt,
+        num_ctor,
         "MAX_SAFE_INTEGER",
         JsValue::from_number(9_007_199_254_740_991.0),
         PropertyAttrs::CONST_HIDDEN,

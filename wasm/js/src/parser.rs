@@ -146,11 +146,77 @@ impl Parser {
         })
     }
 
+    /// Parses a single `Statement` (ECMA-262: lexical `let`/`const`/`class`, and
+    /// `function` in strict mode, are forbidden directly as single-statement bodies
+    /// of `if`, `while`, `do`, `for`, or `label` without braces).
+    fn parse_single_stmt(&mut self) -> Result<Stmt, String> {
+        match self.cur_kind() {
+            TokenKind::Let | TokenKind::Const | TokenKind::Class => {
+                return Err(
+                    "SyntaxError: lexical declaration cannot appear in a single-statement context"
+                        .to_owned(),
+                );
+            }
+            TokenKind::Function if self.strict => {
+                return Err(
+                    "SyntaxError: function declaration cannot appear in strict single-statement context"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        self.parse_stmt()
+    }
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         self.enter()?;
         let res = self.parse_stmt_inner();
         self.leave();
         res
+    }
+
+    fn parse_if_stmt(&mut self) -> Result<Stmt, String> {
+        self.bump();
+        self.expect(&TokenKind::LParen)?;
+        let test = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        let cons = Box::new(self.parse_single_stmt()?);
+        let alt = if self.eat(&TokenKind::Else) {
+            Some(Box::new(self.parse_single_stmt()?))
+        } else {
+            None
+        };
+        Ok(Stmt::If { test, cons, alt })
+    }
+
+    fn parse_while_stmt(&mut self) -> Result<Stmt, String> {
+        self.bump();
+        self.expect(&TokenKind::LParen)?;
+        let test = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        self.loop_depth += 1;
+        let body = self.parse_single_stmt();
+        self.loop_depth -= 1;
+        Ok(Stmt::While {
+            test,
+            body: Box::new(body?),
+        })
+    }
+
+    fn parse_do_while_stmt(&mut self) -> Result<Stmt, String> {
+        self.bump();
+        self.loop_depth += 1;
+        let body = self.parse_single_stmt();
+        self.loop_depth -= 1;
+        let body = body?;
+        self.expect(&TokenKind::While)?;
+        self.expect(&TokenKind::LParen)?;
+        let test = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        let _ = self.eat(&TokenKind::Semi);
+        Ok(Stmt::DoWhile {
+            body: Box::new(body),
+            test,
+        })
     }
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
@@ -478,51 +544,6 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_if_stmt(&mut self) -> Result<Stmt, String> {
-        self.bump();
-        self.expect(&TokenKind::LParen)?;
-        let test = self.parse_expr()?;
-        self.expect(&TokenKind::RParen)?;
-        let cons = Box::new(self.parse_stmt()?);
-        let alt = if self.eat(&TokenKind::Else) {
-            Some(Box::new(self.parse_stmt()?))
-        } else {
-            None
-        };
-        Ok(Stmt::If { test, cons, alt })
-    }
-
-    fn parse_while_stmt(&mut self) -> Result<Stmt, String> {
-        self.bump();
-        self.expect(&TokenKind::LParen)?;
-        let test = self.parse_expr()?;
-        self.expect(&TokenKind::RParen)?;
-        self.loop_depth += 1;
-        let body = self.parse_stmt();
-        self.loop_depth -= 1;
-        Ok(Stmt::While {
-            test,
-            body: Box::new(body?),
-        })
-    }
-
-    fn parse_do_while_stmt(&mut self) -> Result<Stmt, String> {
-        self.bump();
-        self.loop_depth += 1;
-        let body = self.parse_stmt();
-        self.loop_depth -= 1;
-        let body = body?;
-        self.expect(&TokenKind::While)?;
-        self.expect(&TokenKind::LParen)?;
-        let test = self.parse_expr()?;
-        self.expect(&TokenKind::RParen)?;
-        let _ = self.eat(&TokenKind::Semi);
-        Ok(Stmt::DoWhile {
-            body: Box::new(body),
-            test,
-        })
-    }
-
     fn parse_for_stmt(&mut self) -> Result<Stmt, String> {
         self.bump();
         self.expect(&TokenKind::LParen)?;
@@ -561,7 +582,7 @@ impl Parser {
                 };
                 self.expect(&TokenKind::RParen)?;
                 self.loop_depth += 1;
-                let body = self.parse_stmt();
+                let body = self.parse_single_stmt();
                 self.loop_depth -= 1;
                 return Ok(if is_of {
                     Stmt::ForOf {
@@ -599,7 +620,7 @@ impl Parser {
                 };
                 self.expect(&TokenKind::RParen)?;
                 self.loop_depth += 1;
-                let body = self.parse_stmt();
+                let body = self.parse_single_stmt();
                 self.loop_depth -= 1;
                 return Ok(if is_of {
                     Stmt::ForOf {
@@ -634,7 +655,7 @@ impl Parser {
         self.expect(&TokenKind::RParen)?;
 
         self.loop_depth += 1;
-        let body = self.parse_stmt();
+        let body = self.parse_single_stmt();
         self.loop_depth -= 1;
         Ok(Stmt::For {
             init: init.map(Box::new),
@@ -1091,12 +1112,37 @@ impl Parser {
 
     fn parse_binary_expr(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut lhs = self.parse_unary_expr()?;
+        let mut saw_nullish = false;
+        let mut saw_and_or = false;
         while let Some((prec, right_assoc)) = self.binary_prec() {
             if prec < min_prec {
                 break;
             }
+            if matches!(self.cur_kind(), TokenKind::Nullish) {
+                if saw_and_or {
+                    return Err(
+                        "SyntaxError: cannot mix `??` with `&&` or `||` without parentheses"
+                            .to_owned(),
+                    );
+                }
+                saw_nullish = true;
+            } else if matches!(self.cur_kind(), TokenKind::And | TokenKind::Or) {
+                if saw_nullish {
+                    return Err(
+                        "SyntaxError: cannot mix `??` with `&&` or `||` without parentheses"
+                            .to_owned(),
+                    );
+                }
+                saw_and_or = true;
+            }
             let tok = self.bump();
-            let next_min = if right_assoc { prec } else { prec + 1 };
+            let next_min = if matches!(tok.kind, TokenKind::Nullish) {
+                4
+            } else if right_assoc {
+                prec
+            } else {
+                prec + 1
+            };
             let rhs = self.parse_binary_expr(next_min)?;
             lhs = match tok.kind {
                 TokenKind::And => Expr::Logical(LogicOp::And, Box::new(lhs), Box::new(rhs)),
