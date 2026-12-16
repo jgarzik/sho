@@ -548,6 +548,8 @@ pub struct GeneratorData {
     pub yield_val: JsValue,
     /// `true` if the last step suspended at a `yield`, `false` if it returned/completed.
     pub did_yield: bool,
+    /// `true` when `yield*` suspended with a raw inner iterator result object to return directly.
+    pub yield_raw_result: bool,
 }
 
 /// Settlement state of an ES6 `Promise` (ECMA-262 25.4).
@@ -561,8 +563,7 @@ pub enum PromiseState {
 /// Reaction record registered on a `Promise` via `.then()`.
 #[derive(Clone, Copy, Debug)]
 pub struct PromiseReaction {
-    /// Child promise capability `(promise, resolve, reject)` or `None` if unobserved.
-    pub child_promise: Option<GcRef>,
+    /// Child promise capability `(resolve, reject)`.
     pub resolve: JsValue,
     pub reject: JsValue,
     /// `onFulfilled` / `onRejected` callback (`JsValue::UNDEFINED` for identity/thrower).
@@ -577,7 +578,6 @@ pub struct PromiseData {
     pub result: JsValue,
     pub fulfill_reactions: Vec<PromiseReaction>,
     pub reject_reactions: Vec<PromiseReaction>,
-    pub handled: bool,
 }
 
 /// Specialized internal representation attached to a [`JsObject`].
@@ -1107,9 +1107,6 @@ impl Heap {
                                 for rx in
                                     p.fulfill_reactions.iter().chain(p.reject_reactions.iter())
                                 {
-                                    if let Some(cp) = rx.child_promise {
-                                        children.push(cp);
-                                    }
                                     if let Some(c) = rx.resolve.as_gc_ref() {
                                         children.push(c);
                                     }

@@ -5,10 +5,9 @@ use crate::compiler::eval_script_source;
 use crate::gc::{GenResumeKind, JsEnv, ObjectKind, PropertyAttrs, PropertySlot};
 use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
-    SYM_DONE, SYM_LENGTH, SYM_NEXT, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE,
-    SYM_WK_ITERATOR,
+    SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
 };
-use crate::runtime::Runtime;
+use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
 /// Shared unary operator tags between `compiler.rs` and `abi.rs`.
@@ -502,6 +501,7 @@ fn append_iterable_into_rooted_array(
         rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
+    let mut count = 0usize;
     loop {
         let step = match rt.iterator_step(iter, next_fn) {
             Ok(s) => s,
@@ -513,6 +513,13 @@ fn append_iterable_into_rooted_array(
         let Some(val) = step else {
             break;
         };
+        if count >= MAX_ITER_ELEMS {
+            rt.throw_range_error("Invalid array length");
+            let _ = rt.iterator_close(iter, true);
+            rt.shadow.pop_to(saved_sp);
+            return Err(JsThrow);
+        }
+        count += 1;
         if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(dst_arr_ref).kind {
             dst.push(val);
         }
@@ -845,11 +852,18 @@ pub extern "C" fn js_rt_iter_drain(
         let arr = rt.alloc_array(Vec::new());
         let arr_ref = arr.as_object_ref().unwrap();
         rt.shadow.set(dst_slot as usize, arr);
+        let mut count = 0usize;
         loop {
             let iter = rt.shadow.get(iter_slot as usize);
             let next_fn = rt.shadow.get(next_slot as usize);
             match rt.iterator_step(iter, next_fn) {
                 Ok(Some(v)) => {
+                    if count >= MAX_ITER_ELEMS {
+                        rt.throw_range_error("Invalid array length");
+                        let _ = rt.iterator_close(iter, true);
+                        return 1;
+                    }
+                    count += 1;
                     if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
                         elems.push(v);
                     }
@@ -933,6 +947,7 @@ pub extern "C" fn js_rt_gen_get_this(rt_ptr: u32, gen_slot: u32, dst_slot: u32) 
 /// Suspends the generator at `yield`: snapshots the active shadow frame and
 /// `cur_env` into `GeneratorData` and records `resume_pc` and `yield_val`.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn js_rt_gen_yield(
     rt_ptr: u32,
     gen_slot: u32,
@@ -941,6 +956,7 @@ pub extern "C" fn js_rt_gen_yield(
     resume_pc: u32,
     val_slot: u32,
     cur_env: u32,
+    raw_result: u32,
 ) {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
@@ -963,6 +979,7 @@ pub extern "C" fn js_rt_gen_yield(
             g.saved_env = saved_env;
             g.yield_val = yield_val;
             g.did_yield = true;
+            g.yield_raw_result = raw_result != 0;
         }
     });
 }
@@ -1030,29 +1047,30 @@ pub extern "C" fn js_rt_env_load_slot(rt_ptr: u32, src_slot: u32) -> u32 {
     })
 }
 
-/// Executes one ECMA-262 14.4.14 `yield*` delegation step against `iter_slot`.
+/// Executes one ECMA-262 14.4.14 `yield*` delegation step against `(iter_slot, next_slot)`.
 ///
 /// `kind`: `0` = Next, `1` = Return, `2` = Throw.
 /// Returns:
-/// - `0`: delegate yielded a value (written to `out_slot`) -> outer generator must suspend
-/// - `1`: delegate finished normally (final value in `out_slot`) -> `yield*` expression evaluates to `out_slot`
+/// - `0`: delegate yielded a raw IteratorResult object (written verbatim to `out_slot`) -> outer generator must suspend with `raw_result = 1`
+/// - `1`: delegate finished normally (final `.value` in `out_slot`) -> `yield*` expression evaluates to `out_slot`
 /// - `2`: threw an exception (`pending_exception` set) -> unwind outer generator
 /// - `3`: delegate completed via `.return()` (final return value in `out_slot`) -> outer generator must return `out_slot`
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_gen_delegate_step(
     rt_ptr: u32,
     iter_slot: u32,
+    next_slot: u32,
     kind: u32,
     send_slot: u32,
     out_slot: u32,
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let iter = rt.shadow.get(iter_slot as usize);
+        let next_fn = rt.shadow.get(next_slot as usize);
         let send_val = rt.shadow.get(send_slot as usize);
         let saved_sp = rt.shadow.sp();
         let step_res: JsResult<i32> = (|| {
             if kind == GenResumeKind::Next as u32 {
-                let next_fn = rt.get_property_sym(iter, SYM_NEXT)?;
                 let res = rt.call_value(next_fn, iter, &[send_val])?;
                 if !res.is_object() {
                     rt.throw_type_error("Iterator result is not an object");
@@ -1063,10 +1081,13 @@ pub extern "C" fn js_rt_gen_delegate_step(
                     return Err(JsThrow);
                 }
                 let done_v = rt.get_property_sym(res, SYM_DONE)?;
-                let done = rt.to_boolean(done_v);
-                let val = rt.get_property_sym(res, SYM_VALUE)?;
-                rt.shadow.set(out_slot as usize, val);
-                return Ok(if done { 1 } else { 0 });
+                if rt.to_boolean(done_v) {
+                    let val = rt.get_property_sym(res, SYM_VALUE)?;
+                    rt.shadow.set(out_slot as usize, val);
+                    return Ok(1);
+                }
+                rt.shadow.set(out_slot as usize, res);
+                return Ok(0);
             }
             if kind == GenResumeKind::Throw as u32 {
                 // Clear pending_exception before invoking inner .throw()
@@ -1083,10 +1104,13 @@ pub extern "C" fn js_rt_gen_delegate_step(
                         return Err(JsThrow);
                     }
                     let done_v = rt.get_property_sym(res, SYM_DONE)?;
-                    let done = rt.to_boolean(done_v);
-                    let val = rt.get_property_sym(res, SYM_VALUE)?;
-                    rt.shadow.set(out_slot as usize, val);
-                    return Ok(if done { 1 } else { 0 });
+                    if rt.to_boolean(done_v) {
+                        let val = rt.get_property_sym(res, SYM_VALUE)?;
+                        rt.shadow.set(out_slot as usize, val);
+                        return Ok(1);
+                    }
+                    rt.shadow.set(out_slot as usize, res);
+                    return Ok(0);
                 }
                 rt.iterator_close(iter, false)?;
                 rt.throw_type_error("The iterator does not provide a 'throw' method");
@@ -1108,10 +1132,13 @@ pub extern "C" fn js_rt_gen_delegate_step(
                 return Err(JsThrow);
             }
             let done_v = rt.get_property_sym(res, SYM_DONE)?;
-            let done = rt.to_boolean(done_v);
-            let val = rt.get_property_sym(res, SYM_VALUE)?;
-            rt.shadow.set(out_slot as usize, val);
-            Ok(if done { 3 } else { 0 })
+            if rt.to_boolean(done_v) {
+                let val = rt.get_property_sym(res, SYM_VALUE)?;
+                rt.shadow.set(out_slot as usize, val);
+                return Ok(3);
+            }
+            rt.shadow.set(out_slot as usize, res);
+            Ok(0)
         })();
         rt.shadow.pop_to(saved_sp);
         step_res.unwrap_or(2)
@@ -1243,6 +1270,67 @@ pub extern "C" fn js_rt_call_spread(
             Vec::new()
         };
         match rt.call_value(callee, this_arg, &args) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_super_call(
+    rt_ptr: u32,
+    callee_slot: u32,
+    this_slot: u32,
+    args_base: u32,
+    argc: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let this_arg = rt.shadow.get(this_slot as usize);
+        let mut args = Vec::with_capacity(argc as usize);
+        for i in 0..argc {
+            args.push(rt.shadow.get((args_base + i) as usize));
+        }
+        let prev = std::mem::replace(&mut rt.in_super_call, true);
+        let res = rt.call_value(callee, this_arg, &args);
+        rt.in_super_call = prev;
+        match res {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_super_call_spread(
+    rt_ptr: u32,
+    callee_slot: u32,
+    this_slot: u32,
+    args_arr_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let this_arg = rt.shadow.get(this_slot as usize);
+        let args_arr = rt.shadow.get(args_arr_slot as usize);
+        let args = if let Some(r) = args_arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            elems.clone()
+        } else {
+            Vec::new()
+        };
+        let prev = std::mem::replace(&mut rt.in_super_call, true);
+        let res = rt.call_value(callee, this_arg, &args);
+        rt.in_super_call = prev;
+        match res {
             Ok(v) => {
                 rt.shadow.set(dst as usize, v);
                 0

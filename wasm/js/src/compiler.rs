@@ -1359,8 +1359,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     /// Suspends the generator with `val_slot` and sets `resume_pc` for the next `.next()/.return()/.throw()`.
-    fn emit_gen_suspend(&mut self, val_slot: u32, resume_pc: u32) {
-        let f_yield = self.mc.import_fn("js_rt_gen_yield", 7, false);
+    fn emit_gen_suspend(&mut self, val_slot: u32, resume_pc: u32, raw_result: bool) {
+        let f_yield = self.mc.import_fn("js_rt_gen_yield", 8, false);
         let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
         self.body.local_get(P_RT);
         self.body.local_get(P_THIS);
@@ -1369,6 +1369,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(resume_pc as i32);
         self.emit_abs_slot(val_slot);
         self.body.local_get(self.l_cur_env);
+        self.body.i32_const(i32::from(raw_result));
         self.body.call(f_yield);
         self.body.local_get(P_RT);
         self.body.local_get(self.l_frame_base);
@@ -5245,7 +5246,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } else {
                     self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
                 }
-                self.emit_invoke_with_args(sup_slot, this_slot, args, dst, false)?;
+                self.emit_invoke_with_args(sup_slot, this_slot, args, dst, InvokeKind::SuperCall)?;
                 Ok(())
             }
             Expr::SuperMember(prop) => {
@@ -5295,7 +5296,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_store_undefined(val_slot);
             }
             let resume_bb = self.new_gen_block();
-            self.emit_gen_suspend(val_slot, resume_bb);
+            self.emit_gen_suspend(val_slot, resume_bb, false);
 
             self.switch_gen_block(resume_bb);
             let f_info = self.mc.import_fn("js_rt_gen_resume_info", 3, true);
@@ -5359,21 +5360,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(step_bb);
 
         self.switch_gen_block(step_bb);
-        let f_dstep = self.mc.import_fn("js_rt_gen_delegate_step", 5, true);
+        let f_dstep = self.mc.import_fn("js_rt_gen_delegate_step", 6, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
         self.emit_slot_i32_get(kind_slot);
         self.emit_abs_slot(send_slot);
         self.emit_abs_slot(out_slot);
         self.body.call(f_dstep);
         self.body.local_set(self.l_tmp_i32_a);
 
-        // 0 => delegate yielded -> suspend outer generator
+        // 0 => delegate yielded -> suspend outer generator with raw IteratorResult
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_eqz();
         self.body.if_void();
         self.wasm_depth += 1;
-        self.emit_gen_suspend(out_slot, resume_bb);
+        self.emit_gen_suspend(out_slot, resume_bb, true);
         self.body.end();
         self.wasm_depth -= 1;
 
@@ -6217,12 +6219,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.wasm_depth += 1;
             self.emit_store_undefined(dst);
             self.body.else_op();
-            self.emit_invoke_with_args(callee_slot, this_slot, args, dst, false)?;
+            self.emit_invoke_with_args(callee_slot, this_slot, args, dst, InvokeKind::Call)?;
             self.body.end();
             self.wasm_depth -= 1;
             Ok(())
         } else {
-            self.emit_invoke_with_args(callee_slot, this_slot, args, dst, false)
+            self.emit_invoke_with_args(callee_slot, this_slot, args, dst, InvokeKind::Call)
         }
     }
 
@@ -6230,7 +6232,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let callee_slot = self.alloc_slot();
         self.compile_expr(callee, callee_slot)?;
         let dummy_this = self.alloc_slot();
-        self.emit_invoke_with_args(callee_slot, dummy_this, args, dst, true)
+        self.emit_invoke_with_args(callee_slot, dummy_this, args, dst, InvokeKind::Construct)
     }
 
     fn emit_invoke_with_args(
@@ -6239,7 +6241,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         this_slot: u32,
         args: &[CallArg],
         dst: u32,
-        is_construct: bool,
+        kind: InvokeKind,
     ) -> Result<(), String> {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if has_spread {
@@ -6270,21 +6272,29 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                 }
             }
-            if is_construct {
-                let f = self.mc.import_fn("js_rt_construct_spread", 4, true);
-                self.body.local_get(P_RT);
-                self.emit_abs_slot(callee_slot);
-                self.emit_abs_slot(arr_slot);
-                self.emit_abs_slot(dst);
-                self.body.call(f);
-            } else {
-                let f = self.mc.import_fn("js_rt_call_spread", 5, true);
-                self.body.local_get(P_RT);
-                self.emit_abs_slot(callee_slot);
-                self.emit_abs_slot(this_slot);
-                self.emit_abs_slot(arr_slot);
-                self.emit_abs_slot(dst);
-                self.body.call(f);
+            match kind {
+                InvokeKind::Construct => {
+                    let f = self.mc.import_fn("js_rt_construct_spread", 4, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(callee_slot);
+                    self.emit_abs_slot(arr_slot);
+                    self.emit_abs_slot(dst);
+                    self.body.call(f);
+                }
+                InvokeKind::Call | InvokeKind::SuperCall => {
+                    let name = if matches!(kind, InvokeKind::SuperCall) {
+                        "js_rt_super_call_spread"
+                    } else {
+                        "js_rt_call_spread"
+                    };
+                    let f = self.mc.import_fn(name, 5, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(callee_slot);
+                    self.emit_abs_slot(this_slot);
+                    self.emit_abs_slot(arr_slot);
+                    self.emit_abs_slot(dst);
+                    self.body.call(f);
+                }
             }
             self.emit_check_throw();
             return Ok(());
@@ -6296,27 +6306,42 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let CallArg::Expr(e) = a else { unreachable!() };
             self.compile_expr(e, args_base + i as u32)?;
         }
-        if is_construct {
-            let f = self.mc.import_fn("js_rt_construct", 5, true);
-            self.body.local_get(P_RT);
-            self.emit_abs_slot(callee_slot);
-            self.emit_abs_slot(args_base);
-            self.body.i32_const(argc as i32);
-            self.emit_abs_slot(dst);
-            self.body.call(f);
-        } else {
-            let f = self.mc.import_fn("js_rt_call", 6, true);
-            self.body.local_get(P_RT);
-            self.emit_abs_slot(callee_slot);
-            self.emit_abs_slot(this_slot);
-            self.emit_abs_slot(args_base);
-            self.body.i32_const(argc as i32);
-            self.emit_abs_slot(dst);
-            self.body.call(f);
+        match kind {
+            InvokeKind::Construct => {
+                let f = self.mc.import_fn("js_rt_construct", 5, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(callee_slot);
+                self.emit_abs_slot(args_base);
+                self.body.i32_const(argc as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+            }
+            InvokeKind::Call | InvokeKind::SuperCall => {
+                let name = if matches!(kind, InvokeKind::SuperCall) {
+                    "js_rt_super_call"
+                } else {
+                    "js_rt_call"
+                };
+                let f = self.mc.import_fn(name, 6, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(callee_slot);
+                self.emit_abs_slot(this_slot);
+                self.emit_abs_slot(args_base);
+                self.body.i32_const(argc as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+            }
         }
         self.emit_check_throw();
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum InvokeKind {
+    Call,
+    Construct,
+    SuperCall,
 }
 
 fn binop_code(op: BinOp) -> u32 {

@@ -452,12 +452,21 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err("Short \\uXXXX escape in JSON".to_owned());
+        };
+        let mut val = 0u16;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return Err("Invalid hex escape in JSON".to_owned()),
+            };
+            val = (val << 4) | d;
         }
-        let hex = &self.src[self.pos..self.pos + 4];
         self.pos += 4;
-        u16::from_str_radix(hex, 16).map_err(|_| "Invalid hex escape in JSON".to_owned())
+        Ok(val)
     }
 
     fn parse_number(&mut self) -> Result<JsValue, String> {

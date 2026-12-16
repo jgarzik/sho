@@ -30,9 +30,7 @@ pub const SYM_DONE: SymId = SymId(18);
 pub const SYM_RETURN: SymId = SymId(19);
 pub const SYM_THROW: SymId = SymId(20);
 pub const SYM_THEN: SymId = SymId(21);
-pub const SYM_CATCH: SymId = SymId(22);
-pub const SYM_FINALLY: SymId = SymId(23);
-pub const SYM_DESCRIPTION: SymId = SymId(24);
+pub const SYM_DESCRIPTION: SymId = SymId(22);
 
 /// Realm-stable well-known ES6 Symbol IDs (`JsValue::from_symbol(JS_SYM_*)`).
 pub const JS_SYM_ITERATOR: u32 = 1;
@@ -56,12 +54,6 @@ pub const SYM_WK_TO_STRING_TAG: SymId = SymId::from_js_symbol(JS_SYM_TO_STRING_T
 pub const SYM_WK_HAS_INSTANCE: SymId = SymId::from_js_symbol(JS_SYM_HAS_INSTANCE);
 pub const SYM_WK_IS_CONCAT_SPREADABLE: SymId = SymId::from_js_symbol(JS_SYM_IS_CONCAT_SPREADABLE);
 pub const SYM_WK_SPECIES: SymId = SymId::from_js_symbol(JS_SYM_SPECIES);
-pub const SYM_WK_UNSCOPABLES: SymId = SymId::from_js_symbol(JS_SYM_UNSCOPABLES);
-pub const SYM_WK_MATCH: SymId = SymId::from_js_symbol(JS_SYM_MATCH);
-pub const SYM_WK_REPLACE: SymId = SymId::from_js_symbol(JS_SYM_REPLACE);
-pub const SYM_WK_SEARCH: SymId = SymId::from_js_symbol(JS_SYM_SEARCH);
-pub const SYM_WK_SPLIT: SymId = SymId::from_js_symbol(JS_SYM_SPLIT);
-pub const SYM_WK_ASYNC_ITERATOR: SymId = SymId::from_js_symbol(JS_SYM_ASYNC_ITERATOR);
 
 pub const WELL_KNOWN_SYMBOLS: &[(u32, &str, &str)] = &[
     (JS_SYM_ITERATOR, "iterator", "Symbol.iterator"),
@@ -109,8 +101,6 @@ const WELL_KNOWN: &[&str] = &[
     "return",
     "throw",
     "then",
-    "catch",
-    "finally",
     "description",
 ];
 
