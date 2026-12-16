@@ -2962,3 +2962,95 @@ fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
         r#"{"isoOk":true,"wrapOk":true,"boundaryOk":true,"impOk":true}"#
     );
 }
+
+#[test]
+fn webassembly_js_api_backed_by_ring_enter() {
+    let replies = eval_batch(&[
+        r#"
+        // Valid WebAssembly binary exporting:
+        //   add(i32, i32) -> i32   = a + b
+        //   mul64(i64, i64) -> i64 = a * b
+        // plus a custom section "meta" containing bytes [1, 2, 3].
+        const wasmBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            // Type section (id=1): 2 types: (i32,i32)->i32 and (i64,i64)->i64
+            0x01, 0x0d, 0x02,
+            0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+            0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e,
+            // Function section (id=3): func 0 -> type 0, func 1 -> type 1
+            0x03, 0x03, 0x02, 0x00, 0x01,
+            // Export section (id=7): "add" -> func 0, "mul64" -> func 1
+            0x07, 0x0f, 0x02,
+            0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+            0x05, 0x6d, 0x75, 0x6c, 0x36, 0x34, 0x00, 0x01,
+            // Code section (id=10):
+            //   body 0: local.get 0, local.get 1, i32.add, end
+            //   body 1: local.get 0, local.get 1, i64.mul, end
+            0x0a, 0x11, 0x02,
+            0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+            0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x7e, 0x0b,
+            // Custom section (id=0): name="meta", payload=[1,2,3]
+            0x00, 0x08, 0x04, 0x6d, 0x65, 0x74, 0x61, 0x01, 0x02, 0x03,
+        ]);
+        const badBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x99, 0x00, 0x00, 0x00]);
+
+        // 1. validate + synchronous Module / Instance + native x64 execution of i32 & i64 exports
+        const valOk = WebAssembly.validate(wasmBytes) === true && WebAssembly.validate(badBytes) === false;
+        const mod = new WebAssembly.Module(wasmBytes);
+        const exps = WebAssembly.Module.exports(mod);
+        const custom = WebAssembly.Module.customSections(mod, "meta");
+        const customBytes = new Uint8Array(custom[0]);
+        const inst = new WebAssembly.Instance(mod);
+        const execOk =
+            inst.exports.add(20, 22) === 42 &&
+            inst.exports.mul64(1000000000n, 3000000000n) === 3000000000000000000n &&
+            exps.length === 2 && exps[0].name === "add" && exps[0].kind === "function" &&
+            exps[1].name === "mul64" &&
+            WebAssembly.Module.imports(mod).length === 0 &&
+            custom.length === 1 && customBytes[0] === 1 && customBytes[2] === 3;
+
+        // 2. CompileError on invalid bytes
+        let compErrOk = false;
+        try { new WebAssembly.Module(badBytes); } catch (e) { compErrOk = e instanceof WebAssembly.CompileError && e instanceof Error; }
+
+        // 3. Memory, Table, Global
+        const mem = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+        const dv0 = new Uint8Array(mem.buffer);
+        dv0[0] = 0xAB;
+        const oldPages = mem.grow(1);
+        const dv1 = new Uint8Array(mem.buffer);
+        let memMaxErr = false;
+        try { mem.grow(1); } catch (e) { memMaxErr = e instanceof RangeError; }
+
+        const tbl = new WebAssembly.Table({ element: "anyfunc", initial: 2, maximum: 4 });
+        tbl.set(1, inst.exports.add);
+        const oldTblLen = tbl.grow(1, null);
+
+        const g = new WebAssembly.Global({ value: "i32", mutable: true }, 10);
+        g.value = 55;
+        const gi64 = new WebAssembly.Global({ value: "i64", mutable: false }, 99n);
+        let immutErr = false;
+        try { gi64.value = 1n; } catch (e) { immutErr = e instanceof TypeError; }
+
+        const objsOk =
+            oldPages === 1 && dv1.byteLength === 131072 && dv1[0] === 0xAB && memMaxErr &&
+            oldTblLen === 2 && tbl.length === 3 && tbl.get(1)(3, 4) === 7 &&
+            g.value === 55 && +g === 55 && gi64.value === 99n && immutErr &&
+            Object.prototype.toString.call(WebAssembly) === "[object WebAssembly]";
+
+        // 4. Async compile + instantiate
+        globalThis.__wasmRes = { valOk, execOk, compErrOk, objsOk };
+        WebAssembly.instantiate(wasmBytes).then(({ module, instance }) => {
+            globalThis.__wasmRes.asyncOk =
+                module instanceof WebAssembly.Module &&
+                instance instanceof WebAssembly.Instance &&
+                instance.exports.add(100, 23) === 123;
+        });
+        "#,
+        "JSON.stringify(globalThis.__wasmRes)",
+    ]);
+    assert_eq!(
+        replies[1],
+        r#"{"valOk":true,"execOk":true,"compErrOk":true,"objsOk":true,"asyncOk":true}"#
+    );
+}

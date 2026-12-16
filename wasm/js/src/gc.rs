@@ -250,6 +250,29 @@ pub enum NativeFn {
     ShadowRealmCtor,
     ShadowRealmProtoEvaluate,
     ShadowRealmProtoImportValue,
+    // WebAssembly JS API
+    WasmValidate,
+    WasmCompile,
+    WasmInstantiate,
+    WasmCompileErrorCtor,
+    WasmLinkErrorCtor,
+    WasmRuntimeErrorCtor,
+    WasmModuleCtor,
+    WasmModuleExports,
+    WasmModuleImports,
+    WasmModuleCustomSections,
+    WasmInstanceCtor,
+    WasmMemoryCtor,
+    WasmMemoryProtoGetBuffer,
+    WasmMemoryProtoGrow,
+    WasmTableCtor,
+    WasmTableProtoGetLength,
+    WasmTableProtoGet,
+    WasmTableProtoSet,
+    WasmTableProtoGrow,
+    WasmGlobalCtor,
+    WasmGlobalProtoGetValue,
+    WasmGlobalProtoSetValue,
     // Object constructor & prototype
     ObjectCtor,
     ObjectCreate,
@@ -668,6 +691,11 @@ pub enum JsFunction {
     WrappedRealmFn { realm_id: u32, target: GcRef },
     /// Reverse-wrapped callable passed into a `ShadowRealm` (child -> parent).
     ParentRealmFn { target: GcRef },
+    /// Exported WebAssembly function backed by `__indirect_function_table` slot.
+    WasmExportFn {
+        table_slot: u32,
+        sig: Box<crate::wasm_api::WasmFuncSig>,
+    },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -1036,6 +1064,10 @@ pub enum ObjectKind {
     TypedArray(TypedArrayData),
     /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
     ShadowRealm(u32),
+    WasmModule(Box<crate::wasm_api::WasmModuleData>),
+    WasmMemory(crate::wasm_api::WasmMemoryData),
+    WasmTable(crate::wasm_api::WasmTableData),
+    WasmGlobal(crate::wasm_api::WasmGlobalData),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
@@ -1555,7 +1587,8 @@ impl Heap {
                                 }
                                 ObjectKind::Function(
                                     JsFunction::WrappedRealmFn { .. }
-                                    | JsFunction::ParentRealmFn { .. },
+                                    | JsFunction::ParentRealmFn { .. }
+                                    | JsFunction::WasmExportFn { .. },
                                 ) => {}
                                 ObjectKind::Proxy(p) => {
                                     if let Some(t) = p.target {
@@ -1669,7 +1702,23 @@ impl Heap {
                                 | ObjectKind::PromiseAllCounter(_)
                                 | ObjectKind::Date(_)
                                 | ObjectKind::ArrayBuffer(_)
-                                | ObjectKind::ShadowRealm(_) => {}
+                                | ObjectKind::ShadowRealm(_)
+                                | ObjectKind::WasmModule(_) => {}
+                                ObjectKind::WasmMemory(m) => {
+                                    children.push(m.buffer);
+                                }
+                                ObjectKind::WasmTable(t) => {
+                                    for &v in &t.elements {
+                                        if let Some(c) = v.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                }
+                                ObjectKind::WasmGlobal(g) => {
+                                    if let Some(c) = g.value.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
                                 ObjectKind::DataView(dv) => {
                                     children.push(dv.buffer);
                                 }

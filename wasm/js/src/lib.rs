@@ -28,6 +28,7 @@ pub mod runtime;
 pub mod shadow_realm;
 pub mod typed_array;
 pub mod value;
+pub mod wasm_api;
 pub mod wasm_emit;
 
 #[cfg(test)]

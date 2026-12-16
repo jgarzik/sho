@@ -1019,6 +1019,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     crate::date::install_date_builtins(rt, global);
     crate::typed_array::install_typed_array_builtins(rt, global);
     crate::shadow_realm::install_shadow_realm(rt);
+    crate::wasm_api::install_webassembly(rt);
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
@@ -1230,6 +1231,55 @@ pub fn call_native(
         }
         NativeFn::ShadowRealmProtoImportValue => {
             crate::shadow_realm::shadow_realm_import_value(rt, this_arg, arg(0), arg(1))
+        }
+        NativeFn::WasmValidate => crate::wasm_api::wasm_validate(rt, arg(0)),
+        NativeFn::WasmCompile => crate::wasm_api::wasm_compile(rt, arg(0)),
+        NativeFn::WasmInstantiate => crate::wasm_api::wasm_instantiate(rt, arg(0)),
+        NativeFn::WasmCompileErrorCtor => crate::wasm_api::wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_compile_error_proto,
+            "CompileError",
+            arg(0),
+        ),
+        NativeFn::WasmLinkErrorCtor => crate::wasm_api::wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_link_error_proto,
+            "LinkError",
+            arg(0),
+        ),
+        NativeFn::WasmRuntimeErrorCtor => crate::wasm_api::wasm_error_ctor(
+            rt,
+            rt.intrinsics.wasm_runtime_error_proto,
+            "RuntimeError",
+            arg(0),
+        ),
+        NativeFn::WasmModuleCtor => crate::wasm_api::wasm_module_ctor(rt, is_construct, arg(0)),
+        NativeFn::WasmModuleExports => crate::wasm_api::wasm_module_exports(rt, arg(0)),
+        NativeFn::WasmModuleImports => crate::wasm_api::wasm_module_imports(rt, arg(0)),
+        NativeFn::WasmModuleCustomSections => {
+            crate::wasm_api::wasm_module_custom_sections(rt, arg(0), arg(1))
+        }
+        NativeFn::WasmInstanceCtor => crate::wasm_api::wasm_instance_ctor(rt, is_construct, arg(0)),
+        NativeFn::WasmMemoryCtor => crate::wasm_api::wasm_memory_ctor(rt, is_construct, arg(0)),
+        NativeFn::WasmMemoryProtoGetBuffer => crate::wasm_api::wasm_memory_get_buffer(rt, this_arg),
+        NativeFn::WasmMemoryProtoGrow => crate::wasm_api::wasm_memory_grow(rt, this_arg, arg(0)),
+        NativeFn::WasmTableCtor => {
+            crate::wasm_api::wasm_table_ctor(rt, is_construct, arg(0), arg(1))
+        }
+        NativeFn::WasmTableProtoGetLength => crate::wasm_api::wasm_table_get_length(rt, this_arg),
+        NativeFn::WasmTableProtoGet => crate::wasm_api::wasm_table_get(rt, this_arg, arg(0)),
+        NativeFn::WasmTableProtoSet => {
+            crate::wasm_api::wasm_table_set(rt, this_arg, arg(0), arg(1))
+        }
+        NativeFn::WasmTableProtoGrow => {
+            crate::wasm_api::wasm_table_grow(rt, this_arg, arg(0), arg(1))
+        }
+        NativeFn::WasmGlobalCtor => {
+            crate::wasm_api::wasm_global_ctor(rt, is_construct, arg(0), arg(1))
+        }
+        NativeFn::WasmGlobalProtoGetValue => crate::wasm_api::wasm_global_get_value(rt, this_arg),
+        NativeFn::WasmGlobalProtoSetValue => {
+            crate::wasm_api::wasm_global_set_value(rt, this_arg, arg(0))
         }
 
         // ---- Object ----

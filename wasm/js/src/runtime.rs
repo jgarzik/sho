@@ -201,6 +201,14 @@ pub struct Intrinsics {
     pub array_proto_values: GcRef,
     pub eval_fn: GcRef,
     pub shadow_realm_proto: GcRef,
+    pub wasm_compile_error_proto: GcRef,
+    pub wasm_link_error_proto: GcRef,
+    pub wasm_runtime_error_proto: GcRef,
+    pub wasm_module_proto: GcRef,
+    pub wasm_instance_proto: GcRef,
+    pub wasm_memory_proto: GcRef,
+    pub wasm_table_proto: GcRef,
+    pub wasm_global_proto: GcRef,
 }
 
 impl Intrinsics {
@@ -250,6 +258,14 @@ impl Intrinsics {
             self.array_proto_values,
             self.eval_fn,
             self.shadow_realm_proto,
+            self.wasm_compile_error_proto,
+            self.wasm_link_error_proto,
+            self.wasm_runtime_error_proto,
+            self.wasm_module_proto,
+            self.wasm_instance_proto,
+            self.wasm_memory_proto,
+            self.wasm_table_proto,
+            self.wasm_global_proto,
         ];
         out.extend_from_slice(&self.typed_array_protos);
         out.extend_from_slice(&self.typed_array_ctors);
@@ -383,6 +399,14 @@ impl Runtime {
         let regexp_string_iterator_proto =
             heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let shadow_realm_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_compile_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let wasm_link_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let wasm_runtime_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let wasm_module_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_instance_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_memory_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_table_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_global_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -433,6 +457,14 @@ impl Runtime {
             array_proto_values: object_proto,
             eval_fn: object_proto,
             shadow_realm_proto,
+            wasm_compile_error_proto,
+            wasm_link_error_proto,
+            wasm_runtime_error_proto,
+            wasm_module_proto,
+            wasm_instance_proto,
+            wasm_memory_proto,
+            wasm_table_proto,
+            wasm_global_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
@@ -3818,6 +3850,9 @@ impl Runtime {
             JsFunction::ParentRealmFn { target } => {
                 crate::shadow_realm::call_wrapped_parent_fn(self, target, args)
             }
+            JsFunction::WasmExportFn { table_slot, sig } => {
+                crate::wasm_api::call_wasm_export_fn(self, table_slot, &sig, args)
+            }
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
@@ -3939,7 +3974,8 @@ impl Runtime {
             | JsFunction::ProxyRevoke { .. }
             | JsFunction::ModuleGetter { .. }
             | JsFunction::WrappedRealmFn { .. }
-            | JsFunction::ParentRealmFn { .. } => {
+            | JsFunction::ParentRealmFn { .. }
+            | JsFunction::WasmExportFn { .. } => {
                 self.throw_type_error("Function is not a constructor");
                 Err(JsThrow)
             }
