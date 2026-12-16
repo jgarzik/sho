@@ -2808,3 +2808,58 @@ fn es2024_unicode_property_escapes_and_v_flag() {
     );
     assert_eq!(out, "[true,true]");
 }
+
+#[test]
+fn host_timers_and_event_loop_over_op_timeout() {
+    let replies = eval_batch(&[
+        r#"
+        const log = [];
+        const t0 = Date.now();
+        let elapsed = 0;
+
+        queueMicrotask(() => log.push("micro1"));
+        Promise.resolve().then(() => log.push("prom1"));
+
+        const cancelled = setTimeout(() => log.push("NEVER"), 5);
+        clearTimeout(cancelled);
+
+        setTimeout((a, b) => {
+            log.push("t1:" + (a + b));
+            queueMicrotask(() => log.push("t1-micro"));
+        }, 15, 20, 22);
+
+        setTimeout(() => {
+            elapsed = Date.now() - t0;
+            log.push("t2");
+        }, 35);
+
+        let count = 0;
+        const iv = setInterval(() => {
+            count++;
+            log.push("iv:" + count);
+            if (count === 3) clearInterval(iv);
+        }, 8);
+
+        let badMicro = false;
+        try { queueMicrotask(123); } catch (e) { badMicro = e instanceof TypeError; }
+
+        log.push("sync");
+        globalThis.__timerSummary = () => JSON.stringify({
+            badMicro,
+            hasSyncFirst: log[0] === "sync",
+            hasMicroBeforeTimers: log[1] === "micro1" && log[2] === "prom1",
+            noCancelled: !log.includes("NEVER"),
+            hasT1Args: log.includes("t1:42"),
+            hasT1MicroImmediatelyAfterT1: log.indexOf("t1-micro") === log.indexOf("t1:42") + 1,
+            hasAll3Intervals: log.includes("iv:1") && log.includes("iv:2") && log.includes("iv:3") && !log.includes("iv:4"),
+            hasT2Last: log[log.length - 1] === "t2",
+            realDelayOk: elapsed >= 25,
+        });
+        "#,
+        "globalThis.__timerSummary()",
+    ]);
+    assert_eq!(
+        replies[1],
+        r#"{"badMicro":true,"hasSyncFirst":true,"hasMicroBeforeTimers":true,"noCancelled":true,"hasT1Args":true,"hasT1MicroImmediatelyAfterT1":true,"hasAll3Intervals":true,"hasT2Last":true,"realDelayOk":true}"#
+    );
+}

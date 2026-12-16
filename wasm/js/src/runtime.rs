@@ -87,7 +87,7 @@ impl ToPrimitiveHint {
     }
 }
 
-/// Queued ECMA-262 Promise Job executed in FIFO order during microtask draining.
+/// Queued ECMA-262 Promise / `queueMicrotask` Job executed in FIFO order during microtask draining.
 #[derive(Clone, Debug)]
 pub enum Microtask {
     Reaction {
@@ -99,6 +99,17 @@ pub enum Microtask {
         thenable: JsValue,
         then_fn: JsValue,
     },
+    Callback(JsValue),
+}
+
+/// Active timer scheduled by `setTimeout` / `setInterval` (GC-rooted).
+#[derive(Clone, Debug)]
+pub struct TimerEntry {
+    pub id: u32,
+    pub callback: JsValue,
+    pub args: Vec<JsValue>,
+    pub due_ms: i64,
+    pub interval_ms: Option<i64>,
 }
 
 /// Pre-allocated intrinsic prototype references owned by a realm.
@@ -227,6 +238,10 @@ pub struct Runtime {
     pub global_lex: Vec<(SymId, JsValue, bool)>,
     /// FIFO ECMAScript Promise microtask job queue.
     pub microtasks: VecDeque<Microtask>,
+    /// Active macrotask timers scheduled by `setTimeout` / `setInterval` (GC-rooted).
+    pub timers: Vec<TimerEntry>,
+    /// Next positive timer handle ID returned by `setTimeout` / `setInterval`.
+    pub next_timer_id: u32,
     /// Hook for indirect `eval()` / `Function()` compilation.
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Hook for direct `eval()` compilation with caller lexical scope.
@@ -384,6 +399,8 @@ impl Runtime {
             symbol_registry_rev: HashMap::new(),
             global_lex: Vec::new(),
             microtasks: VecDeque::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
             eval_compiler: None,
             direct_eval_compiler: None,
             scripts: Vec::new(),
@@ -486,6 +503,21 @@ impl Runtime {
                     if let Some(r) = then_fn.as_gc_ref() {
                         roots.push(r);
                     }
+                }
+                Microtask::Callback(cb) => {
+                    if let Some(r) = cb.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+            }
+        }
+        for t in &self.timers {
+            if let Some(r) = t.callback.as_gc_ref() {
+                roots.push(r);
+            }
+            for &a in &t.args {
+                if let Some(r) = a.as_gc_ref() {
+                    roots.push(r);
                 }
             }
         }
@@ -5601,9 +5633,85 @@ impl Runtime {
                         let _ = self.call_value(reaction.resolve, JsValue::UNDEFINED, &[out_val]);
                     }
                 }
+                Microtask::Callback(cb) => {
+                    if self.shadow.push(cb).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    let _ = self.call_value(cb, JsValue::UNDEFINED, &[]);
+                    self.pending_exception = JsValue::UNDEFINED;
+                }
             }
             self.shadow.pop_to(saved_sp);
             self.pending_exception = saved_exc;
+        }
+    }
+
+    /// Runs the guest event loop until all queued microtasks and active
+    /// `setTimeout`/`setInterval` timers have completed, parking via kernel
+    /// `OP_TIMEOUT` (`io_uring` `IORING_OP_TIMEOUT`) between timer expirations.
+    pub fn run_event_loop(&mut self) {
+        const MAX_TIMER_TICKS: usize = 100_000;
+        self.drain_microtasks();
+        let mut ticks = 0usize;
+        while !self.timers.is_empty() && ticks < MAX_TIMER_TICKS {
+            ticks += 1;
+            // Pick earliest due timer (FIFO tie-break by timer `id`).
+            let mut best_idx = 0usize;
+            for i in 1..self.timers.len() {
+                let a = &self.timers[i];
+                let b = &self.timers[best_idx];
+                if a.due_ms < b.due_ms || (a.due_ms == b.due_ms && a.id < b.id) {
+                    best_idx = i;
+                }
+            }
+            let due_ms = self.timers[best_idx].due_ms;
+            let mut now = crate::host::host_clock_now_ms();
+            if due_ms > now {
+                let wait_ms = (due_ms - now) as u64;
+                let _ = crate::host::host_timeout_ns(wait_ms.saturating_mul(1_000_000));
+                now = crate::host::host_clock_now_ms().max(due_ms);
+            }
+            let entry = self.timers.remove(best_idx);
+            // Reschedule interval BEFORE invoking callback so `clearInterval(id)`
+            // inside the callback cancels future firings cleanly.
+            if let Some(iv) = entry.interval_ms {
+                self.timers.push(TimerEntry {
+                    id: entry.id,
+                    callback: entry.callback,
+                    args: entry.args.clone(),
+                    due_ms: now.saturating_add(iv),
+                    interval_ms: Some(iv),
+                });
+            }
+            let saved_sp = self.shadow.sp();
+            let saved_exc = self.pending_exception;
+            let mut root_ok =
+                self.shadow.push(saved_exc).is_some() && self.shadow.push(entry.callback).is_some();
+            if root_ok {
+                for &a in &entry.args {
+                    if self.shadow.push(a).is_none() {
+                        root_ok = false;
+                        break;
+                    }
+                }
+            }
+            if root_ok {
+                self.pending_exception = JsValue::UNDEFINED;
+                if self.is_callable(entry.callback) {
+                    let global_this = JsValue::from_object(self.global_obj);
+                    let _ = self.call_value(entry.callback, global_this, &entry.args);
+                } else if let Some(eval_fn) = self.eval_compiler
+                    && let Ok(src) = self.to_string_rust(entry.callback)
+                {
+                    let _ = eval_fn(self, &src, false);
+                }
+                self.pending_exception = JsValue::UNDEFINED;
+            }
+            self.shadow.pop_to(saved_sp);
+            self.pending_exception = saved_exc;
+            self.drain_microtasks();
         }
     }
 }

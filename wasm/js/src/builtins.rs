@@ -89,6 +89,13 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
+    // Host timer & microtask globals (`OP_TIMEOUT` + event loop)
+    define_method(rt, global, "setTimeout", NativeFn::SetTimeout, 1);
+    define_method(rt, global, "clearTimeout", NativeFn::ClearTimeout, 1);
+    define_method(rt, global, "setInterval", NativeFn::SetInterval, 1);
+    define_method(rt, global, "clearInterval", NativeFn::ClearInterval, 1);
+    define_method(rt, global, "queueMicrotask", NativeFn::QueueMicrotask, 1);
+
     // `Object` & `Object.prototype`
     let obj_proto = rt.intrinsics.object_proto;
     let obj_ctor = rt.alloc_native_fn("Object", NativeFn::ObjectCtor, 1, true);
@@ -1166,6 +1173,55 @@ pub fn call_native(
             }
             let s = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
             Ok(rt.alloc_string(s))
+        }
+        NativeFn::SetTimeout | NativeFn::SetInterval => {
+            let is_interval = func == NativeFn::SetInterval;
+            let cb = arg(0);
+            let delay_ms = if args.len() > 1 && !arg(1).is_undefined() {
+                let n = rt.to_number(arg(1))?;
+                if !n.is_finite() || n <= 0.0 {
+                    0i64
+                } else {
+                    n.trunc().min(f64::from(i32::MAX)) as i64
+                }
+            } else {
+                0i64
+            };
+            let cb_args: Vec<JsValue> = if args.len() > 2 {
+                args[2..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let id = rt.next_timer_id;
+            rt.next_timer_id = rt.next_timer_id.wrapping_add(1).max(1);
+            let now = crate::host::host_clock_now_ms();
+            rt.timers.push(crate::runtime::TimerEntry {
+                id,
+                callback: cb,
+                args: cb_args,
+                due_ms: now.saturating_add(delay_ms),
+                interval_ms: if is_interval { Some(delay_ms) } else { None },
+            });
+            Ok(JsValue::from_i32(id as i32))
+        }
+        NativeFn::ClearTimeout | NativeFn::ClearInterval => {
+            if !arg(0).is_undefined() {
+                let id = to_int32(rt.to_number(arg(0))?);
+                if id > 0 {
+                    rt.timers.retain(|t| t.id != id as u32);
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::QueueMicrotask => {
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("queueMicrotask callback must be a function");
+                return Err(JsThrow);
+            }
+            rt.microtasks
+                .push_back(crate::runtime::Microtask::Callback(cb));
+            Ok(JsValue::UNDEFINED)
         }
 
         // ---- Object ----

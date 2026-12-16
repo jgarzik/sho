@@ -241,6 +241,11 @@ pub enum NativeFn {
     ConsoleLog,
     IpcSend,
     IpcRecv,
+    SetTimeout,
+    ClearTimeout,
+    SetInterval,
+    ClearInterval,
+    QueueMicrotask,
     // Object constructor & prototype
     ObjectCtor,
     ObjectCreate,

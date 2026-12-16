@@ -2104,7 +2104,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             Ok(val) => {
                 let saved_sp = rt.shadow.sp();
                 let pushed = rt.shadow.push(val).is_some();
-                rt.drain_microtasks();
+                rt.run_event_loop();
                 let s = rt.format_display(val);
                 if pushed {
                     rt.shadow.pop_to(saved_sp);
@@ -2116,7 +2116,7 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 rt.pending_exception = JsValue::UNDEFINED;
                 let saved_sp = rt.shadow.sp();
                 let pushed = rt.shadow.push(exc).is_some();
-                rt.drain_microtasks();
+                rt.run_event_loop();
                 let s = format!("Error: {}", rt.format_display(exc));
                 if pushed {
                     rt.shadow.pop_to(saved_sp);
