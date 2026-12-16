@@ -4,12 +4,7 @@ Remaining work in priority order, nearest first. Each milestone builds on the
 previous one and keeps `cargo test --workspace` green. Current architecture
 lives in [DESIGN.md](../DESIGN.md).
 
-## 1. Production JavaScript engine and ECMAScript compliance
-
-Core ES6–ES2024 language features, built-ins, `wasm/unicode`, timers, ES
-modules, `ShadowRealm`, and the `WebAssembly` JS API are shipped and gated on
-15,033 hash-locked upstream `tc39/test262` tests (`11,465` passing, 62
-zero-failure gated directories). Remaining optional work in this area:
+## 1. Remaining JavaScript engine proposals and optimizations
 
 - **Remaining modern proposals and built-ins.** Class public/private fields
   and static blocks, `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/
@@ -18,9 +13,9 @@ zero-failure gated directories). Remaining optional work in this area:
   property/method lookups, lazy compilation for inner functions, fast
   direct-call specialization, and escape/unboxed numeric register promotion
   in hot loops.
-- **Broader Test262 compliance.** Continue driving remaining failures across
-  curated `tests/test262/` directories to zero-failure gates as remaining
-  proposals land.
+- **Broader Test262 compliance.** Drive remaining failures across curated
+  `tests/test262/` directories to zero-failure gates as remaining proposals
+  land.
 
 ## 2. Complete WebAssembly Core 3.0 execution
 

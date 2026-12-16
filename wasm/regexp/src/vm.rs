@@ -1,4 +1,4 @@
-//! ECMAScript ES2022 RegExp bytecode compiler and explicit-stack backtracking VM.
+//! ECMAScript ES2024 RegExp bytecode compiler and explicit-stack backtracking VM.
 //!
 //! Operates directly over UTF-16 code units (`&[u16]`) with zero Rust recursion
 //! during matching (bounded heap stacks, exact undo trail for captures and
@@ -403,7 +403,7 @@ impl Compiler {
     }
 }
 
-/// Compiles a parsed ES2022 RegExp AST into flat bytecode.
+/// Compiles a parsed ES2024 RegExp AST into flat bytecode.
 pub fn compile_pattern(parsed: &ParsedPattern) -> CompiledRegExp {
     let mut compiler = Compiler::new(parsed.flags);
     compiler.emit(Inst::SaveStart(0));

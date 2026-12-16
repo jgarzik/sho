@@ -169,10 +169,9 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   submitting 32-byte `GuestSqe`s and reaping 16-byte `GuestCqe`s (`OP_LOG`,
   `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`,
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
-  `OP_CLOCK_NOW`). Pending
-  SQEs persist across calls with kernel-owned transfer buffers (guest memory
-  pointers are never handed to Linux `io_uring`), and unreaped CQEs are
-  bounded (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages
+  `OP_CLOCK_NOW`). Pending SQEs persist across calls with kernel-owned
+  transfer buffers (guest memory pointers are never handed to Linux
+  `io_uring`), and unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages
   queued atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact
   required byte length in `GuestCqe.aux`.
 - **Capability-gated dynamic WASM loading.** Domains granted

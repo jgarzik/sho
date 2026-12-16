@@ -52,32 +52,20 @@ Linux:
   - *Mechanism:* Replaced `src/compile.rs` memory-to-memory stack machine with inline WASM `call_indirect`, `PreserveAll` shared arena trampolines + out-of-line fuel stubs + backward `rel8` branches, 9-GPR `VSlot` operand cache, EH-safe loop-weighted `r14`/`r15` local pinning, fused compare+branch, immediate ALU/shift/mul folding, Memory32 SIB `disp32`, and parallel-move call args.
   - *Result (combined Step 1 + Step 2 vs `2b4785e`):* **5.26x** Layer-A raw WASM geomean (`wasm_numeric_loop_1m` **1.03x** of V8, `wasm_mem_sum_100k` **1.03x** of V8), **5.80x** steady JS geomean, **5.61x** warm JS geomean, and **3.91x** cold CLI geomean (`sho` beats Node on **17/18** cold CLI benchmarks, geomean **0.33x**).
 
-## Quantified Root-Cause Ranking vs Node.js v26 (`doc/benchmark.md`)
+## Remaining Structural Bottlenecks (`doc/benchmark.md`)
 
-Full 4-mode (`cold`, `warm`, `steady`, Layer-A `wasm`) + hardware `perf stat`/`perf record`
-root-cause analysis lives in [benchmark.md](benchmark.md). Key measured findings
-updating the backlog priorities below:
+Full 4-mode (`cold`, `warm`, `steady`, Layer-A `wasm`) + hardware
+`perf stat`/`perf record` analysis lives in [benchmark.md](benchmark.md).
+Remaining unaddressed hotspots:
 
-- **Hardware PMU finding:** `sho` runs at `3.26–5.36 IPC` with `0.05%–0.31%` branch
-  misses — the gap vs V8 is **instruction count** (`28x–954x` more x86-64 instructions
-  per iteration), not branch misprediction or cache stalls.
-- **Layer-A raw WASM multiplier (`sho` JIT vs V8 WASM):** `3.57x–10.99x` on loops/fib/mem
-  (`5.4x–5.8x` insns from `rbp`-relative spills + inline fuel stubs + unfused compare/branch),
-  and **`41.81x` on `call_indirect`** (`58%` spent exiting JIT into Rust `rt_resolve_indirect`).
-- **Newly uncovered Layer-B structural hotspots (all confirmed by `perf record`):**
-  - `js_rt_call` allocates a `Vec<JsValue>` on `dlmalloc` on every JS call (`~10%` of
-    `recursive_fib_24` and `closure_calls_100k`), plus double `ShadowStack` rooting in
-    `call_value` + `invoke_compiled`.
-  - `Map`/`Set` lack a hash index and linearly scan tombstoned `Vec<Option<...>>` (`92.5%`
-    of `map_set_churn_20k`, `1,154x` slower than Node).
-  - `String.prototype.{slice,substring,indexOf,lastIndexOf}` collect `&str` into `Vec<char>`
-    on every call (`34%+` of `string_concat_slice_20k`, dropping IPC to `2.48`).
-  - Object literals with static keys (`{ a: x }`) go through `js_rt_const_str` +
-    `js_rt_set_elem` + `Interner::intern` SipHash + 0-cap `Vec` growth (`63.3%` of `cyclic_gc_10k`).
-  - Top-level script scope bindings route through `js_rt_global_get`/`set` (`1.94x–1.96x`
-    slower than function-local scope on identical loops/recursion).
-  - 3-way inline binop expansion inflates `macro_nbody_f64` (25 lines of JS) to **141 KiB**
-    of x86-64 machine code (>2x L1i).
+- **Top-level script scope:** top-level bindings route through
+  `js_rt_global_get`/`set` (`~1.95x` slower than function-local scope on
+  identical loops/recursion).
+- **3-way inline binop expansion:** inflates FP-heavy functions like
+  `macro_nbody_f64` beyond optimal L1i footprint.
+- **Property lookup & JS calls:** named property accesses still exit to
+  `js_rt_get_prop`/`js_rt_set_prop` without inline caches, and JS-to-JS calls
+  still cross `js_rt_call` → `call_value` → `invoke_compiled`.
 
 ## Banked Hypotheses — `sho` Native x86-64-v3 JIT (`src/compile.rs`, `src/x64.rs`)
 
@@ -113,9 +101,9 @@ updating the backlog priorities below:
      or stores `obj.slots[slot_index]` directly without calling `js_rt_get_prop`
      or `js_rt_set_prop`. Target: `object_shapes_100k`.
 2. **Direct WASM-to-WASM JS call fast path**
-   - `recursive_fib_24` (~70 ms) and `closure_calls_100k` (~30 ms) spend most
-     of their time crossing `js_rt_call` → Rust `call_value` → `invoke_compiled`
-     → `call_indirect`. A monomorphic/self-recursive direct WASM call fast path
+   - `recursive_fib_24` and `closure_calls_100k` spend most of their time
+     crossing `js_rt_call` → Rust `call_value` → `invoke_compiled` →
+     `call_indirect`. A monomorphic/self-recursive direct WASM call fast path
      with inline shadow-stack frame bump (or register-passed args) should yield
      a multi-x speedup on call-heavy JS.
 3. **Lazy per-function JS compilation**

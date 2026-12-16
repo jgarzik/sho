@@ -1,4 +1,4 @@
-//! `sho-regexp`: standalone pure-Rust ES2022 RegExp bytecode engine compiled to
+//! `sho-regexp`: standalone pure-Rust ES2024 RegExp bytecode engine compiled to
 //! `sho_regexp.wasm` and linked into `sho_js.wasm` via `sho`'s same-`Store`
 //! library linking.
 //!

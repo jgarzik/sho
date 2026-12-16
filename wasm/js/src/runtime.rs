@@ -5436,7 +5436,7 @@ impl Runtime {
     }
 
     // -----------------------------------------------------------------------
-    // ES2022 RegExp allocation & classification (backed by sho_regexp.wasm)
+    // ES2024 RegExp allocation & classification (backed by sho_regexp.wasm)
     // -----------------------------------------------------------------------
 
     /// Compiles `pattern` + `flags` via `sho_regexp.wasm` and allocates a new

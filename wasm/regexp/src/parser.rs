@@ -16,7 +16,7 @@ const MAX_NESTING: usize = 512;
 /// Maximum number of capturing groups supported in one pattern (`u16::MAX - 1`).
 const MAX_CAPTURES: usize = 32_767;
 
-/// Validated ES2022 RegExp flags bitmask.
+/// Validated ES2024 RegExp flags bitmask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Flags(pub u8);
 

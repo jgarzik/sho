@@ -3550,7 +3550,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } => {
                 if *is_await {
                     return Err(
-                        "TypeError: for-await-of compilation not yet implemented".to_owned()
+                        "SyntaxError: for await...of is only valid in async functions".to_owned(),
                     );
                 }
                 self.compile_for_of(left, right, body)
