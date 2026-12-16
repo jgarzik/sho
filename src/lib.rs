@@ -16,10 +16,12 @@ use std::sync::{Arc, OnceLock};
 
 pub mod aot;
 pub mod binary;
+pub mod types;
 pub mod validate;
 
 pub(crate) mod compile;
 pub(crate) mod fiber;
+pub(crate) mod gc;
 pub(crate) mod ipc;
 pub(crate) mod kernel;
 pub(crate) mod memory;
@@ -30,10 +32,12 @@ pub(crate) mod uring;
 pub(crate) mod x64;
 
 pub use binary::{
-    CatchClause, DecodeConfig, DecodeError, ExportKind, GlobalType, Limits, MemType, RefType,
-    SimdInstr, TableDef, TableType, TagType, ValType,
+    ArrayType, CatchClause, CompositeType, DecodeConfig, DecodeError, ExportKind, FieldType,
+    FuncType, GcInstr, GlobalType, HeapType, Limits, MemType, PackedType, RecGroup, RefType,
+    SimdInstr, StorageType, StructType, SubType, TableDef, TableType, TagType, ValType,
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
+pub use gc::{DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcRef, I31};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
 pub use kernel::{
     CompletionRing, Cqe, CqeResult, DEFAULT_MAX_DYNAMIC_CODE_BYTES,
@@ -49,6 +53,11 @@ pub use runtime::{
     Store, TableHandle, TagHandle, Val,
 };
 pub use trap::Trap;
+pub use types::{
+    CanonArrayType, CanonCompositeType, CanonFieldType, CanonFuncType, CanonHeapType,
+    CanonRecGroup, CanonRefType, CanonStorageType, CanonStructType, CanonSubType, CanonValType,
+    CanonicalTypeEntry, CanonicalTypeId, CompositeKind, TypeRegistry, TypeRegistryError,
+};
 
 /// Reusable WebAssembly compilation engine holding decode and compile limits.
 #[derive(Clone, Debug, Default)]

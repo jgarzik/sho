@@ -21,7 +21,7 @@ fn instantiate_with_cfg(module: AstModule, cfg: InstanceConfig) -> Box<Instance>
 
 fn single_fn(sig: FuncType, locals: Vec<ValType>, body: Vec<Instr>) -> Box<Instance> {
     let mut m = AstModule::default();
-    m.types.push(sig);
+    m.types.push(sho::binary::SubType::func(sig));
     m.functions.push(0);
     m.exports.push(Export {
         name: "f".to_owned(),
@@ -1478,14 +1478,14 @@ fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
             max: Some(2),
         },
     });
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![],
         results: vec![ValType::I64],
-    });
-    m.types.push(FuncType {
+    }));
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
-    });
+    }));
     m.functions.extend([0, 1, 1]);
     m.exports.push(Export {
         name: "widths".to_owned(),
@@ -1643,24 +1643,24 @@ fn memory_all_load_store_widths_offsets_grow_cap_and_overlap_copy() {
 fn tables_references_return_call_indirect_and_externref() {
     let mut m = AstModule::default();
     // type 0: (i32, i32) -> i32
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![ValType::I32, ValType::I32],
         results: vec![ValType::I32],
-    });
+    }));
     // type 1: (externref) -> externref
-    m.types.push(FuncType {
-        params: vec![ValType::ExternRef],
-        results: vec![ValType::ExternRef],
-    });
+    m.types.push(sho::binary::SubType::func(FuncType {
+        params: vec![ValType::EXTERNREF],
+        results: vec![ValType::EXTERNREF],
+    }));
     // type 2: () -> i32
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![],
         results: vec![ValType::I32],
-    });
+    }));
     // table 0: funcref min=2 max=4
     m.tables.push(
         TableType {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             limits: Limits {
                 is_64: false,
                 min: 2,
@@ -1672,7 +1672,7 @@ fn tables_references_return_call_indirect_and_externref() {
     // table 1: externref min=2 max=2
     m.tables.push(
         TableType {
-            elem_type: RefType::ExternRef,
+            elem_type: RefType::EXTERNREF,
             limits: Limits {
                 is_64: false,
                 min: 2,
@@ -1683,7 +1683,7 @@ fn tables_references_return_call_indirect_and_externref() {
     );
     // passive elem segment 0: [func 0]
     m.elements.push(ElemSegment {
-        elem_type: RefType::FuncRef,
+        elem_type: RefType::FUNCREF,
         mode: ElemMode::Passive,
         items: ElemItems::FuncIndices(vec![0]),
     });
@@ -1732,7 +1732,7 @@ fn tables_references_return_call_indirect_and_externref() {
 
     // func 1: store externref in table 1 slot 0, copy slot 0 -> slot 1, read slot 1
     m.codes.push(FuncBody {
-        locals: vec![ValType::ExternRef],
+        locals: vec![ValType::EXTERNREF],
         body: vec![
             Instr::I32Const(0),
             Instr::LocalGet(0),
@@ -1766,7 +1766,7 @@ fn tables_references_return_call_indirect_and_externref() {
             Instr::RefFunc(0),
             Instr::I32Const(1),
             Instr::TableFill(0),
-            Instr::RefNull(RefType::FuncRef),
+            Instr::RefNull(sho::binary::HeapType::Func),
             Instr::I32Const(10), // exceeds max=4 -> returns -1
             Instr::TableGrow(0),
             Instr::End,
@@ -1796,25 +1796,25 @@ fn tables_references_return_call_indirect_and_externref() {
 fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe() {
     let mut m = AstModule::default();
     // type 0: () -> () (start func)
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![],
         results: vec![],
-    });
+    }));
     // type 1: 8 i32 params -> 3 i32 results (exercises call_args spill >6 and call_rets >1)
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![ValType::I32; 8],
         results: vec![ValType::I32; 3],
-    });
+    }));
     // type 2: (i32) -> (i32) (loop with param + br_if + select + global)
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
-    });
+    }));
     // type 3: block signature (i32) -> (i32) for multi-value loop param
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
-    });
+    }));
 
     m.globals.push(GlobalDef {
         ty: GlobalType {
@@ -1925,10 +1925,10 @@ fn start_function_spilled_args_multi_return_select_and_large_frame_stack_probe()
     // Large-frame (> 8 KiB) recursive function proves prologue stack probing
     // always hits the fiber PROT_NONE guard slab cleanly!
     let mut big = AstModule::default();
-    big.types.push(FuncType {
+    big.types.push(sho::binary::SubType::func(FuncType {
         params: vec![ValType::I32],
         results: vec![ValType::I32],
-    });
+    }));
     big.functions.push(0);
     big.exports.push(Export {
         name: "deep".to_owned(),

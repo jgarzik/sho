@@ -17,20 +17,7 @@ lives in [DESIGN.md](../DESIGN.md).
   `tests/test262/` directories to zero-failure gates as remaining proposals
   land.
 
-## 2. Complete WebAssembly Core 3.0 execution
-
-Extend the x86-64-v3 emitter across the remaining Core 3.0 proposal and
-continuous fuzzing:
-
-- **WasmGC (`0xFB`) and typed function references.** Recursive type groups,
-  subtyping, `struct`/`array`/`i31ref` operations, `ref.test`/`ref.cast`,
-  typed `call_ref`/`return_call_ref`, non-nullable locals, and a per-domain
-  tracing GC with precise stack maps (enabling the remaining `gc/` `.wast`
-  suites in `tests/wasm_spec.rs`).
-- **Differential fuzzing.** Continuous fuzzing of decoder, validator, JIT,
-  and runtime against reference semantics.
-
-## 3. Two-tier OS-process isolation and hardening
+## 2. Two-tier OS-process isolation and hardening
 
 Plug the macro security boundary behind `ChannelTransport` and
 `sho.ring_enter` without changing guest WASM code:
@@ -44,7 +31,7 @@ Plug the macro security boundary behind `ChannelTransport` and
 - **Native-code verification.** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
-## 4. Optimizing compilation tier and runtime code cache
+## 3. Optimizing compilation tier and runtime code cache
 
 Build on 100% PIC codegen and `sho::aot`:
 
@@ -55,7 +42,7 @@ Build on 100% PIC codegen and `sho::aot`:
   `.wasm` by module hash, compiler build, CPU feature level, and
   `AOT_ABI_VERSION`.
 
-## 5. Standardized interfaces (WASI and Component Model)
+## 4. Standardized interfaces (WASI and Component Model)
 
 - **WASI 0.1 adapter.** Capability-checked `wasi_snapshot_preview1` imports
   over kernel channels and `CompletionRing`.
@@ -63,7 +50,7 @@ Build on 100% PIC codegen and `sho::aot`:
   Canonical ABI lifting/lowering, and async `wasi:http`, `wasi:sockets`, and
   `wasi:filesystem` adapters.
 
-## 6. Core browser services in WASM (`wasm/`)
+## 5. Core browser services in WASM (`wasm/`)
 
 Build browser subsystems as capability-isolated WASM components communicating
 over `sho.ring_enter`:
@@ -78,7 +65,7 @@ over `sho.ring_enter`:
 - **Storage (`wasm/storage`).** Origin-partitioned `localStorage`,
   IndexedDB, and HTTP cache backed by brokered host storage.
 
-## 7. Headless browser controller, CSS, and layout
+## 6. Headless browser controller, CSS, and layout
 
 - **Navigation and origin policy.** Browser controller managing browsing
   contexts, site-per-process allocation, CSP, permissions, and navigation

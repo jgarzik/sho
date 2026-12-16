@@ -12,17 +12,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::binary::{
-    DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, GlobalType,
-    ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemType, RefType, SimdInstr,
-    TableType, ValType,
+    DEFAULT_MAX_MEMORIES, DataMode, ElemItems, ElemMode, ExportKind, FuncType, GcInstr, GlobalType,
+    HeapType, ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemType, PackedType,
+    RefType, SimdInstr, TableType, ValType,
 };
 use crate::compile::{CompiledBacking, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, StackBounds, fiber_switch};
+use crate::gc::{
+    DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcAllocError, GcArrayData, GcHeap, GcObjKind,
+    GcRef, I31, decode_i31, encode_i31, storage_may_hold_gc_ref,
+};
 use crate::memory::{LinearMemory, MemoryError};
 use crate::simd::{rt_simd_binary, rt_simd_shift, rt_simd_unary};
 use crate::trap::{
     CodeRange, MemSlab, Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack,
     enter_jit_fn, enter_jit_ret_addr, install_signal_handler, raise_trap, resume_catch,
+};
+use crate::types::{
+    CanonFuncType, CanonHeapType, CanonRefType, CanonStorageType, CanonValType, CanonicalTypeId,
+    TypeRegistry,
 };
 
 /// Strongly-typed raw 64-bit WebAssembly ABI slot value used for reference
@@ -66,6 +74,11 @@ impl ValSlot {
     #[inline]
     pub const fn new(lo: u64, hi: u64) -> Self {
         Self { lo, hi }
+    }
+
+    #[inline]
+    pub const fn from_u64(v: u64) -> Self {
+        Self { lo: v, hi: 0 }
     }
 
     #[inline]
@@ -123,6 +136,8 @@ pub enum Val {
     FuncRef(Option<u32>),
     ExternRef(Option<u64>),
     ExnRef(Option<ExnRef>),
+    I31(I31),
+    GcRef(Option<GcRef>),
 }
 
 impl Val {
@@ -135,9 +150,18 @@ impl Val {
             ValType::F32 => Self::F32(0.0),
             ValType::F64 => Self::F64(0.0),
             ValType::V128 => Self::V128(0),
-            ValType::FuncRef => Self::FuncRef(None),
-            ValType::ExternRef => Self::ExternRef(None),
-            ValType::ExnRef => Self::ExnRef(None),
+            ValType::Ref(rt) => match rt.heap {
+                HeapType::Func | HeapType::NoFunc => Self::FuncRef(None),
+                HeapType::Extern | HeapType::NoExtern => Self::ExternRef(None),
+                HeapType::Exn | HeapType::NoExn => Self::ExnRef(None),
+                HeapType::Any
+                | HeapType::Eq
+                | HeapType::I31
+                | HeapType::Struct
+                | HeapType::Array
+                | HeapType::None
+                | HeapType::Concrete(_) => Self::GcRef(None),
+            },
         }
     }
 
@@ -148,9 +172,12 @@ impl Val {
             Self::F32(_) => ValType::F32,
             Self::F64(_) => ValType::F64,
             Self::V128(_) => ValType::V128,
-            Self::FuncRef(_) => ValType::FuncRef,
-            Self::ExternRef(_) => ValType::ExternRef,
-            Self::ExnRef(_) => ValType::ExnRef,
+            Self::FuncRef(_) => ValType::FUNCREF,
+            Self::ExternRef(_) => ValType::EXTERNREF,
+            Self::ExnRef(_) => ValType::EXNREF,
+            Self::I31(_) => ValType::Ref(RefType::new(false, HeapType::I31)),
+            Self::GcRef(Some(r)) if r.externalized => ValType::EXTERNREF,
+            Self::GcRef(_) => ValType::ANYREF,
         }
     }
 
@@ -163,11 +190,14 @@ impl Val {
             Self::F64(v) => v.to_bits(),
             Self::V128(v) => v as u64,
             Self::FuncRef(Some(idx)) => u64::from(idx),
-            Self::FuncRef(None) | Self::ExternRef(None) | Self::ExnRef(None) => {
-                RawVal::NULL_REF.as_u64()
-            }
+            Self::FuncRef(None)
+            | Self::ExternRef(None)
+            | Self::ExnRef(None)
+            | Self::GcRef(None) => RawVal::NULL_REF.as_u64(),
             Self::ExternRef(Some(v)) => v,
             Self::ExnRef(Some(exn)) => u64::from(exn.id),
+            Self::I31(v) => v.to_raw().as_u64(),
+            Self::GcRef(Some(r)) => r.raw.as_u64(),
         })
     }
 
@@ -179,40 +209,17 @@ impl Val {
         }
     }
 
-    #[inline]
-    pub(crate) fn from_slot(store_id: u64, ty: ValType, slot: ValSlot) -> Self {
-        let bits = slot.lo;
-        let raw = RawVal(bits);
-        match ty {
-            ValType::I32 => Self::I32(bits as i32),
-            ValType::I64 => Self::I64(bits as i64),
-            ValType::F32 => Self::F32(f32::from_bits(bits as u32)),
-            ValType::F64 => Self::F64(f64::from_bits(bits)),
-            ValType::V128 => Self::V128(slot.as_u128()),
-            ValType::FuncRef => {
-                if raw.is_null_ref() {
-                    Self::FuncRef(None)
-                } else {
-                    Self::FuncRef(Some(bits as u32))
-                }
-            }
-            ValType::ExternRef => {
-                if raw.is_null_ref() {
-                    Self::ExternRef(None)
-                } else {
-                    Self::ExternRef(Some(bits))
-                }
-            }
-            ValType::ExnRef => {
-                if raw.is_null_ref() {
-                    Self::ExnRef(None)
-                } else {
-                    Self::ExnRef(Some(ExnRef {
-                        store_id,
-                        id: bits as u32,
-                    }))
-                }
-            }
+    pub fn as_i31(self) -> Option<I31> {
+        match self {
+            Self::I31(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_gc_ref(self) -> Option<Option<GcRef>> {
+        match self {
+            Self::GcRef(r) => Some(r),
+            _ => None,
         }
     }
 
@@ -293,6 +300,10 @@ pub enum LinkError {
     InvalidExnRef {
         index: usize,
     },
+    InvalidGcRef {
+        index: usize,
+    },
+    GcQuotaExceeded,
     ReservedModuleName(String),
     Memory(MemoryError),
     Trap(Trap),
@@ -341,6 +352,13 @@ impl fmt::Display for LinkError {
             Self::InvalidExnRef { index } => {
                 write!(f, "argument {index} references an unknown exception handle")
             }
+            Self::InvalidGcRef { index } => {
+                write!(
+                    f,
+                    "argument {index} references a foreign, stale, or incompatible GC handle"
+                )
+            }
+            Self::GcQuotaExceeded => write!(f, "store WasmGC heap quota exceeded"),
             Self::ReservedModuleName(name) => {
                 write!(
                     f,
@@ -539,6 +557,28 @@ impl<'a> HostCaller<'a> {
         self.store.exception_fields(exn)
     }
 
+    /// Returns a shared reference to the owning [`Store`].
+    #[inline]
+    pub fn store(&self) -> &Store {
+        self.store
+    }
+
+    /// Returns an exclusive reference to the owning [`Store`] (e.g., to trigger
+    /// [`Store::collect_gc`] or perform re-entrant guest calls).
+    #[inline]
+    pub fn store_mut(&mut self) -> &mut Store {
+        self.store
+    }
+
+    /// Returns the [`InstanceId`] of the guest instance that invoked this host callback.
+    #[inline]
+    pub fn caller_instance(&self) -> Option<InstanceId> {
+        self.caller_inst_id.map(|id| InstanceId {
+            store_id: self.store.id,
+            id: id as u32,
+        })
+    }
+
     /// Returns true if the hosting kernel has requested cancellation of this domain.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.store.store_rt.is_cancelled()
@@ -682,7 +722,7 @@ fn find_caller_funcref_table(store: &Store, caller_inst: InstanceId) -> Option<u
         && store
             .tables
             .get(h.id as usize)
-            .is_some_and(|t| t.elem_type == RefType::FuncRef)
+            .is_some_and(|t| t.elem_type == RefType::FUNCREF)
     {
         return Some(h.id);
     }
@@ -691,7 +731,7 @@ fn find_caller_funcref_table(store: &Store, caller_inst: InstanceId) -> Option<u
             && store
                 .tables
                 .get(h.id as usize)
-                .is_some_and(|t| t.elem_type == RefType::FuncRef)
+                .is_some_and(|t| t.elem_type == RefType::FUNCREF)
         {
             return Some(h.id);
         }
@@ -893,6 +933,10 @@ pub struct InstanceConfig {
     pub max_memories: usize,
     /// Hard cap on total elements across all tables in a store (default: 65,536).
     pub max_table_elements: u32,
+    /// Hard cap on live WasmGC objects in a store (default: 1,000,000).
+    pub max_gc_objects: usize,
+    /// Hard cap on live WasmGC heap bytes in a store (default: 64 MiB).
+    pub max_gc_bytes: usize,
     /// Usable guest stack size for direct `call` execution (default: 256 KiB).
     pub stack_bytes: usize,
     /// Total execution fuel budget (`u64::MAX` for unlimited).
@@ -907,6 +951,8 @@ impl Default for InstanceConfig {
             max_memory_pages: 1024,
             max_memories: DEFAULT_MAX_MEMORIES,
             max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
+            max_gc_objects: DEFAULT_MAX_GC_OBJECTS,
+            max_gc_bytes: DEFAULT_MAX_GC_BYTES,
             stack_bytes: DEFAULT_FIBER_STACK_BYTES,
             fuel_budget: u64::MAX,
             fuel_slice: DEFAULT_FUEL_SLICE,
@@ -942,6 +988,7 @@ const _: () = {
 /// Runtime table storage for a single WebAssembly table.
 pub struct Table {
     pub elem_type: RefType,
+    pub(crate) canon_elem_type: CanonRefType,
     pub is_64: bool,
     pub max: Option<u64>,
     pub elems: Vec<RawVal>,
@@ -950,13 +997,20 @@ pub struct Table {
 }
 
 impl Table {
-    fn new(elem_type: RefType, is_64: bool, max: Option<u64>, elems: Vec<RawVal>) -> Self {
+    fn new(
+        elem_type: RefType,
+        canon_elem_type: CanonRefType,
+        is_64: bool,
+        max: Option<u64>,
+        elems: Vec<RawVal>,
+    ) -> Self {
         let view = Box::new(TableView {
             ptr: elems.as_ptr(),
             len: elems.len(),
         });
         Self {
             elem_type,
+            canon_elem_type,
             is_64,
             max,
             elems,
@@ -995,6 +1049,7 @@ struct MemoryEntity {
 struct GlobalEntity {
     val: ValSlot,
     ty: GlobalType,
+    canon_val_type: CanonValType,
 }
 
 /// Resolved cross-instance or host call target stored in `VmCtx::import_targets`
@@ -1072,6 +1127,28 @@ pub(crate) struct RuntimeHelpers {
     pub simd_unary: unsafe extern "C" fn(u32, *const u8, *mut u8),
     pub simd_binary: unsafe extern "C" fn(u32, *const u8, *const u8, *mut u8),
     pub simd_shift: unsafe extern "C" fn(u32, *const u8, u32, *mut u8),
+    pub resolve_call_ref: unsafe extern "C" fn(*mut VmCtx, u64),
+    pub gc_struct_new: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
+    pub gc_struct_new_default: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
+    pub gc_struct_get: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
+    pub gc_struct_get_s: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
+    pub gc_struct_get_u: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
+    pub gc_struct_set: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u64),
+    pub gc_array_new: unsafe extern "C" fn(*mut VmCtx, u32, u32) -> u64,
+    pub gc_array_new_default: unsafe extern "C" fn(*mut VmCtx, u32, u32) -> u64,
+    pub gc_array_new_fixed: unsafe extern "C" fn(*mut VmCtx, u32, u32) -> u64,
+    pub gc_array_new_data: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32, u32) -> u64,
+    pub gc_array_new_elem: unsafe extern "C" fn(*mut VmCtx, u32, u32, u32, u32) -> u64,
+    pub gc_array_get: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
+    pub gc_array_get_s: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
+    pub gc_array_get_u: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
+    pub gc_array_set: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u64),
+    pub gc_array_len: unsafe extern "C" fn(*mut VmCtx, u64) -> u64,
+    pub gc_array_fill: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u32),
+    pub gc_array_copy: unsafe extern "C" fn(*mut VmCtx, u64, u32, u64, u32, u32),
+    pub gc_array_init_data: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u32, u32),
+    pub gc_array_init_elem: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32, u32, u32),
+    pub gc_ref_test: unsafe extern "C" fn(*mut VmCtx, u64, u32, u32) -> u64,
 }
 
 /// Process-global immutable runtime helper table shared by all instances.
@@ -1121,6 +1198,28 @@ pub(crate) static RUNTIME_HELPERS: RuntimeHelpers = RuntimeHelpers {
     simd_unary: rt_simd_unary,
     simd_binary: rt_simd_binary,
     simd_shift: rt_simd_shift,
+    resolve_call_ref: rt_resolve_call_ref,
+    gc_struct_new: rt_gc_struct_new,
+    gc_struct_new_default: rt_gc_struct_new_default,
+    gc_struct_get: rt_gc_struct_get,
+    gc_struct_get_s: rt_gc_struct_get_s,
+    gc_struct_get_u: rt_gc_struct_get_u,
+    gc_struct_set: rt_gc_struct_set,
+    gc_array_new: rt_gc_array_new,
+    gc_array_new_default: rt_gc_array_new_default,
+    gc_array_new_fixed: rt_gc_array_new_fixed,
+    gc_array_new_data: rt_gc_array_new_data,
+    gc_array_new_elem: rt_gc_array_new_elem,
+    gc_array_get: rt_gc_array_get,
+    gc_array_get_s: rt_gc_array_get_s,
+    gc_array_get_u: rt_gc_array_get_u,
+    gc_array_set: rt_gc_array_set,
+    gc_array_len: rt_gc_array_len,
+    gc_array_fill: rt_gc_array_fill,
+    gc_array_copy: rt_gc_array_copy,
+    gc_array_init_data: rt_gc_array_init_data,
+    gc_array_init_elem: rt_gc_array_init_elem,
+    gc_ref_test: rt_gc_ref_test,
 };
 
 /// Store-wide execution state shared by every [`VmCtx`] inside a [`Store`].
@@ -1146,6 +1245,10 @@ pub(crate) struct StoreRuntime {
     /// Flat 32-byte `FuncTableEntry` slice synced with `Store.func_entries`.
     pub funcs_ptr: *const FuncTableEntry,
     pub funcs_len: usize,
+    /// Active GC safepoint frame pointer (`rbp`) set by JIT before GC-capable helpers.
+    pub gc_safepoint_rbp: u64,
+    /// Active GC safepoint return PC set by JIT via PIC `lea [rip + after_call]`.
+    pub gc_safepoint_pc: u64,
 }
 
 impl StoreRuntime {
@@ -1206,11 +1309,17 @@ enum FuncKind {
 
 struct FuncEntity {
     ty: FuncType,
+    canon_type_id: CanonicalTypeId,
+    canon_ty: CanonFuncType,
+    is_standalone_host: bool,
     kind: FuncKind,
 }
 
 struct TagEntity {
+    canon_type_id: CanonicalTypeId,
+    is_standalone_host: bool,
     params: Arc<[ValType]>,
+    canon_params: Box<[CanonValType]>,
 }
 
 struct ExnEntity {
@@ -1307,7 +1416,7 @@ struct InstanceState {
     _memory_ptrs: Box<[*mut MemoryView]>,
     table_ids: Box<[u32]>,
     _table_ptrs: Box<[*const TableView]>,
-    _type_ids: Box<[u32]>,
+    store_type_ids: Box<[u32]>,
     global_ids: Box<[u32]>,
     _global_ptrs: Box<[*mut ValSlot]>,
     tag_ids: Box<[u32]>,
@@ -1320,8 +1429,8 @@ struct InstanceState {
 }
 
 /// Shared-nothing WebAssembly store owning one or more linked module instances
-/// and their memories, tables, globals, tags, exceptions, and functions as a
-/// single `Send` unit.
+/// and their memories, tables, globals, tags, exceptions, functions, and WasmGC
+/// managed heap as a single `Send` unit.
 pub struct Store {
     id: u64,
     instances: Vec<InstanceState>,
@@ -1336,7 +1445,12 @@ pub struct Store {
     exns: ExnTable,
     funcs: Vec<FuncEntity>,
     func_entries: Vec<FuncTableEntry>,
-    type_registry: HashMap<FuncType, u32>,
+    types: TypeRegistry,
+    gc: GcHeap,
+    /// Saved `(caller_rbp, caller_ret_pc)` anchors across nested WASM -> Host -> WASM calls.
+    active_jit_chains: Vec<(u64, u64)>,
+    /// Temporary GC roots pinned while inside host callbacks or helper allocations.
+    active_temp_roots: Vec<RawVal>,
     code_ranges: Vec<CodeRange>,
     mem_slabs: Vec<MemSlab>,
     call_args: Vec<ValSlot>,
@@ -1388,6 +1502,8 @@ impl Store {
             fuel_granted: initial_slice,
             funcs_ptr: ptr::null(),
             funcs_len: 0,
+            gc_safepoint_rbp: 0,
+            gc_safepoint_pc: 0,
         });
         Self {
             id: next_store_id(),
@@ -1399,7 +1515,10 @@ impl Store {
             exns: ExnTable::default(),
             funcs: Vec::new(),
             func_entries: Vec::new(),
-            type_registry: HashMap::new(),
+            types: TypeRegistry::new(),
+            gc: GcHeap::new(config.max_gc_objects, config.max_gc_bytes),
+            active_jit_chains: Vec::new(),
+            active_temp_roots: Vec::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
             call_args: vec![ValSlot::ZERO; 6],
@@ -1420,13 +1539,474 @@ impl Store {
         }
     }
 
+    /// Allocates an internalized host reference (`anyref`, matching Core 3.0
+    /// `any.convert_extern` / `(ref.host N)`) scoped to this store.
+    pub fn new_host_any(&mut self, value: u64) -> Result<GcRef, LinkError> {
+        if self.gc.should_collect(32) {
+            self.collect_gc();
+        }
+        let raw = self
+            .gc
+            .alloc_host_extern(value)
+            .map_err(|_| LinkError::GcQuotaExceeded)?;
+        Ok(GcRef {
+            store_id: self.id,
+            raw,
+            externalized: false,
+        })
+    }
+
+    /// If `r` is a live internalized host reference (`HostExtern`) in this
+    /// store, returns its underlying host `u64` value.
+    pub fn gc_ref_host_extern(&self, r: GcRef) -> Option<u64> {
+        if r.store_id != self.id {
+            return None;
+        }
+        match self.gc.get(r.raw).map(|o| &o.kind) {
+            Some(GcObjKind::HostExtern(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `r` refers to a live WasmGC `struct` in this store.
+    pub fn gc_ref_is_struct(&self, r: GcRef) -> bool {
+        r.store_id == self.id
+            && matches!(
+                self.gc.get(r.raw).map(|o| &o.kind),
+                Some(GcObjKind::Struct(_))
+            )
+    }
+
+    /// Returns `true` if `r` refers to a live WasmGC `array` in this store.
+    pub fn gc_ref_is_array(&self, r: GcRef) -> bool {
+        r.store_id == self.id
+            && matches!(
+                self.gc.get(r.raw).map(|o| &o.kind),
+                Some(GcObjKind::Array(_))
+            )
+    }
+
+    /// Returns `true` if `r` wraps an unboxed `i31` (e.g. externalized via `extern.convert_any`).
+    pub fn gc_ref_is_i31(&self, r: GcRef) -> bool {
+        r.store_id == self.id && decode_i31(r.raw).is_some()
+    }
+
+    /// Returns `true` if `r` belongs to this store and is still live.
+    pub fn gc_ref_is_live(&self, r: GcRef) -> bool {
+        r.store_id == self.id && self.gc.is_live_ref(r.raw)
+    }
+
+    /// Pins `r` as an explicit host root so it survives garbage collection
+    /// cycles until balanced by [`Self::unroot_gc_ref`].
+    pub fn root_gc_ref(&mut self, r: GcRef) -> Result<(), LinkError> {
+        if r.store_id != self.id || !self.gc.root_host_raw(r.raw) {
+            return Err(LinkError::InvalidGcRef { index: 0 });
+        }
+        Ok(())
+    }
+
+    /// Releases one explicit host root pin previously added by [`Self::root_gc_ref`].
+    pub fn unroot_gc_ref(&mut self, r: GcRef) -> Result<(), LinkError> {
+        if r.store_id != self.id || !self.gc.unroot_host_raw(r.raw) {
+            return Err(LinkError::InvalidGcRef { index: 0 });
+        }
+        Ok(())
+    }
+
+    /// Returns the number of currently live WasmGC objects in this store.
+    #[inline]
+    pub fn gc_live_objects(&self) -> usize {
+        self.gc.live_objects()
+    }
+
+    /// Returns the currently accounted live WasmGC heap bytes in this store.
+    #[inline]
+    pub fn gc_live_bytes(&self) -> usize {
+        self.gc.live_bytes()
+    }
+
+    /// Returns the number of completed WasmGC collection cycles in this store.
+    #[inline]
+    pub fn gc_cycles(&self) -> u64 {
+        self.gc.gc_cycles()
+    }
+
+    /// Runs a stop-the-world, precise mark-sweep WasmGC collection cycle across
+    /// all store roots (globals, tables, passive element segments, exception
+    /// payloads, explicit host roots, temporary roots, and active native JIT
+    /// stack frames via PC-indexed stack maps).
+    pub fn collect_gc(&mut self) {
+        self.gc.begin_mark();
+
+        // 1. Store globals.
+        for g in &self.globals {
+            if storage_may_hold_gc_ref(&self.types, CanonStorageType::Val(g.canon_val_type)) {
+                self.gc.mark_raw(g.val.as_raw());
+            }
+        }
+
+        // 2. Store tables.
+        for tab in &self.tables {
+            if storage_may_hold_gc_ref(
+                &self.types,
+                CanonStorageType::Val(CanonValType::Ref(tab.canon_elem_type)),
+            ) {
+                for &raw in &tab.elems {
+                    self.gc.mark_raw(raw);
+                }
+            }
+        }
+
+        // 3. Live passive element segments across all instances.
+        for inst in &self.instances {
+            for seg in inst.elem_segments.iter().flatten() {
+                for &raw in seg.iter() {
+                    self.gc.mark_raw(raw);
+                }
+            }
+        }
+
+        // 4. Live exception payloads.
+        for exn in self.exns.slots.iter().flatten() {
+            if let Some(tag) = self.tags.get(exn.tag_addr as usize) {
+                for (&ty, &slot) in tag.canon_params.iter().zip(exn.fields.iter()) {
+                    if storage_may_hold_gc_ref(&self.types, CanonStorageType::Val(ty)) {
+                        self.gc.mark_raw(slot.as_raw());
+                    }
+                }
+            }
+        }
+
+        // 5. Active temporary roots (host callback args/rets and in-flight helper allocations).
+        for &raw in &self.active_temp_roots {
+            self.gc.mark_raw(raw);
+        }
+
+        // 6. Active native JIT frames (current safepoint + nested WASM->Host->WASM chains).
+        let sp_rbp = self.store_rt.gc_safepoint_rbp;
+        let sp_pc = self.store_rt.gc_safepoint_pc;
+        if sp_rbp != 0 && sp_pc != 0 {
+            // SAFETY: JIT wrote its live frame pointer and return PC immediately before calling
+            // into this safepoint helper, and all live GC refs are flushed to `[rbp + off]`.
+            unsafe { self.trace_jit_chain(sp_rbp, sp_pc) };
+        }
+        let chain_count = self.active_jit_chains.len();
+        for i in 0..chain_count {
+            let (rbp, ret_pc) = self.active_jit_chains[i];
+            if rbp != 0 && ret_pc != 0 {
+                // SAFETY: `rt_call_host` recorded a valid caller `(rbp, ret_pc)` before invoking
+                // the host callback and pops it on exit.
+                unsafe { self.trace_jit_chain(rbp, ret_pc) };
+            }
+        }
+
+        self.gc.finish_mark_and_sweep(&self.types);
+    }
+
+    /// Walks a native x86-64 JIT frame pointer chain from `(cur_rbp, cur_ret_pc)`
+    /// up to `enter_jit_ret_addr()`, marking every live GC-traceable slot listed
+    /// in each frame's PC-indexed [`crate::compile::StackMapEntry`].
+    ///
+    /// # Safety
+    /// `(cur_rbp, cur_ret_pc)` must point to a live compiled WASM frame on an
+    /// active or suspended stack belonging to this store.
+    unsafe fn trace_jit_chain(&mut self, mut cur_rbp: u64, mut cur_ret_pc: u64) {
+        let enter_ret = enter_jit_ret_addr();
+        while cur_rbp != 0 && cur_ret_pc != 0 && cur_ret_pc != enter_ret {
+            let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
+            if !frame_vmctx.is_null() {
+                let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
+                if let Some(inst) = self.instances.get(inst_id) {
+                    let code_base = inst.compiled.arena().base() as u64;
+                    let code_len = inst.compiled.arena().code_len() as u64;
+                    if cur_ret_pc >= code_base && cur_ret_pc <= code_base.wrapping_add(code_len) {
+                        let rel_pc = (cur_ret_pc - code_base) as u32;
+                        if let Some(offsets) = inst.compiled.find_stack_map(rel_pc) {
+                            for &off in offsets {
+                                let raw_bits = unsafe {
+                                    *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
+                                };
+                                self.gc.mark_raw(RawVal(raw_bits));
+                            }
+                        }
+                    }
+                }
+            }
+            let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+            let prev_ret_pc = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
+            cur_rbp = prev_rbp;
+            cur_ret_pc = prev_ret_pc;
+        }
+    }
+
+    /// Converts an internal ABI [`ValSlot`] of canonical type `ty` into a
+    /// public [`Val`].
+    pub(crate) fn slot_to_val(&self, ty: CanonValType, slot: ValSlot) -> Val {
+        let bits = slot.lo;
+        let raw = RawVal(bits);
+        match ty {
+            CanonValType::I32 => Val::I32(bits as i32),
+            CanonValType::I64 => Val::I64(bits as i64),
+            CanonValType::F32 => Val::F32(f32::from_bits(bits as u32)),
+            CanonValType::F64 => Val::F64(f64::from_bits(bits)),
+            CanonValType::V128 => Val::V128(slot.as_u128()),
+            CanonValType::Ref(rt) => match self.types.top_heap_type(rt.heap) {
+                Some(CanonHeapType::Func) => {
+                    if raw.is_null_ref() {
+                        Val::FuncRef(None)
+                    } else {
+                        Val::FuncRef(Some(bits as u32))
+                    }
+                }
+                Some(CanonHeapType::Exn) => {
+                    if raw.is_null_ref() {
+                        Val::ExnRef(None)
+                    } else {
+                        Val::ExnRef(Some(ExnRef {
+                            store_id: self.id,
+                            id: bits as u32,
+                        }))
+                    }
+                }
+                Some(CanonHeapType::Extern) => {
+                    if raw.is_null_ref() {
+                        Val::ExternRef(None)
+                    } else if let Some(GcObjKind::HostExtern(v)) = self.gc.get(raw).map(|o| &o.kind)
+                    {
+                        Val::ExternRef(Some(*v))
+                    } else {
+                        Val::GcRef(Some(GcRef {
+                            store_id: self.id,
+                            raw,
+                            externalized: true,
+                        }))
+                    }
+                }
+                Some(CanonHeapType::Any) | None => {
+                    if raw.is_null_ref() {
+                        Val::GcRef(None)
+                    } else if let Some(i31) = decode_i31(raw) {
+                        Val::I31(i31)
+                    } else {
+                        Val::GcRef(Some(GcRef {
+                            store_id: self.id,
+                            raw,
+                            externalized: false,
+                        }))
+                    }
+                }
+                _ => Val::GcRef(None),
+            },
+        }
+    }
+
+    /// Validates a host-supplied [`Val`] against canonical expected type
+    /// `expected` (and public `expected_vt` for error reporting) without
+    /// mutating the store.
+    fn validate_val_canon(
+        &self,
+        index: usize,
+        val: Val,
+        expected: CanonValType,
+        expected_vt: ValType,
+    ) -> Result<(), LinkError> {
+        match (val, expected) {
+            (Val::I32(_), CanonValType::I32)
+            | (Val::I64(_), CanonValType::I64)
+            | (Val::F32(_), CanonValType::F32)
+            | (Val::F64(_), CanonValType::F64)
+            | (Val::V128(_), CanonValType::V128) => Ok(()),
+            (Val::FuncRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Func) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(func_idx) => {
+                        let Some(func) = self.funcs.get(func_idx as usize) else {
+                            return Err(LinkError::InvalidFuncRef {
+                                index,
+                                func_idx,
+                                total_funcs: self.funcs.len(),
+                            });
+                        };
+                        let actual_ht = CanonHeapType::Canonical(func.canon_type_id);
+                        if self.types.is_subtype_heap(actual_ht, rt.heap) {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                }
+            }
+            (Val::ExnRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Exn) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(exn) => {
+                        if exn.store_id != self.id || !self.exns.contains(exn.id) {
+                            Err(LinkError::InvalidExnRef { index })
+                        } else if rt.heap == CanonHeapType::NoExn {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+            (Val::ExternRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Extern) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(raw) => {
+                        if raw == NULL_REF {
+                            Err(LinkError::InvalidExternRef { index })
+                        } else if rt.heap == CanonHeapType::NoExtern {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+            (Val::GcRef(Some(r)), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Extern) =>
+            {
+                if !r.externalized || r.store_id != self.id || !self.gc.is_live_ref(r.raw) {
+                    return Err(LinkError::InvalidGcRef { index });
+                }
+                if rt.heap == CanonHeapType::NoExtern {
+                    return Err(LinkError::ArgumentTypeMismatch {
+                        index,
+                        expected: expected_vt,
+                        found: val.val_type(),
+                    });
+                }
+                Ok(())
+            }
+            (Val::I31(_), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Any) =>
+            {
+                if self.types.is_subtype_heap(CanonHeapType::I31, rt.heap) {
+                    Ok(())
+                } else {
+                    Err(LinkError::ArgumentTypeMismatch {
+                        index,
+                        expected: expected_vt,
+                        found: val.val_type(),
+                    })
+                }
+            }
+            (Val::GcRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Any) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(r) => {
+                        if r.externalized || r.store_id != self.id || !self.gc.is_live_ref(r.raw) {
+                            return Err(LinkError::InvalidGcRef { index });
+                        }
+                        if self.gc.ref_matches_heap(r.raw, false, rt.heap, &self.types) {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                }
+            }
+            _ => Err(LinkError::ArgumentTypeMismatch {
+                index,
+                expected: expected_vt,
+                found: val.val_type(),
+            }),
+        }
+    }
+
+    /// Converts an already-validated public [`Val`] into its internal ABI
+    /// [`ValSlot`], boxing host `Val::ExternRef(Some(v))` values into `GcHeap`.
+    fn val_to_slot_checked(&mut self, val: Val) -> Result<ValSlot, LinkError> {
+        match val {
+            Val::ExternRef(Some(v)) => {
+                if self.gc.should_collect(32) {
+                    self.collect_gc();
+                }
+                let raw = self
+                    .gc
+                    .alloc_host_extern(v)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                Ok(ValSlot::from_raw(raw))
+            }
+            other => Ok(other.to_slot()),
+        }
+    }
+
     /// Registers a typed host function in this store and returns its [`FuncHandle`].
+    ///
+    /// Rejects module-local concrete heap types (`HeapType::Concrete`) with
+    /// [`LinkError::ArgumentTypeMismatch`].
     pub fn new_func<F>(
         &mut self,
         params: Vec<ValType>,
         results: Vec<ValType>,
         func: F,
-    ) -> FuncHandle
+    ) -> Result<FuncHandle, LinkError>
     where
         F: Fn(&mut HostCaller<'_>, &[Val], &mut [Val]) -> Result<(), HostError>
             + Send
@@ -1436,17 +2016,40 @@ impl Store {
         self.register_host_func(FuncType { params, results }, Arc::new(func))
     }
 
-    fn intern_store_type(&mut self, ty: &FuncType) -> u32 {
-        if let Some(&id) = self.type_registry.get(ty) {
-            return id;
-        }
-        let id = self.type_registry.len() as u32;
-        self.type_registry.insert(ty.clone(), id);
-        id
+    fn intern_standalone_func_type(
+        &mut self,
+        ty: &FuncType,
+    ) -> Result<(CanonicalTypeId, CanonFuncType), LinkError> {
+        let cft = self.types.resolve_standalone_func_type(ty).map_err(|_| {
+            let bad = ty
+                .params
+                .iter()
+                .chain(ty.results.iter())
+                .copied()
+                .find(|t| matches!(t.as_ref_type().map(|r| r.heap), Some(HeapType::Concrete(_))))
+                .unwrap_or(ValType::FUNCREF);
+            LinkError::ArgumentTypeMismatch {
+                index: 0,
+                expected: ValType::FUNCREF,
+                found: bad,
+            }
+        })?;
+        let cid = self
+            .types
+            .register_func_type(ty)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        Ok((cid, cft))
     }
 
-    fn push_func_entity(&mut self, ty: FuncType, kind: FuncKind) -> u32 {
-        let store_type_id = self.intern_store_type(&ty);
+    fn push_func_entity_with_canon(
+        &mut self,
+        ty: FuncType,
+        canon_type_id: CanonicalTypeId,
+        canon_ty: CanonFuncType,
+        is_standalone_host: bool,
+        kind: FuncKind,
+    ) -> u32 {
+        let store_type_id = canon_type_id.as_u32();
         let entry = match &kind {
             FuncKind::Wasm {
                 entry_ptr,
@@ -1468,19 +2071,31 @@ impl Store {
             },
         };
         let addr = self.funcs.len() as u32;
-        self.funcs.push(FuncEntity { ty, kind });
+        self.funcs.push(FuncEntity {
+            ty,
+            canon_type_id,
+            canon_ty,
+            is_standalone_host,
+            kind,
+        });
         self.func_entries.push(entry);
         self.store_rt.funcs_ptr = self.func_entries.as_ptr();
         self.store_rt.funcs_len = self.func_entries.len();
         addr
     }
 
-    fn register_host_func(&mut self, ty: FuncType, callback: HostCallback) -> FuncHandle {
-        let addr = self.push_func_entity(ty, FuncKind::Host { callback });
-        FuncHandle {
+    fn register_host_func(
+        &mut self,
+        ty: FuncType,
+        callback: HostCallback,
+    ) -> Result<FuncHandle, LinkError> {
+        let (cid, cft) = self.intern_standalone_func_type(&ty)?;
+        let addr =
+            self.push_func_entity_with_canon(ty, cid, cft, true, FuncKind::Host { callback });
+        Ok(FuncHandle {
             store_id: self.id,
             id: addr,
-        }
+        })
     }
 
     /// Allocates a standalone linear memory in this store within aggregate limits.
@@ -1529,13 +2144,18 @@ impl Store {
     /// Allocates a standalone table in this store initialized to `init`.
     pub fn new_table(&mut self, ty: TableType, init: Val) -> Result<TableHandle, LinkError> {
         validate_table_limits(ty.limits)?;
-        validate_host_val(
+        let canon_rt = self.types.resolve_ref_type(ty.elem_type, &[]).ok_or(
+            LinkError::ArgumentTypeMismatch {
+                index: 0,
+                expected: ValType::from_ref_type(ty.elem_type),
+                found: init.val_type(),
+            },
+        )?;
+        self.validate_val_canon(
             0,
             init,
+            CanonValType::Ref(canon_rt),
             ValType::from_ref_type(ty.elem_type),
-            self.id,
-            self.funcs.len(),
-            &self.exns,
         )?;
         let min_elems = u32::try_from(ty.limits.min)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
@@ -1546,15 +2166,17 @@ impl Store {
         if new_total > self.max_table_elements {
             return Err(LinkError::Memory(MemoryError::LimitExceeded));
         }
+        let init_raw = self.val_to_slot_checked(init)?.as_raw();
         let len = min_elems as usize;
         let mut elems = Vec::new();
         elems
             .try_reserve_exact(len)
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-        elems.resize(len, init.to_raw());
+        elems.resize(len, init_raw);
         let addr = self.tables.len() as u32;
         self.tables.push(Table::new(
             ty.elem_type,
+            canon_rt,
             ty.limits.is_64,
             ty.limits.max,
             elems,
@@ -1568,11 +2190,20 @@ impl Store {
 
     /// Allocates a standalone global in this store initialized to `init`.
     pub fn new_global(&mut self, ty: GlobalType, init: Val) -> Result<GlobalHandle, LinkError> {
-        validate_host_val(0, init, ty.val_type, self.id, self.funcs.len(), &self.exns)?;
+        let canon_vt = self.types.resolve_val_type(ty.val_type, &[]).ok_or(
+            LinkError::ArgumentTypeMismatch {
+                index: 0,
+                expected: ty.val_type,
+                found: init.val_type(),
+            },
+        )?;
+        self.validate_val_canon(0, init, canon_vt, ty.val_type)?;
+        let slot = self.val_to_slot_checked(init)?;
         let addr = self.globals.len() as u32;
         self.globals.push(Box::new(GlobalEntity {
-            val: init.to_slot(),
+            val: slot,
             ty,
+            canon_val_type: canon_vt,
         }));
         Ok(GlobalHandle {
             store_id: self.id,
@@ -1581,28 +2212,83 @@ impl Store {
     }
 
     /// Allocates a standalone WebAssembly exception tag in this store.
-    pub fn new_tag(&mut self, params: Vec<ValType>) -> TagHandle {
+    ///
+    /// Rejects module-local concrete heap types (`HeapType::Concrete`) with
+    /// [`LinkError::ArgumentTypeMismatch`].
+    pub fn new_tag(&mut self, params: Vec<ValType>) -> Result<TagHandle, LinkError> {
+        let ft = FuncType {
+            params: params.clone(),
+            results: Vec::new(),
+        };
+        let (canon_type_id, cft) = self.intern_standalone_func_type(&ft)?;
         let addr = self.tags.len() as u32;
         self.tags.push(TagEntity {
+            canon_type_id,
+            is_standalone_host: true,
             params: Arc::from(params.into_boxed_slice()),
+            canon_params: cft.params,
         });
-        TagHandle {
+        Ok(TagHandle {
             store_id: self.id,
             id: addr,
-        }
+        })
     }
 
     /// Allocates a new WebAssembly exception instance in this store for `tag`
     /// carrying typed payload `fields`.
     pub fn new_exception(&mut self, tag: TagHandle, fields: &[Val]) -> Result<ExnRef, LinkError> {
-        allocate_host_exception(
-            self.id,
-            &self.tags,
-            &mut self.exns,
-            self.funcs.len(),
-            tag,
-            fields,
-        )
+        if tag.store_id != self.id {
+            return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
+        }
+        let Some(tag_entity) = self.tags.get(tag.id as usize) else {
+            return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
+        };
+        if fields.len() != tag_entity.params.len() {
+            return Err(LinkError::ArgumentMismatch {
+                expected: tag_entity.params.len(),
+                found: fields.len(),
+            });
+        }
+        let expected_vts: Vec<ValType> = tag_entity.params.to_vec();
+        let expected_canons: Vec<CanonValType> = tag_entity.canon_params.to_vec();
+        for (i, ((&val, &canon), &vt)) in fields
+            .iter()
+            .zip(expected_canons.iter())
+            .zip(expected_vts.iter())
+            .enumerate()
+        {
+            self.validate_val_canon(i, val, canon, vt)?;
+        }
+        let mut raw_fields = Vec::new();
+        raw_fields
+            .try_reserve_exact(fields.len())
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        // Root all validated `GcRef` inputs and each boxed `ExternRef` slot until
+        // the exception is committed to `self.exns` so boxing field `k` cannot
+        // collect earlier boxed fields or later unboxed `GcRef` fields.
+        let temp_root_base = self.active_temp_roots.len();
+        for &val in fields {
+            if let Val::GcRef(Some(r)) = val {
+                self.active_temp_roots.push(r.raw);
+            }
+        }
+        for &val in fields {
+            let slot = self.val_to_slot_checked(val).inspect_err(|_| {
+                self.active_temp_roots.truncate(temp_root_base);
+            })?;
+            self.active_temp_roots.push(slot.as_raw());
+            raw_fields.push(slot);
+        }
+        let alloc_res = self
+            .exns
+            .alloc(tag.id, raw_fields.into_boxed_slice())
+            .map_err(LinkError::Memory);
+        self.active_temp_roots.truncate(temp_root_base);
+        let id = alloc_res?;
+        Ok(ExnRef {
+            store_id: self.id,
+            id,
+        })
     }
 
     /// Returns the [`TagHandle`] of an exception allocated in this store.
@@ -1624,10 +2310,10 @@ impl Store {
         let e = self.exns.get(exn.id)?;
         let tag = self.tags.get(e.tag_addr as usize)?;
         Some(
-            tag.params
+            tag.canon_params
                 .iter()
                 .zip(e.fields.iter())
-                .map(|(&ty, &slot)| Val::from_slot(self.id, ty, slot))
+                .map(|(&ty, &slot)| self.slot_to_val(ty, slot))
                 .collect(),
         )
     }
@@ -1653,10 +2339,37 @@ impl Store {
     ) -> Result<InstanceId, LinkError> {
         install_signal_handler().map_err(LinkError::Memory)?;
 
+        // Register this module's iso-recursive type groups in the store's
+        // canonical `TypeRegistry` so Phase 1 linking enforces exact Core 3.0
+        // cross-module structural equivalence and subtyping.
+        let store_type_ids: Vec<CanonicalTypeId> = match compiled.backing() {
+            CompiledBacking::Dynamic(d) => {
+                let rec_groups = d.validated.module().ensure_rec_groups();
+                self.types
+                    .register_rec_groups(&rec_groups)
+                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?
+            }
+            CompiledBacking::Static(s) => {
+                let mut ids = Vec::with_capacity(s.types.len());
+                for st in s.types {
+                    let ft = FuncType {
+                        params: st.params.to_vec(),
+                        results: st.results.to_vec(),
+                    };
+                    let cid = self
+                        .types
+                        .register_func_type(&ft)
+                        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+                    ids.push(cid);
+                }
+                ids
+            }
+        };
+
         // Phase 1: Validate & resolve all imports BEFORE mutating the store.
         enum PendingFuncImport {
             Existing(u32),
-            NewHost(FuncType, HostCallback),
+            NewHost(FuncType, CanonicalTypeId, CanonFuncType, HostCallback),
         }
 
         let mut pending_funcs: Vec<PendingFuncImport> = Vec::new();
@@ -1677,17 +2390,32 @@ impl Store {
                     };
                     match imp.desc {
                         ImportDesc::Func(ty_idx) => {
-                            let expected = &module.types[ty_idx as usize];
+                            let expected_cid = store_type_ids[ty_idx as usize];
                             match entry {
                                 ImportEntry::HostFunc(got_ty, cb) => {
-                                    if got_ty != expected {
+                                    let Ok(got_cft) =
+                                        self.types.resolve_standalone_func_type(got_ty)
+                                    else {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.clone(),
+                                            name: imp.name.clone(),
+                                        });
+                                    };
+                                    let expected_ft =
+                                        self.types.get(expected_cid).and_then(|e| e.as_func());
+                                    if expected_ft != Some(&got_cft) {
                                         return Err(LinkError::ImportTypeMismatch {
                                             module: imp.module.clone(),
                                             name: imp.name.clone(),
                                         });
                                     }
+                                    // Adopt the import's canonical type ID so host functions
+                                    // satisfy open `(sub (func ...))` declarations, `call_ref`,
+                                    // and `call_indirect` seamlessly.
                                     pending_funcs.push(PendingFuncImport::NewHost(
-                                        expected.clone(),
+                                        got_ty.clone(),
+                                        expected_cid,
+                                        got_cft,
                                         Arc::clone(cb),
                                     ));
                                 }
@@ -1704,7 +2432,14 @@ impl Store {
                                             name: imp.name.clone(),
                                         });
                                     };
-                                    if &f.ty != expected {
+                                    let ok =
+                                        self.types.is_subtype_id(f.canon_type_id, expected_cid)
+                                            || (f.is_standalone_host
+                                                && self.types.is_standalone_structural_match(
+                                                    &f.canon_ty,
+                                                    expected_cid,
+                                                ));
+                                    if !ok {
                                         return Err(LinkError::ImportTypeMismatch {
                                             module: imp.module.clone(),
                                             name: imp.name.clone(),
@@ -1768,7 +2503,11 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 };
-                                if t.elem_type != expected_tt.elem_type
+                                let expected_crt = self
+                                    .types
+                                    .resolve_ref_type(expected_tt.elem_type, &store_type_ids)
+                                    .expect("validated table import elem type");
+                                if t.canon_elem_type != expected_crt
                                     || !limits_match(
                                         t.is_64,
                                         t.elems.len() as u64,
@@ -1804,7 +2543,17 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 };
-                                if g.ty != expected_gt {
+                                let expected_cvt = self
+                                    .types
+                                    .resolve_val_type(expected_gt.val_type, &store_type_ids)
+                                    .expect("validated global import val type");
+                                let type_ok = if expected_gt.mutable {
+                                    g.ty.mutable && g.canon_val_type == expected_cvt
+                                } else {
+                                    !g.ty.mutable
+                                        && self.types.is_subtype_val(g.canon_val_type, expected_cvt)
+                                };
+                                if !type_ok {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1833,10 +2582,17 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 };
-                                let expected_params = module.types[expected_tag.type_idx as usize]
-                                    .params
-                                    .as_slice();
-                                if t.params.as_ref() != expected_params {
+                                let expected_cid = store_type_ids[expected_tag.type_idx as usize];
+                                let ok = t.canon_type_id == expected_cid
+                                    || (t.is_standalone_host && {
+                                        let host_ft = CanonFuncType {
+                                            params: t.canon_params.clone(),
+                                            results: Box::new([]),
+                                        };
+                                        self.types
+                                            .is_standalone_structural_match(&host_ft, expected_cid)
+                                    });
+                                if !ok {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -1856,7 +2612,7 @@ impl Store {
             }
             CompiledBacking::Static(s) => {
                 for imp in s.imports {
-                    let expected = s.types[imp.type_idx as usize];
+                    let expected_cid = store_type_ids[imp.type_idx as usize];
                     let Some(entry) = imports.get_entry(imp.module, imp.name) else {
                         return Err(LinkError::MissingImport {
                             module: imp.module.to_owned(),
@@ -1865,16 +2621,27 @@ impl Store {
                     };
                     match entry {
                         ImportEntry::HostFunc(got_ty, cb) => {
-                            if got_ty.params.as_slice() != expected.params
-                                || got_ty.results.as_slice() != expected.results
+                            let Ok(got_cft) = self.types.resolve_standalone_func_type(got_ty)
+                            else {
+                                return Err(LinkError::ImportTypeMismatch {
+                                    module: imp.module.to_owned(),
+                                    name: imp.name.to_owned(),
+                                });
+                            };
+                            if self.types.get(expected_cid).and_then(|e| e.as_func())
+                                != Some(&got_cft)
                             {
                                 return Err(LinkError::ImportTypeMismatch {
                                     module: imp.module.to_owned(),
                                     name: imp.name.to_owned(),
                                 });
                             }
-                            pending_funcs
-                                .push(PendingFuncImport::NewHost(got_ty.clone(), Arc::clone(cb)));
+                            pending_funcs.push(PendingFuncImport::NewHost(
+                                got_ty.clone(),
+                                expected_cid,
+                                got_cft,
+                                Arc::clone(cb),
+                            ));
                         }
                         ImportEntry::Extern(ExternVal::Func(h)) => {
                             if h.store_id != self.id {
@@ -1889,9 +2656,12 @@ impl Store {
                                     name: imp.name.to_owned(),
                                 });
                             };
-                            if f.ty.params.as_slice() != expected.params
-                                || f.ty.results.as_slice() != expected.results
-                            {
+                            let ok = self.types.is_subtype_id(f.canon_type_id, expected_cid)
+                                || (f.is_standalone_host
+                                    && self
+                                        .types
+                                        .is_standalone_structural_match(&f.canon_ty, expected_cid));
+                            if !ok {
                                 return Err(LinkError::ImportTypeMismatch {
                                     module: imp.module.to_owned(),
                                     name: imp.name.to_owned(),
@@ -2007,7 +2777,8 @@ impl Store {
         for pending in pending_funcs {
             let addr = match pending {
                 PendingFuncImport::Existing(addr) => addr,
-                PendingFuncImport::NewHost(ty, cb) => self.register_host_func(ty, cb).id,
+                PendingFuncImport::NewHost(ty, cid, cft, callback) => self
+                    .push_func_entity_with_canon(ty, cid, cft, false, FuncKind::Host { callback }),
             };
             func_addrs.push(addr);
             let target = match &self.funcs[addr as usize].kind {
@@ -2075,14 +2846,28 @@ impl Store {
         // Register all locally defined functions in `self.funcs`.
         let func_ptrs = compiled.func_ptrs();
         for (local_idx, &entry_ptr) in func_ptrs.iter().enumerate().skip(num_imported_funcs) {
+            let mod_type_idx = match compiled.backing() {
+                CompiledBacking::Dynamic(d) => d.validated.func_types()[local_idx],
+                CompiledBacking::Static(s) => s.func_types[local_idx],
+            };
+            let cid = store_type_ids[mod_type_idx as usize];
+            let canon_ty = self
+                .types
+                .get(cid)
+                .and_then(|e| e.as_func())
+                .expect("validated local func type")
+                .clone();
             let (params, results) = compiled
                 .func_type_slices(local_idx as u32)
                 .expect("validated local func type");
-            let addr = self.push_func_entity(
+            let addr = self.push_func_entity_with_canon(
                 FuncType {
                     params: params.to_vec(),
                     results: results.to_vec(),
                 },
+                cid,
+                canon_ty,
+                false,
                 FuncKind::Wasm {
                     entry_ptr,
                     vmctx: vmctx_ptr,
@@ -2127,41 +2912,81 @@ impl Store {
                 let module = d.validated.module();
 
                 for g in &module.globals {
-                    let val = eval_const_expr_slot(&g.init, &init_global_vals, &func_addrs);
+                    let val = eval_const_expr_gc(
+                        &g.init,
+                        &init_global_vals,
+                        &func_addrs,
+                        &store_type_ids,
+                        &self.types,
+                        &mut self.gc,
+                    )?;
+                    let canon_val_type = self
+                        .types
+                        .resolve_val_type(g.ty.val_type, &store_type_ids)
+                        .expect("validated global val type");
                     init_global_vals.push(val);
                     let addr = self.globals.len() as u32;
-                    self.globals.push(Box::new(GlobalEntity { val, ty: g.ty }));
+                    self.globals.push(Box::new(GlobalEntity {
+                        val,
+                        ty: g.ty,
+                        canon_val_type,
+                    }));
                     global_ids.push(addr);
                 }
 
-                let mut shared_tag_params: HashMap<u32, Arc<[ValType]>> = HashMap::new();
+                type TagParamPair = (Arc<[ValType]>, Box<[CanonValType]>);
+                let mut shared_tag_params: HashMap<u32, TagParamPair> = HashMap::new();
                 for tt in &module.tags {
-                    let params = shared_tag_params
+                    let (params, canon_params) = shared_tag_params
                         .entry(tt.type_idx)
                         .or_insert_with(|| {
-                            Arc::from(
-                                module.types[tt.type_idx as usize]
+                            let cid = store_type_ids[tt.type_idx as usize];
+                            let cparams = self
+                                .types
+                                .get(cid)
+                                .and_then(|e| e.as_func())
+                                .expect("validated tag is func")
+                                .params
+                                .clone();
+                            let vparams = Arc::from(
+                                module
+                                    .func_type(tt.type_idx)
+                                    .expect("validated tag is func")
                                     .params
                                     .clone()
                                     .into_boxed_slice(),
-                            )
+                            );
+                            (vparams, cparams)
                         })
                         .clone();
+                    let canon_type_id = store_type_ids[tt.type_idx as usize];
                     let addr = self.tags.len() as u32;
-                    self.tags.push(TagEntity { params });
+                    self.tags.push(TagEntity {
+                        canon_type_id,
+                        is_standalone_host: false,
+                        params,
+                        canon_params,
+                    });
                     tag_ids.push(addr);
                 }
 
                 for td in &module.tables {
                     let init_val = match &td.init {
-                        Some(expr) => eval_const_expr_slot(
+                        Some(expr) => eval_const_expr_gc(
                             expr,
                             &init_global_vals[..imported_globals.len()],
                             &func_addrs,
-                        )
+                            &store_type_ids,
+                            &self.types,
+                            &mut self.gc,
+                        )?
                         .as_raw(),
                         None => RawVal::NULL_REF,
                     };
+                    let canon_elem_type = self
+                        .types
+                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
+                        .expect("validated table elem type");
                     let len = td.ty.limits.min as usize;
                     let mut elems = new_table_bufs
                         .next()
@@ -2170,6 +2995,7 @@ impl Store {
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table::new(
                         td.ty.elem_type,
+                        canon_elem_type,
                         td.ty.limits.is_64,
                         td.ty.limits.max,
                         elems,
@@ -2185,19 +3011,36 @@ impl Store {
                             .iter()
                             .map(|&i| RawVal(u64::from(func_addrs[i as usize])))
                             .collect(),
-                        ElemItems::Exprs(exprs) => exprs
-                            .iter()
-                            .map(|e| {
-                                eval_const_expr_slot(e, &init_global_vals, &func_addrs).as_raw()
-                            })
-                            .collect(),
+                        ElemItems::Exprs(exprs) => {
+                            let mut vals = Vec::with_capacity(exprs.len());
+                            for e in exprs {
+                                vals.push(
+                                    eval_const_expr_gc(
+                                        e,
+                                        &init_global_vals,
+                                        &func_addrs,
+                                        &store_type_ids,
+                                        &self.types,
+                                        &mut self.gc,
+                                    )?
+                                    .as_raw(),
+                                );
+                            }
+                            vals
+                        }
                     };
                     match &seg.mode {
                         ElemMode::Active { table_idx, offset } => {
                             let t_addr = table_ids[*table_idx as usize] as usize;
-                            let raw_off =
-                                eval_const_expr_slot(offset, &init_global_vals, &func_addrs)
-                                    .as_u64();
+                            let raw_off = eval_const_expr_gc(
+                                offset,
+                                &init_global_vals,
+                                &func_addrs,
+                                &store_type_ids,
+                                &self.types,
+                                &mut self.gc,
+                            )?
+                            .as_u64();
                             let off = if self.tables[t_addr].is_64 {
                                 raw_off
                             } else {
@@ -2217,9 +3060,15 @@ impl Store {
                     match &seg.mode {
                         DataMode::Active { mem_idx, offset } => {
                             let m_addr = memory_ids[*mem_idx as usize] as usize;
-                            let raw_off =
-                                eval_const_expr_slot(offset, &init_global_vals, &func_addrs)
-                                    .as_u64();
+                            let raw_off = eval_const_expr_gc(
+                                offset,
+                                &init_global_vals,
+                                &func_addrs,
+                                &store_type_ids,
+                                &self.types,
+                                &mut self.gc,
+                            )?
+                            .as_u64();
                             let off = if self.memories[m_addr].is_64 {
                                 raw_off
                             } else {
@@ -2233,17 +3082,40 @@ impl Store {
                 }
                 data_segments = dsegs;
 
+                let max_struct_fields = module
+                    .types
+                    .iter()
+                    .filter_map(|t| t.as_struct().map(|st| st.fields.len()))
+                    .max()
+                    .unwrap_or(0);
+                let max_array_fixed = module
+                    .codes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(local_i, b)| {
+                        let max_s = d.validated.func_layouts()[local_i].max_stack();
+                        b.body.iter().filter_map(move |i| match *i {
+                            Instr::Gc(GcInstr::ArrayNewFixed { len, .. }) => {
+                                Some((len as usize).min(max_s))
+                            }
+                            _ => None,
+                        })
+                    })
+                    .max()
+                    .unwrap_or(0);
                 max_params = module
                     .types
                     .iter()
-                    .map(|t| t.params.len())
+                    .filter_map(|t| t.as_func().map(|ft| ft.params.len()))
                     .max()
                     .unwrap_or(0)
+                    .max(max_struct_fields)
+                    .max(max_array_fixed)
                     .max(6);
                 max_results = module
                     .types
                     .iter()
-                    .map(|t| t.results.len())
+                    .filter_map(|t| t.as_func().map(|ft| ft.results.len()))
                     .max()
                     .unwrap_or(0)
                     .max(4);
@@ -2259,11 +3131,15 @@ impl Store {
                 };
 
                 for g in s.globals {
-                    let val = if g.val_type == ValType::FuncRef {
+                    let val = if g.val_type == ValType::FUNCREF {
                         ValSlot::from_raw(remap_funcref(g.init.as_raw()))
                     } else {
                         g.init
                     };
+                    let canon_val_type = self
+                        .types
+                        .resolve_val_type(g.val_type, &store_type_ids)
+                        .expect("static global val type");
                     let addr = self.globals.len() as u32;
                     self.globals.push(Box::new(GlobalEntity {
                         val,
@@ -2271,27 +3147,49 @@ impl Store {
                             val_type: g.val_type,
                             mutable: g.mutable,
                         },
+                        canon_val_type,
                     }));
                     global_ids.push(addr);
                 }
 
-                let mut shared_tag_params: HashMap<u32, Arc<[ValType]>> = HashMap::new();
+                type TagParamPair = (Arc<[ValType]>, Box<[CanonValType]>);
+                let mut shared_tag_params: HashMap<u32, TagParamPair> = HashMap::new();
                 for &ty_idx in s.tags {
-                    let params = shared_tag_params
+                    let (params, canon_params) = shared_tag_params
                         .entry(ty_idx)
-                        .or_insert_with(|| Arc::from(s.types[ty_idx as usize].params))
+                        .or_insert_with(|| {
+                            let cid = store_type_ids[ty_idx as usize];
+                            let cparams = self
+                                .types
+                                .get(cid)
+                                .and_then(|e| e.as_func())
+                                .expect("static tag is func")
+                                .params
+                                .clone();
+                            (Arc::from(s.types[ty_idx as usize].params), cparams)
+                        })
                         .clone();
+                    let canon_type_id = store_type_ids[ty_idx as usize];
                     let addr = self.tags.len() as u32;
-                    self.tags.push(TagEntity { params });
+                    self.tags.push(TagEntity {
+                        canon_type_id,
+                        is_standalone_host: false,
+                        params,
+                        canon_params,
+                    });
                     tag_ids.push(addr);
                 }
 
                 for td in s.tables {
-                    let init_val = if td.ty.elem_type == RefType::FuncRef {
+                    let init_val = if td.ty.elem_type == RefType::FUNCREF {
                         remap_funcref(td.init)
                     } else {
                         td.init
                     };
+                    let canon_elem_type = self
+                        .types
+                        .resolve_ref_type(td.ty.elem_type, &store_type_ids)
+                        .expect("static table elem type");
                     let len = td.ty.limits.min as usize;
                     let mut elems = new_table_bufs
                         .next()
@@ -2300,6 +3198,7 @@ impl Store {
                     let addr = self.tables.len() as u32;
                     self.tables.push(Table::new(
                         td.ty.elem_type,
+                        canon_elem_type,
                         td.ty.limits.is_64,
                         td.ty.limits.max,
                         elems,
@@ -2310,7 +3209,7 @@ impl Store {
 
                 for seg in s.active_elems {
                     let t_addr = table_ids[seg.table_idx as usize] as usize;
-                    let is_func = self.tables[t_addr].elem_type == RefType::FuncRef;
+                    let is_func = self.tables[t_addr].elem_type == RefType::FUNCREF;
                     let values: Vec<RawVal> = if is_func && !is_identity_funcs {
                         seg.values.iter().map(|&v| remap_funcref(v)).collect()
                     } else {
@@ -2370,21 +3269,11 @@ impl Store {
             table_ptrs.push(view_ptr);
         }
 
-        let num_types = compiled.type_count();
-        let mut type_ids: Vec<u32> = Vec::with_capacity(num_types);
-        for ti in 0..num_types as u32 {
-            let (params, results) = compiled.type_slices(ti).expect("valid module type idx");
-            let store_tid = self.intern_store_type(&FuncType {
-                params: params.to_vec(),
-                results: results.to_vec(),
-            });
-            type_ids.push(store_tid);
-        }
+        let type_ids: Box<[u32]> = store_type_ids.iter().map(|cid| cid.as_u32()).collect();
 
         let memory_ptrs = memory_ptrs.into_boxed_slice();
         let global_ptrs = global_ptrs.into_boxed_slice();
         let table_ptrs = table_ptrs.into_boxed_slice();
-        let type_ids = type_ids.into_boxed_slice();
         let func_addrs = func_addrs.into_boxed_slice();
         let import_targets = import_targets.into_boxed_slice();
 
@@ -2401,7 +3290,7 @@ impl Store {
             _memory_ptrs: memory_ptrs,
             table_ids: table_ids.into_boxed_slice(),
             _table_ptrs: table_ptrs,
-            _type_ids: type_ids,
+            store_type_ids: type_ids,
             global_ids: global_ids.into_boxed_slice(),
             _global_ptrs: global_ptrs,
             tag_ids: tag_ids.into_boxed_slice(),
@@ -2535,7 +3424,7 @@ impl Store {
             return None;
         }
         let g = self.globals.get(global.id as usize)?;
-        Some(Val::from_slot(self.id, g.ty.val_type, g.val))
+        Some(self.slot_to_val(g.canon_val_type, g.val))
     }
 
     /// Writes a new value to a mutable `global`.
@@ -2543,21 +3432,22 @@ impl Store {
         if global.store_id != self.id {
             return Err(LinkError::ExportNotFound(format!("global {}", global.id)));
         }
-        let store_id = self.id;
-        let total_funcs = self.funcs.len();
-        let exns = &self.exns;
-        let g = self
-            .globals
-            .get_mut(global.id as usize)
-            .ok_or_else(|| LinkError::ExportNotFound(format!("global {}", global.id)))?;
-        if !g.ty.mutable {
+        let (mutable, canon_ty, val_ty) = {
+            let g = self
+                .globals
+                .get(global.id as usize)
+                .ok_or_else(|| LinkError::ExportNotFound(format!("global {}", global.id)))?;
+            (g.ty.mutable, g.canon_val_type, g.ty.val_type)
+        };
+        if !mutable {
             return Err(LinkError::ImportTypeMismatch {
                 module: String::new(),
                 name: format!("immutable global {}", global.id),
             });
         }
-        validate_host_val(0, val, g.ty.val_type, store_id, total_funcs, exns)?;
-        g.val = val.to_slot();
+        self.validate_val_canon(0, val, canon_ty, val_ty)?;
+        let slot = self.val_to_slot_checked(val)?;
+        self.globals[global.id as usize].val = slot;
         Ok(())
     }
 
@@ -2668,22 +3558,25 @@ impl Store {
     }
 
     fn validate_func_call_args(&self, func_addr: u32, args: &[Val]) -> Result<usize, LinkError> {
-        let store_id = self.id;
-        let total_funcs = self.funcs.len();
         let entry = self
             .funcs
             .get(func_addr as usize)
             .ok_or(LinkError::InvalidFuncIndex(func_addr))?;
-        if args.len() != entry.ty.params.len() {
+        if args.len() != entry.canon_ty.params.len() {
             return Err(LinkError::ArgumentMismatch {
-                expected: entry.ty.params.len(),
+                expected: entry.canon_ty.params.len(),
                 found: args.len(),
             });
         }
-        for (i, (&arg, &expected)) in args.iter().zip(entry.ty.params.iter()).enumerate() {
-            validate_host_val(i, arg, expected, store_id, total_funcs, &self.exns)?;
+        for (i, ((&arg, &canon_ty), &vt)) in args
+            .iter()
+            .zip(entry.canon_ty.params.iter())
+            .zip(entry.ty.params.iter())
+            .enumerate()
+        {
+            self.validate_val_canon(i, arg, canon_ty, vt)?;
         }
-        Ok(entry.ty.results.len())
+        Ok(entry.canon_ty.results.len())
     }
 
     fn exec_func_addr_unchecked(
@@ -2743,6 +3636,12 @@ impl Store {
             }
             Arc::clone(callback)
         };
+        let temp_root_base = self.active_temp_roots.len();
+        for &arg in args {
+            if let Val::GcRef(Some(r)) = arg {
+                self.active_temp_roots.push(r.raw);
+            }
+        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut caller = HostCaller {
                 store: self,
@@ -2751,17 +3650,22 @@ impl Store {
             };
             callback(&mut caller, args, results)
         }));
+        self.active_temp_roots.truncate(temp_root_base);
         if let Some(code) = self.pending_trap.take() {
             return Err(code.into_trap(None));
         }
-        let total_funcs = self.funcs.len();
         match outcome {
             Ok(Ok(())) => {
-                let result_tys = &self.funcs[func_addr as usize].ty.results;
-                for (i, (&val, &expected)) in results.iter().zip(result_tys.iter()).enumerate() {
-                    if let Err(err) =
-                        validate_host_val(i, val, expected, store_id, total_funcs, &self.exns)
-                    {
+                let result_canons: Vec<CanonValType> =
+                    self.funcs[func_addr as usize].canon_ty.results.to_vec();
+                let result_vts: Vec<ValType> = self.funcs[func_addr as usize].ty.results.clone();
+                for (i, ((&val, &canon_ty), &vt)) in results
+                    .iter()
+                    .zip(result_canons.iter())
+                    .zip(result_vts.iter())
+                    .enumerate()
+                {
+                    if let Err(err) = self.validate_val_canon(i, val, canon_ty, vt) {
                         return Err(Trap::HostError(format!(
                             "host import invalid return: {err}"
                         )));
@@ -2799,6 +3703,10 @@ impl Store {
         // `OP_MODULE_INSTANTIATE`) restores the caller's live recovery context
         // instead of clobbering it or re-initializing `owned_stack`.
         let prev_tf = *self.trap_frame;
+        let prev_sp_rbp = self.store_rt.gc_safepoint_rbp;
+        let prev_sp_pc = self.store_rt.gc_safepoint_pc;
+        self.store_rt.gc_safepoint_rbp = 0;
+        self.store_rt.gc_safepoint_pc = 0;
         let on_guarded_stack = self.on_external_fiber || prev_tf.active != 0;
         if !on_guarded_stack && self.owned_stack.is_none() {
             let stack =
@@ -2817,9 +3725,25 @@ impl Store {
         self.pending_exception = None;
         self.trap_frame.has_trapped_fuel = 0;
         self.trap_frame.trapped_fuel = 0;
-        for (i, v) in args.iter().enumerate() {
-            self.call_args[i] = v.to_slot();
+        // Convert public args into ABI slots (boxing any `Val::ExternRef(Some)`).
+        // Pre-root ALL validated `Val::GcRef` inputs before boxing any `ExternRef`
+        // so boxing arg `i` cannot sweep a later unrooted `GcRef` arg `j > i`,
+        // and root each converted slot until JIT enters.
+        let temp_root_base = self.active_temp_roots.len();
+        for &v in args {
+            if let Val::GcRef(Some(r)) = v {
+                self.active_temp_roots.push(r.raw);
+            }
         }
+        for (i, &v) in args.iter().enumerate() {
+            let slot = self.val_to_slot_checked(v).map_err(|e| {
+                self.active_temp_roots.truncate(temp_root_base);
+                Trap::HostError(e.to_string())
+            })?;
+            self.call_args[i] = slot;
+            self.active_temp_roots.push(slot.as_raw());
+        }
+        self.active_temp_roots.truncate(temp_root_base);
         let initial_fuel = self.store_rt.fuel_remaining;
 
         // Refresh all cached `StoreRuntime` / `TrapFrame` raw pointers AFTER all
@@ -2869,6 +3793,8 @@ impl Store {
         let trapped_fuel =
             (self.trap_frame.has_trapped_fuel != 0).then_some(self.trap_frame.trapped_fuel);
         self.trap_frame.has_trapped_fuel = 0;
+        self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
+        self.store_rt.gc_safepoint_pc = prev_sp_pc;
 
         // Restore outer recovery context if this was a re-entrant call, preserving
         // any newly registered `code_ranges` / `mem_slabs`.
@@ -2883,6 +3809,10 @@ impl Store {
             self.trap_frame.saved_r14 = prev_tf.saved_r14;
             self.trap_frame.saved_r15 = prev_tf.saved_r15;
             self.sync_runtime_pointers();
+        } else {
+            debug_assert!(self.active_jit_chains.is_empty());
+            self.active_jit_chains.clear();
+            self.active_temp_roots.clear();
         }
 
         if code != 0 {
@@ -2898,13 +3828,10 @@ impl Store {
             return Err(tc.into_trap(err));
         }
 
-        let result_tys = &self.funcs[func_addr as usize].ty.results;
-        for ((slot, &ty), &raw_slot) in results
-            .iter_mut()
-            .zip(result_tys.iter())
-            .zip(self.call_rets.iter())
-        {
-            *slot = Val::from_slot(self.id, ty, raw_slot);
+        let result_tys: Vec<CanonValType> =
+            self.funcs[func_addr as usize].canon_ty.results.to_vec();
+        for (i, (slot, &ty)) in results.iter_mut().zip(result_tys.iter()).enumerate() {
+            *slot = self.slot_to_val(ty, self.call_rets[i]);
         }
         Ok(())
     }
@@ -3203,38 +4130,6 @@ extern "C" fn direct_call_fiber_entry(arg: *mut u8) -> ! {
     unreachable!("direct call fiber resumed");
 }
 
-/// Validates a host-supplied [`Val`] against `expected` type and store bounds.
-fn validate_host_val(
-    index: usize,
-    val: Val,
-    expected: ValType,
-    store_id: u64,
-    total_funcs: usize,
-    exns: &ExnTable,
-) -> Result<(), LinkError> {
-    if val.val_type() != expected {
-        return Err(LinkError::ArgumentTypeMismatch {
-            index,
-            expected,
-            found: val.val_type(),
-        });
-    }
-    match val {
-        Val::FuncRef(Some(func_idx)) if (func_idx as usize) >= total_funcs => {
-            Err(LinkError::InvalidFuncRef {
-                index,
-                func_idx,
-                total_funcs,
-            })
-        }
-        Val::ExternRef(Some(raw)) if raw == NULL_REF => Err(LinkError::InvalidExternRef { index }),
-        Val::ExnRef(Some(exn)) if exn.store_id != store_id || !exns.contains(exn.id) => {
-            Err(LinkError::InvalidExnRef { index })
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Validates Core 3.0 limits invariants for standalone host-allocated memories.
 fn validate_memory_limits(limits: Limits) -> Result<(), LinkError> {
     let max_pages = if limits.is_64 {
@@ -3271,42 +4166,176 @@ fn validate_table_limits(limits: Limits) -> Result<(), LinkError> {
     Ok(())
 }
 
-/// Allocates a bounded, fallibly-reserved exception instance for host APIs.
-fn allocate_host_exception(
-    store_id: u64,
-    tags: &[TagEntity],
-    exns: &mut ExnTable,
-    total_funcs: usize,
-    tag: TagHandle,
-    fields: &[Val],
-) -> Result<ExnRef, LinkError> {
-    if tag.store_id != store_id {
-        return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
+/// Default initial ABI slot for a canonical storage type (`0` for numeric/v128/packed,
+/// `RawVal::NULL_REF` for nullable references).
+#[inline]
+fn default_slot_for_storage(storage: CanonStorageType) -> ValSlot {
+    match storage {
+        CanonStorageType::Val(CanonValType::Ref(_)) => ValSlot::from_raw(RawVal::NULL_REF),
+        _ => ValSlot::ZERO,
     }
-    let Some(tag_entity) = tags.get(tag.id as usize) else {
-        return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
-    };
-    if fields.len() != tag_entity.params.len() {
-        return Err(LinkError::ArgumentMismatch {
-            expected: tag_entity.params.len(),
-            found: fields.len(),
-        });
-    }
-    let mut raw_fields = Vec::new();
-    raw_fields
-        .try_reserve_exact(fields.len())
-        .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-    for (i, (&val, &expected)) in fields.iter().zip(tag_entity.params.iter()).enumerate() {
-        validate_host_val(i, val, expected, store_id, total_funcs, exns)?;
-        raw_fields.push(val.to_slot());
-    }
-    let id = exns
-        .alloc(tag.id, raw_fields.into_boxed_slice())
-        .map_err(LinkError::Memory)?;
-    Ok(ExnRef { store_id, id })
 }
 
-/// Evaluates a validated constant initializer expression into a 16-byte [`ValSlot`].
+/// Evaluates a validated Core 3.0 constant expression (including WasmGC
+/// `ref.i31`, `struct.new*`, `array.new*`, `any.convert_extern`,
+/// `extern.convert_any`) into a 16-byte [`ValSlot`].
+fn eval_const_expr_gc(
+    instrs: &[Instr],
+    globals: &[ValSlot],
+    func_addrs: &[u32],
+    store_type_ids: &[CanonicalTypeId],
+    types: &TypeRegistry,
+    gc: &mut GcHeap,
+) -> Result<ValSlot, LinkError> {
+    let mut stack: Vec<ValSlot> = Vec::new();
+    for instr in instrs {
+        match *instr {
+            Instr::I32Const(v) => stack.push(ValSlot::new(u64::from(v as u32), 0)),
+            Instr::I64Const(v) => stack.push(ValSlot::new(v as u64, 0)),
+            Instr::F32Const(v) => stack.push(ValSlot::new(u64::from(v.to_bits()), 0)),
+            Instr::F64Const(v) => stack.push(ValSlot::new(v.to_bits(), 0)),
+            Instr::Simd(SimdInstr::V128Const(v)) => stack.push(ValSlot::from_u128(v)),
+            Instr::RefNull(_) => stack.push(ValSlot::from_raw(RawVal::NULL_REF)),
+            Instr::RefFunc(idx) => stack.push(ValSlot::new(u64::from(func_addrs[idx as usize]), 0)),
+            Instr::GlobalGet(idx) => stack.push(globals[idx as usize]),
+            Instr::I32Add => {
+                let b = stack.pop().unwrap().lo as u32;
+                let a = stack.pop().unwrap().lo as u32;
+                stack.push(ValSlot::new(u64::from(a.wrapping_add(b)), 0));
+            }
+            Instr::I32Sub => {
+                let b = stack.pop().unwrap().lo as u32;
+                let a = stack.pop().unwrap().lo as u32;
+                stack.push(ValSlot::new(u64::from(a.wrapping_sub(b)), 0));
+            }
+            Instr::I32Mul => {
+                let b = stack.pop().unwrap().lo as u32;
+                let a = stack.pop().unwrap().lo as u32;
+                stack.push(ValSlot::new(u64::from(a.wrapping_mul(b)), 0));
+            }
+            Instr::I64Add => {
+                let b = stack.pop().unwrap().lo;
+                let a = stack.pop().unwrap().lo;
+                stack.push(ValSlot::new(a.wrapping_add(b), 0));
+            }
+            Instr::I64Sub => {
+                let b = stack.pop().unwrap().lo;
+                let a = stack.pop().unwrap().lo;
+                stack.push(ValSlot::new(a.wrapping_sub(b), 0));
+            }
+            Instr::I64Mul => {
+                let b = stack.pop().unwrap().lo;
+                let a = stack.pop().unwrap().lo;
+                stack.push(ValSlot::new(a.wrapping_mul(b), 0));
+            }
+            Instr::Gc(GcInstr::RefI31) => {
+                let v = stack.pop().unwrap().lo as i32;
+                stack.push(ValSlot::from_raw(encode_i31(v)));
+            }
+            Instr::Gc(GcInstr::StructNew(type_idx)) => {
+                let cid = store_type_ids[type_idx as usize];
+                let st = types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .expect("validated struct type");
+                let n = st.fields.len();
+                gc.check_quota(GcHeap::struct_bytes(n))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                let start = stack.len() - n;
+                let fields: Box<[ValSlot]> = stack.drain(start..).collect();
+                let raw = gc
+                    .alloc_struct(cid, fields)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                stack.push(ValSlot::from_raw(raw));
+            }
+            Instr::Gc(GcInstr::StructNewDefault(type_idx)) => {
+                let cid = store_type_ids[type_idx as usize];
+                let st = types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .expect("validated struct type");
+                gc.check_quota(GcHeap::struct_bytes(st.fields.len()))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                let fields: Box<[ValSlot]> = st
+                    .fields
+                    .iter()
+                    .map(|f| default_slot_for_storage(f.storage))
+                    .collect();
+                let raw = gc
+                    .alloc_struct(cid, fields)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                stack.push(ValSlot::from_raw(raw));
+            }
+            Instr::Gc(GcInstr::ArrayNew(type_idx)) => {
+                let cid = store_type_ids[type_idx as usize];
+                let at = types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type");
+                let len = stack.pop().unwrap().lo as u32 as usize;
+                let init = stack.pop().unwrap();
+                gc.check_quota(GcHeap::array_bytes(at.element.storage, len))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                let trace_refs = storage_may_hold_gc_ref(types, at.element.storage);
+                let data = GcArrayData::new_filled(at.element.storage, len, init, trace_refs)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                let raw = gc
+                    .alloc_array(cid, data)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                stack.push(ValSlot::from_raw(raw));
+            }
+            Instr::Gc(GcInstr::ArrayNewDefault(type_idx)) => {
+                let cid = store_type_ids[type_idx as usize];
+                let at = types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type");
+                let len = stack.pop().unwrap().lo as u32 as usize;
+                gc.check_quota(GcHeap::array_bytes(at.element.storage, len))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                let init = default_slot_for_storage(at.element.storage);
+                let trace_refs = storage_may_hold_gc_ref(types, at.element.storage);
+                let data = GcArrayData::new_filled(at.element.storage, len, init, trace_refs)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                let raw = gc
+                    .alloc_array(cid, data)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                stack.push(ValSlot::from_raw(raw));
+            }
+            Instr::Gc(GcInstr::ArrayNewFixed { type_idx, len }) => {
+                let cid = store_type_ids[type_idx as usize];
+                let at = types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type");
+                let n = len as usize;
+                gc.check_quota(GcHeap::array_bytes(at.element.storage, n))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                let start = stack.len() - n;
+                let trace_refs = storage_may_hold_gc_ref(types, at.element.storage);
+                let mut data =
+                    GcArrayData::new_filled(at.element.storage, n, ValSlot::ZERO, trace_refs)
+                        .map_err(|_| LinkError::GcQuotaExceeded)?;
+                for (i, slot) in stack.drain(start..).enumerate() {
+                    data.set_slot(i, slot);
+                }
+                let raw = gc
+                    .alloc_array(cid, data)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                stack.push(ValSlot::from_raw(raw));
+            }
+            Instr::Gc(GcInstr::AnyConvertExtern | GcInstr::ExternConvertAny) => {
+                // Tagged single-word representation is lossless across any <-> extern.
+            }
+            Instr::End => break,
+            _ => unreachable!("validated const expr"),
+        }
+    }
+    Ok(stack.pop().unwrap_or(ValSlot::ZERO))
+}
+
+/// Evaluates a compile-time constant expression without GC heap allocation
+/// (used by build-time AOT folding in [`crate::aot`]).
 pub(crate) fn eval_const_expr_slot(
     instrs: &[Instr],
     globals: &[ValSlot],
@@ -3353,6 +4382,11 @@ pub(crate) fn eval_const_expr_slot(
                 let a = stack.pop().unwrap().lo;
                 stack.push(ValSlot::new(a.wrapping_mul(b), 0));
             }
+            Instr::Gc(GcInstr::RefI31) => {
+                let v = stack.pop().unwrap().lo as i32;
+                stack.push(ValSlot::from_raw(encode_i31(v)));
+            }
+            Instr::Gc(GcInstr::AnyConvertExtern | GcInstr::ExternConvertAny) => {}
             Instr::End => break,
             _ => unreachable!("validated const expr"),
         }
@@ -3514,16 +4548,16 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 let FuncKind::Host { callback } = &entry.kind else {
                     return Err(TrapCode::HostError);
                 };
-                let np = entry.ty.params.len();
-                let nr = entry.ty.results.len();
+                let np = entry.canon_ty.params.len();
+                let nr = entry.canon_ty.results.len();
                 if np <= stack_args.len() {
-                    for (i, &ty) in entry.ty.params.iter().enumerate() {
-                        stack_args[i] = Val::from_slot(store_id, ty, store.call_args[i]);
+                    for (i, &ty) in entry.canon_ty.params.iter().enumerate() {
+                        stack_args[i] = store.slot_to_val(ty, store.call_args[i]);
                     }
                 } else {
                     heap_args.reserve_exact(np);
-                    for (i, &ty) in entry.ty.params.iter().enumerate() {
-                        heap_args.push(Val::from_slot(store_id, ty, store.call_args[i]));
+                    for (i, &ty) in entry.canon_ty.params.iter().enumerate() {
+                        heap_args.push(store.slot_to_val(ty, store.call_args[i]));
                     }
                 }
                 if nr <= stack_rets.len() {
@@ -3550,6 +4584,27 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 &mut heap_rets
             };
 
+            // Anchor the caller's native JIT frame chain and root any GC args
+            // across re-entrant calls or GC collections triggered by the host.
+            // Both `is_ret_addr != 0` (import stub / return_call) and
+            // `is_ret_addr == 0` (`call_indirect` / `call_ref` host site) pass
+            // a valid `(caller_rbp, caller_pc)` matching a recorded stack map.
+            let chain_pushed = if caller_rbp != 0 && caller_pc != 0 {
+                store.active_jit_chains.push((caller_rbp, caller_pc));
+                true
+            } else {
+                false
+            };
+            let temp_root_base = store.active_temp_roots.len();
+            for &arg in args {
+                if let Val::GcRef(Some(r)) = arg {
+                    store.active_temp_roots.push(r.raw);
+                }
+            }
+            for i in 0..num_params {
+                store.active_temp_roots.push(store.call_args[i].as_raw());
+            }
+
             let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut caller = HostCaller {
                     store,
@@ -3559,24 +4614,28 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 callback(&mut caller, args, rets)
             }));
 
+            // Keep `active_jit_chains` and argument `active_temp_roots` live
+            // across host return validation and `val_to_slot_checked` boxing so
+            // any GC cycle triggered while boxing `Val::ExternRef(Some(_))`
+            // results still traces the caller's native JIT frames and all
+            // host args + validated `GcRef` results.
             let outcome = if let Some(code) = store.pending_trap.take() {
                 Err(code)
             } else {
-                let total_funcs = store.funcs.len();
                 match call_outcome {
                     Ok(Ok(())) => {
-                        let result_tys = &store.funcs[func_addr as usize].ty.results;
+                        let result_canons: Vec<CanonValType> =
+                            store.funcs[func_addr as usize].canon_ty.results.to_vec();
+                        let result_vts: Vec<ValType> =
+                            store.funcs[func_addr as usize].ty.results.clone();
                         let mut valid_err = None;
-                        for (i, (&val, &expected)) in rets.iter().zip(result_tys.iter()).enumerate()
+                        for (i, ((&val, &canon_ty), &vt)) in rets
+                            .iter()
+                            .zip(result_canons.iter())
+                            .zip(result_vts.iter())
+                            .enumerate()
                         {
-                            if let Err(err) = validate_host_val(
-                                i,
-                                val,
-                                expected,
-                                store_id,
-                                total_funcs,
-                                &store.exns,
-                            ) {
+                            if let Err(err) = store.validate_val_canon(i, val, canon_ty, vt) {
                                 valid_err = Some(err);
                                 break;
                             }
@@ -3586,12 +4645,35 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                                 Some(format!("host import invalid return: {err}"));
                             Err(TrapCode::HostError)
                         } else {
-                            for (i, &v) in rets.iter().enumerate() {
-                                store.call_rets[i] = v.to_slot();
+                            // Root every validated `GcRef` result before boxing any `ExternRef`.
+                            for &v in rets.iter() {
+                                if let Val::GcRef(Some(r)) = v {
+                                    store.active_temp_roots.push(r.raw);
+                                }
                             }
-                            Ok(HostCallOutcome::Return(
-                                rets.first().map_or(0, |v| v.to_slot().lo),
-                            ))
+                            let mut conv_err = None;
+                            for (i, &v) in rets.iter().enumerate() {
+                                match store.val_to_slot_checked(v) {
+                                    Ok(slot) => {
+                                        store.call_rets[i] = slot;
+                                        store.active_temp_roots.push(slot.as_raw());
+                                    }
+                                    Err(err) => {
+                                        conv_err = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(err) = conv_err {
+                                store.last_host_error = Some(err.to_string());
+                                Err(TrapCode::HostError)
+                            } else {
+                                Ok(HostCallOutcome::Return(if num_results == 0 {
+                                    0
+                                } else {
+                                    store.call_rets[0].lo
+                                }))
+                            }
                         }
                     }
                     Ok(Err(err)) => match err.thrown_exception() {
@@ -3615,6 +4697,10 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                     }
                 }
             };
+            store.active_temp_roots.truncate(temp_root_base);
+            if chain_pushed {
+                store.active_jit_chains.pop();
+            }
             // Final operation on `store`: refresh raw pointers in `store_rt` so
             // JIT code observes valid provenance after any child reborrow inside `callback`.
             store.sync_runtime_pointers();
@@ -3857,14 +4943,16 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
                     let Some(callee) = store.funcs.get(func_addr) else {
                         return Err(TrapCode::UndefinedElement);
                     };
-                    let Some((exp_params, exp_results)) =
-                        caller_inst.compiled.type_slices(expected_type_idx)
-                    else {
-                        return Err(TrapCode::IndirectCallTypeMismatch);
-                    };
-                    if callee.ty.params.as_slice() != exp_params
-                        || callee.ty.results.as_slice() != exp_results
-                    {
+                    let expected_cid =
+                        CanonicalTypeId(caller_inst.store_type_ids[expected_type_idx as usize]);
+                    let type_ok = store
+                        .types
+                        .is_subtype_id(callee.canon_type_id, expected_cid)
+                        || (callee.is_standalone_host
+                            && store
+                                .types
+                                .is_standalone_structural_match(&callee.canon_ty, expected_cid));
+                    if !type_ok {
                         return Err(TrapCode::IndirectCallTypeMismatch);
                     }
                     store_rt.indirect_target = match callee.kind {
@@ -4622,6 +5710,1116 @@ pub(crate) extern "C" fn rt_f64_convert_i64_u(v: u64) -> u64 {
     (v as f64).to_bits()
 }
 
+// ---------------------------------------------------------------------------
+// Core 3.0 subtyping, typed-funcref, and WasmGC helpers
+// ---------------------------------------------------------------------------
+
+const HT_IMM_ABSTRACT_BIT: u32 = 0x8000_0000;
+
+/// Encodes a module-local [`HeapType`] into a 32-bit PIC immediate for `rt_gc_ref_test`.
+#[inline]
+pub(crate) const fn encode_heap_type_imm(ht: HeapType) -> u32 {
+    match ht {
+        HeapType::Func => HT_IMM_ABSTRACT_BIT,
+        HeapType::Extern => HT_IMM_ABSTRACT_BIT | 1,
+        HeapType::Exn => HT_IMM_ABSTRACT_BIT | 2,
+        HeapType::Any => HT_IMM_ABSTRACT_BIT | 3,
+        HeapType::Eq => HT_IMM_ABSTRACT_BIT | 4,
+        HeapType::I31 => HT_IMM_ABSTRACT_BIT | 5,
+        HeapType::Struct => HT_IMM_ABSTRACT_BIT | 6,
+        HeapType::Array => HT_IMM_ABSTRACT_BIT | 7,
+        HeapType::NoFunc => HT_IMM_ABSTRACT_BIT | 8,
+        HeapType::NoExtern => HT_IMM_ABSTRACT_BIT | 9,
+        HeapType::NoExn => HT_IMM_ABSTRACT_BIT | 10,
+        HeapType::None => HT_IMM_ABSTRACT_BIT | 11,
+        HeapType::Concrete(idx) => idx,
+    }
+}
+
+#[inline]
+fn decode_heap_type_imm(imm: u32, store_type_ids: &[u32]) -> CanonHeapType {
+    if (imm & HT_IMM_ABSTRACT_BIT) != 0 {
+        match imm & !HT_IMM_ABSTRACT_BIT {
+            0 => CanonHeapType::Func,
+            1 => CanonHeapType::Extern,
+            2 => CanonHeapType::Exn,
+            3 => CanonHeapType::Any,
+            4 => CanonHeapType::Eq,
+            5 => CanonHeapType::I31,
+            6 => CanonHeapType::Struct,
+            7 => CanonHeapType::Array,
+            8 => CanonHeapType::NoFunc,
+            9 => CanonHeapType::NoExtern,
+            10 => CanonHeapType::NoExn,
+            11 => CanonHeapType::None,
+            _ => unreachable!("valid abstract heap type imm"),
+        }
+    } else {
+        CanonHeapType::Canonical(CanonicalTypeId(store_type_ids[imm as usize]))
+    }
+}
+
+#[inline]
+fn gc_err_to_trap(store: &mut Store, _err: GcAllocError) -> TrapCode {
+    store.last_host_error = Some("WasmGC heap quota exceeded".to_owned());
+    TrapCode::HostError
+}
+
+#[inline]
+fn clear_safepoint(store: &mut Store) {
+    store.store_rt.gc_safepoint_rbp = 0;
+    store.store_rt.gc_safepoint_pc = 0;
+}
+
+/// Resolves a `call_ref` / `return_call_ref` target into `store_rt.indirect_target`,
+/// trapping `TrapCode::NullFuncReference` if `raw_ref` is null.
+pub(crate) unsafe extern "C" fn rt_resolve_call_ref(ctx: *mut VmCtx, raw_ref: u64) {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullFuncReference);
+            }
+            let store_rt = &mut *(*ctx).store_rt;
+            let store = &*store_rt.store;
+            let func_addr = raw_ref as usize;
+            let Some(callee) = store.funcs.get(func_addr) else {
+                return Err(TrapCode::NullFuncReference);
+            };
+            store_rt.indirect_target = match callee.kind {
+                FuncKind::Wasm {
+                    entry_ptr,
+                    vmctx,
+                    mem0_base,
+                } => ResolvedFunc {
+                    entry_ptr,
+                    vmctx,
+                    mem0_base,
+                    func_addr: func_addr as u64,
+                },
+                FuncKind::Host { .. } => ResolvedFunc {
+                    entry_ptr: ptr::null(),
+                    vmctx: ptr::null_mut(),
+                    mem0_base: ptr::null_mut(),
+                    func_addr: func_addr as u64,
+                },
+            };
+            Ok(())
+        });
+    }
+}
+
+/// Allocates a WasmGC struct of module-local `type_idx` from `store.call_args[..num_fields]`.
+pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
+            let (cid, num_fields) = {
+                let store = VmCtx::store(ctx);
+                let cid =
+                    CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+                let num_fields = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .expect("validated struct type")
+                    .fields
+                    .len();
+                (cid, num_fields)
+            };
+            let fuel_cost = 1u64.saturating_add((num_fields as u64).div_ceil(8));
+            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
+                clear_safepoint(VmCtx::store_mut(ctx));
+                return Err(code);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let incoming = GcHeap::struct_bytes(num_fields);
+            if store.gc.should_collect(incoming) {
+                let base = store.active_temp_roots.len();
+                let st = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .expect("validated struct type");
+                for (i, f) in st.fields.iter().enumerate() {
+                    if storage_may_hold_gc_ref(&store.types, f.storage) {
+                        store.active_temp_roots.push(store.call_args[i].as_raw());
+                    }
+                }
+                store.collect_gc();
+                store.active_temp_roots.truncate(base);
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
+            let mut fields = Vec::new();
+            if fields.try_reserve_exact(num_fields).is_err() {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, GcAllocError::Oom));
+            }
+            fields.extend_from_slice(&store.call_args[..num_fields]);
+            let res = store
+                .gc
+                .alloc_struct(cid, fields.into_boxed_slice())
+                .map_err(|e| gc_err_to_trap(store, e));
+            clear_safepoint(store);
+            res.map(RawVal::as_u64)
+        })
+    }
+}
+
+/// Allocates a default-initialized WasmGC struct of module-local `type_idx`.
+pub(crate) unsafe extern "C" fn rt_gc_struct_new_default(ctx: *mut VmCtx, type_idx: u32) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
+            let (cid, num_fields) = {
+                let store = VmCtx::store(ctx);
+                let cid =
+                    CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+                let num_fields = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .expect("validated struct type")
+                    .fields
+                    .len();
+                (cid, num_fields)
+            };
+            let fuel_cost = 1u64.saturating_add((num_fields as u64).div_ceil(8));
+            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
+                clear_safepoint(VmCtx::store_mut(ctx));
+                return Err(code);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let incoming = GcHeap::struct_bytes(num_fields);
+            if store.gc.should_collect(incoming) {
+                store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
+            let mut fields = Vec::new();
+            if fields.try_reserve_exact(num_fields).is_err() {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, GcAllocError::Oom));
+            }
+            {
+                let st = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_struct())
+                    .expect("validated struct type");
+                for f in st.fields.iter() {
+                    fields.push(default_slot_for_storage(f.storage));
+                }
+            }
+            let res = store
+                .gc
+                .alloc_struct(cid, fields.into_boxed_slice())
+                .map_err(|e| gc_err_to_trap(store, e));
+            clear_safepoint(store);
+            res.map(RawVal::as_u64)
+        })
+    }
+}
+
+/// Reads unpacked field `field_idx` of a WasmGC struct (for `v128`, writes the
+/// 16-byte `ValSlot` to `store.call_rets[0]` as well).
+pub(crate) unsafe extern "C" fn rt_gc_struct_get(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    _type_idx: u32,
+    field_idx: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullStructReference);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullStructReference);
+            };
+            let GcObjKind::Struct(fields) = &obj.kind else {
+                return Err(TrapCode::NullStructReference);
+            };
+            let slot = fields[field_idx as usize];
+            store.call_rets[0] = slot;
+            Ok(slot.lo)
+        })
+    }
+}
+
+/// Reads packed field `field_idx` (`i8`/`i16`) with sign extension (`struct.get_s`).
+pub(crate) unsafe extern "C" fn rt_gc_struct_get_s(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    type_idx: u32,
+    field_idx: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullStructReference);
+            }
+            let inst_id = (*ctx).instance_id as usize;
+            let store = VmCtx::store(ctx);
+            let cid = CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+            let storage = store
+                .types
+                .get(cid)
+                .and_then(|e| e.as_struct())
+                .expect("validated struct type")
+                .fields[field_idx as usize]
+                .storage;
+            let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullStructReference);
+            };
+            let GcObjKind::Struct(fields) = &obj.kind else {
+                return Err(TrapCode::NullStructReference);
+            };
+            let raw = fields[field_idx as usize].lo;
+            let val = match storage {
+                CanonStorageType::Packed(PackedType::I8) => i32::from(raw as u8 as i8) as u32,
+                CanonStorageType::Packed(PackedType::I16) => i32::from(raw as u16 as i16) as u32,
+                _ => raw as u32,
+            };
+            Ok(u64::from(val))
+        })
+    }
+}
+
+/// Reads packed field `field_idx` (`i8`/`i16`) with zero extension (`struct.get_u`).
+pub(crate) unsafe extern "C" fn rt_gc_struct_get_u(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    type_idx: u32,
+    field_idx: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullStructReference);
+            }
+            let inst_id = (*ctx).instance_id as usize;
+            let store = VmCtx::store(ctx);
+            let cid = CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+            let storage = store
+                .types
+                .get(cid)
+                .and_then(|e| e.as_struct())
+                .expect("validated struct type")
+                .fields[field_idx as usize]
+                .storage;
+            let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullStructReference);
+            };
+            let GcObjKind::Struct(fields) = &obj.kind else {
+                return Err(TrapCode::NullStructReference);
+            };
+            let raw = fields[field_idx as usize].lo;
+            let val = match storage {
+                CanonStorageType::Packed(PackedType::I8) => u32::from(raw as u8),
+                CanonStorageType::Packed(PackedType::I16) => u32::from(raw as u16),
+                _ => raw as u32,
+            };
+            Ok(u64::from(val))
+        })
+    }
+}
+
+/// Writes mutable field `field_idx` of a WasmGC struct (`v128` reads `store.call_args[0]`).
+pub(crate) unsafe extern "C" fn rt_gc_struct_set(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    type_idx: u32,
+    field_idx: u32,
+    val_lo: u64,
+) {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullStructReference);
+            }
+            let inst_id = (*ctx).instance_id as usize;
+            let store = VmCtx::store_mut(ctx);
+            let cid = CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+            let storage = store
+                .types
+                .get(cid)
+                .and_then(|e| e.as_struct())
+                .expect("validated struct type")
+                .fields[field_idx as usize]
+                .storage;
+            let slot = if storage == CanonStorageType::Val(CanonValType::V128) {
+                store.call_args[0]
+            } else {
+                ValSlot::new(val_lo, 0)
+            };
+            let Some(obj) = store.gc.get_mut(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullStructReference);
+            };
+            let GcObjKind::Struct(fields) = &mut obj.kind else {
+                return Err(TrapCode::NullStructReference);
+            };
+            fields[field_idx as usize] = slot;
+            Ok(())
+        });
+    }
+}
+
+/// Allocates a WasmGC array of `len` elements filled with `store.call_args[0]`.
+pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, len: u32) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
+            let len_usize = len as usize;
+            let (cid, storage, trace_refs) = {
+                let store = VmCtx::store(ctx);
+                let cid =
+                    CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+                let storage = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type")
+                    .element
+                    .storage;
+                let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
+                (cid, storage, trace_refs)
+            };
+            let fuel_cost =
+                1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
+            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
+                clear_safepoint(VmCtx::store_mut(ctx));
+                return Err(code);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let init = store.call_args[0];
+            let incoming = GcHeap::array_bytes(storage, len_usize);
+            if store.gc.should_collect(incoming) {
+                let base = store.active_temp_roots.len();
+                if trace_refs {
+                    store.active_temp_roots.push(init.as_raw());
+                }
+                store.collect_gc();
+                store.active_temp_roots.truncate(base);
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
+            let res = GcArrayData::new_filled(storage, len_usize, init, trace_refs)
+                .and_then(|data| store.gc.alloc_array(cid, data))
+                .map_err(|e| gc_err_to_trap(store, e));
+            clear_safepoint(store);
+            res.map(RawVal::as_u64)
+        })
+    }
+}
+
+/// Allocates a default-initialized WasmGC array of `len` elements.
+pub(crate) unsafe extern "C" fn rt_gc_array_new_default(
+    ctx: *mut VmCtx,
+    type_idx: u32,
+    len: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
+            let len_usize = len as usize;
+            let (cid, storage, trace_refs) = {
+                let store = VmCtx::store(ctx);
+                let cid =
+                    CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+                let storage = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type")
+                    .element
+                    .storage;
+                let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
+                (cid, storage, trace_refs)
+            };
+            let fuel_cost =
+                1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
+            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
+                clear_safepoint(VmCtx::store_mut(ctx));
+                return Err(code);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let incoming = GcHeap::array_bytes(storage, len_usize);
+            if store.gc.should_collect(incoming) {
+                store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
+            let init = default_slot_for_storage(storage);
+            let res = GcArrayData::new_filled(storage, len_usize, init, trace_refs)
+                .and_then(|data| store.gc.alloc_array(cid, data))
+                .map_err(|e| gc_err_to_trap(store, e));
+            clear_safepoint(store);
+            res.map(RawVal::as_u64)
+        })
+    }
+}
+
+/// Allocates a WasmGC array of `len` elements copied from `store.call_args[..len]`.
+pub(crate) unsafe extern "C" fn rt_gc_array_new_fixed(
+    ctx: *mut VmCtx,
+    type_idx: u32,
+    len: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
+            let len_usize = len as usize;
+            let (cid, storage, trace_refs) = {
+                let store = VmCtx::store(ctx);
+                let cid =
+                    CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+                let storage = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type")
+                    .element
+                    .storage;
+                let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
+                (cid, storage, trace_refs)
+            };
+            let fuel_cost =
+                1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
+            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
+                clear_safepoint(VmCtx::store_mut(ctx));
+                return Err(code);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let incoming = GcHeap::array_bytes(storage, len_usize);
+            if store.gc.should_collect(incoming) {
+                let base = store.active_temp_roots.len();
+                if trace_refs {
+                    for i in 0..len_usize {
+                        store.active_temp_roots.push(store.call_args[i].as_raw());
+                    }
+                }
+                store.collect_gc();
+                store.active_temp_roots.truncate(base);
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
+            let res = GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, trace_refs)
+                .and_then(|mut data| {
+                    for (i, &slot) in store.call_args.iter().enumerate().take(len_usize) {
+                        data.set_slot(i, slot);
+                    }
+                    store.gc.alloc_array(cid, data)
+                })
+                .map_err(|e| gc_err_to_trap(store, e));
+            clear_safepoint(store);
+            res.map(RawVal::as_u64)
+        })
+    }
+}
+
+/// Allocates a WasmGC numeric/vector/packed array initialized from data segment `data_idx`.
+pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
+    ctx: *mut VmCtx,
+    type_idx: u32,
+    data_idx: u32,
+    data_off: u32,
+    len: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
+            let len_usize = len as usize;
+            let off_usize = data_off as usize;
+            let (cid, storage, elem_width) = {
+                let store = VmCtx::store(ctx);
+                let cid =
+                    CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+                let storage = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type")
+                    .element
+                    .storage;
+                let width = match storage {
+                    CanonStorageType::Packed(PackedType::I8) => 1usize,
+                    CanonStorageType::Packed(PackedType::I16) => 2,
+                    CanonStorageType::Val(CanonValType::I32 | CanonValType::F32) => 4,
+                    CanonStorageType::Val(CanonValType::I64 | CanonValType::F64) => 8,
+                    CanonStorageType::Val(CanonValType::V128) => 16,
+                    CanonStorageType::Val(CanonValType::Ref(_)) => {
+                        unreachable!("validated numeric array")
+                    }
+                };
+                let seg_len = store.instances[inst_id].data_segments[data_idx as usize]
+                    .as_deref()
+                    .map_or(0, <[u8]>::len);
+                let ok = len_usize
+                    .checked_mul(width)
+                    .and_then(|bl| off_usize.checked_add(bl))
+                    .is_some_and(|end| end <= seg_len);
+                if !ok {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::MemoryOutOfBounds);
+                }
+                (cid, storage, width)
+            };
+            let fuel_cost = 1u64.saturating_add(
+                ((len_usize * elem_width) as u64).div_ceil(FUEL_BYTES_PER_UNIT as u64),
+            );
+            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
+                clear_safepoint(VmCtx::store_mut(ctx));
+                return Err(code);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let incoming = GcHeap::array_bytes(storage, len_usize);
+            if store.gc.should_collect(incoming) {
+                store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
+            let mut data = match GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, false) {
+                Ok(d) => d,
+                Err(e) => {
+                    clear_safepoint(store);
+                    return Err(gc_err_to_trap(store, e));
+                }
+            };
+            {
+                let seg: &[u8] = store.instances[inst_id].data_segments[data_idx as usize]
+                    .as_deref()
+                    .unwrap_or(&[]);
+                let byte_len = len_usize * elem_width;
+                if data
+                    .init_from_bytes(0, len_usize, &seg[off_usize..off_usize + byte_len])
+                    .is_none()
+                {
+                    clear_safepoint(store);
+                    return Err(TrapCode::MemoryOutOfBounds);
+                }
+            }
+            let res = store
+                .gc
+                .alloc_array(cid, data)
+                .map_err(|e| gc_err_to_trap(store, e));
+            clear_safepoint(store);
+            res.map(RawVal::as_u64)
+        })
+    }
+}
+
+/// Allocates a WasmGC reference array initialized from element segment `elem_idx`.
+pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
+    ctx: *mut VmCtx,
+    type_idx: u32,
+    elem_idx: u32,
+    elem_off: u32,
+    len: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            let inst_id = (*ctx).instance_id as usize;
+            let len_usize = len as usize;
+            let off_usize = elem_off as usize;
+            let (cid, storage, trace_refs) = {
+                let store = VmCtx::store(ctx);
+                let cid =
+                    CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+                let storage = store
+                    .types
+                    .get(cid)
+                    .and_then(|e| e.as_array())
+                    .expect("validated array type")
+                    .element
+                    .storage;
+                let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
+                let seg_len = store.instances[inst_id].elem_segments[elem_idx as usize]
+                    .as_deref()
+                    .map_or(0, <[RawVal]>::len);
+                if !off_usize
+                    .checked_add(len_usize)
+                    .is_some_and(|e| e <= seg_len)
+                {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::UndefinedElement);
+                }
+                (cid, storage, trace_refs)
+            };
+            let fuel_cost =
+                1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
+            if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
+                clear_safepoint(VmCtx::store_mut(ctx));
+                return Err(code);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let incoming = GcHeap::array_bytes(storage, len_usize);
+            if store.gc.should_collect(incoming) {
+                store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
+            let mut elems = Vec::new();
+            if elems.try_reserve_exact(len_usize).is_err() {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, GcAllocError::Oom));
+            }
+            {
+                let seg: &[RawVal] = store.instances[inst_id].elem_segments[elem_idx as usize]
+                    .as_deref()
+                    .unwrap_or(&[]);
+                elems.extend_from_slice(&seg[off_usize..off_usize + len_usize]);
+            }
+            let data = GcArrayData::Ref {
+                elems: elems.into_boxed_slice(),
+                trace_refs,
+            };
+            let res = store
+                .gc
+                .alloc_array(cid, data)
+                .map_err(|e| gc_err_to_trap(store, e));
+            clear_safepoint(store);
+            res.map(RawVal::as_u64)
+        })
+    }
+}
+
+/// Reads unpacked element `idx` from a WasmGC array (also writes `store.call_rets[0]` for `v128`).
+pub(crate) unsafe extern "C" fn rt_gc_array_get(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    _type_idx: u32,
+    idx: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let store = VmCtx::store_mut(ctx);
+            let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let GcObjKind::Array(arr) = &obj.kind else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let Some(slot) = arr.get_slot(idx as usize) else {
+                return Err(TrapCode::ArrayOutOfBounds);
+            };
+            store.call_rets[0] = slot;
+            Ok(slot.lo)
+        })
+    }
+}
+
+/// Reads packed element `idx` with sign extension (`array.get_s`).
+pub(crate) unsafe extern "C" fn rt_gc_array_get_s(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    _type_idx: u32,
+    idx: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let store = VmCtx::store(ctx);
+            let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let GcObjKind::Array(arr) = &obj.kind else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let Some(v) = arr.get_packed_s(idx as usize) else {
+                return Err(TrapCode::ArrayOutOfBounds);
+            };
+            Ok(u64::from(v as u32))
+        })
+    }
+}
+
+/// Reads packed element `idx` with zero extension (`array.get_u`).
+pub(crate) unsafe extern "C" fn rt_gc_array_get_u(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    _type_idx: u32,
+    idx: u32,
+) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let store = VmCtx::store(ctx);
+            let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let GcObjKind::Array(arr) = &obj.kind else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let Some(v) = arr.get_packed_u(idx as usize) else {
+                return Err(TrapCode::ArrayOutOfBounds);
+            };
+            Ok(u64::from(v))
+        })
+    }
+}
+
+/// Writes element `idx` of a mutable WasmGC array (`v128` reads `store.call_args[0]`).
+pub(crate) unsafe extern "C" fn rt_gc_array_set(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    type_idx: u32,
+    idx: u32,
+    val_lo: u64,
+) {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let inst_id = (*ctx).instance_id as usize;
+            let store = VmCtx::store_mut(ctx);
+            let cid = CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
+            let storage = store
+                .types
+                .get(cid)
+                .and_then(|e| e.as_array())
+                .expect("validated array type")
+                .element
+                .storage;
+            let slot = if storage == CanonStorageType::Val(CanonValType::V128) {
+                store.call_args[0]
+            } else {
+                ValSlot::new(val_lo, 0)
+            };
+            let Some(obj) = store.gc.get_mut(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let GcObjKind::Array(arr) = &mut obj.kind else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            arr.set_slot(idx as usize, slot)
+                .ok_or(TrapCode::ArrayOutOfBounds)
+        });
+    }
+}
+
+/// Returns the length of a WasmGC array (`array.len`), trapping if null.
+pub(crate) unsafe extern "C" fn rt_gc_array_len(ctx: *mut VmCtx, raw_ref: u64) -> u64 {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let store = VmCtx::store(ctx);
+            let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            let GcObjKind::Array(arr) = &obj.kind else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            Ok(arr.len() as u64)
+        })
+    }
+}
+
+/// Fills `dst_off..dst_off+len` of a mutable WasmGC array with `store.call_args[0]`.
+pub(crate) unsafe extern "C" fn rt_gc_array_fill(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    _type_idx: u32,
+    dst_off: u32,
+    len: u32,
+) {
+    unsafe {
+        run_or_trap(ctx, || {
+            if raw_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let start = dst_off as usize;
+            let count = len as usize;
+            let val = {
+                let store = VmCtx::store(ctx);
+                let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                let GcObjKind::Array(arr) = &obj.kind else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                if !start.checked_add(count).is_some_and(|e| e <= arr.len()) {
+                    return Err(TrapCode::ArrayOutOfBounds);
+                }
+                store.call_args[0]
+            };
+            let mut done = 0usize;
+            while done < count {
+                let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
+                let store = VmCtx::store_mut(ctx);
+                let Some(GcObjKind::Array(arr)) =
+                    store.gc.get_mut(RawVal(raw_ref)).map(|o| &mut o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                arr.fill_range(start + done, chunk, val)
+                    .ok_or(TrapCode::ArrayOutOfBounds)?;
+                done += chunk;
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Copies `len` elements between two WasmGC arrays (supporting overlap when `dst_ref == src_ref`).
+pub(crate) unsafe extern "C" fn rt_gc_array_copy(
+    ctx: *mut VmCtx,
+    dst_ref: u64,
+    dst_off: u32,
+    src_ref: u64,
+    src_off: u32,
+    len: u32,
+) {
+    unsafe {
+        run_or_trap(ctx, || {
+            if dst_ref == NULL_REF || src_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let d_start = dst_off as usize;
+            let s_start = src_off as usize;
+            let count = len as usize;
+            {
+                let store = VmCtx::store(ctx);
+                let Some(GcObjKind::Array(d_arr)) = store.gc.get(RawVal(dst_ref)).map(|o| &o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                let Some(GcObjKind::Array(s_arr)) = store.gc.get(RawVal(src_ref)).map(|o| &o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                let ok = d_start.checked_add(count).is_some_and(|e| e <= d_arr.len())
+                    && s_start.checked_add(count).is_some_and(|e| e <= s_arr.len());
+                if !ok {
+                    return Err(TrapCode::ArrayOutOfBounds);
+                }
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            let fuel_cost = (count as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64);
+            consume_fuel_units(ctx, fuel_cost)?;
+            let store = VmCtx::store_mut(ctx);
+            if dst_ref == src_ref {
+                let Some(GcObjKind::Array(arr)) =
+                    store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                arr.copy_within_checked(d_start, s_start, count)
+                    .ok_or(TrapCode::ArrayOutOfBounds)?;
+            } else {
+                let Some((dst_obj, src_obj)) =
+                    store.gc.get_two_mut(RawVal(dst_ref), RawVal(src_ref))
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                let (GcObjKind::Array(d_arr), GcObjKind::Array(s_arr)) =
+                    (&mut dst_obj.kind, &src_obj.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                d_arr
+                    .copy_from_other(d_start, s_arr, s_start, count)
+                    .ok_or(TrapCode::ArrayOutOfBounds)?;
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Initializes a range of a mutable numeric/vector/packed WasmGC array from data segment `data_idx`.
+pub(crate) unsafe extern "C" fn rt_gc_array_init_data(
+    ctx: *mut VmCtx,
+    dst_ref: u64,
+    data_idx: u32,
+    dst_off: u32,
+    src_off: u32,
+    len: u32,
+) {
+    unsafe {
+        run_or_trap(ctx, || {
+            if dst_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let inst_id = (*ctx).instance_id as usize;
+            let d_start = dst_off as usize;
+            let s_start = src_off as usize;
+            let count = len as usize;
+            let elem_width = {
+                let store = VmCtx::store(ctx);
+                let Some(GcObjKind::Array(arr)) = store.gc.get(RawVal(dst_ref)).map(|o| &o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                let width = arr.elem_byte_width().ok_or(TrapCode::ArrayOutOfBounds)?;
+                if !d_start.checked_add(count).is_some_and(|e| e <= arr.len()) {
+                    return Err(TrapCode::ArrayOutOfBounds);
+                }
+                let seg_len = store.instances[inst_id].data_segments[data_idx as usize]
+                    .as_deref()
+                    .map_or(0, <[u8]>::len);
+                let data_ok = count
+                    .checked_mul(width)
+                    .and_then(|bl| s_start.checked_add(bl))
+                    .is_some_and(|e| e <= seg_len);
+                if !data_ok {
+                    return Err(TrapCode::MemoryOutOfBounds);
+                }
+                width
+            };
+            if count == 0 {
+                return Ok(());
+            }
+            let fuel_cost = ((count * elem_width) as u64).div_ceil(FUEL_BYTES_PER_UNIT as u64);
+            consume_fuel_units(ctx, fuel_cost)?;
+            let store = VmCtx::store_mut(ctx);
+            let seg: &[u8] = store.instances[inst_id].data_segments[data_idx as usize]
+                .as_deref()
+                .unwrap_or(&[]);
+            let byte_len = count * elem_width;
+            let Some(GcObjKind::Array(arr)) =
+                store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
+            else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            arr.init_from_bytes(d_start, count, &seg[s_start..s_start + byte_len])
+                .ok_or(TrapCode::ArrayOutOfBounds)
+        });
+    }
+}
+
+/// Initializes a range of a mutable reference WasmGC array from element segment `elem_idx`.
+pub(crate) unsafe extern "C" fn rt_gc_array_init_elem(
+    ctx: *mut VmCtx,
+    dst_ref: u64,
+    elem_idx: u32,
+    dst_off: u32,
+    src_off: u32,
+    len: u32,
+) {
+    unsafe {
+        run_or_trap(ctx, || {
+            if dst_ref == NULL_REF {
+                return Err(TrapCode::NullArrayReference);
+            }
+            let inst_id = (*ctx).instance_id as usize;
+            let d_start = dst_off as usize;
+            let s_start = src_off as usize;
+            let count = len as usize;
+            {
+                let store = VmCtx::store(ctx);
+                let Some(GcObjKind::Array(arr)) = store.gc.get(RawVal(dst_ref)).map(|o| &o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                if !d_start.checked_add(count).is_some_and(|e| e <= arr.len()) {
+                    return Err(TrapCode::ArrayOutOfBounds);
+                }
+                let seg_len = store.instances[inst_id].elem_segments[elem_idx as usize]
+                    .as_deref()
+                    .map_or(0, <[RawVal]>::len);
+                if !s_start.checked_add(count).is_some_and(|e| e <= seg_len) {
+                    return Err(TrapCode::UndefinedElement);
+                }
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            let fuel_cost = (count as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64);
+            consume_fuel_units(ctx, fuel_cost)?;
+            let store = VmCtx::store_mut(ctx);
+            let seg: &[RawVal] = store.instances[inst_id].elem_segments[elem_idx as usize]
+                .as_deref()
+                .unwrap_or(&[]);
+            let Some(GcObjKind::Array(GcArrayData::Ref { elems, .. })) =
+                store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
+            else {
+                return Err(TrapCode::NullArrayReference);
+            };
+            elems[d_start..d_start + count].copy_from_slice(&seg[s_start..s_start + count]);
+            Ok(())
+        });
+    }
+}
+
+/// Evaluates Core 3.0 `ref.test` / `ref.cast` / `br_on_cast` / `br_on_cast_fail`
+/// across all four reference hierarchies (`any`, `func`, `extern`, `exn`),
+/// returning `1` if `raw_ref` matches `(nullable != 0, encoded_ht)` and `0` otherwise.
+pub(crate) unsafe extern "C" fn rt_gc_ref_test(
+    ctx: *mut VmCtx,
+    raw_ref: u64,
+    nullable: u32,
+    encoded_ht: u32,
+) -> u64 {
+    let inst_id = unsafe { (*ctx).instance_id as usize };
+    let store = unsafe { VmCtx::store(ctx) };
+    let is_nullable = nullable != 0;
+    let raw = RawVal(raw_ref);
+    let target = decode_heap_type_imm(encoded_ht, &store.instances[inst_id].store_type_ids);
+    let matched = if raw.is_null_ref() {
+        is_nullable
+    } else {
+        match target {
+            CanonHeapType::Func
+            | CanonHeapType::Extern
+            | CanonHeapType::Exn
+            | CanonHeapType::Any => true,
+            CanonHeapType::NoFunc
+            | CanonHeapType::NoExtern
+            | CanonHeapType::NoExn
+            | CanonHeapType::None => false,
+            CanonHeapType::Eq
+            | CanonHeapType::I31
+            | CanonHeapType::Struct
+            | CanonHeapType::Array => store.gc.ref_matches_heap(raw, false, target, &store.types),
+            CanonHeapType::Canonical(target_cid) => {
+                let kind = store.types.get(target_cid).map(|e| e.kind());
+                match kind {
+                    Some(crate::types::CompositeKind::Func) => {
+                        let func_addr = raw_ref as usize;
+                        store
+                            .funcs
+                            .get(func_addr)
+                            .is_some_and(|f| store.types.is_subtype_id(f.canon_type_id, target_cid))
+                    }
+                    Some(
+                        crate::types::CompositeKind::Struct | crate::types::CompositeKind::Array,
+                    ) => store.gc.ref_matches_heap(raw, false, target, &store.types),
+                    None => false,
+                }
+            }
+            CanonHeapType::RecGroupIdx(_) => false,
+        }
+    };
+    u64::from(matched)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4648,34 +6846,34 @@ mod tests {
         // - func 7 (export "use_eref"): (externref) -> externref
         // - func 8..11: call imports 0..3
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 0
-        m.types.push(FuncType {
+        })); // 0
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
-            results: vec![ValType::FuncRef],
-        }); // 1
-        m.types.push(FuncType {
+            results: vec![ValType::FUNCREF],
+        })); // 1
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
-            results: vec![ValType::ExternRef],
-        }); // 2
-        m.types.push(FuncType {
+            results: vec![ValType::EXTERNREF],
+        })); // 2
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32],
             results: vec![ValType::I32],
-        }); // 3
-        m.types.push(FuncType {
+        })); // 3
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 4
-        m.types.push(FuncType {
-            params: vec![ValType::FuncRef],
+        })); // 4
+        m.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::FUNCREF],
             results: vec![],
-        }); // 5
-        m.types.push(FuncType {
-            params: vec![ValType::ExternRef],
-            results: vec![ValType::ExternRef],
-        }); // 6
+        })); // 5
+        m.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::EXTERNREF],
+            results: vec![ValType::EXTERNREF],
+        })); // 6
 
         for (name, ty) in [
             ("bad_ret", 0),
@@ -4691,7 +6889,7 @@ mod tests {
         }
         m.tables.push(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 1,
@@ -4810,7 +7008,7 @@ mod tests {
             "host",
             "bad_ref",
             vec![],
-            vec![ValType::FuncRef],
+            vec![ValType::FUNCREF],
             |_, _, rets| {
                 rets[0] = Val::FuncRef(Some(9999));
                 Ok(())
@@ -4820,7 +7018,7 @@ mod tests {
             "host",
             "bad_ext",
             vec![],
-            vec![ValType::ExternRef],
+            vec![ValType::EXTERNREF],
             |_, _, rets| {
                 rets[0] = Val::ExternRef(Some(u64::MAX));
                 Ok(())
@@ -4910,10 +7108,10 @@ mod tests {
 
         // 1. Aggregate memory page cap across multiple memories.
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4973,7 +7171,7 @@ mod tests {
         let mut huge_tab = Module::default();
         huge_tab.tables.push(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: u64::from(u32::MAX),
@@ -4990,25 +7188,25 @@ mod tests {
 
         // 3. Aggregate table limit, table.grow(0) above 65536, and overlapping table.copy.
         let mut tm = Module::default();
-        tm.types.push(FuncType {
+        tm.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 0: grow0(delta) -> old
-        tm.types.push(FuncType {
+        })); // 0: grow0(delta) -> old
+        tm.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32, ValType::I32],
             results: vec![],
-        }); // 1: copy0(dst, src, len)
-        tm.types.push(FuncType {
-            params: vec![ValType::I32, ValType::ExternRef],
+        })); // 1: copy0(dst, src, len)
+        tm.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::I32, ValType::EXTERNREF],
             results: vec![],
-        }); // 2: set0(idx, val)
-        tm.types.push(FuncType {
+        })); // 2: set0(idx, val)
+        tm.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
-            results: vec![ValType::ExternRef],
-        }); // 3: get0(idx) -> val
+            results: vec![ValType::EXTERNREF],
+        })); // 3: get0(idx) -> val
         tm.tables.push(
             TableType {
-                elem_type: RefType::ExternRef,
+                elem_type: RefType::EXTERNREF,
                 limits: Limits {
                     is_64: false,
                     min: 4,
@@ -5019,7 +7217,7 @@ mod tests {
         );
         tm.tables.push(
             TableType {
-                elem_type: RefType::ExternRef,
+                elem_type: RefType::EXTERNREF,
                 limits: Limits {
                     is_64: false,
                     min: 4,
@@ -5055,7 +7253,7 @@ mod tests {
             FuncBody {
                 locals: vec![],
                 body: vec![
-                    Instr::RefNull(RefType::ExternRef),
+                    Instr::RefNull(crate::binary::HeapType::Extern),
                     Instr::LocalGet(0),
                     Instr::TableGrow(0),
                     Instr::End,
@@ -5141,10 +7339,10 @@ mod tests {
     fn direct_call_recursion_host_headroom_huge_frame_and_moved_thread() {
         // 1. Plain infinite recursion with NO memory traps CallStackExhausted (not MemoryOutOfBounds).
         let mut rec = Module::default();
-        rec.types.push(FuncType {
+        rec.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         rec.functions.push(0);
         rec.exports.push(Export {
             name: "rec".to_owned(),
@@ -5184,10 +7382,10 @@ mod tests {
         // 3. Recursion calling a host import with a 16 KiB Rust stack buffer across varied frame sizes.
         for num_locals in [0usize, 1, 7, 31, 127, 511] {
             let mut m = Module::default();
-            m.types.push(FuncType {
+            m.types.push(crate::binary::SubType::func(FuncType {
                 params: vec![],
                 results: vec![],
-            });
+            }));
             m.imports.push(Import {
                 module: "host".to_owned(),
                 name: "big_frame".to_owned(),
@@ -5227,10 +7425,10 @@ mod tests {
 
         // 4. Single giant frame (50,000 locals = 400 KiB > 64 KiB stack) traps without skipping guard.
         let mut huge = Module::default();
-        huge.types.push(FuncType {
+        huge.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         huge.functions.push(0);
         huge.exports.push(Export {
             name: "huge".to_owned(),
@@ -5262,10 +7460,10 @@ mod tests {
 
         // 1. Exact 1-check boundary: budget=0 traps, budget=1 succeeds with 0 remaining, next call traps.
         let mut simple = Module::default();
-        simple.types.push(FuncType {
+        simple.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         simple.functions.push(0);
         simple.exports.push(Export {
             name: "f".to_owned(),
@@ -5308,10 +7506,10 @@ mod tests {
         // 2. Slice-size invariance: infinite loop incrementing global 0 stops at identical count
         //    under fuel_budget = 25 regardless of fuel_slice.
         let mut loop_mod = Module::default();
-        loop_mod.types.push(FuncType {
+        loop_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         loop_mod.globals.push(GlobalDef {
             ty: GlobalType {
                 val_type: ValType::I32,
@@ -5372,10 +7570,10 @@ mod tests {
 
         // 3. Fuel reconciliation across software trap (unreachable) and hardware trap (SIGSEGV OOB).
         let mut trap_mod = Module::default();
-        trap_mod.types.push(FuncType {
+        trap_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![],
-        });
+        }));
         trap_mod.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -5452,10 +7650,10 @@ mod tests {
 
         // 4. Bulk memory metering & chunked overlapping copy correctness under tiny slice.
         let mut bulk = Module::default();
-        bulk.types.push(FuncType {
+        bulk.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32, ValType::I32],
             results: vec![],
-        });
+        }));
         bulk.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -5555,18 +7753,18 @@ mod tests {
         // Module: func 0 returns 77; table 0 has 5 slots initialized with `(ref.func 0)`;
         // export `call_slot(idx)` runs `call_indirect (type 0) idx`.
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 0: () -> i32
-        m.types.push(FuncType {
+        })); // 0: () -> i32
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 1: (i32) -> i32
+        })); // 1: (i32) -> i32
         m.functions.extend([0, 1]);
         m.tables.push(crate::binary::TableDef {
             ty: TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 5,
@@ -5614,14 +7812,14 @@ mod tests {
         let mut bad = Module::default();
         bad.globals.push(crate::binary::GlobalDef {
             ty: crate::binary::GlobalType {
-                val_type: ValType::FuncRef,
+                val_type: ValType::FUNCREF,
                 mutable: false,
             },
-            init: vec![Instr::RefNull(RefType::FuncRef), Instr::End],
+            init: vec![Instr::RefNull(crate::binary::HeapType::Func), Instr::End],
         });
         bad.tables.push(crate::binary::TableDef {
             ty: TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 1,
@@ -5641,10 +7839,12 @@ mod tests {
         });
 
         // Host function registered in store and stored into a shared table later.
-        let host_inc = store.new_func(vec![ValType::I32], vec![ValType::I32], |_, args, rets| {
-            rets[0] = Val::I32(args[0].as_i32().unwrap() + 100);
-            Ok(())
-        });
+        let host_inc = store
+            .new_func(vec![ValType::I32], vec![ValType::I32], |_, args, rets| {
+                rets[0] = Val::I32(args[0].as_i32().unwrap() + 100);
+                Ok(())
+            })
+            .unwrap();
 
         // Module A: defines memory (1..4), mutable global (10), table (4 funcref),
         // func `even(n)` tail-calling imported `B.odd`, plus `oob_read()` that faults in A.
@@ -5671,7 +7871,7 @@ mod tests {
         let shared_tab = store
             .new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5695,14 +7895,14 @@ mod tests {
         //           return call_indirect tab0[2](7) -> 107
         //   func 3 (`oob_in_b() -> i32`): i32.load mem0 at 200_000 (SIGSEGV trap!)
         let mut mb = Module::default();
-        mb.types.push(FuncType {
+        mb.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 0: (i32) -> i32
-        mb.types.push(FuncType {
+        })); // 0: (i32) -> i32
+        mb.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 1: () -> i32
+        })); // 1: () -> i32
         mb.imports.extend([
             Import {
                 module: "env".into(),
@@ -5730,7 +7930,7 @@ mod tests {
                 module: "env".into(),
                 name: "tab0".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5742,7 +7942,7 @@ mod tests {
                 module: "env".into(),
                 name: "tab1".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5766,7 +7966,7 @@ mod tests {
         ]);
         mb.functions.extend([0, 1, 1]);
         mb.elements.push(ElemSegment {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             mode: ElemMode::Declarative,
             items: ElemItems::FuncIndices(vec![0]),
         });
@@ -5886,18 +8086,18 @@ mod tests {
         //   func 3 (`mem_size_and_glob() -> (i32, i32)`): (memory.size 0, global.get 0)
         //   func 4 (`call_b_oob() -> i32`): call B.oob_in_b()
         let mut ma = Module::default();
-        ma.types.push(FuncType {
+        ma.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 0: (i32) -> i32
-        ma.types.push(FuncType {
+        })); // 0: (i32) -> i32
+        ma.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 1: () -> i32
-        ma.types.push(FuncType {
+        })); // 1: () -> i32
+        ma.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32],
-        }); // 2: () -> (i32, i32)
+        })); // 2: () -> (i32, i32)
         ma.imports.extend([
             Import {
                 module: "env".into(),
@@ -5914,7 +8114,7 @@ mod tests {
                 module: "env".into(),
                 name: "tab".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5943,7 +8143,7 @@ mod tests {
         ]);
         ma.functions.extend([0, 2, 1]);
         ma.elements.push(ElemSegment {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             mode: ElemMode::Active {
                 table_idx: 0,
                 offset: vec![Instr::I32Const(0), Instr::End],
@@ -6048,24 +8248,28 @@ mod tests {
         // Type 1: () -> (i64)
         // Type 2: (i64, i32) -> ()
         // Type 3: () -> (i32)
-        m.types.extend([
-            FuncType {
-                params: vec![ValType::I64],
-                results: vec![ValType::I32],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I64],
-            },
-            FuncType {
-                params: vec![ValType::I64, ValType::I32],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::I64],
+                    results: vec![ValType::I32],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I64],
+                },
+                FuncType {
+                    params: vec![ValType::I64, ValType::I32],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         // mem 0: 64-bit starting at 0 pages, max 4
         // mem 1: 32-bit starting at 1 page, max 2
         m.memories.extend([
@@ -6081,14 +8285,14 @@ mod tests {
         m.tables.extend([
             crate::binary::TableDef {
                 ty: TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new64(2, Some(4)),
                 },
                 init: None,
             },
             crate::binary::TableDef {
                 ty: TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(2, Some(4)),
                 },
                 init: None,
@@ -6103,7 +8307,7 @@ mod tests {
         // 5: call_tab64(idx: i64) -> i32       (table.copy dst=0 src=1; call_indirect tab0 type 3)
         m.functions.extend([0, 1, 2, 3, 3, 0]);
         m.elements.push(ElemSegment {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             mode: ElemMode::Active {
                 table_idx: 1,
                 offset: vec![Instr::I32Const(1), Instr::End],
@@ -6248,28 +8452,32 @@ mod tests {
     #[test]
     fn exception_handling_wasm_host_wasm_and_tail_call_unwind() {
         let mut store = Store::new(InstanceConfig::default());
-        let shared_tag = store.new_tag(vec![ValType::I32, ValType::I64]);
+        let shared_tag = store.new_tag(vec![ValType::I32, ValType::I64]).unwrap();
 
         // Host function 0: allocates a fresh exception with `shared_tag` and throws it into WASM.
-        let host_throw_new = store.new_func(
-            vec![ValType::I32, ValType::I64],
-            vec![],
-            move |caller, args, _| {
-                let exn = caller
-                    .new_exception(shared_tag, args)
-                    .map_err(|e| HostError::new(e.to_string()))?;
-                Err(HostError::throw(exn))
-            },
-        );
+        let host_throw_new = store
+            .new_func(
+                vec![ValType::I32, ValType::I64],
+                vec![],
+                move |caller, args, _| {
+                    let exn = caller
+                        .new_exception(shared_tag, args)
+                        .map_err(|e| HostError::new(e.to_string()))?;
+                    Err(HostError::throw(exn))
+                },
+            )
+            .unwrap();
 
         // Host function 1: inspects an incoming `exnref` and rethrows it via `HostError::throw`.
-        let host_rethrow = store.new_func(vec![ValType::ExnRef], vec![], move |caller, args, _| {
-            let Val::ExnRef(Some(exn)) = args[0] else {
-                return Err(HostError::new("expected non-null exnref"));
-            };
-            assert_eq!(caller.exception_tag(exn), Some(shared_tag));
-            Err(HostError::throw(exn))
-        });
+        let host_rethrow = store
+            .new_func(vec![ValType::EXNREF], vec![], move |caller, args, _| {
+                let Val::ExnRef(Some(exn)) = args[0] else {
+                    return Err(HostError::new("expected non-null exnref"));
+                };
+                assert_eq!(caller.exception_tag(exn), Some(shared_tag));
+                Err(HostError::throw(exn))
+            })
+            .unwrap();
 
         let mut m = Module::default();
         // Type 0: (i32, i64) -> ()   (tag type + host_throw_new)
@@ -6278,32 +8486,36 @@ mod tests {
         // Type 3: (exnref) -> (i32, i64)
         // Type 4: () -> ()
         // Type 5: (i32) -> (i32)
-        m.types.extend([
-            FuncType {
-                params: vec![ValType::I32, ValType::I64],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::ExnRef],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32, ValType::I64],
-            },
-            FuncType {
-                params: vec![ValType::ExnRef],
-                results: vec![ValType::I32, ValType::I64],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I32],
-                results: vec![ValType::I32],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::I32, ValType::I64],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::EXNREF],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32, ValType::I64],
+                },
+                FuncType {
+                    params: vec![ValType::EXNREF],
+                    results: vec![ValType::I32, ValType::I64],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I32],
+                    results: vec![ValType::I32],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         m.imports.extend([
             Import {
                 module: "env".into(),
@@ -6439,7 +8651,7 @@ mod tests {
                         block_type: BlockType::Empty,
                         catches: vec![crate::binary::CatchClause::CatchAll { label_idx: 0 }],
                     },
-                    Instr::RefNull(RefType::ExnRef),
+                    Instr::RefNull(crate::binary::HeapType::Exn),
                     Instr::ThrowRef,
                     Instr::End,
                     Instr::End,
@@ -6528,7 +8740,7 @@ mod tests {
     #[test]
     fn v128_simd_with_host_imports_exceptions_globals_and_memory64() {
         let mut store = Store::new(InstanceConfig::default());
-        let v128_tag = store.new_tag(vec![ValType::V128]);
+        let v128_tag = store.new_tag(vec![ValType::V128]).unwrap();
         let v128_glob = store
             .new_global(
                 GlobalType {
@@ -6538,35 +8750,41 @@ mod tests {
                 Val::V128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128),
             )
             .unwrap();
-        let host_xor = store.new_func(
-            vec![ValType::V128, ValType::V128],
-            vec![ValType::V128],
-            |_caller, args, rets| {
-                let a = args[0].as_v128().unwrap();
-                let b = args[1].as_v128().unwrap();
-                rets[0] = Val::V128(a ^ b);
-                Ok(())
-            },
-        );
+        let host_xor = store
+            .new_func(
+                vec![ValType::V128, ValType::V128],
+                vec![ValType::V128],
+                |_caller, args, rets| {
+                    let a = args[0].as_v128().unwrap();
+                    let b = args[1].as_v128().unwrap();
+                    rets[0] = Val::V128(a ^ b);
+                    Ok(())
+                },
+            )
+            .unwrap();
 
         let mut m = Module::default();
         // Type 0: (v128) -> ()
         // Type 1: (v128, v128) -> (v128)
         // Type 2: (v128) -> (v128)
-        m.types.extend([
-            FuncType {
-                params: vec![ValType::V128],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::V128, ValType::V128],
-                results: vec![ValType::V128],
-            },
-            FuncType {
-                params: vec![ValType::V128],
-                results: vec![ValType::V128],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::V128],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::V128, ValType::V128],
+                    results: vec![ValType::V128],
+                },
+                FuncType {
+                    params: vec![ValType::V128],
+                    results: vec![ValType::V128],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         m.imports.extend([
             Import {
                 module: "env".into(),
@@ -6659,14 +8877,14 @@ mod tests {
         // Must fail in Phase 2 BEFORE mutating `funcs`, `memories`, `tables`,
         // `code_ranges`, or `instances`.
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         m.functions.push(0);
         m.tables.push(crate::binary::TableDef {
             ty: TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits::new(64, None),
             },
             init: None,
@@ -6697,16 +8915,20 @@ mod tests {
     #[test]
     fn cross_store_handle_isolation_rejects_foreign_handles_and_exnrefs() {
         let mut mod_export = Module::default();
-        mod_export.types.extend([
-            FuncType {
-                params: vec![ValType::ExnRef],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32],
-            },
-        ]);
+        mod_export.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::EXNREF],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         mod_export.functions.push(0);
         mod_export.functions.push(1);
         mod_export.exports.extend([
@@ -6760,7 +8982,7 @@ mod tests {
         let tab_a = store_a
             .new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(2, Some(4)),
                 },
                 Val::FuncRef(None),
@@ -6769,7 +8991,7 @@ mod tests {
         let _tab_b = store_b
             .new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(2, Some(4)),
                 },
                 Val::FuncRef(None),
@@ -6778,7 +9000,7 @@ mod tests {
         let glob_a = store_a
             .new_global(
                 GlobalType {
-                    val_type: ValType::ExnRef,
+                    val_type: ValType::EXNREF,
                     mutable: true,
                 },
                 Val::ExnRef(None),
@@ -6787,14 +9009,14 @@ mod tests {
         let glob_b = store_b
             .new_global(
                 GlobalType {
-                    val_type: ValType::ExnRef,
+                    val_type: ValType::EXNREF,
                     mutable: true,
                 },
                 Val::ExnRef(None),
             )
             .unwrap();
-        let tag_a = store_a.new_tag(vec![ValType::I32]);
-        let tag_b = store_b.new_tag(vec![ValType::I32]);
+        let tag_a = store_a.new_tag(vec![ValType::I32]).unwrap();
+        let tag_b = store_b.new_tag(vec![ValType::I32]).unwrap();
         let exn_a = store_a.new_exception(tag_a, &[Val::I32(111)]).unwrap();
         let _exn_b = store_b.new_exception(tag_b, &[Val::I32(222)]).unwrap();
 
@@ -6826,8 +9048,9 @@ mod tests {
         ));
 
         // Direct host call throwing foreign ExnRef fails with HostError (never aliases exn_b).
-        let bad_host =
-            store_b.new_func(vec![], vec![], move |_, _, _| Err(HostError::throw(exn_a)));
+        let bad_host = store_b
+            .new_func(vec![], vec![], move |_, _, _| Err(HostError::throw(exn_a)))
+            .unwrap();
         assert!(matches!(
             store_b.call_func(bad_host, &[]),
             Err(LinkError::Trap(Trap::HostError(_)))
@@ -6835,10 +9058,12 @@ mod tests {
 
         // WASM-to-host call throwing foreign ExnRef also fails with HostError.
         let mut mod_call_host = Module::default();
-        mod_call_host.types.push(FuncType {
-            params: vec![],
-            results: vec![],
-        });
+        mod_call_host
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![],
+                results: vec![],
+            }));
         mod_call_host.imports.push(Import {
             module: "env".into(),
             name: "bad".into(),
@@ -6866,10 +9091,12 @@ mod tests {
 
         // Imports carrying foreign handles fail type/store matching cleanly.
         let mut mod_imp_all = Module::default();
-        mod_imp_all.types.push(FuncType {
-            params: vec![ValType::I32],
-            results: vec![],
-        });
+        mod_imp_all
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![ValType::I32],
+                results: vec![],
+            }));
         mod_imp_all.imports.extend([
             Import {
                 module: "a".into(),
@@ -6882,7 +9109,7 @@ mod tests {
                 module: "a".into(),
                 name: "t".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(1, None),
                 }),
             },
@@ -6890,7 +9117,7 @@ mod tests {
                 module: "a".into(),
                 name: "g".into(),
                 desc: ImportDesc::Global(GlobalType {
-                    val_type: ValType::ExnRef,
+                    val_type: ValType::EXNREF,
                     mutable: true,
                 }),
             },
@@ -6935,7 +9162,7 @@ mod tests {
         assert!(matches!(
             store.new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(5, Some(2)),
                 },
                 Val::FuncRef(None),
@@ -6945,7 +9172,7 @@ mod tests {
         assert!(matches!(
             store.new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 0,
@@ -6958,7 +9185,7 @@ mod tests {
         ));
 
         // Exception payload slot budget stops wide-tag OOM cleanly.
-        let wide_tag = store.new_tag(vec![ValType::I64; 1024]);
+        let wide_tag = store.new_tag(vec![ValType::I64; 1024]).unwrap();
         let payload = vec![Val::I64(7); 1024];
         let mut allocated = 0usize;
         loop {
@@ -6974,16 +9201,20 @@ mod tests {
     #[test]
     fn imported_host_start_and_reexported_call_access_guest_memory_and_share_tag_params() {
         let mut m = Module::default();
-        m.types.extend([
-            FuncType {
-                params: vec![],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I64; 16],
-                results: vec![],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I64; 16],
+                    results: vec![],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         m.imports.push(Import {
             module: "env".into(),
             name: "init_mem".into(),
@@ -7043,24 +9274,28 @@ mod tests {
         // Type 1: (i64 x 64) -> ()   (wide tag payload)
         // Type 2: (i32) -> (i32)     (loop count / recursion depth)
         // Type 3: () -> (exnref)     (catch_ref escape)
-        m.types.extend([
-            FuncType {
-                params: vec![],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I64; 64],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I32],
-                results: vec![ValType::I32],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::ExnRef],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I64; 64],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I32],
+                    results: vec![ValType::I32],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::EXNREF],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         // Tag 0: 0 params; Tag 1: 64 i64 params.
         m.tags.push(crate::binary::TagType { type_idx: 0 });
         m.tags.push(crate::binary::TagType { type_idx: 1 });
@@ -7136,7 +9371,7 @@ mod tests {
 
         // Func 2: catch_ref_escape() -> exnref
         let escape_body = vec![
-            Instr::Block(BlockType::Val(ValType::ExnRef)),
+            Instr::Block(BlockType::Val(ValType::EXNREF)),
             Instr::TryTable {
                 block_type: BlockType::Empty,
                 catches: vec![crate::binary::CatchClause::CatchAllRef { label_idx: 0 }],
@@ -7253,5 +9488,124 @@ mod tests {
             Err(LinkError::Trap(Trap::OutOfFuel))
         );
         assert_eq!(s_deep.exns.live_count, 0);
+    }
+
+    #[test]
+    fn store_gc_isolation_stale_rejection_rooting_and_val_boundaries() {
+        let mut s1 = Store::new(InstanceConfig::default());
+        let mut s2 = Store::new(InstanceConfig::default());
+
+        // 1. Store-scoped GcRef creation, rooting, and cross-store isolation.
+        let h1 = s1.new_host_any(0xCAFE_BABE).unwrap();
+        assert_eq!(s1.gc_ref_host_extern(h1), Some(0xCAFE_BABE));
+        assert_eq!(s2.gc_ref_host_extern(h1), None);
+        assert!(s1.gc_ref_is_live(h1));
+        assert!(!s2.gc_ref_is_live(h1));
+        assert_eq!(
+            s2.root_gc_ref(h1),
+            Err(LinkError::InvalidGcRef { index: 0 })
+        );
+
+        // 2. Rooted GcRef survives GC; unrooted GcRef is collected and rejected on reuse.
+        s1.root_gc_ref(h1).unwrap();
+        let unrooted = s1.new_host_any(99).unwrap();
+        assert_eq!(s1.gc_live_objects(), 2);
+        s1.collect_gc();
+        assert_eq!(s1.gc_live_objects(), 1);
+        assert!(s1.gc_ref_is_live(h1));
+        assert!(!s1.gc_ref_is_live(unrooted));
+
+        // Passing collected stale GcRef into a global or host call fails cleanly.
+        let g_any = s1
+            .new_global(
+                GlobalType {
+                    val_type: ValType::ANYREF,
+                    mutable: true,
+                },
+                Val::GcRef(Some(h1)),
+            )
+            .unwrap();
+        assert_eq!(s1.get_global(g_any), Some(Val::GcRef(Some(h1))));
+        assert_eq!(
+            s1.set_global(g_any, Val::GcRef(Some(unrooted))),
+            Err(LinkError::InvalidGcRef { index: 0 })
+        );
+
+        // Unroot h1; it stays alive because `g_any` still holds it!
+        s1.unroot_gc_ref(h1).unwrap();
+        s1.collect_gc();
+        assert!(s1.gc_ref_is_live(h1));
+
+        // Overwrite `g_any` with null -> now `h1` is collected.
+        s1.set_global(g_any, Val::GcRef(None)).unwrap();
+        assert_eq!(s1.get_global(g_any), Some(Val::GcRef(None)));
+        s1.collect_gc();
+        assert_eq!(s1.gc_live_objects(), 0);
+        assert!(!s1.gc_ref_is_live(h1));
+
+        // 3. I31 round-trips through globals with zero heap allocation.
+        let i31_val = I31::new_i32(-42).unwrap();
+        s1.set_global(g_any, Val::I31(i31_val)).unwrap();
+        assert_eq!(s1.get_global(g_any), Some(Val::I31(i31_val)));
+        assert_eq!(s1.gc_live_objects(), 0);
+
+        // 4. Separate null families are enforced at the typed API boundary.
+        assert!(matches!(
+            s1.set_global(g_any, Val::FuncRef(None)),
+            Err(LinkError::ArgumentTypeMismatch { .. })
+        ));
+        assert!(matches!(
+            s1.set_global(g_any, Val::ExternRef(None)),
+            Err(LinkError::ArgumentTypeMismatch { .. })
+        ));
+        assert!(matches!(
+            s1.set_global(g_any, Val::ExnRef(None)),
+            Err(LinkError::ArgumentTypeMismatch { .. })
+        ));
+
+        // 5. Host ExternRef values with top bits resembling GC tags never collide.
+        let tricky_host = crate::gc::TAG_GC_OBJ | 0x0001_0000_0000;
+        let g_ext = s1
+            .new_global(
+                GlobalType {
+                    val_type: ValType::EXTERNREF,
+                    mutable: true,
+                },
+                Val::ExternRef(Some(tricky_host)),
+            )
+            .unwrap();
+        assert_eq!(
+            s1.get_global(g_ext),
+            Some(Val::ExternRef(Some(tricky_host)))
+        );
+        s1.collect_gc();
+        assert_eq!(
+            s1.get_global(g_ext),
+            Some(Val::ExternRef(Some(tricky_host)))
+        );
+
+        // 6. Heap-type PIC immediate encoding round-trips all abstract and concrete heap types.
+        let sample_ids = [7u32, 42u32];
+        for (ht, expected) in [
+            (HeapType::Func, CanonHeapType::Func),
+            (HeapType::Extern, CanonHeapType::Extern),
+            (HeapType::Exn, CanonHeapType::Exn),
+            (HeapType::Any, CanonHeapType::Any),
+            (HeapType::Eq, CanonHeapType::Eq),
+            (HeapType::I31, CanonHeapType::I31),
+            (HeapType::Struct, CanonHeapType::Struct),
+            (HeapType::Array, CanonHeapType::Array),
+            (HeapType::NoFunc, CanonHeapType::NoFunc),
+            (HeapType::NoExtern, CanonHeapType::NoExtern),
+            (HeapType::NoExn, CanonHeapType::NoExn),
+            (HeapType::None, CanonHeapType::None),
+            (
+                HeapType::Concrete(1),
+                CanonHeapType::Canonical(CanonicalTypeId(42)),
+            ),
+        ] {
+            let imm = encode_heap_type_imm(ht);
+            assert_eq!(decode_heap_type_imm(imm, &sample_ids), expected);
+        }
     }
 }

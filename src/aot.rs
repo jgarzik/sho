@@ -17,7 +17,7 @@ use crate::binary::{
     DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, ImportDesc, MemType, TableType,
     ValType, decode_module_with_config,
 };
-pub use crate::compile::{CatchKind, CompiledCatchClause, TrySpan, TryTableEntry};
+pub use crate::compile::{CatchKind, CompiledCatchClause, StackMapEntry, TrySpan, TryTableEntry};
 use crate::compile::{CompileConfig, CompileError, compile_to_pic};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
@@ -38,10 +38,11 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 8); // format version
+    h = fnv_mix(h, 9); // format version
     h = fnv_mix(h, size_of::<ValSlot>() as u64);
     h = fnv_mix(h, size_of::<TryTableEntry>() as u64);
     h = fnv_mix(h, size_of::<TrySpan>() as u64);
+    h = fnv_mix(h, size_of::<StackMapEntry>() as u64);
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
@@ -58,6 +59,8 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(StoreRuntime, indirect_target) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, funcs_ptr) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, funcs_len) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, gc_safepoint_rbp) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, gc_safepoint_pc) as u64);
     h = fnv_mix(h, size_of::<TableView>() as u64);
     h = fnv_mix(h, offset_of!(TableView, ptr) as u64);
     h = fnv_mix(h, offset_of!(TableView, len) as u64);
@@ -122,6 +125,28 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_unary) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_binary) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_shift) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, resolve_call_ref) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_new) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_new_default) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_get) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_get_s) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_get_u) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_set) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_default) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_fixed) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_data) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_elem) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_get) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_get_s) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_get_u) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_set) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_len) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_fill) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_copy) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_init_data) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_init_elem) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_ref_test) as u64);
     h
 }
 
@@ -132,6 +157,7 @@ pub enum AotError {
     Io(std::io::Error),
     Compile(CompileError),
     UnsupportedImportKind { module: String, name: String },
+    UnsupportedFeature(&'static str),
 }
 
 impl fmt::Display for AotError {
@@ -147,6 +173,9 @@ impl fmt::Display for AotError {
                     f,
                     "unsupported non-function import `{module}.{name}` in AOT"
                 )
+            }
+            Self::UnsupportedFeature(feat) => {
+                write!(f, "unsupported WebAssembly feature in AOT: {feat}")
             }
         }
     }
@@ -253,6 +282,8 @@ pub struct StaticModuleData {
     pub try_tables: &'static [TryTableEntry],
     pub try_spans: &'static [TrySpan],
     pub catch_clauses: &'static [CompiledCatchClause],
+    pub stack_maps: &'static [StackMapEntry],
+    pub stack_map_offsets: &'static [i32],
     pub active_elems: &'static [StaticActiveElem],
     pub passive_elems: &'static [Option<&'static [RawVal]>],
     pub data_blob: &'static [u8],
@@ -359,6 +390,7 @@ pub fn emit_builtin_from_bytes_with_config(
         decode_module_with_config(wasm_bytes, config.decode).map_err(CompileError::Decode)?;
     let validated = validate_module_with_config(decoded, DecodeConfig { ..config.decode })
         .map_err(CompileError::Validate)?;
+    check_aot_support(&validated)?;
     let pic = compile_to_pic(&validated, config)?;
     let module = validated.module();
 
@@ -457,14 +489,14 @@ pub fn emit_builtin_from_bytes_with_config(
     let max_params = module
         .types
         .iter()
-        .map(|t| t.params.len())
+        .filter_map(|t| t.as_func().map(|ft| ft.params.len()))
         .max()
         .unwrap_or(0)
         .max(6);
     let max_results = module
         .types
         .iter()
-        .map(|t| t.results.len())
+        .filter_map(|t| t.as_func().map(|ft| ft.results.len()))
         .max()
         .unwrap_or(0)
         .max(4);
@@ -566,16 +598,24 @@ pub fn emit_builtin_from_bytes_with_config(
 
     // 3. Emit `const`/`static` tables.
     writeln!(src, "static TYPES: &[::sho::aot::StaticFuncType] = &[").unwrap();
-    for ft in &module.types {
-        write!(src, "    ::sho::aot::StaticFuncType {{ params: &[").unwrap();
-        for p in &ft.params {
-            write!(src, "{}, ", fmt_val_type(*p)).unwrap();
+    for st in &module.types {
+        if let Some(ft) = st.as_func() {
+            write!(src, "    ::sho::aot::StaticFuncType {{ params: &[").unwrap();
+            for p in &ft.params {
+                write!(src, "{}, ", fmt_val_type(*p)).unwrap();
+            }
+            write!(src, "], results: &[").unwrap();
+            for r in &ft.results {
+                write!(src, "{}, ", fmt_val_type(*r)).unwrap();
+            }
+            writeln!(src, "] }},").unwrap();
+        } else {
+            writeln!(
+                src,
+                "    ::sho::aot::StaticFuncType {{ params: &[], results: &[] }},"
+            )
+            .unwrap();
         }
-        write!(src, "], results: &[").unwrap();
-        for r in &ft.results {
-            write!(src, "{}, ", fmt_val_type(*r)).unwrap();
-        }
-        writeln!(src, "] }},").unwrap();
     }
     writeln!(src, "];").unwrap();
 
@@ -690,6 +730,23 @@ pub fn emit_builtin_from_bytes_with_config(
     }
     writeln!(src, "];").unwrap();
 
+    writeln!(src, "static STACK_MAPS: &[::sho::aot::StackMapEntry] = &[").unwrap();
+    for sm in &pic.stack_maps {
+        writeln!(
+            src,
+            "    ::sho::aot::StackMapEntry {{ ret_pc: {}, off_start: {}, off_len: {} }},",
+            sm.ret_pc, sm.off_start, sm.off_len
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static STACK_MAP_OFFSETS: &[i32] = &[").unwrap();
+    for &off in &pic.stack_map_offsets {
+        write!(src, "{off}, ").unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
     writeln!(src, "static GLOBALS: &[::sho::aot::StaticGlobal] = &[").unwrap();
     for (g, init) in module.globals.iter().zip(folded_globals.iter()) {
         writeln!(
@@ -799,6 +856,8 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "    try_tables: TRY_TABLES,").unwrap();
     writeln!(src, "    try_spans: TRY_SPANS,").unwrap();
     writeln!(src, "    catch_clauses: CATCH_CLAUSES,").unwrap();
+    writeln!(src, "    stack_maps: STACK_MAPS,").unwrap();
+    writeln!(src, "    stack_map_offsets: STACK_MAP_OFFSETS,").unwrap();
     writeln!(src, "    active_elems: ACTIVE_ELEMS,").unwrap();
     writeln!(src, "    passive_elems: PASSIVE_ELEMS,").unwrap();
     writeln!(src, "    data_blob: DATA_BLOB,").unwrap();
@@ -857,6 +916,95 @@ fn validate_name(name: &str) -> Result<(), AotError> {
     Ok(())
 }
 
+/// Rejects WasmGC, rec-group/subtyping, and typed-funcref modules in static
+/// AOT artifacts (which only serialize flat final function signatures).
+fn check_aot_support(validated: &crate::validate::ValidatedModule) -> Result<(), AotError> {
+    use crate::binary::{HeapType, Instr, RefType};
+
+    let is_legacy_ref =
+        |rt: RefType| rt == RefType::FUNCREF || rt == RefType::EXTERNREF || rt == RefType::EXNREF;
+    let is_legacy_val = |vt: ValType| match vt {
+        ValType::Ref(rt) => is_legacy_ref(rt),
+        _ => true,
+    };
+    let has_gc_instr = |instrs: &[Instr]| {
+        instrs.iter().any(|i| {
+            matches!(
+                i,
+                Instr::CallRef(_)
+                    | Instr::ReturnCallRef(_)
+                    | Instr::RefEq
+                    | Instr::RefAsNonNull
+                    | Instr::BrOnNull(_)
+                    | Instr::BrOnNonNull(_)
+                    | Instr::Gc(_)
+            ) || matches!(
+                i,
+                Instr::RefNull(ht) if !matches!(ht, HeapType::Func | HeapType::Extern | HeapType::Exn)
+            )
+        })
+    };
+
+    let module = validated.module();
+    if module.rec_groups.iter().any(|rg| rg.types.len() != 1) {
+        return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+    }
+    for st in &module.types {
+        if !st.is_final || !st.supers.is_empty() {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+        let Some(ft) = st.as_func() else {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        };
+        if !ft
+            .params
+            .iter()
+            .chain(ft.results.iter())
+            .all(|&t| is_legacy_val(t))
+        {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for tt in validated.tables() {
+        if !is_legacy_ref(tt.elem_type) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for gt in validated.globals() {
+        if !is_legacy_val(gt.val_type) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for elem in &module.elements {
+        if !is_legacy_ref(elem.elem_type) && elem.elem_type != RefType::new(false, HeapType::Func) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+        if let ElemItems::Exprs(exprs) = &elem.items
+            && exprs.iter().any(|e| has_gc_instr(e))
+        {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for g in &module.globals {
+        if has_gc_instr(&g.init) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for td in &module.tables {
+        if let Some(init) = &td.init
+            && has_gc_instr(init)
+        {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for body in &module.codes {
+        if !body.locals.iter().all(|&t| is_legacy_val(t)) || has_gc_instr(&body.body) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    Ok(())
+}
+
 fn escape_asm_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -873,24 +1021,41 @@ fn escape_asm_string(s: &str) -> String {
     out
 }
 
-fn fmt_val_type(ty: ValType) -> &'static str {
-    match ty {
-        ValType::I32 => "::sho::binary::ValType::I32",
-        ValType::I64 => "::sho::binary::ValType::I64",
-        ValType::F32 => "::sho::binary::ValType::F32",
-        ValType::F64 => "::sho::binary::ValType::F64",
-        ValType::V128 => "::sho::binary::ValType::V128",
-        ValType::FuncRef => "::sho::binary::ValType::FuncRef",
-        ValType::ExternRef => "::sho::binary::ValType::ExternRef",
-        ValType::ExnRef => "::sho::binary::ValType::ExnRef",
+fn fmt_heap_type(ht: crate::binary::HeapType) -> String {
+    use crate::binary::HeapType;
+    match ht {
+        HeapType::Func => "::sho::binary::HeapType::Func".to_owned(),
+        HeapType::Extern => "::sho::binary::HeapType::Extern".to_owned(),
+        HeapType::Exn => "::sho::binary::HeapType::Exn".to_owned(),
+        HeapType::Any => "::sho::binary::HeapType::Any".to_owned(),
+        HeapType::Eq => "::sho::binary::HeapType::Eq".to_owned(),
+        HeapType::I31 => "::sho::binary::HeapType::I31".to_owned(),
+        HeapType::Struct => "::sho::binary::HeapType::Struct".to_owned(),
+        HeapType::Array => "::sho::binary::HeapType::Array".to_owned(),
+        HeapType::None => "::sho::binary::HeapType::None".to_owned(),
+        HeapType::NoFunc => "::sho::binary::HeapType::NoFunc".to_owned(),
+        HeapType::NoExtern => "::sho::binary::HeapType::NoExtern".to_owned(),
+        HeapType::NoExn => "::sho::binary::HeapType::NoExn".to_owned(),
+        HeapType::Concrete(idx) => format!("::sho::binary::HeapType::Concrete({idx}u32)"),
     }
 }
 
-fn fmt_ref_type(rt: crate::binary::RefType) -> &'static str {
-    match rt {
-        crate::binary::RefType::FuncRef => "::sho::binary::RefType::FuncRef",
-        crate::binary::RefType::ExternRef => "::sho::binary::RefType::ExternRef",
-        crate::binary::RefType::ExnRef => "::sho::binary::RefType::ExnRef",
+fn fmt_ref_type(rt: crate::binary::RefType) -> String {
+    format!(
+        "::sho::binary::RefType::new({}, {})",
+        rt.nullable,
+        fmt_heap_type(rt.heap)
+    )
+}
+
+fn fmt_val_type(ty: ValType) -> String {
+    match ty {
+        ValType::I32 => "::sho::binary::ValType::I32".to_owned(),
+        ValType::I64 => "::sho::binary::ValType::I64".to_owned(),
+        ValType::F32 => "::sho::binary::ValType::F32".to_owned(),
+        ValType::F64 => "::sho::binary::ValType::F64".to_owned(),
+        ValType::V128 => "::sho::binary::ValType::V128".to_owned(),
+        ValType::Ref(rt) => format!("::sho::binary::ValType::Ref({})", fmt_ref_type(rt)),
     }
 }
 
@@ -1007,6 +1172,8 @@ mod tests {
             try_tables: &[],
             try_spans: &[],
             catch_clauses: &[],
+            stack_maps: &[],
+            stack_map_offsets: &[],
             active_elems: &[],
             passive_elems: &[],
             data_blob: &[],
@@ -1046,6 +1213,8 @@ mod tests {
             try_tables: &[],
             try_spans: &[],
             catch_clauses: &[],
+            stack_maps: &[],
+            stack_map_offsets: &[],
             active_elems: &[],
             passive_elems: &[],
             data_blob: &[],

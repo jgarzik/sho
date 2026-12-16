@@ -48,6 +48,11 @@ nice cargo build --workspace --release --locked
 - Official WebAssembly Core 3.0 `.wast` specification tests
   (`tests/wasm_spec.rs`, fetched and SHA-256-verified on first run into
   `~/.cache/sho/wasm-spec/`; set `SHO_OFFLINE=1` to require a warm cache).
+- WasmGC stack-map, re-entrancy, cycle-collection, quota, and SMP fiber stress
+  tests (`tests/wasm_gc.rs`) plus pure-Rust differential and binary mutation
+  fuzzing (`tests/fuzz_diff.rs`; run
+  `cargo run --release --locked --example fuzz_runner` for continuous
+  multi-threaded runs).
 - End-to-end integration, compiled JS-to-WASM compliance, and SMP
   `io_uring`/`CompletionRing` stress tests (`tests/integration.rs`,
   `tests/js_compiled.rs`), plus `sho` binary CLI tests

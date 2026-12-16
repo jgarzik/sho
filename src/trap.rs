@@ -31,6 +31,13 @@ pub enum Trap {
     OutOfFuel,
     Cancelled,
     NullExnReference,
+    NullReference,
+    NullFuncReference,
+    NullStructReference,
+    NullArrayReference,
+    NullI31Reference,
+    CastFailure,
+    ArrayOutOfBounds,
     UncaughtException(ExnRef),
     HostError(String),
 }
@@ -54,6 +61,13 @@ impl fmt::Display for Trap {
             Self::OutOfFuel => write!(f, "wasm trap: execution fuel exhausted"),
             Self::Cancelled => write!(f, "wasm trap: domain cancelled"),
             Self::NullExnReference => write!(f, "wasm trap: null exception reference"),
+            Self::NullReference => write!(f, "wasm trap: null reference"),
+            Self::NullFuncReference => write!(f, "wasm trap: null function reference"),
+            Self::NullStructReference => write!(f, "wasm trap: null structure reference"),
+            Self::NullArrayReference => write!(f, "wasm trap: null array reference"),
+            Self::NullI31Reference => write!(f, "wasm trap: null i31 reference"),
+            Self::CastFailure => write!(f, "wasm trap: cast failure"),
+            Self::ArrayOutOfBounds => write!(f, "wasm trap: out of bounds array access"),
             Self::UncaughtException(_) => write!(f, "wasm exception: uncaught exception"),
             Self::HostError(msg) => write!(f, "wasm trap: host error: {msg}"),
         }
@@ -81,6 +95,13 @@ pub enum TrapCode {
     Cancelled = 12,
     NullExnReference = 13,
     UncaughtException = 14,
+    NullReference = 15,
+    NullFuncReference = 16,
+    NullStructReference = 17,
+    NullArrayReference = 18,
+    NullI31Reference = 19,
+    CastFailure = 20,
+    ArrayOutOfBounds = 21,
 }
 
 impl TrapCode {
@@ -100,6 +121,13 @@ impl TrapCode {
             12 => Self::Cancelled,
             13 => Self::NullExnReference,
             14 => Self::UncaughtException,
+            15 => Self::NullReference,
+            16 => Self::NullFuncReference,
+            17 => Self::NullStructReference,
+            18 => Self::NullArrayReference,
+            19 => Self::NullI31Reference,
+            20 => Self::CastFailure,
+            21 => Self::ArrayOutOfBounds,
             _ => Self::None,
         }
     }
@@ -121,6 +149,13 @@ impl TrapCode {
             Self::Cancelled => Trap::Cancelled,
             Self::NullExnReference => Trap::NullExnReference,
             Self::UncaughtException => Trap::UncaughtException(ExnRef::INVALID),
+            Self::NullReference => Trap::NullReference,
+            Self::NullFuncReference => Trap::NullFuncReference,
+            Self::NullStructReference => Trap::NullStructReference,
+            Self::NullArrayReference => Trap::NullArrayReference,
+            Self::NullI31Reference => Trap::NullI31Reference,
+            Self::CastFailure => Trap::CastFailure,
+            Self::ArrayOutOfBounds => Trap::ArrayOutOfBounds,
         }
     }
 }

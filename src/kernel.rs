@@ -3137,7 +3137,7 @@ mod tests {
 
     fn add_ring_enter_import(m: &mut Module) -> u32 {
         let ty = m.types.len() as u32;
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![
                 ValType::I32,
                 ValType::I32,
@@ -3146,7 +3146,7 @@ mod tests {
                 ValType::I32,
             ],
             results: vec![ValType::I32],
-        });
+        }));
         m.imports.push(Import {
             module: "sho".to_owned(),
             name: "ring_enter".to_owned(),
@@ -3160,10 +3160,10 @@ mod tests {
         let kernel = Kernel::new(1);
 
         let mut spin_mod = Module::default();
-        spin_mod.types.push(FuncType {
+        spin_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         spin_mod.functions.push(0);
         spin_mod.exports.push(Export {
             name: "spin".to_owned(),
@@ -3181,10 +3181,10 @@ mod tests {
         });
 
         let mut work_mod = Module::default();
-        work_mod.types.push(FuncType {
+        work_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         work_mod.functions.push(0);
         work_mod.exports.push(Export {
             name: "inc".to_owned(),
@@ -3227,10 +3227,12 @@ mod tests {
         // Sender: writes 0x1122_3344 at mem[0..4], submits OP_IPC_SEND via ring_enter, returns CQE status.
         let mut sender_mod = Module::default();
         add_ring_enter_import(&mut sender_mod);
-        sender_mod.types.push(FuncType {
-            params: vec![ValType::I32],
-            results: vec![ValType::I32],
-        });
+        sender_mod
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![ValType::I32],
+                results: vec![ValType::I32],
+            }));
         sender_mod.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -3270,10 +3272,10 @@ mod tests {
         // Receiver: submits blocking OP_IPC_RECV via ring_enter into mem[0..16], returns mem[0].
         let mut recv_mod = Module::default();
         add_ring_enter_import(&mut recv_mod);
-        recv_mod.types.push(FuncType {
+        recv_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         recv_mod.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -3330,10 +3332,10 @@ mod tests {
         let kernel = Kernel::new(2);
 
         let mut rec_mod = Module::default();
-        rec_mod.types.push(FuncType {
+        rec_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         rec_mod.functions.push(0);
         rec_mod.exports.push(Export {
             name: "boom".to_owned(),
@@ -3354,10 +3356,10 @@ mod tests {
         });
 
         let mut ok_mod = Module::default();
-        ok_mod.types.push(FuncType {
+        ok_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         ok_mod.functions.push(0);
         ok_mod.exports.push(Export {
             name: "ok".to_owned(),
@@ -3387,10 +3389,10 @@ mod tests {
         for num_locals in [0usize, 1, 5, 17, 63, 255] {
             let mut m = Module::default();
             add_ring_enter_import(&mut m);
-            m.types.push(FuncType {
+            m.types.push(crate::binary::SubType::func(FuncType {
                 params: vec![],
                 results: vec![],
-            });
+            }));
             m.memories.push(MemType {
                 limits: Limits {
                     is_64: false,
@@ -3438,10 +3440,10 @@ mod tests {
         let kernel = Kernel::new(1);
 
         let mut bully = Module::default();
-        bully.types.push(FuncType {
+        bully.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         bully.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -3470,10 +3472,10 @@ mod tests {
         });
 
         let mut peer = Module::default();
-        peer.types.push(FuncType {
+        peer.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         peer.functions.push(0);
         peer.exports.push(Export {
             name: "ok".to_owned(),
@@ -3512,14 +3514,14 @@ mod tests {
 
         let mut start_ipc = Module::default();
         add_ring_enter_import(&mut start_ipc);
-        start_ipc.types.push(FuncType {
+        start_ipc.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
-        start_ipc.types.push(FuncType {
+        }));
+        start_ipc.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         start_ipc.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -3574,10 +3576,12 @@ mod tests {
 
         // 2. Infinite-loop `start` with unlimited fuel: `cancel()` stops it cleanly.
         let mut start_spin = Module::default();
-        start_spin.types.push(FuncType {
-            params: vec![],
-            results: vec![],
-        });
+        start_spin
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![],
+                results: vec![],
+            }));
         start_spin.functions.extend([0, 0]);
         start_spin.start = Some(0);
         start_spin.exports.push(Export {
@@ -3614,14 +3618,18 @@ mod tests {
         let mut trap_caps = CapTable::new();
         let _h_tx = trap_caps.insert(peer_tx).unwrap();
         let mut start_trap = Module::default();
-        start_trap.types.push(FuncType {
-            params: vec![],
-            results: vec![],
-        });
-        start_trap.types.push(FuncType {
-            params: vec![],
-            results: vec![ValType::I32],
-        });
+        start_trap
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![],
+                results: vec![],
+            }));
+        start_trap
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            }));
         start_trap.functions.extend([0, 1]);
         start_trap.start = Some(0);
         start_trap.exports.push(Export {
@@ -3652,10 +3660,10 @@ mod tests {
             let kernel = Kernel::new(workers);
 
             let mut spin_mod = Module::default();
-            spin_mod.types.push(FuncType {
+            spin_mod.types.push(crate::binary::SubType::func(FuncType {
                 params: vec![],
                 results: vec![],
-            });
+            }));
             spin_mod.functions.push(0);
             spin_mod.exports.push(Export {
                 name: "spin".to_owned(),
@@ -3677,10 +3685,10 @@ mod tests {
             let h_rx = recv_caps.insert(dom_rx).unwrap();
             let mut recv_mod = Module::default();
             add_ring_enter_import(&mut recv_mod);
-            recv_mod.types.push(FuncType {
+            recv_mod.types.push(crate::binary::SubType::func(FuncType {
                 params: vec![],
                 results: vec![ValType::I32],
-            });
+            }));
             recv_mod.memories.push(MemType {
                 limits: Limits {
                     is_64: false,
@@ -3720,10 +3728,10 @@ mod tests {
             });
 
             let mut done_mod = Module::default();
-            done_mod.types.push(FuncType {
+            done_mod.types.push(crate::binary::SubType::func(FuncType {
                 params: vec![],
                 results: vec![ValType::I32],
-            });
+            }));
             done_mod.functions.push(0);
             done_mod.exports.push(Export {
                 name: "ok".to_owned(),
@@ -3768,7 +3776,7 @@ mod tests {
 
         let mut m = Module::default();
         add_ring_enter_import(&mut m);
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![
                 ValType::I32,
@@ -3778,7 +3786,7 @@ mod tests {
                 ValType::I32,
                 ValType::I32,
             ],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -3879,10 +3887,10 @@ mod tests {
         // 1. Batched OP_LOG enforces per-message and per-domain total byte caps (-4).
         let mut log_mod = Module::default();
         add_ring_enter_import(&mut log_mod);
-        log_mod.types.push(FuncType {
+        log_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
-        });
+        }));
         log_mod.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -3948,10 +3956,10 @@ mod tests {
         // 2. Large OP_LOG with tiny fuel budget traps OutOfFuel.
         let mut fuel_log = Module::default();
         add_ring_enter_import(&mut fuel_log);
-        fuel_log.types.push(FuncType {
+        fuel_log.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         fuel_log.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -3993,10 +4001,10 @@ mod tests {
         let h_tx = scaps.insert(tx).unwrap();
         let mut send_mod = Module::default();
         add_ring_enter_import(&mut send_mod);
-        send_mod.types.push(FuncType {
+        send_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32],
-        });
+        }));
         send_mod.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4060,10 +4068,12 @@ mod tests {
         // 4. Empty OP_LOG calls bounded by `max_log_entries`.
         let mut empty_log_mod = Module::default();
         add_ring_enter_import(&mut empty_log_mod);
-        empty_log_mod.types.push(FuncType {
-            params: vec![],
-            results: vec![ValType::I32, ValType::I32, ValType::I32],
-        });
+        empty_log_mod
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![],
+                results: vec![ValType::I32, ValType::I32, ValType::I32],
+            }));
         empty_log_mod.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4129,7 +4139,7 @@ mod tests {
 
         let mut m = Module::default();
         add_ring_enter_import(&mut m);
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![
                 ValType::I32,
@@ -4138,7 +4148,7 @@ mod tests {
                 ValType::I32,
                 ValType::I32,
             ],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4238,10 +4248,10 @@ mod tests {
 
         let mut m = Module::default();
         add_ring_enter_import(&mut m);
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4379,10 +4389,10 @@ mod tests {
         // 1. Submitting with cq_cap=0 repeatedly hits MAX_READY_GUEST_CQES -> RING_ELIMIT (-4).
         let mut flood = Module::default();
         add_ring_enter_import(&mut flood);
-        flood.types.push(FuncType {
+        flood.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         flood.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4429,10 +4439,10 @@ mod tests {
         // 2. Fuel exhaustion on SQE 0 aborts immediately without parking on SQE 1 (long timeout).
         let mut mid_fuel = Module::default();
         add_ring_enter_import(&mut mid_fuel);
-        mid_fuel.types.push(FuncType {
+        mid_fuel.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         mid_fuel.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4527,10 +4537,10 @@ mod tests {
         // DomainHandle::join_timeout(Duration::MAX) must not panic on Instant overflow.
         let kernel = Kernel::new(1);
         let mut ok_mod = Module::default();
-        ok_mod.types.push(FuncType {
+        ok_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         ok_mod.functions.push(0);
         ok_mod.exports.push(Export {
             name: "ok".to_owned(),
@@ -4553,10 +4563,10 @@ mod tests {
         let kernel = Kernel::new(1);
         let mut m = Module::default();
         add_ring_enter_import(&mut m);
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4689,10 +4699,10 @@ mod tests {
         //       mode 4: compile/instantiate/unload loop 4 times (verifies table slot recycling + quota)
         let mut m = Module::default();
         let _ring_fn = add_ring_enter_import(&mut m);
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // type 1
+        })); // type 1
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4702,7 +4712,7 @@ mod tests {
         });
         m.tables.push(TableDef {
             ty: TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits::new(0, Some(8)),
             },
             init: None,
@@ -5107,10 +5117,10 @@ mod tests {
         use crate::binary::{DataMode, DataSegment, Limits, MemType};
         let mut m = Module::default();
         add_ring_enter_import(&mut m);
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // type 1
+        })); // type 1
         m.functions.push(1);
         m.memories.push(MemType {
             limits: Limits {
@@ -5344,18 +5354,18 @@ mod tests {
         // Library A ("lib_a"): own 1-page memory, `start` writes 10 to mem[0],
         // exports `get_a() -> i32`, `set_a(i32)`, and `spin()`.
         let mut lib_a = Module::default();
-        lib_a.types.push(FuncType {
+        lib_a.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        }); // 0: () -> ()
-        lib_a.types.push(FuncType {
+        })); // 0: () -> ()
+        lib_a.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 1: () -> i32
-        lib_a.types.push(FuncType {
+        })); // 1: () -> i32
+        lib_a.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![],
-        }); // 2: (i32) -> ()
+        })); // 2: (i32) -> ()
         lib_a.functions = vec![0, 1, 2, 0];
         lib_a.memories.push(MemType {
             limits: Limits {
@@ -5437,18 +5447,18 @@ mod tests {
         // multiplies lib_a's mem[0] by 3 (10 -> 30), proving lib_a.start ran
         // before lib_b.start. Exports `read_b() -> i32` reading its own mem[0].
         let mut lib_b = Module::default();
-        lib_b.types.push(FuncType {
+        lib_b.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 0: () -> i32
-        lib_b.types.push(FuncType {
+        })); // 0: () -> i32
+        lib_b.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![],
-        }); // 1: (i32) -> ()
-        lib_b.types.push(FuncType {
+        })); // 1: (i32) -> ()
+        lib_b.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        }); // 2: () -> ()
+        })); // 2: () -> ()
         lib_b.imports.push(Import {
             module: "lib_a".into(),
             name: "get_a".into(),
@@ -5512,22 +5522,22 @@ mod tests {
         //   mode == 0 -> returns own_mem[0] + lib_b.read_b() + lib_a.get_a() = 5 + 7 + 32 = 44
         //   mode == 1 -> calls lib_a.spin()
         let mut primary = Module::default();
-        primary.types.push(FuncType {
+        primary.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 0: () -> i32
-        primary.types.push(FuncType {
+        })); // 0: () -> i32
+        primary.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![],
-        }); // 1: (i32) -> ()
-        primary.types.push(FuncType {
+        })); // 1: (i32) -> ()
+        primary.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        }); // 2: () -> ()
-        primary.types.push(FuncType {
+        })); // 2: () -> ()
+        primary.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 3: (i32) -> i32
+        })); // 3: (i32) -> i32
         primary.imports.push(Import {
             module: "lib_a".into(),
             name: "get_a".into(),
@@ -5642,10 +5652,10 @@ mod tests {
         let mut m = Module::default();
         let ring_fn = add_ring_enter_import(&mut m);
         let run_ty = m.types.len() as u32;
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32], // (ptr, len) -> status
             results: vec![ValType::I64],
-        });
+        }));
         m.functions.push(run_ty);
         m.memories.push(MemType {
             limits: Limits {
