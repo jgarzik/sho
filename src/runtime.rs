@@ -135,9 +135,13 @@ impl Val {
             ValType::F32 => Self::F32(0.0),
             ValType::F64 => Self::F64(0.0),
             ValType::V128 => Self::V128(0),
-            ValType::FuncRef => Self::FuncRef(None),
-            ValType::ExternRef => Self::ExternRef(None),
-            ValType::ExnRef => Self::ExnRef(None),
+            ValType::Ref(rt) => match rt.heap {
+                crate::binary::HeapType::Extern | crate::binary::HeapType::NoExtern => {
+                    Self::ExternRef(None)
+                }
+                crate::binary::HeapType::Exn | crate::binary::HeapType::NoExn => Self::ExnRef(None),
+                _ => Self::FuncRef(None),
+            },
         }
     }
 
@@ -148,9 +152,9 @@ impl Val {
             Self::F32(_) => ValType::F32,
             Self::F64(_) => ValType::F64,
             Self::V128(_) => ValType::V128,
-            Self::FuncRef(_) => ValType::FuncRef,
-            Self::ExternRef(_) => ValType::ExternRef,
-            Self::ExnRef(_) => ValType::ExnRef,
+            Self::FuncRef(_) => ValType::FUNCREF,
+            Self::ExternRef(_) => ValType::EXTERNREF,
+            Self::ExnRef(_) => ValType::EXNREF,
         }
     }
 
@@ -189,30 +193,32 @@ impl Val {
             ValType::F32 => Self::F32(f32::from_bits(bits as u32)),
             ValType::F64 => Self::F64(f64::from_bits(bits)),
             ValType::V128 => Self::V128(slot.as_u128()),
-            ValType::FuncRef => {
-                if raw.is_null_ref() {
-                    Self::FuncRef(None)
-                } else {
-                    Self::FuncRef(Some(bits as u32))
+            ValType::Ref(rt) => match rt.heap {
+                crate::binary::HeapType::Extern | crate::binary::HeapType::NoExtern => {
+                    if raw.is_null_ref() {
+                        Self::ExternRef(None)
+                    } else {
+                        Self::ExternRef(Some(bits))
+                    }
                 }
-            }
-            ValType::ExternRef => {
-                if raw.is_null_ref() {
-                    Self::ExternRef(None)
-                } else {
-                    Self::ExternRef(Some(bits))
+                crate::binary::HeapType::Exn | crate::binary::HeapType::NoExn => {
+                    if raw.is_null_ref() {
+                        Self::ExnRef(None)
+                    } else {
+                        Self::ExnRef(Some(ExnRef {
+                            store_id,
+                            id: bits as u32,
+                        }))
+                    }
                 }
-            }
-            ValType::ExnRef => {
-                if raw.is_null_ref() {
-                    Self::ExnRef(None)
-                } else {
-                    Self::ExnRef(Some(ExnRef {
-                        store_id,
-                        id: bits as u32,
-                    }))
+                _ => {
+                    if raw.is_null_ref() {
+                        Self::FuncRef(None)
+                    } else {
+                        Self::FuncRef(Some(bits as u32))
+                    }
                 }
-            }
+            },
         }
     }
 
@@ -682,7 +688,7 @@ fn find_caller_funcref_table(store: &Store, caller_inst: InstanceId) -> Option<u
         && store
             .tables
             .get(h.id as usize)
-            .is_some_and(|t| t.elem_type == RefType::FuncRef)
+            .is_some_and(|t| t.elem_type == RefType::FUNCREF)
     {
         return Some(h.id);
     }
@@ -691,7 +697,7 @@ fn find_caller_funcref_table(store: &Store, caller_inst: InstanceId) -> Option<u
             && store
                 .tables
                 .get(h.id as usize)
-                .is_some_and(|t| t.elem_type == RefType::FuncRef)
+                .is_some_and(|t| t.elem_type == RefType::FUNCREF)
         {
             return Some(h.id);
         }
@@ -1677,7 +1683,9 @@ impl Store {
                     };
                     match imp.desc {
                         ImportDesc::Func(ty_idx) => {
-                            let expected = &module.types[ty_idx as usize];
+                            let expected = module
+                                .func_type(ty_idx)
+                                .expect("validated func import is func");
                             match entry {
                                 ImportEntry::HostFunc(got_ty, cb) => {
                                     if got_ty != expected {
@@ -1833,7 +1841,9 @@ impl Store {
                                         name: imp.name.clone(),
                                     });
                                 };
-                                let expected_params = module.types[expected_tag.type_idx as usize]
+                                let expected_params = module
+                                    .func_type(expected_tag.type_idx)
+                                    .expect("validated tag import is func")
                                     .params
                                     .as_slice();
                                 if t.params.as_ref() != expected_params {
@@ -2140,7 +2150,9 @@ impl Store {
                         .entry(tt.type_idx)
                         .or_insert_with(|| {
                             Arc::from(
-                                module.types[tt.type_idx as usize]
+                                module
+                                    .func_type(tt.type_idx)
+                                    .expect("validated tag is func")
                                     .params
                                     .clone()
                                     .into_boxed_slice(),
@@ -2236,14 +2248,14 @@ impl Store {
                 max_params = module
                     .types
                     .iter()
-                    .map(|t| t.params.len())
+                    .filter_map(|t| t.as_func().map(|ft| ft.params.len()))
                     .max()
                     .unwrap_or(0)
                     .max(6);
                 max_results = module
                     .types
                     .iter()
-                    .map(|t| t.results.len())
+                    .filter_map(|t| t.as_func().map(|ft| ft.results.len()))
                     .max()
                     .unwrap_or(0)
                     .max(4);
@@ -2259,7 +2271,7 @@ impl Store {
                 };
 
                 for g in s.globals {
-                    let val = if g.val_type == ValType::FuncRef {
+                    let val = if g.val_type == ValType::FUNCREF {
                         ValSlot::from_raw(remap_funcref(g.init.as_raw()))
                     } else {
                         g.init
@@ -2287,7 +2299,7 @@ impl Store {
                 }
 
                 for td in s.tables {
-                    let init_val = if td.ty.elem_type == RefType::FuncRef {
+                    let init_val = if td.ty.elem_type == RefType::FUNCREF {
                         remap_funcref(td.init)
                     } else {
                         td.init
@@ -2310,7 +2322,7 @@ impl Store {
 
                 for seg in s.active_elems {
                     let t_addr = table_ids[seg.table_idx as usize] as usize;
-                    let is_func = self.tables[t_addr].elem_type == RefType::FuncRef;
+                    let is_func = self.tables[t_addr].elem_type == RefType::FUNCREF;
                     let values: Vec<RawVal> = if is_func && !is_identity_funcs {
                         seg.values.iter().map(|&v| remap_funcref(v)).collect()
                     } else {
@@ -4648,34 +4660,34 @@ mod tests {
         // - func 7 (export "use_eref"): (externref) -> externref
         // - func 8..11: call imports 0..3
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 0
-        m.types.push(FuncType {
+        })); // 0
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
-            results: vec![ValType::FuncRef],
-        }); // 1
-        m.types.push(FuncType {
+            results: vec![ValType::FUNCREF],
+        })); // 1
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
-            results: vec![ValType::ExternRef],
-        }); // 2
-        m.types.push(FuncType {
+            results: vec![ValType::EXTERNREF],
+        })); // 2
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32],
             results: vec![ValType::I32],
-        }); // 3
-        m.types.push(FuncType {
+        })); // 3
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 4
-        m.types.push(FuncType {
-            params: vec![ValType::FuncRef],
+        })); // 4
+        m.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::FUNCREF],
             results: vec![],
-        }); // 5
-        m.types.push(FuncType {
-            params: vec![ValType::ExternRef],
-            results: vec![ValType::ExternRef],
-        }); // 6
+        })); // 5
+        m.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::EXTERNREF],
+            results: vec![ValType::EXTERNREF],
+        })); // 6
 
         for (name, ty) in [
             ("bad_ret", 0),
@@ -4691,7 +4703,7 @@ mod tests {
         }
         m.tables.push(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 1,
@@ -4810,7 +4822,7 @@ mod tests {
             "host",
             "bad_ref",
             vec![],
-            vec![ValType::FuncRef],
+            vec![ValType::FUNCREF],
             |_, _, rets| {
                 rets[0] = Val::FuncRef(Some(9999));
                 Ok(())
@@ -4820,7 +4832,7 @@ mod tests {
             "host",
             "bad_ext",
             vec![],
-            vec![ValType::ExternRef],
+            vec![ValType::EXTERNREF],
             |_, _, rets| {
                 rets[0] = Val::ExternRef(Some(u64::MAX));
                 Ok(())
@@ -4910,10 +4922,10 @@ mod tests {
 
         // 1. Aggregate memory page cap across multiple memories.
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -4973,7 +4985,7 @@ mod tests {
         let mut huge_tab = Module::default();
         huge_tab.tables.push(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: u64::from(u32::MAX),
@@ -4990,25 +5002,25 @@ mod tests {
 
         // 3. Aggregate table limit, table.grow(0) above 65536, and overlapping table.copy.
         let mut tm = Module::default();
-        tm.types.push(FuncType {
+        tm.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 0: grow0(delta) -> old
-        tm.types.push(FuncType {
+        })); // 0: grow0(delta) -> old
+        tm.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32, ValType::I32],
             results: vec![],
-        }); // 1: copy0(dst, src, len)
-        tm.types.push(FuncType {
-            params: vec![ValType::I32, ValType::ExternRef],
+        })); // 1: copy0(dst, src, len)
+        tm.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::I32, ValType::EXTERNREF],
             results: vec![],
-        }); // 2: set0(idx, val)
-        tm.types.push(FuncType {
+        })); // 2: set0(idx, val)
+        tm.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
-            results: vec![ValType::ExternRef],
-        }); // 3: get0(idx) -> val
+            results: vec![ValType::EXTERNREF],
+        })); // 3: get0(idx) -> val
         tm.tables.push(
             TableType {
-                elem_type: RefType::ExternRef,
+                elem_type: RefType::EXTERNREF,
                 limits: Limits {
                     is_64: false,
                     min: 4,
@@ -5019,7 +5031,7 @@ mod tests {
         );
         tm.tables.push(
             TableType {
-                elem_type: RefType::ExternRef,
+                elem_type: RefType::EXTERNREF,
                 limits: Limits {
                     is_64: false,
                     min: 4,
@@ -5055,7 +5067,7 @@ mod tests {
             FuncBody {
                 locals: vec![],
                 body: vec![
-                    Instr::RefNull(RefType::ExternRef),
+                    Instr::RefNull(crate::binary::HeapType::Extern),
                     Instr::LocalGet(0),
                     Instr::TableGrow(0),
                     Instr::End,
@@ -5141,10 +5153,10 @@ mod tests {
     fn direct_call_recursion_host_headroom_huge_frame_and_moved_thread() {
         // 1. Plain infinite recursion with NO memory traps CallStackExhausted (not MemoryOutOfBounds).
         let mut rec = Module::default();
-        rec.types.push(FuncType {
+        rec.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         rec.functions.push(0);
         rec.exports.push(Export {
             name: "rec".to_owned(),
@@ -5184,10 +5196,10 @@ mod tests {
         // 3. Recursion calling a host import with a 16 KiB Rust stack buffer across varied frame sizes.
         for num_locals in [0usize, 1, 7, 31, 127, 511] {
             let mut m = Module::default();
-            m.types.push(FuncType {
+            m.types.push(crate::binary::SubType::func(FuncType {
                 params: vec![],
                 results: vec![],
-            });
+            }));
             m.imports.push(Import {
                 module: "host".to_owned(),
                 name: "big_frame".to_owned(),
@@ -5227,10 +5239,10 @@ mod tests {
 
         // 4. Single giant frame (50,000 locals = 400 KiB > 64 KiB stack) traps without skipping guard.
         let mut huge = Module::default();
-        huge.types.push(FuncType {
+        huge.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         huge.functions.push(0);
         huge.exports.push(Export {
             name: "huge".to_owned(),
@@ -5262,10 +5274,10 @@ mod tests {
 
         // 1. Exact 1-check boundary: budget=0 traps, budget=1 succeeds with 0 remaining, next call traps.
         let mut simple = Module::default();
-        simple.types.push(FuncType {
+        simple.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         simple.functions.push(0);
         simple.exports.push(Export {
             name: "f".to_owned(),
@@ -5308,10 +5320,10 @@ mod tests {
         // 2. Slice-size invariance: infinite loop incrementing global 0 stops at identical count
         //    under fuel_budget = 25 regardless of fuel_slice.
         let mut loop_mod = Module::default();
-        loop_mod.types.push(FuncType {
+        loop_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         loop_mod.globals.push(GlobalDef {
             ty: GlobalType {
                 val_type: ValType::I32,
@@ -5372,10 +5384,10 @@ mod tests {
 
         // 3. Fuel reconciliation across software trap (unreachable) and hardware trap (SIGSEGV OOB).
         let mut trap_mod = Module::default();
-        trap_mod.types.push(FuncType {
+        trap_mod.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![],
-        });
+        }));
         trap_mod.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -5452,10 +5464,10 @@ mod tests {
 
         // 4. Bulk memory metering & chunked overlapping copy correctness under tiny slice.
         let mut bulk = Module::default();
-        bulk.types.push(FuncType {
+        bulk.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32, ValType::I32],
             results: vec![],
-        });
+        }));
         bulk.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -5555,18 +5567,18 @@ mod tests {
         // Module: func 0 returns 77; table 0 has 5 slots initialized with `(ref.func 0)`;
         // export `call_slot(idx)` runs `call_indirect (type 0) idx`.
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 0: () -> i32
-        m.types.push(FuncType {
+        })); // 0: () -> i32
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 1: (i32) -> i32
+        })); // 1: (i32) -> i32
         m.functions.extend([0, 1]);
         m.tables.push(crate::binary::TableDef {
             ty: TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 5,
@@ -5614,14 +5626,14 @@ mod tests {
         let mut bad = Module::default();
         bad.globals.push(crate::binary::GlobalDef {
             ty: crate::binary::GlobalType {
-                val_type: ValType::FuncRef,
+                val_type: ValType::FUNCREF,
                 mutable: false,
             },
-            init: vec![Instr::RefNull(RefType::FuncRef), Instr::End],
+            init: vec![Instr::RefNull(crate::binary::HeapType::Func), Instr::End],
         });
         bad.tables.push(crate::binary::TableDef {
             ty: TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 1,
@@ -5671,7 +5683,7 @@ mod tests {
         let shared_tab = store
             .new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5695,14 +5707,14 @@ mod tests {
         //           return call_indirect tab0[2](7) -> 107
         //   func 3 (`oob_in_b() -> i32`): i32.load mem0 at 200_000 (SIGSEGV trap!)
         let mut mb = Module::default();
-        mb.types.push(FuncType {
+        mb.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 0: (i32) -> i32
-        mb.types.push(FuncType {
+        })); // 0: (i32) -> i32
+        mb.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 1: () -> i32
+        })); // 1: () -> i32
         mb.imports.extend([
             Import {
                 module: "env".into(),
@@ -5730,7 +5742,7 @@ mod tests {
                 module: "env".into(),
                 name: "tab0".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5742,7 +5754,7 @@ mod tests {
                 module: "env".into(),
                 name: "tab1".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5766,7 +5778,7 @@ mod tests {
         ]);
         mb.functions.extend([0, 1, 1]);
         mb.elements.push(ElemSegment {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             mode: ElemMode::Declarative,
             items: ElemItems::FuncIndices(vec![0]),
         });
@@ -5886,18 +5898,18 @@ mod tests {
         //   func 3 (`mem_size_and_glob() -> (i32, i32)`): (memory.size 0, global.get 0)
         //   func 4 (`call_b_oob() -> i32`): call B.oob_in_b()
         let mut ma = Module::default();
-        ma.types.push(FuncType {
+        ma.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        }); // 0: (i32) -> i32
-        ma.types.push(FuncType {
+        })); // 0: (i32) -> i32
+        ma.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        }); // 1: () -> i32
-        ma.types.push(FuncType {
+        })); // 1: () -> i32
+        ma.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32, ValType::I32],
-        }); // 2: () -> (i32, i32)
+        })); // 2: () -> (i32, i32)
         ma.imports.extend([
             Import {
                 module: "env".into(),
@@ -5914,7 +5926,7 @@ mod tests {
                 module: "env".into(),
                 name: "tab".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 4,
@@ -5943,7 +5955,7 @@ mod tests {
         ]);
         ma.functions.extend([0, 2, 1]);
         ma.elements.push(ElemSegment {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             mode: ElemMode::Active {
                 table_idx: 0,
                 offset: vec![Instr::I32Const(0), Instr::End],
@@ -6048,24 +6060,28 @@ mod tests {
         // Type 1: () -> (i64)
         // Type 2: (i64, i32) -> ()
         // Type 3: () -> (i32)
-        m.types.extend([
-            FuncType {
-                params: vec![ValType::I64],
-                results: vec![ValType::I32],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I64],
-            },
-            FuncType {
-                params: vec![ValType::I64, ValType::I32],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::I64],
+                    results: vec![ValType::I32],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I64],
+                },
+                FuncType {
+                    params: vec![ValType::I64, ValType::I32],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         // mem 0: 64-bit starting at 0 pages, max 4
         // mem 1: 32-bit starting at 1 page, max 2
         m.memories.extend([
@@ -6081,14 +6097,14 @@ mod tests {
         m.tables.extend([
             crate::binary::TableDef {
                 ty: TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new64(2, Some(4)),
                 },
                 init: None,
             },
             crate::binary::TableDef {
                 ty: TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(2, Some(4)),
                 },
                 init: None,
@@ -6103,7 +6119,7 @@ mod tests {
         // 5: call_tab64(idx: i64) -> i32       (table.copy dst=0 src=1; call_indirect tab0 type 3)
         m.functions.extend([0, 1, 2, 3, 3, 0]);
         m.elements.push(ElemSegment {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             mode: ElemMode::Active {
                 table_idx: 1,
                 offset: vec![Instr::I32Const(1), Instr::End],
@@ -6263,7 +6279,7 @@ mod tests {
         );
 
         // Host function 1: inspects an incoming `exnref` and rethrows it via `HostError::throw`.
-        let host_rethrow = store.new_func(vec![ValType::ExnRef], vec![], move |caller, args, _| {
+        let host_rethrow = store.new_func(vec![ValType::EXNREF], vec![], move |caller, args, _| {
             let Val::ExnRef(Some(exn)) = args[0] else {
                 return Err(HostError::new("expected non-null exnref"));
             };
@@ -6278,32 +6294,36 @@ mod tests {
         // Type 3: (exnref) -> (i32, i64)
         // Type 4: () -> ()
         // Type 5: (i32) -> (i32)
-        m.types.extend([
-            FuncType {
-                params: vec![ValType::I32, ValType::I64],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::ExnRef],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32, ValType::I64],
-            },
-            FuncType {
-                params: vec![ValType::ExnRef],
-                results: vec![ValType::I32, ValType::I64],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I32],
-                results: vec![ValType::I32],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::I32, ValType::I64],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::EXNREF],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32, ValType::I64],
+                },
+                FuncType {
+                    params: vec![ValType::EXNREF],
+                    results: vec![ValType::I32, ValType::I64],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I32],
+                    results: vec![ValType::I32],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         m.imports.extend([
             Import {
                 module: "env".into(),
@@ -6439,7 +6459,7 @@ mod tests {
                         block_type: BlockType::Empty,
                         catches: vec![crate::binary::CatchClause::CatchAll { label_idx: 0 }],
                     },
-                    Instr::RefNull(RefType::ExnRef),
+                    Instr::RefNull(crate::binary::HeapType::Exn),
                     Instr::ThrowRef,
                     Instr::End,
                     Instr::End,
@@ -6553,20 +6573,24 @@ mod tests {
         // Type 0: (v128) -> ()
         // Type 1: (v128, v128) -> (v128)
         // Type 2: (v128) -> (v128)
-        m.types.extend([
-            FuncType {
-                params: vec![ValType::V128],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::V128, ValType::V128],
-                results: vec![ValType::V128],
-            },
-            FuncType {
-                params: vec![ValType::V128],
-                results: vec![ValType::V128],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::V128],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::V128, ValType::V128],
+                    results: vec![ValType::V128],
+                },
+                FuncType {
+                    params: vec![ValType::V128],
+                    results: vec![ValType::V128],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         m.imports.extend([
             Import {
                 module: "env".into(),
@@ -6659,14 +6683,14 @@ mod tests {
         // Must fail in Phase 2 BEFORE mutating `funcs`, `memories`, `tables`,
         // `code_ranges`, or `instances`.
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         m.functions.push(0);
         m.tables.push(crate::binary::TableDef {
             ty: TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits::new(64, None),
             },
             init: None,
@@ -6697,16 +6721,20 @@ mod tests {
     #[test]
     fn cross_store_handle_isolation_rejects_foreign_handles_and_exnrefs() {
         let mut mod_export = Module::default();
-        mod_export.types.extend([
-            FuncType {
-                params: vec![ValType::ExnRef],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32],
-            },
-        ]);
+        mod_export.types.extend(
+            [
+                FuncType {
+                    params: vec![ValType::EXNREF],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         mod_export.functions.push(0);
         mod_export.functions.push(1);
         mod_export.exports.extend([
@@ -6760,7 +6788,7 @@ mod tests {
         let tab_a = store_a
             .new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(2, Some(4)),
                 },
                 Val::FuncRef(None),
@@ -6769,7 +6797,7 @@ mod tests {
         let _tab_b = store_b
             .new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(2, Some(4)),
                 },
                 Val::FuncRef(None),
@@ -6778,7 +6806,7 @@ mod tests {
         let glob_a = store_a
             .new_global(
                 GlobalType {
-                    val_type: ValType::ExnRef,
+                    val_type: ValType::EXNREF,
                     mutable: true,
                 },
                 Val::ExnRef(None),
@@ -6787,7 +6815,7 @@ mod tests {
         let glob_b = store_b
             .new_global(
                 GlobalType {
-                    val_type: ValType::ExnRef,
+                    val_type: ValType::EXNREF,
                     mutable: true,
                 },
                 Val::ExnRef(None),
@@ -6835,10 +6863,12 @@ mod tests {
 
         // WASM-to-host call throwing foreign ExnRef also fails with HostError.
         let mut mod_call_host = Module::default();
-        mod_call_host.types.push(FuncType {
-            params: vec![],
-            results: vec![],
-        });
+        mod_call_host
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![],
+                results: vec![],
+            }));
         mod_call_host.imports.push(Import {
             module: "env".into(),
             name: "bad".into(),
@@ -6866,10 +6896,12 @@ mod tests {
 
         // Imports carrying foreign handles fail type/store matching cleanly.
         let mut mod_imp_all = Module::default();
-        mod_imp_all.types.push(FuncType {
-            params: vec![ValType::I32],
-            results: vec![],
-        });
+        mod_imp_all
+            .types
+            .push(crate::binary::SubType::func(FuncType {
+                params: vec![ValType::I32],
+                results: vec![],
+            }));
         mod_imp_all.imports.extend([
             Import {
                 module: "a".into(),
@@ -6882,7 +6914,7 @@ mod tests {
                 module: "a".into(),
                 name: "t".into(),
                 desc: ImportDesc::Table(TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(1, None),
                 }),
             },
@@ -6890,7 +6922,7 @@ mod tests {
                 module: "a".into(),
                 name: "g".into(),
                 desc: ImportDesc::Global(GlobalType {
-                    val_type: ValType::ExnRef,
+                    val_type: ValType::EXNREF,
                     mutable: true,
                 }),
             },
@@ -6935,7 +6967,7 @@ mod tests {
         assert!(matches!(
             store.new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(5, Some(2)),
                 },
                 Val::FuncRef(None),
@@ -6945,7 +6977,7 @@ mod tests {
         assert!(matches!(
             store.new_table(
                 TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits {
                         is_64: false,
                         min: 0,
@@ -6974,16 +7006,20 @@ mod tests {
     #[test]
     fn imported_host_start_and_reexported_call_access_guest_memory_and_share_tag_params() {
         let mut m = Module::default();
-        m.types.extend([
-            FuncType {
-                params: vec![],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I64; 16],
-                results: vec![],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I64; 16],
+                    results: vec![],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         m.imports.push(Import {
             module: "env".into(),
             name: "init_mem".into(),
@@ -7043,24 +7079,28 @@ mod tests {
         // Type 1: (i64 x 64) -> ()   (wide tag payload)
         // Type 2: (i32) -> (i32)     (loop count / recursion depth)
         // Type 3: () -> (exnref)     (catch_ref escape)
-        m.types.extend([
-            FuncType {
-                params: vec![],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I64; 64],
-                results: vec![],
-            },
-            FuncType {
-                params: vec![ValType::I32],
-                results: vec![ValType::I32],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::ExnRef],
-            },
-        ]);
+        m.types.extend(
+            [
+                FuncType {
+                    params: vec![],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I64; 64],
+                    results: vec![],
+                },
+                FuncType {
+                    params: vec![ValType::I32],
+                    results: vec![ValType::I32],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::EXNREF],
+                },
+            ]
+            .into_iter()
+            .map(crate::binary::SubType::func),
+        );
         // Tag 0: 0 params; Tag 1: 64 i64 params.
         m.tags.push(crate::binary::TagType { type_idx: 0 });
         m.tags.push(crate::binary::TagType { type_idx: 1 });
@@ -7136,7 +7176,7 @@ mod tests {
 
         // Func 2: catch_ref_escape() -> exnref
         let escape_body = vec![
-            Instr::Block(BlockType::Val(ValType::ExnRef)),
+            Instr::Block(BlockType::Val(ValType::EXNREF)),
             Instr::TryTable {
                 block_type: BlockType::Empty,
                 catches: vec![crate::binary::CatchClause::CatchAllRef { label_idx: 0 }],

@@ -769,7 +769,7 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
     // Build a guest module that arms BOTH an OP_IPC_RECV (ud=1) and a short OP_TIMEOUT (ud=2),
     // waits for 1 completion, then cancels whichever is still armed!
     let mut m = AstModule::default();
-    m.types.push(FuncType {
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![
             ValType::I32,
             ValType::I32,
@@ -778,11 +778,11 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
             ValType::I32,
         ],
         results: vec![ValType::I32],
-    });
-    m.types.push(FuncType {
+    }));
+    m.types.push(sho::binary::SubType::func(FuncType {
         params: vec![ValType::I32, ValType::I64],
         results: vec![ValType::I32, ValType::I32],
-    });
+    }));
     m.imports.push(Import {
         module: "sho".to_owned(),
         name: "ring_enter".to_owned(),

@@ -179,15 +179,82 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Reference types supported by the Core 3.0 execution subset.
+/// Core 3.0 WebAssembly heap type (abstract hierarchy or module-local concrete
+/// type index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RefType {
-    FuncRef,
-    ExternRef,
-    ExnRef,
+pub enum HeapType {
+    /// Function hierarchy top (`func`, `0x70`).
+    Func,
+    /// External host hierarchy top (`extern`, `0x6f`).
+    Extern,
+    /// Exception hierarchy top (`exn`, `0x69`).
+    Exn,
+    /// Internal GC hierarchy top (`any`, `0x6e`).
+    Any,
+    /// Comparable internal references (`eq`, `0x6d`).
+    Eq,
+    /// Unboxed 31-bit integer reference (`i31`, `0x6c`).
+    I31,
+    /// Abstract struct supertype (`struct`, `0x6b`).
+    Struct,
+    /// Abstract array supertype (`array`, `0x6a`).
+    Array,
+    /// Function bottom type (`nofunc`, `0x73`).
+    NoFunc,
+    /// External bottom type (`noextern`, `0x72`).
+    NoExtern,
+    /// Exception bottom type (`noexn`, `0x74`).
+    NoExn,
+    /// Internal bottom type (`none`, `0x71`).
+    None,
+    /// Module-local concrete defined type index (`typeidx`).
+    Concrete(u32),
 }
 
-/// WebAssembly value types.
+/// Core 3.0 WebAssembly reference type (`(ref ht)` or `(ref null ht)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RefType {
+    pub nullable: bool,
+    pub heap: HeapType,
+}
+
+impl RefType {
+    pub const FUNCREF: Self = Self::nullable(HeapType::Func);
+    pub const EXTERNREF: Self = Self::nullable(HeapType::Extern);
+    pub const EXNREF: Self = Self::nullable(HeapType::Exn);
+    pub const ANYREF: Self = Self::nullable(HeapType::Any);
+    pub const EQREF: Self = Self::nullable(HeapType::Eq);
+    pub const I31REF: Self = Self::nullable(HeapType::I31);
+    pub const STRUCTREF: Self = Self::nullable(HeapType::Struct);
+    pub const ARRAYREF: Self = Self::nullable(HeapType::Array);
+    pub const NULLREF: Self = Self::nullable(HeapType::None);
+    pub const NULLFUNCREF: Self = Self::nullable(HeapType::NoFunc);
+    pub const NULLEXTERNREF: Self = Self::nullable(HeapType::NoExtern);
+    pub const NULLEXNREF: Self = Self::nullable(HeapType::NoExn);
+
+    #[inline]
+    pub const fn new(nullable: bool, heap: HeapType) -> Self {
+        Self { nullable, heap }
+    }
+
+    #[inline]
+    pub const fn nullable(heap: HeapType) -> Self {
+        Self {
+            nullable: true,
+            heap,
+        }
+    }
+
+    #[inline]
+    pub const fn non_null(heap: HeapType) -> Self {
+        Self {
+            nullable: false,
+            heap,
+        }
+    }
+}
+
+/// Core 3.0 WebAssembly value type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ValType {
     I32,
@@ -195,30 +262,99 @@ pub enum ValType {
     F32,
     F64,
     V128,
-    FuncRef,
-    ExternRef,
-    ExnRef,
+    Ref(RefType),
 }
 
 impl ValType {
+    pub const FUNCREF: Self = Self::Ref(RefType::FUNCREF);
+    pub const EXTERNREF: Self = Self::Ref(RefType::EXTERNREF);
+    pub const EXNREF: Self = Self::Ref(RefType::EXNREF);
+    pub const ANYREF: Self = Self::Ref(RefType::ANYREF);
+    pub const EQREF: Self = Self::Ref(RefType::EQREF);
+    pub const I31REF: Self = Self::Ref(RefType::I31REF);
+    pub const STRUCTREF: Self = Self::Ref(RefType::STRUCTREF);
+    pub const ARRAYREF: Self = Self::Ref(RefType::ARRAYREF);
+    pub const NULLREF: Self = Self::Ref(RefType::NULLREF);
+    pub const NULLFUNCREF: Self = Self::Ref(RefType::NULLFUNCREF);
+    pub const NULLEXTERNREF: Self = Self::Ref(RefType::NULLEXTERNREF);
+    pub const NULLEXNREF: Self = Self::Ref(RefType::NULLEXNREF);
+
+    #[inline]
+    pub const fn ref_null(heap: HeapType) -> Self {
+        Self::Ref(RefType::nullable(heap))
+    }
+
+    #[inline]
+    pub const fn ref_non_null(heap: HeapType) -> Self {
+        Self::Ref(RefType::non_null(heap))
+    }
+
     /// Returns the reference type if this value type is a reference.
+    #[inline]
     pub const fn as_ref_type(self) -> Option<RefType> {
         match self {
-            Self::FuncRef => Some(RefType::FuncRef),
-            Self::ExternRef => Some(RefType::ExternRef),
-            Self::ExnRef => Some(RefType::ExnRef),
+            Self::Ref(rt) => Some(rt),
             _ => None,
         }
     }
 
     /// Converts a [`RefType`] into its corresponding [`ValType`].
+    #[inline]
     pub const fn from_ref_type(rt: RefType) -> Self {
-        match rt {
-            RefType::FuncRef => Self::FuncRef,
-            RefType::ExternRef => Self::ExternRef,
-            RefType::ExnRef => Self::ExnRef,
+        Self::Ref(rt)
+    }
+
+    /// Returns `true` if values of this type have a default zero/null value
+    /// (numeric/vector types and nullable reference types).
+    #[inline]
+    pub const fn is_defaultable(self) -> bool {
+        match self {
+            Self::I32 | Self::I64 | Self::F32 | Self::F64 | Self::V128 => true,
+            Self::Ref(rt) => rt.nullable,
         }
     }
+}
+
+/// Core 3.0 packed storage types for GC struct fields and array elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PackedType {
+    /// 8-bit integer storage (`0x78`).
+    I8,
+    /// 16-bit integer storage (`0x77`).
+    I16,
+}
+
+/// Core 3.0 GC field/element storage type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorageType {
+    Val(ValType),
+    Packed(PackedType),
+}
+
+impl StorageType {
+    /// Unpacks packed storage types (`i8`/`i16`) to `i32`, leaving value types unchanged.
+    #[inline]
+    pub const fn unpack(self) -> ValType {
+        match self {
+            Self::Val(vt) => vt,
+            Self::Packed(_) => ValType::I32,
+        }
+    }
+
+    #[inline]
+    pub const fn is_defaultable(self) -> bool {
+        match self {
+            Self::Val(vt) => vt.is_defaultable(),
+            Self::Packed(_) => true,
+        }
+    }
+}
+
+/// Core 3.0 GC struct field or array element type descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FieldType {
+    pub storage: StorageType,
+    pub mutable: bool,
 }
 
 /// Function type signature (`params -> results`).
@@ -226,6 +362,75 @@ impl ValType {
 pub struct FuncType {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
+}
+
+/// GC struct type definition.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StructType {
+    pub fields: Vec<FieldType>,
+}
+
+/// GC array type definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ArrayType {
+    pub element: FieldType,
+}
+
+/// Core 3.0 composite type (`func`, `struct`, or `array`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CompositeType {
+    Func(FuncType),
+    Struct(StructType),
+    Array(ArrayType),
+}
+
+/// Core 3.0 `sub` / `sub final` defined type.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SubType {
+    pub is_final: bool,
+    pub supers: Vec<u32>,
+    pub composite: CompositeType,
+}
+
+impl SubType {
+    /// Convenience constructor for a final standalone function type.
+    pub fn func(ft: FuncType) -> Self {
+        Self {
+            is_final: true,
+            supers: Vec::new(),
+            composite: CompositeType::Func(ft),
+        }
+    }
+
+    #[inline]
+    pub fn as_func(&self) -> Option<&FuncType> {
+        match &self.composite {
+            CompositeType::Func(ft) => Some(ft),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_struct(&self) -> Option<&StructType> {
+        match &self.composite {
+            CompositeType::Struct(st) => Some(st),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_array(&self) -> Option<&ArrayType> {
+        match &self.composite {
+            CompositeType::Array(at) => Some(at),
+            _ => None,
+        }
+    }
+}
+
+/// Core 3.0 iso-recursive type group (`rec`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RecGroup {
+    pub types: Vec<SubType>,
 }
 
 /// Structured block type immediate.
@@ -411,7 +616,10 @@ pub struct FuncBody {
 /// Decoded WebAssembly module.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Module {
-    pub types: Vec<FuncType>,
+    /// Recursive type groups as declared in the Type section.
+    pub rec_groups: Vec<RecGroup>,
+    /// Flat view of all defined types indexed by module-local `typeidx`.
+    pub types: Vec<SubType>,
     pub imports: Vec<Import>,
     /// Type indices of locally defined functions (aligned with `codes`).
     pub functions: Vec<u32>,
@@ -428,6 +636,31 @@ pub struct Module {
     /// Optional function names decoded from a `"name"` custom section
     /// (subsection 1), sorted by function index when present.
     pub func_names: Vec<(u32, String)>,
+}
+
+impl Module {
+    /// Returns the [`FuncType`] at module-local `type_idx`, if it exists and is
+    /// a function composite type.
+    #[inline]
+    pub fn func_type(&self, type_idx: u32) -> Option<&FuncType> {
+        self.types.get(type_idx as usize).and_then(SubType::as_func)
+    }
+
+    /// Populates `rec_groups` with one singleton group per entry in `types` if
+    /// `rec_groups` is empty (helper for programmatically constructed modules).
+    pub fn ensure_rec_groups(&self) -> std::borrow::Cow<'_, [RecGroup]> {
+        if !self.rec_groups.is_empty() || self.types.is_empty() {
+            std::borrow::Cow::Borrowed(&self.rec_groups)
+        } else {
+            std::borrow::Cow::Owned(
+                self.types
+                    .iter()
+                    .cloned()
+                    .map(|t| RecGroup { types: vec![t] })
+                    .collect(),
+            )
+        }
+    }
 }
 
 /// Catch clause inside a Core 3.0 `try_table` instruction.
@@ -473,11 +706,20 @@ pub enum Instr {
         type_idx: u32,
         table_idx: u32,
     },
+    CallRef(u32),
+    ReturnCallRef(u32),
 
     // Reference instructions
-    RefNull(RefType),
+    RefNull(HeapType),
     RefIsNull,
     RefFunc(u32),
+    RefEq,
+    RefAsNonNull,
+    BrOnNull(u32),
+    BrOnNonNull(u32),
+
+    // WasmGC (0xFB prefix)
+    Gc(GcInstr),
 
     // Parametric
     Drop,
@@ -997,6 +1239,78 @@ pub enum SimdInstr {
     I32x4RelaxedDotI8x16I7x16AddS,
 }
 
+/// WebAssembly Core 3.0 GC instructions (`0xFB` prefix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcInstr {
+    StructNew(u32),
+    StructNewDefault(u32),
+    StructGet {
+        type_idx: u32,
+        field_idx: u32,
+    },
+    StructGetS {
+        type_idx: u32,
+        field_idx: u32,
+    },
+    StructGetU {
+        type_idx: u32,
+        field_idx: u32,
+    },
+    StructSet {
+        type_idx: u32,
+        field_idx: u32,
+    },
+    ArrayNew(u32),
+    ArrayNewDefault(u32),
+    ArrayNewFixed {
+        type_idx: u32,
+        len: u32,
+    },
+    ArrayNewData {
+        type_idx: u32,
+        data_idx: u32,
+    },
+    ArrayNewElem {
+        type_idx: u32,
+        elem_idx: u32,
+    },
+    ArrayGet(u32),
+    ArrayGetS(u32),
+    ArrayGetU(u32),
+    ArraySet(u32),
+    ArrayLen,
+    ArrayFill(u32),
+    ArrayCopy {
+        dst_type_idx: u32,
+        src_type_idx: u32,
+    },
+    ArrayInitData {
+        type_idx: u32,
+        data_idx: u32,
+    },
+    ArrayInitElem {
+        type_idx: u32,
+        elem_idx: u32,
+    },
+    RefTest(RefType),
+    RefCast(RefType),
+    BrOnCast {
+        label_idx: u32,
+        from: RefType,
+        to: RefType,
+    },
+    BrOnCastFail {
+        label_idx: u32,
+        from: RefType,
+        to: RefType,
+    },
+    AnyConvertExtern,
+    ExternConvertAny,
+    RefI31,
+    I31GetS,
+    I31GetU,
+}
+
 /// Bounded binary slice reader with checked arithmetic and strict LEB128 decoding.
 pub struct Reader<'a> {
     bytes: &'a [u8],
@@ -1245,27 +1559,125 @@ impl<'a> Reader<'a> {
 
     fn read_val_type(&mut self) -> Result<ValType, DecodeError> {
         let b = self.read_u8()?;
-        decode_val_type(b)
+        match b {
+            0x7f => Ok(ValType::I32),
+            0x7e => Ok(ValType::I64),
+            0x7d => Ok(ValType::F32),
+            0x7c => Ok(ValType::F64),
+            0x7b => Ok(ValType::V128),
+            0x63 => Ok(ValType::Ref(RefType::nullable(self.read_heap_type()?))),
+            0x64 => Ok(ValType::Ref(RefType::non_null(self.read_heap_type()?))),
+            0x69..=0x74 => Ok(ValType::Ref(RefType::nullable(decode_abs_heap_type(b)?))),
+            0x68 | 0x75 => Err(DecodeError::UnsupportedFeature("stack switching")),
+            _ => Err(DecodeError::InvalidValType(b)),
+        }
     }
 
     fn read_ref_type(&mut self) -> Result<RefType, DecodeError> {
         let b = self.read_u8()?;
-        decode_ref_type(b)
+        match b {
+            0x63 => Ok(RefType::nullable(self.read_heap_type()?)),
+            0x64 => Ok(RefType::non_null(self.read_heap_type()?)),
+            0x69..=0x74 => Ok(RefType::nullable(decode_abs_heap_type(b)?)),
+            0x68 | 0x75 => Err(DecodeError::UnsupportedFeature("stack switching")),
+            _ => Err(DecodeError::InvalidRefType(b)),
+        }
     }
 
-    fn read_heap_type(&mut self) -> Result<RefType, DecodeError> {
+    fn read_heap_type(&mut self) -> Result<HeapType, DecodeError> {
         let first = *self.bytes.get(self.pos).ok_or(DecodeError::UnexpectedEof)?;
         if (first & 0x80) == 0 && (first & 0x40) != 0 {
             self.pos += 1;
-            return decode_ref_type(first);
+            return decode_abs_heap_type(first);
         }
         let raw = self.read_s33()?;
         if raw >= 0 {
-            return Err(DecodeError::UnsupportedFeature(
-                "WasmGC / typed reference type",
-            ));
+            let idx = u32::try_from(raw).map_err(|_| DecodeError::InvalidRefType(first))?;
+            return Ok(HeapType::Concrete(idx));
         }
         Err(DecodeError::InvalidRefType(first))
+    }
+
+    fn read_storage_type(&mut self) -> Result<StorageType, DecodeError> {
+        let peek = *self.bytes.get(self.pos).ok_or(DecodeError::UnexpectedEof)?;
+        match peek {
+            0x78 => {
+                self.pos += 1;
+                Ok(StorageType::Packed(PackedType::I8))
+            }
+            0x77 => {
+                self.pos += 1;
+                Ok(StorageType::Packed(PackedType::I16))
+            }
+            _ => Ok(StorageType::Val(self.read_val_type()?)),
+        }
+    }
+
+    fn read_field_type(&mut self) -> Result<FieldType, DecodeError> {
+        let storage = self.read_storage_type()?;
+        let mutable = match self.read_u8()? {
+            0x00 => false,
+            0x01 => true,
+            b => return Err(DecodeError::InvalidMutability(b)),
+        };
+        Ok(FieldType { storage, mutable })
+    }
+
+    fn read_composite_type(&mut self) -> Result<CompositeType, DecodeError> {
+        let max_params = self.config.max_params;
+        let max_results = self.config.max_results;
+        match self.read_u8()? {
+            0x60 => {
+                let params =
+                    self.read_vec_bounded(max_params, "function params", Self::read_val_type)?;
+                let results =
+                    self.read_vec_bounded(max_results, "function results", Self::read_val_type)?;
+                Ok(CompositeType::Func(FuncType { params, results }))
+            }
+            0x5f => {
+                let fields = self.read_vec(Self::read_field_type)?;
+                Ok(CompositeType::Struct(StructType { fields }))
+            }
+            0x5e => {
+                let element = self.read_field_type()?;
+                Ok(CompositeType::Array(ArrayType { element }))
+            }
+            b => Err(DecodeError::InvalidValType(b)),
+        }
+    }
+
+    fn read_sub_type(&mut self) -> Result<SubType, DecodeError> {
+        let peek = *self.bytes.get(self.pos).ok_or(DecodeError::UnexpectedEof)?;
+        match peek {
+            0x50 => {
+                self.pos += 1;
+                let supers = self.read_vec(Self::read_u32)?;
+                let composite = self.read_composite_type()?;
+                Ok(SubType {
+                    is_final: false,
+                    supers,
+                    composite,
+                })
+            }
+            0x4f => {
+                self.pos += 1;
+                let supers = self.read_vec(Self::read_u32)?;
+                let composite = self.read_composite_type()?;
+                Ok(SubType {
+                    is_final: true,
+                    supers,
+                    composite,
+                })
+            }
+            _ => {
+                let composite = self.read_composite_type()?;
+                Ok(SubType {
+                    is_final: true,
+                    supers: Vec::new(),
+                    composite,
+                })
+            }
+        }
     }
 
     fn read_block_type(&mut self) -> Result<BlockType, DecodeError> {
@@ -1275,9 +1687,8 @@ impl<'a> Reader<'a> {
             return Ok(BlockType::Empty);
         }
         if (first & 0x80) == 0 && (first & 0x40) != 0 {
-            // Single-byte negative s33: must be a value type.
-            self.pos += 1;
-            return Ok(BlockType::Val(decode_val_type(first)?));
+            // Single-byte negative s33 or `0x63`/`0x64` concrete ref type: must be a value type.
+            return Ok(BlockType::Val(self.read_val_type()?));
         }
         let raw = self.read_s33()?;
         if raw < 0 {
@@ -1493,9 +1904,8 @@ impl<'a> Reader<'a> {
                     table_idx,
                 }
             }
-            0x14 | 0x15 => {
-                return Err(DecodeError::UnsupportedFeature("typed function references"));
-            }
+            0x14 => Instr::CallRef(self.read_u32()?),
+            0x15 => Instr::ReturnCallRef(self.read_u32()?),
             0x1a => Instr::Drop,
             0x1b => Instr::Select(None),
             0x1c => {
@@ -1685,18 +2095,108 @@ impl<'a> Reader<'a> {
             0xd0 => Instr::RefNull(self.read_heap_type()?),
             0xd1 => Instr::RefIsNull,
             0xd2 => Instr::RefFunc(self.read_u32()?),
-            0xd3..=0xd6 => {
-                return Err(DecodeError::UnsupportedFeature(
-                    "GC / non-null reference instructions",
-                ));
-            }
+            0xd3 => Instr::RefEq,
+            0xd4 => Instr::RefAsNonNull,
+            0xd5 => Instr::BrOnNull(self.read_u32()?),
+            0xd6 => Instr::BrOnNonNull(self.read_u32()?),
 
-            0xfb => return Err(DecodeError::UnsupportedFeature("WasmGC (0xFB prefix)")),
+            0xfb => Instr::Gc(self.read_fb_instr()?),
             0xfc => self.read_fc_instr()?,
             0xfd => Instr::Simd(self.read_fd_instr()?),
             0xfe => return Err(DecodeError::UnsupportedFeature("threads (0xFE prefix)")),
 
             _ => return Err(DecodeError::InvalidOpcode(op)),
+        };
+        Ok(instr)
+    }
+
+    fn read_fb_instr(&mut self) -> Result<GcInstr, DecodeError> {
+        let sub = self.read_u32()?;
+        let instr = match sub {
+            0x00 => GcInstr::StructNew(self.read_u32()?),
+            0x01 => GcInstr::StructNewDefault(self.read_u32()?),
+            0x02 => GcInstr::StructGet {
+                type_idx: self.read_u32()?,
+                field_idx: self.read_u32()?,
+            },
+            0x03 => GcInstr::StructGetS {
+                type_idx: self.read_u32()?,
+                field_idx: self.read_u32()?,
+            },
+            0x04 => GcInstr::StructGetU {
+                type_idx: self.read_u32()?,
+                field_idx: self.read_u32()?,
+            },
+            0x05 => GcInstr::StructSet {
+                type_idx: self.read_u32()?,
+                field_idx: self.read_u32()?,
+            },
+            0x06 => GcInstr::ArrayNew(self.read_u32()?),
+            0x07 => GcInstr::ArrayNewDefault(self.read_u32()?),
+            0x08 => GcInstr::ArrayNewFixed {
+                type_idx: self.read_u32()?,
+                len: self.read_u32()?,
+            },
+            0x09 => GcInstr::ArrayNewData {
+                type_idx: self.read_u32()?,
+                data_idx: self.read_u32()?,
+            },
+            0x0a => GcInstr::ArrayNewElem {
+                type_idx: self.read_u32()?,
+                elem_idx: self.read_u32()?,
+            },
+            0x0b => GcInstr::ArrayGet(self.read_u32()?),
+            0x0c => GcInstr::ArrayGetS(self.read_u32()?),
+            0x0d => GcInstr::ArrayGetU(self.read_u32()?),
+            0x0e => GcInstr::ArraySet(self.read_u32()?),
+            0x0f => GcInstr::ArrayLen,
+            0x10 => GcInstr::ArrayFill(self.read_u32()?),
+            0x11 => GcInstr::ArrayCopy {
+                dst_type_idx: self.read_u32()?,
+                src_type_idx: self.read_u32()?,
+            },
+            0x12 => GcInstr::ArrayInitData {
+                type_idx: self.read_u32()?,
+                data_idx: self.read_u32()?,
+            },
+            0x13 => GcInstr::ArrayInitElem {
+                type_idx: self.read_u32()?,
+                elem_idx: self.read_u32()?,
+            },
+            0x14 => GcInstr::RefTest(RefType::non_null(self.read_heap_type()?)),
+            0x15 => GcInstr::RefTest(RefType::nullable(self.read_heap_type()?)),
+            0x16 => GcInstr::RefCast(RefType::non_null(self.read_heap_type()?)),
+            0x17 => GcInstr::RefCast(RefType::nullable(self.read_heap_type()?)),
+            0x18 | 0x19 => {
+                let flags = self.read_u8()?;
+                if (flags & !0x03) != 0 {
+                    return Err(DecodeError::InvalidReservedByte(flags));
+                }
+                let label_idx = self.read_u32()?;
+                let from_ht = self.read_heap_type()?;
+                let to_ht = self.read_heap_type()?;
+                let from = RefType::new((flags & 0x01) != 0, from_ht);
+                let to = RefType::new((flags & 0x02) != 0, to_ht);
+                if sub == 0x18 {
+                    GcInstr::BrOnCast {
+                        label_idx,
+                        from,
+                        to,
+                    }
+                } else {
+                    GcInstr::BrOnCastFail {
+                        label_idx,
+                        from,
+                        to,
+                    }
+                }
+            }
+            0x1a => GcInstr::AnyConvertExtern,
+            0x1b => GcInstr::ExternConvertAny,
+            0x1c => GcInstr::RefI31,
+            0x1d => GcInstr::I31GetS,
+            0x1e => GcInstr::I31GetU,
+            _ => return Err(DecodeError::InvalidPrefixOpcode(0xfb, sub)),
         };
         Ok(instr)
     }
@@ -2043,35 +2543,43 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes a single value type byte according to WebAssembly Core 3.0.
+/// Decodes a single-byte Core 3.0 abstract heap type.
+pub fn decode_abs_heap_type(b: u8) -> Result<HeapType, DecodeError> {
+    match b {
+        0x70 => Ok(HeapType::Func),
+        0x6f => Ok(HeapType::Extern),
+        0x69 => Ok(HeapType::Exn),
+        0x6e => Ok(HeapType::Any),
+        0x6d => Ok(HeapType::Eq),
+        0x6c => Ok(HeapType::I31),
+        0x6b => Ok(HeapType::Struct),
+        0x6a => Ok(HeapType::Array),
+        0x71 => Ok(HeapType::None),
+        0x72 => Ok(HeapType::NoExtern),
+        0x73 => Ok(HeapType::NoFunc),
+        0x74 => Ok(HeapType::NoExn),
+        0x68 | 0x75 => Err(DecodeError::UnsupportedFeature("stack switching")),
+        _ => Err(DecodeError::InvalidRefType(b)),
+    }
+}
+
+/// Decodes a single-byte value type according to WebAssembly Core 3.0.
 pub fn decode_val_type(b: u8) -> Result<ValType, DecodeError> {
     match b {
         0x7f => Ok(ValType::I32),
         0x7e => Ok(ValType::I64),
         0x7d => Ok(ValType::F32),
         0x7c => Ok(ValType::F64),
-        0x70 => Ok(ValType::FuncRef),
-        0x6f => Ok(ValType::ExternRef),
-        0x69 => Ok(ValType::ExnRef),
         0x7b => Ok(ValType::V128),
-        0x63 | 0x64 | 0x68 | 0x6a..=0x6e | 0x71..=0x73 => Err(DecodeError::UnsupportedFeature(
-            "WasmGC / typed reference type",
-        )),
+        0x69..=0x74 => Ok(ValType::Ref(RefType::nullable(decode_abs_heap_type(b)?))),
+        0x68 | 0x75 => Err(DecodeError::UnsupportedFeature("stack switching")),
         _ => Err(DecodeError::InvalidValType(b)),
     }
 }
 
-/// Decodes a reference type byte.
+/// Decodes a single-byte abstract reference type shorthand.
 pub fn decode_ref_type(b: u8) -> Result<RefType, DecodeError> {
-    match b {
-        0x70 => Ok(RefType::FuncRef),
-        0x6f => Ok(RefType::ExternRef),
-        0x69 => Ok(RefType::ExnRef),
-        0x63 | 0x64 | 0x68 | 0x6a..=0x6e | 0x71..=0x73 => Err(DecodeError::UnsupportedFeature(
-            "WasmGC / typed reference type",
-        )),
-        _ => Err(DecodeError::InvalidRefType(b)),
-    }
+    Ok(RefType::nullable(decode_abs_heap_type(b)?))
 }
 
 /// Canonical WebAssembly Core 3.0 ordering rank for standard sections.
@@ -2202,7 +2710,11 @@ pub fn decode_module_with_config(
 
         let mut sr = Reader::with_config(payload, config);
         match id {
-            1 => module.types = decode_type_section(&mut sr)?,
+            1 => {
+                let (rec_groups, types) = decode_type_section(&mut sr)?;
+                module.rec_groups = rec_groups;
+                module.types = types;
+            }
             2 => module.imports = decode_import_section(&mut sr)?,
             3 => module.functions = sr.read_vec(Reader::read_u32)?,
             4 => {
@@ -2271,25 +2783,34 @@ pub fn decode_module_with_config(
     Ok(module)
 }
 
-fn decode_type_section(r: &mut Reader<'_>) -> Result<Vec<FuncType>, DecodeError> {
-    let max_params = r.config.max_params;
-    let max_results = r.config.max_results;
-    r.read_vec(|r| {
-        let form = r.read_u8()?;
-        match form {
-            0x60 => {
-                let params =
-                    r.read_vec_bounded(max_params, "function params", Reader::read_val_type)?;
-                let results =
-                    r.read_vec_bounded(max_results, "function results", Reader::read_val_type)?;
-                Ok(FuncType { params, results })
+fn decode_type_section(r: &mut Reader<'_>) -> Result<(Vec<RecGroup>, Vec<SubType>), DecodeError> {
+    let group_count = r.read_vec_len()?;
+    let mut rec_groups = Vec::with_capacity(group_count.min(r.remaining()));
+    let mut flat_types = Vec::new();
+    let max_types = r.config.max_vec_len;
+
+    for _ in 0..group_count {
+        let peek = *r.bytes.get(r.pos).ok_or(DecodeError::UnexpectedEof)?;
+        let group = if peek == 0x4e {
+            r.pos += 1;
+            let types = r.read_vec(Reader::read_sub_type)?;
+            RecGroup { types }
+        } else {
+            RecGroup {
+                types: vec![r.read_sub_type()?],
             }
-            0x4e | 0x4f | 0x50 | 0x5e | 0x5f => Err(DecodeError::UnsupportedFeature(
-                "WasmGC composite/recursive types",
-            )),
-            _ => Err(DecodeError::InvalidValType(form)),
+        };
+        if flat_types
+            .len()
+            .checked_add(group.types.len())
+            .is_none_or(|n| n > max_types)
+        {
+            return Err(DecodeError::LimitExceeded("types"));
         }
-    })
+        flat_types.extend(group.types.iter().cloned());
+        rec_groups.push(group);
+    }
+    Ok((rec_groups, flat_types))
 }
 
 fn decode_import_section(r: &mut Reader<'_>) -> Result<Vec<Import>, DecodeError> {
@@ -2340,7 +2861,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 let offset = r.read_expr()?;
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     mode: ElemMode::Active {
                         table_idx: 0,
                         offset,
@@ -2355,7 +2876,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 }
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     mode: ElemMode::Passive,
                     items: ElemItems::FuncIndices(funcs),
                 })
@@ -2369,7 +2890,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 }
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     mode: ElemMode::Active { table_idx, offset },
                     items: ElemItems::FuncIndices(funcs),
                 })
@@ -2381,7 +2902,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 }
                 let funcs = r.read_vec(Reader::read_u32)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     mode: ElemMode::Declarative,
                     items: ElemItems::FuncIndices(funcs),
                 })
@@ -2390,7 +2911,7 @@ fn decode_element_section(r: &mut Reader<'_>) -> Result<Vec<ElemSegment>, Decode
                 let offset = r.read_expr()?;
                 let exprs = r.read_vec(Reader::read_expr)?;
                 Ok(ElemSegment {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     mode: ElemMode::Active {
                         table_idx: 0,
                         offset,
@@ -2587,8 +3108,10 @@ mod tests {
         ];
         let m = decode_module(wasm).expect("valid add module");
         assert_eq!(m.types.len(), 1);
-        assert_eq!(m.types[0].params, vec![ValType::I32, ValType::I32]);
-        assert_eq!(m.types[0].results, vec![ValType::I32]);
+        assert_eq!(m.rec_groups.len(), 1);
+        let ft = m.func_type(0).expect("type 0 is func");
+        assert_eq!(ft.params, vec![ValType::I32, ValType::I32]);
+        assert_eq!(ft.results, vec![ValType::I32]);
         assert_eq!(m.exports[0].name, "add");
         assert_eq!(
             m.codes[0].body,
@@ -2751,7 +3274,7 @@ mod tests {
         assert!(
             m.codes[0]
                 .body
-                .contains(&Instr::Select(Some(ValType::FuncRef)))
+                .contains(&Instr::Select(Some(ValType::FUNCREF)))
         );
     }
 
@@ -2785,10 +3308,15 @@ mod tests {
             })
         );
 
-        // Deferred instruction prefixes fail explicitly.
+        // WasmGC (0xFB) and call_ref (0x14) decode cleanly in Core 3.0;
+        // threads (0xFE) still fails explicitly as unsupported.
+        assert_eq!(
+            Reader::new(&[0xfb, 0x00, 0x00]).read_instr(),
+            Ok(Instr::Gc(GcInstr::StructNew(0)))
+        );
         assert!(matches!(
-            Reader::new(&[0xfb, 0x00]).read_instr(),
-            Err(DecodeError::UnsupportedFeature(_))
+            Reader::new(&[0xfb, 0x99, 0x01]).read_instr(),
+            Err(DecodeError::InvalidPrefixOpcode(0xfb, _))
         ));
         assert!(matches!(
             Reader::new(&[0xfe, 0x00]).read_instr(),
@@ -2796,10 +3324,14 @@ mod tests {
         ));
         assert_eq!(Reader::new(&[0x08, 0x00]).read_instr(), Ok(Instr::Throw(0)));
         assert_eq!(Reader::new(&[0x0a]).read_instr(), Ok(Instr::ThrowRef));
-        assert!(matches!(
+        assert_eq!(
             Reader::new(&[0x14, 0x00]).read_instr(),
-            Err(DecodeError::UnsupportedFeature(_))
-        ));
+            Ok(Instr::CallRef(0))
+        );
+        assert_eq!(
+            Reader::new(&[0x15, 0x02]).read_instr(),
+            Ok(Instr::ReturnCallRef(2))
+        );
         assert!(matches!(
             Reader::new(&[0xfc, 0x99, 0x01]).read_instr(),
             Err(DecodeError::InvalidPrefixOpcode(0xfc, _))
@@ -2861,7 +3393,7 @@ mod tests {
             m.tables[0],
             TableDef {
                 ty: TableType {
-                    elem_type: RefType::FuncRef,
+                    elem_type: RefType::FUNCREF,
                     limits: Limits::new(4, None),
                 },
                 init: Some(vec![Instr::RefFunc(0), Instr::End]),
@@ -2917,34 +3449,47 @@ mod tests {
             );
         }
 
-        // Core 3.0 bottom heap types (`noexn`=0x68, `noextern`=0x71, `nofunc`=0x72, `none`=0x73)
-        // and concrete typed `ref.null $typeidx` -> UnsupportedFeature("WasmGC / typed reference type").
-        for b in [0x68u8, 0x71u8, 0x72u8, 0x73u8] {
+        // Core 3.0 abstract heap types (`exn`=0x69 .. `noexn`=0x74) decode cleanly.
+        assert_eq!(decode_val_type(0x69), Ok(ValType::EXNREF));
+        assert_eq!(decode_val_type(0x6a), Ok(ValType::ARRAYREF));
+        assert_eq!(decode_val_type(0x6b), Ok(ValType::STRUCTREF));
+        assert_eq!(decode_val_type(0x6c), Ok(ValType::I31REF));
+        assert_eq!(decode_val_type(0x6d), Ok(ValType::EQREF));
+        assert_eq!(decode_val_type(0x6e), Ok(ValType::ANYREF));
+        assert_eq!(decode_val_type(0x6f), Ok(ValType::EXTERNREF));
+        assert_eq!(decode_val_type(0x70), Ok(ValType::FUNCREF));
+        assert_eq!(decode_val_type(0x71), Ok(ValType::NULLREF));
+        assert_eq!(decode_val_type(0x72), Ok(ValType::NULLEXTERNREF));
+        assert_eq!(decode_val_type(0x73), Ok(ValType::NULLFUNCREF));
+        assert_eq!(decode_val_type(0x74), Ok(ValType::NULLEXNREF));
+
+        // Stack-switching heap types (`cont`=0x68, `nocont`=0x75) remain unsupported.
+        for b in [0x68u8, 0x75u8] {
             assert_eq!(
                 decode_val_type(b),
-                Err(DecodeError::UnsupportedFeature(
-                    "WasmGC / typed reference type"
-                ))
+                Err(DecodeError::UnsupportedFeature("stack switching"))
             );
             assert_eq!(
                 decode_ref_type(b),
-                Err(DecodeError::UnsupportedFeature(
-                    "WasmGC / typed reference type"
-                ))
+                Err(DecodeError::UnsupportedFeature("stack switching"))
             );
         }
-        // `ref.null 0` (concrete typeidx 0) inside a function body.
+
+        // `ref.null 0` (concrete typeidx 0) decodes to `Instr::RefNull(HeapType::Concrete(0))`.
         let ref_null_concrete: &[u8] = &[
             0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
             0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
             0x03, 0x02, 0x01, 0x00, // func 0
             0x0a, 0x07, 0x01, 0x05, 0x00, 0xd0, 0x00, 0x1a, 0x0b, // ref.null 0; drop; end
         ];
+        let m = decode_module(ref_null_concrete).expect("concrete ref.null decodes");
         assert_eq!(
-            decode_module(ref_null_concrete),
-            Err(DecodeError::UnsupportedFeature(
-                "WasmGC / typed reference type"
-            ))
+            m.codes[0].body,
+            vec![
+                Instr::RefNull(HeapType::Concrete(0)),
+                Instr::Drop,
+                Instr::End,
+            ]
         );
 
         // Tag count limit enforced in tag section and cumulatively with imported tags.
@@ -2997,5 +3542,126 @@ mod tests {
         // Valid non-UTF-8 custom section name still fails per spec.
         bad[11] = 0xff;
         assert!(decode_module(&bad).is_err());
+    }
+
+    #[test]
+    fn decode_core3_rec_groups_subtypes_and_gc_opcodes() {
+        // Type section containing:
+        // - rec group of 2 mutually recursive types:
+        //   type 0: sub (struct (field (mut i8)) (field (ref null 1)))
+        //   type 1: sub final 0 (struct (field (mut i8)) (field (ref null 1)) (field i16))
+        // - singleton type 2: (array (mut (ref 0)))
+        // - singleton type 3: (func (param (ref null any)) (result (ref i31)))
+        let type_payload: &[u8] = &[
+            0x03, // 3 entries in type section
+            // Entry 0: rec group (0x4e) of 2 subtypes
+            0x4e, 0x02, // type 0: non-final sub (0x50), 0 supers, struct (0x5f), 2 fields
+            0x50, 0x00, 0x5f, 0x02, 0x78, 0x01, // (mut i8)
+            0x63, 0x01, 0x00, // (const (ref null 1))
+            // type 1: final sub (0x4f), 1 super [0], struct (0x5f), 3 fields
+            0x4f, 0x01, 0x00, 0x5f, 0x03, 0x78, 0x01, // (mut i8)
+            0x63, 0x01, 0x00, // (const (ref null 1))
+            0x77, 0x00, // (const i16)
+            // Entry 1: type 2 = final array (0x5e) of (mut (ref 0))
+            0x5e, 0x64, 0x00, 0x01,
+            // Entry 2: type 3 = final func (0x60) (param (ref null any)) (result (ref i31))
+            0x60, 0x01, 0x63, 0x6e, 0x01, 0x64, 0x6c,
+        ];
+        let mut wasm = Vec::new();
+        wasm.extend_from_slice(&WASM_MAGIC);
+        wasm.extend_from_slice(&WASM_VERSION);
+        wasm.push(0x01);
+        wasm.push(type_payload.len() as u8);
+        wasm.extend_from_slice(type_payload);
+
+        let m = decode_module(&wasm).expect("valid Core 3.0 type section");
+        assert_eq!(m.rec_groups.len(), 3);
+        assert_eq!(m.rec_groups[0].types.len(), 2);
+        assert_eq!(m.types.len(), 4);
+        assert!(!m.types[0].is_final);
+        assert!(m.types[0].supers.is_empty());
+        assert!(m.types[1].is_final);
+        assert_eq!(m.types[1].supers, vec![0]);
+        assert_eq!(
+            m.types[2].composite,
+            CompositeType::Array(ArrayType {
+                element: FieldType {
+                    storage: StorageType::Val(ValType::Ref(RefType::new(
+                        false,
+                        HeapType::Concrete(0)
+                    ))),
+                    mutable: true,
+                }
+            })
+        );
+        let ft = m.func_type(3).expect("type 3 is func");
+        assert_eq!(ft.params, vec![ValType::ANYREF]);
+        assert_eq!(
+            ft.results,
+            vec![ValType::Ref(RefType::new(false, HeapType::I31))]
+        );
+
+        // Verify GC 0xFB instructions and typed-funcref / ref.eq instructions.
+        assert_eq!(Reader::new(&[0xd3]).read_instr(), Ok(Instr::RefEq));
+        assert_eq!(Reader::new(&[0xd4]).read_instr(), Ok(Instr::RefAsNonNull));
+        assert_eq!(
+            Reader::new(&[0xd5, 0x03]).read_instr(),
+            Ok(Instr::BrOnNull(3))
+        );
+        assert_eq!(
+            Reader::new(&[0xd6, 0x04]).read_instr(),
+            Ok(Instr::BrOnNonNull(4))
+        );
+        assert_eq!(
+            Reader::new(&[0xfb, 0x02, 0x00, 0x01]).read_instr(),
+            Ok(Instr::Gc(GcInstr::StructGet {
+                type_idx: 0,
+                field_idx: 1,
+            }))
+        );
+        assert_eq!(
+            Reader::new(&[0xfb, 0x08, 0x02, 0x05]).read_instr(),
+            Ok(Instr::Gc(GcInstr::ArrayNewFixed {
+                type_idx: 2,
+                len: 5,
+            }))
+        );
+        assert_eq!(
+            Reader::new(&[0xfb, 0x15, 0x6b]).read_instr(),
+            Ok(Instr::Gc(GcInstr::RefTest(RefType::STRUCTREF)))
+        );
+        assert_eq!(
+            Reader::new(&[0xfb, 0x16, 0x00]).read_instr(),
+            Ok(Instr::Gc(GcInstr::RefCast(RefType::new(
+                false,
+                HeapType::Concrete(0)
+            ))))
+        );
+        // br_on_cast: flags=0x01 (from_nullable=true, to_nullable=false), label=2, from=any, to=0
+        assert_eq!(
+            Reader::new(&[0xfb, 0x18, 0x01, 0x02, 0x6e, 0x00]).read_instr(),
+            Ok(Instr::Gc(GcInstr::BrOnCast {
+                label_idx: 2,
+                from: RefType::ANYREF,
+                to: RefType::new(false, HeapType::Concrete(0)),
+            }))
+        );
+        // br_on_cast with reserved flags bit 2 set must fail explicitly.
+        assert!(matches!(
+            Reader::new(&[0xfb, 0x18, 0x04, 0x00, 0x6e, 0x6c]).read_instr(),
+            Err(DecodeError::InvalidReservedByte(0x04))
+        ));
+        assert_eq!(
+            Reader::new(&[0xfb, 0x1c]).read_instr(),
+            Ok(Instr::Gc(GcInstr::RefI31))
+        );
+        assert_eq!(
+            Reader::new(&[0xfb, 0x1d]).read_instr(),
+            Ok(Instr::Gc(GcInstr::I31GetS))
+        );
+        assert_eq!(
+            Reader::new(&[0xfb, 0x1e]).read_instr(),
+            Ok(Instr::Gc(GcInstr::I31GetU))
+        );
     }
 }

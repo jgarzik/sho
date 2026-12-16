@@ -482,8 +482,7 @@ impl CompiledModule {
             CompiledBacking::Dynamic(d) => d
                 .validated
                 .module()
-                .types
-                .get(type_idx as usize)
+                .func_type(type_idx)
                 .map(|ft| (ft.params.as_slice(), ft.results.as_slice())),
             CompiledBacking::Static(s) => s
                 .types
@@ -739,11 +738,11 @@ pub(crate) fn compile_to_pic(
     validated: &ValidatedModule,
     config: CompileConfig,
 ) -> Result<PicCompilation, CompileError> {
-    let mut canon_map: HashMap<&FuncType, u32> = HashMap::new();
+    let mut canon_map: HashMap<&crate::binary::SubType, u32> = HashMap::new();
     let mut type_canon_ids = Vec::with_capacity(validated.module().types.len());
-    for ft in &validated.module().types {
+    for st in &validated.module().types {
         let next_id = canon_map.len() as u32;
-        let id = *canon_map.entry(ft).or_insert(next_id);
+        let id = *canon_map.entry(st).or_insert(next_id);
         type_canon_ids.push(id);
     }
     let func_canon_types: Vec<u32> = validated
@@ -1830,7 +1829,11 @@ impl<'a> FuncCompiler<'a> {
             BlockType::Empty => (0, 0),
             BlockType::Val(_) => (0, 1),
             BlockType::TypeIdx(idx) => {
-                let ft = &self.validated.module().types[idx as usize];
+                let ft = self
+                    .validated
+                    .module()
+                    .func_type(idx)
+                    .expect("validated block type is func");
                 (ft.params.len(), ft.results.len())
             }
         }
@@ -2520,6 +2523,15 @@ impl<'a> FuncCompiler<'a> {
                     .load64(dst, VMCTX, offset_of!(VmCtx, func_addrs) as i32);
                 self.asm.load32(dst, dst, (idx as i32) * 4);
                 self.push_reg(dst);
+            }
+            Instr::CallRef(_)
+            | Instr::ReturnCallRef(_)
+            | Instr::RefEq
+            | Instr::RefAsNonNull
+            | Instr::BrOnNull(_)
+            | Instr::BrOnNonNull(_)
+            | Instr::Gc(_) => {
+                unreachable!("WasmGC / typed-funcref instructions rejected by Phase 1 validator")
             }
 
             // Parametric
@@ -3711,7 +3723,11 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
-        let callee = &self.validated.module().types[type_idx as usize];
+        let callee = self
+            .validated
+            .module()
+            .func_type(type_idx)
+            .expect("validated call_indirect type is func");
         let param_tys = callee.params.as_slice();
         let result_tys = callee.results.as_slice();
         let num_params = param_tys.len();
@@ -3987,7 +4003,11 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_return_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
-        let param_tys = self.validated.module().types[type_idx as usize]
+        let param_tys = self
+            .validated
+            .module()
+            .func_type(type_idx)
+            .expect("validated return_call_indirect type is func")
             .params
             .as_slice();
         let num_params = param_tys.len();
@@ -6128,10 +6148,10 @@ mod tests {
     #[test]
     fn jit_guard_page_memory_and_oob_sigsegv_trap() {
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -6193,7 +6213,8 @@ mod tests {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
         };
-        m.types.extend([bin32, un32]);
+        m.types
+            .extend([bin32, un32].into_iter().map(crate::binary::SubType::func));
         m.functions.extend([0, 0, 1, 1, 1]);
         for (i, name) in ["div_s", "rem_s", "clz", "ctz", "popcnt"]
             .into_iter()
@@ -6284,7 +6305,11 @@ mod tests {
             params: vec![ValType::F64],
             results: vec![ValType::F64],
         };
-        m.types.extend([bin64, cmp64, un64]);
+        m.types.extend(
+            [bin64, cmp64, un64]
+                .into_iter()
+                .map(crate::binary::SubType::func),
+        );
         m.functions.extend([0, 0, 1, 1, 2]);
         for (i, name) in ["min", "max", "lt", "ne", "nearest"]
             .into_iter()
@@ -6371,18 +6396,18 @@ mod tests {
     fn jit_br_table_multi_value_tail_call_and_indirect_call() {
         let mut m = Module::default();
         // type 0: (i32, i32) -> i32 (tail-recursive sum_to(n, acc))
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         // type 1: (i32) -> (i32, i32) (multi-value return via br_table)
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32, ValType::I32],
-        });
+        }));
         m.tables.push(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 2,
@@ -6392,7 +6417,7 @@ mod tests {
             .into(),
         );
         m.elements.push(ElemSegment {
-            elem_type: RefType::FuncRef,
+            elem_type: RefType::FUNCREF,
             mode: ElemMode::Active {
                 table_idx: 0,
                 offset: vec![Instr::I32Const(0), Instr::End],
@@ -6505,10 +6530,10 @@ mod tests {
     #[test]
     fn jit_host_import_default_deny_and_fuel_exhaustion() {
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         m.imports.push(Import {
             module: "env".to_owned(),
             name: "double".to_owned(),
@@ -6589,10 +6614,10 @@ mod tests {
     #[test]
     fn jit_multi_memory_bulk_memory_and_passive_data_drop() {
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         m.memories.push(MemType {
             limits: Limits {
                 is_64: false,
@@ -6658,17 +6683,17 @@ mod tests {
     #[test]
     fn jit_reference_types_tables_and_trunc_sat_conversions() {
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::F64],
             results: vec![ValType::I32],
-        });
-        m.types.push(FuncType {
+        }));
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
+        }));
         m.tables.push(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 1,
@@ -6742,10 +6767,10 @@ mod tests {
         // Function with 500 numeric + 500 funcref locals must zero-init accurately
         // and emit compact loop code rather than 7+ KB of linear stores.
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         m.functions.push(0);
         m.exports.push(Export {
             name: "check_locals".to_owned(),
@@ -6753,7 +6778,7 @@ mod tests {
             index: 0,
         });
         let mut locals = vec![ValType::I32; 500];
-        locals.extend(std::iter::repeat_n(ValType::FuncRef, 500));
+        locals.extend(std::iter::repeat_n(ValType::FUNCREF, 500));
         m.codes.push(FuncBody {
             locals,
             body: vec![
@@ -6801,10 +6826,10 @@ mod tests {
     #[test]
     fn emitted_machine_code_is_pic_and_deterministic() {
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         m.imports.push(Import {
             module: "env".to_owned(),
             name: "cb".to_owned(),
@@ -6958,25 +6983,25 @@ mod tests {
 
         let mut m = Module::default();
         // Type 0: (i32, i32) -> i32
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32, ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         // Type 1: (i32) -> i32
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         // Type 2: () -> () (tag type)
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         // Type 3: (f64, f64) -> i32
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::F64, ValType::F64],
             results: vec![ValType::I32],
-        });
+        }));
         m.tags.push(TagType { type_idx: 2 });
         m.memories.push(MemType {
             limits: Limits {
@@ -7307,15 +7332,15 @@ mod tests {
         let mut m = Module::default();
         let ten_i32 = vec![ValType::I32; 10];
         // Type 0: () -> (i32 x 10)
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![],
             results: ten_i32.clone(),
-        });
+        }));
         // Type 1: (i32) -> i32
-        m.types.push(FuncType {
+        m.types.push(crate::binary::SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32],
-        });
+        }));
         m.functions.push(1);
         let mut body = vec![
             Instr::Block(BlockType::TypeIdx(0)),

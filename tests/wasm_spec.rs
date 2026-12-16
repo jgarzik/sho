@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use sho::validate::ValidateError;
 use sho::{
     CompileConfig, CompileError, DecodeConfig, DecodeError, Engine, GlobalType, Imports,
     InstanceConfig, InstanceId, Limits, LinkError, MemType, Module, RefType, Store, TableType,
@@ -56,6 +57,7 @@ fn is_deferred_core3_feature(err: &CompileError) -> bool {
     matches!(
         err,
         CompileError::Decode(DecodeError::UnsupportedFeature(_))
+            | CompileError::Validate(ValidateError::UnsupportedFeature(_))
     )
 }
 
@@ -120,7 +122,7 @@ fn make_spectest_imports(store: &mut Store) -> Imports {
     let tab = store
         .new_table(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits::new(10, Some(20)),
             },
             Val::FuncRef(None),
@@ -131,7 +133,7 @@ fn make_spectest_imports(store: &mut Store) -> Imports {
     let tab64 = store
         .new_table(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits::new64(10, Some(20)),
             },
             Val::FuncRef(None),

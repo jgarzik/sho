@@ -457,14 +457,14 @@ pub fn emit_builtin_from_bytes_with_config(
     let max_params = module
         .types
         .iter()
-        .map(|t| t.params.len())
+        .filter_map(|t| t.as_func().map(|ft| ft.params.len()))
         .max()
         .unwrap_or(0)
         .max(6);
     let max_results = module
         .types
         .iter()
-        .map(|t| t.results.len())
+        .filter_map(|t| t.as_func().map(|ft| ft.results.len()))
         .max()
         .unwrap_or(0)
         .max(4);
@@ -566,16 +566,24 @@ pub fn emit_builtin_from_bytes_with_config(
 
     // 3. Emit `const`/`static` tables.
     writeln!(src, "static TYPES: &[::sho::aot::StaticFuncType] = &[").unwrap();
-    for ft in &module.types {
-        write!(src, "    ::sho::aot::StaticFuncType {{ params: &[").unwrap();
-        for p in &ft.params {
-            write!(src, "{}, ", fmt_val_type(*p)).unwrap();
+    for st in &module.types {
+        if let Some(ft) = st.as_func() {
+            write!(src, "    ::sho::aot::StaticFuncType {{ params: &[").unwrap();
+            for p in &ft.params {
+                write!(src, "{}, ", fmt_val_type(*p)).unwrap();
+            }
+            write!(src, "], results: &[").unwrap();
+            for r in &ft.results {
+                write!(src, "{}, ", fmt_val_type(*r)).unwrap();
+            }
+            writeln!(src, "] }},").unwrap();
+        } else {
+            writeln!(
+                src,
+                "    ::sho::aot::StaticFuncType {{ params: &[], results: &[] }},"
+            )
+            .unwrap();
         }
-        write!(src, "], results: &[").unwrap();
-        for r in &ft.results {
-            write!(src, "{}, ", fmt_val_type(*r)).unwrap();
-        }
-        writeln!(src, "] }},").unwrap();
     }
     writeln!(src, "];").unwrap();
 
@@ -873,24 +881,41 @@ fn escape_asm_string(s: &str) -> String {
     out
 }
 
-fn fmt_val_type(ty: ValType) -> &'static str {
-    match ty {
-        ValType::I32 => "::sho::binary::ValType::I32",
-        ValType::I64 => "::sho::binary::ValType::I64",
-        ValType::F32 => "::sho::binary::ValType::F32",
-        ValType::F64 => "::sho::binary::ValType::F64",
-        ValType::V128 => "::sho::binary::ValType::V128",
-        ValType::FuncRef => "::sho::binary::ValType::FuncRef",
-        ValType::ExternRef => "::sho::binary::ValType::ExternRef",
-        ValType::ExnRef => "::sho::binary::ValType::ExnRef",
+fn fmt_heap_type(ht: crate::binary::HeapType) -> String {
+    use crate::binary::HeapType;
+    match ht {
+        HeapType::Func => "::sho::binary::HeapType::Func".to_owned(),
+        HeapType::Extern => "::sho::binary::HeapType::Extern".to_owned(),
+        HeapType::Exn => "::sho::binary::HeapType::Exn".to_owned(),
+        HeapType::Any => "::sho::binary::HeapType::Any".to_owned(),
+        HeapType::Eq => "::sho::binary::HeapType::Eq".to_owned(),
+        HeapType::I31 => "::sho::binary::HeapType::I31".to_owned(),
+        HeapType::Struct => "::sho::binary::HeapType::Struct".to_owned(),
+        HeapType::Array => "::sho::binary::HeapType::Array".to_owned(),
+        HeapType::None => "::sho::binary::HeapType::None".to_owned(),
+        HeapType::NoFunc => "::sho::binary::HeapType::NoFunc".to_owned(),
+        HeapType::NoExtern => "::sho::binary::HeapType::NoExtern".to_owned(),
+        HeapType::NoExn => "::sho::binary::HeapType::NoExn".to_owned(),
+        HeapType::Concrete(idx) => format!("::sho::binary::HeapType::Concrete({idx}u32)"),
     }
 }
 
-fn fmt_ref_type(rt: crate::binary::RefType) -> &'static str {
-    match rt {
-        crate::binary::RefType::FuncRef => "::sho::binary::RefType::FuncRef",
-        crate::binary::RefType::ExternRef => "::sho::binary::RefType::ExternRef",
-        crate::binary::RefType::ExnRef => "::sho::binary::RefType::ExnRef",
+fn fmt_ref_type(rt: crate::binary::RefType) -> String {
+    format!(
+        "::sho::binary::RefType::new({}, {})",
+        rt.nullable,
+        fmt_heap_type(rt.heap)
+    )
+}
+
+fn fmt_val_type(ty: ValType) -> String {
+    match ty {
+        ValType::I32 => "::sho::binary::ValType::I32".to_owned(),
+        ValType::I64 => "::sho::binary::ValType::I64".to_owned(),
+        ValType::F32 => "::sho::binary::ValType::F32".to_owned(),
+        ValType::F64 => "::sho::binary::ValType::F64".to_owned(),
+        ValType::V128 => "::sho::binary::ValType::V128".to_owned(),
+        ValType::Ref(rt) => format!("::sho::binary::ValType::Ref({})", fmt_ref_type(rt)),
     }
 }
 

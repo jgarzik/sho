@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 pub mod aot;
 pub mod binary;
+pub mod types;
 pub mod validate;
 
 pub(crate) mod compile;
@@ -30,8 +31,9 @@ pub(crate) mod uring;
 pub(crate) mod x64;
 
 pub use binary::{
-    CatchClause, DecodeConfig, DecodeError, ExportKind, GlobalType, Limits, MemType, RefType,
-    SimdInstr, TableDef, TableType, TagType, ValType,
+    ArrayType, CatchClause, CompositeType, DecodeConfig, DecodeError, ExportKind, FieldType,
+    FuncType, GcInstr, GlobalType, HeapType, Limits, MemType, PackedType, RecGroup, RefType,
+    SimdInstr, StorageType, StructType, SubType, TableDef, TableType, TagType, ValType,
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
@@ -49,6 +51,11 @@ pub use runtime::{
     Store, TableHandle, TagHandle, Val,
 };
 pub use trap::Trap;
+pub use types::{
+    CanonArrayType, CanonCompositeType, CanonFieldType, CanonFuncType, CanonHeapType,
+    CanonRecGroup, CanonRefType, CanonStorageType, CanonStructType, CanonSubType, CanonValType,
+    CanonicalTypeEntry, CanonicalTypeId, CompositeKind, TypeRegistry, TypeRegistryError,
+};
 
 /// Reusable WebAssembly compilation engine holding decode and compile limits.
 #[derive(Clone, Debug, Default)]

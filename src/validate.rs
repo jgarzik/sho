@@ -12,7 +12,7 @@ use std::fmt;
 use crate::binary::{
     BlockType, CatchClause, DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, FuncType,
     GlobalType, ImportDesc, Instr, Limits, MAX_MEM32_PAGES, MAX_MEM64_PAGES, MemArg, MemType,
-    Module, RefType, SimdInstr, TableType, ValType,
+    Module, RefType, SimdInstr, SubType, TableType, ValType,
 };
 
 #[inline]
@@ -55,6 +55,7 @@ pub enum ValidateError {
     FunctionBodyCountMismatch { functions: usize, codes: usize },
     TrailingInstructions,
     LimitExceeded(&'static str),
+    UnsupportedFeature(&'static str),
 }
 
 impl fmt::Display for ValidateError {
@@ -127,6 +128,12 @@ impl fmt::Display for ValidateError {
                 write!(f, "trailing instructions after function body end")
             }
             Self::LimitExceeded(what) => write!(f, "validation resource limit exceeded: {what}"),
+            Self::UnsupportedFeature(feat) => {
+                write!(
+                    f,
+                    "unsupported WebAssembly feature during validation: {feat}"
+                )
+            }
         }
     }
 }
@@ -284,8 +291,12 @@ impl ValidatedModule {
     /// Returns the parameter types of validated tag `tag_idx`.
     #[inline]
     pub fn tag_params(&self, tag_idx: u32) -> &[ValType] {
-        let ty_idx = self.tags[tag_idx as usize] as usize;
-        &self.module.types[ty_idx].params
+        let ty_idx = self.tags[tag_idx as usize];
+        &self
+            .module
+            .func_type(ty_idx)
+            .expect("validated tag type is a func type")
+            .params
     }
 
     /// Returns precomputed frame layouts for each local function.
@@ -298,13 +309,15 @@ impl ValidatedModule {
     #[inline]
     pub fn func_type_opt(&self, func_idx: u32) -> Option<&FuncType> {
         let &ty_idx = self.func_types.get(func_idx as usize)?;
-        self.module.types.get(ty_idx as usize)
+        self.module.func_type(ty_idx)
     }
 
     /// Returns the [`FuncType`] of any validated function index (imported or local).
     pub(crate) fn func_type(&self, func_idx: u32) -> &FuncType {
-        let ty_idx = self.func_types[func_idx as usize] as usize;
-        &self.module.types[ty_idx]
+        let ty_idx = self.func_types[func_idx as usize];
+        self.module
+            .func_type(ty_idx)
+            .expect("validated func type is a func type")
     }
 
     /// Resolves an export by name in O(1) time.
@@ -332,12 +345,31 @@ pub fn validate_module_with_config(
         });
     }
 
-    for ft in &module.types {
+    if module.rec_groups.iter().any(|rg| rg.types.len() != 1) {
+        return Err(ValidateError::UnsupportedFeature(
+            "WasmGC / typed references",
+        ));
+    }
+
+    for st in &module.types {
+        if !st.is_final || !st.supers.is_empty() {
+            return Err(ValidateError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        }
+        let Some(ft) = st.as_func() else {
+            return Err(ValidateError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ));
+        };
         if ft.params.len() > config.max_params {
             return Err(ValidateError::LimitExceeded("function params"));
         }
         if ft.results.len() > config.max_results {
             return Err(ValidateError::LimitExceeded("function results"));
+        }
+        for &ty in ft.params.iter().chain(ft.results.iter()) {
+            check_phase1_val_type(ty)?;
         }
     }
 
@@ -354,6 +386,7 @@ pub fn validate_module_with_config(
                 func_types.push(ty_idx);
             }
             ImportDesc::Table(tt) => {
+                check_phase1_ref_type(tt.elem_type)?;
                 check_limits(tt.limits)?;
                 tables.push(tt);
             }
@@ -362,6 +395,7 @@ pub fn validate_module_with_config(
                 memories.push(mt);
             }
             ImportDesc::Global(gt) => {
+                check_phase1_val_type(gt.val_type)?;
                 globals.push(gt);
             }
             ImportDesc::Tag(tt) => {
@@ -382,6 +416,7 @@ pub fn validate_module_with_config(
         func_types.push(ty_idx);
     }
     for td in &module.tables {
+        check_phase1_ref_type(td.ty.elem_type)?;
         check_limits(td.ty.limits)?;
         tables.push(td.ty);
     }
@@ -461,6 +496,7 @@ pub fn validate_module_with_config(
     // Validate local global initializers against globals declared so far
     // (WebAssembly Core 3.0 allows referencing any prior immutable global).
     for g in &module.globals {
+        check_phase1_val_type(g.ty.val_type)?;
         validate_const_expr(&g.init, g.ty.val_type, &globals, func_types.len())?;
         globals.push(g.ty);
     }
@@ -486,7 +522,9 @@ pub fn validate_module_with_config(
     // Validate start function.
     if let Some(start_idx) = module.start {
         check_func_idx(func_types.len(), start_idx)?;
-        let sig = &module.types[func_types[start_idx as usize] as usize];
+        let sig = module
+            .func_type(func_types[start_idx as usize])
+            .ok_or(ValidateError::InvalidStartSignature)?;
         if !sig.params.is_empty() || !sig.results.is_empty() {
             return Err(ValidateError::InvalidStartSignature);
         }
@@ -494,6 +532,7 @@ pub fn validate_module_with_config(
 
     // Validate element segments.
     for elem in &module.elements {
+        check_phase1_ref_type(elem.elem_type)?;
         if let ElemMode::Active { table_idx, offset } = &elem.mode {
             check_table_idx(tables.len(), *table_idx)?;
             let expected_ty = tables[*table_idx as usize].elem_type;
@@ -508,9 +547,9 @@ pub fn validate_module_with_config(
         }
         match &elem.items {
             ElemItems::FuncIndices(idxs) => {
-                if elem.elem_type != RefType::FuncRef {
+                if elem.elem_type != RefType::FUNCREF {
                     return Err(ValidateError::TableTypeMismatch {
-                        expected: RefType::FuncRef,
+                        expected: RefType::FUNCREF,
                         found: elem.elem_type,
                     });
                 }
@@ -566,14 +605,21 @@ pub fn validate_module_with_config(
         if body.locals.len() > config.max_func_locals {
             return Err(ValidateError::LimitExceeded("function locals"));
         }
+        for &ty in &body.locals {
+            check_phase1_val_type(ty)?;
+        }
         total_module_locals = total_module_locals
             .checked_add(body.locals.len())
             .ok_or(ValidateError::LimitExceeded("module locals"))?;
         if total_module_locals > config.max_total_locals {
             return Err(ValidateError::LimitExceeded("module locals"));
         }
-        let ty_idx = module.functions[i] as usize;
-        let sig = &module.types[ty_idx];
+        let ty_idx = module.functions[i];
+        let sig = module
+            .func_type(ty_idx)
+            .ok_or(ValidateError::UnsupportedFeature(
+                "WasmGC / typed references",
+            ))?;
         let layout = validator.validate_body(sig, &body.locals, &body.body)?;
         func_layouts.push(layout);
     }
@@ -595,6 +641,23 @@ pub fn validate_module_with_config(
     })
 }
 
+fn check_phase1_ref_type(rt: RefType) -> Result<(), ValidateError> {
+    if rt == RefType::FUNCREF || rt == RefType::EXTERNREF || rt == RefType::EXNREF {
+        Ok(())
+    } else {
+        Err(ValidateError::UnsupportedFeature(
+            "WasmGC / typed references",
+        ))
+    }
+}
+
+fn check_phase1_val_type(ty: ValType) -> Result<(), ValidateError> {
+    match ty {
+        ValType::Ref(rt) => check_phase1_ref_type(rt),
+        _ => Ok(()),
+    }
+}
+
 fn check_type_idx(module: &Module, idx: u32) -> Result<(), ValidateError> {
     if (idx as usize) >= module.types.len() {
         return Err(ValidateError::TypeIndexOutOfBounds(idx));
@@ -604,7 +667,12 @@ fn check_type_idx(module: &Module, idx: u32) -> Result<(), ValidateError> {
 
 fn check_tag_type(module: &Module, type_idx: u32) -> Result<(), ValidateError> {
     check_type_idx(module, type_idx)?;
-    if !module.types[type_idx as usize].results.is_empty() {
+    let ft = module
+        .func_type(type_idx)
+        .ok_or(ValidateError::UnsupportedFeature(
+            "WasmGC / typed references",
+        ))?;
+    if !ft.results.is_empty() {
         return Err(ValidateError::NonEmptyTagResult);
     }
     Ok(())
@@ -709,10 +777,14 @@ fn validate_const_expr(
             Instr::F32Const(_) => stack.push(ValType::F32),
             Instr::F64Const(_) => stack.push(ValType::F64),
             Instr::Simd(SimdInstr::V128Const(_)) => stack.push(ValType::V128),
-            Instr::RefNull(rt) => stack.push(ValType::from_ref_type(*rt)),
+            Instr::RefNull(ht) => {
+                let rt = RefType::new(true, *ht);
+                check_phase1_ref_type(rt)?;
+                stack.push(ValType::from_ref_type(rt));
+            }
             Instr::RefFunc(idx) => {
                 check_func_idx(num_funcs, *idx)?;
-                stack.push(ValType::FuncRef);
+                stack.push(ValType::FUNCREF);
             }
             Instr::GlobalGet(idx) => {
                 let g = globals
@@ -770,7 +842,7 @@ fn pop_const(stack: &mut Vec<ValType>, expected: ValType) -> Result<(), Validate
 }
 
 struct ModuleContext<'a> {
-    types: &'a [FuncType],
+    types: &'a [SubType],
     func_types: &'a [u32],
     tables: &'a [TableType],
     memories: &'a [MemType],
@@ -781,6 +853,22 @@ struct ModuleContext<'a> {
     num_data: usize,
     declared_funcs: &'a HashSet<u32>,
     config: DecodeConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypeList<'a> {
+    Slice(&'a [ValType]),
+    Single(ValType),
+}
+
+impl<'a> TypeList<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[ValType] {
+        match self {
+            Self::Slice(s) => s,
+            Self::Single(t) => std::slice::from_ref(t),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -799,32 +887,18 @@ enum FrameKind {
     TryTable,
 }
 
-#[inline]
-const fn single_val_slice(ty: ValType) -> &'static [ValType] {
-    match ty {
-        ValType::I32 => &[ValType::I32],
-        ValType::I64 => &[ValType::I64],
-        ValType::F32 => &[ValType::F32],
-        ValType::F64 => &[ValType::F64],
-        ValType::V128 => &[ValType::V128],
-        ValType::FuncRef => &[ValType::FuncRef],
-        ValType::ExternRef => &[ValType::ExternRef],
-        ValType::ExnRef => &[ValType::ExnRef],
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct CtrlFrame<'a> {
     kind: FrameKind,
-    params: &'a [ValType],
-    results: &'a [ValType],
+    params: TypeList<'a>,
+    results: TypeList<'a>,
     height: usize,
     unreachable: bool,
 }
 
 impl<'a> CtrlFrame<'a> {
     #[inline]
-    fn label_types(self) -> &'a [ValType] {
+    fn label_types(self) -> TypeList<'a> {
         match self.kind {
             FrameKind::Loop => self.params,
             _ => self.results,
@@ -872,8 +946,8 @@ impl<'a> FuncValidator<'a> {
         self.ctrls.clear();
         self.ctrls.push(CtrlFrame {
             kind: FrameKind::Func,
-            params: &sig.params,
-            results: &sig.results,
+            params: TypeList::Slice(&sig.params),
+            results: TypeList::Slice(&sig.results),
             height: 0,
             unreachable: false,
         });
@@ -979,13 +1053,13 @@ impl<'a> FuncValidator<'a> {
     fn push_ctrl(
         &mut self,
         kind: FrameKind,
-        params: &'a [ValType],
-        results: &'a [ValType],
+        params: TypeList<'a>,
+        results: TypeList<'a>,
     ) -> Result<(), ValidateError> {
         if self.ctrls.len() >= self.ctx.config.max_nesting {
             return Err(ValidateError::LimitExceeded("control nesting depth"));
         }
-        self.pop_expect_many(params)?;
+        self.pop_expect_many(params.as_slice())?;
         let height = self.vals.len();
         self.ctrls.push(CtrlFrame {
             kind,
@@ -994,14 +1068,14 @@ impl<'a> FuncValidator<'a> {
             height,
             unreachable: false,
         });
-        self.push_vals(params);
+        self.push_vals(params.as_slice());
         Ok(())
     }
 
     #[inline]
     fn pop_ctrl(&mut self) -> Result<CtrlFrame<'a>, ValidateError> {
         let results = self.current_ctrl().results;
-        self.pop_expect_many(results)?;
+        self.pop_expect_many(results.as_slice())?;
         let height = self.current_ctrl().height;
         if self.vals.len() != height {
             return Err(ValidateError::TypeMismatch {
@@ -1016,23 +1090,29 @@ impl<'a> FuncValidator<'a> {
     fn resolve_block_type(
         &self,
         bt: BlockType,
-    ) -> Result<(&'a [ValType], &'a [ValType]), ValidateError> {
+    ) -> Result<(TypeList<'a>, TypeList<'a>), ValidateError> {
         match bt {
-            BlockType::Empty => Ok((&[], &[])),
-            BlockType::Val(t) => Ok((&[], single_val_slice(t))),
+            BlockType::Empty => Ok((TypeList::Slice(&[]), TypeList::Slice(&[]))),
+            BlockType::Val(t) => {
+                check_phase1_val_type(t)?;
+                Ok((TypeList::Slice(&[]), TypeList::Single(t)))
+            }
             BlockType::TypeIdx(idx) => {
-                let ft = self
+                let st = self
                     .ctx
                     .types
                     .get(idx as usize)
                     .ok_or(ValidateError::TypeIndexOutOfBounds(idx))?;
-                Ok((&ft.params, &ft.results))
+                let ft = st.as_func().ok_or(ValidateError::UnsupportedFeature(
+                    "WasmGC / typed references",
+                ))?;
+                Ok((TypeList::Slice(&ft.params), TypeList::Slice(&ft.results)))
             }
         }
     }
 
     #[inline]
-    fn label_info(&self, depth: u32) -> Result<(&'a [ValType], usize), ValidateError> {
+    fn label_info(&self, depth: u32) -> Result<(TypeList<'a>, usize), ValidateError> {
         let idx = self
             .ctrls
             .len()
@@ -1043,7 +1123,7 @@ impl<'a> FuncValidator<'a> {
     }
 
     #[inline]
-    fn label_types(&self, depth: u32) -> Result<&'a [ValType], ValidateError> {
+    fn label_types(&self, depth: u32) -> Result<TypeList<'a>, ValidateError> {
         Ok(self.label_info(depth)?.0)
     }
 
@@ -1158,7 +1238,7 @@ impl<'a> FuncValidator<'a> {
                     return Err(ValidateError::UnexpectedElse);
                 }
                 let frame = self.pop_ctrl()?;
-                self.push_vals(frame.params);
+                self.push_vals(frame.params.as_slice());
                 self.push_ctrl(FrameKind::Else, frame.params, frame.results)?;
             }
             Instr::TryTable {
@@ -1169,38 +1249,47 @@ impl<'a> FuncValidator<'a> {
                     match clause {
                         CatchClause::Catch { tag_idx, label_idx } => {
                             check_tag_idx(self.ctx.tags.len(), tag_idx)?;
-                            let tag_params =
-                                &self.ctx.types[self.ctx.tags[tag_idx as usize] as usize].params;
+                            let tag_params = &self.ctx.types
+                                [self.ctx.tags[tag_idx as usize] as usize]
+                                .as_func()
+                                .expect("validated tag is func")
+                                .params;
                             let (target_tys, target_height) = self.label_info(label_idx)?;
-                            if target_tys != tag_params.as_slice() {
+                            let target_slice = target_tys.as_slice();
+                            if target_slice != tag_params.as_slice() {
                                 return Err(ValidateError::TypeMismatch {
-                                    expected: format!("{target_tys:?}"),
+                                    expected: format!("{target_slice:?}"),
                                     found: format!("{tag_params:?}"),
                                 });
                             }
-                            self.max_stack = self.max_stack.max(target_height + target_tys.len());
+                            self.max_stack = self.max_stack.max(target_height + target_slice.len());
                         }
                         CatchClause::CatchRef { tag_idx, label_idx } => {
                             check_tag_idx(self.ctx.tags.len(), tag_idx)?;
-                            let tag_params =
-                                &self.ctx.types[self.ctx.tags[tag_idx as usize] as usize].params;
+                            let tag_params = &self.ctx.types
+                                [self.ctx.tags[tag_idx as usize] as usize]
+                                .as_func()
+                                .expect("validated tag is func")
+                                .params;
                             let (target_tys, target_height) = self.label_info(label_idx)?;
-                            if target_tys.len() != tag_params.len() + 1
-                                || &target_tys[..tag_params.len()] != tag_params.as_slice()
-                                || target_tys[tag_params.len()] != ValType::ExnRef
+                            let target_slice = target_tys.as_slice();
+                            if target_slice.len() != tag_params.len() + 1
+                                || &target_slice[..tag_params.len()] != tag_params.as_slice()
+                                || target_slice[tag_params.len()] != ValType::EXNREF
                             {
                                 return Err(ValidateError::TypeMismatch {
-                                    expected: format!("{target_tys:?}"),
+                                    expected: format!("{target_slice:?}"),
                                     found: format!("{tag_params:?} + [ExnRef]"),
                                 });
                             }
-                            self.max_stack = self.max_stack.max(target_height + target_tys.len());
+                            self.max_stack = self.max_stack.max(target_height + target_slice.len());
                         }
                         CatchClause::CatchAll { label_idx } => {
                             let (target_tys, target_height) = self.label_info(label_idx)?;
-                            if !target_tys.is_empty() {
+                            let target_slice = target_tys.as_slice();
+                            if !target_slice.is_empty() {
                                 return Err(ValidateError::TypeMismatch {
-                                    expected: format!("{target_tys:?}"),
+                                    expected: format!("{target_slice:?}"),
                                     found: "[]".to_owned(),
                                 });
                             }
@@ -1208,9 +1297,10 @@ impl<'a> FuncValidator<'a> {
                         }
                         CatchClause::CatchAllRef { label_idx } => {
                             let (target_tys, target_height) = self.label_info(label_idx)?;
-                            if target_tys != [ValType::ExnRef] {
+                            let target_slice = target_tys.as_slice();
+                            if target_slice != [ValType::EXNREF] {
                                 return Err(ValidateError::TypeMismatch {
-                                    expected: format!("{target_tys:?}"),
+                                    expected: format!("{target_slice:?}"),
                                     found: "[ExnRef]".to_owned(),
                                 });
                             }
@@ -1223,33 +1313,38 @@ impl<'a> FuncValidator<'a> {
             }
             Instr::Throw(tag_idx) => {
                 check_tag_idx(self.ctx.tags.len(), tag_idx)?;
-                let tag_params = &self.ctx.types[self.ctx.tags[tag_idx as usize] as usize].params;
+                let tag_params = &self.ctx.types[self.ctx.tags[tag_idx as usize] as usize]
+                    .as_func()
+                    .expect("validated tag is func")
+                    .params;
                 self.pop_expect_many(tag_params)?;
                 self.mark_unreachable();
             }
             Instr::ThrowRef => {
-                self.pop_expect(ValType::ExnRef)?;
+                self.pop_expect(ValType::EXNREF)?;
                 self.mark_unreachable();
             }
             Instr::End => {
                 let frame = self.pop_ctrl()?;
-                if frame.kind == FrameKind::If && frame.params != frame.results {
+                if frame.kind == FrameKind::If
+                    && frame.params.as_slice() != frame.results.as_slice()
+                {
                     return Err(ValidateError::IfWithoutElseTypeMismatch);
                 }
                 if !self.ctrls.is_empty() {
-                    self.push_vals(frame.results);
+                    self.push_vals(frame.results.as_slice());
                 }
             }
             Instr::Br(depth) => {
                 let tys = self.label_types(depth)?;
-                self.pop_expect_many(tys)?;
+                self.pop_expect_many(tys.as_slice())?;
                 self.mark_unreachable();
             }
             Instr::BrIf(depth) => {
                 self.pop_expect(ValType::I32)?;
                 let tys = self.label_types(depth)?;
-                self.pop_expect_many(tys)?;
-                self.push_vals(tys);
+                self.pop_expect_many(tys.as_slice())?;
+                self.push_vals(tys.as_slice());
             }
             Instr::BrTable {
                 ref targets,
@@ -1260,7 +1355,8 @@ impl<'a> FuncValidator<'a> {
                 }
                 self.pop_expect(ValType::I32)?;
                 let default_tys = self.label_types(default)?;
-                let arity = default_tys.len();
+                let default_slice = default_tys.as_slice();
+                let arity = default_slice.len();
 
                 self.br_table_seen.clear();
                 for &t in targets {
@@ -1268,25 +1364,28 @@ impl<'a> FuncValidator<'a> {
                         continue;
                     }
                     let target_tys = self.label_types(t)?;
-                    if target_tys.len() != arity {
+                    let target_slice = target_tys.as_slice();
+                    if target_slice.len() != arity {
                         return Err(ValidateError::TypeMismatch {
-                            expected: format!("{default_tys:?}"),
-                            found: format!("{target_tys:?}"),
+                            expected: format!("{default_slice:?}"),
+                            found: format!("{target_slice:?}"),
                         });
                     }
-                    self.check_stack_top_matches(target_tys)?;
+                    self.check_stack_top_matches(target_slice)?;
                 }
-                self.check_stack_top_matches(default_tys)?;
+                self.check_stack_top_matches(default_slice)?;
                 self.mark_unreachable();
             }
             Instr::Return => {
                 let ret_tys = self.ctrls[0].results;
-                self.pop_expect_many(ret_tys)?;
+                self.pop_expect_many(ret_tys.as_slice())?;
                 self.mark_unreachable();
             }
             Instr::Call(idx) => {
                 check_func_idx(self.ctx.func_types.len(), idx)?;
-                let sig = &self.ctx.types[self.ctx.func_types[idx as usize] as usize];
+                let sig = self.ctx.types[self.ctx.func_types[idx as usize] as usize]
+                    .as_func()
+                    .expect("validated func is func");
                 self.pop_expect_many(&sig.params)?;
                 self.push_vals(&sig.results);
             }
@@ -1296,9 +1395,9 @@ impl<'a> FuncValidator<'a> {
             } => {
                 check_table_idx(self.ctx.tables.len(), table_idx)?;
                 let tab = self.ctx.tables[table_idx as usize];
-                if tab.elem_type != RefType::FuncRef {
+                if tab.elem_type != RefType::FUNCREF {
                     return Err(ValidateError::TableTypeMismatch {
-                        expected: RefType::FuncRef,
+                        expected: RefType::FUNCREF,
                         found: tab.elem_type,
                     });
                 }
@@ -1306,18 +1405,24 @@ impl<'a> FuncValidator<'a> {
                     .ctx
                     .types
                     .get(type_idx as usize)
-                    .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?;
+                    .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?
+                    .as_func()
+                    .ok_or(ValidateError::UnsupportedFeature(
+                        "WasmGC / typed references",
+                    ))?;
                 self.pop_expect(addr_ty(tab.limits.is_64))?;
                 self.pop_expect_many(&sig.params)?;
                 self.push_vals(&sig.results);
             }
             Instr::ReturnCall(idx) => {
                 check_func_idx(self.ctx.func_types.len(), idx)?;
-                let sig = &self.ctx.types[self.ctx.func_types[idx as usize] as usize];
+                let sig = self.ctx.types[self.ctx.func_types[idx as usize] as usize]
+                    .as_func()
+                    .expect("validated func is func");
                 let fn_results = self.ctrls[0].results;
-                if sig.results.as_slice() != fn_results {
+                if sig.results.as_slice() != fn_results.as_slice() {
                     return Err(ValidateError::TypeMismatch {
-                        expected: format!("{fn_results:?}"),
+                        expected: format!("{:?}", fn_results.as_slice()),
                         found: format!("{:?}", sig.results),
                     });
                 }
@@ -1330,9 +1435,9 @@ impl<'a> FuncValidator<'a> {
             } => {
                 check_table_idx(self.ctx.tables.len(), table_idx)?;
                 let tab = self.ctx.tables[table_idx as usize];
-                if tab.elem_type != RefType::FuncRef {
+                if tab.elem_type != RefType::FUNCREF {
                     return Err(ValidateError::TableTypeMismatch {
-                        expected: RefType::FuncRef,
+                        expected: RefType::FUNCREF,
                         found: tab.elem_type,
                     });
                 }
@@ -1340,11 +1445,15 @@ impl<'a> FuncValidator<'a> {
                     .ctx
                     .types
                     .get(type_idx as usize)
-                    .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?;
+                    .ok_or(ValidateError::TypeIndexOutOfBounds(type_idx))?
+                    .as_func()
+                    .ok_or(ValidateError::UnsupportedFeature(
+                        "WasmGC / typed references",
+                    ))?;
                 let fn_results = self.ctrls[0].results;
-                if sig.results.as_slice() != fn_results {
+                if sig.results.as_slice() != fn_results.as_slice() {
                     return Err(ValidateError::TypeMismatch {
-                        expected: format!("{fn_results:?}"),
+                        expected: format!("{:?}", fn_results.as_slice()),
                         found: format!("{:?}", sig.results),
                     });
                 }
@@ -1352,9 +1461,24 @@ impl<'a> FuncValidator<'a> {
                 self.pop_expect_many(&sig.params)?;
                 self.mark_unreachable();
             }
+            Instr::CallRef(_)
+            | Instr::ReturnCallRef(_)
+            | Instr::RefEq
+            | Instr::RefAsNonNull
+            | Instr::BrOnNull(_)
+            | Instr::BrOnNonNull(_)
+            | Instr::Gc(_) => {
+                return Err(ValidateError::UnsupportedFeature(
+                    "WasmGC / typed references",
+                ));
+            }
 
             // References
-            Instr::RefNull(rt) => self.push_val(ValType::from_ref_type(rt)),
+            Instr::RefNull(ht) => {
+                let rt = RefType::new(true, ht);
+                check_phase1_ref_type(rt)?;
+                self.push_val(ValType::from_ref_type(rt));
+            }
             Instr::RefIsNull => {
                 let v = self.pop_any()?;
                 if let StackVal::Known(t) = v
@@ -1372,7 +1496,7 @@ impl<'a> FuncValidator<'a> {
                 if !self.ctx.declared_funcs.contains(&idx) {
                     return Err(ValidateError::UndeclaredFuncRef(idx));
                 }
-                self.push_val(ValType::FuncRef);
+                self.push_val(ValType::FUNCREF);
             }
 
             // Parametric
@@ -1408,6 +1532,7 @@ impl<'a> FuncValidator<'a> {
                 self.push_stack_val(res);
             }
             Instr::Select(Some(ty)) => {
+                check_phase1_val_type(ty)?;
                 self.pop_expect(ValType::I32)?;
                 self.pop_expect(ty)?;
                 self.pop_expect(ty)?;
@@ -2189,7 +2314,7 @@ mod tests {
 
     fn simple_module(sig: FuncType, body: Vec<Instr>) -> Module {
         Module {
-            types: vec![sig],
+            types: vec![SubType::func(sig)],
             functions: vec![0],
             codes: vec![FuncBody {
                 locals: Vec::new(),
@@ -2263,14 +2388,14 @@ mod tests {
     #[test]
     fn multi_value_block_and_if_else_validation() {
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32, ValType::I64],
-        });
-        m.types.push(FuncType {
+        }));
+        m.types.push(SubType::func(FuncType {
             params: vec![ValType::I32],
             results: vec![ValType::I32, ValType::I64],
-        });
+        }));
         m.functions.push(0);
         m.codes.push(FuncBody {
             locals: vec![],
@@ -2365,14 +2490,14 @@ mod tests {
     #[test]
     fn reject_tail_call_result_mismatch() {
         let mut m = Module::default();
-        m.types.push(FuncType {
+        m.types.push(SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I32],
-        });
-        m.types.push(FuncType {
+        }));
+        m.types.push(SubType::func(FuncType {
             params: vec![],
             results: vec![ValType::I64],
-        });
+        }));
         m.functions.extend([0, 1]);
         m.codes.push(FuncBody {
             locals: vec![],
@@ -2502,7 +2627,7 @@ mod tests {
         let m = simple_module(
             FuncType {
                 params: vec![],
-                results: vec![ValType::FuncRef],
+                results: vec![ValType::FUNCREF],
             },
             vec![Instr::RefFunc(0), Instr::End],
         );
@@ -2511,11 +2636,11 @@ mod tests {
         let m = simple_module(
             FuncType {
                 params: vec![],
-                results: vec![ValType::FuncRef],
+                results: vec![ValType::FUNCREF],
             },
             vec![
-                Instr::RefNull(RefType::FuncRef),
-                Instr::RefNull(RefType::FuncRef),
+                Instr::RefNull(crate::binary::HeapType::Func),
+                Instr::RefNull(crate::binary::HeapType::Func),
                 Instr::I32Const(1),
                 Instr::Select(None),
                 Instr::End,
@@ -2539,7 +2664,7 @@ mod tests {
         );
         m.tables.push(
             TableType {
-                elem_type: RefType::FuncRef,
+                elem_type: RefType::FUNCREF,
                 limits: Limits {
                     is_64: false,
                     min: 1,
@@ -2550,7 +2675,7 @@ mod tests {
         );
         m.tables.push(
             TableType {
-                elem_type: RefType::ExternRef,
+                elem_type: RefType::EXTERNREF,
                 limits: Limits {
                     is_64: false,
                     min: 1,
@@ -2562,8 +2687,8 @@ mod tests {
         assert_eq!(
             validate_module(m),
             Err(ValidateError::TableTypeMismatch {
-                expected: RefType::FuncRef,
-                found: RefType::ExternRef
+                expected: RefType::FUNCREF,
+                found: RefType::EXTERNREF
             })
         );
 
@@ -2685,10 +2810,10 @@ mod tests {
 
         // 2. Missing body for declared function.
         let mut missing_body = Module::default();
-        missing_body.types.push(FuncType {
+        missing_body.types.push(SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         missing_body.functions.push(0);
         assert_eq!(
             validate_module(missing_body),
@@ -2780,10 +2905,10 @@ mod tests {
             ..DecodeConfig::default()
         };
         let mut m_locals = Module::default();
-        m_locals.types.push(FuncType {
+        m_locals.types.push(SubType::func(FuncType {
             params: vec![],
             results: vec![],
-        });
+        }));
         m_locals.functions.extend([0, 0]);
         m_locals.codes.extend([
             FuncBody {
