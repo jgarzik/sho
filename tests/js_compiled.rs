@@ -2263,3 +2263,67 @@ fn es6_proxy_and_reflect_full_mop_and_invariants() {
     );
     assert_eq!(out, "[true,true,true,true,true]");
 }
+
+#[test]
+fn es6_weakmap_weakset_and_ephemeron_gc() {
+    let out = eval_one(
+        r#"
+        // 1. WeakMap basic ops, iterable constructor, ES2023 non-registered Symbol keys
+        const k1 = { id: 1 };
+        const k2 = { id: 2 };
+        const symLocal = Symbol("local");
+        const symReg = Symbol.for("registered");
+        const wm = new WeakMap([[k1, "one"], [symLocal, "sym"]]);
+        wm.set(k2, "two");
+        const wmBasic =
+            wm.get(k1) === "one" &&
+            wm.get(k2) === "two" &&
+            wm.get(symLocal) === "sym" &&
+            wm.has(k1) === true &&
+            wm.has(123) === false &&
+            wm.get(123) === undefined &&
+            wm.delete(k1) === true &&
+            wm.delete(k1) === false &&
+            wm.has(k1) === false &&
+            Object.prototype.toString.call(wm) === "[object WeakMap]";
+
+        // Invalid keys throw TypeError on set/add (including registered symbols!)
+        let primErr = false, regSymErr = false, noNewWm = false;
+        try { wm.set(42, "bad"); } catch (e) { primErr = e instanceof TypeError; }
+        try { wm.set(symReg, "bad"); } catch (e) { regSymErr = e instanceof TypeError; }
+        try { WeakMap(); } catch (e) { noNewWm = e instanceof TypeError; }
+
+        // 2. WeakSet basic ops + iterable constructor + invalid key rejection
+        const ws = new WeakSet([k1, k2, symLocal]);
+        const wsBasic =
+            ws.has(k1) === true &&
+            ws.has(symLocal) === true &&
+            ws.has("str") === false &&
+            ws.delete(k2) === true &&
+            ws.has(k2) === false &&
+            ws.add(k2) === ws &&
+            ws.has(k2) === true &&
+            Object.prototype.toString.call(ws) === "[object WeakSet]";
+        let wsBadErr = false, wsRegSymErr = false, noNewWs = false;
+        try { ws.add(null); } catch (e) { wsBadErr = e instanceof TypeError; }
+        try { ws.add(symReg); } catch (e) { wsRegSymErr = e instanceof TypeError; }
+        try { WeakSet(); } catch (e) { noNewWs = e instanceof TypeError; }
+
+        // 3. GC churn over 4,000 unreachable ephemeron key<->value cycles must not leak or corrupt live keys
+        for (let i = 0; i < 4000; i++) {
+            const tempKey = { i };
+            const tempVal = { back: tempKey, data: [i, i + 1] };
+            wm.set(tempKey, tempVal);
+            ws.add(tempKey);
+        }
+        const liveAfterGc = wm.get(k2) === "two" && wm.get(symLocal) === "sym" && ws.has(k1) && ws.has(symLocal);
+
+        JSON.stringify([
+            wmBasic, primErr, regSymErr, noNewWm,
+            wsBasic, wsBadErr, wsRegSymErr, noNewWs,
+            liveAfterGc
+        ]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true,true,true,true,true]");
+}

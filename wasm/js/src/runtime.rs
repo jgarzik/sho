@@ -106,6 +106,8 @@ pub struct Intrinsics {
     pub eval_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
+    pub weak_map_proto: GcRef,
+    pub weak_set_proto: GcRef,
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub string_iterator_proto: GcRef,
@@ -128,7 +130,7 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 35] {
+    fn all_roots(&self) -> [GcRef; 37] {
         [
             self.object_proto,
             self.function_proto,
@@ -146,6 +148,8 @@ impl Intrinsics {
             self.eval_error_proto,
             self.map_proto,
             self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
             self.iterator_proto,
             self.array_iterator_proto,
             self.string_iterator_proto,
@@ -244,6 +248,8 @@ impl Runtime {
         let eval_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let weak_set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
@@ -283,6 +289,8 @@ impl Runtime {
             eval_error_proto,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
             iterator_proto,
             array_iterator_proto,
             string_iterator_proto,
@@ -2253,6 +2261,20 @@ impl Runtime {
     pub fn is_callable(&self, val: JsValue) -> bool {
         val.as_object_ref()
             .is_some_and(|r| self.heap.get_object(r).is_callable())
+    }
+
+    /// ECMA-262 ES2023 `CanBeHeldWeakly(v)`: any Object or non-registered Symbol.
+    #[inline]
+    pub fn can_be_held_weakly(&self, val: JsValue) -> Option<crate::gc::WeakKey> {
+        if let Some(r) = val.as_object_ref() {
+            return Some(crate::gc::WeakKey::Object(r));
+        }
+        if let Some(sym_id) = val.as_symbol_id()
+            && !self.symbol_registry_rev.contains_key(&sym_id)
+        {
+            return Some(crate::gc::WeakKey::Symbol(sym_id));
+        }
+        None
     }
 
     pub fn is_constructor(&self, val: JsValue) -> bool {
@@ -5454,5 +5476,76 @@ mod tests {
         assert!(json::stringify(&mut rt, cyc).is_err());
         let exc = rt.take_exception();
         assert!(rt.format_display(exc).contains("TypeError"));
+    }
+
+    #[test]
+    fn ephemeron_weakmap_collects_key_value_cycles_and_preserves_chains() {
+        let mut rt = Runtime::new();
+        let wm_sym = rt.interner.intern("WeakMap");
+        let wm_ctor = rt.get_global_binding(wm_sym).unwrap();
+        let wm = rt.construct_value(wm_ctor, &[]).unwrap();
+        let wm_ref = wm.as_object_ref().unwrap();
+        let ws_sym = rt.interner.intern("WeakSet");
+        let ws_ctor = rt.get_global_binding(ws_sym).unwrap();
+        let ws = rt.construct_value(ws_ctor, &[]).unwrap();
+        let ws_ref = ws.as_object_ref().unwrap();
+
+        // Root `wm` and `ws` on shadow stack.
+        let saved = rt.shadow.sp();
+        rt.shadow.push(wm).unwrap();
+        rt.shadow.push(ws).unwrap();
+
+        // 1. Ephemeron cycle: unreachable key `k` whose value points back to `k`!
+        let set_sym = rt.interner.intern("set");
+        let add_sym = rt.interner.intern("add");
+        let back_sym = rt.interner.intern("back");
+        let wm_set = rt.get_property_sym(wm, set_sym).unwrap();
+        let ws_add = rt.get_property_sym(ws, add_sym).unwrap();
+        for _ in 0..64 {
+            let k = rt.alloc_ordinary_object();
+            let v = rt.alloc_ordinary_object();
+            rt.set_property_sym(v, back_sym, k, true).unwrap();
+            rt.call_value(wm_set, wm, &[k, v]).unwrap();
+            rt.call_value(ws_add, ws, &[k]).unwrap();
+        }
+        // 2. Chained ephemeron: live `k1` -> `k2` -> `payload` (only reachable via chain!).
+        let k1 = rt.alloc_ordinary_object();
+        rt.shadow.push(k1).unwrap();
+        let k2 = rt.alloc_ordinary_object();
+        let payload = rt.alloc_string("chained-alive".to_owned());
+        rt.call_value(wm_set, wm, &[k1, k2]).unwrap();
+        rt.call_value(wm_set, wm, &[k2, payload]).unwrap();
+
+        let freed = rt.gc_collect();
+        assert!(
+            freed >= 128,
+            "ephemeron GC must collect all 64 unreachable key<->value cycles, freed={freed}"
+        );
+        // Live WeakMap should now contain ONLY k1 and k2 (2 entries); WeakSet should be empty (0)!
+        if let ObjectKind::WeakMap(m) = &rt.heap.get_object(wm_ref).kind {
+            assert_eq!(m.len(), 2, "only chained live entries remain");
+        } else {
+            panic!("expected WeakMap");
+        }
+        if let ObjectKind::WeakSet(s) = &rt.heap.get_object(ws_ref).kind {
+            assert_eq!(s.len(), 0, "all unreachable WeakSet keys pruned");
+        } else {
+            panic!("expected WeakSet");
+        }
+        // Verify chained payload survived intact!
+        let get_sym = rt.interner.intern("get");
+        let wm_get = rt.get_property_sym(wm, get_sym).unwrap();
+        let got_k2 = rt.call_value(wm_get, wm, &[k1]).unwrap();
+        let got_payload = rt.call_value(wm_get, wm, &[got_k2]).unwrap();
+        assert_eq!(rt.to_string_rust(got_payload).unwrap(), "chained-alive");
+
+        // Drop `k1` from roots -> entire chain (`k1`, `k2`, `payload`) must now be collected!
+        rt.shadow.pop_to(saved + 2);
+        let freed2 = rt.gc_collect();
+        assert!(freed2 >= 3, "dropping k1 must collect k1, k2, and payload");
+        if let ObjectKind::WeakMap(m) = &rt.heap.get_object(wm_ref).kind {
+            assert_eq!(m.len(), 0);
+        }
+        rt.shadow.pop_to(saved);
     }
 }

@@ -657,6 +657,47 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
+    // `WeakMap` & `WeakMap.prototype`
+    let wm_proto = rt.intrinsics.weak_map_proto;
+    let wm_ctor = rt.alloc_native_fn("WeakMap", NativeFn::WeakMapCtor, 0, true);
+    link_ctor_proto(rt, wm_ctor, wm_proto);
+    for (name, func, arity) in [
+        ("get", NativeFn::WeakMapProtoGet, 1),
+        ("set", NativeFn::WeakMapProtoSet, 2),
+        ("has", NativeFn::WeakMapProtoHas, 1),
+        ("delete", NativeFn::WeakMapProtoDelete, 1),
+    ] {
+        define_method(rt, wm_proto, name, func, arity);
+    }
+    define_to_string_tag(rt, wm_proto, "WeakMap");
+    define_data(
+        rt,
+        global,
+        "WeakMap",
+        JsValue::from_object(wm_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `WeakSet` & `WeakSet.prototype`
+    let ws_proto = rt.intrinsics.weak_set_proto;
+    let ws_ctor = rt.alloc_native_fn("WeakSet", NativeFn::WeakSetCtor, 0, true);
+    link_ctor_proto(rt, ws_ctor, ws_proto);
+    for (name, func, arity) in [
+        ("add", NativeFn::WeakSetProtoAdd, 1),
+        ("has", NativeFn::WeakSetProtoHas, 1),
+        ("delete", NativeFn::WeakSetProtoDelete, 1),
+    ] {
+        define_method(rt, ws_proto, name, func, arity);
+    }
+    define_to_string_tag(rt, ws_proto, "WeakSet");
+    define_data(
+        rt,
+        global,
+        "WeakSet",
+        JsValue::from_object(ws_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
     // `%IteratorPrototype%` and built-in iterator prototypes
     let iter_proto = rt.intrinsics.iterator_proto;
     let iter_self_fn = rt.alloc_native_fn(
@@ -3586,6 +3627,282 @@ pub fn call_native(
         }
         NativeFn::AsyncFromSyncIteratorProtoThrow => {
             rt.async_from_sync_iterator_method(this_arg, GenResumeKind::Throw, args)
+        }
+        NativeFn::WeakMapCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor WeakMap requires 'new'");
+                return Err(JsThrow);
+            }
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_map_proto));
+            obj.kind = ObjectKind::WeakMap(std::collections::HashMap::new());
+            let obj_ref = rt.heap.alloc_object(obj);
+            let wm_val = JsValue::from_object(obj_ref);
+            let iterable = arg(0);
+            if !iterable.is_nullish() {
+                let saved = rt.shadow.sp();
+                if rt.shadow.push(wm_val).is_none() || rt.shadow.push(iterable).is_none() {
+                    rt.shadow.pop_to(saved);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let adder_sym = rt.interner.intern("set");
+                let adder = match rt.get_property_sym(wm_val, adder_sym) {
+                    Ok(v) if rt.is_callable(v) => v,
+                    Ok(_) => {
+                        rt.shadow.pop_to(saved);
+                        rt.throw_type_error("WeakMap.prototype.set is not callable");
+                        return Err(JsThrow);
+                    }
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved);
+                        return Err(JsThrow);
+                    }
+                };
+                if rt.shadow.push(adder).is_none() {
+                    rt.shadow.pop_to(saved);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let (iter, next_fn) = match rt.get_iterator(iterable) {
+                    Ok(pair) => pair,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved);
+                        return Err(JsThrow);
+                    }
+                };
+                if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+                    rt.shadow.pop_to(saved);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                loop {
+                    let item = match rt.iterator_step(iter, next_fn) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => break,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved);
+                            return Err(JsThrow);
+                        }
+                    };
+                    if !item.is_object() {
+                        rt.throw_type_error("Iterator value is not an entry object");
+                        let _ = rt.iterator_close(iter, true);
+                        rt.shadow.pop_to(saved);
+                        return Err(JsThrow);
+                    }
+                    let step_sp = rt.shadow.sp();
+                    if rt.shadow.push(item).is_none() {
+                        rt.shadow.pop_to(saved);
+                        rt.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let res = (|| -> JsResult<()> {
+                        let k = rt.get_property_val(item, JsValue::from_i32(0))?;
+                        if rt.shadow.push(k).is_none() {
+                            rt.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        let v = rt.get_property_val(item, JsValue::from_i32(1))?;
+                        rt.call_value(adder, wm_val, &[k, v])?;
+                        Ok(())
+                    })();
+                    rt.shadow.pop_to(step_sp);
+                    if res.is_err() {
+                        let _ = rt.iterator_close(iter, true);
+                        rt.shadow.pop_to(saved);
+                        return Err(JsThrow);
+                    }
+                }
+                rt.shadow.pop_to(saved);
+            }
+            Ok(wm_val)
+        }
+        NativeFn::WeakMapProtoGet => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakMap.prototype.get called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
+                rt.throw_type_error("WeakMap.prototype.get called on incompatible receiver");
+                return Err(JsThrow);
+            }
+            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            if let ObjectKind::WeakMap(entries) = &rt.heap.get_object(r).kind {
+                return Ok(entries.get(&key).copied().unwrap_or(JsValue::UNDEFINED));
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::WeakMapProtoSet => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakMap.prototype.set called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
+                rt.throw_type_error("WeakMap.prototype.set called on incompatible receiver");
+                return Err(JsThrow);
+            }
+            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
+                rt.throw_type_error("Invalid value used as weak map key");
+                return Err(JsThrow);
+            };
+            if let ObjectKind::WeakMap(entries) = &mut rt.heap.get_object_mut(r).kind {
+                entries.insert(key, arg(1));
+            }
+            Ok(this_arg)
+        }
+        NativeFn::WeakMapProtoHas => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakMap.prototype.has called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
+                rt.throw_type_error("WeakMap.prototype.has called on incompatible receiver");
+                return Err(JsThrow);
+            }
+            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
+                return Ok(JsValue::FALSE);
+            };
+            if let ObjectKind::WeakMap(entries) = &rt.heap.get_object(r).kind {
+                return Ok(JsValue::from_bool(entries.contains_key(&key)));
+            }
+            Ok(JsValue::FALSE)
+        }
+        NativeFn::WeakMapProtoDelete => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakMap.prototype.delete called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakMap(_)) {
+                rt.throw_type_error("WeakMap.prototype.delete called on incompatible receiver");
+                return Err(JsThrow);
+            }
+            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
+                return Ok(JsValue::FALSE);
+            };
+            if let ObjectKind::WeakMap(entries) = &mut rt.heap.get_object_mut(r).kind {
+                return Ok(JsValue::from_bool(entries.remove(&key).is_some()));
+            }
+            Ok(JsValue::FALSE)
+        }
+        NativeFn::WeakSetCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor WeakSet requires 'new'");
+                return Err(JsThrow);
+            }
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_set_proto));
+            obj.kind = ObjectKind::WeakSet(std::collections::HashSet::new());
+            let obj_ref = rt.heap.alloc_object(obj);
+            let ws_val = JsValue::from_object(obj_ref);
+            let iterable = arg(0);
+            if !iterable.is_nullish() {
+                let saved = rt.shadow.sp();
+                if rt.shadow.push(ws_val).is_none() || rt.shadow.push(iterable).is_none() {
+                    rt.shadow.pop_to(saved);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let adder_sym = rt.interner.intern("add");
+                let adder = match rt.get_property_sym(ws_val, adder_sym) {
+                    Ok(v) if rt.is_callable(v) => v,
+                    Ok(_) => {
+                        rt.shadow.pop_to(saved);
+                        rt.throw_type_error("WeakSet.prototype.add is not callable");
+                        return Err(JsThrow);
+                    }
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved);
+                        return Err(JsThrow);
+                    }
+                };
+                if rt.shadow.push(adder).is_none() {
+                    rt.shadow.pop_to(saved);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let (iter, next_fn) = match rt.get_iterator(iterable) {
+                    Ok(pair) => pair,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved);
+                        return Err(JsThrow);
+                    }
+                };
+                if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+                    rt.shadow.pop_to(saved);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                loop {
+                    let item = match rt.iterator_step(iter, next_fn) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => break,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved);
+                            return Err(JsThrow);
+                        }
+                    };
+                    if rt.call_value(adder, ws_val, &[item]).is_err() {
+                        let _ = rt.iterator_close(iter, true);
+                        rt.shadow.pop_to(saved);
+                        return Err(JsThrow);
+                    }
+                }
+                rt.shadow.pop_to(saved);
+            }
+            Ok(ws_val)
+        }
+        NativeFn::WeakSetProtoAdd => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakSet.prototype.add called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakSet(_)) {
+                rt.throw_type_error("WeakSet.prototype.add called on incompatible receiver");
+                return Err(JsThrow);
+            }
+            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
+                rt.throw_type_error("Invalid value used in weak set");
+                return Err(JsThrow);
+            };
+            if let ObjectKind::WeakSet(entries) = &mut rt.heap.get_object_mut(r).kind {
+                entries.insert(key);
+            }
+            Ok(this_arg)
+        }
+        NativeFn::WeakSetProtoHas => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakSet.prototype.has called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakSet(_)) {
+                rt.throw_type_error("WeakSet.prototype.has called on incompatible receiver");
+                return Err(JsThrow);
+            }
+            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
+                return Ok(JsValue::FALSE);
+            };
+            if let ObjectKind::WeakSet(entries) = &rt.heap.get_object(r).kind {
+                return Ok(JsValue::from_bool(entries.contains(&key)));
+            }
+            Ok(JsValue::FALSE)
+        }
+        NativeFn::WeakSetProtoDelete => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakSet.prototype.delete called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::WeakSet(_)) {
+                rt.throw_type_error("WeakSet.prototype.delete called on incompatible receiver");
+                return Err(JsThrow);
+            }
+            let Some(key) = rt.can_be_held_weakly(arg(0)) else {
+                return Ok(JsValue::FALSE);
+            };
+            if let ObjectKind::WeakSet(entries) = &mut rt.heap.get_object_mut(r).kind {
+                return Ok(JsValue::from_bool(entries.remove(&key)));
+            }
+            Ok(JsValue::FALSE)
         }
         NativeFn::ProxyCtor
         | NativeFn::ProxyRevocable
