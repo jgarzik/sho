@@ -14,6 +14,7 @@ pub mod compiler;
 pub mod gc;
 pub mod host;
 pub mod intern;
+pub mod js_string;
 pub mod json;
 pub mod lexer;
 pub mod parser;

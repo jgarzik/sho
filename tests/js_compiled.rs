@@ -2048,3 +2048,86 @@ fn es2018_async_generators_for_await_of_yield_star_and_close_semantics() {
         r#"{"intrinsics":["AsyncGeneratorFunction",1,true,"[object AsyncGeneratorFunction]","[object AsyncGenerator]",true,"function","anonymous"],"results":[[{"value":10,"done":false},{"value":99,"done":false},{"value":20,"done":false},{"value":"end","done":true},{"done":true}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true},["before-resolve","finally"]],{"value":"early","done":true},"rej:early-err",true,{"a":[10,20,30],"b":["p","q","r"],"c":[1,2],"breakClosed":true,"cAll":[1,2,3,4,5],"valueAccessedAfterDone":false,"throwClosed":true,"caught":"body-err:1","syncClosedOnRej":true,"syncCaught":"val-rej"},["i1","i2","inner-ret","s1","s2"],[50,51]],"stress":[600,600,11175]}"#
     );
 }
+
+#[test]
+fn wtf16_js_string_storage_surrogates_and_codepoints() {
+    let out = eval_one(
+        r#"
+        // 1. Astral characters have UTF-16 length 2, O(1) code-unit indexing, and codePointAt
+        const grin = "\u{1F600}";
+        const astralOk =
+            grin.length === 2 &&
+            grin.charCodeAt(0) === 0xD83D &&
+            grin.charCodeAt(1) === 0xDE00 &&
+            grin.codePointAt(0) === 0x1F600 &&
+            grin.codePointAt(1) === 0xDE00 &&
+            grin.codePointAt(2) === undefined &&
+            grin[0].charCodeAt(0) === 0xD83D &&
+            grin[1].charCodeAt(0) === 0xDE00 &&
+            String.fromCodePoint(0x1F600, 65) === grin + "A" &&
+            String.fromCharCode(0xD83D, 0xDE00) === grin;
+
+        // 2. Lone surrogates preserved losslessly through literals, templates, concat, slice, Map, JSON
+        const loneHi = "\uD800";
+        const loneLo = "\uDC00";
+        const paired = loneHi + loneLo;
+        const tpl = `a${loneHi}b`;
+        const m = new Map([[loneHi, 1], [loneLo, 2], ["\uFFFD", 3]]);
+        const loneOk =
+            loneHi.length === 1 &&
+            loneHi.charCodeAt(0) === 0xD800 &&
+            loneLo.charCodeAt(0) === 0xDC00 &&
+            loneHi !== loneLo &&
+            loneHi !== "\uFFFD" &&
+            paired.length === 2 &&
+            paired.codePointAt(0) === 0x10000 &&
+            tpl.length === 3 &&
+            tpl.charCodeAt(1) === 0xD800 &&
+            tpl.slice(1, 2) === loneHi &&
+            tpl.indexOf(loneHi) === 1 &&
+            tpl.lastIndexOf(loneHi) === 1 &&
+            tpl.includes(loneHi) &&
+            tpl.startsWith(loneHi, 1) &&
+            tpl.endsWith(loneHi, 2) &&
+            m.get(loneHi) === 1 &&
+            m.get(loneLo) === 2 &&
+            m.get("\uFFFD") === 3;
+
+        // 3. ES2019 well-formed JSON.stringify + JSON.parse surrogate preservation
+        const jsonOk =
+            JSON.stringify(loneHi) === '"\\ud800"' &&
+            JSON.stringify(loneLo) === '"\\udc00"' &&
+            JSON.stringify(paired) === '"' + paired + '"' &&
+            JSON.parse('"\\ud800"').charCodeAt(0) === 0xD800 &&
+            JSON.parse('"\\ud83d\\ude00"') === grin;
+
+        // 4. UTF-16 code-unit lexicographic comparison (0xD83D < 0xE000, whereas UTF-8 would invert!)
+        const cmpOk =
+            (grin < "\uE000") === true &&
+            ("\uE000" < grin) === false &&
+            (loneHi < "\uE000") === true;
+
+        // 5. StringIterator yields full surrogate pairs as 2-unit strings and lone surrogates as 1-unit
+        const iterItems = [..."A" + grin + loneHi + "Z"];
+        const iterOk =
+            iterItems.length === 4 &&
+            iterItems[0] === "A" &&
+            iterItems[1] === grin &&
+            iterItems[2] === loneHi &&
+            iterItems[3] === "Z";
+
+        // 6. String.fromCodePoint range validation
+        let cpErr = false;
+        try { String.fromCodePoint(0x110000); } catch (e) { cpErr = e instanceof RangeError; }
+
+        // 7. RegExp over lone surrogates & astral strings
+        const rxOk =
+            /^\uD800$/.test(loneHi) === true &&
+            /^.$/u.exec(grin)[0] === grin &&
+            grin.slice(0, 1).charCodeAt(0) === 0xD83D;
+
+        JSON.stringify([astralOk, loneOk, jsonOk, cmpOk, iterOk, cpErr, rxOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true,true,true]");
+}

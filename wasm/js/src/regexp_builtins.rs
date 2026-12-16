@@ -14,9 +14,10 @@ use crate::intern::{
     SYM_SOURCE, SYM_STICKY, SYM_UNICODE, SYM_WK_MATCH, SYM_WK_MATCH_ALL, SYM_WK_REPLACE,
     SYM_WK_SEARCH, SYM_WK_SPECIES, SYM_WK_SPLIT,
 };
+use crate::js_string::JsString;
 use crate::regexp_bridge::{
-    FLAG_GLOBAL, FLAG_HAS_INDICES, FLAG_STICKY, advance_string_index, compile,
-    escape_regexp_pattern, exec_str, flags_to_string, slice_by_utf16, utf16_len,
+    FLAG_GLOBAL, FLAG_HAS_INDICES, FLAG_STICKY, advance_js_string_index, compile,
+    escape_regexp_pattern, flags_to_string,
 };
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{JsResult, JsThrow, JsValue, to_integer_or_infinity, to_uint32};
@@ -378,7 +379,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
     let saved_sp = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         root_push(rt, s_val)?;
-        let length = utf16_len(rt.heap.get_string(s_ref)) as u64;
+        let length = rt.heap.get_string(s_ref).utf16_len() as u64;
         let last_index_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
         let mut last_index = to_length_u64(rt, last_index_val)?;
 
@@ -396,7 +397,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
             return Ok(JsValue::NULL);
         }
 
-        let Some(groups) = exec_str(
+        let Some(groups) = crate::regexp_bridge::exec_js_string(
             handle,
             usize::from(capture_count) + 1,
             rt.heap.get_string(s_ref),
@@ -429,7 +430,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
         );
         rt.define_own_data_property(arr_ref, SYM_INPUT, s_val, PropertyAttrs::DATA_DEFAULT);
 
-        let full_slice = slice_by_utf16(rt.heap.get_string(s_ref), match_start, match_end);
+        let full_slice = rt.heap.get_string(s_ref).slice_u16(match_start, match_end);
         let full_match = rt.alloc_string(full_slice);
         push_array_elem(rt, arr_ref, full_match);
 
@@ -437,7 +438,10 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
             let elem = if gs < 0 || ge < 0 {
                 JsValue::UNDEFINED
             } else {
-                let cap_slice = slice_by_utf16(rt.heap.get_string(s_ref), gs as usize, ge as usize);
+                let cap_slice = rt
+                    .heap
+                    .get_string(s_ref)
+                    .slice_u16(gs as usize, ge as usize);
                 rt.alloc_string(cap_slice)
             };
             push_array_elem(rt, arr_ref, elem);
@@ -527,7 +531,7 @@ pub fn regexp_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) -> JsResul
     let s_js = if s_val.is_string() {
         s_val
     } else {
-        let s = rt.to_string_rust(s_val)?;
+        let s = rt.to_js_string(s_val)?;
         rt.alloc_string(s)
     };
     regexp_builtin_exec(rt, rx_val, s_js)
@@ -546,7 +550,7 @@ pub fn regexp_proto_exec(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) -> 
     let s_js = if arg0.is_string() {
         arg0
     } else {
-        let s = rt.to_string_rust(arg0)?;
+        let s = rt.to_js_string(arg0)?;
         rt.alloc_string(s)
     };
     regexp_builtin_exec(rt, this_arg, s_js)
@@ -558,8 +562,12 @@ pub fn regexp_proto_test(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) -> 
         rt.throw_type_error("RegExp.prototype.test called on non-object");
         return Err(JsThrow);
     }
-    let s = rt.to_string_rust(arg0)?;
-    let s_val = rt.alloc_string(s);
+    let s_val = if arg0.is_string() {
+        arg0
+    } else {
+        let s = rt.to_js_string(arg0)?;
+        rt.alloc_string(s)
+    };
     let saved = rt.shadow.sp();
     root_push(rt, s_val)?;
     let res = regexp_exec(rt, this_arg, s_val);
@@ -573,7 +581,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
         rt.throw_type_error("RegExp.prototype[Symbol.match] called on non-object");
         return Err(JsThrow);
     }
-    let s_str = rt.to_string_rust(arg0)?;
+    let s_str = rt.to_js_string(arg0)?;
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
@@ -608,7 +616,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
                     return Err(e);
                 }
             };
-            let match_str = match rt.to_string_rust(m0_val) {
+            let match_str = match rt.to_js_string(m0_val) {
                 Ok(s) => s,
                 Err(e) => {
                     rt.shadow.pop_to(r_sp);
@@ -623,7 +631,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
             if is_empty {
                 let li_val = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
                 let this_idx = to_length_u64(rt, li_val)?;
-                let next_idx = advance_string_index(&s_str, this_idx, full_unicode);
+                let next_idx = advance_js_string_index(&s_str, this_idx, full_unicode);
                 rt.set_property_sym(
                     this_arg,
                     SYM_LAST_INDEX,
@@ -647,7 +655,7 @@ pub fn regexp_proto_match_all(
         rt.throw_type_error("RegExp.prototype[Symbol.matchAll] called on non-object");
         return Err(JsThrow);
     }
-    let s_str = rt.to_string_rust(arg0)?;
+    let s_str = rt.to_js_string(arg0)?;
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
@@ -727,8 +735,11 @@ pub fn regexp_string_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
             if m0_str.is_empty() {
                 let li_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
                 let this_idx = to_length_u64(rt, li_val)?;
-                let s_str = rt.heap.get_string(data.string).to_owned();
-                let next_idx = advance_string_index(&s_str, this_idx, data.unicode);
+                let next_idx = crate::regexp_bridge::advance_js_string_index(
+                    rt.heap.get_string(data.string),
+                    this_idx,
+                    data.unicode,
+                );
                 rt.set_property_sym(
                     rx_val,
                     SYM_LAST_INDEX,
@@ -757,7 +768,7 @@ pub fn regexp_proto_search(
         rt.throw_type_error("RegExp.prototype[Symbol.search] called on non-object");
         return Err(JsThrow);
     }
-    let s_str = rt.to_string_rust(arg0)?;
+    let s_str = rt.to_js_string(arg0)?;
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
@@ -795,13 +806,13 @@ pub fn regexp_proto_replace(
         rt.throw_type_error("RegExp.prototype[Symbol.replace] called on non-object");
         return Err(JsThrow);
     }
-    let s_str = rt.to_string_rust(arg0)?;
-    let length_s = utf16_len(&s_str);
+    let s_str = rt.to_js_string(arg0)?;
+    let length_s = s_str.utf16_len();
     let functional_replace = rt.is_callable(arg1);
     let replace_str = if !functional_replace {
-        rt.to_string_rust(arg1)?
+        rt.to_js_string(arg1)?
     } else {
-        String::new()
+        JsString::empty()
     };
 
     let saved = rt.shadow.sp();
@@ -838,11 +849,11 @@ pub fn regexp_proto_replace(
                 break;
             }
             let m0 = rt.get_property_val(result, JsValue::from_i32(0))?;
-            let m0_str = rt.to_string_rust(m0)?;
+            let m0_str = rt.to_js_string(m0)?;
             if m0_str.is_empty() {
                 let li_val = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
                 let this_idx = to_length_u64(rt, li_val)?;
-                let next_idx = advance_string_index(&s_str, this_idx, full_unicode);
+                let next_idx = advance_js_string_index(&s_str, this_idx, full_unicode);
                 rt.set_property_sym(
                     this_arg,
                     SYM_LAST_INDEX,
@@ -852,7 +863,7 @@ pub fn regexp_proto_replace(
             }
         }
 
-        let mut accumulated = String::new();
+        let mut accumulated: Vec<u16> = Vec::new();
         let mut next_source_pos = 0usize;
         for r_idx in 0..results_count {
             let result = match &rt.heap.get_object(results_ref).kind {
@@ -864,8 +875,8 @@ pub fn regexp_proto_replace(
                 let len_val = rt.get_property_sym(result, SYM_LENGTH)?;
                 let n_captures = (to_length_u64(rt, len_val)? as usize).saturating_sub(1);
                 let m0_val = rt.get_property_val(result, JsValue::from_i32(0))?;
-                let matched = rt.to_string_rust(m0_val)?;
-                let match_length = utf16_len(&matched);
+                let matched = rt.to_js_string(m0_val)?;
+                let match_length = matched.utf16_len();
                 let idx_val = rt.get_property_sym(result, SYM_INDEX)?;
                 let pos_f = to_integer_or_infinity(rt.to_number(idx_val)?);
                 let position = if pos_f <= 0.0 {
@@ -876,13 +887,13 @@ pub fn regexp_proto_replace(
                     pos_f as usize
                 };
 
-                let mut captures: Vec<Option<String>> = Vec::with_capacity(n_captures);
+                let mut captures: Vec<Option<JsString>> = Vec::with_capacity(n_captures);
                 for n in 1..=n_captures {
                     let cap_v = rt.get_property_val(result, JsValue::from_number(n as f64))?;
                     if cap_v.is_undefined() {
                         captures.push(None);
                     } else {
-                        captures.push(Some(rt.to_string_rust(cap_v)?));
+                        captures.push(Some(rt.to_js_string(cap_v)?));
                     }
                 }
                 let named_captures = rt.get_property_sym(result, SYM_GROUPS)?;
@@ -910,7 +921,7 @@ pub fn regexp_proto_replace(
                         call_args.push(named_captures);
                     }
                     let rv = rt.call_value(arg1, JsValue::UNDEFINED, &call_args)?;
-                    rt.to_string_rust(rv)?
+                    rt.to_js_string(rv)?
                 } else {
                     let nc_obj = if named_captures.is_undefined() {
                         JsValue::UNDEFINED
@@ -932,8 +943,10 @@ pub fn regexp_proto_replace(
                 };
 
                 if position >= next_source_pos {
-                    accumulated.push_str(&slice_by_utf16(&s_str, next_source_pos, position));
-                    accumulated.push_str(&replacement);
+                    s_str
+                        .slice_u16(next_source_pos, position)
+                        .push_units_to(&mut accumulated);
+                    replacement.push_units_to(&mut accumulated);
                     next_source_pos = position + match_length;
                 }
                 Ok(())
@@ -942,9 +955,11 @@ pub fn regexp_proto_replace(
             step_res?;
         }
         if next_source_pos < length_s {
-            accumulated.push_str(&slice_by_utf16(&s_str, next_source_pos, length_s));
+            s_str
+                .slice_u16(next_source_pos, length_s)
+                .push_units_to(&mut accumulated);
         }
-        Ok(rt.alloc_string(accumulated))
+        Ok(rt.alloc_string(JsString::from_utf16(accumulated)))
     })();
     rt.shadow.pop_to(saved);
     res
@@ -961,7 +976,7 @@ pub fn regexp_proto_split(
         rt.throw_type_error("RegExp.prototype[Symbol.split] called on non-object");
         return Err(JsThrow);
     }
-    let s_str = rt.to_string_rust(arg0)?;
+    let s_str = rt.to_js_string(arg0)?;
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
@@ -970,7 +985,7 @@ pub fn regexp_proto_split(
         root_push(rt, species)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
         let flags_str = rt.to_string_rust(flags_v)?;
-        let unicode_matching = flags_str.contains('u');
+        let unicode_matching = flags_str.contains('u') || flags_str.contains('v');
         let new_flags = if flags_str.contains('y') {
             flags_str
         } else {
@@ -990,7 +1005,7 @@ pub fn regexp_proto_split(
         if lim == 0 {
             return Ok(out_val);
         }
-        let size = utf16_len(&s_str);
+        let size = s_str.utf16_len();
         if size == 0 {
             let z = regexp_exec(rt, splitter, s_val)?;
             if z.is_null() {
@@ -1011,7 +1026,7 @@ pub fn regexp_proto_split(
             )?;
             let z = regexp_exec(rt, splitter, s_val)?;
             if z.is_null() {
-                q = advance_string_index(&s_str, q as u64, unicode_matching) as usize;
+                q = advance_js_string_index(&s_str, q as u64, unicode_matching) as usize;
                 continue;
             }
             let z_sp = rt.shadow.sp();
@@ -1030,10 +1045,10 @@ pub fn regexp_proto_split(
             };
             if e == p {
                 rt.shadow.pop_to(z_sp);
-                q = advance_string_index(&s_str, q as u64, unicode_matching) as usize;
+                q = advance_js_string_index(&s_str, q as u64, unicode_matching) as usize;
                 continue;
             }
-            let t = rt.alloc_string(slice_by_utf16(&s_str, p, q));
+            let t = rt.alloc_string(s_str.slice_u16(p, q));
             push_array_elem(rt, out_ref, t);
             len_a += 1;
             if len_a == lim {
@@ -1070,7 +1085,7 @@ pub fn regexp_proto_split(
             rt.shadow.pop_to(z_sp);
             q = p;
         }
-        let tail = rt.alloc_string(slice_by_utf16(&s_str, p, size));
+        let tail = rt.alloc_string(s_str.slice_u16(p, size));
         push_array_elem(rt, out_ref, tail);
         Ok(out_val)
     })();
@@ -1081,67 +1096,67 @@ pub fn regexp_proto_split(
 /// ECMA-262 22.1.3.18.1 `GetSubstitution(matched, str, position, captures, namedCaptures, replacementTemplate)`.
 pub fn get_substitution(
     rt: &mut Runtime,
-    matched: &str,
-    full_str: &str,
+    matched: &JsString,
+    full_str: &JsString,
     position_u16: usize,
-    captures: &[Option<String>],
+    captures: &[Option<JsString>],
     named_captures: JsValue,
-    template: &str,
-) -> JsResult<String> {
-    if !template.contains('$') {
-        return Ok(template.to_owned());
+    template: &JsString,
+) -> JsResult<JsString> {
+    let tpl_units = template.to_utf16_vec();
+    if !tpl_units.contains(&(b'$' as u16)) {
+        return Ok(template.clone());
     }
-    let bytes = template.as_bytes();
-    let len = bytes.len();
-    let match_len = utf16_len(matched);
-    let str_len = utf16_len(full_str);
+    let len = tpl_units.len();
+    let match_len = matched.utf16_len();
+    let str_len = full_str.utf16_len();
     let tail_pos = position_u16 + match_len;
     let m = captures.len();
 
-    let mut out = String::with_capacity(len + 16);
+    let mut out: Vec<u16> = Vec::with_capacity(len + 16);
     let mut i = 0usize;
     while i < len {
-        if bytes[i] != b'$' {
-            let next_dollar = bytes[i..]
+        if tpl_units[i] != u16::from(b'$') {
+            let next_dollar = tpl_units[i..]
                 .iter()
-                .position(|&b| b == b'$')
+                .position(|&u| u == u16::from(b'$'))
                 .map_or(len, |off| i + off);
-            out.push_str(&template[i..next_dollar]);
+            out.extend_from_slice(&tpl_units[i..next_dollar]);
             i = next_dollar;
             continue;
         }
         if i + 1 >= len {
-            out.push('$');
+            out.push(u16::from(b'$'));
             break;
         }
-        match bytes[i + 1] {
-            b'$' => {
-                out.push('$');
+        match tpl_units[i + 1] {
+            0x24 /* '$' */ => {
+                out.push(u16::from(b'$'));
                 i += 2;
             }
-            b'&' => {
-                out.push_str(matched);
+            0x26 /* '&' */ => {
+                matched.push_units_to(&mut out);
                 i += 2;
             }
-            b'`' => {
-                out.push_str(&slice_by_utf16(full_str, 0, position_u16));
+            0x60 /* '`' */ => {
+                full_str.slice_u16(0, position_u16).push_units_to(&mut out);
                 i += 2;
             }
-            b'\'' => {
+            0x27 /* '\'' */ => {
                 if tail_pos < str_len {
-                    out.push_str(&slice_by_utf16(full_str, tail_pos, str_len));
+                    full_str.slice_u16(tail_pos, str_len).push_units_to(&mut out);
                 }
                 i += 2;
             }
-            b'0'..=b'9' => {
-                let d1 = (bytes[i + 1] - b'0') as usize;
-                let has_d2 = i + 2 < len && bytes[i + 2].is_ascii_digit();
+            0x30..=0x39 /* '0'..='9' */ => {
+                let d1 = (tpl_units[i + 1] - 0x30) as usize;
+                let has_d2 = i + 2 < len && (0x30..=0x39).contains(&tpl_units[i + 2]);
                 if has_d2 {
-                    let d2 = (bytes[i + 2] - b'0') as usize;
+                    let d2 = (tpl_units[i + 2] - 0x30) as usize;
                     let nn = d1 * 10 + d2;
                     if nn >= 1 && nn <= m {
                         if let Some(cap) = &captures[nn - 1] {
-                            out.push_str(cap);
+                            cap.push_units_to(&mut out);
                         }
                         i += 3;
                         continue;
@@ -1149,38 +1164,44 @@ pub fn get_substitution(
                 }
                 if d1 >= 1 && d1 <= m {
                     if let Some(cap) = &captures[d1 - 1] {
-                        out.push_str(cap);
+                        cap.push_units_to(&mut out);
                     }
                     i += 2;
                 } else {
-                    out.push('$');
+                    out.push(u16::from(b'$'));
                     i += 1;
                 }
             }
-            b'<' => {
+            0x3C /* '<' */ => {
                 if named_captures.is_undefined() {
-                    out.push_str("$<");
+                    out.push(u16::from(b'$'));
+                    out.push(u16::from(b'<'));
                     i += 2;
-                } else if let Some(gt_rel) = bytes[i + 2..].iter().position(|&b| b == b'>') {
-                    let group_name = &template[i + 2..i + 2 + gt_rel];
-                    let sym = rt.interner.intern(group_name);
+                } else if let Some(gt_rel) =
+                    tpl_units[i + 2..].iter().position(|&u| u == u16::from(b'>'))
+                {
+                    let group_name =
+                        JsString::from_utf16(tpl_units[i + 2..i + 2 + gt_rel].to_vec())
+                            .to_property_key_string();
+                    let sym = rt.interner.intern(&group_name);
                     let cap_v = rt.get_property_sym(named_captures, sym)?;
                     if !cap_v.is_undefined() {
-                        out.push_str(&rt.to_string_rust(cap_v)?);
+                        rt.to_js_string(cap_v)?.push_units_to(&mut out);
                     }
                     i = i + 2 + gt_rel + 1;
                 } else {
-                    out.push_str("$<");
+                    out.push(u16::from(b'$'));
+                    out.push(u16::from(b'<'));
                     i += 2;
                 }
             }
             _ => {
-                out.push('$');
+                out.push(u16::from(b'$'));
                 i += 1;
             }
         }
     }
-    Ok(out)
+    Ok(JsString::from_utf16(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,30 +1317,6 @@ pub fn string_proto_search(
     res
 }
 
-/// Finds the first UTF-16 code-unit index of `needle` in `haystack` starting at
-/// UTF-16 offset `from_u16`.
-fn find_utf16_index(haystack: &str, needle: &str, from_u16: usize) -> Option<usize> {
-    let hay_len = utf16_len(haystack);
-    if from_u16 > hay_len {
-        return None;
-    }
-    if needle.is_empty() {
-        return Some(from_u16);
-    }
-    if haystack.is_ascii() && needle.is_ascii() {
-        return haystack[from_u16..].find(needle).map(|off| from_u16 + off);
-    }
-    let hay_u16: Vec<u16> = haystack.encode_utf16().collect();
-    let ndl_u16: Vec<u16> = needle.encode_utf16().collect();
-    if ndl_u16.len() > hay_u16.len().saturating_sub(from_u16) {
-        return None;
-    }
-    hay_u16[from_u16..]
-        .windows(ndl_u16.len())
-        .position(|w| w == ndl_u16.as_slice())
-        .map(|off| from_u16 + off)
-}
-
 /// `String.prototype.replace(searchValue, replaceValue)` (ECMA-262 22.1.3.18).
 pub fn string_proto_replace(
     rt: &mut Runtime,
@@ -1333,20 +1330,20 @@ pub fn string_proto_replace(
     {
         return rt.call_value(replacer, arg0, &[this_arg, arg1]);
     }
-    let s = rt.to_string_rust(this_arg)?;
-    let search_str = rt.to_string_rust(arg0)?;
+    let s = rt.to_js_string(this_arg)?;
+    let search_str = rt.to_js_string(arg0)?;
     let functional = rt.is_callable(arg1);
     let replace_str = if !functional {
-        rt.to_string_rust(arg1)?
+        rt.to_js_string(arg1)?
     } else {
-        String::new()
+        JsString::empty()
     };
-    let Some(pos) = find_utf16_index(&s, &search_str, 0) else {
+    let Some(pos) = s.index_of_u16(&search_str, 0) else {
         return Ok(rt.alloc_string(s));
     };
     let replacement = if functional {
         let saved = rt.shadow.sp();
-        let res = (|| -> JsResult<String> {
+        let res = (|| -> JsResult<JsString> {
             let mv = rt.alloc_string(search_str.clone());
             root_push(rt, mv)?;
             let sv = rt.alloc_string(s.clone());
@@ -1356,7 +1353,7 @@ pub fn string_proto_replace(
                 JsValue::UNDEFINED,
                 &[mv, JsValue::from_number(pos as f64), sv],
             )?;
-            rt.to_string_rust(rv)
+            rt.to_js_string(rv)
         })();
         rt.shadow.pop_to(saved);
         res?
@@ -1371,12 +1368,13 @@ pub fn string_proto_replace(
             &replace_str,
         )?
     };
-    let s_len = utf16_len(&s);
-    let end = pos + utf16_len(&search_str);
-    let mut out = slice_by_utf16(&s, 0, pos);
-    out.push_str(&replacement);
-    out.push_str(&slice_by_utf16(&s, end, s_len));
-    Ok(rt.alloc_string(out))
+    let s_len = s.utf16_len();
+    let end = pos + search_str.utf16_len();
+    let mut out = Vec::with_capacity(s_len + replacement.utf16_len());
+    s.slice_u16(0, pos).push_units_to(&mut out);
+    replacement.push_units_to(&mut out);
+    s.slice_u16(end, s_len).push_units_to(&mut out);
+    Ok(rt.alloc_string(JsString::from_utf16(out)))
 }
 
 /// `String.prototype.replaceAll(searchValue, replaceValue)` (ECMA-262 22.1.3.19).
@@ -1393,25 +1391,25 @@ pub fn string_proto_replace_all(
             return rt.call_value(replacer, arg0, &[this_arg, arg1]);
         }
     }
-    let s = rt.to_string_rust(this_arg)?;
-    let search_str = rt.to_string_rust(arg0)?;
+    let s = rt.to_js_string(this_arg)?;
+    let search_str = rt.to_js_string(arg0)?;
     let functional = rt.is_callable(arg1);
     let replace_str = if !functional {
-        rt.to_string_rust(arg1)?
+        rt.to_js_string(arg1)?
     } else {
-        String::new()
+        JsString::empty()
     };
 
-    let s_len = utf16_len(&s);
-    let search_len = utf16_len(&search_str);
+    let s_len = s.utf16_len();
+    let search_len = search_str.utf16_len();
     let advance = search_len.max(1);
     let mut positions: Vec<usize> = Vec::new();
-    let mut cur = find_utf16_index(&s, &search_str, 0);
+    let mut cur = s.index_of_u16(&search_str, 0);
     while let Some(pos) = cur {
         positions.push(pos);
         let next_from = pos + advance;
         cur = if next_from <= s_len {
-            find_utf16_index(&s, &search_str, next_from)
+            s.index_of_u16(&search_str, next_from)
         } else {
             None
         };
@@ -1423,7 +1421,7 @@ pub fn string_proto_replace_all(
         root_push(rt, s_val)?;
         let search_val = rt.alloc_string(search_str.clone());
         root_push(rt, search_val)?;
-        let mut out = String::new();
+        let mut out: Vec<u16> = Vec::new();
         let mut end_of_last = 0usize;
         for pos in positions {
             let replacement = if functional {
@@ -1432,7 +1430,7 @@ pub fn string_proto_replace_all(
                     JsValue::UNDEFINED,
                     &[search_val, JsValue::from_number(pos as f64), s_val],
                 )?;
-                rt.to_string_rust(rv)?
+                rt.to_js_string(rv)?
             } else {
                 get_substitution(
                     rt,
@@ -1444,14 +1442,14 @@ pub fn string_proto_replace_all(
                     &replace_str,
                 )?
             };
-            out.push_str(&slice_by_utf16(&s, end_of_last, pos));
-            out.push_str(&replacement);
+            s.slice_u16(end_of_last, pos).push_units_to(&mut out);
+            replacement.push_units_to(&mut out);
             end_of_last = pos + search_len;
         }
         if end_of_last < s_len {
-            out.push_str(&slice_by_utf16(&s, end_of_last, s_len));
+            s.slice_u16(end_of_last, s_len).push_units_to(&mut out);
         }
-        Ok(rt.alloc_string(out))
+        Ok(rt.alloc_string(JsString::from_utf16(out)))
     })();
     rt.shadow.pop_to(saved);
     res
@@ -1470,13 +1468,13 @@ pub fn string_proto_split(
     {
         return rt.call_value(splitter, arg0, &[this_arg, arg1]);
     }
-    let s = rt.to_string_rust(this_arg)?;
+    let s = rt.to_js_string(this_arg)?;
     let lim = if arg1.is_undefined() {
         u32::MAX
     } else {
         to_uint32(rt.to_number(arg1)?)
     };
-    let r = rt.to_string_rust(arg0)?;
+    let r = rt.to_js_string(arg0)?;
     let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
     if lim == 0 {
         rt.shadow.pop_to(saved_sp);
@@ -1488,8 +1486,8 @@ pub fn string_proto_split(
         rt.shadow.pop_to(saved_sp);
         return Ok(out_val);
     }
-    let s_len = utf16_len(&s);
-    let r_len = utf16_len(&r);
+    let s_len = s.utf16_len();
+    let r_len = r.utf16_len();
     if s_len == 0 {
         if r_len != 0 {
             let sv = rt.alloc_string(s);
@@ -1499,10 +1497,9 @@ pub fn string_proto_split(
         return Ok(out_val);
     }
     if r_len == 0 {
-        // Split into individual UTF-16 code units (or chars for BMP/ASCII) up to `lim`.
         let count = s_len.min(lim as usize);
         for i in 0..count {
-            let sv = rt.alloc_string(slice_by_utf16(&s, i, i + 1));
+            let sv = rt.alloc_string(s.slice_u16(i, i + 1));
             push_array_elem(rt, out_ref, sv);
         }
         rt.shadow.pop_to(saved_sp);
@@ -1511,8 +1508,8 @@ pub fn string_proto_split(
     let mut len_a = 0u32;
     let mut p = 0usize;
     let mut q = 0usize;
-    while let Some(pos) = find_utf16_index(&s, &r, q) {
-        let sv = rt.alloc_string(slice_by_utf16(&s, p, pos));
+    while let Some(pos) = s.index_of_u16(&r, q) {
+        let sv = rt.alloc_string(s.slice_u16(p, pos));
         push_array_elem(rt, out_ref, sv);
         len_a += 1;
         if len_a == lim {
@@ -1522,7 +1519,7 @@ pub fn string_proto_split(
         p = pos + r_len;
         q = p;
     }
-    let tail = rt.alloc_string(slice_by_utf16(&s, p, s_len));
+    let tail = rt.alloc_string(s.slice_u16(p, s_len));
     push_array_elem(rt, out_ref, tail);
     rt.shadow.pop_to(saved_sp);
     Ok(out_val)

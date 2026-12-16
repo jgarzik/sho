@@ -447,7 +447,7 @@ impl Runtime {
         }
     }
 
-    pub fn alloc_string(&mut self, s: String) -> JsValue {
+    pub fn alloc_string(&mut self, s: impl Into<crate::js_string::JsString>) -> JsValue {
         self.maybe_gc();
         JsValue::from_string(self.heap.alloc_string(s))
     }
@@ -772,7 +772,7 @@ impl Runtime {
     /// Converts an arbitrary property key `JsValue` into a [`SymId`] per ECMA-262 `ToPropertyKey`.
     pub fn to_property_key(&mut self, key: JsValue) -> JsResult<SymId> {
         if let Some(s_ref) = key.as_string_ref() {
-            let s = self.heap.get_string(s_ref).to_owned();
+            let s = self.heap.get_string(s_ref).to_property_key_string();
             return Ok(self.interner.intern(&s));
         }
         if let Some(sym_id) = key.as_symbol_id() {
@@ -782,7 +782,7 @@ impl Runtime {
         if let Some(sym_id) = prim.as_symbol_id() {
             return Ok(SymId::from_js_symbol(sym_id));
         }
-        let s = self.to_string_rust(prim)?;
+        let s = self.to_js_string(prim)?.to_property_key_string();
         Ok(self.interner.intern(&s))
     }
 
@@ -822,23 +822,17 @@ impl Runtime {
         // String exotic own properties: `length` and integer character indices.
         if let Some(s_ref) = val.as_string_ref() {
             if key == SYM_LENGTH {
-                let s = self.heap.get_string(s_ref);
-                let len = if s.is_ascii() {
-                    s.len()
-                } else {
-                    s.encode_utf16().count()
-                };
+                let len = self.heap.get_string(s_ref).utf16_len();
                 return Ok(JsValue::from_number(len as f64));
             }
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
             {
-                let s = self.heap.get_string(s_ref);
-                let ch = if s.is_ascii() {
-                    s.as_bytes().get(idx).map(|&b| (b as char).to_string())
-                } else {
-                    s.chars().nth(idx).map(|c| c.to_string())
-                };
+                let ch = self
+                    .heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx)
+                    .map(crate::js_string::JsString::from_code_unit);
                 if let Some(ch_s) = ch {
                     return Ok(self.alloc_string(ch_s));
                 }
@@ -934,12 +928,11 @@ impl Runtime {
                 return Ok(v);
             }
             if let Some(s_ref) = val.as_string_ref() {
-                let s = self.heap.get_string(s_ref);
-                let ch = if s.is_ascii() {
-                    s.as_bytes().get(idx).map(|&b| (b as char).to_string())
-                } else {
-                    s.chars().nth(idx).map(|c| c.to_string())
-                };
+                let ch = self
+                    .heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx)
+                    .map(crate::js_string::JsString::from_code_unit);
                 if let Some(ch_s) = ch {
                     return Ok(self.alloc_string(ch_s));
                 }
@@ -1667,7 +1660,7 @@ impl Runtime {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         if let Some(s_ref) = val.as_string_ref() {
-            let len = self.heap.get_string(s_ref).chars().count();
+            let len = self.heap.get_string(s_ref).utf16_len();
             for i in 0..len {
                 let k = i.to_string();
                 seen.insert(k.clone());
@@ -2129,7 +2122,14 @@ impl Runtime {
             TAG_UNDEFINED => Ok(f64::NAN),
             TAG_NULL => Ok(0.0),
             TAG_BOOL => Ok(if val.lo_u32() != 0 { 1.0 } else { 0.0 }),
-            TAG_STRING => Ok(string_to_number(self.heap.get_string(GcRef(val.lo_u32())))),
+            TAG_STRING => {
+                let s = self.heap.get_string(GcRef(val.lo_u32()));
+                if let Some(ascii) = s.as_ascii_str() {
+                    Ok(string_to_number(ascii))
+                } else {
+                    Ok(string_to_number(&s.to_rust_string_lossy()))
+                }
+            }
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a number");
                 Err(JsThrow)
@@ -2139,6 +2139,34 @@ impl Runtime {
                 self.to_number(prim)
             }
             _ => Ok(f64::NAN),
+        }
+    }
+
+    pub fn to_js_string(&mut self, val: JsValue) -> JsResult<crate::js_string::JsString> {
+        if let Some(i) = val.as_int() {
+            return Ok(crate::js_string::JsString::Ascii(i.to_string()));
+        }
+        if val.is_f64() {
+            return Ok(crate::js_string::JsString::Ascii(format_number(
+                f64::from_bits(val.to_bits()),
+            )));
+        }
+        match val.hi_tag() {
+            TAG_UNDEFINED => Ok(crate::js_string::JsString::Ascii("undefined".to_owned())),
+            TAG_NULL => Ok(crate::js_string::JsString::Ascii("null".to_owned())),
+            TAG_BOOL => Ok(crate::js_string::JsString::Ascii(
+                if val.lo_u32() != 0 { "true" } else { "false" }.to_owned(),
+            )),
+            TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).clone()),
+            TAG_SYMBOL => {
+                self.throw_type_error("Cannot convert a Symbol value to a string");
+                Err(JsThrow)
+            }
+            TAG_OBJECT => {
+                let prim = self.to_primitive_hint(val, ToPrimitiveHint::String)?;
+                self.to_js_string(prim)
+            }
+            _ => Ok(crate::js_string::JsString::Ascii("undefined".to_owned())),
         }
     }
 
@@ -2153,7 +2181,10 @@ impl Runtime {
             TAG_UNDEFINED => Ok("undefined".to_owned()),
             TAG_NULL => Ok("null".to_owned()),
             TAG_BOOL => Ok(if val.lo_u32() != 0 { "true" } else { "false" }.to_owned()),
-            TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).to_owned()),
+            TAG_STRING => Ok(self
+                .heap
+                .get_string(GcRef(val.lo_u32()))
+                .to_rust_string_lossy()),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a string");
                 Err(JsThrow)
@@ -2264,11 +2295,7 @@ impl Runtime {
             return splitmix64(bits ^ 0x4e55_4d42_4552_0001);
         }
         if let Some(s_ref) = v.as_string_ref() {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for &b in self.heap.get_string(s_ref).as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
+            let h = self.heap.get_string(s_ref).hash_fnv1a();
             return splitmix64(h ^ 0x5354_5249_4e47_0002);
         }
         splitmix64(v.to_bits())
@@ -2321,29 +2348,26 @@ impl Runtime {
         }
         // Fast zero-temporary paths for common String + String / String + Int50 concatenations.
         if let (Some(ls_ref), Some(rs_ref)) = (lhs.as_string_ref(), rhs.as_string_ref()) {
-            let ls = self.heap.get_string(ls_ref);
-            let rs = self.heap.get_string(rs_ref);
-            let mut out = String::with_capacity(ls.len() + rs.len());
-            out.push_str(ls);
-            out.push_str(rs);
+            let out = self
+                .heap
+                .get_string(ls_ref)
+                .concat(self.heap.get_string(rs_ref));
             return Ok(self.alloc_string(out));
         }
         if let (Some(ls_ref), Some(ri)) = (lhs.as_string_ref(), rhs.as_int()) {
             let mut buf = [0u8; 24];
             let num_s = fmt_i64_stack(ri, &mut buf);
-            let ls = self.heap.get_string(ls_ref);
-            let mut out = String::with_capacity(ls.len() + num_s.len());
-            out.push_str(ls);
-            out.push_str(num_s);
+            let out = self
+                .heap
+                .get_string(ls_ref)
+                .concat(&crate::js_string::JsString::Ascii(num_s.to_owned()));
             return Ok(self.alloc_string(out));
         }
         if let (Some(li), Some(rs_ref)) = (lhs.as_int(), rhs.as_string_ref()) {
             let mut buf = [0u8; 24];
             let num_s = fmt_i64_stack(li, &mut buf);
-            let rs = self.heap.get_string(rs_ref);
-            let mut out = String::with_capacity(num_s.len() + rs.len());
-            out.push_str(num_s);
-            out.push_str(rs);
+            let out = crate::js_string::JsString::Ascii(num_s.to_owned())
+                .concat(self.heap.get_string(rs_ref));
             return Ok(self.alloc_string(out));
         }
         let saved_sp = self.shadow.sp();
@@ -2365,12 +2389,10 @@ impl Runtime {
             return Err(JsThrow);
         }
         let res = if lp.is_string() || rp.is_string() {
-            let ls = self.to_string_rust(lp);
-            let rs = ls.and_then(|ls| self.to_string_rust(rp).map(|rs| (ls, rs)));
+            let ls = self.to_js_string(lp);
+            let rs = ls.and_then(|ls| self.to_js_string(rp).map(|rs| (ls, rs)));
             rs.map(|(ls, rs)| {
-                let mut out = String::with_capacity(ls.len() + rs.len());
-                out.push_str(&ls);
-                out.push_str(&rs);
+                let out = ls.concat(&rs);
                 self.alloc_string(out)
             })
         } else {
@@ -2502,7 +2524,7 @@ impl Runtime {
         let res = if let (Some(sx), Some(sy)) = (px.as_string_ref(), py.as_string_ref()) {
             let a = self.heap.get_string(sx);
             let b = self.heap.get_string(sy);
-            Ok(Some(a.encode_utf16().lt(b.encode_utf16())))
+            Ok(Some(a < b))
         } else {
             self.to_number(px).and_then(|nx| {
                 self.to_number(py).map(|ny| {

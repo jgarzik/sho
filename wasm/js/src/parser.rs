@@ -570,7 +570,7 @@ impl Parser {
             }
             TokenKind::Str(s) => {
                 self.bump();
-                Ok(PropKey::Str(s))
+                Ok(PropKey::Str(s.to_property_key_string()))
             }
             TokenKind::Number(n) => {
                 self.bump();

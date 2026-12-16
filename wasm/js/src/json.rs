@@ -71,8 +71,9 @@ fn stringify_value_rooted(
         }));
     }
     if let Some(s_ref) = val.as_string_ref() {
-        let s = rt.heap.get_string(s_ref).to_owned();
-        return Ok(Some(escape_json_string(&s)));
+        let mut out = String::new();
+        rt.heap.get_string(s_ref).write_json_quoted(&mut out);
+        return Ok(Some(out));
     }
     if val.is_undefined() || val.is_symbol() {
         return Ok(None);
@@ -353,7 +354,7 @@ impl<'a> JsonParser<'a> {
                 return Err("Expected string key in JSON object".to_owned());
             }
             let key = match self.parse_string() {
-                Ok(k) => k,
+                Ok(k) => k.to_property_key_string(),
                 Err(e) => {
                     self.depth -= 1;
                     rt.shadow.pop_to(saved_sp);
@@ -396,14 +397,23 @@ impl<'a> JsonParser<'a> {
         Ok(obj_val)
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<crate::js_string::JsString, String> {
         self.pos += 1; // opening '"'
-        let mut out = String::new();
+        let mut units: Vec<u16> = Vec::new();
+        let mut all_ascii = true;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
-                return Ok(out);
+                return Ok(if all_ascii {
+                    let mut s = String::with_capacity(units.len());
+                    for u in units {
+                        s.push(u as u8 as char);
+                    }
+                    crate::js_string::JsString::Ascii(s)
+                } else {
+                    crate::js_string::JsString::Utf16(units)
+                });
             }
             if b < 0x20 {
                 return Err("Unescaped control character in JSON string".to_owned());
@@ -415,40 +425,31 @@ impl<'a> JsonParser<'a> {
                     .ok_or_else(|| "Unterminated JSON escape".to_owned())?;
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{08}'),
-                    b'f' => out.push('\u{0C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => units.push(u16::from(b'"')),
+                    b'\\' => units.push(u16::from(b'\\')),
+                    b'/' => units.push(u16::from(b'/')),
+                    b'b' => units.push(0x0008),
+                    b'f' => units.push(0x000C),
+                    b'n' => units.push(u16::from(b'\n')),
+                    b'r' => units.push(u16::from(b'\r')),
+                    b't' => units.push(u16::from(b'\t')),
                     b'u' => {
                         let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.src[self.pos..].starts_with("\\u")
-                        {
-                            let saved = self.pos;
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if (0xDC00..=0xDFFF).contains(&low) {
-                                let cp = 0x10000
-                                    + ((u32::from(code) - 0xD800) << 10)
-                                    + (u32::from(low) - 0xDC00);
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
-                                    continue;
-                                }
-                            }
-                            self.pos = saved;
+                        if code >= 0x80 {
+                            all_ascii = false;
                         }
-                        out.push(char::from_u32(u32::from(code)).unwrap_or('\u{FFFD}'));
+                        units.push(code);
                     }
                     _ => return Err(format!("Invalid JSON escape `\\{}`", esc as char)),
                 }
+            } else if b < 0x80 {
+                units.push(u16::from(b));
+                self.pos += 1;
             } else {
+                all_ascii = false;
                 let ch = self.src[self.pos..].chars().next().unwrap();
-                out.push(ch);
+                let mut buf = [0u16; 2];
+                units.extend_from_slice(ch.encode_utf16(&mut buf));
                 self.pos += ch.len_utf8();
             }
         }

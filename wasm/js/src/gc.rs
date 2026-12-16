@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+use crate::js_string::JsString;
 use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
 /// Fixed capacity of the 8-byte-aligned linear-memory shadow root stack
@@ -306,8 +307,10 @@ pub enum NativeFn {
     // String constructor & prototype
     StringCtor,
     StringFromCharCode,
+    StringFromCodePoint,
     StringProtoCharAt,
     StringProtoCharCodeAt,
+    StringProtoCodePointAt,
     StringProtoSlice,
     StringProtoSubstring,
     StringProtoIndexOf,
@@ -838,7 +841,7 @@ pub struct JsEnv {
 /// Tagged heap allocation stored in [`Heap`].
 #[derive(Clone, Debug)]
 pub enum HeapObj {
-    String(String),
+    String(JsString),
     Object(JsObject),
     Env(JsEnv),
     Accessor { getter: JsValue, setter: JsValue },
@@ -1007,8 +1010,8 @@ impl Heap {
     }
 
     #[inline]
-    pub fn alloc_string(&mut self, s: String) -> GcRef {
-        self.alloc(HeapObj::String(s))
+    pub fn alloc_string(&mut self, s: impl Into<JsString>) -> GcRef {
+        self.alloc(HeapObj::String(s.into()))
     }
 
     #[inline]
@@ -1048,9 +1051,9 @@ impl Heap {
     }
 
     #[inline]
-    pub fn get_string(&self, r: GcRef) -> &str {
+    pub fn get_string(&self, r: GcRef) -> &JsString {
         match self.get(r) {
-            HeapObj::String(s) => s.as_str(),
+            HeapObj::String(s) => s,
             _ => panic!("expected HeapObj::String"),
         }
     }

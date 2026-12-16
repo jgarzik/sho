@@ -26,6 +26,7 @@ use crate::ast::{
 };
 use crate::gc::{PropertyAttrs, ShapeTable, SuspendKind};
 use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
+use crate::js_string::JsString;
 use crate::parser::parse_program;
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime};
 use crate::value::{
@@ -64,7 +65,7 @@ pub struct PendingFuncMeta {
 pub struct CompiledProgram {
     pub wasm: Vec<u8>,
     pub funcs: Vec<PendingFuncMeta>,
-    pub const_strings: Vec<String>,
+    pub const_strings: Vec<JsString>,
 }
 
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
@@ -180,7 +181,7 @@ struct ModuleCompiler<'a> {
     wasm: WasmModuleBuilder,
     js_fn_type: u32,
     funcs: Vec<PendingFuncMeta>,
-    const_strings: Vec<String>,
+    const_strings: Vec<JsString>,
 }
 
 impl<'a> ModuleCompiler<'a> {
@@ -227,11 +228,15 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     fn intern_str_const(&mut self, s: &str) -> u32 {
+        self.intern_js_str_const(&JsString::from_str_slice(s))
+    }
+
+    fn intern_js_str_const(&mut self, s: &JsString) -> u32 {
         if let Some(pos) = self.const_strings.iter().position(|existing| existing == s) {
             return pos as u32;
         }
         let idx = self.const_strings.len() as u32;
-        self.const_strings.push(s.to_owned());
+        self.const_strings.push(s.clone());
         idx
     }
 
@@ -1498,6 +1503,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn emit_const_str(&mut self, s: &str, dst: u32) {
         let idx = self.mc.intern_str_const(s);
+        let f = self.mc.import_fn("js_rt_const_str", 4, false);
+        self.body.local_get(P_RT);
+        self.body.i32_const(self.mc.script_id as i32);
+        self.body.i32_const(idx as i32);
+        self.emit_abs_slot(dst);
+        self.body.call(f);
+    }
+
+    fn emit_const_js_str(&mut self, s: &JsString, dst: u32) {
+        let idx = self.mc.intern_js_str_const(s);
         let f = self.mc.import_fn("js_rt_const_str", 4, false);
         self.body.local_get(P_RT);
         self.body.i32_const(self.mc.script_id as i32);
@@ -5269,7 +5284,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Str(s) => {
-                self.emit_const_str(s, dst);
+                self.emit_const_js_str(s, dst);
                 Ok(())
             }
             Expr::RegExp { pattern, flags } => {
@@ -5480,7 +5495,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Template { quasis, exprs } => {
-                self.emit_const_str(&quasis[0], dst);
+                self.emit_const_js_str(&quasis[0], dst);
                 let f_cat = self.mc.import_fn("js_rt_concat_str", 4, true);
                 let tmp = self.alloc_slot();
                 for (i, e) in exprs.iter().enumerate() {
@@ -5492,7 +5507,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.call(f_cat);
                     self.emit_check_throw();
                     if !quasis[i + 1].is_empty() {
-                        self.emit_const_str(&quasis[i + 1], tmp);
+                        self.emit_const_js_str(&quasis[i + 1], tmp);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(dst);
                         self.emit_abs_slot(tmp);

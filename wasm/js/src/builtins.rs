@@ -289,9 +289,17 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         NativeFn::StringFromCharCode,
         1,
     );
+    define_method(
+        rt,
+        str_ctor,
+        "fromCodePoint",
+        NativeFn::StringFromCodePoint,
+        1,
+    );
     for (name, func, arity) in [
         ("charAt", NativeFn::StringProtoCharAt, 1),
         ("charCodeAt", NativeFn::StringProtoCharCodeAt, 1),
+        ("codePointAt", NativeFn::StringProtoCodePointAt, 1),
         ("slice", NativeFn::StringProtoSlice, 2),
         ("substring", NativeFn::StringProtoSubstring, 2),
         ("indexOf", NativeFn::StringProtoIndexOf, 1),
@@ -1001,7 +1009,7 @@ pub fn call_native(
             let Some(s_ref) = v.as_string_ref() else {
                 return Ok(v);
             };
-            let src = rt.heap.get_string(s_ref).to_owned();
+            let src = rt.heap.get_string(s_ref).to_rust_string_lossy();
             if let Some(compiler) = rt.eval_compiler {
                 compiler(rt, &src, false)
             } else {
@@ -1310,7 +1318,7 @@ pub fn call_native(
             let keys = if let Some(obj_ref) = v.as_object_ref() {
                 rt.own_enumerable_keys(obj_ref)
             } else if let Some(s_ref) = v.as_string_ref() {
-                (0..rt.heap.get_string(s_ref).chars().count())
+                (0..rt.heap.get_string(s_ref).utf16_len())
                     .map(|i| i.to_string())
                     .collect()
             } else {
@@ -1498,7 +1506,7 @@ pub fn call_native(
                 }
                 if let Some(ks) = rt.interner.try_get(sym)
                     && let Some(idx) = crate::value::parse_array_index_str(ks)
-                    && idx < rt.heap.get_string(s_ref).chars().count()
+                    && idx < rt.heap.get_string(s_ref).utf16_len()
                 {
                     return Ok(JsValue::TRUE);
                 }
@@ -1558,7 +1566,7 @@ pub fn call_native(
             } else if let Some(s_ref) = this_arg.as_string_ref() {
                 if let Some(ks) = rt.interner.try_get(sym)
                     && let Some(idx) = crate::value::parse_array_index_str(ks)
-                    && idx < rt.heap.get_string(s_ref).chars().count()
+                    && idx < rt.heap.get_string(s_ref).utf16_len()
                 {
                     return Ok(JsValue::TRUE);
                 }
@@ -1587,7 +1595,7 @@ pub fn call_native(
                 }
             };
             let tag = if let Some(s_ref) = custom_tag.as_string_ref() {
-                rt.heap.get_string(s_ref).to_owned()
+                rt.heap.get_string(s_ref).to_rust_string_lossy()
             } else if this_arg.is_bool() {
                 "Boolean".to_owned()
             } else if this_arg.is_number() {
@@ -2442,13 +2450,13 @@ pub fn call_native(
         // ---- String ----
         NativeFn::StringCtor => {
             let s = if args.is_empty() {
-                String::new()
+                crate::js_string::JsString::empty()
             } else if !is_construct && let Some(sym_id) = arg(0).as_symbol_id() {
-                rt.symbol_descriptive_string(sym_id)
+                crate::js_string::JsString::from(rt.symbol_descriptive_string(sym_id))
             } else {
-                rt.to_string_rust(arg(0))?
+                rt.to_js_string(arg(0))?
             };
-            let u16_len = crate::regexp_bridge::utf16_len(&s);
+            let u16_len = s.utf16_len();
             let sv = rt.alloc_string(s);
             if is_construct {
                 let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.string_proto));
@@ -2470,8 +2478,26 @@ pub fn call_native(
             for &a in args {
                 units.push((to_int32(rt.to_number(a)?) & 0xffff) as u16);
             }
-            let s = String::from_utf16_lossy(&units);
-            Ok(rt.alloc_string(s))
+            Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(units)))
+        }
+        NativeFn::StringFromCodePoint => {
+            let mut units = Vec::with_capacity(args.len());
+            for &a in args {
+                let n = rt.to_number(a)?;
+                if !n.is_finite() || n.trunc() != n || !(0.0..=1_114_111.0).contains(&n) {
+                    rt.throw_range_error(&format!("Invalid code point {n}"));
+                    return Err(JsThrow);
+                }
+                let cp = n as u32;
+                if cp <= 0xFFFF {
+                    units.push(cp as u16);
+                } else {
+                    let v = cp - 0x1_0000;
+                    units.push((0xD800 + (v >> 10)) as u16);
+                    units.push((0xDC00 + (v & 0x3FF)) as u16);
+                }
+            }
+            Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(units)))
         }
         NativeFn::StringProtoCharAt => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
@@ -2484,20 +2510,16 @@ pub fn call_native(
             let s_ref = s_val.as_string_ref().unwrap();
             let out = match idx_res {
                 Ok(n) => {
-                    let idx = to_integer_or_infinity(n) as isize;
-                    let s = rt.heap.get_string(s_ref);
-                    let ch = if idx >= 0 {
-                        if s.is_ascii() {
-                            s.as_bytes()
-                                .get(idx as usize)
-                                .map(|&b| (b as char).to_string())
-                        } else {
-                            s.chars().nth(idx as usize).map(|c| c.to_string())
-                        }
+                    let idx = to_integer_or_infinity(n);
+                    let ch = if idx >= 0.0 && idx.is_finite() {
+                        rt.heap
+                            .get_string(s_ref)
+                            .code_unit_at(idx as usize)
+                            .map(crate::js_string::JsString::from_code_unit)
                     } else {
                         None
                     };
-                    Ok(rt.alloc_string(ch.unwrap_or_default()))
+                    Ok(rt.alloc_string(ch.unwrap_or_else(crate::js_string::JsString::empty)))
                 }
                 Err(JsThrow) => Err(JsThrow),
             };
@@ -2515,18 +2537,47 @@ pub fn call_native(
             let s_ref = s_val.as_string_ref().unwrap();
             let out = match idx_res {
                 Ok(n) => {
-                    let idx = to_integer_or_infinity(n) as isize;
-                    let s = rt.heap.get_string(s_ref);
-                    let code = if idx >= 0 {
-                        if s.is_ascii() {
-                            s.as_bytes().get(idx as usize).map(|&b| f64::from(b))
-                        } else {
-                            s.encode_utf16().nth(idx as usize).map(f64::from)
-                        }
+                    let idx = to_integer_or_infinity(n);
+                    let code = if idx >= 0.0 && idx.is_finite() {
+                        rt.heap
+                            .get_string(s_ref)
+                            .code_unit_at(idx as usize)
+                            .map(f64::from)
                     } else {
                         None
                     };
                     Ok(JsValue::from_number(code.unwrap_or(f64::NAN)))
+                }
+                Err(JsThrow) => Err(JsThrow),
+            };
+            rt.shadow.pop_to(saved_sp);
+            out
+        }
+        NativeFn::StringProtoCodePointAt => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("String.prototype.codePointAt called on null or undefined");
+                return Err(JsThrow);
+            }
+            let s_val = coerce_to_string_val(rt, this_arg)?;
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(s_val).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let idx_res = rt.to_number(arg(0));
+            let s_ref = s_val.as_string_ref().unwrap();
+            let out = match idx_res {
+                Ok(n) => {
+                    let idx = to_integer_or_infinity(n);
+                    let cp = if idx >= 0.0 && idx.is_finite() {
+                        rt.heap.get_string(s_ref).code_point_at(idx as usize)
+                    } else {
+                        None
+                    };
+                    Ok(match cp {
+                        Some(c) => JsValue::from_number(f64::from(c)),
+                        None => JsValue::UNDEFINED,
+                    })
                 }
                 Err(JsThrow) => Err(JsThrow),
             };
@@ -2542,12 +2593,7 @@ pub fn call_native(
             }
             let res = (|| {
                 let s_ref = s_val.as_string_ref().unwrap();
-                let is_ascii = rt.heap.get_string(s_ref).is_ascii();
-                let len = if is_ascii {
-                    rt.heap.get_string(s_ref).len() as isize
-                } else {
-                    rt.heap.get_string(s_ref).chars().count() as isize
-                };
+                let len = rt.heap.get_string(s_ref).utf16_len() as isize;
                 let start = if arg(0).is_undefined() {
                     0
                 } else {
@@ -2560,16 +2606,7 @@ pub fn call_native(
                 };
                 let a = normalize_idx(start, len);
                 let b = normalize_idx(end, len);
-                let slice_str = if a < b {
-                    let s = rt.heap.get_string(s_ref);
-                    if is_ascii {
-                        s[a..b].to_owned()
-                    } else {
-                        s.chars().skip(a).take(b - a).collect()
-                    }
-                } else {
-                    String::new()
-                };
+                let slice_str = rt.heap.get_string(s_ref).slice_u16(a, b);
                 Ok(rt.alloc_string(slice_str))
             })();
             rt.shadow.pop_to(saved_sp);
@@ -2584,12 +2621,7 @@ pub fn call_native(
             }
             let res = (|| {
                 let s_ref = s_val.as_string_ref().unwrap();
-                let is_ascii = rt.heap.get_string(s_ref).is_ascii();
-                let ulen = if is_ascii {
-                    rt.heap.get_string(s_ref).len()
-                } else {
-                    rt.heap.get_string(s_ref).chars().count()
-                };
+                let ulen = rt.heap.get_string(s_ref).utf16_len();
                 let clamp = |v: f64| -> usize {
                     let i = to_integer_or_infinity(v);
                     if i <= 0.0 {
@@ -2611,16 +2643,7 @@ pub fn call_native(
                     clamp(rt.to_number(arg(1))?)
                 };
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                let sub = if lo < hi {
-                    let s = rt.heap.get_string(s_ref);
-                    if is_ascii {
-                        s[lo..hi].to_owned()
-                    } else {
-                        s.chars().skip(lo).take(hi - lo).collect()
-                    }
-                } else {
-                    String::new()
-                };
+                let sub = rt.heap.get_string(s_ref).slice_u16(lo, hi);
                 Ok(rt.alloc_string(sub))
             })();
             rt.shadow.pop_to(saved_sp);
@@ -2646,39 +2669,15 @@ pub fn call_native(
                 };
                 let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
                 let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                if s.is_ascii() && pat.is_ascii() {
-                    let slen = s.len();
-                    let start = if from_raw.is_nan() || from_raw <= 0.0 {
-                        0
-                    } else if from_raw >= slen as f64 {
-                        slen
-                    } else {
-                        from_raw as usize
-                    };
-                    let pos = if pat.is_empty() {
-                        Some(start)
-                    } else {
-                        s[start..].find(pat).map(|p| start + p)
-                    };
-                    return Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)));
-                }
-                let chars: Vec<char> = s.chars().collect();
-                let pat_chars: Vec<char> = pat.chars().collect();
+                let slen = s.utf16_len();
                 let start = if from_raw.is_nan() || from_raw <= 0.0 {
                     0
-                } else if from_raw >= chars.len() as f64 {
-                    chars.len()
+                } else if from_raw >= slen as f64 {
+                    slen
                 } else {
                     from_raw as usize
                 };
-                let pos = if pat_chars.is_empty() {
-                    Some(start)
-                } else if start + pat_chars.len() <= chars.len() {
-                    (start..=chars.len() - pat_chars.len())
-                        .find(|&i| chars[i..i + pat_chars.len()] == pat_chars[..])
-                } else {
-                    None
-                };
+                let pos = s.index_of_u16(pat, start);
                 Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
             })();
             rt.shadow.pop_to(saved_sp);
@@ -2704,37 +2703,12 @@ pub fn call_native(
                 };
                 let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
                 let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                if s.is_ascii() && pat.is_ascii() {
-                    let max_start = s.len().saturating_sub(pat.len());
-                    let from = match from_num {
-                        Some(n) if !n.is_nan() => (n.max(0.0) as usize).min(max_start),
-                        _ => max_start,
-                    };
-                    let pos = if pat.is_empty() {
-                        Some(from.min(s.len()))
-                    } else if pat.len() <= s.len() {
-                        s[..from + pat.len()].rfind(pat)
-                    } else {
-                        None
-                    };
-                    return Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)));
-                }
-                let chars: Vec<char> = s.chars().collect();
-                let pat_chars: Vec<char> = pat.chars().collect();
-                let max_start = chars.len().saturating_sub(pat_chars.len());
-                let from = match from_num {
-                    Some(n) if !n.is_nan() => (n.max(0.0) as usize).min(max_start),
-                    _ => max_start,
+                let slen = s.utf16_len();
+                let max_pos = match from_num {
+                    Some(n) if !n.is_nan() => (n.max(0.0) as usize).min(slen),
+                    _ => slen,
                 };
-                let pos = if pat_chars.is_empty() {
-                    Some(from.min(chars.len()))
-                } else if pat_chars.len() <= chars.len() {
-                    (0..=from)
-                        .rev()
-                        .find(|&i| chars[i..i + pat_chars.len()] == pat_chars[..])
-                } else {
-                    None
-                };
+                let pos = s.last_index_of_u16(pat, max_pos);
                 Ok(JsValue::from_number(pos.map_or(-1.0, |i| i as f64)))
             })();
             rt.shadow.pop_to(saved_sp);
@@ -2749,9 +2723,26 @@ pub fn call_native(
             }
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
+                if rt.shadow.push(pat_val).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                    to_integer_or_infinity(rt.to_number(arg(1))?)
+                } else {
+                    0.0
+                };
                 let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
                 let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                Ok(JsValue::from_bool(s.contains(pat)))
+                let slen = s.utf16_len();
+                let start = if pos_raw <= 0.0 {
+                    0
+                } else if pos_raw >= slen as f64 {
+                    slen
+                } else {
+                    pos_raw as usize
+                };
+                Ok(JsValue::from_bool(s.index_of_u16(pat, start).is_some()))
             })();
             rt.shadow.pop_to(saved_sp);
             res
@@ -2765,9 +2756,26 @@ pub fn call_native(
             }
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
+                if rt.shadow.push(pat_val).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let pos_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                    to_integer_or_infinity(rt.to_number(arg(1))?)
+                } else {
+                    0.0
+                };
                 let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
                 let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                Ok(JsValue::from_bool(s.starts_with(pat)))
+                let slen = s.utf16_len();
+                let start = if pos_raw <= 0.0 {
+                    0
+                } else if pos_raw >= slen as f64 {
+                    slen
+                } else {
+                    pos_raw as usize
+                };
+                Ok(JsValue::from_bool(s.starts_with_u16(pat, start)))
             })();
             rt.shadow.pop_to(saved_sp);
             res
@@ -2781,9 +2789,29 @@ pub fn call_native(
             }
             let res = (|| {
                 let pat_val = coerce_to_string_val(rt, arg(0))?;
+                if rt.shadow.push(pat_val).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let slen = rt
+                    .heap
+                    .get_string(s_val.as_string_ref().unwrap())
+                    .utf16_len();
+                let end_raw = if args.len() > 1 && !arg(1).is_undefined() {
+                    to_integer_or_infinity(rt.to_number(arg(1))?)
+                } else {
+                    slen as f64
+                };
                 let s = rt.heap.get_string(s_val.as_string_ref().unwrap());
                 let pat = rt.heap.get_string(pat_val.as_string_ref().unwrap());
-                Ok(JsValue::from_bool(s.ends_with(pat)))
+                let end_pos = if end_raw <= 0.0 {
+                    0
+                } else if end_raw >= slen as f64 {
+                    slen
+                } else {
+                    end_raw as usize
+                };
+                Ok(JsValue::from_bool(s.ends_with_u16(pat, end_pos)))
             })();
             rt.shadow.pop_to(saved_sp);
             res
@@ -2893,8 +2921,7 @@ pub fn call_native(
                 rt.throw_type_error("Cannot convert undefined or null to object");
                 return Err(JsThrow);
             }
-            let s = rt.to_string_rust(this_arg)?;
-            let sv = rt.alloc_string(s);
+            let sv = coerce_to_string_val(rt, this_arg)?;
             let s_ref = sv.as_string_ref().unwrap();
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.string_iterator_proto));
             obj.kind = ObjectKind::BuiltinIterator(BuiltinIterator {
@@ -4274,7 +4301,7 @@ fn coerce_to_string_val(rt: &mut Runtime, val: JsValue) -> JsResult<JsValue> {
     if val.is_string() {
         return Ok(val);
     }
-    let s = rt.to_string_rust(val)?;
+    let s = rt.to_js_string(val)?;
     Ok(rt.alloc_string(s))
 }
 
@@ -4471,20 +4498,20 @@ fn string_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue
     let Some(s_ref) = target_opt else {
         return rt.alloc_iter_result(JsValue::UNDEFINED, true);
     };
-    let next_ch = {
+    let next_elem = {
         let s = rt.heap.get_string(s_ref);
-        s.get(byte_idx..).and_then(|tail| tail.chars().next())
+        s.next_iter_element(byte_idx)
     };
-    let Some(ch) = next_ch else {
+    let Some((elem_str, step)) = next_elem else {
         if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
             it.target = None;
         }
         return rt.alloc_iter_result(JsValue::UNDEFINED, true);
     };
     if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
-        it.index = byte_idx + ch.len_utf8();
+        it.index = byte_idx + step;
     }
-    let ch_val = rt.alloc_string(ch.to_string());
+    let ch_val = rt.alloc_string(elem_str);
     rt.alloc_iter_result(ch_val, false)
 }
 

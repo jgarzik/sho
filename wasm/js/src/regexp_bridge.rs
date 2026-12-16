@@ -187,17 +187,24 @@ pub fn live_count() -> i32 {
     rx_call!(rx_live_count())
 }
 
-/// Executes compiled `handle` against Rust `&str` `input` starting at UTF-16
-/// code-unit offset `start_utf16`. Returns `Some(groups)` where each entry is
-/// `(start_utf16, end_utf16)` (or `(-1, -1)` for unmatched groups).
-pub fn exec_str(
+/// Stages a [`crate::js_string::JsString`] directly into `sho_regexp.wasm`'s UTF-16 buffer `which`.
+fn stage_js_string(which: i32, s: &crate::js_string::JsString) {
+    match s {
+        crate::js_string::JsString::Ascii(st) => stage_str_utf16(which, st),
+        crate::js_string::JsString::Utf16(units) => stage_u16_slice(which, units),
+    }
+}
+
+/// Executes compiled `handle` against a WTF-16 [`crate::js_string::JsString`] starting at
+/// UTF-16 code-unit offset `start_utf16`.
+pub fn exec_js_string(
     handle: i32,
     group_count: usize,
-    input: &str,
+    input: &crate::js_string::JsString,
     start_utf16: usize,
     sticky_override: bool,
 ) -> Option<Vec<(i32, i32)>> {
-    stage_str_utf16(2, input);
+    stage_js_string(2, input);
     let matched = rx_call!(rx_exec(
         handle,
         start_utf16 as i32,
@@ -215,102 +222,22 @@ pub fn exec_str(
     Some(groups)
 }
 
-/// Executes compiled `handle` against pre-encoded UTF-16 `units` starting at
-/// `start_utf16`.
-pub fn exec_utf16(
-    handle: i32,
-    group_count: usize,
-    units: &[u16],
-    start_utf16: usize,
-    sticky_override: bool,
-) -> Option<Vec<(i32, i32)>> {
-    stage_u16_slice(2, units);
-    let matched = rx_call!(rx_exec(
-        handle,
-        start_utf16 as i32,
-        i32::from(sticky_override)
-    ));
-    if matched != 1 {
-        return None;
-    }
-    let mut groups = Vec::with_capacity(group_count);
-    for i in 0..group_count {
-        let s = rx_call!(rx_group_start(i as i32));
-        let e = rx_call!(rx_group_end(i as i32));
-        groups.push((s, e));
-    }
-    Some(groups)
-}
-
-/// Returns the UTF-16 code-unit length of `s` (O(1) for ASCII).
-#[inline]
-pub fn utf16_len(s: &str) -> usize {
-    if s.is_ascii() {
-        s.len()
-    } else {
-        s.encode_utf16().count()
-    }
-}
-
-/// Slices `s` by UTF-16 code-unit range `[start_u16..end_u16]` (O(1) for ASCII).
-pub fn slice_by_utf16(s: &str, start_u16: usize, end_u16: usize) -> String {
-    if start_u16 >= end_u16 {
-        return String::new();
-    }
-    if s.is_ascii() {
-        let a = start_u16.min(s.len());
-        let b = end_u16.min(s.len());
-        return s[a..b].to_owned();
-    }
-    let mut out = String::new();
-    let mut u16_pos = 0usize;
-    for ch in s.chars() {
-        let ch_u16 = ch.len_utf16();
-        let next_pos = u16_pos + ch_u16;
-        if u16_pos >= start_u16 && next_pos <= end_u16 {
-            out.push(ch);
-        } else if u16_pos < end_u16 && next_pos > start_u16 {
-            // Partial surrogate slice (only possible in non-`u` mode on supplementary char).
-            let mut buf = [0u16; 2];
-            let units = ch.encode_utf16(&mut buf);
-            for (k, &u) in units.iter().enumerate() {
-                let p = u16_pos + k;
-                if p >= start_u16 && p < end_u16 {
-                    out.push(char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}'));
-                }
-            }
-        }
-        u16_pos = next_pos;
-        if u16_pos >= end_u16 {
-            break;
-        }
-    }
-    out
-}
-
-/// ECMA-262 22.2.5.2.3 `AdvanceStringIndex(S, index, unicode)`.
-pub fn advance_string_index(s: &str, index: u64, unicode: bool) -> u64 {
+/// ECMA-262 22.2.5.2.3 `AdvanceStringIndex(S, index, unicode)` on WTF-16 [`crate::js_string::JsString`].
+pub fn advance_js_string_index(s: &crate::js_string::JsString, index: u64, unicode: bool) -> u64 {
     if !unicode {
         return index.saturating_add(1);
     }
-    let len = utf16_len(s) as u64;
+    let len = s.utf16_len() as u64;
     if index.saturating_add(1) >= len {
         return index.saturating_add(1);
     }
-    if s.is_ascii() {
-        return index.saturating_add(1);
-    }
     let idx = index as usize;
-    let mut u16_pos = 0usize;
-    for ch in s.chars() {
-        let ch_u16 = ch.len_utf16();
-        if u16_pos == idx {
-            return index.saturating_add(ch_u16 as u64);
-        }
-        if u16_pos > idx {
-            return index.saturating_add(1);
-        }
-        u16_pos += ch_u16;
+    if let Some(first) = s.code_unit_at(idx)
+        && (0xD800..=0xDBFF).contains(&first)
+        && let Some(second) = s.code_unit_at(idx + 1)
+        && (0xDC00..=0xDFFF).contains(&second)
+    {
+        return index.saturating_add(2);
     }
     index.saturating_add(1)
 }

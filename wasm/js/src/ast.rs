@@ -1,6 +1,8 @@
 //! Abstract syntax tree for the ES6+ JavaScript subset compiled directly to
 //! WebAssembly by `wasm/js`.
 
+use crate::js_string::JsString;
+
 #[derive(Clone, Debug)]
 pub struct Program {
     pub strict: bool,
@@ -271,7 +273,7 @@ pub enum Expr {
     Null,
     Bool(bool),
     Number(f64),
-    Str(String),
+    Str(JsString),
     RegExp {
         pattern: String,
         flags: String,
@@ -281,7 +283,7 @@ pub enum Expr {
     Array(Vec<ArrayElem>),
     Object(Vec<ObjProp>),
     Template {
-        quasis: Vec<String>,
+        quasis: Vec<JsString>,
         exprs: Vec<Expr>,
     },
     Function(FuncNode),

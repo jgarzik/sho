@@ -240,8 +240,8 @@ pub extern "C" fn js_rt_new_regexp(
             .expect("script registered");
         let pat_ref = script.const_strings[pat_idx as usize];
         let flags_ref = script.const_strings[flags_idx as usize];
-        let pattern = rt.heap.get_string(pat_ref).to_owned();
-        let flags = rt.heap.get_string(flags_ref).to_owned();
+        let pattern = rt.heap.get_string(pat_ref).to_rust_string_lossy();
+        let flags = rt.heap.get_string(flags_ref).to_rust_string_lossy();
         to_status((|| {
             let re_ref = rt.alloc_regexp(&pattern, &flags, None)?;
             rt.shadow.set(dst as usize, JsValue::from_object(re_ref));
@@ -377,16 +377,13 @@ pub extern "C" fn js_rt_concat_str(rt_ptr: u32, lhs: u32, rhs: u32, dst: u32) ->
     with_rt(rt_ptr, |rt| {
         let a = rt.shadow.get(lhs as usize);
         let b = rt.shadow.get(rhs as usize);
-        let Ok(sa) = rt.to_string_rust(a) else {
+        let Ok(sa) = rt.to_js_string(a) else {
             return 1;
         };
-        let Ok(sb) = rt.to_string_rust(b) else {
+        let Ok(sb) = rt.to_js_string(b) else {
             return 1;
         };
-        let mut out = String::with_capacity(sa.len() + sb.len());
-        out.push_str(&sa);
-        out.push_str(&sb);
-        let s = rt.alloc_string(out);
+        let s = rt.alloc_string(sa.concat(&sb));
         rt.shadow.set(dst as usize, s);
         0
     })
