@@ -41,7 +41,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "Reflect",
     "RegExp.escape",
     "SharedArrayBuffer",
-    "Symbol.asyncIterator",
     "Temporal",
     "TypedArray",
     "Uint8Array",
@@ -51,8 +50,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "WeakMap",
     "WeakRef",
     "WeakSet",
-    "async-functions",
-    "async-iteration",
     "class-fields-private",
     "class-fields-public",
     "class-methods-private",
@@ -151,6 +148,18 @@ const CURATED_SUBDIRS: &[&str] = &[
     "test/built-ins/String/prototype/replaceAll",
     "test/built-ins/String/prototype/search",
     "test/built-ins/String/prototype/split",
+    "test/language/expressions/await",
+    "test/language/expressions/async-function",
+    "test/language/expressions/async-arrow-function",
+    "test/language/expressions/async-generator",
+    "test/language/statements/async-function",
+    "test/language/statements/async-generator",
+    "test/language/statements/for-await-of",
+    "test/built-ins/AsyncFunction",
+    "test/built-ins/AsyncGeneratorFunction",
+    "test/built-ins/AsyncGeneratorPrototype",
+    "test/built-ins/AsyncIteratorPrototype",
+    "test/built-ins/AsyncFromSyncIteratorPrototype",
 ];
 
 /// Zero-failure gated directories: any failure in these directories fails CI immediately.
@@ -166,6 +175,7 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/language/expressions/coalesce",
     "test/language/expressions/conditional",
     "test/language/expressions/void",
+    "test/language/expressions/await",
     "test/language/expressions/bitwise-and",
     "test/language/expressions/bitwise-or",
     "test/language/expressions/bitwise-xor",
@@ -177,6 +187,10 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/Array/prototype/entries",
     "test/built-ins/Array/prototype/keys",
     "test/built-ins/Array/prototype/values",
+    "test/built-ins/AsyncFromSyncIteratorPrototype",
+    "test/built-ins/AsyncFunction",
+    "test/built-ins/AsyncGeneratorFunction",
+    "test/built-ins/AsyncGeneratorPrototype",
     "test/built-ins/GeneratorPrototype",
     "test/built-ins/Math/abs",
     "test/built-ins/Math/ceil",
@@ -197,7 +211,7 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
 ];
 
 /// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 4_950;
+const MIN_PASS_FLOOR: usize = 7_400;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
@@ -397,9 +411,6 @@ fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
     if body.contains("with (") || body.contains("with(") {
         return Some("with-stmt");
     }
-    if body.contains("async function") || body.contains("async (") {
-        return Some("async");
-    }
     None
 }
 
@@ -442,7 +453,7 @@ fn run_single_test(
             "\nvar __sho_done_called = false;\n\
              var __sho_done_err = null;\n\
              function $DONE(err) {\n\
-               if (__sho_done_called) { __sho_done_err = '$DONE called multiple times'; return; }\n\
+               if (__sho_done_called) { if (!__sho_done_err) __sho_done_err = '$DONE called multiple times'; return; }\n\
                __sho_done_called = true;\n\
                 if (err) {\n\
                  __sho_done_err = 'async error';\n\

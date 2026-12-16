@@ -220,7 +220,9 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   slots with GC-boxed accessor pairs, fixed linear-memory shadow root stack,
   arena tracing mark-sweep GC, hidden-class shapes with bit-tagged Symbol keys,
   ES6 iterator protocol, compiled WASM state-machine generators
-  (`function*`/`yield`/`yield*`), `Promise` FIFO microtask queue, ES2022
-  `RegExp` and `String.prototype` well-known Symbol hooks backed by
-  `sho_regexp.wasm`, inline x86-64 numeric fast paths, and dynamic compilation
-  over `sho.ring_enter`.
+  (`function*`/`yield`/`yield*`), ES2017+ `async`/`await` (ES2019 1-tick
+  `PromiseResolve` semantics) and ES2018 async iteration (`async function*`,
+  `for await..of`, `AsyncFromSyncIterator`, `Symbol.asyncIterator`), `Promise`
+  FIFO microtask queue, ES2022 `RegExp` and `String.prototype` well-known
+  Symbol hooks backed by `sho_regexp.wasm`, inline x86-64 numeric fast paths,
+  and dynamic compilation over `sho.ring_enter`.
