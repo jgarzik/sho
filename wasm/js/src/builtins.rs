@@ -2309,7 +2309,7 @@ pub fn call_native(
             };
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
-                if item.is_nullish() {
+                if item.is_nullish() || item.is_empty() {
                     parts.push(String::new());
                 } else {
                     parts.push(rt.to_string_rust(item)?);
@@ -2329,7 +2329,7 @@ pub fn call_native(
                 0
             };
             for (i, &item) in items.iter().enumerate().skip(from) {
-                if rt.strict_eq(item, needle) {
+                if !item.is_empty() && rt.strict_eq(item, needle) {
                     return Ok(JsValue::from_number(i as f64));
                 }
             }
@@ -2356,7 +2356,7 @@ pub fn call_native(
                 items.len() - 1
             };
             for i in (0..=from).rev() {
-                if rt.strict_eq(items[i], needle) {
+                if !items[i].is_empty() && rt.strict_eq(items[i], needle) {
                     return Ok(JsValue::from_number(i as f64));
                 }
             }
@@ -2373,9 +2373,10 @@ pub fn call_native(
             } else {
                 0
             };
-            Ok(JsValue::from_bool(
-                items[from..].iter().any(|&v| rt.same_value_zero(v, needle)),
-            ))
+            Ok(JsValue::from_bool(items[from..].iter().any(|&v| {
+                let eff = if v.is_empty() { JsValue::UNDEFINED } else { v };
+                rt.same_value_zero(eff, needle)
+            })))
         }
         NativeFn::ArrayProtoReverse => {
             if let Some(r) = this_arg.as_object_ref() {
@@ -5069,7 +5070,8 @@ fn array_len(rt: &Runtime, arr_ref: GcRef) -> usize {
 #[inline]
 fn array_get(rt: &Runtime, arr_ref: GcRef, idx: usize) -> JsValue {
     if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
-        elems.get(idx).copied().unwrap_or(JsValue::UNDEFINED)
+        let v = elems.get(idx).copied().unwrap_or(JsValue::UNDEFINED);
+        if v.is_empty() { JsValue::UNDEFINED } else { v }
     } else {
         JsValue::UNDEFINED
     }
