@@ -171,9 +171,10 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
   `OP_CLOCK_NOW`). Pending SQEs persist across calls with kernel-owned
   transfer buffers (guest memory pointers are never handed to Linux
-  `io_uring`), and unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages
-  queued atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact
-  required byte length in `GuestCqe.aux`.
+  `io_uring`), and unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`).
+  `OP_IPC_RECV` keeps oversized messages queued atomically, returning
+  `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required byte length in
+  `GuestCqe.aux`.
 - **Capability-gated dynamic WASM loading.** Domains granted
   `Rights::CODE_LOAD` (default-deny) can compile validated `.wasm` binaries
   inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked strictly
