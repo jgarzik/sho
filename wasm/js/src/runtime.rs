@@ -4226,16 +4226,22 @@ impl Runtime {
                     }
                     // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`),
                     // propagating any abrupt completion from reading `newTarget.prototype`.
+                    // Root `v` on `self.shadow` across the `prototype` property lookup (popped by `ctor_saved_sp`).
                     if let Ok(v) = res {
                         if pushed_nt && let Some(obj_ref) = v.as_object_ref() {
-                            match self.get_property_sym(new_target, SYM_PROTOTYPE) {
-                                Ok(nt_proto) => {
-                                    if let Some(p_ref) = nt_proto.as_object_ref() {
-                                        self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                            if self.shadow.push(v).is_none() {
+                                self.throw_range_error("Maximum call stack size exceeded");
+                                Err(JsThrow)
+                            } else {
+                                match self.get_property_sym(new_target, SYM_PROTOTYPE) {
+                                    Ok(nt_proto) => {
+                                        if let Some(p_ref) = nt_proto.as_object_ref() {
+                                            self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                                        }
+                                        Ok(v)
                                     }
-                                    Ok(v)
+                                    Err(JsThrow) => Err(JsThrow),
                                 }
-                                Err(JsThrow) => Err(JsThrow),
                             }
                         } else {
                             Ok(v)
@@ -4652,6 +4658,11 @@ impl Runtime {
             }
             if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
                 if idx >= elems.len() {
+                    let add = (idx + 1) - elems.len();
+                    if elems.try_reserve(add).is_err() {
+                        self.throw_range_error("Invalid array length");
+                        return Err(JsThrow);
+                    }
                     elems.resize(idx + 1, JsValue::EMPTY);
                 }
                 elems[idx] = val;

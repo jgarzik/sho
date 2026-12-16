@@ -206,8 +206,8 @@ pub struct IntlPluralRulesData {
     pub locale: String,
     pub plural_type: String,
     pub min_int_digits: usize,
-    pub min_frac_digits: usize,
-    pub max_frac_digits: usize,
+    pub min_frac_digits: Option<usize>,
+    pub max_frac_digits: Option<usize>,
     pub min_sig_digits: Option<usize>,
     pub max_sig_digits: Option<usize>,
 }
@@ -254,6 +254,15 @@ pub struct IntlSegmenterData {
 // Installation
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn root_push(rt: &mut Runtime, v: JsValue) -> JsResult<()> {
+    if rt.shadow.push(v).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    Ok(())
+}
+
 fn define_getter(rt: &mut Runtime, obj: GcRef, name: &str, f: IntlFn) {
     let sym = rt.interner.intern(name);
     let getter = rt.alloc_native_fn(&format!("get {name}"), NativeFn::Intl(f), 0, false);
@@ -268,6 +277,14 @@ fn define_getter(rt: &mut Runtime, obj: GcRef, name: &str, f: IntlFn) {
 
 pub fn install_intl_builtins(rt: &mut Runtime, global: GcRef) {
     let intl_obj = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    // Attach immediately so `intl_obj` is GC-rooted across subsequent bootstrap allocations.
+    define_data(
+        rt,
+        global,
+        "Intl",
+        JsValue::from_object(intl_obj),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_method(
         rt,
         intl_obj,
@@ -657,14 +674,6 @@ pub fn install_intl_builtins(rt: &mut Runtime, global: GcRef) {
     );
     define_to_string_tag(rt, seg_iter_proto, "Segmenter String Iterator");
 
-    define_data(
-        rt,
-        global,
-        "Intl",
-        JsValue::from_object(intl_obj),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-
     // 9. Wire ECMA-402 String / Number / BigInt / Date toLocale* overrides
     let str_proto = rt.intrinsics.string_proto;
     define_method(
@@ -1008,33 +1017,40 @@ fn canonicalize_locale_list(rt: &mut Runtime, locales: JsValue) -> JsResult<Vec<
         return Ok(vec![loc.clone()]);
     } else {
         let obj = to_object_val(rt, locales)?;
-        let len_val = rt.get_property_sym(obj, crate::intern::SYM_LENGTH)?;
-        let len = to_integer_or_infinity(rt.to_number(len_val)?).clamp(0.0, 10_000.0) as usize;
-        for k in 0..len {
-            let key = JsValue::from_i32(k as i32);
-            let k_present = if let Some(obj_ref) = obj.as_object_ref() {
-                let sym = rt.to_property_key(key)?;
-                crate::proxy::mop_has_property(rt, obj_ref, sym)?
-            } else {
-                false
-            };
-            if k_present {
-                let elem = rt.get_property_val(obj, key)?;
-                if !elem.is_string() && !elem.is_object() {
-                    rt.throw_type_error("Language tag must be a string or object");
-                    return Err(JsThrow);
-                }
-                let tag = if let Some(er) = elem.as_object_ref()
-                    && let ObjectKind::Intl(box_obj) = &rt.heap.get_object(er).kind
-                    && let IntlObject::Locale(loc) = box_obj.as_ref()
-                {
-                    loc.full_tag.clone()
+        let saved = rt.shadow.sp();
+        let res = (|| -> JsResult<()> {
+            root_push(rt, obj)?;
+            let len_val = rt.get_property_sym(obj, crate::intern::SYM_LENGTH)?;
+            let len = to_integer_or_infinity(rt.to_number(len_val)?).clamp(0.0, 10_000.0) as usize;
+            for k in 0..len {
+                let key = JsValue::from_i32(k as i32);
+                let k_present = if let Some(obj_ref) = obj.as_object_ref() {
+                    let sym = rt.to_property_key(key)?;
+                    crate::proxy::mop_has_property(rt, obj_ref, sym)?
                 } else {
-                    rt.to_string_rust(elem)?
+                    false
                 };
-                raw_tags.push(tag);
+                if k_present {
+                    let elem = rt.get_property_val(obj, key)?;
+                    if !elem.is_string() && !elem.is_object() {
+                        rt.throw_type_error("Language tag must be a string or object");
+                        return Err(JsThrow);
+                    }
+                    let tag = if let Some(er) = elem.as_object_ref()
+                        && let ObjectKind::Intl(box_obj) = &rt.heap.get_object(er).kind
+                        && let IntlObject::Locale(loc) = box_obj.as_ref()
+                    {
+                        loc.full_tag.clone()
+                    } else {
+                        rt.to_string_rust(elem)?
+                    };
+                    raw_tags.push(tag);
+                }
             }
-        }
+            Ok(())
+        })();
+        rt.shadow.pop_to(saved);
+        res?;
     }
 
     let mut out: Vec<IntlLocaleData> = Vec::new();
@@ -1076,12 +1092,19 @@ fn resolve_locale(requested: &[IntlLocaleData]) -> (String, Option<&IntlLocaleDa
 fn supported_locales_of(rt: &mut Runtime, locales: JsValue, options: JsValue) -> JsResult<JsValue> {
     if !options.is_undefined() {
         let opts = to_object_val(rt, options)?;
-        if let Some(matcher) = get_string_opt(rt, opts, "localeMatcher")?
-            && !matches!(matcher.as_str(), "lookup" | "best fit")
-        {
-            rt.throw_range_error(&format!("Invalid localeMatcher: {matcher}"));
-            return Err(JsThrow);
-        }
+        let saved = rt.shadow.sp();
+        let res = (|| -> JsResult<()> {
+            root_push(rt, opts)?;
+            if let Some(matcher) = get_string_opt(rt, opts, "localeMatcher")?
+                && !matches!(matcher.as_str(), "lookup" | "best fit")
+            {
+                rt.throw_range_error(&format!("Invalid localeMatcher: {matcher}"));
+                return Err(JsThrow);
+            }
+            Ok(())
+        })();
+        rt.shadow.pop_to(saved);
+        res?;
     }
     let requested = canonicalize_locale_list(rt, locales)?;
     let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
@@ -1153,8 +1176,9 @@ fn parse_time_zone(tz: &str) -> Result<(String, i32), String> {
     }
     // Fixed UTC offset: `±HH:MM` or `±HHMM`
     let b = tz.as_bytes();
-    if (b.len() == 6 && (b[0] == b'+' || b[0] == b'-') && b[3] == b':')
-        || (b.len() == 5 && (b[0] == b'+' || b[0] == b'-'))
+    if b.iter().all(u8::is_ascii)
+        && ((b.len() == 6 && (b[0] == b'+' || b[0] == b'-') && b[3] == b':')
+            || (b.len() == 5 && (b[0] == b'+' || b[0] == b'-')))
     {
         let sign = if b[0] == b'-' { -1 } else { 1 };
         let hh_str = &tz[1..3];
@@ -1217,50 +1241,58 @@ fn build_collator(
     } else {
         to_object_val(rt, options)?
     };
-    validate_locale_matcher(rt, opts)?;
-    let usage = match get_string_opt(rt, opts, "usage")? {
-        None => "sort".to_owned(),
-        Some(u) if u == "sort" || u == "search" => u,
-        Some(u) => {
-            rt.throw_range_error(&format!("Invalid Collator usage: {u}"));
-            return Err(JsThrow);
+    let saved = rt.shadow.sp();
+    let res = (|| -> JsResult<IntlCollatorData> {
+        if opts.is_object() {
+            root_push(rt, opts)?;
         }
-    };
-    let sensitivity = match get_string_opt(rt, opts, "sensitivity")? {
-        None => "variant".to_owned(),
-        Some(s) if matches!(s.as_str(), "base" | "accent" | "case" | "variant") => s,
-        Some(s) => {
-            rt.throw_range_error(&format!("Invalid Collator sensitivity: {s}"));
-            return Err(JsThrow);
-        }
-    };
-    let ignore_punctuation = get_bool_opt(rt, opts, "ignorePunctuation")?.unwrap_or(false);
-    let numeric =
-        get_bool_opt(rt, opts, "numeric")?.unwrap_or_else(|| matched.is_some_and(|m| m.numeric));
-    let case_first = match get_string_opt(rt, opts, "caseFirst")? {
-        Some(cf) if matches!(cf.as_str(), "upper" | "lower" | "false") => cf,
-        Some(cf) => {
-            rt.throw_range_error(&format!("Invalid Collator caseFirst: {cf}"));
-            return Err(JsThrow);
-        }
-        None => matched
-            .and_then(|m| m.case_first.clone())
-            .unwrap_or_else(|| "false".to_owned()),
-    };
-    let collation = get_string_opt(rt, opts, "collation")?
-        .or_else(|| matched.and_then(|m| m.collation.clone()))
-        .unwrap_or_else(|| "default".to_owned());
+        validate_locale_matcher(rt, opts)?;
+        let usage = match get_string_opt(rt, opts, "usage")? {
+            None => "sort".to_owned(),
+            Some(u) if u == "sort" || u == "search" => u,
+            Some(u) => {
+                rt.throw_range_error(&format!("Invalid Collator usage: {u}"));
+                return Err(JsThrow);
+            }
+        };
+        let sensitivity = match get_string_opt(rt, opts, "sensitivity")? {
+            None => "variant".to_owned(),
+            Some(s) if matches!(s.as_str(), "base" | "accent" | "case" | "variant") => s,
+            Some(s) => {
+                rt.throw_range_error(&format!("Invalid Collator sensitivity: {s}"));
+                return Err(JsThrow);
+            }
+        };
+        let ignore_punctuation = get_bool_opt(rt, opts, "ignorePunctuation")?.unwrap_or(false);
+        let numeric = get_bool_opt(rt, opts, "numeric")?
+            .unwrap_or_else(|| matched.is_some_and(|m| m.numeric));
+        let case_first = match get_string_opt(rt, opts, "caseFirst")? {
+            Some(cf) if matches!(cf.as_str(), "upper" | "lower" | "false") => cf,
+            Some(cf) => {
+                rt.throw_range_error(&format!("Invalid Collator caseFirst: {cf}"));
+                return Err(JsThrow);
+            }
+            None => matched
+                .and_then(|m| m.case_first.clone())
+                .unwrap_or_else(|| "false".to_owned()),
+        };
+        let collation = get_string_opt(rt, opts, "collation")?
+            .or_else(|| matched.and_then(|m| m.collation.clone()))
+            .unwrap_or_else(|| "default".to_owned());
 
-    Ok(IntlCollatorData {
-        locale,
-        usage,
-        sensitivity,
-        ignore_punctuation,
-        numeric,
-        case_first,
-        collation,
-        bound_compare: None,
-    })
+        Ok(IntlCollatorData {
+            locale,
+            usage,
+            sensitivity,
+            ignore_punctuation,
+            numeric,
+            case_first,
+            collation,
+            bound_compare: None,
+        })
+    })();
+    rt.shadow.pop_to(saved);
+    res
 }
 
 fn strip_ascii_punct(s: &str) -> String {
@@ -1381,123 +1413,130 @@ fn build_number_format(
     } else {
         to_object_val(rt, options)?
     };
-
-    let style = match get_string_opt(rt, opts, "style")? {
-        None => "decimal".to_owned(),
-        Some(s) if matches!(s.as_str(), "decimal" | "percent" | "currency" | "unit") => s,
-        Some(s) => {
-            rt.throw_range_error(&format!("Invalid NumberFormat style: {s}"));
-            return Err(JsThrow);
+    let saved = rt.shadow.sp();
+    let res = (|| -> JsResult<IntlNumberFormatData> {
+        if opts.is_object() {
+            root_push(rt, opts)?;
         }
-    };
-    let currency = get_string_opt(rt, opts, "currency")?.map(|c| c.to_ascii_uppercase());
-    if style == "currency" {
-        match &currency {
-            Some(c) if c.len() == 3 && is_ascii_alpha(c) => {}
-            Some(c) => {
-                rt.throw_range_error(&format!("Invalid currency code: {c}"));
+
+        let style = match get_string_opt(rt, opts, "style")? {
+            None => "decimal".to_owned(),
+            Some(s) if matches!(s.as_str(), "decimal" | "percent" | "currency" | "unit") => s,
+            Some(s) => {
+                rt.throw_range_error(&format!("Invalid NumberFormat style: {s}"));
                 return Err(JsThrow);
             }
-            None => {
-                rt.throw_type_error("Currency code is required with currency style");
-                return Err(JsThrow);
-            }
-        }
-    }
-    let currency_display = match get_string_opt(rt, opts, "currencyDisplay")? {
-        None => "symbol".to_owned(),
-        Some(d) if matches!(d.as_str(), "symbol" | "narrowSymbol" | "code" | "name") => d,
-        Some(d) => {
-            rt.throw_range_error(&format!("Invalid currencyDisplay: {d}"));
-            return Err(JsThrow);
-        }
-    };
-    let unit = get_string_opt(rt, opts, "unit")?;
-    if style == "unit" && unit.is_none() {
-        rt.throw_type_error("Unit is required with unit style");
-        return Err(JsThrow);
-    }
-    let unit_display = match get_string_opt(rt, opts, "unitDisplay")? {
-        None => "short".to_owned(),
-        Some(d) if matches!(d.as_str(), "short" | "narrow" | "long") => d,
-        Some(d) => {
-            rt.throw_range_error(&format!("Invalid unitDisplay: {d}"));
-            return Err(JsThrow);
-        }
-    };
-
-    let notation = match get_string_opt(rt, opts, "notation")? {
-        None => "standard".to_owned(),
-        Some(n)
-            if matches!(
-                n.as_str(),
-                "standard" | "scientific" | "engineering" | "compact"
-            ) =>
-        {
-            n
-        }
-        Some(n) => {
-            rt.throw_range_error(&format!("Invalid notation: {n}"));
-            return Err(JsThrow);
-        }
-    };
-    let compact_display = match get_string_opt(rt, opts, "compactDisplay")? {
-        None => "short".to_owned(),
-        Some(d) if d == "short" || d == "long" => d,
-        Some(d) => {
-            rt.throw_range_error(&format!("Invalid compactDisplay: {d}"));
-            return Err(JsThrow);
-        }
-    };
-    let sign_display = match get_string_opt(rt, opts, "signDisplay")? {
-        None => "auto".to_owned(),
-        Some(s)
-            if matches!(
-                s.as_str(),
-                "auto" | "never" | "always" | "exceptZero" | "negative"
-            ) =>
-        {
-            s
-        }
-        Some(s) => {
-            rt.throw_range_error(&format!("Invalid signDisplay: {s}"));
-            return Err(JsThrow);
-        }
-    };
-    let use_grouping = if opts.is_undefined() {
-        "auto".to_owned()
-    } else {
-        let sym = rt.interner.intern("useGrouping");
-        let v = rt.get_property_sym(opts, sym)?;
-        if v.is_undefined() {
-            "auto".to_owned()
-        } else if let Some(b) = v.as_bool() {
-            if b {
-                "always".to_owned()
-            } else {
-                "false".to_owned()
-            }
-        } else {
-            let s = rt.to_string_rust(v)?;
-            match s.as_str() {
-                "auto" | "always" | "min2" | "false" => s,
-                "true" => "always".to_owned(),
-                _ => {
-                    rt.throw_range_error(&format!("Invalid useGrouping: {s}"));
+        };
+        let currency = get_string_opt(rt, opts, "currency")?.map(|c| c.to_ascii_uppercase());
+        if style == "currency" {
+            match &currency {
+                Some(c) if c.len() == 3 && is_ascii_alpha(c) => {}
+                Some(c) => {
+                    rt.throw_range_error(&format!("Invalid currency code: {c}"));
+                    return Err(JsThrow);
+                }
+                None => {
+                    rt.throw_type_error("Currency code is required with currency style");
                     return Err(JsThrow);
                 }
             }
         }
-    };
+        let currency_display = match get_string_opt(rt, opts, "currencyDisplay")? {
+            None => "symbol".to_owned(),
+            Some(d) if matches!(d.as_str(), "symbol" | "narrowSymbol" | "code" | "name") => d,
+            Some(d) => {
+                rt.throw_range_error(&format!("Invalid currencyDisplay: {d}"));
+                return Err(JsThrow);
+            }
+        };
+        let unit = get_string_opt(rt, opts, "unit")?;
+        if style == "unit" && unit.is_none() {
+            rt.throw_type_error("Unit is required with unit style");
+            return Err(JsThrow);
+        }
+        let unit_display = match get_string_opt(rt, opts, "unitDisplay")? {
+            None => "short".to_owned(),
+            Some(d) if matches!(d.as_str(), "short" | "narrow" | "long") => d,
+            Some(d) => {
+                rt.throw_range_error(&format!("Invalid unitDisplay: {d}"));
+                return Err(JsThrow);
+            }
+        };
 
-    let min_int_digits = get_int_opt(rt, opts, "minimumIntegerDigits", 1, 21)?.unwrap_or(1);
-    let min_frac_opt = get_int_opt(rt, opts, "minimumFractionDigits", 0, 100)?;
-    let max_frac_opt = get_int_opt(rt, opts, "maximumFractionDigits", 0, 100)?;
-    let min_sig_opt = get_int_opt(rt, opts, "minimumSignificantDigits", 1, 21)?;
-    let max_sig_opt = get_int_opt(rt, opts, "maximumSignificantDigits", 1, 21)?;
+        let notation = match get_string_opt(rt, opts, "notation")? {
+            None => "standard".to_owned(),
+            Some(n)
+                if matches!(
+                    n.as_str(),
+                    "standard" | "scientific" | "engineering" | "compact"
+                ) =>
+            {
+                n
+            }
+            Some(n) => {
+                rt.throw_range_error(&format!("Invalid notation: {n}"));
+                return Err(JsThrow);
+            }
+        };
+        let compact_display = match get_string_opt(rt, opts, "compactDisplay")? {
+            None => "short".to_owned(),
+            Some(d) if d == "short" || d == "long" => d,
+            Some(d) => {
+                rt.throw_range_error(&format!("Invalid compactDisplay: {d}"));
+                return Err(JsThrow);
+            }
+        };
+        let sign_display = match get_string_opt(rt, opts, "signDisplay")? {
+            None => "auto".to_owned(),
+            Some(s)
+                if matches!(
+                    s.as_str(),
+                    "auto" | "never" | "always" | "exceptZero" | "negative"
+                ) =>
+            {
+                s
+            }
+            Some(s) => {
+                rt.throw_range_error(&format!("Invalid signDisplay: {s}"));
+                return Err(JsThrow);
+            }
+        };
+        let use_grouping = if opts.is_undefined() {
+            "auto".to_owned()
+        } else {
+            let sym = rt.interner.intern("useGrouping");
+            let v = rt.get_property_sym(opts, sym)?;
+            if v.is_undefined() {
+                "auto".to_owned()
+            } else if let Some(b) = v.as_bool() {
+                if b {
+                    "always".to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            } else {
+                let s = rt.to_string_rust(v)?;
+                match s.as_str() {
+                    "auto" | "always" | "min2" | "false" => s,
+                    "true" => "always".to_owned(),
+                    _ => {
+                        rt.throw_range_error(&format!("Invalid useGrouping: {s}"));
+                        return Err(JsThrow);
+                    }
+                }
+            }
+        };
 
-    let (min_frac_digits, max_frac_digits, min_sig_digits, max_sig_digits) =
-        if min_sig_opt.is_some() || max_sig_opt.is_some() {
+        let min_int_digits = get_int_opt(rt, opts, "minimumIntegerDigits", 1, 21)?.unwrap_or(1);
+        let min_frac_opt = get_int_opt(rt, opts, "minimumFractionDigits", 0, 100)?;
+        let max_frac_opt = get_int_opt(rt, opts, "maximumFractionDigits", 0, 100)?;
+        let min_sig_opt = get_int_opt(rt, opts, "minimumSignificantDigits", 1, 21)?;
+        let max_sig_opt = get_int_opt(rt, opts, "maximumSignificantDigits", 1, 21)?;
+
+        let (min_frac_digits, max_frac_digits, min_sig_digits, max_sig_digits) = if min_sig_opt
+            .is_some()
+            || max_sig_opt.is_some()
+        {
             let min_s = min_sig_opt.unwrap_or(1);
             let max_s = max_sig_opt.unwrap_or(21);
             if min_s > max_s {
@@ -1523,29 +1562,32 @@ fn build_number_format(
             (Some(min_f), Some(max_f), None, None)
         };
 
-    let numbering_system = get_string_opt(rt, opts, "numberingSystem")?
-        .or_else(|| matched.and_then(|m| m.numbering_system.clone()))
-        .unwrap_or_else(|| "latn".to_owned());
+        let numbering_system = get_string_opt(rt, opts, "numberingSystem")?
+            .or_else(|| matched.and_then(|m| m.numbering_system.clone()))
+            .unwrap_or_else(|| "latn".to_owned());
 
-    Ok(IntlNumberFormatData {
-        locale,
-        numbering_system,
-        style,
-        currency,
-        currency_display,
-        unit,
-        unit_display,
-        use_grouping,
-        min_int_digits,
-        min_frac_digits,
-        max_frac_digits,
-        min_sig_digits,
-        max_sig_digits,
-        notation,
-        compact_display,
-        sign_display,
-        bound_format: None,
-    })
+        Ok(IntlNumberFormatData {
+            locale,
+            numbering_system,
+            style,
+            currency,
+            currency_display,
+            unit,
+            unit_display,
+            use_grouping,
+            min_int_digits,
+            min_frac_digits,
+            max_frac_digits,
+            min_sig_digits,
+            max_sig_digits,
+            notation,
+            compact_display,
+            sign_display,
+            bound_format: None,
+        })
+    })();
+    rt.shadow.pop_to(saved);
+    res
 }
 
 fn currency_digits(code: &str) -> usize {
@@ -1621,14 +1663,14 @@ fn format_number_parts(cfg: &IntlNumberFormatData, raw_val: f64) -> Vec<(&'stati
         }
     }
 
-    if abs_val.is_infinite() {
+    let mut scaled = if cfg.style == "percent" {
+        abs_val * 100.0
+    } else {
+        abs_val
+    };
+    if scaled.is_infinite() {
         parts.push(("infinity", "\u{221E}".to_owned()));
     } else {
-        let mut scaled = if cfg.style == "percent" {
-            abs_val * 100.0
-        } else {
-            abs_val
-        };
         let mut compact_suffix: Option<&'static str> = None;
         let mut exp_val: Option<i32> = None;
 
@@ -1827,16 +1869,24 @@ fn parts_to_js_array(rt: &mut Runtime, parts: &[(&'static str, String)]) -> JsRe
     let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
     let sym_type = rt.interner.intern("type");
     let sym_value = rt.interner.intern("value");
-    for (ty, val) in parts {
-        let obj = rt.alloc_ordinary_object();
-        let obj_ref = obj.as_object_ref().unwrap();
-        let tv = rt.alloc_string(*ty);
-        let vv = rt.alloc_string(val.as_str());
-        rt.define_own_data_property(obj_ref, sym_type, tv, PropertyAttrs::DATA_DEFAULT);
-        rt.define_own_data_property(obj_ref, sym_value, vv, PropertyAttrs::DATA_DEFAULT);
-        push_array_elem(rt, arr_ref, obj);
-    }
+    let res = (|| -> JsResult<()> {
+        for (ty, val) in parts {
+            let item_saved = rt.shadow.sp();
+            let obj = rt.alloc_ordinary_object();
+            root_push(rt, obj)?;
+            let obj_ref = obj.as_object_ref().unwrap();
+            let tv = rt.alloc_string(*ty);
+            root_push(rt, tv)?;
+            let vv = rt.alloc_string(val.as_str());
+            rt.define_own_data_property(obj_ref, sym_type, tv, PropertyAttrs::DATA_DEFAULT);
+            rt.define_own_data_property(obj_ref, sym_value, vv, PropertyAttrs::DATA_DEFAULT);
+            push_array_elem(rt, arr_ref, obj);
+            rt.shadow.pop_to(item_saved);
+        }
+        Ok(())
+    })();
     rt.shadow.pop_to(saved);
+    res?;
     Ok(arr_val)
 }
 
@@ -1887,155 +1937,163 @@ fn build_date_time_format(
     } else {
         to_object_val(rt, options)?
     };
-
-    let (time_zone, tz_offset_minutes) = match get_string_opt(rt, opts, "timeZone")? {
-        None => ("UTC".to_owned(), 0),
-        Some(tz) => match parse_time_zone(&tz) {
-            Ok(pair) => pair,
-            Err(msg) => {
-                rt.throw_range_error(&msg);
-                return Err(JsThrow);
-            }
-        },
-    };
-    let calendar = get_string_opt(rt, opts, "calendar")?
-        .or_else(|| matched.and_then(|m| m.calendar.clone()))
-        .unwrap_or_else(|| "gregory".to_owned());
-    let numbering_system = get_string_opt(rt, opts, "numberingSystem")?
-        .or_else(|| matched.and_then(|m| m.numbering_system.clone()))
-        .unwrap_or_else(|| "latn".to_owned());
-
-    let date_style = get_string_opt(rt, opts, "dateStyle")?;
-    let time_style = get_string_opt(rt, opts, "timeStyle")?;
-    if let Some(ds) = &date_style
-        && !matches!(ds.as_str(), "full" | "long" | "medium" | "short")
-    {
-        rt.throw_range_error(&format!("Invalid dateStyle: {ds}"));
-        return Err(JsThrow);
-    }
-    if let Some(ts) = &time_style
-        && !matches!(ts.as_str(), "full" | "long" | "medium" | "short")
-    {
-        rt.throw_range_error(&format!("Invalid timeStyle: {ts}"));
-        return Err(JsThrow);
-    }
-
-    let mut weekday = get_string_opt(rt, opts, "weekday")?;
-    let era = get_string_opt(rt, opts, "era")?;
-    let mut year = get_string_opt(rt, opts, "year")?;
-    let mut month = get_string_opt(rt, opts, "month")?;
-    let mut day = get_string_opt(rt, opts, "day")?;
-    let mut hour = get_string_opt(rt, opts, "hour")?;
-    let mut minute = get_string_opt(rt, opts, "minute")?;
-    let mut second = get_string_opt(rt, opts, "second")?;
-    let fractional_second_digits =
-        get_int_opt(rt, opts, "fractionalSecondDigits", 1, 3)?.map(|n| n as u8);
-    let mut time_zone_name = get_string_opt(rt, opts, "timeZoneName")?;
-
-    let has_component = weekday.is_some()
-        || era.is_some()
-        || year.is_some()
-        || month.is_some()
-        || day.is_some()
-        || hour.is_some()
-        || minute.is_some()
-        || second.is_some()
-        || fractional_second_digits.is_some()
-        || time_zone_name.is_some();
-
-    if (date_style.is_some() || time_style.is_some()) && has_component {
-        rt.throw_type_error(
-            "Cannot combine dateStyle/timeStyle with individual date/time component options",
-        );
-        return Err(JsThrow);
-    }
-
-    let hour12 = get_bool_opt(rt, opts, "hour12")?;
-    let hour_cycle = get_string_opt(rt, opts, "hourCycle")?
-        .or_else(|| matched.and_then(|m| m.hour_cycle.clone()));
-
-    if let Some(ds) = &date_style {
-        match ds.as_str() {
-            "full" => {
-                weekday = Some("long".to_owned());
-                month = Some("long".to_owned());
-                day = Some("numeric".to_owned());
-                year = Some("numeric".to_owned());
-            }
-            "long" => {
-                month = Some("long".to_owned());
-                day = Some("numeric".to_owned());
-                year = Some("numeric".to_owned());
-            }
-            "medium" => {
-                month = Some("short".to_owned());
-                day = Some("numeric".to_owned());
-                year = Some("numeric".to_owned());
-            }
-            "short" => {
-                month = Some("numeric".to_owned());
-                day = Some("numeric".to_owned());
-                year = Some("2-digit".to_owned());
-            }
-            _ => {}
+    let saved = rt.shadow.sp();
+    let res = (|| -> JsResult<IntlDateTimeFormatData> {
+        if opts.is_object() {
+            root_push(rt, opts)?;
         }
-    }
-    if let Some(ts) = &time_style {
-        hour = Some("numeric".to_owned());
-        minute = Some("2-digit".to_owned());
-        if ts != "short" {
-            second = Some("2-digit".to_owned());
-        }
-        if ts == "long" || ts == "full" {
-            time_zone_name = Some(if ts == "full" { "long" } else { "short" }.to_owned());
-        }
-    }
 
-    if date_style.is_none() && time_style.is_none() && !has_component {
-        if default_mode == 0 || default_mode == 1 {
-            year = Some("numeric".to_owned());
-            month = Some("numeric".to_owned());
-            day = Some("numeric".to_owned());
+        let (time_zone, tz_offset_minutes) = match get_string_opt(rt, opts, "timeZone")? {
+            None => ("UTC".to_owned(), 0),
+            Some(tz) => match parse_time_zone(&tz) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            },
+        };
+        let calendar = get_string_opt(rt, opts, "calendar")?
+            .or_else(|| matched.and_then(|m| m.calendar.clone()))
+            .unwrap_or_else(|| "gregory".to_owned());
+        let numbering_system = get_string_opt(rt, opts, "numberingSystem")?
+            .or_else(|| matched.and_then(|m| m.numbering_system.clone()))
+            .unwrap_or_else(|| "latn".to_owned());
+
+        let date_style = get_string_opt(rt, opts, "dateStyle")?;
+        let time_style = get_string_opt(rt, opts, "timeStyle")?;
+        if let Some(ds) = &date_style
+            && !matches!(ds.as_str(), "full" | "long" | "medium" | "short")
+        {
+            rt.throw_range_error(&format!("Invalid dateStyle: {ds}"));
+            return Err(JsThrow);
         }
-        if default_mode == 1 || default_mode == 2 {
+        if let Some(ts) = &time_style
+            && !matches!(ts.as_str(), "full" | "long" | "medium" | "short")
+        {
+            rt.throw_range_error(&format!("Invalid timeStyle: {ts}"));
+            return Err(JsThrow);
+        }
+
+        let mut weekday = get_string_opt(rt, opts, "weekday")?;
+        let era = get_string_opt(rt, opts, "era")?;
+        let mut year = get_string_opt(rt, opts, "year")?;
+        let mut month = get_string_opt(rt, opts, "month")?;
+        let mut day = get_string_opt(rt, opts, "day")?;
+        let mut hour = get_string_opt(rt, opts, "hour")?;
+        let mut minute = get_string_opt(rt, opts, "minute")?;
+        let mut second = get_string_opt(rt, opts, "second")?;
+        let fractional_second_digits =
+            get_int_opt(rt, opts, "fractionalSecondDigits", 1, 3)?.map(|n| n as u8);
+        let mut time_zone_name = get_string_opt(rt, opts, "timeZoneName")?;
+
+        let has_component = weekday.is_some()
+            || era.is_some()
+            || year.is_some()
+            || month.is_some()
+            || day.is_some()
+            || hour.is_some()
+            || minute.is_some()
+            || second.is_some()
+            || fractional_second_digits.is_some()
+            || time_zone_name.is_some();
+
+        if (date_style.is_some() || time_style.is_some()) && has_component {
+            rt.throw_type_error(
+                "Cannot combine dateStyle/timeStyle with individual date/time component options",
+            );
+            return Err(JsThrow);
+        }
+
+        let hour12 = get_bool_opt(rt, opts, "hour12")?;
+        let hour_cycle = get_string_opt(rt, opts, "hourCycle")?
+            .or_else(|| matched.and_then(|m| m.hour_cycle.clone()));
+
+        if let Some(ds) = &date_style {
+            match ds.as_str() {
+                "full" => {
+                    weekday = Some("long".to_owned());
+                    month = Some("long".to_owned());
+                    day = Some("numeric".to_owned());
+                    year = Some("numeric".to_owned());
+                }
+                "long" => {
+                    month = Some("long".to_owned());
+                    day = Some("numeric".to_owned());
+                    year = Some("numeric".to_owned());
+                }
+                "medium" => {
+                    month = Some("short".to_owned());
+                    day = Some("numeric".to_owned());
+                    year = Some("numeric".to_owned());
+                }
+                "short" => {
+                    month = Some("numeric".to_owned());
+                    day = Some("numeric".to_owned());
+                    year = Some("2-digit".to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(ts) = &time_style {
             hour = Some("numeric".to_owned());
             minute = Some("2-digit".to_owned());
-            second = Some("2-digit".to_owned());
+            if ts != "short" {
+                second = Some("2-digit".to_owned());
+            }
+            if ts == "long" || ts == "full" {
+                time_zone_name = Some(if ts == "full" { "long" } else { "short" }.to_owned());
+            }
         }
-    }
 
-    let resolved_hour12 = if hour.is_some() {
-        Some(match (hour12, hour_cycle.as_deref()) {
-            (Some(b), _) => b,
-            (None, Some("h23" | "h24")) => false,
-            _ => true,
+        if date_style.is_none() && time_style.is_none() && !has_component {
+            if default_mode == 0 || default_mode == 1 {
+                year = Some("numeric".to_owned());
+                month = Some("numeric".to_owned());
+                day = Some("numeric".to_owned());
+            }
+            if default_mode == 1 || default_mode == 2 {
+                hour = Some("numeric".to_owned());
+                minute = Some("2-digit".to_owned());
+                second = Some("2-digit".to_owned());
+            }
+        }
+
+        let resolved_hour12 = if hour.is_some() {
+            Some(match (hour12, hour_cycle.as_deref()) {
+                (Some(b), _) => b,
+                (None, Some("h23" | "h24")) => false,
+                _ => true,
+            })
+        } else {
+            None
+        };
+
+        Ok(IntlDateTimeFormatData {
+            locale,
+            calendar,
+            numbering_system,
+            time_zone,
+            tz_offset_minutes,
+            hour_cycle,
+            hour12: resolved_hour12,
+            date_style,
+            time_style,
+            weekday,
+            era,
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            fractional_second_digits,
+            time_zone_name,
+            bound_format: None,
         })
-    } else {
-        None
-    };
-
-    Ok(IntlDateTimeFormatData {
-        locale,
-        calendar,
-        numbering_system,
-        time_zone,
-        tz_offset_minutes,
-        hour_cycle,
-        hour12: resolved_hour12,
-        date_style,
-        time_style,
-        weekday,
-        era,
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        fractional_second_digits,
-        time_zone_name,
-        bound_format: None,
-    })
+    })();
+    rt.shadow.pop_to(saved);
+    res
 }
 
 fn format_date_parts(
@@ -2505,32 +2563,39 @@ fn make_segment_data_obj(
     index: usize,
     input: &str,
     is_word_like: bool,
-) -> JsValue {
+) -> JsResult<JsValue> {
+    let saved = rt.shadow.sp();
     let obj = rt.alloc_ordinary_object();
-    let r = obj.as_object_ref().unwrap();
-    let s_seg = rt.interner.intern("segment");
-    let s_idx = rt.interner.intern("index");
-    let s_inp = rt.interner.intern("input");
-    let v_seg = rt.alloc_string(segment);
-    let v_inp = rt.alloc_string(input);
-    rt.define_own_data_property(r, s_seg, v_seg, PropertyAttrs::DATA_DEFAULT);
-    rt.define_own_data_property(
-        r,
-        s_idx,
-        JsValue::from_number(index as f64),
-        PropertyAttrs::DATA_DEFAULT,
-    );
-    rt.define_own_data_property(r, s_inp, v_inp, PropertyAttrs::DATA_DEFAULT);
-    if granularity == SegmentGranularity::Word {
-        let s_wl = rt.interner.intern("isWordLike");
+    let res = (|| -> JsResult<JsValue> {
+        root_push(rt, obj)?;
+        let r = obj.as_object_ref().unwrap();
+        let s_seg = rt.interner.intern("segment");
+        let s_idx = rt.interner.intern("index");
+        let s_inp = rt.interner.intern("input");
+        let v_seg = rt.alloc_string(segment);
+        root_push(rt, v_seg)?;
+        let v_inp = rt.alloc_string(input);
+        rt.define_own_data_property(r, s_seg, v_seg, PropertyAttrs::DATA_DEFAULT);
         rt.define_own_data_property(
             r,
-            s_wl,
-            JsValue::from_bool(is_word_like),
+            s_idx,
+            JsValue::from_number(index as f64),
             PropertyAttrs::DATA_DEFAULT,
         );
-    }
-    obj
+        rt.define_own_data_property(r, s_inp, v_inp, PropertyAttrs::DATA_DEFAULT);
+        if granularity == SegmentGranularity::Word {
+            let s_wl = rt.interner.intern("isWordLike");
+            rt.define_own_data_property(
+                r,
+                s_wl,
+                JsValue::from_bool(is_word_like),
+                PropertyAttrs::DATA_DEFAULT,
+            );
+        }
+        Ok(obj)
+    })();
+    rt.shadow.pop_to(saved);
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -2618,72 +2683,79 @@ pub fn call_intl_native(
             };
             if !arg(1).is_undefined() {
                 let opts = to_object_val(rt, arg(1))?;
-                if let Some(lang) = get_string_opt(rt, opts, "language")? {
-                    if !(is_ascii_alpha(&lang) && (2..=8).contains(&lang.len())) {
-                        rt.throw_range_error(&format!("Invalid language option: {lang}"));
-                        return Err(JsThrow);
+                let saved = rt.shadow.sp();
+                let res = (|| -> JsResult<()> {
+                    root_push(rt, opts)?;
+                    if let Some(lang) = get_string_opt(rt, opts, "language")? {
+                        if !(is_ascii_alpha(&lang) && (2..=8).contains(&lang.len())) {
+                            rt.throw_range_error(&format!("Invalid language option: {lang}"));
+                            return Err(JsThrow);
+                        }
+                        data.language = canonicalize_language(&lang);
                     }
-                    data.language = canonicalize_language(&lang);
-                }
-                if let Some(sc) = get_string_opt(rt, opts, "script")? {
-                    if !(sc.len() == 4 && is_ascii_alpha(&sc)) {
-                        rt.throw_range_error(&format!("Invalid script option: {sc}"));
-                        return Err(JsThrow);
+                    if let Some(sc) = get_string_opt(rt, opts, "script")? {
+                        if !(sc.len() == 4 && is_ascii_alpha(&sc)) {
+                            rt.throw_range_error(&format!("Invalid script option: {sc}"));
+                            return Err(JsThrow);
+                        }
+                        let mut s = sc.to_ascii_lowercase();
+                        if let Some(first) = s.get_mut(0..1) {
+                            first.make_ascii_uppercase();
+                        }
+                        data.script = Some(s);
                     }
-                    let mut s = sc.to_ascii_lowercase();
-                    if let Some(first) = s.get_mut(0..1) {
-                        first.make_ascii_uppercase();
+                    if let Some(reg) = get_string_opt(rt, opts, "region")? {
+                        if !((reg.len() == 2 && is_ascii_alpha(&reg))
+                            || (reg.len() == 3 && reg.bytes().all(|b| b.is_ascii_digit())))
+                        {
+                            rt.throw_range_error(&format!("Invalid region option: {reg}"));
+                            return Err(JsThrow);
+                        }
+                        data.region = Some(reg.to_ascii_uppercase());
                     }
-                    data.script = Some(s);
-                }
-                if let Some(reg) = get_string_opt(rt, opts, "region")? {
-                    if !((reg.len() == 2 && is_ascii_alpha(&reg))
-                        || (reg.len() == 3 && reg.bytes().all(|b| b.is_ascii_digit())))
-                    {
-                        rt.throw_range_error(&format!("Invalid region option: {reg}"));
-                        return Err(JsThrow);
+                    if let Some(ca) = get_string_opt(rt, opts, "calendar")? {
+                        if !(is_ascii_alnum(&ca) && (3..=8).contains(&ca.len())) {
+                            rt.throw_range_error(&format!("Invalid calendar option: {ca}"));
+                            return Err(JsThrow);
+                        }
+                        data.calendar = Some(ca.to_ascii_lowercase());
                     }
-                    data.region = Some(reg.to_ascii_uppercase());
-                }
-                if let Some(ca) = get_string_opt(rt, opts, "calendar")? {
-                    if !(is_ascii_alnum(&ca) && (3..=8).contains(&ca.len())) {
-                        rt.throw_range_error(&format!("Invalid calendar option: {ca}"));
-                        return Err(JsThrow);
+                    if let Some(co) = get_string_opt(rt, opts, "collation")? {
+                        if !(is_ascii_alnum(&co) && (3..=8).contains(&co.len())) {
+                            rt.throw_range_error(&format!("Invalid collation option: {co}"));
+                            return Err(JsThrow);
+                        }
+                        data.collation = Some(co.to_ascii_lowercase());
                     }
-                    data.calendar = Some(ca.to_ascii_lowercase());
-                }
-                if let Some(co) = get_string_opt(rt, opts, "collation")? {
-                    if !(is_ascii_alnum(&co) && (3..=8).contains(&co.len())) {
-                        rt.throw_range_error(&format!("Invalid collation option: {co}"));
-                        return Err(JsThrow);
+                    if let Some(hc) = get_string_opt(rt, opts, "hourCycle")? {
+                        if !matches!(hc.as_str(), "h11" | "h12" | "h23" | "h24") {
+                            rt.throw_range_error(&format!("Invalid hourCycle: {hc}"));
+                            return Err(JsThrow);
+                        }
+                        data.hour_cycle = Some(hc);
                     }
-                    data.collation = Some(co.to_ascii_lowercase());
-                }
-                if let Some(hc) = get_string_opt(rt, opts, "hourCycle")? {
-                    if !matches!(hc.as_str(), "h11" | "h12" | "h23" | "h24") {
-                        rt.throw_range_error(&format!("Invalid hourCycle: {hc}"));
-                        return Err(JsThrow);
+                    if let Some(kf) = get_string_opt(rt, opts, "caseFirst")? {
+                        if !matches!(kf.as_str(), "upper" | "lower" | "false") {
+                            rt.throw_range_error(&format!("Invalid caseFirst: {kf}"));
+                            return Err(JsThrow);
+                        }
+                        data.case_first = Some(kf);
                     }
-                    data.hour_cycle = Some(hc);
-                }
-                if let Some(kf) = get_string_opt(rt, opts, "caseFirst")? {
-                    if !matches!(kf.as_str(), "upper" | "lower" | "false") {
-                        rt.throw_range_error(&format!("Invalid caseFirst: {kf}"));
-                        return Err(JsThrow);
+                    if let Some(kn) = get_bool_opt(rt, opts, "numeric")? {
+                        data.numeric = kn;
                     }
-                    data.case_first = Some(kf);
-                }
-                if let Some(kn) = get_bool_opt(rt, opts, "numeric")? {
-                    data.numeric = kn;
-                }
-                if let Some(nu) = get_string_opt(rt, opts, "numberingSystem")? {
-                    if !(is_ascii_alnum(&nu) && (3..=8).contains(&nu.len())) {
-                        rt.throw_range_error(&format!("Invalid numberingSystem option: {nu}"));
-                        return Err(JsThrow);
+                    if let Some(nu) = get_string_opt(rt, opts, "numberingSystem")? {
+                        if !(is_ascii_alnum(&nu) && (3..=8).contains(&nu.len())) {
+                            rt.throw_range_error(&format!("Invalid numberingSystem option: {nu}"));
+                            return Err(JsThrow);
+                        }
+                        data.numbering_system = Some(nu.to_ascii_lowercase());
                     }
-                    data.numbering_system = Some(nu.to_ascii_lowercase());
-                }
-                rebuild_locale_tag(&mut data);
+                    rebuild_locale_tag(&mut data);
+                    Ok(())
+                })();
+                rt.shadow.pop_to(saved);
+                res?;
             }
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.intl_locale_proto));
             obj.kind = ObjectKind::Intl(Box::new(IntlObject::Locale(data)));
@@ -2837,6 +2909,8 @@ pub fn call_intl_native(
                 _ => unreachable!(),
             };
             let obj = rt.alloc_ordinary_object();
+            let saved = rt.shadow.sp();
+            root_push(rt, obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "usage", &cfg.usage);
@@ -2845,6 +2919,7 @@ pub fn call_intl_native(
             set_str_prop(rt, r, "collation", &cfg.collation);
             set_bool_prop(rt, r, "numeric", cfg.numeric);
             set_str_prop(rt, r, "caseFirst", &cfg.case_first);
+            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -2919,6 +2994,8 @@ pub fn call_intl_native(
             let nf_ref = require_number_format_ref(rt, this_arg)?;
             let cfg = clone_number_format(rt, nf_ref);
             let obj = rt.alloc_ordinary_object();
+            let saved = rt.shadow.sp();
+            root_push(rt, obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "numberingSystem", &cfg.numbering_system);
@@ -2954,6 +3031,7 @@ pub fn call_intl_native(
                 set_str_prop(rt, r, "compactDisplay", &cfg.compact_display);
             }
             set_str_prop(rt, r, "signDisplay", &cfg.sign_display);
+            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3056,6 +3134,8 @@ pub fn call_intl_native(
             let dtf_ref = require_dtf_ref(rt, this_arg)?;
             let cfg = clone_dtf(rt, dtf_ref);
             let obj = rt.alloc_ordinary_object();
+            let saved = rt.shadow.sp();
+            root_push(rt, obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "calendar", &cfg.calendar);
@@ -3093,6 +3173,7 @@ pub fn call_intl_native(
                     set_num_prop(rt, r, "fractionalSecondDigits", f64::from(fsd));
                 }
             }
+            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3115,12 +3196,30 @@ pub fn call_intl_native(
                 }
             };
             let min_int_digits = get_int_opt(rt, opts, "minimumIntegerDigits", 1, 21)?.unwrap_or(1);
-            let min_frac_digits =
-                get_int_opt(rt, opts, "minimumFractionDigits", 0, 100)?.unwrap_or(0);
-            let max_frac_digits = get_int_opt(rt, opts, "maximumFractionDigits", 0, 100)?
-                .unwrap_or_else(|| 3usize.max(min_frac_digits));
-            let min_sig_digits = get_int_opt(rt, opts, "minimumSignificantDigits", 1, 21)?;
-            let max_sig_digits = get_int_opt(rt, opts, "maximumSignificantDigits", 1, 21)?;
+            let min_frac_opt = get_int_opt(rt, opts, "minimumFractionDigits", 0, 100)?;
+            let max_frac_opt = get_int_opt(rt, opts, "maximumFractionDigits", 0, 100)?;
+            let min_sig_opt = get_int_opt(rt, opts, "minimumSignificantDigits", 1, 21)?;
+            let max_sig_opt = get_int_opt(rt, opts, "maximumSignificantDigits", 1, 21)?;
+            let (min_frac_digits, max_frac_digits, min_sig_digits, max_sig_digits) =
+                if min_sig_opt.is_some() || max_sig_opt.is_some() {
+                    let min_s = min_sig_opt.unwrap_or(1);
+                    let max_s = max_sig_opt.unwrap_or(21);
+                    if min_s > max_s {
+                        rt.throw_range_error(
+                            "minimumSignificantDigits exceeds maximumSignificantDigits",
+                        );
+                        return Err(JsThrow);
+                    }
+                    (None, None, Some(min_s), Some(max_s))
+                } else {
+                    let min_f = min_frac_opt.unwrap_or(0);
+                    let max_f = max_frac_opt.unwrap_or_else(|| 3usize.max(min_f));
+                    if min_f > max_f {
+                        rt.throw_range_error("minimumFractionDigits exceeds maximumFractionDigits");
+                        return Err(JsThrow);
+                    }
+                    (Some(min_f), Some(max_f), None, None)
+                };
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.intl_plural_rules_proto));
             obj.kind = ObjectKind::Intl(Box::new(IntlObject::PluralRules(IntlPluralRulesData {
                 locale,
@@ -3137,7 +3236,8 @@ pub fn call_intl_native(
         IntlFn::PluralRulesSelect => {
             let cfg = require_plural_rules(rt, this_arg)?;
             let n = rt.to_number(arg(0))?;
-            let has_frac = cfg.min_frac_digits > 0 || (n.is_finite() && n.fract() != 0.0);
+            let has_frac =
+                cfg.min_frac_digits.unwrap_or(0) > 0 || (n.is_finite() && n.fract() != 0.0);
             Ok(rt.alloc_string(select_english_plural(&cfg.plural_type, n, has_frac)))
         }
         IntlFn::PluralRulesSelectRange => {
@@ -3154,33 +3254,49 @@ pub fn call_intl_native(
                 rt.throw_range_error("Invalid PluralRules range");
                 return Err(JsThrow);
             }
-            let has_frac = cfg.min_frac_digits > 0 || b.fract() != 0.0;
+            let has_frac = cfg.min_frac_digits.unwrap_or(0) > 0 || b.fract() != 0.0;
             Ok(rt.alloc_string(select_english_plural(&cfg.plural_type, b, has_frac)))
         }
         IntlFn::PluralRulesResolvedOptions => {
             let cfg = require_plural_rules(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
-            let r = obj.as_object_ref().unwrap();
-            set_str_prop(rt, r, "locale", &cfg.locale);
-            set_str_prop(rt, r, "type", &cfg.plural_type);
-            set_num_prop(rt, r, "minimumIntegerDigits", cfg.min_int_digits as f64);
-            set_num_prop(rt, r, "minimumFractionDigits", cfg.min_frac_digits as f64);
-            set_num_prop(rt, r, "maximumFractionDigits", cfg.max_frac_digits as f64);
-            set_str_prop(rt, r, "notation", "standard");
-            let (saved, cats_val, cats_ref) = alloc_rooted_empty_array(rt)?;
-            let cats: &[&str] = if cfg.plural_type == "ordinal" {
-                &["one", "two", "few", "other"]
-            } else {
-                &["one", "other"]
-            };
-            for c in cats {
-                let s = rt.alloc_string(*c);
-                push_array_elem(rt, cats_ref, s);
-            }
-            let sym_pc = rt.interner.intern("pluralCategories");
-            rt.define_own_data_property(r, sym_pc, cats_val, PropertyAttrs::DATA_DEFAULT);
-            rt.shadow.pop_to(saved);
-            Ok(obj)
+            let outer_saved = rt.shadow.sp();
+            let res = (|| -> JsResult<JsValue> {
+                root_push(rt, obj)?;
+                let r = obj.as_object_ref().unwrap();
+                set_str_prop(rt, r, "locale", &cfg.locale);
+                set_str_prop(rt, r, "type", &cfg.plural_type);
+                set_num_prop(rt, r, "minimumIntegerDigits", cfg.min_int_digits as f64);
+                if let Some(v) = cfg.min_frac_digits {
+                    set_num_prop(rt, r, "minimumFractionDigits", v as f64);
+                }
+                if let Some(v) = cfg.max_frac_digits {
+                    set_num_prop(rt, r, "maximumFractionDigits", v as f64);
+                }
+                if let Some(v) = cfg.min_sig_digits {
+                    set_num_prop(rt, r, "minimumSignificantDigits", v as f64);
+                }
+                if let Some(v) = cfg.max_sig_digits {
+                    set_num_prop(rt, r, "maximumSignificantDigits", v as f64);
+                }
+                set_str_prop(rt, r, "notation", "standard");
+                let (saved, cats_val, cats_ref) = alloc_rooted_empty_array(rt)?;
+                let cats: &[&str] = if cfg.plural_type == "ordinal" {
+                    &["one", "two", "few", "other"]
+                } else {
+                    &["one", "other"]
+                };
+                for c in cats {
+                    let s = rt.alloc_string(*c);
+                    push_array_elem(rt, cats_ref, s);
+                }
+                let sym_pc = rt.interner.intern("pluralCategories");
+                rt.define_own_data_property(r, sym_pc, cats_val, PropertyAttrs::DATA_DEFAULT);
+                rt.shadow.pop_to(saved);
+                Ok(obj)
+            })();
+            rt.shadow.pop_to(outer_saved);
+            res
         }
 
         // ---- Intl.ListFormat ----
@@ -3233,10 +3349,13 @@ pub fn call_intl_native(
         IntlFn::ListFormatResolvedOptions => {
             let cfg = require_list_format(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
+            let saved = rt.shadow.sp();
+            root_push(rt, obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "type", &cfg.list_type);
             set_str_prop(rt, r, "style", &cfg.style);
+            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3315,27 +3434,37 @@ pub fn call_intl_native(
             };
             let parts = format_relative_time_parts(&cfg, val, unit);
             let (saved, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
-            for (ty, v, u_opt) in parts {
-                let obj = rt.alloc_ordinary_object();
-                let r = obj.as_object_ref().unwrap();
-                set_str_prop(rt, r, "type", &ty);
-                set_str_prop(rt, r, "value", &v);
-                if let Some(u) = u_opt {
-                    set_str_prop(rt, r, "unit", &u);
+            let res = (|| -> JsResult<()> {
+                for (ty, v, u_opt) in parts {
+                    let item_saved = rt.shadow.sp();
+                    let obj = rt.alloc_ordinary_object();
+                    root_push(rt, obj)?;
+                    let r = obj.as_object_ref().unwrap();
+                    set_str_prop(rt, r, "type", &ty);
+                    set_str_prop(rt, r, "value", &v);
+                    if let Some(u) = u_opt {
+                        set_str_prop(rt, r, "unit", &u);
+                    }
+                    push_array_elem(rt, arr_ref, obj);
+                    rt.shadow.pop_to(item_saved);
                 }
-                push_array_elem(rt, arr_ref, obj);
-            }
+                Ok(())
+            })();
             rt.shadow.pop_to(saved);
+            res?;
             Ok(arr_val)
         }
         IntlFn::RelativeTimeFormatResolvedOptions => {
             let cfg = require_rtf(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
+            let saved = rt.shadow.sp();
+            root_push(rt, obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "style", &cfg.style);
             set_str_prop(rt, r, "numeric", &cfg.numeric);
             set_str_prop(rt, r, "numberingSystem", &cfg.numbering_system);
+            rt.shadow.pop_to(saved);
             Ok(obj)
         }
 
@@ -3380,9 +3509,12 @@ pub fn call_intl_native(
         IntlFn::SegmenterResolvedOptions => {
             let cfg = require_segmenter(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
+            let saved = rt.shadow.sp();
+            root_push(rt, obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "granularity", cfg.granularity.as_str());
+            rt.shadow.pop_to(saved);
             Ok(obj)
         }
         IntlFn::SegmentsContaining => {
@@ -3397,14 +3529,7 @@ pub fn call_intl_native(
             for (start, text, is_wl) in segs {
                 let end = start + text.chars().map(char::len_utf16).sum::<usize>();
                 if target >= start && target < end {
-                    return Ok(make_segment_data_obj(
-                        rt,
-                        granularity,
-                        &text,
-                        start,
-                        &input,
-                        is_wl,
-                    ));
+                    return make_segment_data_obj(rt, granularity, &text, start, &input, is_wl);
                 }
             }
             Ok(JsValue::UNDEFINED)
@@ -3447,8 +3572,12 @@ pub fn call_intl_native(
             };
             match next_entry {
                 Some((gran, seg, idx, inp, wl)) => {
-                    let val = make_segment_data_obj(rt, gran, &seg, idx, &inp, wl);
-                    rt.alloc_iter_result(val, false)
+                    let val = make_segment_data_obj(rt, gran, &seg, idx, &inp, wl)?;
+                    let saved = rt.shadow.sp();
+                    root_push(rt, val)?;
+                    let iter_res = rt.alloc_iter_result(val, false);
+                    rt.shadow.pop_to(saved);
+                    iter_res
                 }
                 None => rt.alloc_iter_result(JsValue::UNDEFINED, true),
             }

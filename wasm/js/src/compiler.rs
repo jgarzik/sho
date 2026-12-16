@@ -1509,6 +1509,9 @@ fn collect_captures_in_expr(
         }
         Expr::SuperCall(args) => {
             out.insert("$super".to_owned());
+            if in_nested {
+                *arrow_this = true;
+            }
             for a in args {
                 match a {
                     CallArg::Expr(e) | CallArg::Spread(e) => {
@@ -1519,6 +1522,9 @@ fn collect_captures_in_expr(
         }
         Expr::SuperMember(prop) => {
             out.insert("$super".to_owned());
+            if in_nested {
+                *arrow_this = true;
+            }
             if let MemberProp::Computed(e) = prop {
                 collect_captures_in_expr(e, in_nested, out, arrow_this);
             }
@@ -3235,6 +3241,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.push_scope_ex(env_vars, force_env, is_var_env);
 
         // Bind captured `$this` if any inner arrow function uses `this`.
+        let mut func_this_env_local: Option<u32> = None;
         if arrow_uses_this && !self.is_arrow {
             let tmp = self.alloc_slot();
             if self.is_suspendable() {
@@ -3243,6 +3250,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_copy_abs_param_to_rel(P_THIS, tmp);
             }
             self.emit_var_init("$this", tmp)?;
+            if !self.is_script && !self.is_direct_eval && !self.is_suspendable() {
+                let loc = self.body.add_local(JS_PARAM_COUNT, WasmType::I32);
+                self.body.local_get(self.l_cur_env);
+                self.body.local_set(loc);
+                func_this_env_local = Some(loc);
+            }
         }
 
         // Bind captured `$new_target` if any inner arrow function uses `new.target`.
@@ -3506,6 +3519,27 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.targets.pop();
         self.body.end(); // FuncExit block
         self.wasm_depth -= 1;
+
+        // If this non-arrow function captured `$this` for inner arrows (e.g. `() => super()`
+        // inside a derived constructor), sync `$this` back to `P_THIS` on non-throw exit so
+        // `construct_compiled` observes any object returned by `super()`.
+        if let Some(env_loc) = func_this_env_local {
+            self.body.local_get(self.l_abrupt);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_ne();
+            self.body.if_void();
+            let sync_slot = self.alloc_slot();
+            let f_get = self.mc.import_fn("js_rt_env_get", 5, true);
+            self.body.local_get(P_RT);
+            self.body.local_get(env_loc);
+            self.body.i32_const(0); // hops = 0
+            self.body.i32_const(0); // `$this` is always slot 0 of the function env
+            self.emit_abs_slot(sync_slot);
+            self.body.call(f_get);
+            self.body.op(0x1A); // drop
+            self.emit_copy_rel_to_abs_param(sync_slot, P_THIS);
+            self.body.end();
+        }
 
         // Copy staged `return` value into `P_RET` ONLY when the function exited via `return`,
         // preventing `finally` overrides (`break`/`continue`/`throw`) from leaking stale values.
@@ -6897,9 +6931,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Arrow(func) => {
                 let env_snap = self.all_envs_snapshot();
-                let child = self
-                    .mc
-                    .compile_nested_function(func, &env_snap, false, false)?;
+                let child = self.mc.compile_nested_function_ex(
+                    func,
+                    &env_snap,
+                    false,
+                    false,
+                    self.in_static_class_member,
+                    false,
+                )?;
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
@@ -7705,10 +7744,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_abs_slot(dst);
         self.body.call(f_mk);
 
-        if let Some(name) = &class.name {
-            self.emit_var_init(name, dst)?;
-        }
-
         let f_setup = self.mc.import_fn("js_rt_setup_class", 4, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(dst);
@@ -7838,6 +7873,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 ClassElem::StaticBlock(_) => {}
             }
+        }
+
+        // Initialize the inner class name binding AFTER computed keys have been evaluated
+        // so `[C]` in computed class element keys observes TDZ per ECMA-262 15.7.14.
+        if let Some(name) = &class.name {
+            self.emit_var_init(name, dst)?;
         }
 
         // Phase B: Compile instance field/brand initializer closure if needed.

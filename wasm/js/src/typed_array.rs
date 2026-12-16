@@ -160,6 +160,13 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
 
     // 1c. `Atomics` namespace
     let atomics_obj = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    define_data(
+        rt,
+        global,
+        "Atomics",
+        JsValue::from_object(atomics_obj),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     for (name, func, arity) in [
         ("load", NativeFn::AtomicsLoad, 2),
         ("store", NativeFn::AtomicsStore, 3),
@@ -179,13 +186,6 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
         define_method(rt, atomics_obj, name, func, arity);
     }
     define_to_string_tag(rt, atomics_obj, "Atomics");
-    define_data(
-        rt,
-        global,
-        "Atomics",
-        JsValue::from_object(atomics_obj),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
 
     // 2. `DataView`
     let dv_proto = rt.intrinsics.data_view_proto;
@@ -1971,10 +1971,8 @@ pub fn call_typed_array_native(
         }
         NativeFn::SharedArrayBufferProtoGrow => {
             let sab_ref = require_shared_array_buffer(rt, this_arg)?;
-            let (growable, cur_len, max_len) = match &rt.heap.get_object(sab_ref).kind {
-                ObjectKind::SharedArrayBuffer(sab) => {
-                    (sab.growable, sab.data.len(), sab.max_byte_length)
-                }
+            let (growable, max_len) = match &rt.heap.get_object(sab_ref).kind {
+                ObjectKind::SharedArrayBuffer(sab) => (sab.growable, sab.max_byte_length),
                 _ => unreachable!(),
             };
             if !growable {
@@ -1982,6 +1980,11 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let new_len = to_index(rt, arg(0))?;
+            // Re-read current length after `ToIndex` because user `valueOf()` may have grown it.
+            let cur_len = match &rt.heap.get_object(sab_ref).kind {
+                ObjectKind::SharedArrayBuffer(sab) => sab.data.len(),
+                _ => unreachable!(),
+            };
             if new_len < cur_len || new_len > max_len {
                 rt.throw_range_error("Invalid SharedArrayBuffer grow length");
                 return Err(JsThrow);
@@ -2085,12 +2088,12 @@ pub fn call_typed_array_native(
 
         // ---- Atomics ----
         NativeFn::AtomicsLoad => {
-            let (ta_ref, ta) = validate_integer_typed_array(rt, arg(0), false)?;
+            let (ta_ref, ta) = validate_integer_typed_array(rt, arg(0))?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             Ok(read_typed_array_elem(rt, ta_ref, idx))
         }
         NativeFn::AtomicsStore => {
-            let (ta_ref, ta) = validate_integer_typed_array(rt, arg(0), false)?;
+            let (ta_ref, ta) = validate_integer_typed_array(rt, arg(0))?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             let val = arg(2);
             let ret = if ta.kind.is_bigint() {
@@ -2170,15 +2173,22 @@ pub fn call_typed_array_native(
             let woken_count = woken.len();
             if woken_count > 0 {
                 let saved = rt.shadow.sp();
-                let ok_str = rt.alloc_string("ok");
-                let _ = root_push(rt, ok_str);
-                for w in woken {
-                    if let Some(tid) = w.timer_id {
-                        rt.timers.retain(|t| t.id != tid);
+                let res = (|| -> JsResult<()> {
+                    for w in &woken {
+                        root_push(rt, w.resolve_fn)?;
                     }
-                    let _ = rt.call_value(w.resolve_fn, JsValue::UNDEFINED, &[ok_str]);
-                }
+                    let ok_str = rt.alloc_string("ok");
+                    root_push(rt, ok_str)?;
+                    for w in woken {
+                        if let Some(tid) = w.timer_id {
+                            rt.timers.retain(|t| t.id != tid);
+                        }
+                        let _ = rt.call_value(w.resolve_fn, JsValue::UNDEFINED, &[ok_str]);
+                    }
+                    Ok(())
+                })();
                 rt.shadow.pop_to(saved);
+                res?;
             }
             Ok(JsValue::from_number(woken_count as f64))
         }
@@ -2198,16 +2208,16 @@ pub fn call_typed_array_native(
         NativeFn::AtomicsWaitAsync => {
             let (ta_ref, ta) = validate_waitable_typed_array(rt, arg(0), true)?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
-            let equal = if ta.kind == TypedArrayKind::BigInt64 {
-                let expected = rt.to_bigint(arg(2))?.to_i64_wrapping();
-                let cur_val = read_typed_array_elem(rt, ta_ref, idx);
-                let cur = rt.to_bigint(cur_val)?.to_i64_wrapping();
-                cur == expected
+            // Per ECMA-262 DoWait, coerce both `value` and `timeout` before loading the element.
+            let expected_i64 = if ta.kind == TypedArrayKind::BigInt64 {
+                Some(rt.to_bigint(arg(2))?.to_i64_wrapping())
             } else {
-                let expected = to_int32(rt.to_number(arg(2))?);
-                let cur_val = read_typed_array_elem(rt, ta_ref, idx);
-                let cur = cur_val.as_number().map_or(0, to_int32);
-                cur == expected
+                None
+            };
+            let expected_i32 = if ta.kind == TypedArrayKind::BigInt64 {
+                0
+            } else {
+                to_int32(rt.to_number(arg(2))?)
             };
             let timeout = if arg(3).is_undefined() {
                 f64::INFINITY
@@ -2218,6 +2228,15 @@ pub fn call_typed_array_native(
                 } else {
                     q.max(0.0)
                 }
+            };
+            let equal = if let Some(expected) = expected_i64 {
+                let cur_val = read_typed_array_elem(rt, ta_ref, idx);
+                let cur = rt.to_bigint(cur_val)?.to_i64_wrapping();
+                cur == expected
+            } else {
+                let cur_val = read_typed_array_elem(rt, ta_ref, idx);
+                let cur = cur_val.as_number().map_or(0, to_int32);
+                cur == expected_i32
             };
             let res_obj = rt.alloc_ordinary_object();
             let res_ref = res_obj.as_object_ref().unwrap();
@@ -2330,11 +2349,7 @@ fn validate_waitable_typed_array(
     Ok((r, ta))
 }
 
-fn validate_integer_typed_array(
-    rt: &mut Runtime,
-    v: JsValue,
-    waitable: bool,
-) -> JsResult<(GcRef, TypedArrayData)> {
+fn validate_integer_typed_array(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef, TypedArrayData)> {
     let Some(r) = v.as_object_ref() else {
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
@@ -2343,21 +2358,7 @@ fn validate_integer_typed_array(
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
     };
-    if waitable {
-        if !matches!(ta.kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
-            rt.throw_type_error("Atomics wait/notify requires Int32Array or BigInt64Array");
-            return Err(JsThrow);
-        }
-        if !matches!(
-            rt.heap.get_object(ta.buffer).kind,
-            ObjectKind::SharedArrayBuffer(_)
-        ) {
-            rt.throw_type_error(
-                "Atomics wait/notify requires a SharedArrayBuffer-backed TypedArray",
-            );
-            return Err(JsThrow);
-        }
-    } else if matches!(
+    if matches!(
         ta.kind,
         TypedArrayKind::Uint8Clamped | TypedArrayKind::Float32 | TypedArrayKind::Float64
     ) {
@@ -2461,7 +2462,7 @@ fn atomics_read_modify_write(
     idx_val: JsValue,
     rhs_val: JsValue,
 ) -> JsResult<JsValue> {
-    let (_, ta) = validate_integer_typed_array(rt, ta_val, false)?;
+    let (_, ta) = validate_integer_typed_array(rt, ta_val)?;
     let idx = validate_atomic_access(rt, &ta, idx_val)?;
     let rhs = jsval_to_atomic_bits(rt, ta.kind, rhs_val)?;
     let Some(old) = read_atomic_bits(rt, &ta, idx) else {
@@ -2488,7 +2489,7 @@ fn atomics_compare_exchange(
     expected_val: JsValue,
     replacement_val: JsValue,
 ) -> JsResult<JsValue> {
-    let (_, ta) = validate_integer_typed_array(rt, ta_val, false)?;
+    let (_, ta) = validate_integer_typed_array(rt, ta_val)?;
     let idx = validate_atomic_access(rt, &ta, idx_val)?;
     let expected = jsval_to_atomic_bits(rt, ta.kind, expected_val)?;
     let replacement = jsval_to_atomic_bits(rt, ta.kind, replacement_val)?;

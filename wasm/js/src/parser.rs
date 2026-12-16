@@ -49,7 +49,6 @@ struct Parser {
     in_gen_params: bool,
     in_method: bool,
     in_derived_ctor: bool,
-    in_field_init: bool,
     in_static_block: bool,
     loop_depth: usize,
     switch_depth: usize,
@@ -72,7 +71,6 @@ impl Parser {
             in_gen_params: false,
             in_method: false,
             in_derived_ctor: false,
-            in_field_init: false,
             in_static_block: false,
             loop_depth: 0,
             switch_depth: 0,
@@ -1306,7 +1304,6 @@ impl Parser {
                 let saved_method = self.in_method;
                 let saved_derived = self.in_derived_ctor;
                 let saved_sb = self.in_static_block;
-                let saved_fi = self.in_field_init;
                 let saved_loop = self.loop_depth;
                 let saved_switch = self.switch_depth;
                 let saved_labels = std::mem::take(&mut self.labels);
@@ -1316,7 +1313,6 @@ impl Parser {
                 self.in_method = true;
                 self.in_derived_ctor = false;
                 self.in_static_block = true;
-                self.in_field_init = false;
                 self.loop_depth = 0;
                 self.switch_depth = 0;
                 let block_res = (|| -> Result<Vec<Stmt>, String> {
@@ -1334,7 +1330,6 @@ impl Parser {
                 self.in_method = saved_method;
                 self.in_derived_ctor = saved_derived;
                 self.in_static_block = saved_sb;
-                self.in_field_init = saved_fi;
                 self.loop_depth = saved_loop;
                 self.switch_depth = saved_switch;
                 self.labels = saved_labels;
@@ -1462,18 +1457,15 @@ impl Parser {
                 let init = if self.eat(&TokenKind::Assign) {
                     let saved_method = self.in_method;
                     let saved_derived = self.in_derived_ctor;
-                    let saved_fi = self.in_field_init;
                     let saved_async = self.in_async;
                     let saved_gen = self.in_generator;
                     self.in_method = true;
                     self.in_derived_ctor = false;
-                    self.in_field_init = true;
                     self.in_async = false;
                     self.in_generator = false;
                     let init_res = self.parse_assign_expr();
                     self.in_method = saved_method;
                     self.in_derived_ctor = saved_derived;
-                    self.in_field_init = saved_fi;
                     self.in_async = saved_async;
                     self.in_generator = saved_gen;
                     match init_res {

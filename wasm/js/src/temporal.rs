@@ -240,10 +240,25 @@ fn install_common_str_methods(rt: &mut Runtime, proto: GcRef, to_str: TemporalFn
 
 pub fn install_temporal_builtins(rt: &mut Runtime, global: GcRef) {
     let temporal = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    // Attach immediately so `temporal` is GC-rooted across subsequent bootstrap allocations.
+    define_data(
+        rt,
+        global,
+        "Temporal",
+        JsValue::from_object(temporal),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_to_string_tag(rt, temporal, "Temporal");
 
     // 1. Temporal.Now
     let now_obj = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    define_data(
+        rt,
+        temporal,
+        "Now",
+        JsValue::from_object(now_obj),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     for (name, f, arity) in [
         ("timeZoneId", TemporalFn::NowTimeZoneId, 0),
         ("instant", TemporalFn::NowInstant, 0),
@@ -255,13 +270,6 @@ pub fn install_temporal_builtins(rt: &mut Runtime, global: GcRef) {
         define_method(rt, now_obj, name, NativeFn::Temporal(f), arity);
     }
     define_to_string_tag(rt, now_obj, "Temporal.Now");
-    define_data(
-        rt,
-        temporal,
-        "Now",
-        JsValue::from_object(now_obj),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
 
     // 2. Temporal.Instant
     let inst_proto = rt.intrinsics.temporal_instant_proto;
@@ -767,14 +775,6 @@ pub fn install_temporal_builtins(rt: &mut Runtime, global: GcRef) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
-    define_data(
-        rt,
-        global,
-        "Temporal",
-        JsValue::from_object(temporal),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
-
     // Date.prototype.toTemporalInstant()
     define_method(
         rt,
@@ -828,7 +828,7 @@ fn epoch_days_from_date(d: PlainDateData) -> i64 {
 }
 
 fn date_from_epoch_days(z: i64) -> PlainDateData {
-    let z = z + 719_468;
+    let z = z.saturating_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -843,6 +843,31 @@ fn date_from_epoch_days(z: i64) -> PlainDateData {
         month: month as u8,
         day: day as u8,
     }
+}
+
+fn date_from_epoch_days_checked(z: i64) -> Result<PlainDateData, String> {
+    if !(-100_000_001..=100_000_000).contains(&z) {
+        return Err("Temporal date out of representable range".to_owned());
+    }
+    let d = date_from_epoch_days(z);
+    validate_date(
+        i64::from(d.year),
+        i64::from(d.month),
+        i64::from(d.day),
+        false,
+    )
+}
+
+fn epoch_ns_to_datetime_checked(epoch_ns: i128) -> Result<(PlainDateData, PlainTimeData), String> {
+    if epoch_ns.abs() > MAX_EPOCH_NS + NS_PER_DAY {
+        return Err("Temporal date-time out of representable range".to_owned());
+    }
+    let days = epoch_ns.div_euclid(NS_PER_DAY);
+    let days_i64 = i64::try_from(days)
+        .map_err(|_| "Temporal date-time out of representable range".to_owned())?;
+    let d = date_from_epoch_days_checked(days_i64)?;
+    let rem = epoch_ns.rem_euclid(NS_PER_DAY);
+    Ok((d, time_from_ns(rem)))
 }
 
 fn day_of_week(d: PlainDateData) -> u8 {
@@ -1035,7 +1060,7 @@ fn parse_temporal_tz(tz: &str) -> Result<(String, i64), String> {
 
 fn parse_utc_offset(s: &str) -> Result<(String, i64), String> {
     let b = s.as_bytes();
-    if b.len() < 3 || (b[0] != b'+' && b[0] != b'-') {
+    if !s.is_ascii() || b.len() < 3 || (b[0] != b'+' && b[0] != b'-') {
         return Err(format!("Invalid UTC offset: {s}"));
     }
     let sign: i64 = if b[0] == b'-' { -1 } else { 1 };
@@ -1349,20 +1374,29 @@ fn add_date_duration(
     dur: DurationData,
     constrain: bool,
 ) -> Result<PlainDateData, String> {
-    let total_months =
-        i64::from(d.year) * 12 + i64::from(d.month - 1) + dur.years * 12 + dur.months;
+    let base_months = i64::from(d.year) * 12 + i64::from(d.month - 1);
+    let year_months = dur
+        .years
+        .checked_mul(12)
+        .ok_or_else(|| "Temporal date arithmetic overflow".to_owned())?;
+    let total_months = base_months
+        .checked_add(year_months)
+        .and_then(|v| v.checked_add(dur.months))
+        .ok_or_else(|| "Temporal date arithmetic overflow".to_owned())?;
     let new_y = total_months.div_euclid(12);
     let new_m = total_months.rem_euclid(12) + 1;
     let intermediate = validate_date(new_y, new_m, i64::from(d.day), constrain)?;
-    let extra_days = dur.weeks * 7 + dur.days;
-    let final_days = epoch_days_from_date(intermediate) + extra_days;
-    let res = date_from_epoch_days(final_days);
-    validate_date(
-        i64::from(res.year),
-        i64::from(res.month),
-        i64::from(res.day),
-        false,
-    )
+    let week_days = dur
+        .weeks
+        .checked_mul(7)
+        .ok_or_else(|| "Temporal date arithmetic overflow".to_owned())?;
+    let extra_days = week_days
+        .checked_add(dur.days)
+        .ok_or_else(|| "Temporal date arithmetic overflow".to_owned())?;
+    let final_days = epoch_days_from_date(intermediate)
+        .checked_add(extra_days)
+        .ok_or_else(|| "Temporal date arithmetic overflow".to_owned())?;
+    date_from_epoch_days_checked(final_days)
 }
 
 fn unit_ns(unit: &str) -> Option<i128> {
@@ -1565,7 +1599,7 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
 }
 
 fn parse_mm_dd(s: &str) -> Result<(i64, i64), String> {
-    if s.len() != 5 || s.as_bytes()[2] != b'-' {
+    if !s.is_ascii() || s.len() != 5 || s.as_bytes()[2] != b'-' {
         return Err(format!("Invalid ISO month-day: {s}"));
     }
     let m: i64 = s[0..2].parse().map_err(|_| format!("Invalid month: {s}"))?;
@@ -1776,18 +1810,44 @@ fn alloc_temporal(rt: &mut Runtime, proto: GcRef, payload: TemporalObject) -> Js
     JsValue::from_object(rt.heap.alloc_object(obj))
 }
 
+fn check_epoch_ns(rt: &mut Runtime, ns: i128) -> JsResult<i128> {
+    if ns.abs() > MAX_EPOCH_NS {
+        rt.throw_range_error("Temporal epochNanoseconds out of range");
+        return Err(JsThrow);
+    }
+    Ok(ns)
+}
+
+fn checked_round_step(rt: &mut Runtime, u_ns: i128, inc: i128) -> JsResult<i128> {
+    if inc < 1 {
+        rt.throw_range_error("roundingIncrement must be >= 1");
+        return Err(JsThrow);
+    }
+    match u_ns.checked_mul(inc) {
+        Some(step) if step > 0 => Ok(step),
+        _ => {
+            rt.throw_range_error("roundingIncrement overflow");
+            Err(JsThrow)
+        }
+    }
+}
+
+fn to_finite_int(rt: &mut Runtime, v: JsValue, name: &str) -> JsResult<i64> {
+    let n = rt.to_number(v)?;
+    if !n.is_finite() || n.abs() > 1e18 {
+        rt.throw_range_error(&format!("Temporal field `{name}` must be a finite integer"));
+        return Err(JsThrow);
+    }
+    Ok(to_integer_or_infinity(n) as i64)
+}
+
 fn to_int_opt(rt: &mut Runtime, obj: JsValue, name: &str) -> JsResult<Option<i64>> {
     let sym = rt.interner.intern(name);
     let v = rt.get_property_sym(obj, sym)?;
     if v.is_undefined() {
         return Ok(None);
     }
-    let n = rt.to_number(v)?;
-    if !n.is_finite() {
-        rt.throw_range_error(&format!("Temporal field `{name}` must be finite"));
-        return Err(JsThrow);
-    }
-    Ok(Some(to_integer_or_infinity(n) as i64))
+    Ok(Some(to_finite_int(rt, v, name)?))
 }
 
 fn to_str_opt(rt: &mut Runtime, obj: JsValue, name: &str) -> JsResult<Option<String>> {
@@ -2106,6 +2166,12 @@ fn to_plain_date_time(
             rt.throw_range_error("Temporal.PlainDateTime cannot be parsed from a UTC `Z` string");
             return Err(JsThrow);
         }
+        if let Some(cal) = &parsed.calendar_annotation
+            && let Err(msg) = check_calendar(cal)
+        {
+            rt.throw_range_error(&msg);
+            return Err(JsThrow);
+        }
         if let Some(d) = parsed.date {
             return Ok((d, parsed.time.unwrap_or_default()));
         }
@@ -2154,6 +2220,12 @@ fn to_zoned_date_time(
                 return Err(JsThrow);
             }
         };
+        if let Some(cal) = &parsed.calendar_annotation
+            && let Err(msg) = check_calendar(cal)
+        {
+            rt.throw_range_error(&msg);
+            return Err(JsThrow);
+        }
         let Some(tz_str) = parsed.tz_annotation else {
             rt.throw_range_error("ZonedDateTime string requires bracketed [timeZone]");
             return Err(JsThrow);
@@ -2170,8 +2242,15 @@ fn to_zoned_date_time(
             return Err(JsThrow);
         };
         let t = parsed.time.unwrap_or_default();
+        if let Some(off) = parsed.offset_ns
+            && !parsed.has_z
+            && off != tz_off
+        {
+            rt.throw_range_error("ZonedDateTime explicit offset does not match time zone");
+            return Err(JsThrow);
+        }
         let eff_off = parsed.offset_ns.unwrap_or(tz_off);
-        let epoch_ns = datetime_to_epoch_ns(d, t) - i128::from(eff_off);
+        let epoch_ns = check_epoch_ns(rt, datetime_to_epoch_ns(d, t) - i128::from(eff_off))?;
         return Ok((epoch_ns, tz_id, tz_off));
     }
     if !v.is_object() {
@@ -2190,7 +2269,7 @@ fn to_zoned_date_time(
         }
     };
     let (d, t) = to_plain_date_time(rt, v, if constrain { JsValue::UNDEFINED } else { opts })?;
-    let epoch_ns = datetime_to_epoch_ns(d, t) - i128::from(offset_ns);
+    let epoch_ns = check_epoch_ns(rt, datetime_to_epoch_ns(d, t) - i128::from(offset_ns))?;
     Ok((epoch_ns, tz_id, offset_ns))
 }
 
@@ -2270,11 +2349,11 @@ pub fn call_temporal_native(
                 rt.throw_type_error("Date.prototype.toTemporalInstant requires a Date receiver");
                 return Err(JsThrow);
             };
-            if !ms.is_finite() {
+            if !ms.is_finite() || ms.abs() > 8.64e15 {
                 rt.throw_range_error("Invalid Date cannot be converted to Temporal.Instant");
                 return Err(JsThrow);
             }
-            let ns = (ms.trunc() as i128) * NS_PER_MS;
+            let ns = check_epoch_ns(rt, (ms.trunc() as i128) * NS_PER_MS)?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_instant_proto,
@@ -2407,15 +2486,11 @@ pub fn call_temporal_native(
         }
         TemporalFn::InstantFromEpochMs => {
             let ms = rt.to_number(arg(0))?;
-            if !ms.is_finite() || ms.fract() != 0.0 {
-                rt.throw_range_error("epochMilliseconds must be a finite integer");
+            if !ms.is_finite() || ms.fract() != 0.0 || ms.abs() > 8.64e15 {
+                rt.throw_range_error("epochMilliseconds must be a finite in-range integer");
                 return Err(JsThrow);
             }
-            let ns = (ms as i128) * NS_PER_MS;
-            if ns.abs() > MAX_EPOCH_NS {
-                rt.throw_range_error("Temporal.Instant out of range");
-                return Err(JsThrow);
-            }
+            let ns = check_epoch_ns(rt, (ms as i128) * NS_PER_MS)?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_instant_proto,
@@ -2500,7 +2575,8 @@ pub fn call_temporal_native(
                 rt.throw_range_error(&format!("Invalid round unit for Instant: {unit}"));
                 return Err(JsThrow);
             };
-            let rounded = round_i128(ns, u_ns * inc, &mode);
+            let step = checked_round_step(rt, u_ns, inc)?;
+            let rounded = check_epoch_ns(rt, round_i128(ns, step, &mode))?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_instant_proto,
@@ -2559,7 +2635,7 @@ pub fn call_temporal_native(
                 let v = arg(i);
                 if !v.is_undefined() {
                     let n = rt.to_number(v)?;
-                    if !n.is_finite() || n.fract() != 0.0 {
+                    if !n.is_finite() || n.fract() != 0.0 || n.abs() > 1e18 {
                         rt.throw_range_error("Temporal.Duration arguments must be finite integers");
                         return Err(JsThrow);
                     }
@@ -2745,7 +2821,8 @@ pub fn call_temporal_native(
                 rt.throw_range_error(&format!("Invalid round unit: {smallest}"));
                 return Err(JsThrow);
             };
-            let rounded = round_i128(d.total_time_ns(), u_ns * inc, &mode);
+            let step = checked_round_step(rt, u_ns, inc)?;
+            let rounded = round_i128(d.total_time_ns(), step, &mode);
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_duration_proto,
@@ -2785,9 +2862,9 @@ pub fn call_temporal_native(
                 rt.throw_type_error("Constructor Temporal.PlainDate requires 'new'");
                 return Err(JsThrow);
             }
-            let y = to_integer_or_infinity(rt.to_number(arg(0))?) as i64;
-            let m = to_integer_or_infinity(rt.to_number(arg(1))?) as i64;
-            let d = to_integer_or_infinity(rt.to_number(arg(2))?) as i64;
+            let y = to_finite_int(rt, arg(0), "year")?;
+            let m = to_finite_int(rt, arg(1), "month")?;
+            let d = to_finite_int(rt, arg(2), "day")?;
             if !arg(3).is_undefined() {
                 if !arg(3).is_string() {
                     rt.throw_type_error("Temporal calendar identifier must be a string");
@@ -2973,7 +3050,8 @@ pub fn call_temporal_native(
                     return Err(JsThrow);
                 }
             };
-            let epoch_ns = datetime_to_epoch_ns(d, time) - i128::from(offset_ns);
+            let epoch_ns =
+                check_epoch_ns(rt, datetime_to_epoch_ns(d, time) - i128::from(offset_ns))?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_zoned_date_time_proto,
@@ -2995,19 +3073,19 @@ pub fn call_temporal_native(
                 rt.throw_type_error("Constructor Temporal.PlainTime requires 'new'");
                 return Err(JsThrow);
             }
-            let get_i = |rt: &mut Runtime, v: JsValue| -> JsResult<i64> {
+            let get_i = |rt: &mut Runtime, v: JsValue, name: &str| -> JsResult<i64> {
                 if v.is_undefined() {
                     Ok(0)
                 } else {
-                    Ok(to_integer_or_infinity(rt.to_number(v)?) as i64)
+                    to_finite_int(rt, v, name)
                 }
             };
-            let h = get_i(rt, arg(0))?;
-            let m = get_i(rt, arg(1))?;
-            let s = get_i(rt, arg(2))?;
-            let ms = get_i(rt, arg(3))?;
-            let us = get_i(rt, arg(4))?;
-            let ns = get_i(rt, arg(5))?;
+            let h = get_i(rt, arg(0), "hour")?;
+            let m = get_i(rt, arg(1), "minute")?;
+            let s = get_i(rt, arg(2), "second")?;
+            let ms = get_i(rt, arg(3), "millisecond")?;
+            let us = get_i(rt, arg(4), "microsecond")?;
+            let ns = get_i(rt, arg(5), "nanosecond")?;
             let t = match validate_time(h, m, s, ms, us, ns, false) {
                 Ok(v) => v,
                 Err(msg) => {
@@ -3107,7 +3185,8 @@ pub fn call_temporal_native(
                 rt.throw_range_error(&format!("Invalid round unit for PlainTime: {unit}"));
                 return Err(JsThrow);
             };
-            let rounded = round_i128(time_to_ns(t), u_ns * inc, &mode);
+            let step = checked_round_step(rt, u_ns, inc)?;
+            let rounded = round_i128(time_to_ns(t), step, &mode);
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_plain_time_proto,
@@ -3130,22 +3209,22 @@ pub fn call_temporal_native(
                 rt.throw_type_error("Constructor Temporal.PlainDateTime requires 'new'");
                 return Err(JsThrow);
             }
-            let get_i = |rt: &mut Runtime, v: JsValue| -> JsResult<i64> {
+            let get_i = |rt: &mut Runtime, v: JsValue, name: &str| -> JsResult<i64> {
                 if v.is_undefined() {
                     Ok(0)
                 } else {
-                    Ok(to_integer_or_infinity(rt.to_number(v)?) as i64)
+                    to_finite_int(rt, v, name)
                 }
             };
-            let y = to_integer_or_infinity(rt.to_number(arg(0))?) as i64;
-            let mo = to_integer_or_infinity(rt.to_number(arg(1))?) as i64;
-            let dy = to_integer_or_infinity(rt.to_number(arg(2))?) as i64;
-            let h = get_i(rt, arg(3))?;
-            let mi = get_i(rt, arg(4))?;
-            let s = get_i(rt, arg(5))?;
-            let ms = get_i(rt, arg(6))?;
-            let us = get_i(rt, arg(7))?;
-            let ns = get_i(rt, arg(8))?;
+            let y = to_finite_int(rt, arg(0), "year")?;
+            let mo = to_finite_int(rt, arg(1), "month")?;
+            let dy = to_finite_int(rt, arg(2), "day")?;
+            let h = get_i(rt, arg(3), "hour")?;
+            let mi = get_i(rt, arg(4), "minute")?;
+            let s = get_i(rt, arg(5), "second")?;
+            let ms = get_i(rt, arg(6), "millisecond")?;
+            let us = get_i(rt, arg(7), "microsecond")?;
+            let ns = get_i(rt, arg(8), "nanosecond")?;
             if !arg(9).is_undefined() {
                 let cal = rt.to_string_rust(arg(9))?;
                 if let Err(msg) = check_calendar(&cal) {
@@ -3274,8 +3353,18 @@ pub fn call_temporal_native(
                     return Err(JsThrow);
                 }
             };
-            let total_ns = datetime_to_epoch_ns(d1, t) + time_only.total_time_ns();
-            let (nd, nt) = epoch_ns_to_datetime(total_ns);
+            let Some(total_ns) = datetime_to_epoch_ns(d1, t).checked_add(time_only.total_time_ns())
+            else {
+                rt.throw_range_error("Temporal.PlainDateTime arithmetic overflow");
+                return Err(JsThrow);
+            };
+            let (nd, nt) = match epoch_ns_to_datetime_checked(total_ns) {
+                Ok(v) => v,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_plain_date_time_proto,
@@ -3305,8 +3394,15 @@ pub fn call_temporal_native(
                 rt.throw_range_error(&format!("Invalid round unit for PlainDateTime: {unit}"));
                 return Err(JsThrow);
             };
-            let rounded = round_i128(datetime_to_epoch_ns(d, t), u_ns * inc, &mode);
-            let (nd, nt) = epoch_ns_to_datetime(rounded);
+            let step = checked_round_step(rt, u_ns, inc)?;
+            let rounded = round_i128(datetime_to_epoch_ns(d, t), step, &mode);
+            let (nd, nt) = match epoch_ns_to_datetime_checked(rounded) {
+                Ok(v) => v,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_plain_date_time_proto,
@@ -3344,7 +3440,7 @@ pub fn call_temporal_native(
                     return Err(JsThrow);
                 }
             };
-            let epoch_ns = datetime_to_epoch_ns(d, t) - i128::from(offset_ns);
+            let epoch_ns = check_epoch_ns(rt, datetime_to_epoch_ns(d, t) - i128::from(offset_ns))?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_zoned_date_time_proto,
@@ -3366,8 +3462,8 @@ pub fn call_temporal_native(
                 rt.throw_type_error("Constructor Temporal.PlainYearMonth requires 'new'");
                 return Err(JsThrow);
             }
-            let y = to_integer_or_infinity(rt.to_number(arg(0))?) as i64;
-            let m = to_integer_or_infinity(rt.to_number(arg(1))?) as i64;
+            let y = to_finite_int(rt, arg(0), "year")?;
+            let m = to_finite_int(rt, arg(1), "month")?;
             if !arg(2).is_undefined() {
                 if !arg(2).is_string() {
                     rt.throw_type_error("Temporal calendar identifier must be a string");
@@ -3382,7 +3478,7 @@ pub fn call_temporal_native(
             let ref_day = if arg(3).is_undefined() {
                 1
             } else {
-                to_integer_or_infinity(rt.to_number(arg(3))?) as i64
+                to_finite_int(rt, arg(3), "referenceISODay")?
             };
             let d = match validate_date(y, m, ref_day, false) {
                 Ok(v) => v,
@@ -3469,7 +3565,18 @@ pub fn call_temporal_native(
             if func == TemporalFn::PlainYearMonthSubtract {
                 dur = dur.negated();
             }
-            let total = i64::from(y) * 12 + i64::from(m - 1) + dur.years * 12 + dur.months;
+            let Some(delta) = dur
+                .years
+                .checked_mul(12)
+                .and_then(|v| v.checked_add(dur.months))
+            else {
+                rt.throw_range_error("Temporal.PlainYearMonth arithmetic overflow");
+                return Err(JsThrow);
+            };
+            let Some(total) = (i64::from(y) * 12 + i64::from(m - 1)).checked_add(delta) else {
+                rt.throw_range_error("Temporal.PlainYearMonth arithmetic overflow");
+                return Err(JsThrow);
+            };
             let ny = total.div_euclid(12);
             let nm = total.rem_euclid(12) + 1;
             let d = match validate_date(ny, nm, 1, false) {
@@ -3550,8 +3657,8 @@ pub fn call_temporal_native(
                 rt.throw_type_error("Constructor Temporal.PlainMonthDay requires 'new'");
                 return Err(JsThrow);
             }
-            let m = to_integer_or_infinity(rt.to_number(arg(0))?) as i64;
-            let d = to_integer_or_infinity(rt.to_number(arg(1))?) as i64;
+            let m = to_finite_int(rt, arg(0), "month")?;
+            let d = to_finite_int(rt, arg(1), "day")?;
             if !arg(2).is_undefined() {
                 if !arg(2).is_string() {
                     rt.throw_type_error("Temporal calendar identifier must be a string");
@@ -3566,7 +3673,7 @@ pub fn call_temporal_native(
             let ref_year = if arg(3).is_undefined() {
                 1972
             } else {
-                to_integer_or_infinity(rt.to_number(arg(3))?) as i64
+                to_finite_int(rt, arg(3), "referenceISOYear")?
             };
             let pd = match validate_date(ref_year, m, d, false) {
                 Ok(v) => v,
@@ -3782,7 +3889,8 @@ pub fn call_temporal_native(
                     return Err(JsThrow);
                 }
             };
-            let next_epoch = datetime_to_epoch_ns(nd, nt) - i128::from(offset_ns);
+            let next_epoch =
+                check_epoch_ns(rt, datetime_to_epoch_ns(nd, nt) - i128::from(offset_ns))?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_zoned_date_time_proto,
@@ -3797,7 +3905,8 @@ pub fn call_temporal_native(
             let (epoch_ns, tz_id, offset_ns) = require_zdt(rt, this_arg)?;
             let (d, _) = epoch_ns_to_datetime(epoch_ns + i128::from(offset_ns));
             let nt = to_plain_time(rt, arg(0), JsValue::UNDEFINED)?;
-            let next_epoch = datetime_to_epoch_ns(d, nt) - i128::from(offset_ns);
+            let next_epoch =
+                check_epoch_ns(rt, datetime_to_epoch_ns(d, nt) - i128::from(offset_ns))?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_zoned_date_time_proto,
@@ -3859,8 +3968,13 @@ pub fn call_temporal_native(
                     return Err(JsThrow);
                 }
             };
-            let next_epoch =
-                datetime_to_epoch_ns(d1, t) - i128::from(offset_ns) + time_only.total_time_ns();
+            let Some(raw_epoch) = (datetime_to_epoch_ns(d1, t) - i128::from(offset_ns))
+                .checked_add(time_only.total_time_ns())
+            else {
+                rt.throw_range_error("Temporal.ZonedDateTime arithmetic overflow");
+                return Err(JsThrow);
+            };
+            let next_epoch = check_epoch_ns(rt, raw_epoch)?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_zoned_date_time_proto,
@@ -3894,8 +4008,12 @@ pub fn call_temporal_native(
                 rt.throw_range_error(&format!("Invalid round unit for ZonedDateTime: {unit}"));
                 return Err(JsThrow);
             };
+            let step = checked_round_step(rt, u_ns, inc)?;
             let local_ns = epoch_ns + i128::from(offset_ns);
-            let rounded = round_i128(local_ns, u_ns * inc, &mode) - i128::from(offset_ns);
+            let rounded = check_epoch_ns(
+                rt,
+                round_i128(local_ns, step, &mode) - i128::from(offset_ns),
+            )?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_zoned_date_time_proto,
@@ -3909,7 +4027,10 @@ pub fn call_temporal_native(
         TemporalFn::ZonedDateTimeStartOfDay => {
             let (epoch_ns, tz_id, offset_ns) = require_zdt(rt, this_arg)?;
             let (d, _) = epoch_ns_to_datetime(epoch_ns + i128::from(offset_ns));
-            let sod = datetime_to_epoch_ns(d, PlainTimeData::default()) - i128::from(offset_ns);
+            let sod = check_epoch_ns(
+                rt,
+                datetime_to_epoch_ns(d, PlainTimeData::default()) - i128::from(offset_ns),
+            )?;
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_zoned_date_time_proto,
@@ -3993,6 +4114,12 @@ fn to_year_month(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<(i32, 
                 return Err(JsThrow);
             }
         };
+        if let Some(cal) = &parsed.calendar_annotation
+            && let Err(msg) = check_calendar(cal)
+        {
+            rt.throw_range_error(&msg);
+            return Err(JsThrow);
+        }
         if let Some(d) = parsed.date {
             return Ok((d.year, d.month, d.day));
         }
@@ -4046,6 +4173,12 @@ fn to_month_day(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<(u8, u8
                 return Err(JsThrow);
             }
         };
+        if let Some(cal) = &parsed.calendar_annotation
+            && let Err(msg) = check_calendar(cal)
+        {
+            rt.throw_range_error(&msg);
+            return Err(JsThrow);
+        }
         if let Some(d) = parsed.date {
             return Ok((d.month, d.day, 1972));
         }

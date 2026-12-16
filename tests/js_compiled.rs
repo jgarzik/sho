@@ -3606,7 +3606,8 @@ fn es2017_shared_array_buffer_and_atomics() {
         try { Atomics.load(new Float32Array(4), 0); } catch (e) { floatErr = e instanceof TypeError; }
         try { Atomics.load(new Uint8ClampedArray(4), 0); } catch (e) { clampedErr = e instanceof TypeError; }
         try { Atomics.load(i32, 99); } catch (e) { oobErr = e instanceof RangeError; }
-        try { Atomics.notify(new Int32Array(4), 0, 1); } catch (e) { waitNonSabErr = e instanceof TypeError; }
+        try { Atomics.wait(new Int32Array(4), 0, 0); } catch (e) { waitNonSabErr = e instanceof TypeError; }
+        const notifyNonSabZero = Atomics.notify(new Int32Array(4), 0, 1) === 0;
         try { Atomics.wait(i32, 1, 777, 1); } catch (e) { waitBlockErr = e instanceof TypeError; }
 
         const lockFreeOk =
@@ -3618,7 +3619,7 @@ fn es2017_shared_array_buffer_and_atomics() {
             Atomics.isLockFree(16) === false;
         Atomics.pause();
         Atomics.pause(2);
-        const notifyZero = Atomics.notify(i32, 1, 1) === 0;
+        const notifyZero = Atomics.notify(i32, 1, 1) === 0 && notifyNonSabZero;
         const waNotEq = Atomics.waitAsync(i32, 1, 123, 10);
         const waZero = Atomics.waitAsync(i32, 1, 777, 0);
         var waAsyncVal = "";
@@ -3866,4 +3867,109 @@ fn es2026_temporal_foundational_builtins() {
         JSON.stringify([r1, r2, r3, r4, r5]);
         "#]);
     assert_eq!(replies[0], "[true,true,true,true,true]");
+}
+
+#[test]
+fn fresh_eyes_review_regressions() {
+    let replies = eval_batch(&[
+        r#"
+        function throwsType(fn, Ctor) {
+            try { fn(); return false; } catch (e) { return e instanceof Ctor; }
+        }
+
+        // 1. Intl UTF-8 timeZone guard + 1e308 percent overflow + PluralRules validation/resolvedOptions
+        const prSig = new Intl.PluralRules("en-US", { minimumSignificantDigits: 2, maximumSignificantDigits: 4 }).resolvedOptions();
+        const r1 = [
+            throwsType(() => new Intl.DateTimeFormat("en-US", { timeZone: "+\u{1F600}" }), RangeError),
+            (1e308).toLocaleString("en-US", { style: "percent" }) === "\u221E%",
+            throwsType(() => new Intl.PluralRules("en-US", { minimumFractionDigits: 5, maximumFractionDigits: 2 }), RangeError),
+            throwsType(() => new Intl.PluralRules("en-US", { minimumSignificantDigits: 5, maximumSignificantDigits: 2 }), RangeError),
+            prSig.minimumSignificantDigits === 2 && prSig.maximumSignificantDigits === 4 &&
+                prSig.minimumFractionDigits === undefined && prSig.maximumFractionDigits === undefined,
+        ].every(Boolean);
+
+        // 2. Temporal overflow, NaN/Inf ctor, roundingIncrement, calendar annotation, conflicting offset
+        const maxInst = Temporal.Instant.fromEpochNanoseconds(8640000000000000000000n);
+        const r2 = [
+            throwsType(() => Temporal.Instant.fromEpochMilliseconds(1e38), RangeError),
+            throwsType(() => Temporal.PlainDate.from("2025-01-01").add({ years: 1e15 }), RangeError),
+            throwsType(() => new Temporal.PlainDate(NaN, 1, 1), RangeError),
+            throwsType(() => new Temporal.PlainTime(Infinity), RangeError),
+            throwsType(() => new Temporal.PlainDateTime(2025, NaN, 1), RangeError),
+            throwsType(() => new Temporal.PlainYearMonth(NaN, 1), RangeError),
+            throwsType(() => new Temporal.PlainMonthDay(1, Infinity), RangeError),
+            throwsType(() => Temporal.Duration.from("PT1H").round({ smallestUnit: "second", roundingIncrement: 0 }), RangeError),
+            throwsType(() => Temporal.PlainDateTime.from("2025-03-15T12:00:00[u-ca=hebrew]"), RangeError),
+            throwsType(() => Temporal.ZonedDateTime.from("2025-03-15T14:00:00+05:00[+02:00]"), RangeError),
+            throwsType(() => Temporal.ZonedDateTime.from("2025-03-15T14:00:00+00:00[UTC][u-ca=hebrew]"), RangeError),
+            throwsType(() => maxInst.add({ nanoseconds: 1 }), RangeError),
+            throwsType(() => maxInst.toZonedDateTimeISO("+00:30").round({ smallestUnit: "hour", roundingMode: "ceil" }), RangeError),
+        ].every(Boolean);
+
+        // 3. SharedArrayBuffer.prototype.grow re-checks length after valueOf() & Atomics.waitAsync arg coercion order
+        const sab = new SharedArrayBuffer(4, { maxByteLength: 32 });
+        const growThrew = throwsType(() => {
+            sab.grow({ valueOf() { sab.grow(16); return 8; } });
+        }, RangeError);
+        const i32 = new Int32Array(new SharedArrayBuffer(16));
+        i32[0] = 7;
+        const waitRes = Atomics.waitAsync(i32, 0, 7, { valueOf() { i32[0] = 99; return 0; } });
+        const r3 = [
+            growThrew && sab.byteLength === 16,
+            waitRes.async === false && waitRes.value === "not-equal",
+        ].every(Boolean);
+
+        // 4. Arrow `super` in static methods, `() => super()` in derived ctor returning custom object, class computed key TDZ
+        class Base {
+            static label() { return "base-static"; }
+            constructor() { return { custom: 42 }; }
+        }
+        class Sub extends Base {
+            static getLabel() { const fn = () => super.label(); return fn(); }
+            constructor() { const init = () => super(); init(); }
+        }
+        const subInst = new Sub();
+        const tdzThrew = throwsType(() => {
+            const Cls = class Inner { [Inner]() {} };
+            return Cls;
+        }, ReferenceError);
+        const r4 = [
+            Sub.getLabel() === "base-static",
+            subInst.custom === 42,
+            tdzThrew,
+        ].every(Boolean);
+
+        // 5. Dense array OOM guard + GC stress over Intl & Atomics.notify
+        const oomThrew = throwsType(() => {
+            class Huge extends Array { [2147483647] = 1; }
+            return new Huge();
+        }, RangeError);
+        let gcPartsOk = true;
+        const nf = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        const seg = new Intl.Segmenter("en-US", { granularity: "word" });
+        for (let i = 0; i < 400; i++) {
+            const parts = nf.formatToParts(12345.67 + i);
+            const opts = nf.resolvedOptions();
+            const c = seg.segment("alpha beta gamma").containing(6);
+            if (parts.length < 3 || opts.currency !== "USD" || c.segment !== "beta") {
+                gcPartsOk = false;
+                break;
+            }
+        }
+        const wSab = new SharedArrayBuffer(16);
+        const wArr = new Int32Array(wSab);
+        const waitPromises = [];
+        for (let i = 0; i < 64; i++) {
+            waitPromises.push(Atomics.waitAsync(wArr, 0, 0).value);
+        }
+        const woken = Atomics.notify(wArr, 0, 64);
+        let allOk = false;
+        Promise.all(waitPromises).then(vals => {
+            allOk = vals.length === 64 && vals.every(v => v === "ok");
+        });
+        globalThis.__reviewReg = () => JSON.stringify([r1, r2, r3, r4, oomThrew && gcPartsOk && woken === 64 && allOk]);
+        "#,
+        "globalThis.__reviewReg()",
+    ]);
+    assert_eq!(replies[1], "[true,true,true,true,true]");
 }
