@@ -7,8 +7,7 @@ use crate::gc::{
 };
 use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
-    SYM_DONE, SYM_LENGTH, SYM_NEXT, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE,
-    SYM_WK_ASYNC_ITERATOR, SYM_WK_ITERATOR,
+    SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
 };
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, ShapeId, SymId};
@@ -951,9 +950,9 @@ pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_s
         let Some(gen_ref) = gen_val.as_object_ref() else {
             return 0;
         };
-        let (pc, saved) = match &rt.heap.get_object(gen_ref).kind {
-            ObjectKind::Generator(g) => (g.pc, g.saved_slots.clone()),
-            _ => return 0,
+        let (pc, saved) = match rt.gen_data(gen_ref) {
+            Some(g) => (g.pc, g.saved_slots.clone()),
+            None => return 0,
         };
         if pc > 0 {
             let n = saved.len().min(num_slots as usize);
@@ -965,7 +964,7 @@ pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_s
     })
 }
 
-/// Returns the saved `JsEnv` `GcRef.0` (`u32::MAX` if `None`) for a resuming generator.
+/// Returns the saved `JsEnv` `GcRef.0` (`u32::MAX` if `None`) for a resuming state machine.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_gen_saved_env(rt_ptr: u32, gen_slot: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
@@ -973,24 +972,20 @@ pub extern "C" fn js_rt_gen_saved_env(rt_ptr: u32, gen_slot: u32) -> u32 {
         let Some(gen_ref) = gen_val.as_object_ref() else {
             return u32::MAX;
         };
-        match &rt.heap.get_object(gen_ref).kind {
-            ObjectKind::Generator(g) => g.saved_env.map_or(u32::MAX, |r| r.0),
-            _ => u32::MAX,
-        }
+        rt.gen_data(gen_ref)
+            .and_then(|g| g.saved_env)
+            .map_or(u32::MAX, |r| r.0)
     })
 }
 
-/// Copies the original receiver `this` captured at generator call time into `dst_slot`.
+/// Copies the original receiver `this` captured at call time into `dst_slot`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_gen_get_this(rt_ptr: u32, gen_slot: u32, dst_slot: u32) {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
         let this_v = gen_val
             .as_object_ref()
-            .and_then(|r| match &rt.heap.get_object(r).kind {
-                ObjectKind::Generator(g) => Some(g.this_val),
-                _ => None,
-            })
+            .and_then(|r| rt.gen_data(r).map(|g| g.this_val))
             .unwrap_or(JsValue::UNDEFINED);
         rt.shadow.set(dst_slot as usize, this_v);
     });
@@ -1026,7 +1021,7 @@ pub extern "C" fn js_rt_gen_yield(
         } else {
             Some(GcRef(cur_env))
         };
-        if let ObjectKind::Generator(g) = &mut rt.heap.get_object_mut(gen_ref).kind {
+        if let Some(g) = rt.gen_data_mut(gen_ref) {
             g.pc = resume_pc;
             g.saved_slots = snapshot;
             g.saved_env = saved_env;
@@ -1046,9 +1041,8 @@ pub extern "C" fn js_rt_gen_resume_info(rt_ptr: u32, gen_slot: u32, dst_slot: u3
         let Some(gen_ref) = gen_val.as_object_ref() else {
             return 0;
         };
-        let (kind, val) = match &rt.heap.get_object(gen_ref).kind {
-            ObjectKind::Generator(g) => (g.resume_kind, g.resume_val),
-            _ => return 0,
+        let Some((kind, val)) = rt.gen_data(gen_ref).map(|g| (g.resume_kind, g.resume_val)) else {
+            return 0;
         };
         rt.shadow.set(dst_slot as usize, val);
         if kind == GenResumeKind::Throw {
@@ -1058,7 +1052,7 @@ pub extern "C" fn js_rt_gen_resume_info(rt_ptr: u32, gen_slot: u32, dst_slot: u3
     })
 }
 
-/// Marks a generator state machine as normally completed with `val_slot`.
+/// Marks a state machine as normally completed with `val_slot`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_gen_complete(rt_ptr: u32, gen_slot: u32, val_slot: u32) {
     with_rt(rt_ptr, |rt| {
@@ -1067,7 +1061,7 @@ pub extern "C" fn js_rt_gen_complete(rt_ptr: u32, gen_slot: u32, val_slot: u32) 
         let Some(gen_ref) = gen_val.as_object_ref() else {
             return;
         };
-        if let ObjectKind::Generator(g) = &mut rt.heap.get_object_mut(gen_ref).kind {
+        if let Some(g) = rt.gen_data_mut(gen_ref) {
             g.did_yield = false;
             g.yield_val = ret_val;
         }
@@ -1206,27 +1200,7 @@ pub extern "C" fn js_rt_async_iter_open(
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let iterable = rt.shadow.get(iterable_slot as usize);
-        let res: JsResult<(JsValue, JsValue)> = (|| {
-            let method = rt.get_method(iterable, SYM_WK_ASYNC_ITERATOR)?;
-            if let Some(m) = method {
-                let iter = rt.call_value(m, iterable, &[])?;
-                if !iter.is_object() {
-                    rt.throw_type_error("Async iterator must be an object");
-                    return Err(JsThrow);
-                }
-                let saved = rt.shadow.sp();
-                if rt.shadow.push(iter).is_none() {
-                    rt.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
-                let next_fn = rt.get_property_sym(iter, SYM_NEXT);
-                rt.shadow.pop_to(saved);
-                return Ok((iter, next_fn?));
-            }
-            rt.throw_type_error("AsyncFromSyncIterator not yet implemented");
-            Err(JsThrow)
-        })();
-        match res {
+        match rt.get_async_iterator(iterable) {
             Ok((iter, next_fn)) => {
                 rt.shadow.set(iter_slot as usize, iter);
                 rt.shadow.set(next_slot as usize, next_fn);

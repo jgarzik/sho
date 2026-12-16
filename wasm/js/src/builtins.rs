@@ -7,8 +7,8 @@ use crate::gc::{
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
     SYM_CONSTRUCTOR, SYM_DESCRIPTION, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE, SYM_THEN,
-    SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR, SYM_WK_SPECIES,
-    SYM_WK_TO_PRIMITIVE, SYM_WK_TO_STRING_TAG, WELL_KNOWN_SYMBOLS,
+    SYM_WK_ASYNC_ITERATOR, SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR,
+    SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE, SYM_WK_TO_STRING_TAG, WELL_KNOWN_SYMBOLS,
 };
 use crate::json;
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
@@ -193,6 +193,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     // `Function` & `Function.prototype`
     let fn_proto = rt.intrinsics.function_proto;
     let fn_ctor = rt.alloc_native_fn("Function", NativeFn::FunctionCtor, 1, true);
+    rt.intrinsics.function_ctor = fn_ctor;
     link_ctor_proto(rt, fn_ctor, fn_proto);
     define_method(rt, fn_proto, "call", NativeFn::FunctionProtoCall, 1);
     define_method(rt, fn_proto, "apply", NativeFn::FunctionProtoApply, 2);
@@ -697,6 +698,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         1,
         true,
     );
+    rt.heap.get_object_mut(gen_fn_ctor).proto = Some(fn_ctor);
     rt.define_own_data_property(
         gen_fn_ctor,
         SYM_PROTOTYPE,
@@ -726,6 +728,121 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, gen_proto, "return", NativeFn::GeneratorProtoReturn, 1);
     define_method(rt, gen_proto, "throw", NativeFn::GeneratorProtoThrow, 1);
     define_to_string_tag(rt, gen_proto, "Generator");
+
+    // `%AsyncFunction%`, `%AsyncFunction.prototype%` (ECMA-262 27.7)
+    let async_fn_proto = rt.intrinsics.async_function_proto;
+    let async_fn_ctor = rt.alloc_native_fn("AsyncFunction", NativeFn::AsyncFunctionCtor, 1, true);
+    rt.heap.get_object_mut(async_fn_ctor).proto = Some(fn_ctor);
+    rt.define_own_data_property(
+        async_fn_ctor,
+        SYM_PROTOTYPE,
+        JsValue::from_object(async_fn_proto),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    rt.define_own_data_property(
+        async_fn_proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(async_fn_ctor),
+        PropertyAttrs::new(false, false, true),
+    );
+    define_to_string_tag(rt, async_fn_proto, "AsyncFunction");
+
+    // `%AsyncIteratorPrototype%` (ECMA-262 27.1.3)
+    let async_iter_proto = rt.intrinsics.async_iterator_proto;
+    let async_iter_sym_fn = rt.alloc_native_fn(
+        "[Symbol.asyncIterator]",
+        NativeFn::AsyncIteratorProtoAsyncIterator,
+        0,
+        false,
+    );
+    rt.define_own_data_property(
+        async_iter_proto,
+        SYM_WK_ASYNC_ITERATOR,
+        JsValue::from_object(async_iter_sym_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `%AsyncFromSyncIteratorPrototype%` (ECMA-262 27.1.4.2)
+    let async_from_sync_proto = rt.intrinsics.async_from_sync_iterator_proto;
+    define_method(
+        rt,
+        async_from_sync_proto,
+        "next",
+        NativeFn::AsyncFromSyncIteratorProtoNext,
+        1,
+    );
+    define_method(
+        rt,
+        async_from_sync_proto,
+        "return",
+        NativeFn::AsyncFromSyncIteratorProtoReturn,
+        1,
+    );
+    define_method(
+        rt,
+        async_from_sync_proto,
+        "throw",
+        NativeFn::AsyncFromSyncIteratorProtoThrow,
+        1,
+    );
+
+    // `%AsyncGeneratorFunction%`, `%AsyncGeneratorFunction.prototype%`, `%AsyncGeneratorPrototype%` (ECMA-262 27.4 & 27.6)
+    let async_gen_fn_proto = rt.intrinsics.async_generator_function_proto;
+    let async_gen_proto = rt.intrinsics.async_generator_proto;
+    let async_gen_fn_ctor = rt.alloc_native_fn(
+        "AsyncGeneratorFunction",
+        NativeFn::AsyncGeneratorFunctionCtor,
+        1,
+        true,
+    );
+    rt.heap.get_object_mut(async_gen_fn_ctor).proto = Some(fn_ctor);
+    rt.define_own_data_property(
+        async_gen_fn_ctor,
+        SYM_PROTOTYPE,
+        JsValue::from_object(async_gen_fn_proto),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    rt.define_own_data_property(
+        async_gen_fn_proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(async_gen_fn_ctor),
+        PropertyAttrs::new(false, false, true),
+    );
+    rt.define_own_data_property(
+        async_gen_fn_proto,
+        SYM_PROTOTYPE,
+        JsValue::from_object(async_gen_proto),
+        PropertyAttrs::new(false, false, true),
+    );
+    define_to_string_tag(rt, async_gen_fn_proto, "AsyncGeneratorFunction");
+    rt.define_own_data_property(
+        async_gen_proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(async_gen_fn_proto),
+        PropertyAttrs::new(false, false, true),
+    );
+    define_method(
+        rt,
+        async_gen_proto,
+        "next",
+        NativeFn::AsyncGeneratorProtoNext,
+        1,
+    );
+    define_method(
+        rt,
+        async_gen_proto,
+        "return",
+        NativeFn::AsyncGeneratorProtoReturn,
+        1,
+    );
+    define_method(
+        rt,
+        async_gen_proto,
+        "throw",
+        NativeFn::AsyncGeneratorProtoThrow,
+        1,
+    );
+    define_to_string_tag(rt, async_gen_proto, "AsyncGenerator");
 
     // `Promise` & `Promise.prototype`
     let prom_proto = rt.intrinsics.promise_proto;
@@ -892,7 +1009,10 @@ pub fn call_native(
                 Err(JsThrow)
             }
         }
-        NativeFn::FunctionCtor | NativeFn::GeneratorFunctionCtor => {
+        NativeFn::FunctionCtor
+        | NativeFn::GeneratorFunctionCtor
+        | NativeFn::AsyncFunctionCtor
+        | NativeFn::AsyncGeneratorFunctionCtor => {
             let mut params = Vec::new();
             let body = if args.is_empty() {
                 String::new()
@@ -902,14 +1022,33 @@ pub fn call_native(
                 }
                 rt.to_string_rust(*args.last().unwrap())?
             };
-            let kw = if matches!(func, NativeFn::GeneratorFunctionCtor) {
-                "function*"
-            } else {
-                "function"
+            let kw = match func {
+                NativeFn::GeneratorFunctionCtor => "function*",
+                NativeFn::AsyncFunctionCtor => "async function",
+                NativeFn::AsyncGeneratorFunctionCtor => "async function*",
+                _ => "function",
             };
-            let src = format!("({kw}({}) {{\n{}\n}})", params.join(", "), body);
+            let params_src = params.join(", ");
+            // Validate parameter list independently to reject injected `){...}` payloads.
+            let param_check = format!("({kw}({params_src}\n) {{}})");
+            if let Err(msg) = crate::parser::parse_program(&param_check, false) {
+                let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+                rt.throw_syntax_error(clean);
+                return Err(JsThrow);
+            }
+            let src = format!("({kw}({params_src}\n) {{\n{body}\n}})");
             if let Some(compiler) = rt.eval_compiler {
-                compiler(rt, &src, false)
+                let fn_val = compiler(rt, &src, false)?;
+                if let Some(fn_ref) = fn_val.as_object_ref() {
+                    let anon = rt.alloc_string("anonymous".to_owned());
+                    rt.define_own_data_property(
+                        fn_ref,
+                        SYM_NAME,
+                        anon,
+                        PropertyAttrs::new(false, false, true),
+                    );
+                }
+                Ok(fn_val)
             } else {
                 rt.throw_type_error("Function compiler not initialized");
                 Err(JsThrow)
@@ -3413,6 +3552,25 @@ pub fn call_native(
         }
         NativeFn::GeneratorProtoThrow => {
             rt.resume_generator(this_arg, GenResumeKind::Throw, arg(0))
+        }
+        NativeFn::AsyncIteratorProtoAsyncIterator => Ok(this_arg),
+        NativeFn::AsyncGeneratorProtoNext => {
+            rt.async_generator_enqueue(this_arg, GenResumeKind::Next, arg(0))
+        }
+        NativeFn::AsyncGeneratorProtoReturn => {
+            rt.async_generator_enqueue(this_arg, GenResumeKind::Return, arg(0))
+        }
+        NativeFn::AsyncGeneratorProtoThrow => {
+            rt.async_generator_enqueue(this_arg, GenResumeKind::Throw, arg(0))
+        }
+        NativeFn::AsyncFromSyncIteratorProtoNext => {
+            rt.async_from_sync_iterator_method(this_arg, GenResumeKind::Next, args)
+        }
+        NativeFn::AsyncFromSyncIteratorProtoReturn => {
+            rt.async_from_sync_iterator_method(this_arg, GenResumeKind::Return, args)
+        }
+        NativeFn::AsyncFromSyncIteratorProtoThrow => {
+            rt.async_from_sync_iterator_method(this_arg, GenResumeKind::Throw, args)
         }
         NativeFn::PromiseCtor => {
             let derived_ref = if !is_construct {

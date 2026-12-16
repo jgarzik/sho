@@ -1705,3 +1705,311 @@ fn es2022_regexp_wasm_library_linking_full_compliance() {
     );
     assert_eq!(out, r#"[true,true,true,true,true,true,true]"#);
 }
+
+#[test]
+fn es2017_async_await_microtasks_try_finally_arrows_and_intrinsics() {
+    let replies = eval_batch(&[
+        r#"
+        const out = {};
+
+        // 1. ES2019 1-tick microtask ordering for `await Promise.resolve(x)`
+        const ticks = [];
+        async function oneTick() {
+            ticks.push("a1");
+            const v = await Promise.resolve(1);
+            ticks.push("a2:" + v);
+        }
+        oneTick();
+        Promise.resolve()
+            .then(() => ticks.push("t1"))
+            .then(() => ticks.push("t2"));
+        out.ticks = ticks;
+
+        // 2. Async function, arrow (single-ident + parenthesized + lexical `this`), object/class methods
+        class Base {
+            label() { return "base"; }
+        }
+        class Worker extends Base {
+            constructor(prefix) { super(); this.prefix = prefix; }
+            async compute(x) {
+                const arrow = async y => this.prefix + ":" + (await y);
+                const part = await arrow(Promise.resolve(x + 1));
+                return super.label() + "/" + part;
+            }
+            static async twice(n) { return (await n) * 2; }
+        }
+        const obj = {
+            tag: "O",
+            async run(v) { return this.tag + (await v); }
+        };
+        const singleArrow = async x => (await x) + 10;
+        const parenArrow = async (a, b = 5) => (await a) + (await b);
+
+        // 3. try/catch/finally across await + rejected promises + parameter default throw rejects promise
+        async function withTryCatch(shouldFail) {
+            const log = [];
+            try {
+                log.push("try");
+                const v = await (shouldFail ? Promise.reject("boom") : Promise.resolve(7));
+                log.push("ok:" + v);
+                return log.join(",");
+            } catch (e) {
+                log.push("catch:" + e);
+                return log.join(",") + ":" + (await Promise.resolve("recovered"));
+            } finally {
+                log.push("fin:" + (await Promise.resolve("done")));
+                out[shouldFail ? "finFail" : "finOk"] = log.join(",");
+            }
+        }
+        async function badParam(x = (() => { throw new RangeError("bad-default"); })()) {
+            return x;
+        }
+        async function shortCircuit() {
+            const a = true && (await Promise.resolve(10));
+            const b = false || (await Promise.resolve(20));
+            const c = null ?? (await Promise.resolve(30));
+            const d = (await Promise.resolve(true)) ? (await Promise.resolve(4)) : 0;
+            return a + b + c + d;
+        }
+
+        // 4. AsyncFunction intrinsic, prototype chain, toStringTag, non-constructor guard
+        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        const dynFn = AsyncFunction("a", "b", "return (await a) * (await b);");
+        let newAsyncThrew = false;
+        try { new oneTick(); } catch (e) { newAsyncThrew = e instanceof TypeError; }
+        let paramInjectThrew = false;
+        try { AsyncFunction("a) { return 1; } (function(", ""); } catch (e) { paramInjectThrew = e instanceof SyntaxError; }
+
+        out.intrinsics = [
+            AsyncFunction.name,
+            AsyncFunction.length,
+            Object.getPrototypeOf(AsyncFunction) === Function,
+            Object.prototype.toString.call(oneTick),
+            Object.prototype.hasOwnProperty.call(oneTick, "prototype"),
+            dynFn.name,
+            newAsyncThrew,
+            paramInjectThrew,
+        ];
+
+        // 5. GC pressure across 400 sequential awaits inside a single async loop
+        async function gcStress() {
+            let acc = 0;
+            for (let i = 1; i <= 400; i++) {
+                const tmp = { i, arr: [i, i + 1] };
+                acc += await Promise.resolve(tmp.i);
+            }
+            return acc;
+        }
+
+        Promise.all([
+            new Worker("W").compute(41),
+            Worker.twice(Promise.resolve(21)),
+            obj.run(Promise.resolve(9)),
+            singleArrow(Promise.resolve(5)),
+            parenArrow(Promise.resolve(3)),
+            withTryCatch(false),
+            withTryCatch(true),
+            badParam().catch(e => e.name + ":" + e.message),
+            shortCircuit(),
+            dynFn(Promise.resolve(6), Promise.resolve(7)),
+            gcStress(),
+        ]).then(res => { out.results = res; });
+
+        globalThis.__asyncOut = () => JSON.stringify(out);
+        "#,
+        "globalThis.__asyncOut()",
+    ]);
+    assert_eq!(
+        replies[1],
+        r#"{"ticks":["a1","a2:1","t1","t2"],"intrinsics":["AsyncFunction",1,true,"[object AsyncFunction]",false,"anonymous",true,true],"finOk":"try,ok:7,fin:done","finFail":"try,catch:boom,fin:done","results":["base/W:42",42,"O9",15,8,"try,ok:7","try,catch:boom:recovered","RangeError:bad-default",64,42,80200]}"#
+    );
+}
+
+#[test]
+fn es2018_async_generators_for_await_of_yield_star_and_close_semantics() {
+    let replies = eval_batch(&[
+        r#"
+        const out = {};
+
+        // 1. Basic async function*, yield awaits promises, return awaits promises, queued next()
+        async function* counter(n) {
+            for (let i = 1; i <= n; i++) {
+                const extra = yield Promise.resolve(i * 10);
+                if (extra) yield extra;
+            }
+            return Promise.resolve("end");
+        }
+        const g1 = counter(2);
+        // Queue three calls concurrently before any microtask settles!
+        const p1 = g1.next();
+        const p2 = g1.next(99);
+        const p3 = g1.next();
+        const p4 = g1.next();
+        const p5 = g1.next();
+
+        // 2. AsyncGenerator.prototype.return(promise) awaits promise BEFORE finally runs
+        const retLog = [];
+        async function* withFinally() {
+            try {
+                yield 1;
+                yield 2;
+            } finally {
+                retLog.push("finally");
+            }
+        }
+        const g2 = withFinally();
+        let resolveRet;
+        const retPromiseArg = new Promise(r => { resolveRet = r; });
+        const g2Seq = (async () => {
+            const first = await g2.next();
+            const rp = g2.return(retPromiseArg);
+            retLog.push("before-resolve");
+            resolveRet(777);
+            const second = await rp;
+            const third = await g2.next();
+            return [first, second, third, retLog];
+        })();
+
+        // 3. SuspendedStart return(promise) & throw(err) + invalid receiver rejects Promise (no sync throw!)
+        async function* neverBody() { out.neverRan = true; yield 1; }
+        const g3 = neverBody();
+        const g4 = neverBody();
+        const AsyncGenProto = Object.getPrototypeOf(g3);
+        const badRecv = AsyncGenProto.next.call({}).catch(e => e instanceof TypeError);
+
+        // 4. `for await (const x of ...)` over:
+        //    (a) async generator
+        //    (b) sync iterable of Promises (`AsyncFromSyncIterator`)
+        //    (c) custom `[Symbol.asyncIterator]` with AsyncIteratorClose on break & throw
+        const forAwaitTest = (async () => {
+            const a = [];
+            for await (const x of counter(3)) a.push(x);
+
+            const b = [];
+            for await (const x of [Promise.resolve("p"), "q", Promise.resolve("r")]) b.push(x);
+
+            let breakClosed = false;
+            let valueAccessedAfterDone = false;
+            const custom = {
+                [Symbol.asyncIterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            if (i < 5) return Promise.resolve({ value: ++i, done: false });
+                            return Promise.resolve({
+                                done: true,
+                                get value() { valueAccessedAfterDone = true; return 0; }
+                            });
+                        },
+                        return() {
+                            breakClosed = true;
+                            return Promise.resolve({ value: undefined, done: true });
+                        }
+                    };
+                }
+            };
+            const c = [];
+            for await (const x of custom) {
+                c.push(x);
+                if (x === 2) break;
+            }
+            // Also run custom to completion to verify `.value` is NOT read on `done: true`
+            const cAll = [];
+            for await (const x of custom) cAll.push(x);
+
+            // Original throw must win over AsyncIteratorClose rejection!
+            let throwClosed = false;
+            const errIter = {
+                [Symbol.asyncIterator]() {
+                    return {
+                        next() { return Promise.resolve({ value: 1, done: false }); },
+                        return() { throwClosed = true; return Promise.reject(new Error("close-err")); }
+                    };
+                }
+            };
+            let caught = "";
+            try {
+                for await (const x of errIter) {
+                    throw new Error("body-err:" + x);
+                }
+            } catch (e) {
+                caught = e.message;
+            }
+
+            // ES2022 AsyncFromSyncIterator closes sync iterator when awaited value rejects!
+            let syncClosedOnRej = false;
+            const syncRej = {
+                [Symbol.iterator]() {
+                    return {
+                        next() { return { value: Promise.reject("val-rej"), done: false }; },
+                        return() { syncClosedOnRej = true; return { value: undefined, done: true }; }
+                    };
+                }
+            };
+            let syncCaught = "";
+            try {
+                for await (const x of syncRej) {}
+            } catch (e) {
+                syncCaught = e;
+            }
+
+            return { a, b, c, breakClosed, cAll, valueAccessedAfterDone, throwClosed, caught, syncClosedOnRej, syncCaught };
+        })();
+
+        // 5. `yield*` inside `async function*` over both async generator & sync array of promises
+        async function* innerAg() {
+            yield Promise.resolve("i1");
+            yield Promise.resolve("i2");
+            return "inner-ret";
+        }
+        async function* outerAg() {
+            const r = yield* innerAg();
+            yield r;
+            yield* [Promise.resolve("s1"), "s2"];
+        }
+        const yieldStarTest = (async () => {
+            const vals = [];
+            for await (const v of outerAg()) vals.push(v);
+            return vals;
+        })();
+
+        // 6. AsyncGeneratorFunction intrinsic, AsyncIteratorPrototype, toStringTags
+        const AsyncGenFn = Object.getPrototypeOf(async function* () {}).constructor;
+        const dynAg = AsyncGenFn("x", "yield await x; yield (await x) + 1;");
+        const AsyncIterProto = Object.getPrototypeOf(AsyncGenProto);
+        out.intrinsics = [
+            AsyncGenFn.name,
+            AsyncGenFn.length,
+            Object.getPrototypeOf(AsyncGenFn) === Function,
+            Object.prototype.toString.call(counter),
+            Object.prototype.toString.call(g1),
+            g1[Symbol.asyncIterator]() === g1,
+            typeof AsyncIterProto[Symbol.asyncIterator],
+            dynAg.name,
+        ];
+        const dynTest = (async () => {
+            const vals = [];
+            for await (const v of dynAg(Promise.resolve(50))) vals.push(v);
+            return vals;
+        })();
+
+        Promise.all([
+            Promise.all([p1, p2, p3, p4, p5]),
+            g2Seq,
+            g3.return(Promise.resolve("early")),
+            g4.throw("early-err").catch(e => "rej:" + e),
+            badRecv,
+            forAwaitTest,
+            yieldStarTest,
+            dynTest,
+        ]).then(res => { out.results = res; });
+
+        globalThis.__asyncGenOut = () => JSON.stringify(out);
+        "#,
+        "globalThis.__asyncGenOut()",
+    ]);
+    assert_eq!(
+        replies[1],
+        r#"{"intrinsics":["AsyncGeneratorFunction",1,true,"[object AsyncGeneratorFunction]","[object AsyncGenerator]",true,"function","anonymous"],"results":[[{"value":10,"done":false},{"value":99,"done":false},{"value":20,"done":false},{"value":"end","done":true},{"done":true}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true},["before-resolve","finally"]],{"value":"early","done":true},"rej:early-err",true,{"a":[10,20,30],"b":["p","q","r"],"c":[1,2],"breakClosed":true,"cAll":[1,2,3,4,5],"valueAccessedAfterDone":false,"throwClosed":true,"caught":"body-err:1","syncClosedOnRej":true,"syncCaught":"val-rej"},["i1","i2","inner-ret","s1","s2"],[50,51]]}"#
+    );
+}

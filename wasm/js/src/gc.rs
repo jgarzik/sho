@@ -4,6 +4,8 @@
 //! Collects cyclic object, array, prototype, closure-environment, `Map`, and
 //! `Set` graphs deterministically with zero `Rc`/`RefCell` leaks.
 
+use std::collections::VecDeque;
+
 use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
 /// Fixed capacity of the 8-byte-aligned linear-memory shadow root stack
@@ -442,6 +444,16 @@ pub enum NativeFn {
     RegExpProtoSearch,
     RegExpProtoSplit,
     RegExpStringIterProtoNext,
+    // AsyncFunction, AsyncGenerator, AsyncIterator, AsyncFromSyncIterator
+    AsyncFunctionCtor,
+    AsyncGeneratorFunctionCtor,
+    AsyncGeneratorProtoNext,
+    AsyncGeneratorProtoReturn,
+    AsyncGeneratorProtoThrow,
+    AsyncIteratorProtoAsyncIterator,
+    AsyncFromSyncIteratorProtoNext,
+    AsyncFromSyncIteratorProtoReturn,
+    AsyncFromSyncIteratorProtoThrow,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -497,6 +509,16 @@ pub enum JsFunction {
     PromiseValueThunk { value: JsValue, is_throw: bool },
     /// ECMA-262 `GetCapabilitiesExecutor` capturing `(resolve, reject)` into a 2-slot array.
     PromiseCapabilityExecutor { cap_arr: GcRef },
+    /// Internal microtask reaction resuming an active `async function` frame after `await`.
+    AsyncResume { frame: GcRef, is_throw: bool },
+    /// Internal microtask reaction resuming an active `async function*` after an internal `await`.
+    AsyncGenAwaitResume { gen_ref: GcRef, is_throw: bool },
+    /// Internal microtask reaction completing `AsyncGeneratorAwaitReturn` for `.return(p)`.
+    AsyncGenAwaitReturnResume { gen_ref: GcRef, is_throw: bool },
+    /// Internal reaction wrapping a fulfilled value as `{ value, done }` in `AsyncFromSyncIterator`.
+    AsyncFromSyncContinuation { done: bool },
+    /// Internal reaction closing the wrapped sync iterator on awaited value rejection (ES2022).
+    AsyncFromSyncCloseOnReject { sync_iter: JsValue },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -591,6 +613,48 @@ pub struct GeneratorData {
     pub did_yield: bool,
     /// Distinguishes `yield`, `yield*` raw result, and `await` suspensions.
     pub suspend_kind: SuspendKind,
+}
+
+/// Heap-allocated, GC-traced state for an in-flight ES2017 `async function` call.
+#[derive(Clone, Debug)]
+pub struct AsyncFrameData {
+    pub frame: GeneratorData,
+    pub resolve: JsValue,
+    pub reject: JsValue,
+}
+
+/// Execution state of an ES2018 `AsyncGenerator` object (ECMA-262 27.6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncGenState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    AwaitingReturn,
+    Completed,
+}
+
+/// Queued `.next` / `.return` / `.throw` request in `[[AsyncGeneratorQueue]]`.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncGenRequest {
+    pub kind: GenResumeKind,
+    pub value: JsValue,
+    pub resolve: JsValue,
+    pub reject: JsValue,
+}
+
+/// Heap-allocated, GC-traced state for an ES2018 `AsyncGenerator` instance.
+#[derive(Clone, Debug)]
+pub struct AsyncGeneratorData {
+    pub frame: GeneratorData,
+    pub state: AsyncGenState,
+    pub queue: VecDeque<AsyncGenRequest>,
+}
+
+/// Internal slots for `%AsyncFromSyncIteratorPrototype%` (ECMA-262 27.1.4).
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncFromSyncIterData {
+    pub sync_iter: JsValue,
+    pub sync_next: JsValue,
 }
 
 /// Settlement state of an ES6 `Promise` (ECMA-262 25.4).
@@ -696,6 +760,9 @@ pub enum ObjectKind {
     RegExp(Box<RegExpData>),
     RegExpStringIterator(RegExpStringIterData),
     Generator(GeneratorData),
+    AsyncFrame(Box<AsyncFrameData>),
+    AsyncGenerator(Box<AsyncGeneratorData>),
+    AsyncFromSyncIterator(AsyncFromSyncIterData),
     Promise(PromiseData),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
     BoolCell(bool),
@@ -1159,6 +1226,25 @@ impl Heap {
                             }) => {
                                 children.push(*cap_arr);
                             }
+                            ObjectKind::Function(JsFunction::AsyncResume { frame, .. }) => {
+                                children.push(*frame);
+                            }
+                            ObjectKind::Function(
+                                JsFunction::AsyncGenAwaitResume { gen_ref, .. }
+                                | JsFunction::AsyncGenAwaitReturnResume { gen_ref, .. },
+                            ) => {
+                                children.push(*gen_ref);
+                            }
+                            ObjectKind::Function(JsFunction::AsyncFromSyncContinuation {
+                                ..
+                            }) => {}
+                            ObjectKind::Function(JsFunction::AsyncFromSyncCloseOnReject {
+                                sync_iter,
+                            }) => {
+                                if let Some(c) = sync_iter.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
                             ObjectKind::BoxedPrimitive(v) => {
                                 if let Some(c) = v.as_gc_ref() {
                                     children.push(c);
@@ -1197,30 +1283,37 @@ impl Heap {
                                 }
                             }
                             ObjectKind::Generator(g) => {
-                                if let Some(e) = g.saved_env {
-                                    children.push(e);
-                                }
-                                if let Some(e) = g.outer_env {
-                                    children.push(e);
-                                }
-                                if let Some(c) = g.this_val.as_gc_ref() {
+                                trace_generator_data(g, &mut children);
+                            }
+                            ObjectKind::AsyncFrame(f) => {
+                                trace_generator_data(&f.frame, &mut children);
+                                if let Some(c) = f.resolve.as_gc_ref() {
                                     children.push(c);
                                 }
-                                if let Some(c) = g.resume_val.as_gc_ref() {
+                                if let Some(c) = f.reject.as_gc_ref() {
                                     children.push(c);
                                 }
-                                if let Some(c) = g.yield_val.as_gc_ref() {
-                                    children.push(c);
-                                }
-                                for &v in &g.saved_slots {
-                                    if let Some(c) = v.as_gc_ref() {
+                            }
+                            ObjectKind::AsyncGenerator(ag) => {
+                                trace_generator_data(&ag.frame, &mut children);
+                                for req in &ag.queue {
+                                    if let Some(c) = req.value.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = req.resolve.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = req.reject.as_gc_ref() {
                                         children.push(c);
                                     }
                                 }
-                                for &v in &g.args {
-                                    if let Some(c) = v.as_gc_ref() {
-                                        children.push(c);
-                                    }
+                            }
+                            ObjectKind::AsyncFromSyncIterator(it) => {
+                                if let Some(c) = it.sync_iter.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                if let Some(c) = it.sync_next.as_gc_ref() {
+                                    children.push(c);
                                 }
                             }
                             ObjectKind::Promise(p) => {
@@ -1324,9 +1417,43 @@ impl Heap {
                     ObjectKind::Generator(g) if g.status != GenStatus::Completed => {
                         out.push(g.script_id);
                     }
+                    ObjectKind::AsyncFrame(f) if f.frame.status != GenStatus::Completed => {
+                        out.push(f.frame.script_id);
+                    }
+                    ObjectKind::AsyncGenerator(ag) if ag.state != AsyncGenState::Completed => {
+                        out.push(ag.frame.script_id);
+                    }
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+fn trace_generator_data(g: &GeneratorData, children: &mut Vec<GcRef>) {
+    if let Some(e) = g.saved_env {
+        children.push(e);
+    }
+    if let Some(e) = g.outer_env {
+        children.push(e);
+    }
+    if let Some(c) = g.this_val.as_gc_ref() {
+        children.push(c);
+    }
+    if let Some(c) = g.resume_val.as_gc_ref() {
+        children.push(c);
+    }
+    if let Some(c) = g.yield_val.as_gc_ref() {
+        children.push(c);
+    }
+    for &v in &g.saved_slots {
+        if let Some(c) = v.as_gc_ref() {
+            children.push(c);
+        }
+    }
+    for &v in &g.args {
+        if let Some(c) = v.as_gc_ref() {
+            children.push(c);
         }
     }
 }
