@@ -1037,11 +1037,19 @@ pub extern "C" fn js_rt_define_accessor(
         // Preserve any paired getter/setter already defined on this object.
         let (mut getter, mut setter) = (JsValue::UNDEFINED, JsValue::UNDEFINED);
         let shape = rt.heap.get_object(obj_ref).shape;
-        if let Some(prop) = rt.shapes.lookup(shape, sym)
-            && let Some(acc_ref) =
+        if let Some(prop) = rt.shapes.lookup(shape, sym) {
+            if !prop.attrs.configurable() {
+                rt.throw_type_error("Cannot redefine non-configurable property");
+                return 1;
+            }
+            if let Some(acc_ref) =
                 rt.heap.get_object(obj_ref).slots[prop.slot as usize].as_accessor_ref()
-        {
-            (getter, setter) = rt.heap.get_accessor(acc_ref);
+            {
+                (getter, setter) = rt.heap.get_accessor(acc_ref);
+            }
+        } else if !rt.heap.get_object(obj_ref).extensible {
+            rt.throw_type_error("Cannot define property on non-extensible object");
+            return 1;
         }
         if is_getter != 0 {
             getter = fn_val;
@@ -1155,6 +1163,16 @@ pub extern "C" fn js_rt_setup_class(
         let Some(ctor_ref) = ctor.as_object_ref() else {
             return 0;
         };
+        let Ok(ctor_proto_val) = rt.get_property_sym(ctor, SYM_PROTOTYPE) else {
+            return 1;
+        };
+        // Per ECMA-262 15.7.14, class `C.prototype` is non-writable, non-enumerable, non-configurable.
+        rt.define_own_data_property(
+            ctor_ref,
+            SYM_PROTOTYPE,
+            ctor_proto_val,
+            PropertyAttrs::CONST_HIDDEN,
+        );
         if has_super != 0 {
             let sup = rt.shadow.get(super_slot as usize);
             if !sup.is_null() {
@@ -2133,13 +2151,15 @@ pub extern "C" fn js_rt_call(
                 table_slot,
                 env,
                 is_strict,
+                is_arrow,
                 is_generator: false,
                 is_async: false,
                 ..
             }) = rt.heap.get_object(fn_ref).kind
         {
             return rt.call_compiled_from_shadow(
-                script_id, table_slot, env, is_strict, this_slot, this_arg, args_base, argc, dst,
+                script_id, table_slot, env, is_strict, is_arrow, this_slot, this_arg, args_base,
+                argc, dst,
             );
         }
         let n = argc as usize;
@@ -2199,7 +2219,7 @@ pub extern "C" fn js_rt_call_spread(
 pub extern "C" fn js_rt_super_call(
     rt_ptr: u32,
     callee_slot: u32,
-    this_slot: u32,
+    new_target_slot: u32,
     args_base: u32,
     argc: u32,
     dst: u32,
@@ -2210,13 +2230,15 @@ pub extern "C" fn js_rt_super_call(
         for i in 0..argc {
             args.push(rt.shadow.get((args_base + i) as usize));
         }
-        let new_target = rt.new_target_stack.last().copied().unwrap_or(callee);
+        let passed_nt = rt.shadow.get(new_target_slot as usize);
+        let new_target = if passed_nt.is_undefined() {
+            rt.new_target_stack.last().copied().unwrap_or(callee)
+        } else {
+            passed_nt
+        };
         let res = rt.construct_value_with_new_target(callee, &args, new_target);
         match res {
             Ok(v) => {
-                if v.is_object() {
-                    rt.shadow.set(this_slot as usize, v);
-                }
                 rt.shadow.set(dst as usize, v);
                 0
             }
@@ -2229,7 +2251,7 @@ pub extern "C" fn js_rt_super_call(
 pub extern "C" fn js_rt_super_call_spread(
     rt_ptr: u32,
     callee_slot: u32,
-    this_slot: u32,
+    new_target_slot: u32,
     args_arr_slot: u32,
     dst: u32,
 ) -> i32 {
@@ -2243,13 +2265,15 @@ pub extern "C" fn js_rt_super_call_spread(
         } else {
             Vec::new()
         };
-        let new_target = rt.new_target_stack.last().copied().unwrap_or(callee);
+        let passed_nt = rt.shadow.get(new_target_slot as usize);
+        let new_target = if passed_nt.is_undefined() {
+            rt.new_target_stack.last().copied().unwrap_or(callee)
+        } else {
+            passed_nt
+        };
         let res = rt.construct_value_with_new_target(callee, &args, new_target);
         match res {
             Ok(v) => {
-                if v.is_object() {
-                    rt.shadow.set(this_slot as usize, v);
-                }
                 rt.shadow.set(dst as usize, v);
                 0
             }

@@ -2088,22 +2088,43 @@ pub fn call_typed_array_native(
 
         // ---- Atomics ----
         NativeFn::AtomicsLoad => {
-            let (ta_ref, ta) = validate_integer_typed_array(rt, arg(0))?;
+            let (_, ta) = validate_integer_typed_array(rt, arg(0))?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
-            Ok(read_typed_array_elem(rt, ta_ref, idx))
+            // Re-validate buffer after `ToIndex` in case user `valueOf()` detached it.
+            let Some(bits) = read_atomic_bits(rt, &ta, idx) else {
+                rt.throw_type_error("Cannot perform atomic operation on detached ArrayBuffer");
+                return Err(JsThrow);
+            };
+            Ok(bits_to_atomic_jsval(rt, ta.kind, bits))
         }
         NativeFn::AtomicsStore => {
-            let (ta_ref, ta) = validate_integer_typed_array(rt, arg(0))?;
+            let (_, ta) = validate_integer_typed_array(rt, arg(0))?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             let val = arg(2);
-            let ret = if ta.kind.is_bigint() {
+            let (ret, bits) = if ta.kind.is_bigint() {
                 let bi = rt.to_bigint(val)?;
-                rt.alloc_bigint(bi)
+                let b = match ta.kind {
+                    TypedArrayKind::BigInt64 => bi.to_i64_wrapping() as u64,
+                    TypedArrayKind::BigUint64 => bi.to_u64_wrapping(),
+                    _ => unreachable!(),
+                };
+                (rt.alloc_bigint(bi), b)
             } else {
                 let n = to_integer_or_infinity(rt.to_number(val)?);
-                JsValue::from_number(if n == 0.0 { 0.0 } else { n })
+                let ret_v = JsValue::from_number(if n == 0.0 { 0.0 } else { n });
+                let b = match ta.kind {
+                    TypedArrayKind::Int8 => u64::from((to_int32(n) as i8) as u8),
+                    TypedArrayKind::Uint8 => u64::from(to_uint32(n) as u8),
+                    TypedArrayKind::Int16 => u64::from((to_int32(n) as i16) as u16),
+                    TypedArrayKind::Uint16 => u64::from(to_uint32(n) as u16),
+                    TypedArrayKind::Int32 => u64::from(to_int32(n) as u32),
+                    TypedArrayKind::Uint32 => u64::from(to_uint32(n)),
+                    _ => unreachable!(),
+                };
+                (ret_v, b)
             };
-            write_typed_array_elem(rt, ta_ref, idx, ret)?;
+            // Re-validates buffer attachment/bounds after argument coercions.
+            write_atomic_bits(rt, &ta, idx, bits)?;
             Ok(ret)
         }
         NativeFn::AtomicsAdd
@@ -2275,7 +2296,11 @@ pub fn call_typed_array_native(
                 let timer_id = if timeout.is_finite() {
                     let timed_out_str = rt.alloc_string("timed-out");
                     let now = crate::host::host_clock_now_ms();
-                    let delay_ms = (timeout.ceil() as i64).clamp(0, 60_000);
+                    let delay_ms = if timeout >= i64::MAX as f64 {
+                        i64::MAX
+                    } else {
+                        (timeout.ceil() as i64).max(0)
+                    };
                     let id = rt.next_timer_id;
                     rt.next_timer_id = rt.next_timer_id.wrapping_add(1).max(1);
                     rt.timers.push(crate::runtime::TimerEntry {

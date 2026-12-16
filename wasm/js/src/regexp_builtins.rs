@@ -4,10 +4,10 @@
 //! `String.prototype.{match, matchAll, replace, replaceAll, search, split}`.
 
 use crate::builtins::{
-    alloc_rooted_empty_array, define_data, define_method, define_to_string_tag,
-    derived_ordinary_receiver, link_ctor_proto, push_array_elem,
+    alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, link_ctor_proto,
+    push_array_elem,
 };
-use crate::gc::{JsObject, NativeFn, ObjectKind, PropertyAttrs, RegExpData, RegExpStringIterData};
+use crate::gc::{JsObject, NativeFn, ObjectKind, PropertyAttrs, RegExpStringIterData};
 use crate::intern::{
     SYM_CONSTRUCTOR, SYM_DOT_ALL, SYM_EXEC, SYM_FLAGS, SYM_GLOBAL, SYM_GROUPS, SYM_HAS_INDICES,
     SYM_IGNORE_CASE, SYM_INDEX, SYM_INDICES, SYM_INPUT, SYM_LAST_INDEX, SYM_LENGTH, SYM_MULTILINE,
@@ -16,8 +16,8 @@ use crate::intern::{
 };
 use crate::js_string::JsString;
 use crate::regexp_bridge::{
-    FLAG_GLOBAL, FLAG_HAS_INDICES, FLAG_STICKY, advance_js_string_index, compile,
-    escape_regexp_pattern, flags_to_string,
+    FLAG_GLOBAL, FLAG_HAS_INDICES, FLAG_STICKY, advance_js_string_index, escape_regexp_pattern,
+    flags_to_string,
 };
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{JsResult, JsThrow, JsValue, to_integer_or_infinity, to_uint32};
@@ -182,20 +182,13 @@ fn require_object_coercible(rt: &mut Runtime, v: JsValue, method: &str) -> JsRes
 /// ECMA-262 22.2.3.1 `RegExp(pattern, flags)`.
 pub fn regexp_ctor(
     rt: &mut Runtime,
-    this_arg: JsValue,
     pattern: JsValue,
     flags: JsValue,
     is_construct: bool,
 ) -> JsResult<JsValue> {
     let pattern_is_regexp = rt.is_regexp(pattern)?;
-    let derived_ref = if !is_construct {
-        derived_ordinary_receiver(rt, this_arg, rt.intrinsics.regexp_proto)
-    } else {
-        None
-    };
-    let is_constructing = is_construct || derived_ref.is_some();
 
-    if !is_constructing && pattern_is_regexp && flags.is_undefined() {
+    if !is_construct && pattern_is_regexp && flags.is_undefined() {
         let pat_ctor = rt.get_property_sym(pattern, SYM_CONSTRUCTOR)?;
         if rt.same_value(pat_ctor, JsValue::from_object(rt.intrinsics.regexp_ctor)) {
             return Ok(pattern);
@@ -258,32 +251,8 @@ pub fn regexp_ctor(
         (p, f)
     };
 
-    if let Some(existing) = derived_ref {
-        let compiled = match compile(&pat_str, &flags_str) {
-            Ok(c) => c,
-            Err(msg) => {
-                rt.throw_syntax_error(&msg);
-                return Err(JsThrow);
-            }
-        };
-        rt.heap.get_object_mut(existing).kind = ObjectKind::RegExp(Box::new(RegExpData {
-            handle: compiled.handle,
-            source: pat_str,
-            flags: compiled.flags,
-            capture_count: compiled.capture_count,
-            named_groups: compiled.named_groups,
-        }));
-        rt.define_own_data_property(
-            existing,
-            SYM_LAST_INDEX,
-            JsValue::from_i32(0),
-            PropertyAttrs::new(true, false, false),
-        );
-        Ok(JsValue::from_object(existing))
-    } else {
-        let re_ref = rt.alloc_regexp(&pat_str, &flags_str, None)?;
-        Ok(JsValue::from_object(re_ref))
-    }
+    let re_ref = rt.alloc_regexp(&pat_str, &flags_str, None)?;
+    Ok(JsValue::from_object(re_ref))
 }
 
 /// Helper for `RegExp.prototype.<flag>` getters (`hasIndices`, `global`, etc.).

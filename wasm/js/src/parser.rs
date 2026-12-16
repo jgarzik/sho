@@ -50,6 +50,7 @@ struct Parser {
     in_method: bool,
     in_derived_ctor: bool,
     in_static_block: bool,
+    allow_new_target: bool,
     loop_depth: usize,
     switch_depth: usize,
     labels: Vec<(String, bool)>, // (label, is_loop)
@@ -72,6 +73,7 @@ impl Parser {
             in_method: false,
             in_derived_ctor: false,
             in_static_block: false,
+            allow_new_target: false,
             loop_depth: 0,
             switch_depth: 0,
             labels: Vec::new(),
@@ -1173,10 +1175,12 @@ impl Parser {
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
         let saved_gen_params = self.in_gen_params;
+        let saved_sb = self.in_static_block;
         self.in_generator = false;
         self.in_async = false;
         self.in_async_params = is_async;
         self.in_gen_params = is_generator;
+        self.in_static_block = false;
         let res = (|| {
             self.expect(&TokenKind::LParen)?;
             let mut params = Vec::new();
@@ -1198,6 +1202,7 @@ impl Parser {
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
+        self.in_static_block = saved_sb;
         res
     }
 
@@ -1213,6 +1218,7 @@ impl Parser {
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
         let saved_gen_params = self.in_gen_params;
+        let saved_sb = self.in_static_block;
         let saved_loop = self.loop_depth;
         let saved_switch = self.switch_depth;
         let saved_labels = std::mem::take(&mut self.labels);
@@ -1221,6 +1227,7 @@ impl Parser {
         self.in_async = is_async;
         self.in_async_params = false;
         self.in_gen_params = false;
+        self.in_static_block = false;
         self.in_function += 1;
         self.loop_depth = 0;
         self.switch_depth = 0;
@@ -1258,6 +1265,7 @@ impl Parser {
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
+        self.in_static_block = saved_sb;
 
         if let Some(e) = err {
             return Err(e);
@@ -1304,6 +1312,7 @@ impl Parser {
                 let saved_method = self.in_method;
                 let saved_derived = self.in_derived_ctor;
                 let saved_sb = self.in_static_block;
+                let saved_allow_nt = self.allow_new_target;
                 let saved_loop = self.loop_depth;
                 let saved_switch = self.switch_depth;
                 let saved_labels = std::mem::take(&mut self.labels);
@@ -1313,6 +1322,7 @@ impl Parser {
                 self.in_method = true;
                 self.in_derived_ctor = false;
                 self.in_static_block = true;
+                self.allow_new_target = true;
                 self.loop_depth = 0;
                 self.switch_depth = 0;
                 let block_res = (|| -> Result<Vec<Stmt>, String> {
@@ -1330,6 +1340,7 @@ impl Parser {
                 self.in_method = saved_method;
                 self.in_derived_ctor = saved_derived;
                 self.in_static_block = saved_sb;
+                self.allow_new_target = saved_allow_nt;
                 self.loop_depth = saved_loop;
                 self.switch_depth = saved_switch;
                 self.labels = saved_labels;
@@ -1459,15 +1470,18 @@ impl Parser {
                     let saved_derived = self.in_derived_ctor;
                     let saved_async = self.in_async;
                     let saved_gen = self.in_generator;
+                    let saved_allow_nt = self.allow_new_target;
                     self.in_method = true;
                     self.in_derived_ctor = false;
                     self.in_async = false;
                     self.in_generator = false;
+                    self.allow_new_target = true;
                     let init_res = self.parse_assign_expr();
                     self.in_method = saved_method;
                     self.in_derived_ctor = saved_derived;
                     self.in_async = saved_async;
                     self.in_generator = saved_gen;
+                    self.allow_new_target = saved_allow_nt;
                     match init_res {
                         Ok(e) => {
                             if expr_contains_bare_arguments(&e) {
@@ -1839,10 +1853,12 @@ impl Parser {
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
         let saved_gen_params = self.in_gen_params;
+        let saved_sb = self.in_static_block;
         self.in_generator = false;
         self.in_async = is_async;
         self.in_async_params = false;
         self.in_gen_params = false;
+        self.in_static_block = false;
         let body_res = if matches!(self.cur_kind(), TokenKind::LBrace) {
             self.parse_func_body(self.strict, false, is_async)
         } else {
@@ -1853,6 +1869,7 @@ impl Parser {
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
+        self.in_static_block = saved_sb;
         let (body, is_strict, body_has_use_strict) = body_res?;
         validate_function_early_errors(
             None,
@@ -2123,7 +2140,7 @@ impl Parser {
                         "SyntaxError: unexpected meta property `new.{name}`"
                     ));
                 }
-                if self.in_function == 0 {
+                if self.in_function == 0 && !self.allow_new_target {
                     return Err("SyntaxError: new.target expression is not allowed here".to_owned());
                 }
                 Expr::NewTarget
@@ -2287,7 +2304,7 @@ impl Parser {
                         "SyntaxError: unexpected meta property `new.{name}`"
                     ));
                 }
-                if self.in_function == 0 {
+                if self.in_function == 0 && !self.allow_new_target {
                     return Err("SyntaxError: new.target expression is not allowed here".to_owned());
                 }
                 Expr::NewTarget

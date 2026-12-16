@@ -1511,6 +1511,7 @@ fn collect_captures_in_expr(
             out.insert("$super".to_owned());
             if in_nested {
                 *arrow_this = true;
+                out.insert("$new_target".to_owned());
             }
             for a in args {
                 match a {
@@ -2264,6 +2265,9 @@ struct FuncCompiler<'a, 'b> {
     in_static_class_member: bool,
     /// True when compiling a base class constructor that must invoke `"\0init_fields"` on `this` at entry.
     base_ctor_init_fields: bool,
+    /// True when this function reads/writes `this` via the lexically captured `$this` env slot
+    /// (either an arrow inheriting `$this`, or a non-arrow function that itself bound `$this`).
+    uses_captured_this: bool,
 }
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
@@ -2352,6 +2356,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             gen_exit_pc: 0,
             in_static_class_member: false,
             base_ctor_init_fields: false,
+            uses_captured_this: false,
         }
     }
 
@@ -3250,12 +3255,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_copy_abs_param_to_rel(P_THIS, tmp);
             }
             self.emit_var_init("$this", tmp)?;
+            self.uses_captured_this = true;
             if !self.is_script && !self.is_direct_eval && !self.is_suspendable() {
                 let loc = self.body.add_local(JS_PARAM_COUNT, WasmType::I32);
                 self.body.local_get(self.l_cur_env);
                 self.body.local_set(loc);
                 func_this_env_local = Some(loc);
             }
+        } else if self.is_arrow && self.resolve_var("$this").is_some() {
+            self.uses_captured_this = true;
         }
 
         // Bind captured `$new_target` if any inner arrow function uses `new.target`.
@@ -6573,7 +6581,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::This => {
-                if self.is_arrow && self.resolve_var("$this").is_some() {
+                if self.uses_captured_this {
                     self.emit_var_get("$this", dst)
                 } else if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, dst);
@@ -6862,7 +6870,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_member_get(this_slot, prop, callee_slot)?;
                     }
                     Expr::SuperMember(prop) => {
-                        if self.is_arrow && self.resolve_var("$this").is_some() {
+                        if self.uses_captured_this {
                             self.emit_var_get("$this", this_slot)?;
                         } else if self.is_suspendable() {
                             self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
@@ -7129,20 +7137,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::SuperCall(args) => {
                 let sup_slot = self.alloc_slot();
                 self.emit_var_get("$super", sup_slot)?;
-                let this_slot = self.alloc_slot();
-                if self.is_suspendable() {
-                    self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
+                let nt_slot = self.alloc_slot();
+                if self.is_arrow && self.resolve_var("$new_target").is_some() {
+                    self.emit_var_get("$new_target", nt_slot)?;
                 } else {
-                    self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                    let f_nt = self.mc.import_fn("js_rt_get_new_target", 2, false);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(nt_slot);
+                    self.body.call(f_nt);
                 }
-                self.emit_invoke_with_args(sup_slot, this_slot, args, dst, InvokeKind::SuperCall)?;
+                self.emit_invoke_with_args(sup_slot, nt_slot, args, dst, InvokeKind::SuperCall)?;
                 // Update active `this` binding from `super()` result.
                 if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(dst, self.gen_this_slot);
                 } else {
                     self.emit_copy_rel_to_abs_param(dst, P_THIS);
                 }
-                if self.resolve_var("$this").is_some() {
+                if self.uses_captured_this {
                     self.emit_var_set("$this", dst)?;
                 }
                 // Derived class: initialize instance fields & private brands right after `super(...)`.
@@ -7189,7 +7200,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     "js_rt_get_super_prop"
                 };
                 let f = self.mc.import_fn(helper_name, 5, true);
-                let arrow_this_slot = if self.is_arrow && self.resolve_var("$this").is_some() {
+                let arrow_this_slot = if self.uses_captured_this {
                     let s = self.alloc_slot();
                     self.emit_var_get("$this", s)?;
                     Some(s)
@@ -9110,7 +9121,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_member_get(this_slot, prop, callee_slot)?;
             }
             Expr::SuperMember(prop) => {
-                if self.is_arrow && self.resolve_var("$this").is_some() {
+                if self.uses_captured_this {
                     self.emit_var_get("$this", this_slot)?;
                 } else if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);

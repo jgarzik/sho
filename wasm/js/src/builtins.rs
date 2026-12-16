@@ -3536,24 +3536,14 @@ pub fn call_native(
 
         // ---- Map & Set ----
         NativeFn::MapCtor => {
-            let derived_ref = if !is_construct {
-                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.map_proto)
-            } else {
-                None
-            };
-            if !is_construct && derived_ref.is_none() {
+            if !is_construct {
                 rt.throw_type_error("Constructor Map requires 'new'");
                 return Err(JsThrow);
             }
             let saved_sp = rt.shadow.sp();
-            let r = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind = ObjectKind::Map(MapData::default());
-                existing
-            } else {
-                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
-                obj.kind = ObjectKind::Map(MapData::default());
-                rt.heap.alloc_object(obj)
-            };
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
+            obj.kind = ObjectKind::Map(MapData::default());
+            let r = rt.heap.alloc_object(obj);
             let map_val = JsValue::from_object(r);
             if rt.shadow.push(map_val).is_none() {
                 rt.throw_range_error("Maximum call stack size exceeded");
@@ -3769,24 +3759,14 @@ pub fn call_native(
         NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
         NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
         NativeFn::SetCtor => {
-            let derived_ref = if !is_construct {
-                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.set_proto)
-            } else {
-                None
-            };
-            if !is_construct && derived_ref.is_none() {
+            if !is_construct {
                 rt.throw_type_error("Constructor Set requires 'new'");
                 return Err(JsThrow);
             }
             let saved_sp = rt.shadow.sp();
-            let r = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind = ObjectKind::Set(SetData::default());
-                existing
-            } else {
-                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
-                obj.kind = ObjectKind::Set(SetData::default());
-                rt.heap.alloc_object(obj)
-            };
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
+            obj.kind = ObjectKind::Set(SetData::default());
+            let r = rt.heap.alloc_object(obj);
             let set_val = JsValue::from_object(r);
             if rt.shadow.push(set_val).is_none() {
                 rt.throw_range_error("Maximum call stack size exceeded");
@@ -4618,12 +4598,7 @@ pub fn call_native(
             crate::proxy::call_proxy_or_reflect(rt, func, args, is_construct)
         }
         NativeFn::PromiseCtor => {
-            let derived_ref = if !is_construct {
-                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.promise_proto)
-            } else {
-                None
-            };
-            if !is_construct && derived_ref.is_none() {
+            if !is_construct {
                 rt.throw_type_error("Promise constructor cannot be invoked without 'new'");
                 return Err(JsThrow);
             }
@@ -4637,18 +4612,7 @@ pub fn call_native(
                 rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            let p_ref = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind =
-                    ObjectKind::Promise(crate::gc::PromiseData {
-                        state: crate::gc::PromiseState::Pending,
-                        result: JsValue::UNDEFINED,
-                        fulfill_reactions: Vec::new(),
-                        reject_reactions: Vec::new(),
-                    });
-                existing
-            } else {
-                rt.alloc_promise(rt.intrinsics.promise_proto)
-            };
+            let p_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
             let p_val = JsValue::from_object(p_ref);
             let (resolve_fn, reject_fn) = rt.create_resolving_functions(p_ref);
             if rt.shadow.push(p_val).is_none()
@@ -4805,7 +4769,7 @@ pub fn call_native(
             }
         }
         NativeFn::RegExpCtor => {
-            crate::regexp_builtins::regexp_ctor(rt, this_arg, arg(0), arg(1), is_construct)
+            crate::regexp_builtins::regexp_ctor(rt, arg(0), arg(1), is_construct)
         }
         NativeFn::RegExpSpecies => Ok(this_arg),
         NativeFn::RegExpProtoExec => {
@@ -5669,29 +5633,6 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
         }
         _ => unreachable!(),
     }
-}
-
-pub(crate) fn derived_ordinary_receiver(
-    rt: &mut Runtime,
-    this_arg: JsValue,
-    target_proto: GcRef,
-) -> Option<GcRef> {
-    if !std::mem::replace(&mut rt.in_super_call, false) {
-        return None;
-    }
-    let r = this_arg.as_object_ref()?;
-    let obj = rt.heap.get_object(r);
-    if !matches!(obj.kind, ObjectKind::Ordinary) {
-        return None;
-    }
-    let mut cur = obj.proto?;
-    for _ in 0..512 {
-        if cur == target_proto {
-            return Some(r);
-        }
-        cur = rt.heap.get_object(cur).proto?;
-    }
-    None
 }
 
 fn reject_promise_cap(

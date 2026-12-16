@@ -3973,3 +3973,162 @@ fn fresh_eyes_review_regressions() {
     ]);
     assert_eq!(replies[1], "[true,true,true,true,true]");
 }
+
+#[test]
+fn external_review_updates_regressions() {
+    let replies = eval_batch(&[
+        r#"
+        function throwsType(fn, Ctor) {
+            try { fn(); return false; } catch (e) { return e instanceof Ctor; }
+        }
+
+        // #1 & #2: Derived ctor `this` + `super.m()` after `() => super()`, and `run(() => super())` preserving `new.target`
+        function runHelper(f) { return f(); }
+        class Base1 {
+            constructor() { this.nt = new.target; return { tag: "from-base", nt: new.target }; }
+            who() { return this.x; }
+        }
+        class Derived1 extends Base1 {
+            constructor() {
+                const f = () => super();
+                f();
+                this.x = 77;
+                this.fromSuper = super.who();
+            }
+        }
+        class Base2 {
+            constructor() { this.capturedNt = new.target; }
+        }
+        class Derived2 extends Base2 {
+            constructor() {
+                runHelper(() => super());
+                this.afterRun = true;
+            }
+        }
+        const d1 = new Derived1();
+        const d2 = new Derived2();
+        const r1 = [
+            d1.tag === "from-base" && d1.x === 77 && d1.fromSuper === 77 && d1.nt === Derived1,
+            d2 instanceof Derived2 && d2.capturedNt === Derived2 && d2.afterRun === true,
+        ].every(Boolean);
+
+        // #3, #6, #7: `static ["prototype"]()` throws TypeError; `new.target` allowed in fields & static blocks;
+        // `in_static_block` does not leak into nested function / arrow bodies or params.
+        const protoMethodThrew = throwsType(() => {
+            class Bad1 { static ["prototype"]() {} }
+            return Bad1;
+        }, TypeError);
+        const protoGetterThrew = throwsType(() => {
+            class Bad2 { static get ["prototype"]() { return 1; } }
+            return Bad2;
+        }, TypeError);
+        class NtAndAwait {
+            fieldNt = new.target;
+            static {
+                this.blockNt = new.target;
+                function innerFn() { var await = 11; return await; }
+                this.fnAwait = innerFn();
+                this.arrowAwait = ((await) => await)(22);
+            }
+        }
+        const ntInst = new NtAndAwait();
+        const r2 = [
+            protoMethodThrew && protoGetterThrew,
+            ntInst.fieldNt === undefined && NtAndAwait.blockNt === undefined,
+            NtAndAwait.fnAwait === 11 && NtAndAwait.arrowAwait === 22,
+        ].every(Boolean);
+
+        // #4, #16, #17: Intl.NumberFormat halfExpand rounding, exact BigInt formatting, multi-level Collator
+        const nf0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+        const nf2 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+        const nf3 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 3 });
+        const big = 12345678901234567891n;
+        const colBase = new Intl.Collator("en", { sensitivity: "base" });
+        const colDefault = new Intl.Collator("en");
+        const r3 = [
+            nf0.format(2.5) === "3" && nf0.format(0.5) === "1" && nf0.format(-2.5) === "-3",
+            nf3.format(0.0625) === "0.063" && nf2.format(1.125) === "1.13",
+            big.toLocaleString("en-US") === "12,345,678,901,234,567,891",
+            new Intl.NumberFormat("en-US").format(big) === "12,345,678,901,234,567,891",
+            "Aa".localeCompare("ab") === -1,
+            ["ab", "Aa"].sort(colDefault.compare).join(",") === "Aa,ab",
+            colBase.compare("a", "á") === 0 && colBase.compare("a", "A") === 0,
+        ].every(Boolean);
+
+        // #5 & #8: Atomics.waitAsync long timeout (>60s) wakes cleanly via notify; Atomics.load/store recheck detach
+        const sab = new SharedArrayBuffer(16);
+        const i32 = new Int32Array(sab);
+        let longWaitRes = "";
+        const longWa = Atomics.waitAsync(i32, 0, 0, 120000);
+        longWa.value.then(v => { longWaitRes = v; });
+        const wokeLong = Atomics.notify(i32, 0, 1);
+        const wm1 = new WebAssembly.Memory({ initial: 1 });
+        const ta1 = new Int32Array(wm1.buffer);
+        const loadDetachErr = throwsType(() => {
+            Atomics.load(ta1, { valueOf() { wm1.grow(1); return 0; } });
+        }, TypeError);
+        const wm2 = new WebAssembly.Memory({ initial: 1 });
+        const ta2 = new Int32Array(wm2.buffer);
+        const storeDetachErr = throwsType(() => {
+            Atomics.store(ta2, 0, { valueOf() { wm2.grow(1); return 5; } });
+        }, TypeError);
+        const r4 = [
+            longWa.async === true && wokeLong === 1,
+            loadDetachErr && storeDetachErr,
+        ].every(Boolean);
+
+        // #9: Throwing FinalizationRegistry cleanup callback does not strand remaining cleared cells
+        const frSeen = [];
+        const fr = new FinalizationRegistry(v => {
+            frSeen.push(v);
+            if (v === "first") throw new Error("boom");
+        });
+        {
+            let a = {}, b = {};
+            fr.register(a, "first");
+            fr.register(b, "second");
+            a = null;
+            b = null;
+        }
+        // Trigger GC cycles so both targets are collected in the same cycle.
+        for (let i = 0; i < 6000; i++) {
+            ({ k: i });
+        }
+
+        // #11, #12, #13, #14, #15, #18, #19: Temporal fixes
+        const dH = Temporal.Duration.from("PT0.0001H");
+        const dM = Temporal.Duration.from("PT0.01M");
+        const pdAdd = Temporal.PlainDate.from("2020-01-01").add({ hours: 48 });
+        const pdSub = Temporal.PlainDate.from("2020-01-03").subtract({ hours: 48 });
+        const pdUntilY = Temporal.PlainDate.from("2020-01-01").until("2021-01-01", { largestUnit: "year" });
+        const pdUntilM = Temporal.PlainDate.from("2020-01-31").until("2020-03-30", { largestUnit: "month" });
+        const r5 = [
+            throwsType(() => Temporal.Duration.from({ years: 1, hours: 1 }).round({ smallestUnit: "hour" }), RangeError),
+            throwsType(() => Temporal.Duration.from({ months: 2 }).total("day"), RangeError),
+            throwsType(() => Temporal.Duration.compare({ years: 1 }, { days: 1 }), RangeError),
+            Temporal.Duration.from({ days: 2 }).round("second").toString() === "P2D",
+            pdAdd.toString() === "2020-01-03" && pdSub.toString() === "2020-01-01",
+            pdUntilY.toString() === "P1Y" && pdUntilM.toString() === "P1M30D",
+            throwsType(() => Temporal.Instant.from("2020-01-01T00:00:00Z").until("2020-01-02T00:00:00Z", { largestUnit: "banana" }), RangeError),
+            throwsType(() => Temporal.PlainDate.from("2020-01-01").until("2021-01-01", { largestUnit: "banana" }), RangeError),
+            dH.milliseconds === 360 && dM.milliseconds === 600,
+            throwsType(() => Temporal.Duration.from("P1Y2Y"), RangeError),
+            throwsType(() => Temporal.Duration.from("P1D2Y"), RangeError),
+            throwsType(() => Temporal.Duration.from("P1DT"), RangeError),
+            throwsType(() => Temporal.PlainDate.from("2020-01-01T00:00Z"), RangeError),
+            throwsType(() => Temporal.PlainTime.from("12:00:00Z"), RangeError),
+        ].every(Boolean);
+
+        globalThis.__extReview = () => JSON.stringify([
+            r1,
+            r2,
+            r3,
+            r4 && longWaitRes === "ok",
+            r5,
+            frSeen.includes("first") && frSeen.includes("second"),
+        ]);
+        "#,
+        "globalThis.__extReview()",
+    ]);
+    assert_eq!(replies[1], "[true,true,true,true,true,true]");
+}

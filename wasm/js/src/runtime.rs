@@ -370,8 +370,6 @@ pub struct Runtime {
     pub active_scripts: Vec<u32>,
     /// Stack of active `new.target` values for non-arrow calls/constructions (GC-rooted).
     pub new_target_stack: Vec<JsValue>,
-    /// True strictly while dispatching a class `super(...)` constructor invocation.
-    pub in_super_call: bool,
     /// Registered ES module source code keyed by canonical specifier.
     pub module_sources: HashMap<String, String>,
     /// Linked/evaluated ES module records keyed by canonical specifier (GC-rooted).
@@ -620,7 +618,6 @@ impl Runtime {
             scripts: Vec::new(),
             active_scripts: Vec::new(),
             new_target_stack: Vec::new(),
-            in_super_call: false,
             module_sources: HashMap::new(),
             module_records: HashMap::new(),
             module_stack: Vec::new(),
@@ -3800,7 +3797,7 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                let pushed_nt = !is_arrow && !self.in_super_call;
+                let pushed_nt = !is_arrow;
                 if pushed_nt {
                     self.new_target_stack.push(JsValue::UNDEFINED);
                 }
@@ -4695,6 +4692,16 @@ impl Runtime {
             return Err(JsThrow);
         };
         let sym = self.to_property_key(key_val)?;
+        let shape = self.heap.get_object(obj_ref).shape;
+        if let Some(ex) = self.shapes.lookup(shape, sym) {
+            if !ex.attrs.configurable() {
+                self.throw_type_error("Cannot redefine non-configurable property");
+                return Err(JsThrow);
+            }
+        } else if !self.heap.get_object(obj_ref).extensible {
+            self.throw_type_error("Cannot define property on non-extensible object");
+            return Err(JsThrow);
+        }
         self.define_own_data_property(obj_ref, sym, fn_val, PropertyAttrs::METHOD_DEFAULT);
         Ok(())
     }
@@ -4763,6 +4770,7 @@ impl Runtime {
         table_slot: u32,
         env: Option<GcRef>,
         is_strict: bool,
+        is_arrow: bool,
         this_slot: u32,
         this_arg: JsValue,
         args_base: u32,
@@ -4783,10 +4791,16 @@ impl Runtime {
         } else {
             this_slot
         };
+        if !is_arrow {
+            self.new_target_stack.push(JsValue::UNDEFINED);
+        }
         self.call_depth += 1;
         let res =
             self.invoke_compiled_rooted(script_id, table_slot, eff_this_slot, args_base, argc, env);
         self.call_depth -= 1;
+        if !is_arrow {
+            self.new_target_stack.pop();
+        }
         self.shadow.pop_to(saved_sp);
         match res {
             Ok(v) => {
@@ -6482,7 +6496,27 @@ impl Runtime {
                         let res = self.call_value(cb, JsValue::UNDEFINED, &[held_val]);
                         self.shadow.pop_to(cell_sp);
                         if res.is_err() {
+                            let exc = self.pending_exception;
                             self.pending_exception = JsValue::UNDEFINED;
+                            let exc_sp = self.shadow.sp();
+                            let _ = self.shadow.push(exc);
+                            let msg = self.to_string_rust(exc).unwrap_or_else(|_| {
+                                "Uncaught FinalizationRegistry error".to_owned()
+                            });
+                            self.shadow.pop_to(exc_sp);
+                            self.pending_exception = JsValue::UNDEFINED;
+                            crate::host::host_log(&format!(
+                                "Uncaught in FinalizationRegistry: {msg}"
+                            ));
+                            let has_more = matches!(
+                                &self.heap.get_object(fr_ref).kind,
+                                ObjectKind::FinalizationRegistry(fr)
+                                    if fr.cells.iter().any(|c| c.target.is_none())
+                            );
+                            if has_more {
+                                self.microtasks
+                                    .push_back(Microtask::FinalizationCleanup(fr_ref));
+                            }
                             break;
                         }
                     }

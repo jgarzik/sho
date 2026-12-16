@@ -1301,6 +1301,193 @@ fn strip_ascii_punct(s: &str) -> String {
         .collect()
 }
 
+/// Maps a Latin character (ASCII, Latin-1 Supplement, Latin Extended-A) to
+/// `(base_lowercase, accent_weight, is_uppercase)` for multi-level UCA collation.
+fn latin_collation_weights(ch: char) -> (char, u16, bool) {
+    if ch.is_ascii_uppercase() {
+        return (ch.to_ascii_lowercase(), 0, true);
+    }
+    if ch.is_ascii_lowercase() {
+        return (ch, 0, false);
+    }
+    match ch {
+        'À' => ('a', 2, true),
+        'Á' => ('a', 1, true),
+        'Â' => ('a', 3, true),
+        'Ã' => ('a', 5, true),
+        'Ä' => ('a', 4, true),
+        'Å' => ('a', 6, true),
+        'à' => ('a', 2, false),
+        'á' => ('a', 1, false),
+        'â' => ('a', 3, false),
+        'ã' => ('a', 5, false),
+        'ä' => ('a', 4, false),
+        'å' => ('a', 6, false),
+        'Ç' => ('c', 1, true),
+        'ç' => ('c', 1, false),
+        'È' => ('e', 2, true),
+        'É' => ('e', 1, true),
+        'Ê' => ('e', 3, true),
+        'Ë' => ('e', 4, true),
+        'è' => ('e', 2, false),
+        'é' => ('e', 1, false),
+        'ê' => ('e', 3, false),
+        'ë' => ('e', 4, false),
+        'Ì' => ('i', 2, true),
+        'Í' => ('i', 1, true),
+        'Î' => ('i', 3, true),
+        'Ï' => ('i', 4, true),
+        'ì' => ('i', 2, false),
+        'í' => ('i', 1, false),
+        'î' => ('i', 3, false),
+        'ï' => ('i', 4, false),
+        'Ñ' => ('n', 5, true),
+        'ñ' => ('n', 5, false),
+        'Ò' => ('o', 2, true),
+        'Ó' => ('o', 1, true),
+        'Ô' => ('o', 3, true),
+        'Õ' => ('o', 5, true),
+        'Ö' => ('o', 4, true),
+        'Ø' => ('o', 7, true),
+        'ò' => ('o', 2, false),
+        'ó' => ('o', 1, false),
+        'ô' => ('o', 3, false),
+        'õ' => ('o', 5, false),
+        'ö' => ('o', 4, false),
+        'ø' => ('o', 7, false),
+        'Ù' => ('u', 2, true),
+        'Ú' => ('u', 1, true),
+        'Û' => ('u', 3, true),
+        'Ü' => ('u', 4, true),
+        'ù' => ('u', 2, false),
+        'ú' => ('u', 1, false),
+        'û' => ('u', 3, false),
+        'ü' => ('u', 4, false),
+        'Ý' => ('y', 1, true),
+        'ý' => ('y', 1, false),
+        'ÿ' => ('y', 4, false),
+        'Ÿ' => ('y', 4, true),
+        'Ā' => ('a', 8, true),
+        'ā' => ('a', 8, false),
+        'Ă' => ('a', 9, true),
+        'ă' => ('a', 9, false),
+        'Ą' => ('a', 10, true),
+        'ą' => ('a', 10, false),
+        'Ć' => ('c', 2, true),
+        'ć' => ('c', 2, false),
+        'Č' => ('c', 3, true),
+        'č' => ('c', 3, false),
+        'Ď' => ('d', 1, true),
+        'ď' => ('d', 1, false),
+        'Ē' => ('e', 8, true),
+        'ē' => ('e', 8, false),
+        'Ě' => ('e', 9, true),
+        'ě' => ('e', 9, false),
+        'Ę' => ('e', 10, true),
+        'ę' => ('e', 10, false),
+        'Ł' => ('l', 1, true),
+        'ł' => ('l', 1, false),
+        'Ń' => ('n', 1, true),
+        'ń' => ('n', 1, false),
+        'Ň' => ('n', 2, true),
+        'ň' => ('n', 2, false),
+        'Ō' => ('o', 8, true),
+        'ō' => ('o', 8, false),
+        'Ő' => ('o', 9, true),
+        'ő' => ('o', 9, false),
+        'Ŕ' => ('r', 1, true),
+        'ŕ' => ('r', 1, false),
+        'Ř' => ('r', 2, true),
+        'ř' => ('r', 2, false),
+        'Ś' => ('s', 1, true),
+        'ś' => ('s', 1, false),
+        'Ş' => ('s', 2, true),
+        'ş' => ('s', 2, false),
+        'Š' => ('s', 3, true),
+        'š' => ('s', 3, false),
+        'Ť' => ('t', 1, true),
+        'ť' => ('t', 1, false),
+        'Ū' => ('u', 8, true),
+        'ū' => ('u', 8, false),
+        'Ů' => ('u', 9, true),
+        'ů' => ('u', 9, false),
+        'Ű' => ('u', 10, true),
+        'ű' => ('u', 10, false),
+        'Ź' => ('z', 1, true),
+        'ź' => ('z', 1, false),
+        'Ż' => ('z', 2, true),
+        'ż' => ('z', 2, false),
+        'Ž' => ('z', 3, true),
+        'ž' => ('z', 3, false),
+        _ => (ch, 0, ch.is_uppercase()),
+    }
+}
+
+fn combining_diacritic_weight(ch: char) -> Option<u16> {
+    let cp = ch as u32;
+    if !(0x0300..=0x036F).contains(&cp) {
+        return None;
+    }
+    Some(match cp {
+        0x0301 => 1, // acute
+        0x0300 => 2, // grave
+        0x0302 => 3, // circumflex
+        0x0308 => 4, // diaeresis
+        0x0303 => 5, // tilde
+        0x030A => 6, // ring above
+        0x0327 => 1, // cedilla
+        _ => (cp - 0x0300 + 20) as u16,
+    })
+}
+
+enum CollationElem {
+    Char {
+        base: char,
+        accent: u16,
+        is_upper: bool,
+        raw: char,
+    },
+    Number(String),
+}
+
+fn tokenize_collation(s: &str, numeric: bool) -> Vec<CollationElem> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut elems = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if numeric && chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits: String = chars[start..i].iter().collect();
+            let trimmed = digits.trim_start_matches('0');
+            elems.push(CollationElem::Number(trimmed.to_owned()));
+            continue;
+        }
+        let c = chars[i];
+        i += 1;
+        let (base, mut accent, is_upper) = latin_collation_weights(c);
+        while i < chars.len()
+            && let Some(dw) = combining_diacritic_weight(chars[i])
+        {
+            if accent == 0 {
+                accent = dw;
+            } else {
+                accent = accent.saturating_mul(31).saturating_add(dw);
+            }
+            i += 1;
+        }
+        elems.push(CollationElem::Char {
+            base,
+            accent,
+            is_upper,
+            raw: c,
+        });
+    }
+    elems
+}
+
 fn collate_strings(cfg: &IntlCollatorData, a: &str, b: &str) -> i32 {
     let a_owned;
     let b_owned;
@@ -1311,90 +1498,77 @@ fn collate_strings(cfg: &IntlCollatorData, a: &str, b: &str) -> i32 {
     } else {
         (a, b)
     };
-    let case_insensitive = cfg.sensitivity == "base" || cfg.sensitivity == "accent";
-    let cmp_char = |ca: char, cb: char| -> std::cmp::Ordering {
-        let la = ca.to_ascii_lowercase();
-        let lb = cb.to_ascii_lowercase();
-        let base_ord = la.cmp(&lb);
-        if base_ord != std::cmp::Ordering::Equal || case_insensitive {
-            return base_ord;
-        }
-        if ca == cb {
-            return std::cmp::Ordering::Equal;
-        }
-        let a_upper = ca.is_ascii_uppercase();
-        let b_upper = cb.is_ascii_uppercase();
-        if a_upper != b_upper {
-            if cfg.case_first == "upper" {
-                return if a_upper {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Greater
-                };
-            }
-            // Default / "lower": lowercase before uppercase (UCA en-US default)
-            return if a_upper {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Less
-            };
-        }
-        ca.cmp(&cb)
-    };
+    let ea = tokenize_collation(sa, cfg.numeric);
+    let eb = tokenize_collation(sb, cfg.numeric);
 
-    if cfg.numeric {
-        let ca: Vec<char> = sa.chars().collect();
-        let cb: Vec<char> = sb.chars().collect();
-        let (mut ia, mut ib) = (0usize, 0usize);
-        while ia < ca.len() && ib < cb.len() {
-            if ca[ia].is_ascii_digit() && cb[ib].is_ascii_digit() {
-                let sa_start = ia;
-                while ia < ca.len() && ca[ia].is_ascii_digit() {
-                    ia += 1;
-                }
-                let sb_start = ib;
-                while ib < cb.len() && cb[ib].is_ascii_digit() {
-                    ib += 1;
-                }
-                let da: String = ca[sa_start..ia].iter().collect();
-                let db: String = cb[sb_start..ib].iter().collect();
-                let ta = da.trim_start_matches('0');
-                let tb = db.trim_start_matches('0');
-                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if ord != std::cmp::Ordering::Equal {
-                    return if ord.is_lt() { -1 } else { 1 };
-                }
-            } else {
-                let ord = cmp_char(ca[ia], cb[ib]);
-                if ord != std::cmp::Ordering::Equal {
-                    return if ord.is_lt() { -1 } else { 1 };
-                }
-                ia += 1;
-                ib += 1;
+    // Pass 1 (Primary): base letters and numeric runs across the whole string.
+    let min_len = ea.len().min(eb.len());
+    for i in 0..min_len {
+        let ord = match (&ea[i], &eb[i]) {
+            (CollationElem::Number(na), CollationElem::Number(nb)) => {
+                na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
             }
-        }
-        return match ca.len().cmp(&cb.len()) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
+            (CollationElem::Number(_), CollationElem::Char { base, .. }) => '0'.cmp(base),
+            (CollationElem::Char { base, .. }, CollationElem::Number(_)) => base.cmp(&'0'),
+            (CollationElem::Char { base: ba, .. }, CollationElem::Char { base: bb, .. }) => {
+                ba.cmp(bb)
+            }
         };
-    }
-
-    let mut it_a = sa.chars();
-    let mut it_b = sb.chars();
-    loop {
-        match (it_a.next(), it_b.next()) {
-            (Some(ca), Some(cb)) => {
-                let ord = cmp_char(ca, cb);
-                if ord != std::cmp::Ordering::Equal {
-                    return if ord.is_lt() { -1 } else { 1 };
-                }
-            }
-            (None, Some(_)) => return -1,
-            (Some(_), None) => return 1,
-            (None, None) => return 0,
+        if ord != std::cmp::Ordering::Equal {
+            return if ord.is_lt() { -1 } else { 1 };
         }
     }
+    if ea.len() != eb.len() {
+        return if ea.len() < eb.len() { -1 } else { 1 };
+    }
+    if cfg.sensitivity == "base" {
+        return 0;
+    }
+
+    // Pass 2 (Secondary): diacritics / accents across the whole string.
+    if cfg.sensitivity == "accent" || cfg.sensitivity == "variant" {
+        for i in 0..min_len {
+            if let (CollationElem::Char { accent: aa, .. }, CollationElem::Char { accent: ab, .. }) =
+                (&ea[i], &eb[i])
+                && aa != ab
+            {
+                return if aa < ab { -1 } else { 1 };
+            }
+        }
+        if cfg.sensitivity == "accent" {
+            return 0;
+        }
+    }
+
+    // Pass 3 (Tertiary): case differences across the whole string.
+    if cfg.sensitivity == "case" || cfg.sensitivity == "variant" {
+        for i in 0..min_len {
+            if let (
+                CollationElem::Char { is_upper: ua, .. },
+                CollationElem::Char { is_upper: ub, .. },
+            ) = (&ea[i], &eb[i])
+                && ua != ub
+            {
+                if cfg.case_first == "upper" {
+                    return if *ua { -1 } else { 1 };
+                }
+                // Default / "lower": lowercase before uppercase (UCA en-US default)
+                return if *ua { 1 } else { -1 };
+            }
+        }
+    }
+
+    if cfg.sensitivity == "variant" {
+        for i in 0..min_len {
+            if let (CollationElem::Char { raw: ra, .. }, CollationElem::Char { raw: rb, .. }) =
+                (&ea[i], &eb[i])
+                && ra != rb
+            {
+                return if ra < rb { -1 } else { 1 };
+            }
+        }
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1622,15 +1796,210 @@ fn currency_symbol<'a>(code: &'a str, display: &str) -> &'a str {
     }
 }
 
-fn format_number_parts(cfg: &IntlNumberFormatData, raw_val: f64) -> Vec<(&'static str, String)> {
+#[derive(Clone, Debug)]
+enum IntlNumeric {
+    Float(f64),
+    BigInt { neg: bool, abs_digits: String },
+}
+
+impl IntlNumeric {
+    fn is_nan(&self) -> bool {
+        matches!(self, Self::Float(v) if v.is_nan())
+    }
+
+    fn is_neg(&self) -> bool {
+        match self {
+            Self::Float(v) => v.is_sign_negative(),
+            Self::BigInt { neg, .. } => *neg,
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        match self {
+            Self::Float(v) => *v == 0.0,
+            Self::BigInt { abs_digits, .. } => abs_digits == "0",
+        }
+    }
+
+    fn is_singular_one(&self) -> bool {
+        match self {
+            Self::Float(v) => (v.abs() - 1.0).abs() < 1e-12,
+            Self::BigInt { abs_digits, .. } => abs_digits == "1",
+        }
+    }
+}
+
+/// Converts a non-negative finite decimal string (e.g. `"2.5"`, `"0.0625"`, `"12345"`)
+/// into normalized scientific digits `(sig, exp10)` where value = `sig[0].sig[1..] * 10^exp10`,
+/// or `None` if zero.
+fn decimal_str_to_sci(s: &str) -> Option<(Vec<u8>, i32)> {
+    let (int_p, frac_p) = s.split_once('.').unwrap_or((s, ""));
+    let mut digits = Vec::with_capacity(int_p.len() + frac_p.len());
+    let mut exp10: i32 = 0;
+    let mut started = false;
+    for (i, b) in int_p.bytes().enumerate() {
+        if !b.is_ascii_digit() {
+            continue;
+        }
+        let d = b - b'0';
+        if !started {
+            if d == 0 {
+                continue;
+            }
+            started = true;
+            exp10 = (int_p.len() - i - 1) as i32;
+        }
+        digits.push(d);
+    }
+    for (i, b) in frac_p.bytes().enumerate() {
+        if !b.is_ascii_digit() {
+            continue;
+        }
+        let d = b - b'0';
+        if !started {
+            if d == 0 {
+                continue;
+            }
+            started = true;
+            exp10 = -((i + 1) as i32);
+        }
+        digits.push(d);
+    }
+    if !started {
+        return None;
+    }
+    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        digits.pop();
+    }
+    Some((digits, exp10))
+}
+
+/// Rounds `digits` to `keep` significant digits using ECMA-402 `halfExpand` (ties round away
+/// from zero). Returns `true` if rounding carried out the top (e.g. `999 -> 1000`).
+fn round_digits_half_expand(digits: &mut Vec<u8>, keep: usize) -> bool {
+    if keep >= digits.len() {
+        return false;
+    }
+    let round_up = digits[keep] >= 5;
+    digits.truncate(keep);
+    if !round_up {
+        return false;
+    }
+    for d in digits.iter_mut().rev() {
+        if *d < 9 {
+            *d += 1;
+            return false;
+        }
+        *d = 0;
+    }
+    digits.insert(0, 1);
+    true
+}
+
+/// Splits normalized non-zero `(sig, exp10)` into `(int_str, frac_str)`.
+fn sci_to_int_frac(sig: &[u8], exp10: i32) -> (String, String) {
+    if exp10 >= 0 {
+        let int_len = (exp10 + 1) as usize;
+        let mut int_str = String::with_capacity(int_len);
+        for i in 0..int_len {
+            let d = sig.get(i).copied().unwrap_or(0);
+            int_str.push((b'0' + d) as char);
+        }
+        let mut frac_str = String::new();
+        if sig.len() > int_len {
+            for &d in &sig[int_len..] {
+                frac_str.push((b'0' + d) as char);
+            }
+        }
+        (int_str, frac_str)
+    } else {
+        let leading_zeros = (-exp10 - 1) as usize;
+        let mut frac_str = String::with_capacity(leading_zeros + sig.len());
+        for _ in 0..leading_zeros {
+            frac_str.push('0');
+        }
+        for &d in sig {
+            frac_str.push((b'0' + d) as char);
+        }
+        ("0".to_owned(), frac_str)
+    }
+}
+
+fn format_sci_digits(
+    cfg: &IntlNumberFormatData,
+    sci: Option<(Vec<u8>, i32)>,
+) -> (String, String, bool) {
+    if let (Some(min_sig), Some(max_sig)) = (cfg.min_sig_digits, cfg.max_sig_digits) {
+        let Some((mut sig, mut exp10)) = sci else {
+            let mut frac = String::new();
+            for _ in 1..min_sig {
+                frac.push('0');
+            }
+            return ("0".to_owned(), frac, false);
+        };
+        let carried = round_digits_half_expand(&mut sig, max_sig);
+        if carried {
+            sig.truncate(max_sig);
+            exp10 += 1;
+        }
+        while sig.len() > min_sig && *sig.last().unwrap() == 0 {
+            sig.pop();
+        }
+        while sig.len() < min_sig {
+            sig.push(0);
+        }
+        let (int_str, frac_str) = sci_to_int_frac(&sig, exp10);
+        return (int_str, frac_str, carried);
+    }
+
+    let min_f = cfg.min_frac_digits.unwrap_or(0);
+    let max_f = cfg.max_frac_digits.unwrap_or(3).min(20);
+    let (mut int_str, mut frac_str, carried) = match sci {
+        None => ("0".to_owned(), String::new(), false),
+        Some((mut sig, mut exp10)) => {
+            let keep_i = exp10 + 1 + (max_f as i32);
+            if keep_i < 0 {
+                ("0".to_owned(), String::new(), false)
+            } else if keep_i == 0 {
+                if sig[0] >= 5 {
+                    let (i_s, f_s) = sci_to_int_frac(&[1], -(max_f as i32));
+                    (i_s, f_s, false)
+                } else {
+                    ("0".to_owned(), String::new(), false)
+                }
+            } else {
+                let carried = round_digits_half_expand(&mut sig, keep_i as usize);
+                if carried {
+                    exp10 += 1;
+                }
+                let (i_s, f_s) = sci_to_int_frac(&sig, exp10);
+                (i_s, f_s, carried)
+            }
+        }
+    };
+    while int_str.len() < cfg.min_int_digits {
+        int_str.insert(0, '0');
+    }
+    while frac_str.len() > min_f && frac_str.ends_with('0') {
+        frac_str.pop();
+    }
+    while frac_str.len() < min_f {
+        frac_str.push('0');
+    }
+    (int_str, frac_str, carried)
+}
+
+fn format_number_parts(
+    cfg: &IntlNumberFormatData,
+    num: &IntlNumeric,
+) -> Vec<(&'static str, String)> {
     let mut parts: Vec<(&'static str, String)> = Vec::new();
-    if raw_val.is_nan() {
+    if num.is_nan() {
         parts.push(("nan", "NaN".to_owned()));
         return parts;
     }
-    let is_neg = raw_val.is_sign_negative();
-    let is_zero = raw_val == 0.0;
-    let abs_val = raw_val.abs();
+    let is_neg = num.is_neg();
+    let is_zero = num.is_zero();
 
     // Sign prefix
     let show_minus = match cfg.sign_display.as_str() {
@@ -1663,41 +2032,59 @@ fn format_number_parts(cfg: &IntlNumberFormatData, raw_val: f64) -> Vec<(&'stati
         }
     }
 
-    let mut scaled = if cfg.style == "percent" {
-        abs_val * 100.0
-    } else {
-        abs_val
+    let is_inf = match num {
+        IntlNumeric::Float(v) => {
+            let a = v.abs();
+            a.is_infinite() || (cfg.style == "percent" && (a * 100.0).is_infinite())
+        }
+        IntlNumeric::BigInt { .. } => false,
     };
-    if scaled.is_infinite() {
+    if is_inf {
         parts.push(("infinity", "\u{221E}".to_owned()));
     } else {
+        let mut sci = match num {
+            IntlNumeric::Float(v) => {
+                let abs_str = format!("{}", v.abs());
+                decimal_str_to_sci(&abs_str)
+            }
+            IntlNumeric::BigInt { abs_digits, .. } => decimal_str_to_sci(abs_digits),
+        };
+        if cfg.style == "percent"
+            && let Some((_, exp10)) = &mut sci
+        {
+            *exp10 += 2;
+        }
+
         let mut compact_suffix: Option<&'static str> = None;
         let mut exp_val: Option<i32> = None;
 
-        if cfg.notation == "compact" && scaled >= 1_000.0 {
-            if scaled >= 1e12 {
-                scaled /= 1e12;
+        if cfg.notation == "compact"
+            && let Some((_, exp10)) = &mut sci
+            && *exp10 >= 3
+        {
+            if *exp10 >= 12 {
+                *exp10 -= 12;
                 compact_suffix = Some(if cfg.compact_display == "long" {
                     " trillion"
                 } else {
                     "T"
                 });
-            } else if scaled >= 1e9 {
-                scaled /= 1e9;
+            } else if *exp10 >= 9 {
+                *exp10 -= 9;
                 compact_suffix = Some(if cfg.compact_display == "long" {
                     " billion"
                 } else {
                     "B"
                 });
-            } else if scaled >= 1e6 {
-                scaled /= 1e6;
+            } else if *exp10 >= 6 {
+                *exp10 -= 6;
                 compact_suffix = Some(if cfg.compact_display == "long" {
                     " million"
                 } else {
                     "M"
                 });
             } else {
-                scaled /= 1e3;
+                *exp10 -= 3;
                 compact_suffix = Some(if cfg.compact_display == "long" {
                     " thousand"
                 } else {
@@ -1705,19 +2092,39 @@ fn format_number_parts(cfg: &IntlNumberFormatData, raw_val: f64) -> Vec<(&'stati
                 });
             }
         } else if cfg.notation == "scientific" || cfg.notation == "engineering" {
-            if scaled == 0.0 {
-                exp_val = Some(0);
-            } else {
-                let mut e = scaled.log10().floor() as i32;
-                if cfg.notation == "engineering" {
-                    e = e.div_euclid(3) * 3;
-                }
-                scaled /= 10f64.powi(e);
+            if let Some((_, exp10)) = &mut sci {
+                let e = if cfg.notation == "engineering" {
+                    exp10.div_euclid(3) * 3
+                } else {
+                    *exp10
+                };
+                *exp10 -= e;
                 exp_val = Some(e);
+            } else {
+                exp_val = Some(0);
             }
         }
 
-        let (int_str, frac_str) = format_decimal_digits(cfg, scaled);
+        let (mut int_str, mut frac_str, carried) = format_sci_digits(cfg, sci);
+        // If scientific notation carried `9.99 -> 10.0`, re-normalize exponent.
+        if carried
+            && cfg.notation == "scientific"
+            && let Some(e) = &mut exp_val
+            && int_str.len() > 1
+        {
+            *e += 1;
+            let tail = int_str.split_off(1);
+            if !frac_str.is_empty() || cfg.min_frac_digits.unwrap_or(0) > 0 {
+                let mut combined = tail;
+                combined.push_str(&frac_str);
+                let min_f = cfg.min_frac_digits.unwrap_or(0);
+                while combined.len() > min_f && combined.ends_with('0') {
+                    combined.pop();
+                }
+                frac_str = combined;
+            }
+        }
+
         // Apply grouping (every 3 digits for en-US)
         let do_group = match cfg.use_grouping.as_str() {
             "false" => false,
@@ -1776,7 +2183,7 @@ fn format_number_parts(cfg: &IntlNumberFormatData, raw_val: f64) -> Vec<(&'stati
     } else if cfg.style == "unit"
         && let Some(u) = &cfg.unit
     {
-        let label = format_unit_label(u, &cfg.unit_display, (abs_val - 1.0).abs() < 1e-12);
+        let label = format_unit_label(u, &cfg.unit_display, num.is_singular_one());
         if cfg.unit_display != "narrow" {
             parts.push(("literal", " ".to_owned()));
         }
@@ -1811,50 +2218,6 @@ fn format_unit_label(unit: &str, display: &str, singular: bool) -> String {
         ("byte", "long") => if singular { "byte" } else { "bytes" }.to_owned(),
         _ => unit.to_owned(),
     }
-}
-
-fn format_decimal_digits(cfg: &IntlNumberFormatData, val: f64) -> (String, String) {
-    if let (Some(min_sig), Some(max_sig)) = (cfg.min_sig_digits, cfg.max_sig_digits) {
-        if val == 0.0 {
-            let mut frac = String::new();
-            for _ in 1..min_sig {
-                frac.push('0');
-            }
-            return ("0".to_owned(), frac);
-        }
-        let exp = val.log10().floor() as i32;
-        let shift = (max_sig as i32 - 1) - exp;
-        let prec = shift.max(0) as usize;
-        let rounded = if shift >= 0 {
-            let factor = 10f64.powi(shift.min(20));
-            (val * factor).round() / factor
-        } else {
-            let factor = 10f64.powi((-shift).min(20));
-            (val / factor).round() * factor
-        };
-        let raw = format!("{rounded:.prec$}");
-        let (int_p, frac_p) = raw.split_once('.').unwrap_or((&raw, ""));
-        let sig_in_int = int_p.trim_start_matches('0').len();
-        let mut frac = frac_p.trim_end_matches('0').to_owned();
-        while sig_in_int + frac.len() < min_sig {
-            frac.push('0');
-        }
-        return (int_p.to_owned(), frac);
-    }
-
-    let min_f = cfg.min_frac_digits.unwrap_or(0);
-    let max_f = cfg.max_frac_digits.unwrap_or(3).min(20);
-    let raw = format!("{val:.max_f$}");
-    let (int_p, frac_p) = raw.split_once('.').unwrap_or((&raw, ""));
-    let mut int_str = int_p.to_owned();
-    while int_str.len() < cfg.min_int_digits {
-        int_str.insert(0, '0');
-    }
-    let mut frac = frac_p.to_owned();
-    while frac.len() > min_f && frac.ends_with('0') {
-        frac.pop();
-    }
-    (int_str, frac)
 }
 
 fn parts_to_string(parts: &[(&'static str, String)]) -> String {
@@ -2957,14 +3320,14 @@ pub fn call_intl_native(
             let nf_ref = require_number_format_ref(rt, this_arg)?;
             let num = to_intl_numeric(rt, arg(0))?;
             let cfg = clone_number_format(rt, nf_ref);
-            let parts = format_number_parts(&cfg, num);
+            let parts = format_number_parts(&cfg, &num);
             Ok(rt.alloc_string(parts_to_string(&parts)))
         }
         IntlFn::NumberFormatFormatToParts => {
             let nf_ref = require_number_format_ref(rt, this_arg)?;
             let num = to_intl_numeric(rt, arg(0))?;
             let cfg = clone_number_format(rt, nf_ref);
-            let parts = format_number_parts(&cfg, num);
+            let parts = format_number_parts(&cfg, &num);
             parts_to_js_array(rt, &parts)
         }
         IntlFn::NumberFormatFormatRange => {
@@ -2982,8 +3345,8 @@ pub fn call_intl_native(
                 return Err(JsThrow);
             }
             let cfg = clone_number_format(rt, nf_ref);
-            let sa = parts_to_string(&format_number_parts(&cfg, a));
-            let sb = parts_to_string(&format_number_parts(&cfg, b));
+            let sa = parts_to_string(&format_number_parts(&cfg, &a));
+            let sb = parts_to_string(&format_number_parts(&cfg, &b));
             if sa == sb {
                 Ok(rt.alloc_string(format!("~{sa}")))
             } else {
@@ -3609,7 +3972,7 @@ pub fn call_intl_native(
                 return Err(JsThrow);
             };
             let cfg = build_number_format(rt, arg(0), arg(1))?;
-            let parts = format_number_parts(&cfg, num);
+            let parts = format_number_parts(&cfg, &IntlNumeric::Float(num));
             Ok(rt.alloc_string(parts_to_string(&parts)))
         }
         IntlFn::BigIntToLocaleString => {
@@ -3627,7 +3990,7 @@ pub fn call_intl_native(
                 return Err(JsThrow);
             };
             let cfg = build_number_format(rt, arg(0), arg(1))?;
-            let parts = format_number_parts(&cfg, num);
+            let parts = format_number_parts(&cfg, &num);
             Ok(rt.alloc_string(parts_to_string(&parts)))
         }
         IntlFn::DateToLocaleString
@@ -3708,12 +4071,20 @@ fn alloc_bound_intl_fn(rt: &mut Runtime, target: GcRef, bound_this: JsValue, ari
     f
 }
 
-fn to_intl_numeric(rt: &mut Runtime, v: JsValue) -> JsResult<f64> {
+fn to_intl_numeric(rt: &mut Runtime, v: JsValue) -> JsResult<IntlNumeric> {
     if v.is_bigint() {
         let s = rt.to_string_rust(v)?;
-        return Ok(s.parse::<f64>().unwrap_or(f64::NAN));
+        let (neg, abs) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest.to_owned())
+        } else {
+            (false, s)
+        };
+        return Ok(IntlNumeric::BigInt {
+            neg,
+            abs_digits: abs,
+        });
     }
-    rt.to_number(v)
+    Ok(IntlNumeric::Float(rt.to_number(v)?))
 }
 
 fn collect_string_iterable(rt: &mut Runtime, iterable: JsValue) -> JsResult<Vec<String>> {

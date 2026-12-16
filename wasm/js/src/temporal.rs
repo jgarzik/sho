@@ -1287,6 +1287,10 @@ impl DurationData {
         }
     }
 
+    fn has_calendar_units(self) -> bool {
+        self.years != 0 || self.months != 0 || self.weeks != 0
+    }
+
     fn total_time_ns(self) -> i128 {
         i128::from(self.days) * NS_PER_DAY
             + i128::from(self.hours) * NS_PER_HOUR
@@ -1296,9 +1300,61 @@ impl DurationData {
             + i128::from(self.microseconds) * NS_PER_US
             + i128::from(self.nanoseconds)
     }
+
+    fn time_only_ns(self) -> i128 {
+        i128::from(self.hours) * NS_PER_HOUR
+            + i128::from(self.minutes) * NS_PER_MIN
+            + i128::from(self.seconds) * NS_PER_SEC
+            + i128::from(self.milliseconds) * NS_PER_MS
+            + i128::from(self.microseconds) * NS_PER_US
+            + i128::from(self.nanoseconds)
+    }
+
+    fn largest_time_unit(self) -> &'static str {
+        if self.days != 0 {
+            "day"
+        } else if self.hours != 0 {
+            "hour"
+        } else if self.minutes != 0 {
+            "minute"
+        } else if self.seconds != 0 {
+            "second"
+        } else if self.milliseconds != 0 {
+            "millisecond"
+        } else if self.microseconds != 0 {
+            "microsecond"
+        } else {
+            "nanosecond"
+        }
+    }
 }
 
-fn duration_from_ns(ns: i128, largest_unit: &str) -> DurationData {
+fn time_unit_rank(unit: &str) -> Option<u8> {
+    match unit {
+        "day" | "days" => Some(6),
+        "hour" | "hours" => Some(5),
+        "minute" | "minutes" => Some(4),
+        "second" | "seconds" => Some(3),
+        "millisecond" | "milliseconds" => Some(2),
+        "microsecond" | "microseconds" => Some(1),
+        "nanosecond" | "nanoseconds" => Some(0),
+        _ => None,
+    }
+}
+
+fn time_unit_name_from_rank(rank: u8) -> &'static str {
+    match rank {
+        6 => "day",
+        5 => "hour",
+        4 => "minute",
+        3 => "second",
+        2 => "millisecond",
+        1 => "microsecond",
+        _ => "nanosecond",
+    }
+}
+
+fn duration_from_ns(ns: i128, largest_unit: &str) -> Result<DurationData, String> {
     let neg = ns < 0;
     let mut rem = ns.unsigned_abs();
     let mut out = DurationData::default();
@@ -1343,6 +1399,14 @@ fn duration_from_ns(ns: i128, largest_unit: &str) -> DurationData {
             out.microseconds = sign(rem / (NS_PER_US as u128));
             out.nanoseconds = sign(rem % (NS_PER_US as u128));
         }
+        "second" | "seconds" => {
+            out.seconds = sign(rem / (NS_PER_SEC as u128));
+            rem %= NS_PER_SEC as u128;
+            out.milliseconds = sign(rem / (NS_PER_MS as u128));
+            rem %= NS_PER_MS as u128;
+            out.microseconds = sign(rem / (NS_PER_US as u128));
+            out.nanoseconds = sign(rem % (NS_PER_US as u128));
+        }
         "millisecond" | "milliseconds" => {
             out.milliseconds = sign(rem / (NS_PER_MS as u128));
             rem %= NS_PER_MS as u128;
@@ -1357,16 +1421,72 @@ fn duration_from_ns(ns: i128, largest_unit: &str) -> DurationData {
             out.nanoseconds = sign(rem);
         }
         _ => {
-            // Default: seconds
-            out.seconds = sign(rem / (NS_PER_SEC as u128));
-            rem %= NS_PER_SEC as u128;
-            out.milliseconds = sign(rem / (NS_PER_MS as u128));
-            rem %= NS_PER_MS as u128;
-            out.microseconds = sign(rem / (NS_PER_US as u128));
-            out.nanoseconds = sign(rem % (NS_PER_US as u128));
+            return Err(format!("Unsupported Temporal largestUnit: {largest_unit}"));
         }
     }
-    out
+    Ok(out)
+}
+
+fn diff_plain_dates(
+    a: PlainDateData,
+    b: PlainDateData,
+    largest: &str,
+) -> Result<DurationData, String> {
+    let diff_days = epoch_days_from_date(b) - epoch_days_from_date(a);
+    match largest {
+        "auto" | "day" | "days" => Ok(DurationData {
+            days: diff_days,
+            ..DurationData::default()
+        }),
+        "week" | "weeks" => Ok(DurationData {
+            weeks: diff_days / 7,
+            days: diff_days % 7,
+            ..DurationData::default()
+        }),
+        "month" | "months" | "year" | "years" => {
+            if a == b {
+                return Ok(DurationData::default());
+            }
+            let forward = b > a;
+            let mut months = (i64::from(b.year) - i64::from(a.year)) * 12
+                + (i64::from(b.month) - i64::from(a.month));
+            let advance = |m_delta: i64| -> Result<PlainDateData, String> {
+                let total = i64::from(a.year) * 12 + i64::from(a.month - 1) + m_delta;
+                validate_date(
+                    total.div_euclid(12),
+                    total.rem_euclid(12) + 1,
+                    i64::from(a.day),
+                    true,
+                )
+            };
+            let mut mid = advance(months)?;
+            if forward && mid > b {
+                months -= 1;
+                mid = advance(months)?;
+            } else if !forward && mid < b {
+                months += 1;
+                mid = advance(months)?;
+            }
+            let rem_days = epoch_days_from_date(b) - epoch_days_from_date(mid);
+            if largest == "year" || largest == "years" {
+                Ok(DurationData {
+                    years: months / 12,
+                    months: months % 12,
+                    days: rem_days,
+                    ..DurationData::default()
+                })
+            } else {
+                Ok(DurationData {
+                    months,
+                    days: rem_days,
+                    ..DurationData::default()
+                })
+            }
+        }
+        _ => Err(format!(
+            "Unsupported Temporal PlainDate largestUnit: {largest}"
+        )),
+    }
 }
 
 fn add_date_duration(
@@ -1390,8 +1510,11 @@ fn add_date_duration(
         .weeks
         .checked_mul(7)
         .ok_or_else(|| "Temporal date arithmetic overflow".to_owned())?;
+    let balanced_time_days = i64::try_from(dur.time_only_ns() / NS_PER_DAY)
+        .map_err(|_| "Temporal date arithmetic overflow".to_owned())?;
     let extra_days = week_days
         .checked_add(dur.days)
+        .and_then(|v| v.checked_add(balanced_time_days))
         .ok_or_else(|| "Temporal date arithmetic overflow".to_owned())?;
     let final_days = epoch_days_from_date(intermediate)
         .checked_add(extra_days)
@@ -1710,6 +1833,9 @@ fn parse_iso_duration(s: &str) -> Result<DurationData, String> {
     let mut d = DurationData::default();
     let mut in_time = false;
     let mut any_unit = false;
+    let mut any_time_unit = false;
+    let mut last_rank: u8 = 0;
+    let mut seen_frac = false;
     while pos < bytes.len() {
         if matches!(bytes[pos], b'T' | b't') {
             if in_time {
@@ -1718,6 +1844,11 @@ fn parse_iso_duration(s: &str) -> Result<DurationData, String> {
             in_time = true;
             pos += 1;
             continue;
+        }
+        if seen_frac {
+            return Err(format!(
+                "Fractional component must be the final unit in ISO duration: {s}"
+            ));
         }
         let start = pos;
         while pos < bytes.len() && bytes[pos].is_ascii_digit() {
@@ -1733,6 +1864,7 @@ fn parse_iso_duration(s: &str) -> Result<DurationData, String> {
         let mut has_frac = false;
         if pos < bytes.len() && matches!(bytes[pos], b'.' | b',') {
             has_frac = true;
+            seen_frac = true;
             pos += 1;
             let fstart = pos;
             while pos < bytes.len() && bytes[pos].is_ascii_digit() {
@@ -1758,28 +1890,67 @@ fn parse_iso_duration(s: &str) -> Result<DurationData, String> {
             if has_frac {
                 return Err("Fractional date units are not allowed in ISO duration".to_owned());
             }
+            let rank = match unit {
+                b'Y' => 1,
+                b'M' => 2,
+                b'W' => 3,
+                b'D' => 4,
+                _ => return Err(format!("Invalid date unit `{}` in duration", unit as char)),
+            };
+            if rank <= last_rank {
+                return Err(format!(
+                    "Duplicate or out-of-order unit in ISO duration: {s}"
+                ));
+            }
+            last_rank = rank;
             match unit {
                 b'Y' => d.years = sign * whole,
                 b'M' => d.months = sign * whole,
                 b'W' => d.weeks = sign * whole,
                 b'D' => d.days = sign * whole,
-                _ => return Err(format!("Invalid date unit `{}` in duration", unit as char)),
+                _ => unreachable!(),
             }
         } else {
+            any_time_unit = true;
+            let rank = match unit {
+                b'H' => 5,
+                b'M' => 6,
+                b'S' => 7,
+                _ => return Err(format!("Invalid time unit `{}` in duration", unit as char)),
+            };
+            if rank <= last_rank {
+                return Err(format!(
+                    "Duplicate or out-of-order unit in ISO duration: {s}"
+                ));
+            }
+            last_rank = rank;
             match unit {
                 b'H' => {
                     d.hours = sign * whole;
                     if has_frac {
-                        let extra = (i128::from(frac_ns) * 3600) / 1_000_000_000;
-                        d.minutes = sign * (extra / 60) as i64;
-                        d.seconds = sign * (extra % 60) as i64;
+                        // `frac_ns` is in units of 10^-9 hours; * 3600 yields exact nanoseconds.
+                        let mut rem = i128::from(frac_ns) * 3_600;
+                        d.minutes = sign * (rem / NS_PER_MIN) as i64;
+                        rem %= NS_PER_MIN;
+                        d.seconds = sign * (rem / NS_PER_SEC) as i64;
+                        rem %= NS_PER_SEC;
+                        d.milliseconds = sign * (rem / NS_PER_MS) as i64;
+                        rem %= NS_PER_MS;
+                        d.microseconds = sign * (rem / NS_PER_US) as i64;
+                        d.nanoseconds = sign * (rem % NS_PER_US) as i64;
                     }
                 }
                 b'M' => {
                     d.minutes = sign * whole;
                     if has_frac {
-                        let extra = (i128::from(frac_ns) * 60) / 1_000_000_000;
-                        d.seconds = sign * extra as i64;
+                        // `frac_ns` is in units of 10^-9 minutes; * 60 yields exact nanoseconds.
+                        let mut rem = i128::from(frac_ns) * 60;
+                        d.seconds = sign * (rem / NS_PER_SEC) as i64;
+                        rem %= NS_PER_SEC;
+                        d.milliseconds = sign * (rem / NS_PER_MS) as i64;
+                        rem %= NS_PER_MS;
+                        d.microseconds = sign * (rem / NS_PER_US) as i64;
+                        d.nanoseconds = sign * (rem % NS_PER_US) as i64;
                     }
                 }
                 b'S' => {
@@ -1790,12 +1961,12 @@ fn parse_iso_duration(s: &str) -> Result<DurationData, String> {
                         d.nanoseconds = sign * (frac_ns % 1_000);
                     }
                 }
-                _ => return Err(format!("Invalid time unit `{}` in duration", unit as char)),
+                _ => unreachable!(),
             }
         }
     }
-    if !any_unit {
-        return Err(format!("Empty ISO duration: {s}"));
+    if !any_unit || (in_time && !any_time_unit) {
+        return Err(format!("Invalid ISO duration: {s}"));
     }
     d.validate()
 }
@@ -2014,6 +2185,10 @@ fn to_plain_date(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<PlainD
                 return Err(JsThrow);
             }
         };
+        if parsed.has_z {
+            rt.throw_range_error("Temporal.PlainDate cannot be parsed from a UTC `Z` string");
+            return Err(JsThrow);
+        }
         if let Some(cal) = &parsed.calendar_annotation
             && let Err(msg) = check_calendar(cal)
         {
@@ -2101,6 +2276,10 @@ fn to_plain_time(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<PlainT
                 return Err(JsThrow);
             }
         };
+        if parsed.has_z {
+            rt.throw_range_error("Temporal.PlainTime cannot be parsed from a UTC `Z` string");
+            return Err(JsThrow);
+        }
         if let Some(cal) = &parsed.calendar_annotation
             && parsed.calendar_critical
             && let Err(msg) = check_calendar(cal)
@@ -2554,14 +2733,29 @@ pub fn call_temporal_native(
         TemporalFn::InstantUntil | TemporalFn::InstantSince => {
             let a = require_instant(rt, this_arg)?;
             let b = to_instant(rt, arg(0))?;
-            let largest =
+            let largest_raw =
                 to_str_opt(rt, arg(1), "largestUnit")?.unwrap_or_else(|| "second".to_owned());
+            let largest = if largest_raw == "auto" {
+                "second"
+            } else {
+                largest_raw.as_str()
+            };
+            if matches!(largest, "day" | "days") {
+                rt.throw_range_error("Temporal.Instant until/since does not allow `day` unit");
+                return Err(JsThrow);
+            }
             let diff = if func == TemporalFn::InstantUntil {
                 b - a
             } else {
                 a - b
             };
-            let dur = duration_from_ns(diff, &largest);
+            let dur = match duration_from_ns(diff, largest) {
+                Ok(d) => d,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_duration_proto,
@@ -2678,6 +2872,12 @@ pub fn call_temporal_native(
         TemporalFn::DurationCompare => {
             let a = to_duration(rt, arg(0))?;
             let b = to_duration(rt, arg(1))?;
+            if a.has_calendar_units() || b.has_calendar_units() {
+                rt.throw_range_error(
+                    "Temporal.Duration.compare requires relativeTo for years, months, or weeks",
+                );
+                return Err(JsThrow);
+            }
             let na = a.total_time_ns();
             let nb = b.total_time_ns();
             Ok(JsValue::from_i32(match na.cmp(&nb) {
@@ -2793,22 +2993,35 @@ pub fn call_temporal_native(
             } else {
                 "second"
             };
+            let dur = match duration_from_ns(total, largest) {
+                Ok(d) => d,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_duration_proto,
-                TemporalObject::Duration(duration_from_ns(total, largest)),
+                TemporalObject::Duration(dur),
             ))
         }
         TemporalFn::DurationRound => {
             let d = require_duration(rt, this_arg)?;
+            if d.has_calendar_units() {
+                rt.throw_range_error(
+                    "Temporal.Duration.prototype.round requires relativeTo for years, months, or weeks",
+                );
+                return Err(JsThrow);
+            }
             let opts = arg(0);
-            let (smallest, largest, inc, mode) = if opts.is_string() {
+            let (smallest, largest_opt, inc, mode) = if opts.is_string() {
                 let s = rt.to_string_rust(opts)?;
-                (s.clone(), "hour".to_owned(), 1i128, "halfExpand".to_owned())
+                (s, None, 1i128, "halfExpand".to_owned())
             } else if opts.is_object() {
                 let sm = to_str_opt(rt, opts, "smallestUnit")?
                     .unwrap_or_else(|| "nanosecond".to_owned());
-                let lg = to_str_opt(rt, opts, "largestUnit")?.unwrap_or_else(|| "hour".to_owned());
+                let lg = to_str_opt(rt, opts, "largestUnit")?;
                 let inc = i128::from(to_int_opt(rt, opts, "roundingIncrement")?.unwrap_or(1));
                 let mode = to_str_opt(rt, opts, "roundingMode")?
                     .unwrap_or_else(|| "halfExpand".to_owned());
@@ -2821,16 +3034,45 @@ pub fn call_temporal_native(
                 rt.throw_range_error(&format!("Invalid round unit: {smallest}"));
                 return Err(JsThrow);
             };
+            let sm_rank = time_unit_rank(&smallest).unwrap();
+            let default_rank = time_unit_rank(d.largest_time_unit()).unwrap().max(sm_rank);
+            let largest_name: String = match largest_opt.as_deref() {
+                None | Some("auto") => time_unit_name_from_rank(default_rank).to_owned(),
+                Some(lg) => {
+                    let Some(lg_rank) = time_unit_rank(lg) else {
+                        rt.throw_range_error(&format!("Unsupported Duration largestUnit: {lg}"));
+                        return Err(JsThrow);
+                    };
+                    if lg_rank < sm_rank {
+                        rt.throw_range_error("largestUnit cannot be smaller than smallestUnit");
+                        return Err(JsThrow);
+                    }
+                    lg.to_owned()
+                }
+            };
             let step = checked_round_step(rt, u_ns, inc)?;
             let rounded = round_i128(d.total_time_ns(), step, &mode);
+            let dur = match duration_from_ns(rounded, &largest_name) {
+                Ok(v) => v,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_duration_proto,
-                TemporalObject::Duration(duration_from_ns(rounded, &largest)),
+                TemporalObject::Duration(dur),
             ))
         }
         TemporalFn::DurationTotal => {
             let d = require_duration(rt, this_arg)?;
+            if d.has_calendar_units() {
+                rt.throw_range_error(
+                    "Temporal.Duration.prototype.total requires relativeTo for years, months, or weeks",
+                );
+                return Err(JsThrow);
+            }
             let unit = if arg(0).is_string() {
                 rt.to_string_rust(arg(0))?
             } else if arg(0).is_object() {
@@ -2963,23 +3205,18 @@ pub fn call_temporal_native(
         TemporalFn::PlainDateUntil | TemporalFn::PlainDateSince => {
             let a = require_plain_date(rt, this_arg)?;
             let b = to_plain_date(rt, arg(0), JsValue::UNDEFINED)?;
-            let diff_days = if func == TemporalFn::PlainDateUntil {
-                epoch_days_from_date(b) - epoch_days_from_date(a)
-            } else {
-                epoch_days_from_date(a) - epoch_days_from_date(b)
-            };
             let largest =
                 to_str_opt(rt, arg(1), "largestUnit")?.unwrap_or_else(|| "day".to_owned());
-            let dur = if largest == "week" || largest == "weeks" {
-                DurationData {
-                    weeks: diff_days / 7,
-                    days: diff_days % 7,
-                    ..DurationData::default()
-                }
+            let (start, end) = if func == TemporalFn::PlainDateUntil {
+                (a, b)
             } else {
-                DurationData {
-                    days: diff_days,
-                    ..DurationData::default()
+                (b, a)
+            };
+            let dur = match diff_plain_dates(start, end, &largest) {
+                Ok(d) => d,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
                 }
             };
             Ok(alloc_temporal(
@@ -3165,17 +3402,33 @@ pub fn call_temporal_native(
         TemporalFn::PlainTimeUntil | TemporalFn::PlainTimeSince => {
             let a = require_plain_time(rt, this_arg)?;
             let b = to_plain_time(rt, arg(0), JsValue::UNDEFINED)?;
-            let largest =
+            let largest_raw =
                 to_str_opt(rt, arg(1), "largestUnit")?.unwrap_or_else(|| "hour".to_owned());
+            let largest = if largest_raw == "auto" {
+                "hour"
+            } else {
+                largest_raw.as_str()
+            };
+            if matches!(largest, "day" | "days") {
+                rt.throw_range_error("Temporal.PlainTime until/since does not allow `day` unit");
+                return Err(JsThrow);
+            }
             let diff = if func == TemporalFn::PlainTimeUntil {
                 time_to_ns(b) - time_to_ns(a)
             } else {
                 time_to_ns(a) - time_to_ns(b)
             };
+            let dur = match duration_from_ns(diff, largest) {
+                Ok(d) => d,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_duration_proto,
-                TemporalObject::Duration(duration_from_ns(diff, &largest)),
+                TemporalObject::Duration(dur),
             ))
         }
         TemporalFn::PlainTimeRound => {
@@ -3374,17 +3627,29 @@ pub fn call_temporal_native(
         TemporalFn::PlainDateTimeUntil | TemporalFn::PlainDateTimeSince => {
             let a = require_plain_date_time(rt, this_arg)?;
             let b = to_plain_date_time(rt, arg(0), JsValue::UNDEFINED)?;
-            let largest =
+            let largest_raw =
                 to_str_opt(rt, arg(1), "largestUnit")?.unwrap_or_else(|| "day".to_owned());
+            let largest = if largest_raw == "auto" {
+                "day"
+            } else {
+                largest_raw.as_str()
+            };
             let diff = if func == TemporalFn::PlainDateTimeUntil {
                 datetime_to_epoch_ns(b.0, b.1) - datetime_to_epoch_ns(a.0, a.1)
             } else {
                 datetime_to_epoch_ns(a.0, a.1) - datetime_to_epoch_ns(b.0, b.1)
             };
+            let dur = match duration_from_ns(diff, largest) {
+                Ok(d) => d,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_duration_proto,
-                TemporalObject::Duration(duration_from_ns(diff, &largest)),
+                TemporalObject::Duration(dur),
             ))
         }
         TemporalFn::PlainDateTimeRound => {
@@ -3599,6 +3864,8 @@ pub fn call_temporal_native(
         TemporalFn::PlainYearMonthUntil | TemporalFn::PlainYearMonthSince => {
             let a = require_year_month(rt, this_arg)?;
             let b = to_year_month(rt, arg(0), JsValue::UNDEFINED)?;
+            let largest =
+                to_str_opt(rt, arg(1), "largestUnit")?.unwrap_or_else(|| "year".to_owned());
             let ma = i64::from(a.0) * 12 + i64::from(a.1 - 1);
             let mb = i64::from(b.0) * 12 + i64::from(b.1 - 1);
             let diff = if func == TemporalFn::PlainYearMonthUntil {
@@ -3606,10 +3873,22 @@ pub fn call_temporal_native(
             } else {
                 ma - mb
             };
-            let dur = DurationData {
-                years: diff / 12,
-                months: diff % 12,
-                ..DurationData::default()
+            let dur = match largest.as_str() {
+                "auto" | "year" | "years" => DurationData {
+                    years: diff / 12,
+                    months: diff % 12,
+                    ..DurationData::default()
+                },
+                "month" | "months" => DurationData {
+                    months: diff,
+                    ..DurationData::default()
+                },
+                _ => {
+                    rt.throw_range_error(&format!(
+                        "Unsupported Temporal PlainYearMonth largestUnit: {largest}"
+                    ));
+                    return Err(JsThrow);
+                }
             };
             Ok(alloc_temporal(
                 rt,
@@ -3988,17 +4267,29 @@ pub fn call_temporal_native(
         TemporalFn::ZonedDateTimeUntil | TemporalFn::ZonedDateTimeSince => {
             let a = require_zdt(rt, this_arg)?;
             let b = to_zoned_date_time(rt, arg(0), JsValue::UNDEFINED)?;
-            let largest =
+            let largest_raw =
                 to_str_opt(rt, arg(1), "largestUnit")?.unwrap_or_else(|| "hour".to_owned());
+            let largest = if largest_raw == "auto" {
+                "hour"
+            } else {
+                largest_raw.as_str()
+            };
             let diff = if func == TemporalFn::ZonedDateTimeUntil {
                 b.0 - a.0
             } else {
                 a.0 - b.0
             };
+            let dur = match duration_from_ns(diff, largest) {
+                Ok(d) => d,
+                Err(msg) => {
+                    rt.throw_range_error(&msg);
+                    return Err(JsThrow);
+                }
+            };
             Ok(alloc_temporal(
                 rt,
                 rt.intrinsics.temporal_duration_proto,
-                TemporalObject::Duration(duration_from_ns(diff, &largest)),
+                TemporalObject::Duration(dur),
             ))
         }
         TemporalFn::ZonedDateTimeRound => {
@@ -4114,6 +4405,10 @@ fn to_year_month(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<(i32, 
                 return Err(JsThrow);
             }
         };
+        if parsed.has_z {
+            rt.throw_range_error("Temporal.PlainYearMonth cannot be parsed from a UTC `Z` string");
+            return Err(JsThrow);
+        }
         if let Some(cal) = &parsed.calendar_annotation
             && let Err(msg) = check_calendar(cal)
         {
@@ -4173,6 +4468,10 @@ fn to_month_day(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<(u8, u8
                 return Err(JsThrow);
             }
         };
+        if parsed.has_z {
+            rt.throw_range_error("Temporal.PlainMonthDay cannot be parsed from a UTC `Z` string");
+            return Err(JsThrow);
+        }
         if let Some(cal) = &parsed.calendar_annotation
             && let Err(msg) = check_calendar(cal)
         {
