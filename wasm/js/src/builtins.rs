@@ -1067,6 +1067,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     crate::proxy::install_proxy_and_reflect(rt, global);
     crate::date::install_date_builtins(rt, global);
     crate::typed_array::install_typed_array_builtins(rt, global);
+    crate::intl::install_intl_builtins(rt, global);
     crate::shadow_realm::install_shadow_realm(rt);
     crate::wasm_api::install_webassembly(rt);
 }
@@ -4562,6 +4563,7 @@ pub fn call_native(
         | NativeFn::AtomicsNotify => {
             crate::typed_array::call_typed_array_native(rt, func, this_arg, args, is_construct)
         }
+        NativeFn::Intl(f) => crate::intl::call_intl_native(rt, f, this_arg, args, is_construct),
         NativeFn::DateCtor
         | NativeFn::DateNow
         | NativeFn::DateParse

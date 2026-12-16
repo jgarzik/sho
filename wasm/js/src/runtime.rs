@@ -221,6 +221,16 @@ pub struct Intrinsics {
     pub wasm_memory_proto: GcRef,
     pub wasm_table_proto: GcRef,
     pub wasm_global_proto: GcRef,
+    pub intl_locale_proto: GcRef,
+    pub intl_collator_proto: GcRef,
+    pub intl_number_format_proto: GcRef,
+    pub intl_date_time_format_proto: GcRef,
+    pub intl_plural_rules_proto: GcRef,
+    pub intl_list_format_proto: GcRef,
+    pub intl_relative_time_format_proto: GcRef,
+    pub intl_segmenter_proto: GcRef,
+    pub intl_segments_proto: GcRef,
+    pub intl_segment_iterator_proto: GcRef,
 }
 
 impl Intrinsics {
@@ -281,6 +291,16 @@ impl Intrinsics {
             self.wasm_memory_proto,
             self.wasm_table_proto,
             self.wasm_global_proto,
+            self.intl_locale_proto,
+            self.intl_collator_proto,
+            self.intl_number_format_proto,
+            self.intl_date_time_format_proto,
+            self.intl_plural_rules_proto,
+            self.intl_list_format_proto,
+            self.intl_relative_time_format_proto,
+            self.intl_segmenter_proto,
+            self.intl_segments_proto,
+            self.intl_segment_iterator_proto,
         ];
         out.extend_from_slice(&self.typed_array_protos);
         out.extend_from_slice(&self.typed_array_ctors);
@@ -437,6 +457,20 @@ impl Runtime {
         let wasm_memory_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let wasm_table_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let wasm_global_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_locale_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_collator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_number_format_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_date_time_format_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_plural_rules_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_list_format_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_relative_time_format_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_segmenter_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_segments_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_segment_iterator_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -498,6 +532,16 @@ impl Runtime {
             wasm_memory_proto,
             wasm_table_proto,
             wasm_global_proto,
+            intl_locale_proto,
+            intl_collator_proto,
+            intl_number_format_proto,
+            intl_date_time_format_proto,
+            intl_plural_rules_proto,
+            intl_list_format_proto,
+            intl_relative_time_format_proto,
+            intl_segmenter_proto,
+            intl_segments_proto,
+            intl_segment_iterator_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];

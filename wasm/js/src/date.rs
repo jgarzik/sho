@@ -75,7 +75,7 @@ fn month_starts(leap: bool) -> [i64; 13] {
 }
 
 /// Decomposes finite epoch-ms `t` into `(year, month 0..11, date 1..31, weekday 0..6, h, m, s, ms)`.
-fn decompose(t: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
+pub(crate) fn decompose(t: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
     let d = day(t);
     let y = year_from_day(d);
     let dwy = d - day_from_year(y);

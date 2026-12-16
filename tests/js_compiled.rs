@@ -3640,3 +3640,123 @@ fn es2017_shared_array_buffer_and_atomics() {
     assert_eq!(replies[0], "[true,true,true]");
     assert_eq!(replies[1], "timed-out");
 }
+
+#[test]
+fn ecma402_intl_foundational_builtins() {
+    let replies = eval_batch(&[r#"
+        // 1. Intl.getCanonicalLocales, Intl.supportedValuesOf, Intl.Locale
+        const canon = Intl.getCanonicalLocales(["EN-us", "en-US", "zh-hans-cn", "iw"]);
+        const loc = new Intl.Locale("en-us-u-kn-true-hc-h23", { calendar: "iso8601" });
+        const locMax = new Intl.Locale("en").maximize();
+        const locMin = locMax.minimize();
+        let badTagErr = false, badValKeyErr = false;
+        try { Intl.getCanonicalLocales(["not_a_tag!"]); } catch (e) { badTagErr = e instanceof RangeError; }
+        try { Intl.supportedValuesOf("unknown"); } catch (e) { badValKeyErr = e instanceof RangeError; }
+        const r1 = [
+            canon.join(",") === "en-US,zh-Hans-CN,he",
+            loc.language === "en" && loc.region === "US" && loc.baseName === "en-US",
+            loc.numeric === true && loc.hourCycle === "h23" && loc.calendar === "iso8601",
+            locMax.toString() === "en-Latn-US" && locMin.toString() === "en",
+            Intl.supportedValuesOf("timeZone").includes("UTC"),
+            Intl.supportedValuesOf("calendar").includes("iso8601"),
+            badTagErr && badValKeyErr,
+            Intl[Symbol.toStringTag] === "Intl",
+        ].every(Boolean);
+
+        // 2. Intl.Collator + String.prototype.localeCompare
+        const numCol = new Intl.Collator("en-US", { numeric: true });
+        const baseCol = new Intl.Collator("en-US", { sensitivity: "base" });
+        const upperCol = new Intl.Collator("en-US", { caseFirst: "upper" });
+        const files = ["file10", "file2", "file1"].sort(numCol.compare);
+        const r2 = [
+            numCol.compare === numCol.compare,
+            files.join(",") === "file1,file2,file10",
+            baseCol.compare("Hello", "hello") === 0,
+            upperCol.compare("A", "a") < 0,
+            "file2".localeCompare("file10", "en", { numeric: true }) < 0,
+            numCol.resolvedOptions().numeric === true,
+            Intl.Collator.supportedLocalesOf(["en-US", "fr-FR"]).join(",") === "en-US",
+        ].every(Boolean);
+
+        // 3. Intl.NumberFormat + Number/BigInt.prototype.toLocaleString
+        const nfDec = new Intl.NumberFormat("en-US");
+        const nfUsd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        const nfPct = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
+        const nfCompact = new Intl.NumberFormat("en-US", { notation: "compact" });
+        const nfUnit = new Intl.NumberFormat("en-US", { style: "unit", unit: "kilometer", unitDisplay: "short" });
+        const parts = nfUsd.formatToParts(1234.5);
+        const r3 = [
+            nfDec.format === nfDec.format,
+            nfDec.format(1234567.89) === "1,234,567.89",
+            nfUsd.format(1234.5) === "$1,234.50",
+            nfPct.format(0.256) === "25.6%",
+            nfCompact.format(1_500_000) === "1.5M",
+            nfUnit.format(42) === "42 km",
+            parts.some(p => p.type === "currency" && p.value === "$") &&
+                parts.some(p => p.type === "group" && p.value === ","),
+            nfDec.formatRange(10, 20) === "10 \u2013 20",
+            (12345.6).toLocaleString("en-US") === "12,345.6",
+            (9876543n).toLocaleString("en-US") === "9,876,543",
+        ].every(Boolean);
+
+        // 4. Intl.DateTimeFormat (UTC + fixed offset + explicit RangeError on non-UTC IANA) + Date.prototype.toLocale*
+        const ts = Date.UTC(2025, 0, 15, 14, 30, 45); // Wed Jan 15 2025 14:30:45 UTC
+        const dtf = new Intl.DateTimeFormat("en-US", {
+            timeZone: "UTC",
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+        });
+        const dtfOff = new Intl.DateTimeFormat("en-US", {
+            timeZone: "+02:00",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+        });
+        let tzErr = false;
+        try { new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York" }); }
+        catch (e) { tzErr = e instanceof RangeError; }
+        const d = new Date(ts);
+        const r4 = [
+            dtf.format === dtf.format,
+            dtf.format(ts) === "January 15, 2025, 14:30",
+            dtfOff.format(ts) === "16:30",
+            dtf.formatToParts(ts).some(p => p.type === "month" && p.value === "January"),
+            dtf.resolvedOptions().timeZone === "UTC",
+            d.toLocaleDateString("en-US", { timeZone: "UTC" }) === "1/15/2025",
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", hour12: false }) === "14:30:45",
+            tzErr,
+        ].every(Boolean);
+
+        // 5. Intl.PluralRules, Intl.ListFormat, Intl.RelativeTimeFormat, Intl.Segmenter
+        const prCard = new Intl.PluralRules("en-US");
+        const prOrd = new Intl.PluralRules("en-US", { type: "ordinal" });
+        const lfAnd = new Intl.ListFormat("en-US", { type: "conjunction", style: "long" });
+        const lfOr = new Intl.ListFormat("en-US", { type: "disjunction", style: "long" });
+        const rtfAuto = new Intl.RelativeTimeFormat("en-US", { numeric: "auto" });
+        const rtfAlways = new Intl.RelativeTimeFormat("en-US", { numeric: "always" });
+        const segWord = new Intl.Segmenter("en-US", { granularity: "word" });
+        const words = [...segWord.segment("Hello, world!")].filter(s => s.isWordLike).map(s => s.segment);
+        const containing = segWord.segment("Hello, world!").containing(8);
+        const segGraph = new Intl.Segmenter("en-US", { granularity: "grapheme" });
+        const graphs = [...segGraph.segment("e\u0301a")].map(s => s.segment);
+
+        const r5 = [
+            prCard.select(1) === "one" && prCard.select(2) === "other",
+            prOrd.select(1) === "one" && prOrd.select(2) === "two" && prOrd.select(3) === "few" && prOrd.select(11) === "other",
+            lfAnd.format(["a", "b", "c"]) === "a, b, and c",
+            lfOr.format(["x", "y"]) === "x or y",
+            rtfAuto.format(-1, "day") === "yesterday" && rtfAuto.format(1, "day") === "tomorrow",
+            rtfAlways.format(3, "hours") === "in 3 hours" && rtfAlways.format(-2, "days") === "2 days ago",
+            words.join(",") === "Hello,world",
+            containing.segment === "world" && containing.index === 7 && containing.isWordLike === true,
+            graphs.length === 2 && graphs[0] === "e\u0301" && graphs[1] === "a",
+        ].every(Boolean);
+
+        JSON.stringify([r1, r2, r3, r4, r5]);
+        "#]);
+    assert_eq!(replies[0], "[true,true,true,true,true]");
+}

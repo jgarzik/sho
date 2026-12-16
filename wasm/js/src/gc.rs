@@ -644,6 +644,8 @@ pub enum NativeFn {
     TypedArrayProtoKeys,
     TypedArrayProtoValues,
     TypedArrayProtoEntries,
+    // ECMA-402 Intl
+    Intl(crate::intl::IntlFn),
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -1167,6 +1169,8 @@ pub enum ObjectKind {
     PromiseAllCounter(usize),
     /// Internal ES2022 class `PrivateName` lexical binding (never exposed to JS).
     PrivateName(PrivateNameData),
+    /// ECMA-402 `Intl` internationalization objects.
+    Intl(Box<crate::intl::IntlObject>),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -1913,6 +1917,11 @@ impl Heap {
                                 }
                                 ObjectKind::TypedArray(ta) => {
                                     children.push(ta.buffer);
+                                }
+                                ObjectKind::Intl(intl) => {
+                                    if let Some(bf) = intl.bound_fn_ref() {
+                                        children.push(bf);
+                                    }
                                 }
                                 ObjectKind::PrivateName(pn) => {
                                     if let Some(owner) = pn.owner_ctor {
