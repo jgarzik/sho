@@ -2327,3 +2327,100 @@ fn es6_weakmap_weakset_and_ephemeron_gc() {
     );
     assert_eq!(out, "[true,true,true,true,true,true,true,true,true]");
 }
+
+#[test]
+fn es2020_bigint_arithmetic_bitwise_and_comparisons() {
+    let out = eval_one(
+        r#"
+        // 1. Literals (decimal, hex, binary, octal, separators) + typeof + huge precision
+        const a = 123_456_789_012_345_678_901_234_567_890n;
+        const b = 987_654_321_098_765_432_109_876_543_210n;
+        const litOk =
+            typeof a === "bigint" &&
+            0xff_ffn === 65535n &&
+            0b1010_0101n === 165n &&
+            0o77_7n === 511n &&
+            (a + b).toString() === "1111111110111111111011111111100" &&
+            (b - a).toString() === "864197532086419753208641975320" &&
+            (a * b).toString() === "121932631137021795226185032733622923332237463801111263526900" &&
+            (b / a) === 8n &&
+            (b % a).toString() === "9000000000900000000090" &&
+            (-10n / 3n) === -3n &&
+            (-10n % 3n) === -1n &&
+            (2n ** 128n).toString(16) === "100000000000000000000000000000000";
+
+        // 2. Two's complement bitwise ops & shifts (including negative shifts & ++)
+        let cnt = 9n;
+        const post = cnt++;
+        const pre = ++cnt;
+        const bitOk =
+            (~0n) === -1n &&
+            (~(-1n)) === 0n &&
+            ((-5n) & 3n) === 3n &&
+            ((-5n) | 2n) === -5n &&
+            ((-5n) ^ 3n) === -8n &&
+            (1n << 100n) === (2n ** 100n) &&
+            ((1n << 100n) >> 100n) === 1n &&
+            ((-1n) >> 1n) === -1n &&
+            ((-5n) >> 1n) === -3n &&
+            (16n << -2n) === 4n &&
+            (4n >> -2n) === 16n &&
+            post === 9n &&
+            pre === 11n &&
+            cnt === 11n;
+
+        // 3. BigInt.asIntN / asUintN + BigInt() + Number(bigint) + Object(bigint)
+        const apiOk =
+            BigInt.asUintN(8, -1n) === 255n &&
+            BigInt.asIntN(8, 255n) === -1n &&
+            BigInt.asIntN(64, 2n ** 63n) === -(2n ** 63n) &&
+            BigInt.asUintN(0, 123n) === 0n &&
+            BigInt("  0x10 ") === 16n &&
+            BigInt("") === 0n &&
+            BigInt(true) === 1n &&
+            BigInt(false) === 0n &&
+            BigInt(42) === 42n &&
+            Number(9007199254740991n) === 9007199254740991 &&
+            Number(2n ** 1025n) === Infinity &&
+            Object.prototype.toString.call(1n) === "[object BigInt]" &&
+            (255n).toString(16) === "ff" &&
+            Object(10n).valueOf() === 10n &&
+            (Boolean(0n) === false) &&
+            (Boolean(1n) === true);
+
+        // 4. Exact mixed equality & relational comparisons with Number and String
+        const cmpOk =
+            (1n == 1) === true &&
+            (1n === 1) === false &&
+            (0n == -0) === true &&
+            (1n == "1") === true &&
+            (1n == 1.5) === false &&
+            (9007199254740993n == 9007199254740992) === false &&
+            (9007199254740993n > 9007199254740992) === true &&
+            (1n < 1.5) === true &&
+            (1.5 < 2n) === true &&
+            (1n < Infinity) === true &&
+            (1n > -Infinity) === true &&
+            (1n < NaN) === false &&
+            (1n > NaN) === false &&
+            new Set([1n, 1, 1n]).size === 2 &&
+            new Map([[1n, "bi"], [1, "num"]]).get(1n) === "bi";
+
+        // 5. Strict TypeErrors / RangeErrors (mixing, unary +, >>>, div 0n, neg exp, new BigInt, JSON)
+        let mixAdd = false, unaryPos = false, ushrErr = false, divZero = false;
+        let negPow = false, newErr = false, jsonErr = false, floatBi = false;
+        try { 1n + 1; } catch (e) { mixAdd = e instanceof TypeError; }
+        try { +1n; } catch (e) { unaryPos = e instanceof TypeError; }
+        try { 1n >>> 1n; } catch (e) { ushrErr = e instanceof TypeError; }
+        try { 1n / 0n; } catch (e) { divZero = e instanceof RangeError; }
+        try { 2n ** -1n; } catch (e) { negPow = e instanceof RangeError; }
+        try { new BigInt(1); } catch (e) { newErr = e instanceof TypeError; }
+        try { JSON.stringify(1n); } catch (e) { jsonErr = e instanceof TypeError; }
+        try { BigInt(1.5); } catch (e) { floatBi = e instanceof RangeError; }
+        const errsOk = mixAdd && unaryPos && ushrErr && divZero && negPow && newErr && jsonErr && floatBi;
+
+        JSON.stringify([litOk, bitOk, apiOk, cmpOk, errsOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true]");
+}

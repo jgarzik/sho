@@ -66,6 +66,7 @@ pub struct CompiledProgram {
     pub wasm: Vec<u8>,
     pub funcs: Vec<PendingFuncMeta>,
     pub const_strings: Vec<JsString>,
+    pub const_bigints: Vec<crate::bigint::JsBigInt>,
 }
 
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
@@ -138,12 +139,18 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
         .into_iter()
         .map(|s| rt.heap.alloc_string(s))
         .collect();
+    let const_bigints: Vec<crate::value::GcRef> = compiled
+        .const_bigints
+        .into_iter()
+        .map(|b| rt.heap.alloc_bigint(b))
+        .collect();
     let single_func_only = funcs.len() == 1;
     let entry_slot = funcs[0].table_slot;
     rt.scripts[script_id as usize] = Some(CompiledScript {
         mod_id,
         funcs,
         const_strings,
+        const_bigints,
     });
 
     let global_this = JsValue::from_object(rt.global_obj);
@@ -182,6 +189,7 @@ struct ModuleCompiler<'a> {
     js_fn_type: u32,
     funcs: Vec<PendingFuncMeta>,
     const_strings: Vec<JsString>,
+    const_bigints: Vec<crate::bigint::JsBigInt>,
 }
 
 impl<'a> ModuleCompiler<'a> {
@@ -198,6 +206,7 @@ impl<'a> ModuleCompiler<'a> {
             js_fn_type,
             funcs: Vec::new(),
             const_strings: Vec::new(),
+            const_bigints: Vec::new(),
         }
     }
 
@@ -206,6 +215,7 @@ impl<'a> ModuleCompiler<'a> {
             wasm: self.wasm.finish(),
             funcs: self.funcs,
             const_strings: self.const_strings,
+            const_bigints: self.const_bigints,
         }
     }
 
@@ -237,6 +247,19 @@ impl<'a> ModuleCompiler<'a> {
         }
         let idx = self.const_strings.len() as u32;
         self.const_strings.push(s.clone());
+        idx
+    }
+
+    fn intern_bigint_const(&mut self, b: crate::bigint::JsBigInt) -> u32 {
+        if let Some(pos) = self
+            .const_bigints
+            .iter()
+            .position(|existing| *existing == b)
+        {
+            return pos as u32;
+        }
+        let idx = self.const_bigints.len() as u32;
+        self.const_bigints.push(b);
         idx
     }
 
@@ -645,7 +668,12 @@ fn collect_captures_in_expr(
     arrow_this: &mut bool,
 ) {
     match expr {
-        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) | Expr::RegExp { .. } => {}
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. } => {}
         Expr::This => {
             if in_nested {
                 *arrow_this = true;
@@ -847,6 +875,7 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
         Expr::Null
         | Expr::Bool(_)
         | Expr::Number(_)
+        | Expr::BigInt(_)
         | Expr::Str(_)
         | Expr::RegExp { .. }
         | Expr::This => false,
@@ -5281,6 +5310,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Number(n) => {
                 self.emit_store_number(dst, *n);
+                Ok(())
+            }
+            Expr::BigInt(raw) => {
+                let bi = crate::bigint::JsBigInt::parse_literal(raw)
+                    .ok_or_else(|| format!("SyntaxError: invalid BigInt literal `{raw}n`"))?;
+                let idx = self.mc.intern_bigint_const(bi);
+                let f = self.mc.import_fn("js_rt_const_bigint", 4, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(idx as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
                 Ok(())
             }
             Expr::Str(s) => {

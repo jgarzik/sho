@@ -8,6 +8,7 @@ pub enum TokenKind {
     // Literals & identifiers
     Ident(String),
     Number(f64),
+    BigInt(String),
     Str(JsString),
     RegExp(String, String),
     /// `` `...` `` with no `${...}` interpolation.
@@ -352,6 +353,7 @@ impl<'a> Lexer<'a> {
         match kind {
             // Literals and primary values: followed by division.
             TokenKind::Number(_)
+            | TokenKind::BigInt(_)
             | TokenKind::Str(_)
             | TokenKind::RegExp(_, _)
             | TokenKind::TemplateNoSub(_)
@@ -681,7 +683,10 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        let mut has_dot = false;
+        let mut has_exp = false;
         if self.peek() == Some(b'.') {
+            has_dot = true;
             self.pos += 1;
             while let Some(b) = self.peek() {
                 if b.is_ascii_digit() || b == b'_' {
@@ -692,6 +697,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            has_exp = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -709,10 +715,21 @@ impl<'a> Lexer<'a> {
             }
         }
         let raw = &self.src[start..self.pos];
-        if raw.contains('_') {
-            if raw.starts_with('_') || raw.ends_with('_') || raw.contains("__") {
-                return Err("SyntaxError: invalid numeric separator".to_owned());
+        if raw.contains('_') && (raw.starts_with('_') || raw.ends_with('_') || raw.contains("__")) {
+            return Err("SyntaxError: invalid numeric separator".to_owned());
+        }
+        if self.peek() == Some(b'n') {
+            self.pos += 1;
+            if has_dot || has_exp {
+                return Err("SyntaxError: invalid BigInt literal".to_owned());
             }
+            let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+            if cleaned.len() > 1 && cleaned.starts_with('0') {
+                return Err("SyntaxError: legacy octal BigInt literal not allowed".to_owned());
+            }
+            return Ok(TokenKind::BigInt(cleaned));
+        }
+        if raw.contains('_') {
             let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
             let val: f64 = cleaned
                 .parse()
@@ -727,6 +744,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_radix_int(&mut self, radix: u32) -> Result<TokenKind, String> {
+        let prefix = match radix {
+            16 => "0x",
+            2 => "0b",
+            8 => "0o",
+            _ => "",
+        };
+        let digits_start = self.pos;
         let mut acc = 0.0_f64;
         let mut digits = 0usize;
         while let Some(b) = self.peek() {
@@ -743,6 +767,21 @@ impl<'a> Lexer<'a> {
         }
         if digits == 0 {
             return Err("SyntaxError: expected digits after radix prefix".to_owned());
+        }
+        let raw_digits = &self.src[digits_start..self.pos];
+        if raw_digits.starts_with('_') || raw_digits.ends_with('_') || raw_digits.contains("__") {
+            return Err("SyntaxError: invalid numeric separator".to_owned());
+        }
+        if self.peek() == Some(b'n') {
+            self.pos += 1;
+            let mut s = String::with_capacity(prefix.len() + raw_digits.len());
+            s.push_str(prefix);
+            for ch in raw_digits.chars() {
+                if ch != '_' {
+                    s.push(ch);
+                }
+            }
+            return Ok(TokenKind::BigInt(s));
         }
         Ok(TokenKind::Number(acc))
     }

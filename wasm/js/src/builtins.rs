@@ -425,6 +425,30 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
+    // `BigInt` & `BigInt.prototype`
+    let bi_proto = rt.intrinsics.bigint_proto;
+    let bi_ctor = rt.alloc_native_fn("BigInt", NativeFn::BigIntCtor, 1, false);
+    link_ctor_proto(rt, bi_ctor, bi_proto);
+    define_method(rt, bi_ctor, "asIntN", NativeFn::BigIntAsIntN, 2);
+    define_method(rt, bi_ctor, "asUintN", NativeFn::BigIntAsUintN, 2);
+    define_method(rt, bi_proto, "toString", NativeFn::BigIntProtoToString, 0);
+    define_method(
+        rt,
+        bi_proto,
+        "toLocaleString",
+        NativeFn::BigIntProtoToString,
+        0,
+    );
+    define_method(rt, bi_proto, "valueOf", NativeFn::BigIntProtoValueOf, 0);
+    define_to_string_tag(rt, bi_proto, "BigInt");
+    define_data(
+        rt,
+        global,
+        "BigInt",
+        JsValue::from_object(bi_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
     // `Boolean` & `Boolean.prototype`
     let bool_proto = rt.intrinsics.boolean_proto;
     let bool_ctor = rt.alloc_native_fn("Boolean", NativeFn::BooleanCtor, 1, true);
@@ -1147,6 +1171,8 @@ pub fn call_native(
                     rt.intrinsics.string_proto
                 } else if v.is_bool() {
                     rt.intrinsics.boolean_proto
+                } else if v.is_bigint() {
+                    rt.intrinsics.bigint_proto
                 } else if v.is_symbol() {
                     rt.intrinsics.symbol_proto
                 } else {
@@ -1305,6 +1331,8 @@ pub fn call_native(
                 Ok(JsValue::from_object(rt.intrinsics.number_proto))
             } else if v.is_bool() {
                 Ok(JsValue::from_object(rt.intrinsics.boolean_proto))
+            } else if v.is_bigint() {
+                Ok(JsValue::from_object(rt.intrinsics.bigint_proto))
             } else if v.is_symbol() {
                 Ok(JsValue::from_object(rt.intrinsics.symbol_proto))
             } else {
@@ -1649,6 +1677,8 @@ pub fn call_native(
                             "Number".to_owned()
                         } else if v.is_string() {
                             "String".to_owned()
+                        } else if v.is_bigint() {
+                            "BigInt".to_owned()
                         } else if v.is_symbol() {
                             "Symbol".to_owned()
                         } else {
@@ -2966,7 +2996,12 @@ pub fn call_native(
             let n = if args.is_empty() {
                 0.0
             } else {
-                rt.to_number(arg(0))?
+                let prim = rt.to_primitive_hint(arg(0), crate::runtime::ToPrimitiveHint::Number)?;
+                if let Some(br) = prim.as_bigint_ref() {
+                    rt.heap.get_bigint(br).to_f64()
+                } else {
+                    rt.to_number(prim)?
+                }
             };
             let nv = JsValue::from_number(n);
             if is_construct {
@@ -3903,6 +3938,80 @@ pub fn call_native(
                 return Ok(JsValue::from_bool(entries.remove(&key)));
             }
             Ok(JsValue::FALSE)
+        }
+        NativeFn::BigIntCtor => {
+            if is_construct {
+                rt.throw_type_error("BigInt is not a constructor");
+                return Err(JsThrow);
+            }
+            let prim = rt.to_primitive_hint(arg(0), crate::runtime::ToPrimitiveHint::Number)?;
+            if let Some(n) = prim.as_number() {
+                if let Some(bi) = crate::bigint::JsBigInt::from_f64_exact(n) {
+                    return Ok(rt.alloc_bigint(bi));
+                }
+                rt.throw_range_error(&format!(
+                    "The number {n} cannot be converted to a BigInt because it is not an integer"
+                ));
+                return Err(JsThrow);
+            }
+            let bi = rt.to_bigint(prim)?;
+            Ok(rt.alloc_bigint(bi))
+        }
+        NativeFn::BigIntAsIntN => {
+            let bits_f = to_integer_or_infinity(rt.to_number(arg(0))?);
+            if bits_f < 0.0 || bits_f > 9_007_199_254_740_991.0 {
+                rt.throw_range_error("Invalid index for BigInt.asIntN");
+                return Err(JsThrow);
+            }
+            let bi = rt.to_bigint(arg(1))?;
+            Ok(rt.alloc_bigint(bi.as_int_n(bits_f as u64)))
+        }
+        NativeFn::BigIntAsUintN => {
+            let bits_f = to_integer_or_infinity(rt.to_number(arg(0))?);
+            if bits_f < 0.0 || bits_f > 9_007_199_254_740_991.0 {
+                rt.throw_range_error("Invalid index for BigInt.asUintN");
+                return Err(JsThrow);
+            }
+            let bi = rt.to_bigint(arg(1))?;
+            Ok(rt.alloc_bigint(bi.as_uint_n(bits_f as u64)))
+        }
+        NativeFn::BigIntProtoToString => {
+            let bi_ref = if let Some(br) = this_arg.as_bigint_ref() {
+                br
+            } else if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::BoxedPrimitive(v) = rt.heap.get_object(r).kind
+                && let Some(br) = v.as_bigint_ref()
+            {
+                br
+            } else {
+                rt.throw_type_error("BigInt.prototype.toString requires a BigInt");
+                return Err(JsThrow);
+            };
+            let radix = if arg(0).is_undefined() {
+                10u32
+            } else {
+                let r = to_integer_or_infinity(rt.to_number(arg(0))?);
+                if !(2.0..=36.0).contains(&r) {
+                    rt.throw_range_error("toString() radix argument must be between 2 and 36");
+                    return Err(JsThrow);
+                }
+                r as u32
+            };
+            let s = rt.heap.get_bigint(bi_ref).to_radix_string(radix);
+            Ok(rt.alloc_string(s))
+        }
+        NativeFn::BigIntProtoValueOf => {
+            if let Some(br) = this_arg.as_bigint_ref() {
+                return Ok(JsValue::from_bigint(br));
+            }
+            if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::BoxedPrimitive(v) = rt.heap.get_object(r).kind
+                && v.is_bigint()
+            {
+                return Ok(v);
+            }
+            rt.throw_type_error("BigInt.prototype.valueOf requires a BigInt");
+            Err(JsThrow)
         }
         NativeFn::ProxyCtor
         | NativeFn::ProxyRevocable

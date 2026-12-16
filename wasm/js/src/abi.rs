@@ -227,6 +227,17 @@ pub extern "C" fn js_rt_const_str(rt_ptr: u32, script_id: u32, str_idx: u32, dst
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_const_bigint(rt_ptr: u32, script_id: u32, bi_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let r = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .const_bigints[bi_idx as usize];
+        rt.shadow.set(dst as usize, JsValue::from_bigint(r));
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_new_regexp(
     rt_ptr: u32,
     script_id: u32,
@@ -359,12 +370,24 @@ pub extern "C" fn js_rt_to_bool(rt_ptr: u32, src: u32) -> i32 {
 pub extern "C" fn js_rt_inc_dec(rt_ptr: u32, old_slot: u32, new_slot: u32, delta_sign: i32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(old_slot as usize);
-        match rt.to_number(val) {
-            Ok(n) => {
-                rt.shadow.set(old_slot as usize, JsValue::from_number(n));
-                let delta = if delta_sign >= 0 { 1.0 } else { -1.0 };
-                rt.shadow
-                    .set(new_slot as usize, JsValue::from_number(n + delta));
+        match rt.to_numeric(val) {
+            Ok(num) => {
+                rt.shadow.set(old_slot as usize, num);
+                if let Some(br) = num.as_bigint_ref() {
+                    let one = crate::bigint::JsBigInt::one();
+                    let next = if delta_sign >= 0 {
+                        rt.heap.get_bigint(br).add(&one)
+                    } else {
+                        rt.heap.get_bigint(br).sub(&one)
+                    };
+                    let next_v = rt.alloc_bigint(next);
+                    rt.shadow.set(new_slot as usize, next_v);
+                } else {
+                    let n = num.as_number().unwrap();
+                    let delta = if delta_sign >= 0 { 1.0 } else { -1.0 };
+                    rt.shadow
+                        .set(new_slot as usize, JsValue::from_number(n + delta));
+                }
                 0
             }
             Err(JsThrow) => 1,
@@ -394,7 +417,7 @@ pub extern "C" fn js_rt_unary(rt_ptr: u32, op: u32, src: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         let res: JsResult<JsValue> = match op {
-            UNOP_NEG => rt.to_number(val).map(|n| JsValue::from_number(-n)),
+            UNOP_NEG => rt.op_neg(val),
             UNOP_POS => rt.to_number(val).map(JsValue::from_number),
             UNOP_NOT => Ok(JsValue::from_bool(!rt.to_boolean(val))),
             UNOP_BIT_NOT => rt.op_bit_not(val),

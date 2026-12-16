@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::bigint::JsBigInt;
 use crate::js_string::JsString;
 use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
@@ -483,6 +484,12 @@ pub enum NativeFn {
     WeakSetProtoAdd,
     WeakSetProtoHas,
     WeakSetProtoDelete,
+    // BigInt
+    BigIntCtor,
+    BigIntAsIntN,
+    BigIntAsUintN,
+    BigIntProtoToString,
+    BigIntProtoValueOf,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -894,6 +901,7 @@ pub struct JsEnv {
 #[derive(Clone, Debug)]
 pub enum HeapObj {
     String(JsString),
+    BigInt(JsBigInt),
     Object(JsObject),
     Env(JsEnv),
     Accessor { getter: JsValue, setter: JsValue },
@@ -1066,6 +1074,10 @@ impl Heap {
         self.alloc(HeapObj::String(s.into()))
     }
 
+    pub fn alloc_bigint(&mut self, b: JsBigInt) -> GcRef {
+        self.alloc(HeapObj::BigInt(b))
+    }
+
     #[inline]
     pub fn alloc_object(&mut self, obj: JsObject) -> GcRef {
         self.alloc(HeapObj::Object(obj))
@@ -1107,6 +1119,14 @@ impl Heap {
         match self.get(r) {
             HeapObj::String(s) => s,
             _ => panic!("expected HeapObj::String"),
+        }
+    }
+
+    #[inline]
+    pub fn get_bigint(&self, r: GcRef) -> &JsBigInt {
+        match self.get(r) {
+            HeapObj::BigInt(b) => b,
+            _ => panic!("expected HeapObj::BigInt"),
         }
     }
 
@@ -1186,7 +1206,7 @@ impl Heap {
                 let mut children: Vec<GcRef> = Vec::new();
                 if let Some(Some(slot)) = self.slots.get(r.0 as usize) {
                     match &slot.obj {
-                        HeapObj::String(_) => {}
+                        HeapObj::String(_) | HeapObj::BigInt(_) => {}
                         HeapObj::Accessor { getter, setter } => {
                             if let Some(c) = getter.as_gc_ref() {
                                 children.push(c);

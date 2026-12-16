@@ -19,8 +19,8 @@ use crate::intern::{
     SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
-    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_OBJECT,
-    TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
+    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BIGINT, TAG_BOOL, TAG_EMPTY, TAG_NULL,
+    TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
     parse_array_index_str, string_to_number, to_int32, to_uint32,
 };
 
@@ -52,6 +52,8 @@ pub struct CompiledScript {
     pub funcs: Vec<CompiledFuncMeta>,
     /// Per-script GC-rooted string literal pool (released automatically on unload).
     pub const_strings: Vec<GcRef>,
+    /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
+    pub const_bigints: Vec<GcRef>,
 }
 
 /// Preferred-type hint for ECMA-262 `ToPrimitive(input, preferredType)`.
@@ -95,6 +97,7 @@ pub struct Intrinsics {
     pub array_proto: GcRef,
     pub string_proto: GcRef,
     pub number_proto: GcRef,
+    pub bigint_proto: GcRef,
     pub boolean_proto: GcRef,
     pub symbol_proto: GcRef,
     pub error_proto: GcRef,
@@ -130,13 +133,14 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 37] {
+    fn all_roots(&self) -> [GcRef; 38] {
         [
             self.object_proto,
             self.function_proto,
             self.array_proto,
             self.string_proto,
             self.number_proto,
+            self.bigint_proto,
             self.boolean_proto,
             self.symbol_proto,
             self.error_proto,
@@ -237,6 +241,7 @@ impl Runtime {
         let array_proto = heap.alloc_object(JsObject::new_array(Some(object_proto), Vec::new()));
         let string_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let number_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let bigint_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let boolean_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let symbol_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let error_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
@@ -278,6 +283,7 @@ impl Runtime {
             array_proto,
             string_proto,
             number_proto,
+            bigint_proto,
             boolean_proto,
             symbol_proto,
             error_proto,
@@ -389,6 +395,7 @@ impl Runtime {
         }
         for script in self.scripts.iter().flatten() {
             roots.extend_from_slice(&script.const_strings);
+            roots.extend_from_slice(&script.const_bigints);
         }
         for job in &self.microtasks {
             match job {
@@ -458,6 +465,11 @@ impl Runtime {
     pub fn alloc_string(&mut self, s: impl Into<crate::js_string::JsString>) -> JsValue {
         self.maybe_gc();
         JsValue::from_string(self.heap.alloc_string(s))
+    }
+
+    pub fn alloc_bigint(&mut self, b: crate::bigint::JsBigInt) -> JsValue {
+        self.maybe_gc();
+        JsValue::from_bigint(self.heap.alloc_bigint(b))
     }
 
     pub fn alloc_ordinary_object(&mut self) -> JsValue {
@@ -802,6 +814,7 @@ impl Runtime {
         match val.hi_tag() {
             TAG_OBJECT => val.as_object_ref(),
             TAG_STRING => Some(self.intrinsics.string_proto),
+            TAG_BIGINT => Some(self.intrinsics.bigint_proto),
             TAG_BOOL => Some(self.intrinsics.boolean_proto),
             TAG_SYMBOL => Some(self.intrinsics.symbol_proto),
             _ => None,
@@ -2302,6 +2315,7 @@ impl Runtime {
             TAG_NULL => "object",
             TAG_BOOL => "boolean",
             TAG_STRING => "string",
+            TAG_BIGINT => "bigint",
             TAG_SYMBOL => "symbol",
             TAG_OBJECT => {
                 if self.is_callable(val) {
@@ -2327,6 +2341,7 @@ impl Runtime {
             TAG_UNDEFINED | TAG_NULL | TAG_EMPTY => false,
             TAG_BOOL => val.lo_u32() != 0,
             TAG_STRING => !self.heap.get_string(GcRef(val.lo_u32())).is_empty(),
+            TAG_BIGINT => !self.heap.get_bigint(GcRef(val.lo_u32())).is_zero(),
             TAG_OBJECT | TAG_SYMBOL => true,
             _ => false,
         }
@@ -2418,6 +2433,10 @@ impl Runtime {
                     Ok(string_to_number(&s.to_rust_string_lossy()))
                 }
             }
+            TAG_BIGINT => {
+                self.throw_type_error("Cannot convert a BigInt value to a number");
+                Err(JsThrow)
+            }
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a number");
                 Err(JsThrow)
@@ -2428,6 +2447,43 @@ impl Runtime {
             }
             _ => Ok(f64::NAN),
         }
+    }
+
+    /// ECMA-262 `ToNumeric(value)`: returns a Number or BigInt `JsValue`.
+    pub fn to_numeric(&mut self, val: JsValue) -> JsResult<JsValue> {
+        if val.is_number() || val.is_bigint() {
+            return Ok(val);
+        }
+        let prim = self.to_primitive_hint(val, ToPrimitiveHint::Number)?;
+        if prim.is_bigint() {
+            return Ok(prim);
+        }
+        Ok(JsValue::from_number(self.to_number(prim)?))
+    }
+
+    /// ECMA-262 `ToBigInt(argument)`.
+    pub fn to_bigint(&mut self, val: JsValue) -> JsResult<crate::bigint::JsBigInt> {
+        let prim = self.to_primitive_hint(val, ToPrimitiveHint::Number)?;
+        if let Some(br) = prim.as_bigint_ref() {
+            return Ok(self.heap.get_bigint(br).clone());
+        }
+        if let Some(b) = prim.as_bool() {
+            return Ok(if b {
+                crate::bigint::JsBigInt::one()
+            } else {
+                crate::bigint::JsBigInt::zero()
+            });
+        }
+        if let Some(sr) = prim.as_string_ref() {
+            let s = self.heap.get_string(sr).to_rust_string_lossy();
+            if let Some(bi) = crate::bigint::JsBigInt::parse_js_string(&s) {
+                return Ok(bi);
+            }
+            self.throw_syntax_error(&format!("Cannot convert {s} to a BigInt"));
+            return Err(JsThrow);
+        }
+        self.throw_type_error("Cannot convert value to a BigInt");
+        Err(JsThrow)
     }
 
     pub fn to_js_string(&mut self, val: JsValue) -> JsResult<crate::js_string::JsString> {
@@ -2446,6 +2502,11 @@ impl Runtime {
                 if val.lo_u32() != 0 { "true" } else { "false" }.to_owned(),
             )),
             TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).clone()),
+            TAG_BIGINT => Ok(crate::js_string::JsString::Ascii(
+                self.heap
+                    .get_bigint(GcRef(val.lo_u32()))
+                    .to_radix_string(10),
+            )),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a string");
                 Err(JsThrow)
@@ -2473,6 +2534,10 @@ impl Runtime {
                 .heap
                 .get_string(GcRef(val.lo_u32()))
                 .to_rust_string_lossy()),
+            TAG_BIGINT => Ok(self
+                .heap
+                .get_bigint(GcRef(val.lo_u32()))
+                .to_radix_string(10)),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a string");
                 Err(JsThrow)
@@ -2521,6 +2586,9 @@ impl Runtime {
             TAG_BOOL | TAG_OBJECT | TAG_SYMBOL => a.to_bits() == b.to_bits(),
             TAG_STRING => {
                 self.heap.get_string(GcRef(a.lo_u32())) == self.heap.get_string(GcRef(b.lo_u32()))
+            }
+            TAG_BIGINT => {
+                self.heap.get_bigint(GcRef(a.lo_u32())) == self.heap.get_bigint(GcRef(b.lo_u32()))
             }
             _ => false,
         }
@@ -2586,6 +2654,10 @@ impl Runtime {
             let h = self.heap.get_string(s_ref).hash_fnv1a();
             return splitmix64(h ^ 0x5354_5249_4e47_0002);
         }
+        if let Some(b_ref) = v.as_bigint_ref() {
+            let h = self.heap.get_bigint(b_ref).hash_fnv1a();
+            return splitmix64(h ^ 0x4249_4749_4e54_0003);
+        }
         splitmix64(v.to_bits())
     }
 
@@ -2607,6 +2679,22 @@ impl Runtime {
             let na = self.to_number(a)?;
             return Ok(na == b.as_number().unwrap());
         }
+        if let (Some(br), Some(sr)) = (a.as_bigint_ref(), b.as_string_ref()) {
+            let s = self.heap.get_string(sr).to_rust_string_lossy();
+            return Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .is_some_and(|bi| *self.heap.get_bigint(br) == bi));
+        }
+        if let (Some(sr), Some(br)) = (a.as_string_ref(), b.as_bigint_ref()) {
+            let s = self.heap.get_string(sr).to_rust_string_lossy();
+            return Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .is_some_and(|bi| bi == *self.heap.get_bigint(br)));
+        }
+        if let (Some(br), Some(nb)) = (a.as_bigint_ref(), b.as_number()) {
+            return Ok(self.heap.get_bigint(br).cmp_f64(nb) == Some(std::cmp::Ordering::Equal));
+        }
+        if let (Some(na), Some(br)) = (a.as_number(), b.as_bigint_ref()) {
+            return Ok(self.heap.get_bigint(br).cmp_f64(na) == Some(std::cmp::Ordering::Equal));
+        }
         if let Some(ba) = a.as_bool() {
             let na = JsValue::from_i32(i32::from(ba));
             return self.abstract_eq(na, b);
@@ -2615,11 +2703,11 @@ impl Runtime {
             let nb = JsValue::from_i32(i32::from(bb));
             return self.abstract_eq(a, nb);
         }
-        if (a.is_string() || a.is_number() || a.is_symbol()) && b.is_object() {
+        if (a.is_string() || a.is_number() || a.is_bigint() || a.is_symbol()) && b.is_object() {
             let pb = self.to_primitive_hint(b, ToPrimitiveHint::Default)?;
             return self.abstract_eq(a, pb);
         }
-        if a.is_object() && (b.is_string() || b.is_number() || b.is_symbol()) {
+        if a.is_object() && (b.is_string() || b.is_number() || b.is_bigint() || b.is_symbol()) {
             let pa = self.to_primitive_hint(a, ToPrimitiveHint::Default)?;
             return self.abstract_eq(pa, b);
         }
@@ -2684,40 +2772,131 @@ impl Runtime {
                 self.alloc_string(out)
             })
         } else {
-            self.to_number(lp)
-                .and_then(|a| self.to_number(rp).map(|b| JsValue::from_number(a + b)))
+            self.to_numeric(lp).and_then(|a| {
+                self.to_numeric(rp).and_then(|b| {
+                    if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+                        let sum = self.heap.get_bigint(la).add(self.heap.get_bigint(rb));
+                        Ok(self.alloc_bigint(sum))
+                    } else if a.is_bigint() || b.is_bigint() {
+                        self.throw_type_error(
+                            "Cannot mix BigInt and other types, use explicit conversions",
+                        );
+                        Err(JsThrow)
+                    } else {
+                        Ok(JsValue::from_number(
+                            a.as_number().unwrap() + b.as_number().unwrap(),
+                        ))
+                    }
+                })
+            })
         };
         self.shadow.pop_to(saved_sp);
         res
     }
 
+    fn pair_numeric(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<(JsValue, JsValue)> {
+        let a = self.to_numeric(lhs)?;
+        let saved = self.shadow.sp();
+        if self.shadow.push(a).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let b = match self.to_numeric(rhs) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved);
+                return Err(JsThrow);
+            }
+        };
+        self.shadow.pop_to(saved);
+        if a.is_bigint() != b.is_bigint() {
+            self.throw_type_error("Cannot mix BigInt and other types, use explicit conversions");
+            return Err(JsThrow);
+        }
+        Ok((a, b))
+    }
+
+    pub fn op_neg(&mut self, val: JsValue) -> JsResult<JsValue> {
+        let n = self.to_numeric(val)?;
+        if let Some(br) = n.as_bigint_ref() {
+            let neg = self.heap.get_bigint(br).negate();
+            return Ok(self.alloc_bigint(neg));
+        }
+        Ok(JsValue::from_number(-n.as_number().unwrap()))
+    }
+
     pub fn op_sub(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a - b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).sub(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() - b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_mul(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a * b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).mul(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() * b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_div(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a / b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).div_rem(self.heap.get_bigint(rb)) {
+                Ok((q, _)) => Ok(self.alloc_bigint(q)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() / b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_mod(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a % b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).div_rem(self.heap.get_bigint(rb)) {
+                Ok((_, r)) => Ok(self.alloc_bigint(r)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() % b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_pow(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).pow(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        let a = a.as_number().unwrap();
+        let b = b.as_number().unwrap();
         if b.is_nan() {
             return Ok(JsValue::from_number(f64::NAN));
         }
@@ -2731,43 +2910,88 @@ impl Runtime {
     }
 
     pub fn op_bit_and(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_int32(self.to_number(rhs)?);
-        Ok(JsValue::from_i32(a & b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).bit_and(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_i32(
+            to_int32(a.as_number().unwrap()) & to_int32(b.as_number().unwrap()),
+        ))
     }
 
     pub fn op_bit_or(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_int32(self.to_number(rhs)?);
-        Ok(JsValue::from_i32(a | b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).bit_or(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_i32(
+            to_int32(a.as_number().unwrap()) | to_int32(b.as_number().unwrap()),
+        ))
     }
 
     pub fn op_bit_xor(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_int32(self.to_number(rhs)?);
-        Ok(JsValue::from_i32(a ^ b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).bit_xor(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_i32(
+            to_int32(a.as_number().unwrap()) ^ to_int32(b.as_number().unwrap()),
+        ))
     }
 
     pub fn op_shl(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_uint32(self.to_number(rhs)?) & 0x1f;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).shl(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        let a = to_int32(a.as_number().unwrap());
+        let b = to_uint32(b.as_number().unwrap()) & 0x1f;
         Ok(JsValue::from_i32(a.wrapping_shl(b)))
     }
 
     pub fn op_shr(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_uint32(self.to_number(rhs)?) & 0x1f;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).shr(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        let a = to_int32(a.as_number().unwrap());
+        let b = to_uint32(b.as_number().unwrap()) & 0x1f;
         Ok(JsValue::from_i32(a.wrapping_shr(b)))
     }
 
     pub fn op_ushr(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_uint32(self.to_number(lhs)?);
-        let b = to_uint32(self.to_number(rhs)?) & 0x1f;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if a.is_bigint() || b.is_bigint() {
+            self.throw_type_error("BigInts have no unsigned right shift, use >> instead");
+            return Err(JsThrow);
+        }
+        let a = to_uint32(a.as_number().unwrap());
+        let b = to_uint32(b.as_number().unwrap()) & 0x1f;
         Ok(JsValue::from_number(f64::from(a.wrapping_shr(b))))
     }
 
     pub fn op_bit_not(&mut self, val: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(val)?);
+        let n = self.to_numeric(val)?;
+        if let Some(br) = n.as_bigint_ref() {
+            let out = self.heap.get_bigint(br).bit_not();
+            return Ok(self.alloc_bigint(out));
+        }
+        let a = to_int32(n.as_number().unwrap());
         Ok(JsValue::from_i32(!a))
     }
 
@@ -2813,15 +3037,41 @@ impl Runtime {
             let a = self.heap.get_string(sx);
             let b = self.heap.get_string(sy);
             Ok(Some(a < b))
+        } else if let (Some(bx), Some(sy)) = (px.as_bigint_ref(), py.as_string_ref()) {
+            let s = self.heap.get_string(sy).to_rust_string_lossy();
+            Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .map(|by| *self.heap.get_bigint(bx) < by))
+        } else if let (Some(sx), Some(by)) = (px.as_string_ref(), py.as_bigint_ref()) {
+            let s = self.heap.get_string(sx).to_rust_string_lossy();
+            Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .map(|bx| bx < *self.heap.get_bigint(by)))
         } else {
-            self.to_number(px).and_then(|nx| {
-                self.to_number(py).map(|ny| {
-                    if nx.is_nan() || ny.is_nan() {
-                        None
-                    } else {
-                        Some(nx < ny)
-                    }
-                })
+            self.to_numeric(px).and_then(|nx| {
+                self.to_numeric(py)
+                    .map(|ny| match (nx.as_bigint_ref(), ny.as_bigint_ref()) {
+                        (Some(bx), Some(by)) => {
+                            Some(self.heap.get_bigint(bx) < self.heap.get_bigint(by))
+                        }
+                        (Some(bx), None) => self
+                            .heap
+                            .get_bigint(bx)
+                            .cmp_f64(ny.as_number().unwrap())
+                            .map(|ord| ord == std::cmp::Ordering::Less),
+                        (None, Some(by)) => self
+                            .heap
+                            .get_bigint(by)
+                            .cmp_f64(nx.as_number().unwrap())
+                            .map(|ord| ord == std::cmp::Ordering::Greater),
+                        (None, None) => {
+                            let fx = nx.as_number().unwrap();
+                            let fy = ny.as_number().unwrap();
+                            if fx.is_nan() || fy.is_nan() {
+                                None
+                            } else {
+                                Some(fx < fy)
+                            }
+                        }
+                    })
             })
         };
         self.shadow.pop_to(saved_sp);

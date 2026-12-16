@@ -273,6 +273,7 @@ pub enum Expr {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(String),
     Str(JsString),
     RegExp {
         pattern: String,

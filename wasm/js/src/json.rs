@@ -75,6 +75,10 @@ fn stringify_value_rooted(
         rt.heap.get_string(s_ref).write_json_quoted(&mut out);
         return Ok(Some(out));
     }
+    if val.is_bigint() {
+        rt.throw_type_error("Do not know how to serialize a BigInt");
+        return Err(JsThrow);
+    }
     if val.is_undefined() || val.is_symbol() {
         return Ok(None);
     }

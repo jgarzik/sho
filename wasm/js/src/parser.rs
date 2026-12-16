@@ -576,6 +576,12 @@ impl Parser {
                 self.bump();
                 Ok(PropKey::Num(n))
             }
+            TokenKind::BigInt(raw) => {
+                self.bump();
+                let bi = crate::bigint::JsBigInt::parse_literal(&raw)
+                    .ok_or_else(|| format!("SyntaxError: invalid BigInt literal `{raw}n`"))?;
+                Ok(PropKey::Str(bi.to_radix_string(10)))
+            }
             _ => {
                 let name = self.parse_prop_name_ident()?;
                 Ok(PropKey::Ident(name))
@@ -1750,6 +1756,10 @@ impl Parser {
             TokenKind::Number(n) => {
                 self.bump();
                 Ok(Expr::Number(n))
+            }
+            TokenKind::BigInt(raw) => {
+                self.bump();
+                Ok(Expr::BigInt(raw))
             }
             TokenKind::Str(s) => {
                 self.bump();
