@@ -5,8 +5,8 @@ embeddable execution substrate for a WASM-native headless browser. The core
 engine compiles WebAssembly directly to position-independent x86-64-v3 machine
 code with zero external WASM or compiler crates in the runtime, hosting
 isolated guest components (including `sho_js.wasm`, a pure-Rust JavaScript
-engine that compiles ES6+ directly to WebAssembly at runtime) on a preemptive,
-`io_uring`-backed SMP scheduler.
+engine that compiles standard ECMAScript directly to WebAssembly at runtime) on
+a preemptive, `io_uring`-backed SMP scheduler.
 
 Specializing for `x86-64-v3` Linux 6.1+ lets `sho` use hardware instructions
 and kernel primitives directly:
@@ -38,11 +38,9 @@ and kernel primitives directly:
 - Full WebAssembly Core 3.0 execution (including WasmGC and typed function
   references) verified against the official Core 3.0 `.wast` specification
   suite and pure-Rust differential fuzzing (`examples/fuzz_runner.rs`), and
-  standard ECMAScript execution (class fields/private members/static blocks,
-  `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/`Atomics`,
-  foundational `Intl` and `Temporal`, `wasm/unicode`, ES2024 RegExp, ES
-  modules, `ShadowRealm`, and the `WebAssembly` JS API) verified against
-  hash-locked upstream TC39 Test262 suites.
+  standard ECMAScript execution (compiled JS-to-WASM, ES2024 RegExp, Unicode
+  17.0.0, ES modules, `ShadowRealm`, `WebAssembly` JS API, and foundational
+  `Intl`/`Temporal`) verified against hash-locked upstream TC39 Test262 suites.
 
 ## Goals
 
@@ -102,6 +100,7 @@ cargo test --workspace --release --locked
 |---|---|
 | Architects | [DESIGN.md](DESIGN.md): WasmKit API, AOT, `io_uring`, JIT |
 | Contributors | [CONTRIBUTING.md](CONTRIBUTING.md): setup, tests, rules |
+| Performance | [doc/benchmark.md](doc/benchmark.md): A/B harness and counters |
 | Planning | [doc/roadmap.md](doc/roadmap.md): open milestones and priorities |
 | Agents | [AGENTS.md](AGENTS.md): repository invariants |
 
