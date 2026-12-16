@@ -3,7 +3,7 @@
 
 use crate::compiler::eval_script_source;
 use crate::gc::{
-    GenResumeKind, JsEnv, JsFunction, JsObject, ObjectKind, PropertyAttrs, SuspendKind,
+    GenResumeKind, JsEnv, JsFunction, JsObject, ObjectKind, PrivateKind, PropertyAttrs, SuspendKind,
 };
 use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
@@ -886,6 +886,7 @@ pub extern "C" fn js_rt_new_object_shape(
             sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Ordinary,
+            private_slots: None,
         });
         rt.shadow.set(dst as usize, JsValue::from_object(r));
     });
@@ -1216,6 +1217,249 @@ pub extern "C" fn js_rt_get_super_prop(
         match res {
             Ok(v) => {
                 rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_super_prop_static(
+    rt_ptr: u32,
+    super_ctor_slot: u32,
+    this_slot: u32,
+    key_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let sup_ctor = rt.shadow.get(super_ctor_slot as usize);
+        let this_val = rt.shadow.get(this_slot as usize);
+        let key = rt.shadow.get(key_slot as usize);
+        let res = rt
+            .to_property_key(key)
+            .and_then(|sym| rt.get_property_sym_with_receiver(sup_ctor, sym, this_val));
+        match res {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_alloc_private_brand(rt_ptr: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let id = rt.alloc_private_brand();
+        rt.shadow
+            .set(dst as usize, JsValue::from_number(f64::from(id)));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_new_private_name(
+    rt_ptr: u32,
+    brand_slot: u32,
+    is_static: u32,
+    kind_tag: u32,
+    owner_slot: u32,
+    dst: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        let brand_val = rt.shadow.get(brand_slot as usize);
+        let brand_id = brand_val.as_number().map_or(0, |n| n as u32);
+        let owner_ctor = if is_static != 0 {
+            rt.shadow.get(owner_slot as usize).as_object_ref()
+        } else {
+            None
+        };
+        let kind = match kind_tag {
+            0 => PrivateKind::Field,
+            1 => PrivateKind::Method(JsValue::UNDEFINED),
+            _ => PrivateKind::Accessor {
+                get: None,
+                set: None,
+            },
+        };
+        let pn = rt.alloc_private_name(brand_id, is_static != 0, owner_ctor, kind);
+        rt.shadow.set(dst as usize, pn);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_private_elem_fn(
+    rt_ptr: u32,
+    priv_slot: u32,
+    fn_slot: u32,
+    role_tag: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        let priv_val = rt.shadow.get(priv_slot as usize);
+        let fn_val = rt.shadow.get(fn_slot as usize);
+        if let Some(priv_ref) = priv_val.as_object_ref()
+            && let ObjectKind::PrivateName(pn) = &mut rt.heap.get_object_mut(priv_ref).kind
+        {
+            match role_tag {
+                0 => pn.kind = PrivateKind::Method(fn_val),
+                1 => match &mut pn.kind {
+                    PrivateKind::Accessor { get, .. } => *get = Some(fn_val),
+                    _ => {
+                        pn.kind = PrivateKind::Accessor {
+                            get: Some(fn_val),
+                            set: None,
+                        };
+                    }
+                },
+                _ => match &mut pn.kind {
+                    PrivateKind::Accessor { set, .. } => *set = Some(fn_val),
+                    _ => {
+                        pn.kind = PrivateKind::Accessor {
+                            get: None,
+                            set: Some(fn_val),
+                        };
+                    }
+                },
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_private_brand_add(rt_ptr: u32, obj_slot: u32, brand_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let brand_id = rt
+            .shadow
+            .get(brand_slot as usize)
+            .as_number()
+            .map_or(0, |n| n as u32);
+        match rt.private_brand_add(obj, brand_id) {
+            Ok(()) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_private_field_add(
+    rt_ptr: u32,
+    obj_slot: u32,
+    priv_slot: u32,
+    val_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let priv_val = rt.shadow.get(priv_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        match rt.private_field_add(obj, priv_val, val) {
+            Ok(()) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_private_get(rt_ptr: u32, obj_slot: u32, priv_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let priv_val = rt.shadow.get(priv_slot as usize);
+        match rt.private_get(obj, priv_val) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_private_set(
+    rt_ptr: u32,
+    obj_slot: u32,
+    priv_slot: u32,
+    val_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let priv_val = rt.shadow.get(priv_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        match rt.private_set(obj, priv_val, val) {
+            Ok(()) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_private_has(rt_ptr: u32, obj_slot: u32, priv_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let priv_val = rt.shadow.get(priv_slot as usize);
+        match rt.private_has(obj, priv_val) {
+            Ok(b) => {
+                rt.shadow.set(dst as usize, JsValue::from_bool(b));
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_define_data_prop(
+    rt_ptr: u32,
+    obj_slot: u32,
+    key_slot: u32,
+    val_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let key = rt.shadow.get(key_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        match rt.create_data_property_or_throw(obj, key, val) {
+            Ok(()) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_define_class_method(
+    rt_ptr: u32,
+    obj_slot: u32,
+    key_slot: u32,
+    fn_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let key = rt.shadow.get(key_slot as usize);
+        let fn_val = rt.shadow.get(fn_slot as usize);
+        match rt.define_class_method(obj, key, fn_val) {
+            Ok(()) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_to_prop_key_val(rt_ptr: u32, key_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let key = rt.shadow.get(key_slot as usize);
+        let prim = match rt.to_primitive_hint(key, crate::runtime::ToPrimitiveHint::String) {
+            Ok(v) => v,
+            Err(JsThrow) => return 1,
+        };
+        if prim.is_symbol() {
+            rt.shadow.set(dst as usize, prim);
+            return 0;
+        }
+        match rt.to_js_string(prim) {
+            Ok(s) => {
+                let sv = rt.alloc_string(s);
+                rt.shadow.set(dst as usize, sv);
                 0
             }
             Err(JsThrow) => 1,
@@ -1962,16 +2206,17 @@ pub extern "C" fn js_rt_super_call(
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let callee = rt.shadow.get(callee_slot as usize);
-        let this_arg = rt.shadow.get(this_slot as usize);
         let mut args = Vec::with_capacity(argc as usize);
         for i in 0..argc {
             args.push(rt.shadow.get((args_base + i) as usize));
         }
-        let prev = std::mem::replace(&mut rt.in_super_call, true);
-        let res = rt.call_value(callee, this_arg, &args);
-        rt.in_super_call = prev;
+        let new_target = rt.new_target_stack.last().copied().unwrap_or(callee);
+        let res = rt.construct_value_with_new_target(callee, &args, new_target);
         match res {
             Ok(v) => {
+                if v.is_object() {
+                    rt.shadow.set(this_slot as usize, v);
+                }
                 rt.shadow.set(dst as usize, v);
                 0
             }
@@ -1990,7 +2235,6 @@ pub extern "C" fn js_rt_super_call_spread(
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let callee = rt.shadow.get(callee_slot as usize);
-        let this_arg = rt.shadow.get(this_slot as usize);
         let args_arr = rt.shadow.get(args_arr_slot as usize);
         let args = if let Some(r) = args_arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
@@ -1999,11 +2243,13 @@ pub extern "C" fn js_rt_super_call_spread(
         } else {
             Vec::new()
         };
-        let prev = std::mem::replace(&mut rt.in_super_call, true);
-        let res = rt.call_value(callee, this_arg, &args);
-        rt.in_super_call = prev;
+        let new_target = rt.new_target_stack.last().copied().unwrap_or(callee);
+        let res = rt.construct_value_with_new_target(callee, &args, new_target);
         match res {
             Ok(v) => {
+                if v.is_object() {
+                    rt.shadow.set(this_slot as usize, v);
+                }
                 rt.shadow.set(dst as usize, v);
                 0
             }

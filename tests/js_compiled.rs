@@ -3282,3 +3282,193 @@ fn es_typed_array_large_slice_detach_array_seal_freeze_json_and_timer_errors() {
         replies[1]
     );
 }
+
+#[test]
+fn es2022_class_fields_private_members_and_static_blocks() {
+    let replies = eval_batch(&[r##"
+        // 1. Public & private instance fields, private methods, private getters/setters,
+        //    update/compound assignment, optional chaining, and `#x in obj` brand checks
+        class Counter {
+            label = "cnt";
+            uninit;
+            #val = 10;
+            #step = 2;
+            get #doubled() { return this.#val * 2; }
+            set #doubled(v) { this.#val = v / 2; }
+            #bump(n) {
+                this.#val += n;
+                return this.#val;
+            }
+            inc() { return this.#bump(this.#step); }
+            incPre() { return ++this.#val; }
+            incPost() { return this.#val++; }
+            getVal() { return this.#val; }
+            getDoubled() { return this.#doubled; }
+            setDoubled(v) { this.#doubled = v; }
+            static hasPrivate(o) {
+                return (#val in o) && (#bump in o) && (#doubled in o);
+            }
+            static optRead(o) { return o?.#val; }
+        }
+        const c = new Counter();
+        const r1 = [
+            c.label === "cnt",
+            "uninit" in c && c.uninit === undefined,
+            c.getVal() === 10,
+            c.inc() === 12,
+            c.incPre() === 13,
+            c.incPost() === 13 && c.getVal() === 14,
+            c.getDoubled() === 28,
+            (c.setDoubled(100), c.getVal() === 50),
+            Counter.hasPrivate(c) === true,
+            Counter.hasPrivate({}) === false,
+            Counter.optRead(null) === undefined,
+            Counter.optRead(c) === 50,
+            Reflect.ownKeys(c).indexOf("#val") === -1,
+            Object.getOwnPropertyDescriptor(Counter.prototype, "inc").enumerable === false,
+        ].every(Boolean);
+
+        // 2. Static fields, static private fields/methods/accessors, static blocks in source order,
+        //    and static private brand isolation on subclasses
+        const order = [];
+        class BaseStatic {
+            static a = (order.push("a"), 1);
+            static #secret = (order.push("#secret"), 40);
+            static #mul(x) { return x * 2; }
+            static get #acc() { return this.#secret + 2; }
+            static {
+                order.push("block1");
+                this.fromBlock = this.#acc;
+                this.doubled = this.#mul(this.a);
+                this.selfCheck = this === BaseStatic && BaseStatic.#secret === 40;
+            }
+            static b = (order.push("b"), this.fromBlock + 1);
+            static readSecret() { return this.#secret; }
+            static hasSecret(o) { return #secret in o; }
+        }
+        class SubStatic extends BaseStatic {}
+        let subPrivErr = false;
+        try { SubStatic.readSecret(); } catch (e) { subPrivErr = e instanceof TypeError; }
+        const r2 = [
+            order.join(",") === "a,#secret,block1,b",
+            BaseStatic.fromBlock === 42,
+            BaseStatic.doubled === 2,
+            BaseStatic.selfCheck === true,
+            BaseStatic.b === 43,
+            BaseStatic.readSecret() === 40,
+            BaseStatic.hasSecret(BaseStatic) === true,
+            BaseStatic.hasSecret(SubStatic) === false,
+            subPrivErr,
+        ].every(Boolean);
+
+        // 3. Computed field keys evaluate once in source order; DefineOwnProperty bypasses prototype setters;
+        //    field initializers run before constructor body (and after super() in derived classes)
+        const keyLog = [];
+        let setterHit = false;
+        class ProtoBase {
+            set prop(v) { setterHit = true; }
+            a = (keyLog.push("base-field"), 1);
+            constructor() { keyLog.push("base-ctor:" + this.a); }
+        }
+        let kIdx = 0;
+        class Derived extends ProtoBase {
+            ["k" + (++kIdx)] = (keyLog.push("derived-field-k1"), 10);
+            prop = 99;
+            static ["sk" + (++kIdx)] = (keyLog.push("static-field-sk2"), 20);
+            constructor() {
+                keyLog.push("derived-before-super");
+                super();
+                keyLog.push("derived-after-super:" + this.k1 + ":" + this.prop);
+            }
+        }
+        const d1 = new Derived();
+        const d2 = new Derived();
+        const r3 = [
+            !setterHit,
+            d1.k1 === 10 && d2.k1 === 10 && kIdx === 2,
+            d1.prop === 99 && Derived.sk2 === 20,
+            keyLog.join("|") ===
+                "static-field-sk2|derived-before-super|base-field|base-ctor:1|derived-field-k1|derived-after-super:10:99|derived-before-super|base-field|base-ctor:1|derived-field-k1|derived-after-super:10:99",
+        ].every(Boolean);
+
+        // 4. Nested class private shadowing + outer private capture + distinct class-expression brands
+        function makeBox(v) {
+            return class {
+                #x = v;
+                static read(o) { return o.#x; }
+                makeInner() {
+                    const outer = this;
+                    class Inner {
+                        #y = 7;
+                        sum() { return outer.#x + this.#y; }
+                    }
+                    return new Inner();
+                }
+            };
+        }
+        const B1 = makeBox(100);
+        const B2 = makeBox(200);
+        const b1 = new B1();
+        const b2 = new B2();
+        let crossBrandErr = false;
+        try { B1.read(b2); } catch (e) { crossBrandErr = e instanceof TypeError; }
+        const r4 = B1.read(b1) === 100 && B2.read(b2) === 200 && crossBrandErr && b1.makeInner().sum() === 107;
+
+        // 5. Return-override private stamping & double-init TypeError + derived Array subclassing
+        class OverrideBase { constructor(o) { return o; } }
+        class Stamper extends OverrideBase {
+            #tag = "stamped";
+            static read(o) { return o.#tag; }
+        }
+        const plain = {};
+        new Stamper(plain);
+        let doubleInitErr = false;
+        try { new Stamper(plain); } catch (e) { doubleInitErr = e instanceof TypeError; }
+        class MyList extends Array {
+            #label = "list";
+            getLabel() { return this.#label; }
+        }
+        const ml = new MyList(10, 20, 30);
+        const r5 =
+            Stamper.read(plain) === "stamped" &&
+            doubleInitErr &&
+            ml instanceof MyList &&
+            ml instanceof Array &&
+            ml.length === 3 &&
+            ml[1] === 20 &&
+            ml.getLabel() === "list";
+
+        // 6. Early syntax errors rejected at parse time
+        const badSources = [
+            "class C { #a = 1; #a = 2; }",
+            "class C { #constructor() {} }",
+            "class C { constructor = 1; }",
+            "class C { static prototype = 1; }",
+            "class C { #x = 1; m() { delete this.#x; } }",
+            "class C { #x = 1; m() { return this.#missing; } }",
+            "class C { x = arguments; }",
+            "class C { static { arguments; } }",
+            "class C { static { return 1; } }",
+            "class C { static { await 1; } }",
+            "const o = {}; o.#orphan;",
+        ];
+        const r6 = badSources.every(src => {
+            try { eval(src); return false; } catch (e) { return e instanceof SyntaxError; }
+        });
+
+        // 7. Fields named `static`, `get`, `set`, `async` + arrow `this` capture in field initializer
+        class KwFields {
+            static = 1;
+            get = 2;
+            set = 3;
+            async = 4;
+            #v = 55;
+            bound = () => this.#v + this.static;
+        }
+        const kw = new KwFields();
+        const r7 = kw.static === 1 && kw.get === 2 && kw.set === 3 && kw.async === 4 && kw.bound() === 56;
+
+        JSON.stringify([r1, r2, r3, r4, r5, r6, r7]);
+        "##]);
+    assert_eq!(replies[0], "[true,true,true,true,true,true,true]");
+}

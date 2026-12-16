@@ -1042,6 +1042,36 @@ pub struct TypedArrayData {
     pub length: usize,
 }
 
+/// Internal kind of an ES2022 class private element (`#field`, `#method`, or `get/set #prop`).
+#[derive(Clone, Debug)]
+pub enum PrivateKind {
+    Field,
+    Method(JsValue),
+    Accessor {
+        get: Option<JsValue>,
+        set: Option<JsValue>,
+    },
+}
+
+/// Internal GC-managed ES2022 `PrivateName` record bound in a class's lexical
+/// `PrivateEnvironment`. Distinct class evaluations allocate distinct records
+/// with distinct `GcRef` identities.
+#[derive(Clone, Debug)]
+pub struct PrivateNameData {
+    pub brand_id: u32,
+    pub is_static: bool,
+    pub owner_ctor: Option<GcRef>,
+    pub kind: PrivateKind,
+}
+
+/// Per-object invisible ES2022 `[[PrivateElements]]` storage allocated lazily
+/// only for objects that receive private fields or private method/accessor brands.
+#[derive(Clone, Debug, Default)]
+pub struct PrivateStorage {
+    pub brands: Vec<u32>,
+    pub fields: Vec<(GcRef, JsValue)>,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -1081,6 +1111,8 @@ pub enum ObjectKind {
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
     PromiseAllCounter(usize),
+    /// Internal ES2022 class `PrivateName` lexical binding (never exposed to JS).
+    PrivateName(PrivateNameData),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -1096,6 +1128,7 @@ pub struct JsObject {
     pub sealed_elements: bool,
     pub frozen_elements: bool,
     pub kind: ObjectKind,
+    pub private_slots: Option<Box<PrivateStorage>>,
 }
 
 impl JsObject {
@@ -1108,6 +1141,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Ordinary,
+            private_slots: None,
         }
     }
 
@@ -1120,6 +1154,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Array(elems),
+            private_slots: None,
         }
     }
 
@@ -1132,6 +1167,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Function(func),
+            private_slots: None,
         }
     }
 
@@ -1538,6 +1574,14 @@ impl Heap {
                                     children.push(c);
                                 }
                             }
+                            if let Some(ps) = &obj.private_slots {
+                                for &(k_ref, val) in &ps.fields {
+                                    children.push(k_ref);
+                                    if let Some(c) = val.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
                             match &obj.kind {
                                 ObjectKind::Ordinary | ObjectKind::Error { .. } => {}
                                 ObjectKind::Array(elems) => {
@@ -1792,6 +1836,27 @@ impl Heap {
                                 }
                                 ObjectKind::TypedArray(ta) => {
                                     children.push(ta.buffer);
+                                }
+                                ObjectKind::PrivateName(pn) => {
+                                    if let Some(owner) = pn.owner_ctor {
+                                        children.push(owner);
+                                    }
+                                    match &pn.kind {
+                                        PrivateKind::Field => {}
+                                        PrivateKind::Method(v) => {
+                                            if let Some(c) = v.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                        }
+                                        PrivateKind::Accessor { get, set } => {
+                                            if let Some(c) = get.and_then(JsValue::as_gc_ref) {
+                                                children.push(c);
+                                            }
+                                            if let Some(c) = set.and_then(JsValue::as_gc_ref) {
+                                                children.push(c);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

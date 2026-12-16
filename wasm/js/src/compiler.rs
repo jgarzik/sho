@@ -20,9 +20,9 @@ use crate::abi::{
     UNOP_NEG, UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
 };
 use crate::ast::{
-    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElemKind, ClassNode, ExportDefaultKind,
-    Expr, ForEachLeft, ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey,
-    Stmt, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
+    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElem, ClassElemKind, ClassNode,
+    ExportDefaultKind, Expr, ForEachLeft, ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern,
+    Program, PropKey, Stmt, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
 use crate::gc::{PropertyAttrs, ShapeTable, SuspendKind};
 use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
@@ -803,6 +803,19 @@ impl<'a> ModuleCompiler<'a> {
         is_constructor: bool,
         is_fn_expr: bool,
     ) -> Result<u32, String> {
+        self.compile_nested_function_ex(func, outer_envs, is_constructor, is_fn_expr, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_nested_function_ex(
+        &mut self,
+        func: &FuncNode,
+        outer_envs: &[Vec<EnvVarInfo>],
+        is_constructor: bool,
+        is_fn_expr: bool,
+        in_static_class_member: bool,
+        base_ctor_init_fields: bool,
+    ) -> Result<u32, String> {
         // ECMA-262 ExpectedArgumentCount: count params before the first default initializer.
         let arity = func
             .params
@@ -821,7 +834,7 @@ impl<'a> ModuleCompiler<'a> {
         let slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
-        let body = self.compile_function_body(
+        let body = self.compile_function_body_ex(
             fn_idx,
             &func.params,
             func.rest.as_deref(),
@@ -838,7 +851,146 @@ impl<'a> ModuleCompiler<'a> {
                 None
             },
             outer_envs,
+            in_static_class_member,
+            base_ctor_init_fields,
         )?;
+        self.wasm.set_defined_func_body(slot_idx, body);
+        Ok(fn_idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_instance_init_function(
+        &mut self,
+        has_instance_brand: bool,
+        instance_fields: &[(Option<usize>, &PropKey, Option<&Expr>, bool)],
+        outer_envs: &[Vec<EnvVarInfo>],
+    ) -> Result<u32, String> {
+        let fn_idx = self.reserve_func(PendingFuncMeta {
+            arity: 0,
+            is_arrow: false,
+            is_constructor: false,
+            is_strict: true,
+            is_generator: false,
+            is_async: false,
+            name: String::new(),
+        });
+        let slot_idx = self
+            .wasm
+            .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
+
+        let mut captured_names = HashSet::new();
+        let mut arrow_uses_this = false;
+        for &(_, _, init, _) in instance_fields {
+            if let Some(expr) = init {
+                collect_captures_in_expr(expr, false, &mut captured_names, &mut arrow_uses_this);
+            }
+        }
+        if arrow_uses_this {
+            captured_names.insert("$this".to_owned());
+        }
+        let has_direct_eval = instance_fields
+            .iter()
+            .any(|&(_, _, init, _)| init.is_some_and(expr_has_direct_eval));
+
+        let mut fc = FuncCompiler::new(
+            self,
+            fn_idx,
+            true,
+            false,
+            false,
+            has_direct_eval,
+            false,
+            false,
+            false,
+            captured_names,
+            outer_envs.to_vec(),
+        );
+        fc.ret_tmp_slot = fc.alloc_slot();
+        fc.body.local_get(P_ENV);
+        fc.body.local_set(fc.l_cur_env);
+        fc.body.i32_const(ABRUPT_NORMAL);
+        fc.body.local_set(fc.l_abrupt);
+        fc.body.block_void();
+        fc.wasm_depth += 1;
+        fc.targets.push(CtrlTarget::FuncExit {
+            wasm_depth: fc.wasm_depth,
+        });
+
+        let mut env_vars = Vec::new();
+        if arrow_uses_this {
+            env_vars.push(("$this".to_owned(), false));
+        }
+        fc.push_scope_ex(env_vars, has_direct_eval, true);
+        if arrow_uses_this {
+            let tmp = fc.alloc_slot();
+            fc.emit_copy_abs_param_to_rel(P_THIS, tmp);
+            fc.emit_var_init("$this", tmp)?;
+        }
+
+        let this_slot = fc.alloc_slot();
+        fc.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+
+        if has_instance_brand {
+            let brand_slot = fc.alloc_slot();
+            fc.emit_var_get("\0brand", brand_slot)?;
+            let f_brand = fc.mc.import_fn("js_rt_private_brand_add", 3, true);
+            fc.body.local_get(P_RT);
+            fc.emit_abs_slot(this_slot);
+            fc.emit_abs_slot(brand_slot);
+            fc.body.call(f_brand);
+            fc.emit_check_throw();
+        }
+
+        let key_slot = fc.alloc_slot();
+        let val_slot = fc.alloc_slot();
+        for &(fkey_idx, key, init, is_private) in instance_fields {
+            if let Some(expr) = init {
+                fc.compile_expr(expr, val_slot)?;
+            } else {
+                fc.emit_store_undefined(val_slot);
+            }
+            if is_private {
+                if let PropKey::Private(pname) = key {
+                    let pvar = format!("\0priv:{pname}");
+                    fc.emit_var_get(&pvar, key_slot)?;
+                    let f_add = fc.mc.import_fn("js_rt_private_field_add", 4, true);
+                    fc.body.local_get(P_RT);
+                    fc.emit_abs_slot(this_slot);
+                    fc.emit_abs_slot(key_slot);
+                    fc.emit_abs_slot(val_slot);
+                    fc.body.call(f_add);
+                    fc.emit_check_throw();
+                }
+            } else {
+                if let Some(idx) = fkey_idx {
+                    let fvar = format!("\0fkey_{idx}");
+                    fc.emit_var_get(&fvar, key_slot)?;
+                } else {
+                    fc.compile_prop_key_to_slot(key, key_slot)?;
+                }
+                let f_def = fc.mc.import_fn("js_rt_define_data_prop", 4, true);
+                fc.body.local_get(P_RT);
+                fc.emit_abs_slot(this_slot);
+                fc.emit_abs_slot(key_slot);
+                fc.emit_abs_slot(val_slot);
+                fc.body.call(f_def);
+                fc.emit_check_throw();
+            }
+        }
+
+        fc.emit_store_undefined(fc.ret_tmp_slot);
+        fc.pop_scope();
+        fc.body.end();
+        fc.wasm_depth -= 1;
+        fc.targets.pop();
+        fc.emit_copy_rel_to_abs_param(fc.ret_tmp_slot, P_RET);
+        fc.body.local_get(P_RT);
+        fc.body.local_get(fc.l_frame_base);
+        fc.body.i32_store(2, 0);
+        fc.body.local_get(fc.l_abrupt);
+        fc.body.i32_const(ABRUPT_THROW);
+        fc.body.i32_eq();
+        let body = fc.finish()?;
         self.wasm.set_defined_func_body(slot_idx, body);
         Ok(fn_idx)
     }
@@ -858,6 +1010,42 @@ impl<'a> ModuleCompiler<'a> {
         is_async: bool,
         self_expr_name: Option<&str>,
         outer_envs: &[Vec<EnvVarInfo>],
+    ) -> Result<FuncBody, String> {
+        self.compile_function_body_ex(
+            fn_idx,
+            params,
+            rest,
+            stmts,
+            is_strict,
+            is_script,
+            is_direct_eval,
+            is_arrow,
+            is_generator,
+            is_async,
+            self_expr_name,
+            outer_envs,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_function_body_ex(
+        &mut self,
+        fn_idx: u32,
+        params: &[Pattern],
+        rest: Option<&Pattern>,
+        stmts: &[Stmt],
+        is_strict: bool,
+        is_script: bool,
+        is_direct_eval: bool,
+        is_arrow: bool,
+        is_generator: bool,
+        is_async: bool,
+        self_expr_name: Option<&str>,
+        outer_envs: &[Vec<EnvVarInfo>],
+        in_static_class_member: bool,
+        base_ctor_init_fields: bool,
     ) -> Result<FuncBody, String> {
         // Analyze names referenced inside nested functions to decide which
         // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
@@ -897,6 +1085,8 @@ impl<'a> ModuleCompiler<'a> {
             captured_names,
             outer_envs.to_vec(),
         );
+        fc.in_static_class_member = in_static_class_member;
+        fc.base_ctor_init_fields = base_ctor_init_fields;
 
         fc.compile_body(
             params,
@@ -1074,10 +1264,29 @@ fn collect_captures_in_class(
         collect_captures_in_func(ctor, out, arrow_this);
     }
     for el in &c.elems {
-        if let PropKey::Computed(e) = &el.key {
-            collect_captures_in_expr(e, in_nested, out, arrow_this);
+        match el {
+            ClassElem::Method { key, func, .. } => {
+                if let PropKey::Computed(e) = key {
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
+                }
+                collect_captures_in_func(func, out, arrow_this);
+            }
+            ClassElem::Field { key, init, .. } => {
+                if let PropKey::Computed(e) = key {
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
+                }
+                if let Some(expr) = init {
+                    let mut dummy_this = false;
+                    collect_captures_in_expr(expr, true, out, &mut dummy_this);
+                }
+            }
+            ClassElem::StaticBlock(stmts) => {
+                let mut dummy_this = false;
+                for s in stmts {
+                    collect_captures_in_stmt(s, true, out, &mut dummy_this);
+                }
+            }
         }
-        collect_captures_in_func(&el.func, out, arrow_this);
     }
 }
 
@@ -1276,9 +1485,17 @@ fn collect_captures_in_expr(
         }
         Expr::Member { obj, prop, .. } => {
             collect_captures_in_expr(obj, in_nested, out, arrow_this);
-            if let MemberProp::Computed(e) = prop {
-                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            match prop {
+                MemberProp::Computed(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
+                MemberProp::Private(name) => {
+                    out.insert(format!("\0priv:{name}"));
+                }
+                MemberProp::Named(_) => {}
             }
+        }
+        Expr::PrivateIn { name, rhs } => {
+            out.insert(format!("\0priv:{name}"));
+            collect_captures_in_expr(rhs, in_nested, out, arrow_this);
         }
         Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
             collect_captures_in_expr(callee, in_nested, out, arrow_this);
@@ -1459,6 +1676,7 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
         Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
             expr_references_ident(a, target) || expr_references_ident(b, target)
         }
+        Expr::PrivateIn { rhs, .. } => expr_references_ident(rhs, target),
         Expr::Assign { left, right, .. } => {
             let l = match left {
                 AssignTarget::Ident(n) => n == target,
@@ -1489,7 +1707,7 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
             CallArg::Expr(e) | CallArg::Spread(e) => expr_references_ident(e, target),
         }),
         Expr::SuperMember(MemberProp::Computed(e)) => expr_references_ident(e, target),
-        Expr::SuperMember(MemberProp::Named(_)) => false,
+        Expr::SuperMember(MemberProp::Named(_) | MemberProp::Private(_)) => false,
         Expr::Yield { arg, .. } => arg
             .as_deref()
             .is_some_and(|e| expr_references_ident(e, target)),
@@ -1540,9 +1758,16 @@ fn func_has_direct_eval(f: &FuncNode) -> bool {
 fn class_has_direct_eval(c: &ClassNode) -> bool {
     c.super_class.as_deref().is_some_and(expr_has_direct_eval)
         || c.constructor.as_ref().is_some_and(func_has_direct_eval)
-        || c.elems.iter().any(|el| {
-            matches!(&el.key, PropKey::Computed(e) if expr_has_direct_eval(e))
-                || func_has_direct_eval(&el.func)
+        || c.elems.iter().any(|el| match el {
+            ClassElem::Method { key, func, .. } => {
+                matches!(key, PropKey::Computed(e) if expr_has_direct_eval(e))
+                    || func_has_direct_eval(func)
+            }
+            ClassElem::Field { key, init, .. } => {
+                matches!(key, PropKey::Computed(e) if expr_has_direct_eval(e))
+                    || init.as_ref().is_some_and(expr_has_direct_eval)
+            }
+            ClassElem::StaticBlock(stmts) => stmts_have_direct_eval(stmts),
         })
 }
 
@@ -1664,6 +1889,7 @@ fn expr_has_direct_eval(expr: &Expr) -> bool {
         Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
             expr_has_direct_eval(a) || expr_has_direct_eval(b)
         }
+        Expr::PrivateIn { rhs, .. } => expr_has_direct_eval(rhs),
         Expr::Assign { left, right, .. } => {
             target_has_direct_eval(left) || expr_has_direct_eval(right)
         }
@@ -1697,7 +1923,7 @@ fn expr_has_direct_eval(expr: &Expr) -> bool {
             CallArg::Expr(e) | CallArg::Spread(e) => expr_has_direct_eval(e),
         }),
         Expr::SuperMember(MemberProp::Computed(e)) => expr_has_direct_eval(e),
-        Expr::SuperMember(MemberProp::Named(_)) => false,
+        Expr::SuperMember(MemberProp::Named(_) | MemberProp::Private(_)) => false,
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_direct_eval),
     }
 }
@@ -2028,6 +2254,10 @@ struct FuncCompiler<'a, 'b> {
     gen_this_slot: u32,
     gen_abrupt_slot: u32,
     gen_exit_pc: u32,
+    /// True when compiling a static class method, static field initializer, or `static { ... }` block.
+    in_static_class_member: bool,
+    /// True when compiling a base class constructor that must invoke `"\0init_fields"` on `this` at entry.
+    base_ctor_init_fields: bool,
 }
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
@@ -2114,6 +2344,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             gen_this_slot: 0,
             gen_abrupt_slot: 0,
             gen_exit_pc: 0,
+            in_static_class_member: false,
+            base_ctor_init_fields: false,
         }
     }
 
@@ -3027,6 +3259,31 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.call(f_nt);
             }
             self.emit_var_init("$new_target", tmp)?;
+        }
+
+        // Base class constructor: initialize instance fields & private brands on `this`
+        // before parameter defaults and constructor body per ECMA-262 [[Construct]].
+        if self.base_ctor_init_fields && self.resolve_var("\0init_fields").is_some() {
+            let init_fn_slot = self.alloc_slot();
+            let this_copy = self.alloc_slot();
+            let dummy_dst = self.alloc_slot();
+            self.emit_var_get("\0init_fields", init_fn_slot)?;
+            self.emit_copy_abs_param_to_rel(P_THIS, this_copy);
+            self.emit_is_nullish_i32(init_fn_slot);
+            self.body.i32_eqz();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            let f_call = self.mc.import_fn("js_rt_call", 6, true);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(init_fn_slot);
+            self.emit_abs_slot(this_copy);
+            self.emit_abs_slot(dummy_dst);
+            self.body.i32_const(0);
+            self.emit_abs_slot(dummy_dst);
+            self.body.call(f_call);
+            self.emit_check_throw();
+            self.body.end();
+            self.wasm_depth -= 1;
         }
 
         // Allocate remaining non-captured function bindings.
@@ -6223,6 +6480,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             PropKey::Computed(e) => self.compile_expr(e, dst),
+            PropKey::Private(s) => Err(format!("SyntaxError: unexpected private name `{s}`")),
         }
     }
 
@@ -6661,6 +6919,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.compile_expr(rhs, r)?;
                 self.emit_binop(*op, l, r, dst)
             }
+            Expr::PrivateIn { name, rhs } => {
+                let priv_slot = self.alloc_slot();
+                let obj_slot = self.alloc_slot();
+                let pvar = format!("\0priv:{name}");
+                self.emit_var_get(&pvar, priv_slot)?;
+                self.compile_expr(rhs, obj_slot)?;
+                let f = self.mc.import_fn("js_rt_private_has", 4, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(obj_slot);
+                self.emit_abs_slot(priv_slot);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
             Expr::Logical(op, lhs, rhs) => {
                 self.compile_expr(lhs, dst)?;
                 if self.is_suspendable() {
@@ -6824,6 +7097,36 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
                 }
                 self.emit_invoke_with_args(sup_slot, this_slot, args, dst, InvokeKind::SuperCall)?;
+                // Update active `this` binding from `super()` result.
+                if self.is_suspendable() {
+                    self.emit_copy_rel_to_rel(dst, self.gen_this_slot);
+                } else {
+                    self.emit_copy_rel_to_abs_param(dst, P_THIS);
+                }
+                if self.resolve_var("$this").is_some() {
+                    self.emit_var_set("$this", dst)?;
+                }
+                // Derived class: initialize instance fields & private brands right after `super(...)`.
+                if self.resolve_var("\0init_fields").is_some() {
+                    let init_fn_slot = self.alloc_slot();
+                    let dummy_dst = self.alloc_slot();
+                    self.emit_var_get("\0init_fields", init_fn_slot)?;
+                    self.emit_is_nullish_i32(init_fn_slot);
+                    self.body.i32_eqz();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    let f_call = self.mc.import_fn("js_rt_call", 6, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(init_fn_slot);
+                    self.emit_abs_slot(dst);
+                    self.emit_abs_slot(dummy_dst);
+                    self.body.i32_const(0);
+                    self.emit_abs_slot(dummy_dst);
+                    self.body.call(f_call);
+                    self.emit_check_throw();
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                }
                 Ok(())
             }
             Expr::SuperMember(prop) => {
@@ -6835,8 +7138,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_const_str(s, key_slot);
                     }
                     MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
+                    MemberProp::Private(s) => {
+                        return Err(format!(
+                            "SyntaxError: Private field `{s}` cannot be accessed on `super`"
+                        ));
+                    }
                 }
-                let f = self.mc.import_fn("js_rt_get_super_prop", 5, true);
+                let helper_name = if self.in_static_class_member {
+                    "js_rt_get_super_prop_static"
+                } else {
+                    "js_rt_get_super_prop"
+                };
+                let f = self.mc.import_fn(helper_name, 5, true);
                 let arrow_this_slot = if self.is_arrow && self.resolve_var("$this").is_some() {
                     let s = self.alloc_slot();
                     self.emit_var_get("$this", s)?;
@@ -7247,10 +7560,105 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_store_undefined(sup_slot);
         }
 
-        // Push a scope binding `$super` if class extends a superclass so methods & ctor can use `super`.
+        // Collect all class-scoped lexical bindings:
+        // - `$super` (if derived)
+        // - class inner binding (if named)
+        // - `\0init_fields` (instance field/brand initializer closure or undefined)
+        // - `\0brand` (unique instance private brand id, if class has instance private methods/accessors)
+        // - `\0priv:#name` for every declared private element
+        // - `\0fkey_k` for every computed public field key (evaluated once in source order)
+        let mut has_instance_brand = false;
+        let mut has_instance_fields = false;
+        let mut priv_specs: Vec<(String, bool, u32)> = Vec::new(); // (name, is_static, kind_tag: 0=Field, 1=Method, 2=Accessor)
+        let mut computed_field_indices: Vec<Option<usize>> = Vec::with_capacity(class.elems.len());
+        let mut next_fkey = 0usize;
+
+        for el in &class.elems {
+            match el {
+                ClassElem::Method {
+                    key,
+                    kind,
+                    is_static,
+                    is_private,
+                    ..
+                } => {
+                    computed_field_indices.push(None);
+                    if *is_private && let PropKey::Private(pname) = key {
+                        if !*is_static {
+                            has_instance_brand = true;
+                        }
+                        if !priv_specs.iter().any(|(n, _, _)| n == pname) {
+                            let kind_tag = if *kind == ClassElemKind::Method { 1 } else { 2 };
+                            priv_specs.push((pname.clone(), *is_static, kind_tag));
+                        }
+                    }
+                }
+                ClassElem::Field {
+                    key,
+                    is_static,
+                    is_private,
+                    ..
+                } => {
+                    if !*is_static {
+                        has_instance_fields = true;
+                    }
+                    if *is_private {
+                        computed_field_indices.push(None);
+                        if let PropKey::Private(pname) = key
+                            && !priv_specs.iter().any(|(n, _, _)| n == pname)
+                        {
+                            priv_specs.push((pname.clone(), *is_static, 0));
+                        }
+                    } else if matches!(key, PropKey::Computed(_)) {
+                        computed_field_indices.push(Some(next_fkey));
+                        next_fkey += 1;
+                    } else {
+                        computed_field_indices.push(None);
+                    }
+                }
+                ClassElem::StaticBlock(_) => {
+                    computed_field_indices.push(None);
+                }
+            }
+        }
+
+        let needs_instance_init = has_instance_brand || has_instance_fields;
+
+        let mut scope_vars: Vec<(String, bool)> = Vec::new();
         if has_super {
-            self.push_scope(vec![("$super".to_owned(), true)]);
+            scope_vars.push(("$super".to_owned(), true));
+        }
+        if let Some(name) = &class.name {
+            scope_vars.push((name.clone(), true));
+        }
+        scope_vars.push(("\0init_fields".to_owned(), false));
+        if has_instance_brand {
+            scope_vars.push(("\0brand".to_owned(), false));
+        }
+        for (pname, _, _) in &priv_specs {
+            scope_vars.push((format!("\0priv:{pname}"), false));
+        }
+        for idx in 0..next_fkey {
+            scope_vars.push((format!("\0fkey_{idx}"), false));
+        }
+        self.push_scope(scope_vars);
+
+        if has_super {
             self.emit_var_init("$super", sup_slot)?;
+        }
+        let undef_slot = self.alloc_slot();
+        self.emit_store_undefined(undef_slot);
+        self.emit_var_init("\0init_fields", undef_slot)?;
+
+        let brand_slot = self.alloc_slot();
+        if has_instance_brand {
+            let f_brand = self.mc.import_fn("js_rt_alloc_private_brand", 2, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(brand_slot);
+            self.body.call(f_brand);
+            self.emit_var_init("\0brand", brand_slot)?;
+        } else {
+            self.emit_store_number(brand_slot, 0.0);
         }
 
         let default_ctor;
@@ -7281,9 +7689,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             &default_ctor
         };
         let env_snap = self.all_envs_snapshot();
-        let ctor_idx = self
-            .mc
-            .compile_nested_function(ctor_node, &env_snap, true, false)?;
+        let ctor_idx = self.mc.compile_nested_function_ex(
+            ctor_node,
+            &env_snap,
+            true,
+            false,
+            false,
+            !has_super && needs_instance_init,
+        )?;
         let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
         self.body.local_get(P_RT);
         self.body.i32_const(self.mc.script_id as i32);
@@ -7292,6 +7705,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_abs_slot(dst);
         self.body.call(f_mk);
 
+        if let Some(name) = &class.name {
+            self.emit_var_init(name, dst)?;
+        }
+
         let f_setup = self.mc.import_fn("js_rt_setup_class", 4, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(dst);
@@ -7299,6 +7716,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(i32::from(has_super));
         self.body.call(f_setup);
         self.emit_check_throw();
+
+        // Allocate PrivateName records for all declared private elements.
+        let priv_tmp = self.alloc_slot();
+        if !priv_specs.is_empty() {
+            let f_pn = self.mc.import_fn("js_rt_new_private_name", 6, false);
+            for (pname, is_static, kind_tag) in &priv_specs {
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(brand_slot);
+                self.body.i32_const(i32::from(*is_static));
+                self.body.i32_const(*kind_tag as i32);
+                self.emit_abs_slot(dst);
+                self.emit_abs_slot(priv_tmp);
+                self.body.call(f_pn);
+                self.emit_var_init(&format!("\0priv:{pname}"), priv_tmp)?;
+            }
+        }
 
         let proto_slot = self.alloc_slot();
         let sym_proto = self.mc.intern_sym("prototype");
@@ -7310,50 +7743,232 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.call(f_get_prop);
         self.emit_check_throw();
 
+        // Phase A: In source order, evaluate computed property keys (for methods & fields)
+        // and install methods/accessors (public & private).
         let key_slot = self.alloc_slot();
         let fn_slot = self.alloc_slot();
-        for el in &class.elems {
-            let target_slot = if el.is_static { dst } else { proto_slot };
-            self.compile_prop_key_to_slot(&el.key, key_slot)?;
-            let env_snap = self.all_envs_snapshot();
-            let child = self
-                .mc
-                .compile_nested_function(&el.func, &env_snap, false, false)?;
-            self.body.local_get(P_RT);
-            self.body.i32_const(self.mc.script_id as i32);
-            self.body.i32_const(child as i32);
-            self.body.local_get(self.l_cur_env);
-            self.emit_abs_slot(fn_slot);
-            self.body.call(f_mk);
+        let mut instance_fields: Vec<(Option<usize>, &PropKey, Option<&Expr>, bool)> = Vec::new();
+        for (el_idx, el) in class.elems.iter().enumerate() {
+            match el {
+                ClassElem::Method {
+                    key,
+                    func,
+                    kind,
+                    is_static,
+                    is_private,
+                } => {
+                    if !*is_private {
+                        self.compile_prop_key_to_slot(key, key_slot)?;
+                    }
+                    let env_snap = self.all_envs_snapshot();
+                    let child = self.mc.compile_nested_function_ex(
+                        func, &env_snap, false, false, *is_static, false,
+                    )?;
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(self.mc.script_id as i32);
+                    self.body.i32_const(child as i32);
+                    self.body.local_get(self.l_cur_env);
+                    self.emit_abs_slot(fn_slot);
+                    self.body.call(f_mk);
 
-            match el.kind {
-                ClassElemKind::Method => {
-                    let f_set = self.mc.import_fn("js_rt_set_elem", 5, true);
-                    self.body.local_get(P_RT);
-                    self.emit_abs_slot(target_slot);
-                    self.emit_abs_slot(key_slot);
-                    self.emit_abs_slot(fn_slot);
-                    self.body.i32_const(1);
-                    self.body.call(f_set);
-                    self.emit_check_throw();
+                    if *is_private {
+                        if let PropKey::Private(pname) = key {
+                            self.emit_var_get(&format!("\0priv:{pname}"), key_slot)?;
+                            let role_tag: i32 = match kind {
+                                ClassElemKind::Method => 0,
+                                ClassElemKind::Getter => 1,
+                                ClassElemKind::Setter => 2,
+                            };
+                            let f_set_priv =
+                                self.mc.import_fn("js_rt_set_private_elem_fn", 4, false);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(key_slot);
+                            self.emit_abs_slot(fn_slot);
+                            self.body.i32_const(role_tag);
+                            self.body.call(f_set_priv);
+                        }
+                    } else {
+                        let target_slot = if *is_static { dst } else { proto_slot };
+                        match kind {
+                            ClassElemKind::Method => {
+                                let f_def = self.mc.import_fn("js_rt_define_class_method", 4, true);
+                                self.body.local_get(P_RT);
+                                self.emit_abs_slot(target_slot);
+                                self.emit_abs_slot(key_slot);
+                                self.emit_abs_slot(fn_slot);
+                                self.body.call(f_def);
+                                self.emit_check_throw();
+                            }
+                            ClassElemKind::Getter | ClassElemKind::Setter => {
+                                let f_acc = self.mc.import_fn("js_rt_define_accessor", 5, true);
+                                self.body.local_get(P_RT);
+                                self.emit_abs_slot(target_slot);
+                                self.emit_abs_slot(key_slot);
+                                self.emit_abs_slot(fn_slot);
+                                self.body
+                                    .i32_const(i32::from(*kind == ClassElemKind::Getter));
+                                self.body.call(f_acc);
+                                self.emit_check_throw();
+                            }
+                        }
+                    }
                 }
-                ClassElemKind::Getter | ClassElemKind::Setter => {
-                    let f_acc = self.mc.import_fn("js_rt_define_accessor", 5, true);
-                    self.body.local_get(P_RT);
-                    self.emit_abs_slot(target_slot);
-                    self.emit_abs_slot(key_slot);
-                    self.emit_abs_slot(fn_slot);
-                    self.body
-                        .i32_const(i32::from(el.kind == ClassElemKind::Getter));
-                    self.body.call(f_acc);
-                    self.emit_check_throw();
+                ClassElem::Field {
+                    key,
+                    init,
+                    is_static,
+                    is_private,
+                } => {
+                    let fkey_idx = computed_field_indices[el_idx];
+                    if let Some(idx) = fkey_idx
+                        && let PropKey::Computed(key_expr) = key
+                    {
+                        self.compile_expr(key_expr, key_slot)?;
+                        let f_pk = self.mc.import_fn("js_rt_to_prop_key_val", 3, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(key_slot);
+                        self.emit_abs_slot(key_slot);
+                        self.body.call(f_pk);
+                        self.emit_check_throw();
+                        self.emit_var_init(&format!("\0fkey_{idx}"), key_slot)?;
+                    }
+                    if !*is_static {
+                        instance_fields.push((fkey_idx, key, init.as_ref(), *is_private));
+                    }
                 }
+                ClassElem::StaticBlock(_) => {}
             }
         }
 
-        if has_super {
-            self.pop_scope();
+        // Phase B: Compile instance field/brand initializer closure if needed.
+        if needs_instance_init {
+            let env_snap = self.all_envs_snapshot();
+            let init_idx = self.mc.compile_instance_init_function(
+                has_instance_brand,
+                &instance_fields,
+                &env_snap,
+            )?;
+            let init_slot = self.alloc_slot();
+            self.body.local_get(P_RT);
+            self.body.i32_const(self.mc.script_id as i32);
+            self.body.i32_const(init_idx as i32);
+            self.body.local_get(self.l_cur_env);
+            self.emit_abs_slot(init_slot);
+            self.body.call(f_mk);
+            self.emit_var_set("\0init_fields", init_slot)?;
         }
+
+        // Phase C: Execute static fields and `static { ... }` blocks in exact source order
+        // with `this === C` and `new.target === undefined`.
+        let val_slot = self.alloc_slot();
+        let dummy_args = self.alloc_slot();
+        for (el_idx, el) in class.elems.iter().enumerate() {
+            match el {
+                ClassElem::Field {
+                    key,
+                    init,
+                    is_static: true,
+                    is_private,
+                } => {
+                    if let Some(init_expr) = init {
+                        let thunk = FuncNode {
+                            name: None,
+                            params: Vec::new(),
+                            rest: None,
+                            body: vec![Stmt::Return(Some(init_expr.clone()))],
+                            is_arrow: false,
+                            is_strict: true,
+                            is_method: true,
+                            is_generator: false,
+                            is_async: false,
+                        };
+                        let env_snap = self.all_envs_snapshot();
+                        let thunk_idx = self.mc.compile_nested_function_ex(
+                            &thunk, &env_snap, false, false, true, false,
+                        )?;
+                        self.body.local_get(P_RT);
+                        self.body.i32_const(self.mc.script_id as i32);
+                        self.body.i32_const(thunk_idx as i32);
+                        self.body.local_get(self.l_cur_env);
+                        self.emit_abs_slot(fn_slot);
+                        self.body.call(f_mk);
+
+                        let f_call = self.mc.import_fn("js_rt_call", 6, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(fn_slot);
+                        self.emit_abs_slot(dst);
+                        self.emit_abs_slot(dummy_args);
+                        self.body.i32_const(0);
+                        self.emit_abs_slot(val_slot);
+                        self.body.call(f_call);
+                        self.emit_check_throw();
+                    } else {
+                        self.emit_store_undefined(val_slot);
+                    }
+                    if *is_private {
+                        if let PropKey::Private(pname) = key {
+                            self.emit_var_get(&format!("\0priv:{pname}"), key_slot)?;
+                            let f_add = self.mc.import_fn("js_rt_private_field_add", 4, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.emit_abs_slot(key_slot);
+                            self.emit_abs_slot(val_slot);
+                            self.body.call(f_add);
+                            self.emit_check_throw();
+                        }
+                    } else {
+                        if let Some(idx) = computed_field_indices[el_idx] {
+                            self.emit_var_get(&format!("\0fkey_{idx}"), key_slot)?;
+                        } else {
+                            self.compile_prop_key_to_slot(key, key_slot)?;
+                        }
+                        let f_def = self.mc.import_fn("js_rt_define_data_prop", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(dst);
+                        self.emit_abs_slot(key_slot);
+                        self.emit_abs_slot(val_slot);
+                        self.body.call(f_def);
+                        self.emit_check_throw();
+                    }
+                }
+                ClassElem::StaticBlock(stmts) => {
+                    let thunk = FuncNode {
+                        name: None,
+                        params: Vec::new(),
+                        rest: None,
+                        body: stmts.clone(),
+                        is_arrow: false,
+                        is_strict: true,
+                        is_method: true,
+                        is_generator: false,
+                        is_async: false,
+                    };
+                    let env_snap = self.all_envs_snapshot();
+                    let thunk_idx = self
+                        .mc
+                        .compile_nested_function_ex(&thunk, &env_snap, false, false, true, false)?;
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(self.mc.script_id as i32);
+                    self.body.i32_const(thunk_idx as i32);
+                    self.body.local_get(self.l_cur_env);
+                    self.emit_abs_slot(fn_slot);
+                    self.body.call(f_mk);
+
+                    let f_call = self.mc.import_fn("js_rt_call", 6, true);
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(fn_slot);
+                    self.emit_abs_slot(dst);
+                    self.emit_abs_slot(dummy_args);
+                    self.body.i32_const(0);
+                    self.emit_abs_slot(val_slot);
+                    self.body.call(f_call);
+                    self.emit_check_throw();
+                }
+                _ => {}
+            }
+        }
+
+        self.pop_scope();
         Ok(())
     }
 
@@ -7382,6 +7997,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(obj_slot);
                 self.emit_abs_slot(key_slot);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
+            MemberProp::Private(name) => {
+                let priv_slot = self.alloc_slot();
+                self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
+                let f = self.mc.import_fn("js_rt_private_get", 4, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(obj_slot);
+                self.emit_abs_slot(priv_slot);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
                 self.emit_check_throw();
@@ -7426,6 +8053,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_const_str(s, key_slot);
                         }
                         MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
+                        MemberProp::Private(_) => {
+                            return Err("SyntaxError: Private fields can not be deleted".to_owned());
+                        }
                     }
                     let f = self.mc.import_fn("js_rt_delete_elem", 5, true);
                     self.body.local_get(P_RT);
@@ -7927,6 +8557,27 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.body.call(f_set);
                         self.emit_check_throw();
                     }
+                    MemberProp::Private(name) => {
+                        let priv_slot = self.alloc_slot();
+                        self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
+                        let f_get = self.mc.import_fn("js_rt_private_get", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(priv_slot);
+                        self.emit_abs_slot(old_num);
+                        self.body.call(f_get);
+                        self.emit_check_throw();
+
+                        self.emit_to_number_and_add(old_num, new_num, delta);
+
+                        let f_set = self.mc.import_fn("js_rt_private_set", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(priv_slot);
+                        self.emit_abs_slot(new_num);
+                        self.body.call(f_set);
+                        self.emit_check_throw();
+                    }
                 }
                 self.emit_copy_rel_to_rel(if prefix { new_num } else { old_num }, dst);
             }
@@ -8034,6 +8685,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.body.call(f);
                             self.emit_check_throw();
                         }
+                        MemberProp::Private(name) => {
+                            let priv_slot = self.alloc_slot();
+                            self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
+                            self.compile_expr(right, dst)?;
+                            let f = self.mc.import_fn("js_rt_private_set", 4, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(obj_slot);
+                            self.emit_abs_slot(priv_slot);
+                            self.emit_abs_slot(dst);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
                     }
                 }
             }
@@ -8107,6 +8770,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                                 this.emit_abs_slot(key_slot);
                                 this.emit_abs_slot(val_slot);
                                 this.body.i32_const(i32::from(this.is_strict));
+                                this.body.call(f_set);
+                                this.emit_check_throw();
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    MemberProp::Private(name) => {
+                        let priv_slot = self.alloc_slot();
+                        self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
+                        let f_get = self.mc.import_fn("js_rt_private_get", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(priv_slot);
+                        self.emit_abs_slot(cur_slot);
+                        self.body.call(f_get);
+                        self.emit_check_throw();
+
+                        self.emit_compound_rhs(
+                            op,
+                            cur_slot,
+                            right,
+                            rhs_slot,
+                            dst,
+                            |this, val_slot| {
+                                let f_set = this.mc.import_fn("js_rt_private_set", 4, true);
+                                this.body.local_get(P_RT);
+                                this.emit_abs_slot(obj_slot);
+                                this.emit_abs_slot(priv_slot);
+                                this.emit_abs_slot(val_slot);
                                 this.body.call(f_set);
                                 this.emit_check_throw();
                                 Ok(())
@@ -8245,6 +8937,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.emit_abs_slot(key_slot);
                         self.emit_abs_slot(src);
                         self.body.i32_const(i32::from(self.is_strict));
+                        self.body.call(f);
+                        self.emit_check_throw();
+                    }
+                    MemberProp::Private(name) => {
+                        let priv_slot = self.alloc_slot();
+                        self.emit_var_get(&format!("\0priv:{name}"), priv_slot)?;
+                        let f = self.mc.import_fn("js_rt_private_set", 4, true);
+                        self.body.local_get(P_RT);
+                        self.emit_abs_slot(obj_slot);
+                        self.emit_abs_slot(priv_slot);
+                        self.emit_abs_slot(src);
                         self.body.call(f);
                         self.emit_check_throw();
                     }

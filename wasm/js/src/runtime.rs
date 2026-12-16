@@ -7,8 +7,8 @@ use crate::builtins;
 use crate::gc::{
     AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData,
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
-    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, RegExpData, ShadowStack,
-    ShapeTable, SuspendKind,
+    ObjectKind, PrivateKind, PrivateNameData, PrivateStorage, PromiseData, PromiseReaction,
+    PromiseState, PropertyAttrs, RegExpData, ShadowStack, ShapeTable, SuspendKind,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
@@ -337,6 +337,8 @@ pub struct Runtime {
     pub parent_export_slots: Vec<u32>,
     /// Active caller realm pointer during a `ShadowRealm` call (0 outside cross-realm calls).
     pub parent_realm_ptr: usize,
+    /// Monotonic counter allocating unique ES2022 class private brand IDs.
+    pub next_private_brand: u32,
 }
 
 const _: () = {
@@ -517,6 +519,7 @@ impl Runtime {
             realm_export_free: Vec::new(),
             parent_export_slots: Vec::new(),
             parent_realm_ptr: 0,
+            next_private_brand: 1,
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -4172,20 +4175,362 @@ impl Runtime {
             .as_object_ref()
             .unwrap_or(self.intrinsics.object_proto);
         let instance = JsValue::from_object(self.alloc_object_with_proto(Some(proto_ref)));
-        if self.shadow.push(instance).is_none() {
+        let Some(inst_slot) = self.shadow.push(instance) else {
             self.shadow.pop_to(saved_sp);
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
+        };
+        let args_base = self.shadow.sp() as u32;
+        for &a in args {
+            if self.shadow.push(a).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
         }
         self.new_target_stack.push(callee);
-        let ret = self.invoke_compiled(script_id, table_slot, instance, args, env);
+        let ret = self.invoke_compiled_rooted(
+            script_id,
+            table_slot,
+            inst_slot as u32,
+            args_base,
+            args.len() as u32,
+            env,
+        );
         self.new_target_stack.pop();
+        let final_this = self.shadow.get(inst_slot);
         self.shadow.pop_to(saved_sp);
         match ret {
             Ok(v) if v.is_object() => Ok(v),
-            Ok(_) => Ok(instance),
+            Ok(_) => Ok(final_this),
             Err(JsThrow) => Err(JsThrow),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // ES2022 Class Fields, Private Elements & Brands
+    // -----------------------------------------------------------------------
+
+    pub fn alloc_private_brand(&mut self) -> u32 {
+        let id = self.next_private_brand;
+        self.next_private_brand = self.next_private_brand.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn alloc_private_name(
+        &mut self,
+        brand_id: u32,
+        is_static: bool,
+        owner_ctor: Option<GcRef>,
+        kind: PrivateKind,
+    ) -> JsValue {
+        let mut obj = JsObject::new_ordinary(None);
+        obj.kind = ObjectKind::PrivateName(PrivateNameData {
+            brand_id,
+            is_static,
+            owner_ctor,
+            kind,
+        });
+        JsValue::from_object(self.heap.alloc_object(obj))
+    }
+
+    pub fn private_brand_add(&mut self, obj_val: JsValue, brand_id: u32) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot initialize private brand on non-object");
+            return Err(JsThrow);
+        };
+        let obj = self.heap.get_object_mut(obj_ref);
+        let ps = obj
+            .private_slots
+            .get_or_insert_with(|| Box::new(PrivateStorage::default()));
+        if ps.brands.contains(&brand_id) {
+            self.throw_type_error(
+                "Cannot initialize private methods of class twice on the same object",
+            );
+            return Err(JsThrow);
+        }
+        ps.brands.push(brand_id);
+        Ok(())
+    }
+
+    pub fn private_field_add(
+        &mut self,
+        obj_val: JsValue,
+        priv_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot initialize private field on non-object");
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        let obj = self.heap.get_object_mut(obj_ref);
+        let ps = obj
+            .private_slots
+            .get_or_insert_with(|| Box::new(PrivateStorage::default()));
+        if ps.fields.iter().any(|&(k, _)| k == priv_ref) {
+            self.throw_type_error("Cannot initialize private field twice on the same object");
+            return Err(JsThrow);
+        }
+        ps.fields.push((priv_ref, val));
+        Ok(())
+    }
+
+    pub fn private_get(&mut self, obj_val: JsValue, priv_val: JsValue) -> JsResult<JsValue> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot read private member from non-object");
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        let ObjectKind::PrivateName(pn) = self.heap.get_object(priv_ref).kind.clone() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        match pn.kind {
+            PrivateKind::Field => {
+                if let Some(ps) = &self.heap.get_object(obj_ref).private_slots
+                    && let Some(&(_, v)) = ps.fields.iter().find(|&&(k, _)| k == priv_ref)
+                {
+                    return Ok(v);
+                }
+                self.throw_type_error(
+                    "Cannot read private member from an object whose class did not declare it",
+                );
+                Err(JsThrow)
+            }
+            PrivateKind::Method(fn_val) => {
+                let has_brand = if pn.is_static {
+                    pn.owner_ctor == Some(obj_ref)
+                } else {
+                    self.heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id))
+                };
+                if !has_brand {
+                    self.throw_type_error(
+                        "Cannot read private method from an object whose class did not declare it",
+                    );
+                    return Err(JsThrow);
+                }
+                Ok(fn_val)
+            }
+            PrivateKind::Accessor { get, .. } => {
+                let has_brand = if pn.is_static {
+                    pn.owner_ctor == Some(obj_ref)
+                } else {
+                    self.heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id))
+                };
+                if !has_brand {
+                    self.throw_type_error(
+                        "Cannot read private accessor from an object whose class did not declare it",
+                    );
+                    return Err(JsThrow);
+                }
+                let Some(getter) = get else {
+                    self.throw_type_error("Private accessor was defined without a getter");
+                    return Err(JsThrow);
+                };
+                self.call_value(getter, obj_val, &[])
+            }
+        }
+    }
+
+    pub fn private_set(
+        &mut self,
+        obj_val: JsValue,
+        priv_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot write private member to non-object");
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        let ObjectKind::PrivateName(pn) = self.heap.get_object(priv_ref).kind.clone() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        match pn.kind {
+            PrivateKind::Field => {
+                if let Some(ps) = &mut self.heap.get_object_mut(obj_ref).private_slots
+                    && let Some(entry) = ps.fields.iter_mut().find(|(k, _)| *k == priv_ref)
+                {
+                    entry.1 = val;
+                    return Ok(());
+                }
+                self.throw_type_error(
+                    "Cannot write private member to an object whose class did not declare it",
+                );
+                Err(JsThrow)
+            }
+            PrivateKind::Method(_) => {
+                self.throw_type_error("Private method is not writable");
+                Err(JsThrow)
+            }
+            PrivateKind::Accessor { set, .. } => {
+                let has_brand = if pn.is_static {
+                    pn.owner_ctor == Some(obj_ref)
+                } else {
+                    self.heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id))
+                };
+                if !has_brand {
+                    self.throw_type_error(
+                        "Cannot write private accessor to an object whose class did not declare it",
+                    );
+                    return Err(JsThrow);
+                }
+                let Some(setter) = set else {
+                    self.throw_type_error("Private accessor was defined without a setter");
+                    return Err(JsThrow);
+                };
+                self.call_value(setter, obj_val, &[val])?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn private_has(&mut self, obj_val: JsValue, priv_val: JsValue) -> JsResult<bool> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error(
+                "Cannot use 'in' operator to search for private name in non-object",
+            );
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            return Ok(false);
+        };
+        let ObjectKind::PrivateName(pn) = self.heap.get_object(priv_ref).kind.clone() else {
+            return Ok(false);
+        };
+        match pn.kind {
+            PrivateKind::Field => Ok(self
+                .heap
+                .get_object(obj_ref)
+                .private_slots
+                .as_ref()
+                .is_some_and(|ps| ps.fields.iter().any(|&(k, _)| k == priv_ref))),
+            PrivateKind::Method(_) | PrivateKind::Accessor { .. } => {
+                if pn.is_static {
+                    Ok(pn.owner_ctor == Some(obj_ref))
+                } else {
+                    Ok(self
+                        .heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id)))
+                }
+            }
+        }
+    }
+
+    /// Implements ECMA-262 `CreateDataPropertyOrThrow(O, P, V)` (used by class public fields).
+    pub fn create_data_property_or_throw(
+        &mut self,
+        obj_val: JsValue,
+        key_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot define property on non-object");
+            return Err(JsThrow);
+        };
+        let sym = self.to_property_key(key_val)?;
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let desc = self.alloc_ordinary_object();
+            let desc_ref = desc.as_object_ref().unwrap();
+            self.define_own_data_property(desc_ref, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+            self.define_own_data_property(
+                desc_ref,
+                SYM_WRITABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                desc_ref,
+                SYM_ENUMERABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                desc_ref,
+                SYM_CONFIGURABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            return self.define_property_from_desc(obj_ref, sym, desc);
+        }
+        if let ObjectKind::Array(_) = &self.heap.get_object(obj_ref).kind
+            && !sym.is_symbol()
+            && let Some(idx) = parse_array_index_str(&self.interner.get(sym))
+        {
+            let (ext, frozen, len) = {
+                let obj = self.heap.get_object(obj_ref);
+                let len = match &obj.kind {
+                    ObjectKind::Array(elems) => elems.len(),
+                    _ => 0,
+                };
+                (obj.extensible, obj.frozen_elements, len)
+            };
+            if frozen || (!ext && idx >= len) {
+                self.throw_type_error("Cannot define property on non-extensible or frozen array");
+                return Err(JsThrow);
+            }
+            if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
+                if idx >= elems.len() {
+                    elems.resize(idx + 1, JsValue::EMPTY);
+                }
+                elems[idx] = val;
+            }
+            return Ok(());
+        }
+        let shape = self.heap.get_object(obj_ref).shape;
+        if let Some(ex) = self.shapes.lookup(shape, sym) {
+            if !ex.attrs.configurable() {
+                self.throw_type_error("Cannot redefine non-configurable property");
+                return Err(JsThrow);
+            }
+        } else if !self.heap.get_object(obj_ref).extensible {
+            self.throw_type_error("Cannot define property on non-extensible object");
+            return Err(JsThrow);
+        }
+        self.define_own_data_property(obj_ref, sym, val, PropertyAttrs::DATA_DEFAULT);
+        Ok(())
+    }
+
+    /// Defines a non-enumerable class method (`{ writable: true, enumerable: false, configurable: true }`).
+    pub fn define_class_method(
+        &mut self,
+        obj_val: JsValue,
+        key_val: JsValue,
+        fn_val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot define method on non-object");
+            return Err(JsThrow);
+        };
+        let sym = self.to_property_key(key_val)?;
+        self.define_own_data_property(obj_ref, sym, fn_val, PropertyAttrs::METHOD_DEFAULT);
+        Ok(())
     }
 
     /// Invokes a dynamically compiled JS-to-WASM function via `call_indirect`

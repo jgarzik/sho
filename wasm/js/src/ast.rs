@@ -49,6 +49,7 @@ pub enum PropKey {
     Str(JsString),
     Num(f64),
     Computed(Box<Expr>),
+    Private(String),
 }
 
 #[derive(Clone, Debug)]
@@ -107,11 +108,21 @@ pub enum ClassElemKind {
 }
 
 #[derive(Clone, Debug)]
-pub struct ClassElem {
-    pub key: PropKey,
-    pub func: FuncNode,
-    pub kind: ClassElemKind,
-    pub is_static: bool,
+pub enum ClassElem {
+    Method {
+        key: PropKey,
+        func: FuncNode,
+        kind: ClassElemKind,
+        is_static: bool,
+        is_private: bool,
+    },
+    Field {
+        key: PropKey,
+        init: Option<Expr>,
+        is_static: bool,
+        is_private: bool,
+    },
+    StaticBlock(Vec<Stmt>),
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +281,7 @@ pub enum AssignOp {
 pub enum MemberProp {
     Named(String),
     Computed(Box<Expr>),
+    Private(String),
 }
 
 #[derive(Clone, Debug)]
@@ -341,6 +353,10 @@ pub enum Expr {
         target: AssignTarget,
     },
     Binary(BinOp, Box<Expr>, Box<Expr>),
+    PrivateIn {
+        name: String,
+        rhs: Box<Expr>,
+    },
     Logical(LogicOp, Box<Expr>, Box<Expr>),
     Assign {
         op: AssignOp,
