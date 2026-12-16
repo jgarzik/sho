@@ -2627,24 +2627,46 @@ impl Runtime {
                                         frame: GeneratorData {
                                             script_id,
                                             table_slot,
-                                            status: GenStatus::SuspendedStart,
+                                            status: GenStatus::Executing,
                                             pc: 0,
                                             saved_env: env,
                                             saved_slots: Vec::new(),
                                             this_val: effective_this,
-                                            args: args.to_vec(),
+                                            args: Vec::new(),
                                             outer_env: env,
                                             resume_kind: GenResumeKind::Next,
                                             resume_val: JsValue::UNDEFINED,
                                             yield_val: JsValue::UNDEFINED,
                                             did_yield: false,
-                                            suspend_kind: SuspendKind::Yield,
+                                            suspend_kind: SuspendKind::InitialStart,
                                         },
-                                        state: AsyncGenState::SuspendedStart,
+                                        state: AsyncGenState::Executing,
                                         queue: VecDeque::new(),
                                     }));
                                 let gen_ref = self.heap.alloc_object(obj);
-                                Ok(JsValue::from_object(gen_ref))
+                                let gen_val = JsValue::from_object(gen_ref);
+                                if self.shadow.push(gen_val).is_none() {
+                                    self.throw_range_error("Maximum call stack size exceeded");
+                                    Err(JsThrow)
+                                } else {
+                                    // ECMA-262 15.6.4: evaluate formal parameters synchronously before SuspendedStart.
+                                    match self
+                                        .invoke_compiled(script_id, table_slot, gen_val, args, env)
+                                    {
+                                        Err(JsThrow) => Err(JsThrow),
+                                        Ok(_) => {
+                                            if let ObjectKind::AsyncGenerator(ag) =
+                                                &mut self.heap.get_object_mut(gen_ref).kind
+                                            {
+                                                ag.state = AsyncGenState::SuspendedStart;
+                                                ag.frame.status = GenStatus::SuspendedStart;
+                                                ag.frame.did_yield = false;
+                                                ag.frame.yield_val = JsValue::UNDEFINED;
+                                            }
+                                            Ok(gen_val)
+                                        }
+                                    }
+                                }
                             }
                             Err(JsThrow) => Err(JsThrow),
                         }
@@ -2666,21 +2688,42 @@ impl Runtime {
                                 obj.kind = ObjectKind::Generator(GeneratorData {
                                     script_id,
                                     table_slot,
-                                    status: GenStatus::SuspendedStart,
+                                    status: GenStatus::Executing,
                                     pc: 0,
                                     saved_env: env,
                                     saved_slots: Vec::new(),
                                     this_val: effective_this,
-                                    args: args.to_vec(),
+                                    args: Vec::new(),
                                     outer_env: env,
                                     resume_kind: GenResumeKind::Next,
                                     resume_val: JsValue::UNDEFINED,
                                     yield_val: JsValue::UNDEFINED,
                                     did_yield: false,
-                                    suspend_kind: SuspendKind::Yield,
+                                    suspend_kind: SuspendKind::InitialStart,
                                 });
                                 let gen_ref = self.heap.alloc_object(obj);
-                                Ok(JsValue::from_object(gen_ref))
+                                let gen_val = JsValue::from_object(gen_ref);
+                                if self.shadow.push(gen_val).is_none() {
+                                    self.throw_range_error("Maximum call stack size exceeded");
+                                    Err(JsThrow)
+                                } else {
+                                    // ECMA-262 15.5.4: evaluate formal parameters synchronously before SuspendedStart.
+                                    match self
+                                        .invoke_compiled(script_id, table_slot, gen_val, args, env)
+                                    {
+                                        Err(JsThrow) => Err(JsThrow),
+                                        Ok(_) => {
+                                            if let ObjectKind::Generator(g) =
+                                                &mut self.heap.get_object_mut(gen_ref).kind
+                                            {
+                                                g.status = GenStatus::SuspendedStart;
+                                                g.did_yield = false;
+                                                g.yield_val = JsValue::UNDEFINED;
+                                            }
+                                            Ok(gen_val)
+                                        }
+                                    }
+                                }
                             }
                             Err(JsThrow) => Err(JsThrow),
                         }
@@ -3459,23 +3502,12 @@ impl Runtime {
                     let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
                     match self.promise_resolve_ctor(prom_ctor, out_val) {
                         Err(JsThrow) => {
+                            // Per ECMA-262 27.7.5.3 `Await` step 2, a synchronous throw from
+                            // `PromiseResolve(%Promise%, value)` throws into the async body's `try/catch`.
                             let exc = self.pending_exception;
                             self.pending_exception = JsValue::UNDEFINED;
-                            let reject = match &mut self.heap.get_object_mut(frame_ref).kind {
-                                ObjectKind::AsyncFrame(f) => {
-                                    Self::complete_generator(&mut f.frame);
-                                    let rej = f.reject;
-                                    f.resolve = JsValue::UNDEFINED;
-                                    f.reject = JsValue::UNDEFINED;
-                                    rej
-                                }
-                                _ => JsValue::UNDEFINED,
-                            };
-                            if !reject.is_undefined() {
-                                let _ = self.shadow.push(exc);
-                                let _ = self.shadow.push(reject);
-                                let _ = self.call_value(reject, JsValue::UNDEFINED, &[exc]);
-                            }
+                            let _ = self.shadow.push(exc);
+                            self.resume_async_frame(frame_ref, true, exc);
                         }
                         Ok(awaited_prom) => {
                             let _ = self.shadow.push(awaited_prom);
@@ -3858,21 +3890,12 @@ impl Runtime {
                     let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
                     match self.promise_resolve_ctor(prom_ctor, out_val) {
                         Err(JsThrow) => {
+                            // Per ECMA-262 `Await` step 2, a synchronous throw from `PromiseResolve`
+                            // throws back into the async generator's `try/catch` at the `await` point!
                             let exc = self.pending_exception;
                             self.pending_exception = JsValue::UNDEFINED;
-                            let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
-                                ObjectKind::AsyncGenerator(ag) => {
-                                    ag.state = AsyncGenState::Completed;
-                                    Self::complete_generator(&mut ag.frame);
-                                    ag.queue.pop_front()
-                                }
-                                _ => None,
-                            };
-                            if let Some(req) = popped {
-                                let _ = self.shadow.push(exc);
-                                let _ = self.call_value(req.reject, JsValue::UNDEFINED, &[exc]);
-                            }
-                            self.async_generator_resume_next(gen_ref);
+                            let _ = self.shadow.push(exc);
+                            self.resume_async_generator_await(gen_ref, true, exc);
                         }
                         Ok(awaited_prom) => {
                             let _ = self.shadow.push(awaited_prom);

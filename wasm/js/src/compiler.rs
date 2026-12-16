@@ -279,8 +279,14 @@ impl<'a> ModuleCompiler<'a> {
         is_constructor: bool,
         is_fn_expr: bool,
     ) -> Result<u32, String> {
+        // ECMA-262 ExpectedArgumentCount: count params before the first default initializer.
+        let arity = func
+            .params
+            .iter()
+            .take_while(|p| !matches!(p, Pattern::Default { .. }))
+            .count() as u32;
         let fn_idx = self.reserve_func(PendingFuncMeta {
-            arity: func.params.len() as u32,
+            arity,
             is_arrow: func.is_arrow,
             is_constructor: is_constructor && !func.is_generator && !func.is_async,
             is_strict: func.is_strict,
@@ -924,6 +930,21 @@ fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
             }
         }
         Pattern::Default { pat, .. } => collect_pattern_names(pat, out),
+    }
+}
+
+fn pattern_has_default(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Ident(_) => false,
+        Pattern::Default { .. } => true,
+        Pattern::Array { elems, rest } => {
+            elems.iter().flatten().any(pattern_has_default)
+                || rest.as_deref().is_some_and(pattern_has_default)
+        }
+        Pattern::Object { props, rest } => {
+            props.iter().any(|(_, p)| pattern_has_default(p))
+                || rest.as_deref().is_some_and(pattern_has_default)
+        }
     }
 }
 
@@ -2080,12 +2101,27 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         // Allocate remaining non-captured function bindings.
+        let has_param_defaults = params.iter().any(pattern_has_default);
+        let mut param_names_set = HashSet::new();
+        if has_param_defaults {
+            let mut pnames = Vec::new();
+            for p in params {
+                collect_pattern_names(p, &mut pnames);
+            }
+            if let Some(r) = rest {
+                collect_pattern_names(r, &mut pnames);
+            }
+            param_names_set.extend(pnames);
+        }
         for n in &var_names {
+            let is_tdz_param = param_names_set.contains(n);
             if self.scopes.last().unwrap().vars.contains_key(n) {
-                // Already in JsEnv; initialize `var`/param to `undefined` (not TDZ).
-                let tmp = self.alloc_slot();
-                self.emit_store_undefined(tmp);
-                self.emit_var_init(n, tmp)?;
+                // Already in JsEnv; keep default-bearing params in TDZ until bound left-to-right.
+                if !is_tdz_param {
+                    let tmp = self.alloc_slot();
+                    self.emit_store_undefined(tmp);
+                    self.emit_var_init(n, tmp)?;
+                }
                 continue;
             }
             if self.is_script {
@@ -2097,19 +2133,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.declare_in_current_scope(n.clone(), VarStorage::GlobalVar { sym });
             } else {
                 let slot = self.alloc_slot();
-                self.emit_store_undefined(slot);
+                if is_tdz_param {
+                    self.emit_store_empty(slot);
+                } else {
+                    self.emit_store_undefined(slot);
+                }
                 let shadowed_by_param = params.iter().any(|p| {
                     let mut pn = Vec::new();
                     collect_pattern_names(p, &mut pn);
                     pn.contains(n)
                 });
-                let is_const = self_expr_name == Some(n.as_str()) && !shadowed_by_param;
+                let is_const =
+                    self_expr_name == Some(n.as_str()) && !shadowed_by_param && self.is_strict;
                 self.declare_in_current_scope(
                     n.clone(),
                     VarStorage::Local {
                         slot,
                         is_const,
-                        tdz: false,
+                        tdz: is_tdz_param,
                     },
                 );
             }
@@ -2214,6 +2255,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.call(f_mk);
                 self.emit_var_init(name, tmp)?;
             }
+        }
+
+        // ECMA-262 15.5.4 / 15.6.4: suspend generators at `SuspendedStart` right after
+        // synchronous formal-parameter binding, before executing any body statement.
+        if self.is_generator {
+            let body_start_bb = self.new_gen_block();
+            let dummy = self.alloc_slot();
+            self.emit_store_undefined(dummy);
+            self.emit_gen_suspend(dummy, body_start_bb, SuspendKind::InitialStart);
+            self.switch_gen_block(body_start_bb);
         }
 
         // Emit body statements.

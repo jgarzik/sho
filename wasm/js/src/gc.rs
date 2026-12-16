@@ -573,6 +573,8 @@ pub enum SuspendKind {
     YieldRaw = 1,
     /// `await promise` (async function / async generator / `for await`).
     Await = 2,
+    /// Initial suspension right after synchronous parameter binding in `function*` / `async function*`.
+    InitialStart = 3,
 }
 
 impl SuspendKind {
@@ -580,6 +582,7 @@ impl SuspendKind {
         match v {
             1 => Self::YieldRaw,
             2 => Self::Await,
+            3 => Self::InitialStart,
             _ => Self::Yield,
         }
     }
