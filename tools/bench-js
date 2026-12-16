@@ -209,9 +209,8 @@ def bench_cold_cli(cases: list[dict[str, Any]], runs: int, cpu: int) -> list[dic
             name = case["name"]
             expected = case["expected"]
             if case["is_async"]:
-                sho_src = case["script"] + "; console.log(globalThis.__p_out);"
-                # Wait: in sho, console.log runs before top-level microtask drain,
-                # so log inside .then(...) identically on both engines!
+                # Log inside `.then(...)` identically on both engines so both
+                # drain the full microtask queue before printing.
                 common_src = (
                     "let p = Promise.resolve(0); "
                     "for (let i = 0; i < 5000; i++) { p = p.then(v => v + 1); } "
@@ -727,12 +726,18 @@ def run_perf_profile(
                 if eng == "sho":
                     env["SHO_DEBUG"] = "perfmap"
 
-                # 1. Hardware PMU counters via perf stat.
+                # 1. Hardware PMU counters via perf stat (cwd=td_path so
+                #    `node --perf-basic-prof` keeps isolate-*.log inside tempdir).
                 stat_cmd = taskset_cmd(
                     cpu, ["perf", "stat", "-x,", "-e", PERF_EVENTS, "--"] + cmd
                 )
                 stat_res = subprocess.run(
-                    stat_cmd, env=env, capture_output=True, text=True, check=True
+                    stat_cmd,
+                    cwd=td_path,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
                 )
                 pmu = parse_perf_stat_csv(stat_res.stderr)
                 pmu["iters"] = it_count
@@ -746,7 +751,12 @@ def run_perf_profile(
                     ["perf", "record", "-F", "999", "-o", str(perf_data), "--"] + cmd,
                 )
                 subprocess.run(
-                    rec_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True
+                    rec_cmd,
+                    cwd=td_path,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
                 )
                 rep = subprocess.check_output(
                     [

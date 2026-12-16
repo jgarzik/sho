@@ -2099,7 +2099,6 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
     decode_module_with_config(bytes, DecodeConfig::default())
 }
 
-/// Decodes a complete WebAssembly binary module under explicit resource `config`.
 /// Best-effort parser for the standard WebAssembly `"name"` custom section's
 /// function-name subsection (id = 1). Malformed subsections are ignored per
 /// spec so custom-section issues never reject a valid module.
@@ -2147,6 +2146,7 @@ fn decode_name_section_funcs(
     }
 }
 
+/// Decodes a complete WebAssembly binary module under explicit resource `config`.
 pub fn decode_module_with_config(
     bytes: &[u8],
     config: DecodeConfig,
