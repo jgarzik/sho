@@ -351,7 +351,10 @@ pub fn regexp_proto_to_string(rt: &mut Runtime, this_arg: JsValue) -> JsResult<J
 }
 
 /// ECMA-262 22.2.5.2.2 `RegExpBuiltinExec(R, S)`.
-pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_str: &str) -> JsResult<JsValue> {
+///
+/// `s_val` must be a GC string (`JsValue::is_string()`); it is shared directly
+/// as `result.input` with zero cloning across global match/replace loops.
+pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) -> JsResult<JsValue> {
     let Some(rx_ref) = rx_val.as_object_ref() else {
         rt.throw_type_error("RegExp.prototype.exec called on incompatible receiver");
         return Err(JsThrow);
@@ -368,51 +371,55 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_str: &str) -> Js
             return Err(JsThrow);
         }
     };
-
-    let length = utf16_len(s_str) as u64;
-    let last_index_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
-    let mut last_index = to_length_u64(rt, last_index_val)?;
-
-    let global = (flags & FLAG_GLOBAL) != 0;
-    let sticky = (flags & FLAG_STICKY) != 0;
-    let has_indices = (flags & FLAG_HAS_INDICES) != 0;
-    if !global && !sticky {
-        last_index = 0;
-    }
-
-    if last_index > length {
-        if global || sticky {
-            rt.set_property_sym(rx_val, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
-        }
-        return Ok(JsValue::NULL);
-    }
-
-    let Some(groups) = exec_str(
-        handle,
-        usize::from(capture_count) + 1,
-        s_str,
-        last_index as usize,
-        sticky,
-    ) else {
-        if global || sticky {
-            rt.set_property_sym(rx_val, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
-        }
-        return Ok(JsValue::NULL);
-    };
-
-    let match_start = groups[0].0 as usize;
-    let match_end = groups[0].1 as usize;
-    if global || sticky {
-        rt.set_property_sym(
-            rx_val,
-            SYM_LAST_INDEX,
-            JsValue::from_number(match_end as f64),
-            true,
-        )?;
-    }
+    let s_ref = s_val
+        .as_string_ref()
+        .expect("regexp_builtin_exec expects string");
 
     let saved_sp = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
+        root_push(rt, s_val)?;
+        let length = utf16_len(rt.heap.get_string(s_ref)) as u64;
+        let last_index_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
+        let mut last_index = to_length_u64(rt, last_index_val)?;
+
+        let global = (flags & FLAG_GLOBAL) != 0;
+        let sticky = (flags & FLAG_STICKY) != 0;
+        let has_indices = (flags & FLAG_HAS_INDICES) != 0;
+        if !global && !sticky {
+            last_index = 0;
+        }
+
+        if last_index > length {
+            if global || sticky {
+                rt.set_property_sym(rx_val, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
+            }
+            return Ok(JsValue::NULL);
+        }
+
+        let Some(groups) = exec_str(
+            handle,
+            usize::from(capture_count) + 1,
+            rt.heap.get_string(s_ref),
+            last_index as usize,
+            sticky,
+        ) else {
+            if global || sticky {
+                rt.set_property_sym(rx_val, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
+            }
+            return Ok(JsValue::NULL);
+        };
+
+        let match_start = groups[0].0 as usize;
+        let match_end = groups[0].1 as usize;
+        if global || sticky {
+            rt.set_property_sym(
+                rx_val,
+                SYM_LAST_INDEX,
+                JsValue::from_number(match_end as f64),
+                true,
+            )?;
+        }
+
         let (_, arr_val, arr_ref) = alloc_rooted_empty_array(rt)?;
         rt.define_own_data_property(
             arr_ref,
@@ -420,17 +427,18 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_str: &str) -> Js
             JsValue::from_number(match_start as f64),
             PropertyAttrs::DATA_DEFAULT,
         );
-        let input_val = rt.alloc_string(s_str.to_owned());
-        rt.define_own_data_property(arr_ref, SYM_INPUT, input_val, PropertyAttrs::DATA_DEFAULT);
+        rt.define_own_data_property(arr_ref, SYM_INPUT, s_val, PropertyAttrs::DATA_DEFAULT);
 
-        let full_match = rt.alloc_string(slice_by_utf16(s_str, match_start, match_end));
+        let full_slice = slice_by_utf16(rt.heap.get_string(s_ref), match_start, match_end);
+        let full_match = rt.alloc_string(full_slice);
         push_array_elem(rt, arr_ref, full_match);
 
         for &(gs, ge) in &groups[1..] {
             let elem = if gs < 0 || ge < 0 {
                 JsValue::UNDEFINED
             } else {
-                rt.alloc_string(slice_by_utf16(s_str, gs as usize, ge as usize))
+                let cap_slice = slice_by_utf16(rt.heap.get_string(s_ref), gs as usize, ge as usize);
+                rt.alloc_string(cap_slice)
             };
             push_array_elem(rt, arr_ref, elem);
         }
@@ -516,8 +524,13 @@ pub fn regexp_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) -> JsResul
         }
         return Ok(result);
     }
-    let s_str = rt.to_string_rust(s_val)?;
-    regexp_builtin_exec(rt, rx_val, &s_str)
+    let s_js = if s_val.is_string() {
+        s_val
+    } else {
+        let s = rt.to_string_rust(s_val)?;
+        rt.alloc_string(s)
+    };
+    regexp_builtin_exec(rt, rx_val, s_js)
 }
 
 /// `RegExp.prototype.exec(string)` (ECMA-262 22.2.5.2).
@@ -530,8 +543,13 @@ pub fn regexp_proto_exec(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) -> 
         rt.throw_type_error("RegExp.prototype.exec called on incompatible receiver");
         return Err(JsThrow);
     }
-    let s = rt.to_string_rust(arg0)?;
-    regexp_builtin_exec(rt, this_arg, &s)
+    let s_js = if arg0.is_string() {
+        arg0
+    } else {
+        let s = rt.to_string_rust(arg0)?;
+        rt.alloc_string(s)
+    };
+    regexp_builtin_exec(rt, this_arg, s_js)
 }
 
 /// `RegExp.prototype.test(S)` (ECMA-262 22.2.5.15).
