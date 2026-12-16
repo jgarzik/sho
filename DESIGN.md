@@ -210,6 +210,8 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   auto-detection, stdin execution, and a persistent TTY REPL.
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
   (`sho_js.wasm`) with an aligned 128-bit `JsValue` ABI, fixed linear-memory
-  shadow root stack, arena tracing mark-sweep GC, hidden-class shapes,
+  shadow root stack, arena tracing mark-sweep GC, hidden-class shapes with
+  bit-tagged Symbol keys, ES6 iterator protocol, compiled WASM state-machine
+  generators (`function*`/`yield`/`yield*`), `Promise` FIFO microtask queue,
   inline x86-64 numeric fast paths, and dynamic compilation over
   `sho.ring_enter`.

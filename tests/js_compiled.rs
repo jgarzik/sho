@@ -522,3 +522,824 @@ fn es_gc_rooting_stress_env_unwind_switch_scope_and_finally_return_override() {
         r#"[true,"{\"ok\":77}",[[1,2],101,101],200,55,false,true,42,7,22,["0","1","2"],"{\"a\":1}"]"#
     );
 }
+
+#[test]
+fn es_symbols_well_known_hooks_and_property_keys() {
+    let out = eval_one(
+        r#"
+        // 1. Symbol uniqueness, descriptions, constructor guard, registry
+        const s1 = Symbol("alpha");
+        const s2 = Symbol("alpha");
+        const sEmpty = Symbol();
+        let newSymThrew = false;
+        try { new Symbol(); } catch (e) { newSymThrew = e instanceof TypeError; }
+        let keyForThrew = false;
+        try { Symbol.keyFor("not-a-sym"); } catch (e) { keyForThrew = e instanceof TypeError; }
+        const g1 = Symbol.for("shared.key");
+        const g2 = Symbol.for("shared.key");
+
+        // 2. Non-collision with literal "@@sym:..." strings and property key separation
+        const obj = { "@@sym:1": "str1", "@@sym:13": "str13", a: 1 };
+        obj[Symbol.iterator] = "iter";
+        obj[s1] = 10;
+        Object.defineProperty(obj, s2, { value: 20, enumerable: false, configurable: true });
+        const ownNames = Object.getOwnPropertyNames(obj);
+        const ownSyms = Object.getOwnPropertySymbols(obj);
+        const forInKeys = [];
+        for (const k in obj) forInKeys.push(k);
+
+        // Object.assign, spread, and rest copy enumerable Symbol keys only
+        const assigned = Object.assign({}, obj);
+        const spreaded = { ...obj };
+        const { a, ...rested } = obj;
+
+        // 3. ToPropertyKey via [Symbol.toPrimitive] returning a Symbol
+        const symKeyHolder = { [Symbol.toPrimitive]() { return s1; } };
+        const fromPrimKey = obj[symKeyHolder];
+
+        // 4. [Symbol.toPrimitive] hints ("number", "string", "default")
+        const hints = [];
+        const custom = {
+            [Symbol.toPrimitive](hint) {
+                hints.push(hint);
+                return hint === "string" ? "hi" : 7;
+            }
+        };
+        const primNum = +custom;
+        const primStr = `${custom}`;
+        const primDef = custom + 3;
+        let badPrimThrew = false;
+        try {
+            +{ [Symbol.toPrimitive]() { return {}; } };
+        } catch (e) {
+            badPrimThrew = e instanceof TypeError;
+        }
+
+        // 5. [Symbol.toStringTag], [Symbol.hasInstance], [Symbol.isConcatSpreadable]
+        const tagged = { [Symbol.toStringTag]: "Widget" };
+        const Even = {
+            [Symbol.hasInstance](x) {
+                return typeof x === "number" && x % 2 === 0;
+            }
+        };
+        const nonSpreadableArr = [2, 3];
+        nonSpreadableArr[Symbol.isConcatSpreadable] = false;
+        const spreadableLike = { 0: 4, 1: 5, length: 2, [Symbol.isConcatSpreadable]: true };
+        const concatted = [1].concat(nonSpreadableArr, spreadableLike);
+
+        // 6. Boxing, String(sym), and prototype
+        const boxed = Object(s1);
+
+        JSON.stringify([
+            s1 !== s2,
+            s1.description,
+            sEmpty.description === undefined,
+            s1.toString(),
+            String(s1),
+            newSymThrew,
+            keyForThrew,
+            g1 === g2,
+            Symbol.keyFor(g1),
+            Symbol.keyFor(s1) === undefined,
+            obj["@@sym:1"],
+            obj[Symbol.iterator],
+            ownNames.length,
+            ownSyms.length,
+            ownSyms[0] === Symbol.iterator && ownSyms[1] === s1 && ownSyms[2] === s2,
+            forInKeys.length,
+            assigned[s1],
+            assigned[s2] === undefined,
+            spreaded[s1],
+            spreaded[s2] === undefined,
+            a,
+            rested[s1],
+            rested[s2] === undefined,
+            fromPrimKey,
+            hints,
+            primNum,
+            primStr,
+            primDef,
+            badPrimThrew,
+            Object.prototype.toString.call(tagged),
+            Object.prototype.toString.call(new Map()),
+            Object.prototype.toString.call(Math),
+            Object.prototype.toString.call(s1),
+            4 instanceof Even,
+            5 instanceof Even,
+            concatted,
+            boxed == s1,
+            boxed.valueOf() === s1,
+            Object.getPrototypeOf(s1) === Symbol.prototype
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,"alpha",true,"Symbol(alpha)","Symbol(alpha)",true,true,true,"shared.key",true,"str1","iter",3,3,true,3,10,true,10,true,1,10,true,10,["number","string","default"],7,"hi",10,true,"[object Widget]","[object Map]","[object Math]","[object Symbol]",true,false,[1,[2,3],4,5],true,true,true]"#
+    );
+}
+
+#[test]
+fn es_iterator_protocol_closing_and_builtin_iterators() {
+    let out = eval_one(
+        r#"
+        // 1. Custom infinite iterable with `.return()` tracking
+        let closedCount = 0;
+        function makeCounter(limit) {
+            return {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            if (limit !== null && i >= limit) return { value: undefined, done: true };
+                            return { value: ++i, done: false };
+                        },
+                        return() {
+                            closedCount++;
+                            return { value: undefined, done: true };
+                        }
+                    };
+                }
+            };
+        }
+
+        // `for..of` normal completion does NOT call return()
+        const fin = [];
+        for (const x of makeCounter(3)) fin.push(x);
+        const closedAfterNormal = closedCount;
+
+        // `for..of` break DOES call return() on infinite iterator
+        const brk = [];
+        for (const x of makeCounter(null)) {
+            brk.push(x);
+            if (x === 3) break;
+        }
+        const closedAfterBreak = closedCount;
+
+        // `for..of` return DOES call return()
+        function earlyRet() {
+            for (const x of makeCounter(null)) {
+                if (x === 2) return x * 10;
+            }
+        }
+        const retVal = earlyRet();
+        const closedAfterReturn = closedCount;
+
+        // Array destructuring of infinite iterator + elision closes iterator
+        const [d0, , d2] = makeCounter(null);
+        const closedAfterDestruct = closedCount;
+
+        // Destructuring with `...rest` drains finite iterator without calling return()
+        const [r0, ...rRest] = makeCounter(4);
+        const closedAfterRest = closedCount;
+
+        // Body throw calls return() AND preserves original error even if return() throws
+        let closeCalledOnThrow = false;
+        let caughtMsg = "";
+        try {
+            for (const x of {
+                [Symbol.iterator]() {
+                    return {
+                        next() { return { value: 1, done: false }; },
+                        return() { closeCalledOnThrow = true; throw new Error("close-err"); }
+                    };
+                }
+            }) {
+                throw new Error("body-err");
+            }
+        } catch (e) {
+            caughtMsg = e.message;
+        }
+
+        // next() throwing must NOT call return()
+        let closeCalledOnNextThrow = false;
+        let nextErr = "";
+        try {
+            for (const x of {
+                [Symbol.iterator]() {
+                    return {
+                        next() { throw new Error("next-err"); },
+                        return() { closeCalledOnNextThrow = true; return { done: true }; }
+                    };
+                }
+            }) {}
+        } catch (e) {
+            nextErr = e.message;
+        }
+
+        // Custom iterable in spread, call spread, Array.from, Map, Set
+        const spreadArr = [...makeCounter(3)];
+        function sum3(a, b, c) { return a + b + c; }
+        const callSpread = sum3(...makeCounter(3));
+        const fromMapped = Array.from(makeCounter(3), (v, i) => v * 10 + i);
+        const mapFromIter = new Map({
+            [Symbol.iterator]() {
+                let i = 0;
+                const data = [["k1", 10], ["k2", 20]];
+                return { next() { return i < data.length ? { value: data[i++], done: false } : { done: true }; } };
+            }
+        });
+        const setFromIter = new Set(makeCounter(3));
+
+        // Built-in iterators & %IteratorPrototype%
+        const arrKeys = [...["a", "b"].keys()];
+        const arrVals = [...["a", "b"].values()];
+        const arrEnts = [...["a", "b"].entries()];
+        const strChars = [..."a😀b"];
+        const mapKeys = [...mapFromIter.keys()];
+        const mapVals = [...mapFromIter.values()];
+        const mapEnts = [...mapFromIter.entries()];
+        const setEnts = [...setFromIter.entries()];
+        const setKeys = [...setFromIter.keys()];
+        function collectArgs() { return [...arguments]; }
+        const argsSpread = collectArgs(7, 8, 9);
+        const itProto = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+        const itSelf = [1].values();
+
+        JSON.stringify([
+            fin,
+            closedAfterNormal,
+            brk,
+            closedAfterBreak,
+            retVal,
+            closedAfterReturn,
+            [d0, d2],
+            closedAfterDestruct,
+            [r0, rRest],
+            closedAfterRest,
+            closeCalledOnThrow,
+            caughtMsg,
+            closeCalledOnNextThrow,
+            nextErr,
+            spreadArr,
+            callSpread,
+            fromMapped,
+            arrKeys,
+            arrVals,
+            arrEnts,
+            strChars,
+            mapKeys,
+            mapVals,
+            mapEnts,
+            setEnts,
+            setKeys,
+            argsSpread,
+            itSelf[Symbol.iterator]() === itSelf,
+            typeof itProto[Symbol.iterator] === "function",
+            Object.prototype.toString.call(itSelf),
+            Object.prototype.toString.call("x"[Symbol.iterator]()),
+            Object.prototype.toString.call(mapFromIter.keys()),
+            Object.prototype.toString.call(setFromIter.values())
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[[1,2,3],0,[1,2,3],1,20,2,[1,3],3,[1,[2,3,4]],3,true,"body-err",false,"next-err",[1,2,3],6,[10,21,32],[0,1],["a","b"],[[0,"a"],[1,"b"]],["a","😀","b"],["k1","k2"],[10,20],[["k1",10],["k2",20]],[[1,1],[2,2],[3,3]],[1,2,3],[7,8,9],true,true,"[object Array Iterator]","[object String Iterator]","[object Map Iterator]","[object Set Iterator]"]"#
+    );
+}
+
+#[test]
+fn es_generators_yield_delegation_try_finally_and_closures() {
+    let out = eval_one(
+        r#"
+        // 1. Two-way next(v) + nested expression yields + final return value
+        function* adder(start) {
+            const sum = start + (yield "a") + (yield "b");
+            return sum;
+        }
+        const g1 = adder(10);
+        const r1 = [g1.next(), g1.next(5), g1.next(7), g1.next(99)];
+
+        // 2. Generator methods in object literal, class, static, [Symbol.iterator], `this`, arrow `this`, `super`
+        class Base {
+            tag() { return "B"; }
+        }
+        class Range extends Base {
+            constructor(lo, hi) { super(); this.lo = lo; this.hi = hi; }
+            *[Symbol.iterator]() {
+                const arrowLo = () => this.lo;
+                yield super.tag() + ":" + arrowLo();
+                for (let i = this.lo; i <= this.hi; i++) yield i;
+            }
+            static *pair(x) { yield x; yield x * 2; }
+        }
+        const objGen = { *g() { yield 1; yield 2; } };
+        const rangeVals = [...new Range(2, 4)];
+        const staticVals = [...Range.pair(5)];
+        const objVals = [...objGen.g()];
+
+        // 3. Constructor guard, re-entrancy guard, SuspendedStart return/throw
+        let newGenThrew = false;
+        try { new adder(1); } catch (e) { newGenThrew = e instanceof TypeError; }
+        let reentThrew = false;
+        let selfG;
+        function* selfCall() {
+            try { selfG.next(); } catch (e) { reentThrew = e instanceof TypeError; }
+            yield 1;
+        }
+        selfG = selfCall();
+        selfG.next();
+
+        let bodyRanOnEarlyReturn = false;
+        function* neverRun() { bodyRanOnEarlyReturn = true; yield 1; }
+        const earlyG = neverRun();
+        const earlyRet = earlyG.return(42);
+        let earlyThrowCaught = "";
+        try { neverRun().throw("boom"); } catch (e) { earlyThrowCaught = e; }
+
+        // 4. try/catch/finally across yields with .throw() and .return()
+        function* withTry() {
+            try {
+                yield "t1";
+                yield "t2";
+            } catch (e) {
+                yield "c:" + e;
+            } finally {
+                yield "fin";
+            }
+        }
+        const gt = withTry();
+        const throwSeq = [gt.next(), gt.throw("E"), gt.next(), gt.next()];
+
+        const gr = withTry();
+        const retSeq = [gr.next(), gr.return(99), gr.next()];
+
+        // 5. `yield*` delegation to generator + array + .throw() + .return() + completion value
+        function* inner() {
+            try {
+                const x = yield 10;
+                yield x + 1;
+                return "inner-done";
+            } finally {
+                yield "inner-fin";
+            }
+        }
+        function* outer() {
+            const ret = yield* inner();
+            yield ret;
+            yield* [100, 200];
+        }
+        const go = outer();
+        const delSeq = [go.next(), go.next(20), go.next(), go.next(), go.next(), go.next(), go.next()];
+
+        // When inner's `finally` intercepts `.return(777)` with `yield`, a subsequent `.next()`
+        // finishes `inner` with `{ value: 777, done: true }`, which becomes the normal result of `yield*`!
+        const goRet = outer();
+        const delRetSeq = [goRet.next(), goRet.return(777), goRet.next()];
+
+        // When inner does NOT yield in `finally`, `.return(777)` completes `outer` directly!
+        function* simpleInner() { yield 1; yield 2; }
+        function* simpleOuter() { yield* simpleInner(); yield 99; }
+        const goRet2 = simpleOuter();
+        const delRetDirect = [goRet2.next(), goRet2.return(777), goRet2.next()];
+
+        // 6. Infinite Fibonacci generator + for..of break running generator's finally + destructuring
+        let fibClosed = false;
+        function* fib() {
+            let a = 0, b = 1;
+            try {
+                while (true) {
+                    yield a;
+                    const next = a + b;
+                    a = b;
+                    b = next;
+                }
+            } finally {
+                fibClosed = true;
+            }
+        }
+        const fibs = [];
+        for (const n of fib()) {
+            fibs.push(n);
+            if (fibs.length === 6) break;
+        }
+        const [f0, f1, f2, f3] = fib();
+
+        // 7. Closures capturing lexical bindings across yields + GC churn
+        function* captureGen() {
+            const fns = [];
+            for (const x of [1, 2, 3]) {
+                fns.push(() => x);
+                yield x;
+            }
+            return fns.map(f => f());
+        }
+        const cg = captureGen();
+        cg.next();
+        for (let i = 0; i < 600; i++) ({ a: i, b: [i, i + 1] });
+        cg.next();
+        cg.next();
+        const capResult = cg.next();
+
+        // 8. %GeneratorFunction% constructor & toStringTag
+        const GenFn = Object.getPrototypeOf(function* () {}).constructor;
+        const dynGen = GenFn("x", "yield x; yield x + 1;");
+        const dynVals = [...dynGen(10)];
+
+        JSON.stringify([
+            r1,
+            rangeVals,
+            staticVals,
+            objVals,
+            newGenThrew,
+            reentThrew,
+            bodyRanOnEarlyReturn,
+            earlyRet,
+            earlyThrowCaught,
+            throwSeq,
+            retSeq,
+            delSeq,
+            delRetSeq,
+            delRetDirect,
+            fibs,
+            fibClosed,
+            [f0, f1, f2, f3],
+            capResult,
+            dynVals,
+            Object.prototype.toString.call(g1),
+            g1[Symbol.iterator]() === g1
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[[{"value":"a","done":false},{"value":"b","done":false},{"value":22,"done":true},{"done":true}],["B:2",2,3,4],[5,10],[1,2],true,true,false,{"value":42,"done":true},"boom",[{"value":"t1","done":false},{"value":"c:E","done":false},{"value":"fin","done":false},{"done":true}],[{"value":"t1","done":false},{"value":"fin","done":false},{"value":99,"done":true}],[{"value":10,"done":false},{"value":21,"done":false},{"value":"inner-fin","done":false},{"value":"inner-done","done":false},{"value":100,"done":false},{"value":200,"done":false},{"done":true}],[{"value":10,"done":false},{"value":"inner-fin","done":false},{"value":777,"done":false}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true}],[0,1,1,2,3,5],true,[0,1,1,2],{"value":[1,2,3],"done":true},[10,11],"[object Generator]",true]"#
+    );
+}
+
+#[test]
+fn es_promises_microtask_ordering_thenables_and_combinators() {
+    let replies = eval_batch(&[
+        r#"
+        globalThis.log = [];
+
+        // 1. FIFO microtask ordering & sync-before-microtask (including nested eval!)
+        log.push("sync1");
+        Promise.resolve("m1").then(v => {
+            log.push(v);
+            return "m3";
+        }).then(v => log.push(v));
+        eval('Promise.resolve("m2").then(v => log.push(v));');
+        log.push("sync2");
+
+        // 2. Single-resolution guard, sync throw, self-cycle TypeError, ctor guards
+        let res1 = null, err1 = null, cycleErr = false;
+        new Promise((res, rej) => { res(10); res(20); rej(30); }).then(v => { res1 = v; });
+        new Promise(() => { throw new Error("exec-boom"); }).catch(e => { err1 = e.message; });
+        let selfP;
+        selfP = new Promise(res => { Promise.resolve().then(() => res(selfP)); });
+        selfP.catch(e => { cycleErr = e instanceof TypeError; });
+
+        let noNewThrew = false;
+        try { Promise(() => {}); } catch (e) { noNewThrew = e instanceof TypeError; }
+
+        // 3. Thenable assimilation & throwing getter
+        let thenableVal = null, badThenableErr = null;
+        Promise.resolve({
+            then(res) {
+                res({ then(r2) { r2(42); } });
+            }
+        }).then(v => { thenableVal = v; });
+        const badThenable = {};
+        Object.defineProperty(badThenable, "then", {
+            get() { throw new Error("getter-boom"); }
+        });
+        Promise.resolve(badThenable).catch(e => { badThenableErr = e.message; });
+
+        // 4. Promise.prototype.finally preserving value & rejection, awaiting async cleanup
+        let finLog = [];
+        let finFul = null, finRej = null;
+        Promise.resolve("ok")
+            .finally(() => { finLog.push("f1"); return Promise.resolve("ignored"); })
+            .then(v => { finFul = v; });
+        Promise.reject("nope")
+            .finally(() => { finLog.push("f2"); })
+            .catch(e => { finRej = e; });
+
+        // 5. Promise.resolve identity + Promise.all (with generator & out-of-order resolution) + Promise.race
+        const origP = Promise.resolve(99);
+        const sameP = Promise.resolve(origP) === origP;
+
+        let allEmpty = null, allGen = null, allRej = null, allNonIterRej = false;
+        Promise.all([]).then(v => { allEmpty = v; });
+        let resolveFirst;
+        const slow = new Promise(r => { resolveFirst = r; });
+        function* genPromises() {
+            yield slow;
+            yield Promise.resolve(2);
+            yield 3;
+        }
+        Promise.all(genPromises()).then(v => { allGen = v; });
+        resolveFirst(1);
+        Promise.all([Promise.resolve(1), Promise.reject("all-fail")]).catch(e => { allRej = e; });
+        Promise.all(123).catch(e => { allNonIterRej = e instanceof TypeError; });
+
+        let raceWinner = null;
+        let slowRes;
+        const slowP = new Promise(r => { slowRes = r; });
+        Promise.race([slowP, Promise.resolve("fast")]).then(v => { raceWinner = v; });
+        slowRes("slow");
+
+        globalThis.checkPromise = () => JSON.stringify([
+            log,
+            res1,
+            err1,
+            cycleErr,
+            noNewThrew,
+            thenableVal,
+            badThenableErr,
+            finLog,
+            finFul,
+            finRej,
+            sameP,
+            allEmpty,
+            allGen,
+            allRej,
+            allNonIterRej,
+            raceWinner,
+            Object.prototype.toString.call(origP),
+            Promise[Symbol.species] === Promise
+        ]);
+        "queued"
+        "#,
+        "checkPromise()",
+    ]);
+    assert_eq!(replies[0], "queued");
+    assert_eq!(
+        replies[1],
+        r#"[["sync1","sync2","m1","m2","m3"],10,"exec-boom",true,true,42,"getter-boom",["f1","f2"],"ok","nope",true,[],[1,2,3],"all-fail",true,"fast","[object Promise]",true]"#
+    );
+}
+
+#[test]
+fn es_review_regressions_generator_cfg_gc_promise_and_parser() {
+    let replies = eval_batch(&[
+        r#"
+        // 1. Logical assignment &&= ||= ??= with `yield` on RHS inside a generator
+        function* logicAssignGen() {
+            let a = 1, b = 0, c = null;
+            a &&= yield "a";
+            b ||= yield "b";
+            c ??= yield "c";
+            return [a, b, c];
+        }
+        const gla = logicAssignGen();
+        const laSteps = [gla.next().value, gla.next(10).value, gla.next(20).value, gla.next(30).value];
+
+        // 2. Optional chaining calls (`obj?.m()`, `fn?.()`) with `yield` inside a generator
+        function* optCallGen(obj, fn) {
+            const r1 = obj?.add(yield "x");
+            const r2 = null?.add(yield "never");
+            const r3 = fn?.(yield "y");
+            const r4 = undefined?.(yield "never2");
+            return [r1, r2, r3, r4];
+        }
+        const goc = optCallGen({ base: 5, add(v) { return this.base + v; } }, v => v * 2);
+        const ocSteps = [goc.next().value, goc.next(7).value, goc.next(9).value];
+
+        // 3. `super.method()` inside a generator method receives instance `this`, not the Generator
+        class BaseThis {
+            id() { return this.name; }
+        }
+        class SubThis extends BaseThis {
+            constructor(name) { super(); this.name = name; }
+            *gen() { yield super.id(); }
+        }
+        const superThisVal = new SubThis("ok-this").gen().next().value;
+
+        // 4. `for (let ...)` inside a generator clones env per iteration across `yield`
+        function* forLetClosures() {
+            const fns = [];
+            for (let i = 0; i < 3; i++) {
+                yield i;
+                fns.push(() => i);
+            }
+            return fns.map(f => f());
+        }
+        const gfl = forLetClosures();
+        gfl.next(); gfl.next(); gfl.next();
+        const forLetRes = gfl.next().value;
+
+        // 5. `switch` containing block-scoped `function` declaration inside a generator
+        function* genSwitchFn(k) {
+            switch (k) {
+                case 1:
+                    function helper() { return 42; }
+                    yield helper();
+                    break;
+            }
+        }
+        const switchFnVal = genSwitchFn(1).next().value;
+
+        // 6. Bare `yield` inside template literal interpolation
+        function* tmplYield() { return `v=${yield}!`; }
+        const gty = tmplYield();
+        const tmplRes = [gty.next().value, gty.next("hi").value];
+
+        // 7. `yield*` reads `.next` once and forwards unfinished IteratorResult verbatim
+        let nextGetterCount = 0;
+        let valueGetterCount = 0;
+        let stepNum = 0;
+        const rawRes0 = {
+            done: false,
+            get value() { valueGetterCount++; return 111; }
+        };
+        const customIter = {
+            [Symbol.iterator]() { return this; },
+            get next() {
+                nextGetterCount++;
+                return () => {
+                    stepNum++;
+                    if (stepNum === 1) return rawRes0;
+                    return { done: true, value: "final" };
+                };
+            }
+        };
+        function* delRaw() { return yield* customIter; }
+        const gdr = delRaw();
+        const dr0 = gdr.next();
+        const dr1 = gdr.next();
+        const yieldStarRawOk = (dr0 === rawRes0) && nextGetterCount === 1 && valueGetterCount === 0 && dr1.done && dr1.value === "final";
+
+        // 8. `Promise.call(Object.create(Promise.prototype), fn)` throws TypeError,
+        //    while `class Sub extends Promise` succeeds via `super(...)`.
+        let fakePromiseThrew = false;
+        try {
+            Promise.call(Object.create(Promise.prototype), () => {});
+        } catch (e) {
+            fakePromiseThrew = e instanceof TypeError;
+        }
+        class SubPromise extends Promise {}
+        let subVal = null;
+        new SubPromise(res => res(77)).then(v => { subVal = v; });
+
+        // 9. `Object.create(proto, props)` honors enumerable Symbol descriptors
+        const symKey = Symbol("k");
+        const symDescObj = Object.create(null, {
+            [symKey]: { value: 99, enumerable: true }
+        });
+        const symCreateOk = symDescObj[symKey] === 99;
+
+        // 10. `Array.from` reads `Symbol.iterator` only once
+        let iterReads = 0;
+        const onceIter = {
+            get [Symbol.iterator]() {
+                iterReads++;
+                return function*() { yield 1; yield 2; };
+            }
+        };
+        const fromOnce = Array.from(onceIter);
+        const arrayFromOnceOk = iterReads === 1 && fromOnce.length === 2 && fromOnce[1] === 2;
+
+        // 11. `call_depth` does not leak across 150 throwing calls inside Promise.all / custom resolve
+        let depthErrCount = 0;
+        const throwingP = function(exec) {
+            exec(() => { throw new Error("res-err"); }, () => {});
+        };
+        throwingP.resolve = v => Promise.resolve(v);
+        for (let i = 0; i < 150; i++) {
+            try { Promise.all.call(throwingP, []); } catch (e) { depthErrCount++; }
+        }
+        const callDepthHealthy = depthErrCount === 150 && (function id(x) { return x; })(123) === 123;
+
+        // 12. `JSON.parse` malformed \uXXXX before multi-byte UTF-8 throws SyntaxError cleanly
+        let jsonBadHexErr = false;
+        try { JSON.parse('"\\uaaa😀"'); } catch (e) { jsonBadHexErr = e instanceof SyntaxError; }
+
+        // 13. Sloppy single-statement `function*` is a SyntaxError
+        let singleStmtGenErr = false;
+        try { eval("if (true) function* g() {}"); } catch (e) { singleStmtGenErr = e instanceof SyntaxError; }
+
+        // 14. GC rooting stress inside `Promise.all` and `Promise.prototype.finally`
+        let gcAllSum = 0;
+        let gcFinOk = false;
+        const gcItems = [];
+        for (let i = 0; i < 40; i++) {
+            gcItems.push(Promise.resolve({ v: i, pad: "x".repeat(64) }));
+        }
+        Promise.all(gcItems).then(arr => {
+            for (const o of arr) gcAllSum += o.v;
+        }).finally(() => {
+            const junk = [];
+            for (let i = 0; i < 60; i++) junk.push({ n: i, s: "y".repeat(64) });
+            return Promise.resolve(junk.length);
+        }).then(() => { gcFinOk = true; });
+
+        globalThis.checkRegressions = () => JSON.stringify([
+            laSteps,
+            ocSteps,
+            superThisVal,
+            forLetRes,
+            switchFnVal,
+            tmplRes,
+            yieldStarRawOk,
+            fakePromiseThrew,
+            subVal,
+            symCreateOk,
+            arrayFromOnceOk,
+            callDepthHealthy,
+            jsonBadHexErr,
+            singleStmtGenErr,
+            gcAllSum,
+            gcFinOk
+        ]);
+        "queued"
+        "#,
+        "checkRegressions()",
+    ]);
+    assert_eq!(replies[0], "queued");
+    assert_eq!(
+        replies[1],
+        r#"[["a","b","c",[10,20,30]],["x","y",[12,null,18,null]],"ok-this",[0,1,2],42,[null,"v=hi!"],true,true,77,true,true,true,true,true,780,true]"#
+    );
+}
+
+#[test]
+fn es_map_set_live_mutation_during_iteration_and_foreach() {
+    let out = eval_one(
+        r#"
+        // 1. Deleting the current element during Set for..of must visit every element
+        const s1 = new Set([1, 2, 3, 4]);
+        const visited1 = [];
+        for (const x of s1) {
+            visited1.push(x);
+            s1.delete(x);
+        }
+
+        // 2. Deleting a later element skips it; re-adding it visits it at the end
+        const s2 = new Set([1, 2, 3, 4]);
+        const visited2 = [];
+        for (const x of s2) {
+            visited2.push(x);
+            if (x === 1) {
+                s2.delete(2);
+                s2.add(2);
+            }
+        }
+
+        // 3. clear() followed by add() during Set iteration visits the newly added element
+        const s3 = new Set([1, 2, 3]);
+        const visited3 = [];
+        for (const x of s3) {
+            visited3.push(x);
+            if (x === 1) {
+                s3.clear();
+                s3.add(99);
+            }
+        }
+
+        // 4. Map delete + re-set during for..of
+        const m1 = new Map([["a", 1], ["b", 2], ["c", 3]]);
+        const mVisited = [];
+        for (const [k, v] of m1) {
+            mVisited.push(k + ":" + v);
+            m1.delete(k);
+            if (k === "a") m1.set("d", 4);
+        }
+
+        // 5. Set.prototype.forEach and Map.prototype.forEach live mutation semantics
+        const s4 = new Set([10, 20, 30]);
+        const feSet = [];
+        s4.forEach(v => {
+            feSet.push(v);
+            s4.delete(v);
+            if (v === 20) s4.add(40);
+        });
+
+        const m2 = new Map([["x", 1], ["y", 2], ["z", 3]]);
+        const feMap = [];
+        m2.forEach((v, k) => {
+            feMap.push(k + "=" + v);
+            if (k === "x") {
+                m2.delete("y");
+                m2.set("w", 4);
+            }
+        });
+
+        // 6. Repeated insert/delete churn with GC triggers keeps .size accurate and compacts tombstones
+        const churn = new Set();
+        for (let i = 0; i < 400; i++) {
+            const obj = { i, s: "pad".repeat(16) };
+            churn.add(obj);
+            churn.delete(obj);
+        }
+        churn.add("survivor");
+        const churnVals = [...churn];
+
+        JSON.stringify([
+            visited1, s1.size,
+            visited2,
+            visited3, s3.size,
+            mVisited, m1.size,
+            feSet, s4.size,
+            feMap, m2.size,
+            churnVals, churn.size
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[[1,2,3,4],0,[1,3,4,2],[1,99],1,["a:1","b:2","c:3","d:4"],0,[10,20,30,40],0,["x=1","z=3","w=4"],3,["survivor"],1]"#
+    );
+}

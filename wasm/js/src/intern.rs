@@ -25,6 +25,58 @@ pub const SYM_GET: SymId = SymId(13);
 pub const SYM_SET: SymId = SymId(14);
 pub const SYM_SIZE: SymId = SymId(15);
 pub const SYM_TO_JSON: SymId = SymId(16);
+pub const SYM_NEXT: SymId = SymId(17);
+pub const SYM_DONE: SymId = SymId(18);
+pub const SYM_RETURN: SymId = SymId(19);
+pub const SYM_THROW: SymId = SymId(20);
+pub const SYM_THEN: SymId = SymId(21);
+pub const SYM_DESCRIPTION: SymId = SymId(22);
+
+/// Realm-stable well-known ES6 Symbol IDs (`JsValue::from_symbol(JS_SYM_*)`).
+pub const JS_SYM_ITERATOR: u32 = 1;
+pub const JS_SYM_TO_PRIMITIVE: u32 = 2;
+pub const JS_SYM_TO_STRING_TAG: u32 = 3;
+pub const JS_SYM_HAS_INSTANCE: u32 = 4;
+pub const JS_SYM_IS_CONCAT_SPREADABLE: u32 = 5;
+pub const JS_SYM_SPECIES: u32 = 6;
+pub const JS_SYM_UNSCOPABLES: u32 = 7;
+pub const JS_SYM_MATCH: u32 = 8;
+pub const JS_SYM_REPLACE: u32 = 9;
+pub const JS_SYM_SEARCH: u32 = 10;
+pub const JS_SYM_SPLIT: u32 = 11;
+pub const JS_SYM_ASYNC_ITERATOR: u32 = 12;
+pub const FIRST_USER_SYMBOL_ID: u32 = 13;
+
+/// Well-known ES6 Symbol property keys (`SymId` with `SYMBOL_BIT` set).
+pub const SYM_WK_ITERATOR: SymId = SymId::from_js_symbol(JS_SYM_ITERATOR);
+pub const SYM_WK_TO_PRIMITIVE: SymId = SymId::from_js_symbol(JS_SYM_TO_PRIMITIVE);
+pub const SYM_WK_TO_STRING_TAG: SymId = SymId::from_js_symbol(JS_SYM_TO_STRING_TAG);
+pub const SYM_WK_HAS_INSTANCE: SymId = SymId::from_js_symbol(JS_SYM_HAS_INSTANCE);
+pub const SYM_WK_IS_CONCAT_SPREADABLE: SymId = SymId::from_js_symbol(JS_SYM_IS_CONCAT_SPREADABLE);
+pub const SYM_WK_SPECIES: SymId = SymId::from_js_symbol(JS_SYM_SPECIES);
+
+pub const WELL_KNOWN_SYMBOLS: &[(u32, &str, &str)] = &[
+    (JS_SYM_ITERATOR, "iterator", "Symbol.iterator"),
+    (JS_SYM_TO_PRIMITIVE, "toPrimitive", "Symbol.toPrimitive"),
+    (JS_SYM_TO_STRING_TAG, "toStringTag", "Symbol.toStringTag"),
+    (JS_SYM_HAS_INSTANCE, "hasInstance", "Symbol.hasInstance"),
+    (
+        JS_SYM_IS_CONCAT_SPREADABLE,
+        "isConcatSpreadable",
+        "Symbol.isConcatSpreadable",
+    ),
+    (JS_SYM_SPECIES, "species", "Symbol.species"),
+    (JS_SYM_UNSCOPABLES, "unscopables", "Symbol.unscopables"),
+    (JS_SYM_MATCH, "match", "Symbol.match"),
+    (JS_SYM_REPLACE, "replace", "Symbol.replace"),
+    (JS_SYM_SEARCH, "search", "Symbol.search"),
+    (JS_SYM_SPLIT, "split", "Symbol.split"),
+    (
+        JS_SYM_ASYNC_ITERATOR,
+        "asyncIterator",
+        "Symbol.asyncIterator",
+    ),
+];
 
 const WELL_KNOWN: &[&str] = &[
     "",
@@ -44,6 +96,12 @@ const WELL_KNOWN: &[&str] = &[
     "set",
     "size",
     "toJSON",
+    "next",
+    "done",
+    "return",
+    "throw",
+    "then",
+    "description",
 ];
 
 /// Arena-backed string interner mapping UTF-8 strings to dense [`SymId`]s.
@@ -68,7 +126,7 @@ impl Interner {
             this.intern(s);
         }
         debug_assert_eq!(this.get(SYM_LENGTH), "length");
-        debug_assert_eq!(this.get(SYM_TO_JSON), "toJSON");
+        debug_assert_eq!(this.get(SYM_DESCRIPTION), "description");
         this
     }
 
@@ -78,15 +136,27 @@ impl Interner {
             return id;
         }
         let id = SymId(self.strings.len() as u32);
+        debug_assert!(!id.is_symbol());
         let owned = s.to_owned();
         self.strings.push(owned.clone());
         self.map.insert(owned, id);
         id
     }
 
-    /// Resolves `id` back to its UTF-8 string slice.
+    /// Resolves string `id` back to its UTF-8 string slice.
     #[inline]
     pub fn get(&self, id: SymId) -> &str {
+        debug_assert!(!id.is_symbol());
         &self.strings[id.0 as usize]
+    }
+
+    /// Resolves `id` if it is a string property key, returning `None` for ES6 Symbol keys.
+    #[inline]
+    pub fn try_get(&self, id: SymId) -> Option<&str> {
+        if id.is_symbol() {
+            None
+        } else {
+            self.strings.get(id.0 as usize).map(String::as_str)
+        }
     }
 }

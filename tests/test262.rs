@@ -13,7 +13,6 @@ use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
 /// Test262 flags that require runtime/module features not yet implemented.
 const UNSUPPORTED_FLAGS: &[&str] = &[
     "module",
-    "async",
     "CanBlockIsFalse",
     "CanBlockIsTrue",
     "non-deterministic",
@@ -34,24 +33,20 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "Int32Array",
     "Intl",
     "IsHTMLDDA",
-    "Promise",
+    "Promise.allSettled",
+    "Promise.any",
+    "Promise.try",
+    "Promise.withResolvers",
     "Proxy",
     "Reflect",
     "RegExp",
     "SharedArrayBuffer",
     "Symbol.asyncIterator",
-    "Symbol.hasInstance",
-    "Symbol.isConcatSpreadable",
-    "Symbol.iterator",
     "Symbol.match",
     "Symbol.matchAll",
     "Symbol.replace",
     "Symbol.search",
-    "Symbol.species",
     "Symbol.split",
-    "Symbol.toPrimitive",
-    "Symbol.toStringTag",
-    "Symbol.unscopables",
     "Temporal",
     "TypedArray",
     "Uint8Array",
@@ -74,9 +69,9 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "decorators",
     "dynamic-import",
     "explicit-resource-management",
-    "generators",
     "import-assertions",
     "import-attributes",
+    "iterator-helpers",
     "json-parse-with-source",
     "new.target",
     "regexp-dotall",
@@ -86,6 +81,7 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "regexp-unicode-property-escapes",
     "regexp-v-flag",
     "resizable-arraybuffer",
+    "set-methods",
     "shadowrealm",
     "tail-call-optimization",
     "top-level-await",
@@ -114,6 +110,8 @@ const CURATED_SUBDIRS: &[&str] = &[
     "test/language/expressions/left-shift",
     "test/language/expressions/right-shift",
     "test/language/expressions/unsigned-right-shift",
+    "test/language/expressions/generators",
+    "test/language/expressions/yield",
     "test/language/statements/if",
     "test/language/statements/while",
     "test/language/statements/do-while",
@@ -121,6 +119,8 @@ const CURATED_SUBDIRS: &[&str] = &[
     "test/language/statements/try",
     "test/language/statements/throw",
     "test/language/statements/return",
+    "test/language/statements/for-of",
+    "test/language/statements/generators",
     "test/language/types",
     "test/built-ins/Boolean",
     "test/built-ins/JSON",
@@ -140,6 +140,15 @@ const CURATED_SUBDIRS: &[&str] = &[
     "test/built-ins/Array/prototype/join",
     "test/built-ins/Array/prototype/map",
     "test/built-ins/Array/prototype/filter",
+    "test/built-ins/Array/prototype/keys",
+    "test/built-ins/Array/prototype/values",
+    "test/built-ins/Array/prototype/entries",
+    "test/built-ins/Symbol",
+    "test/built-ins/Promise",
+    "test/built-ins/GeneratorFunction",
+    "test/built-ins/GeneratorPrototype",
+    "test/built-ins/Map",
+    "test/built-ins/Set",
 ];
 
 /// Zero-failure gated directories: any failure in these directories fails CI immediately.
@@ -161,10 +170,21 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/language/expressions/left-shift",
     "test/language/expressions/right-shift",
     "test/language/expressions/unsigned-right-shift",
+    "test/language/statements/return",
+    "test/language/statements/throw",
+    "test/built-ins/Array/prototype/entries",
+    "test/built-ins/Array/prototype/keys",
+    "test/built-ins/Array/prototype/values",
+    "test/built-ins/GeneratorPrototype",
+    "test/built-ins/Math/abs",
+    "test/built-ins/Math/ceil",
+    "test/built-ins/Math/floor",
+    "test/built-ins/Math/sqrt",
+    "test/built-ins/Object/is",
 ];
 
 /// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 1_720;
+const MIN_PASS_FLOOR: usize = 3_600;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
@@ -332,8 +352,8 @@ fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
     if body.contains("with (") || body.contains("with(") {
         return Some("with-stmt");
     }
-    if body.contains("function*") || body.contains("function *") || body.contains("async ") {
-        return Some("generators/async");
+    if body.contains("async function") || body.contains("async (") {
+        return Some("async");
     }
     if body.contains("RegExp") {
         return Some("RegExp");
@@ -368,10 +388,35 @@ fn run_single_test(
 
     let handle = kernel.spawn(spec).map_err(|e| format!("spawn: {e}"))?;
 
+    let is_async = fm.flags.iter().any(|f| f == "async");
     let mut expect_replies = 0usize;
+    let mut prefix = String::new();
     if !fm.flags.iter().any(|f| f == "raw") && !harness_prefix.is_empty() {
+        prefix.push_str(harness_prefix);
+    }
+    if is_async {
+        prefix.push_str(
+            "\nvar __sho_done_called = false;\n\
+             var __sho_done_err = null;\n\
+             function $DONE(err) {\n\
+               if (__sho_done_called) { __sho_done_err = '$DONE called multiple times'; return; }\n\
+               __sho_done_called = true;\n\
+                if (err) {\n\
+                 __sho_done_err = 'async error';\n\
+                 try {\n\
+                   __sho_done_err = (err && typeof err === 'object' && 'message' in err)\n\
+                     ? ((err.name || 'Error') + ': ' + err.message)\n\
+                     : String(err);\n\
+                 } catch (_) {\n\
+                   __sho_done_err = 'unprintable error';\n\
+                 }\n\
+               }\n\
+             }\n",
+        );
+    }
+    if !prefix.is_empty() {
         in_tx
-            .send_blocking(harness_prefix.as_bytes().to_vec())
+            .send_blocking(prefix.into_bytes())
             .map_err(|e| format!("send harness: {e:?}"))?;
         expect_replies += 1;
     }
@@ -385,6 +430,16 @@ fn run_single_test(
         .send_blocking(test_code.into_bytes())
         .map_err(|e| format!("send test: {e:?}"))?;
     expect_replies += 1;
+
+    if is_async {
+        in_tx
+            .send_blocking(
+                b"__sho_done_called ? (__sho_done_err ? 'ASYNC_ERR:' + __sho_done_err : 'ASYNC_OK') : 'ASYNC_NOT_CALLED'"
+                    .to_vec(),
+            )
+            .map_err(|e| format!("send async check: {e:?}"))?;
+        expect_replies += 1;
+    }
     drop(in_tx);
 
     let outcome = handle.join();
@@ -402,10 +457,13 @@ fn run_single_test(
             replies.len()
         ));
     }
-    if expect_replies == 2 && replies[0].starts_with("Error: ") {
+    let has_prefix =
+        expect_replies >= 2 + usize::from(is_async) || (!is_async && expect_replies == 2);
+    if has_prefix && replies[0].starts_with("Error: ") {
         return Err(format!("harness failed: {}", replies[0]));
     }
-    let test_reply = replies.last().unwrap();
+    let test_idx = usize::from(has_prefix);
+    let test_reply = &replies[test_idx];
     if let Some(expected_err) = &fm.negative_type {
         let matched = test_reply.strip_prefix("Error: ").is_some_and(|rest| {
             let phase_ok = match fm.negative_phase.as_deref() {
@@ -426,6 +484,13 @@ fn run_single_test(
         }
     } else if test_reply.starts_with("Error: ") {
         Err(test_reply.clone())
+    } else if is_async {
+        let async_reply = replies.last().unwrap();
+        if async_reply == "ASYNC_OK" {
+            Ok(())
+        } else {
+            Err(format!("async test failed: {async_reply}"))
+        }
     } else {
         Ok(())
     }
@@ -474,6 +539,9 @@ fn test262_curated_ecmascript_compliance() {
         let mut full_harness = base_harness.clone();
         let mut skip_include = false;
         for inc in &fm.includes {
+            if inc == "doneprintHandle.js" {
+                continue;
+            }
             let content = harness_cache
                 .entry(inc.clone())
                 .or_insert_with(|| fs::read_to_string(harness_dir.join(inc)).unwrap_or_default());
@@ -508,9 +576,18 @@ fn test262_curated_ecmascript_compliance() {
     let kernel = Kernel::new(workers);
 
     let next_idx = AtomicUsize::new(0);
+    #[derive(Default)]
+    struct DirStat {
+        passed: usize,
+        failed: usize,
+        samples: Vec<String>,
+    }
+
     let passed = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let gated_failures: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let show_stats = std::env::var_os("SHO_TEST262_STATS").is_some();
+    let dir_stats: Mutex<BTreeMap<String, DirStat>> = Mutex::new(BTreeMap::new());
 
     std::thread::scope(|s| {
         for _ in 0..workers {
@@ -520,12 +597,35 @@ fn test262_curated_ecmascript_compliance() {
                     let Some(t) = prepared.get(idx) else {
                         break;
                     };
+                    let subdir = CURATED_SUBDIRS
+                        .iter()
+                        .copied()
+                        .find(|d| {
+                            t.rel.starts_with(d) && t.rel.as_bytes().get(d.len()) == Some(&b'/')
+                        })
+                        .unwrap_or("other");
                     match run_single_test(&kernel, &js_mod, &t.harness, &t.src, &t.fm) {
                         Ok(()) => {
                             passed.fetch_add(1, Ordering::Relaxed);
+                            if show_stats {
+                                dir_stats
+                                    .lock()
+                                    .unwrap()
+                                    .entry(subdir.to_owned())
+                                    .or_default()
+                                    .passed += 1;
+                            }
                         }
                         Err(err) => {
                             failed.fetch_add(1, Ordering::Relaxed);
+                            if show_stats {
+                                let mut map = dir_stats.lock().unwrap();
+                                let entry = map.entry(subdir.to_owned()).or_default();
+                                entry.failed += 1;
+                                if entry.samples.len() < 4 {
+                                    entry.samples.push(format!("{}: {err}", t.rel));
+                                }
+                            }
                             if t.zero_fail_gated {
                                 gated_failures.lock().unwrap().push((t.rel.clone(), err));
                             }
@@ -535,6 +635,15 @@ fn test262_curated_ecmascript_compliance() {
             });
         }
     });
+
+    if show_stats {
+        for (dir, stat) in dir_stats.into_inner().unwrap() {
+            eprintln!("  {dir}: passed={} failed={}", stat.passed, stat.failed);
+            for s in stat.samples {
+                eprintln!("    FAIL {s}");
+            }
+        }
+    }
 
     let passed_count = passed.load(Ordering::Relaxed);
     let failed_count = failed.load(Ordering::Relaxed);

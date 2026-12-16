@@ -10,10 +10,10 @@ Expand the sandboxed compiled JS-to-WASM engine (`wasm/js`) toward full
 [ECMAScript](https://tc39.es/ecma262/) conformance while keeping all JS
 machinery in WASM userspace and the trusted kernel language-agnostic:
 
-- **Remaining language and built-ins.** Generators, `async`/`await`,
-  `Promise` microtask job queues, `RegExp`, `Proxy`/`Reflect`, `BigInt`,
-  `Date`, typed arrays / `ArrayBuffer`, `WeakMap`/`WeakSet`, well-known
-  `Symbol.*` hooks, and direct-eval lexical scoping.
+- **Remaining language and built-ins.** `async`/`await`, `RegExp`,
+  `Proxy`/`Reflect`, `BigInt`, `Date`, typed arrays / `ArrayBuffer`,
+  `WeakMap`/`WeakSet`, UTF-16 string storage, tagged template literals,
+  `new.target`, and direct-eval lexical scoping.
 - **Compiler and runtime optimizations.** Monomorphic inline caches for
   property/method lookups, lazy compilation for inner functions, fast
   direct-call specialization, and escape/unboxed numeric register promotion

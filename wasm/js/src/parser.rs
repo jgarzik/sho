@@ -23,6 +23,7 @@ struct Parser {
     pos: usize,
     depth: usize,
     in_function: usize,
+    in_generator: bool,
     loop_depth: usize,
     switch_depth: usize,
     labels: Vec<(String, bool)>, // (label, is_loop)
@@ -37,6 +38,7 @@ impl Parser {
             pos: 0,
             depth: 0,
             in_function: 0,
+            in_generator: false,
             loop_depth: 0,
             switch_depth: 0,
             labels: Vec::new(),
@@ -157,9 +159,9 @@ impl Parser {
                         .to_owned(),
                 );
             }
-            TokenKind::Function if self.strict => {
+            TokenKind::Function if self.strict || matches!(self.peek_kind(1), TokenKind::Star) => {
                 return Err(
-                    "SyntaxError: function declaration cannot appear in strict single-statement context"
+                    "SyntaxError: function or generator declaration cannot appear in a single-statement context"
                         .to_owned(),
                 );
             }
@@ -740,8 +742,10 @@ impl Parser {
     }
 
     fn parse_function(&mut self, require_name: bool, is_method: bool) -> Result<FuncNode, String> {
+        let mut is_generator = false;
         if !is_method {
             self.expect(&TokenKind::Function)?;
+            is_generator = self.eat(&TokenKind::Star);
         }
         let name = if let TokenKind::Ident(n) = self.cur_kind().clone() {
             self.bump();
@@ -752,7 +756,7 @@ impl Parser {
             None
         };
         let (params, rest) = self.parse_param_list()?;
-        let (body, is_strict) = self.parse_func_body(self.strict)?;
+        let (body, is_strict) = self.parse_func_body(self.strict, is_generator)?;
         Ok(FuncNode {
             name,
             params,
@@ -761,34 +765,47 @@ impl Parser {
             is_arrow: false,
             is_strict,
             is_method,
+            is_generator,
         })
     }
 
     fn parse_param_list(&mut self) -> Result<ParamList, String> {
-        self.expect(&TokenKind::LParen)?;
-        let mut params = Vec::new();
-        let mut rest = None;
-        while !matches!(self.cur_kind(), TokenKind::RParen | TokenKind::Eof) {
-            if self.eat(&TokenKind::DotDotDot) {
-                rest = Some(Box::new(self.parse_pattern()?));
-                break;
+        let saved_gen = self.in_generator;
+        self.in_generator = false;
+        let res = (|| {
+            self.expect(&TokenKind::LParen)?;
+            let mut params = Vec::new();
+            let mut rest = None;
+            while !matches!(self.cur_kind(), TokenKind::RParen | TokenKind::Eof) {
+                if self.eat(&TokenKind::DotDotDot) {
+                    rest = Some(Box::new(self.parse_pattern()?));
+                    break;
+                }
+                params.push(self.parse_pattern_with_default()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-            params.push(self.parse_pattern_with_default()?);
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::RParen)?;
-        Ok((params, rest))
+            self.expect(&TokenKind::RParen)?;
+            Ok((params, rest))
+        })();
+        self.in_generator = saved_gen;
+        res
     }
 
-    fn parse_func_body(&mut self, parent_strict: bool) -> Result<(Vec<Stmt>, bool), String> {
+    fn parse_func_body(
+        &mut self,
+        parent_strict: bool,
+        is_generator: bool,
+    ) -> Result<(Vec<Stmt>, bool), String> {
         self.expect(&TokenKind::LBrace)?;
         let saved_strict = self.strict;
+        let saved_gen = self.in_generator;
         let saved_loop = self.loop_depth;
         let saved_switch = self.switch_depth;
         let saved_labels = std::mem::take(&mut self.labels);
         self.strict = parent_strict;
+        self.in_generator = is_generator;
         self.in_function += 1;
         self.loop_depth = 0;
         self.switch_depth = 0;
@@ -818,6 +835,7 @@ impl Parser {
         self.switch_depth = saved_switch;
         self.labels = saved_labels;
         self.strict = saved_strict;
+        self.in_generator = saved_gen;
 
         if let Some(e) = err {
             return Err(e);
@@ -873,6 +891,7 @@ impl Parser {
             } else {
                 ClassElemKind::Method
             };
+            let is_generator = kind == ClassElemKind::Method && self.eat(&TokenKind::Star);
             let key = match self.parse_prop_key() {
                 Ok(k) => k,
                 Err(e) => {
@@ -887,7 +906,7 @@ impl Parser {
                     break;
                 }
             };
-            let (body, _) = match self.parse_func_body(true) {
+            let (body, _) = match self.parse_func_body(true, is_generator) {
                 Ok(b) => b,
                 Err(e) => {
                     err = Some(e);
@@ -906,11 +925,16 @@ impl Parser {
                 is_arrow: false,
                 is_strict: true,
                 is_method: true,
+                is_generator,
             };
             if !is_static
                 && kind == ClassElemKind::Method
                 && matches!(&key, PropKey::Ident(s) | PropKey::Str(s) if s == "constructor")
             {
+                if is_generator {
+                    err = Some("SyntaxError: class constructor may not be a generator".to_owned());
+                    break;
+                }
                 constructor = Some(func);
             } else {
                 elems.push(ClassElem {
@@ -958,6 +982,41 @@ impl Parser {
     }
 
     fn parse_assign_expr_inner(&mut self) -> Result<Expr, String> {
+        // ES6 YieldExpression inside generator functions.
+        if self.in_generator && matches!(self.cur_kind(), TokenKind::Ident(s) if s == "yield") {
+            self.bump();
+            if !self.cur().newline_before && self.eat(&TokenKind::Star) {
+                let arg = self.parse_assign_expr()?;
+                return Ok(Expr::Yield {
+                    arg: Some(Box::new(arg)),
+                    delegate: true,
+                });
+            }
+            if !self.cur().newline_before
+                && !matches!(
+                    self.cur_kind(),
+                    TokenKind::Semi
+                        | TokenKind::RBrace
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::Comma
+                        | TokenKind::Colon
+                        | TokenKind::TemplateMiddle(_)
+                        | TokenKind::TemplateTail(_)
+                        | TokenKind::Eof
+                )
+            {
+                let arg = self.parse_assign_expr()?;
+                return Ok(Expr::Yield {
+                    arg: Some(Box::new(arg)),
+                    delegate: false,
+                });
+            }
+            return Ok(Expr::Yield {
+                arg: None,
+                delegate: false,
+            });
+        }
         // Lookahead for single-ident arrow function: `x => ...`
         if let TokenKind::Ident(name) = self.cur_kind().clone()
             && matches!(self.peek_kind(1), TokenKind::Arrow)
@@ -1048,12 +1107,16 @@ impl Parser {
         params: Vec<Pattern>,
         rest: Option<Box<Pattern>>,
     ) -> Result<Expr, String> {
-        let (body, is_strict) = if matches!(self.cur_kind(), TokenKind::LBrace) {
-            self.parse_func_body(self.strict)?
+        let saved_gen = self.in_generator;
+        self.in_generator = false;
+        let body_res = if matches!(self.cur_kind(), TokenKind::LBrace) {
+            self.parse_func_body(self.strict, false)
         } else {
-            let expr = self.parse_assign_expr()?;
-            (vec![Stmt::Return(Some(expr))], self.strict)
+            self.parse_assign_expr()
+                .map(|expr| (vec![Stmt::Return(Some(expr))], self.strict))
         };
+        self.in_generator = saved_gen;
+        let (body, is_strict) = body_res?;
         Ok(Expr::Arrow(FuncNode {
             name: None,
             params,
@@ -1062,6 +1125,7 @@ impl Parser {
             is_arrow: true,
             is_strict,
             is_method: false,
+            is_generator: false,
         }))
     }
 
@@ -1493,6 +1557,33 @@ impl Parser {
                 }
                 continue;
             }
+            // Generator method shorthand: `*method() {}` / `*[expr]() {}`
+            if self.eat(&TokenKind::Star) {
+                let key = self.parse_prop_key()?;
+                let (params, rest) = self.parse_param_list()?;
+                let (body, is_strict) = self.parse_func_body(self.strict, true)?;
+                let fn_name = match &key {
+                    PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                    _ => None,
+                };
+                props.push(ObjProp::Method(
+                    key,
+                    FuncNode {
+                        name: fn_name,
+                        params,
+                        rest,
+                        body,
+                        is_arrow: false,
+                        is_strict,
+                        is_method: true,
+                        is_generator: true,
+                    },
+                ));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
             // Check getter / setter: `get prop() {}` / `set prop(v) {}`
             if matches!(self.cur_kind(), TokenKind::Ident(s) if s == "get" || s == "set")
                 && !matches!(
@@ -1503,7 +1594,7 @@ impl Parser {
                 let is_get = matches!(self.bump().kind, TokenKind::Ident(ref s) if s == "get");
                 let key = self.parse_prop_key()?;
                 let (params, rest) = self.parse_param_list()?;
-                let (body, is_strict) = self.parse_func_body(self.strict)?;
+                let (body, is_strict) = self.parse_func_body(self.strict, false)?;
                 let func = FuncNode {
                     name: None,
                     params,
@@ -1512,6 +1603,7 @@ impl Parser {
                     is_arrow: false,
                     is_strict,
                     is_method: true,
+                    is_generator: false,
                 };
                 if is_get {
                     props.push(ObjProp::Getter(key, func));
@@ -1530,7 +1622,7 @@ impl Parser {
                 props.push(ObjProp::Prop(key, val));
             } else if matches!(self.cur_kind(), TokenKind::LParen) {
                 let (params, rest) = self.parse_param_list()?;
-                let (body, is_strict) = self.parse_func_body(self.strict)?;
+                let (body, is_strict) = self.parse_func_body(self.strict, false)?;
                 let fn_name = match &key {
                     PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
                     _ => None,
@@ -1545,6 +1637,7 @@ impl Parser {
                         is_arrow: false,
                         is_strict,
                         is_method: true,
+                        is_generator: false,
                     },
                 ));
             } else if let PropKey::Ident(name) = key {

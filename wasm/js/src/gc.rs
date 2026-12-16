@@ -251,6 +251,7 @@ pub enum NativeFn {
     ObjectDefineProperty,
     ObjectGetOwnPropertyDescriptor,
     ObjectGetOwnPropertyNames,
+    ObjectGetOwnPropertySymbols,
     ObjectGetPrototypeOf,
     ObjectSetPrototypeOf,
     ObjectKeys,
@@ -259,9 +260,15 @@ pub enum NativeFn {
     ObjectAssign,
     ObjectFreeze,
     ObjectIsFrozen,
+    ObjectSeal,
+    ObjectIsSealed,
+    ObjectPreventExtensions,
+    ObjectIsExtensible,
     ObjectHasOwn,
     ObjectIs,
     ObjectProtoHasOwnProperty,
+    ObjectProtoIsPrototypeOf,
+    ObjectProtoPropertyIsEnumerable,
     ObjectProtoToString,
     ObjectProtoValueOf,
     // Function prototype
@@ -269,6 +276,7 @@ pub enum NativeFn {
     FunctionProtoApply,
     FunctionProtoBind,
     FunctionProtoToString,
+    FunctionProtoHasInstance,
     // Array constructor & prototype
     ArrayCtor,
     ArrayIsArray,
@@ -296,6 +304,9 @@ pub enum NativeFn {
     ArrayProtoSome,
     ArrayProtoEvery,
     ArrayProtoFlat,
+    ArrayProtoKeys,
+    ArrayProtoValues,
+    ArrayProtoEntries,
     ArrayProtoToString,
     // String constructor & prototype
     StringCtor,
@@ -321,6 +332,7 @@ pub enum NativeFn {
     StringProtoPadStart,
     StringProtoPadEnd,
     StringProtoToString,
+    StringProtoIterator,
     // Number constructor & prototype
     NumberCtor,
     NumberIsNaN,
@@ -329,9 +341,11 @@ pub enum NativeFn {
     NumberIsSafeInteger,
     NumberProtoToFixed,
     NumberProtoToString,
+    NumberProtoValueOf,
     // Boolean constructor & prototype
     BooleanCtor,
     BooleanProtoToString,
+    BooleanProtoValueOf,
     // Math
     MathFloor,
     MathCeil,
@@ -371,14 +385,46 @@ pub enum NativeFn {
     MapProtoDelete,
     MapProtoClear,
     MapProtoForEach,
+    MapProtoKeys,
+    MapProtoValues,
+    MapProtoEntries,
     SetCtor,
     SetProtoAdd,
     SetProtoHas,
     SetProtoDelete,
     SetProtoClear,
     SetProtoForEach,
+    SetProtoValues,
+    SetProtoEntries,
+    // Iterators
+    IteratorProtoIterator,
+    ArrayIterProtoNext,
+    StringIterProtoNext,
+    MapIterProtoNext,
+    SetIterProtoNext,
+    // Generators
+    GeneratorFunctionCtor,
+    GeneratorProtoNext,
+    GeneratorProtoReturn,
+    GeneratorProtoThrow,
+    // Promise
+    PromiseCtor,
+    PromiseResolve,
+    PromiseReject,
+    PromiseAll,
+    PromiseRace,
+    PromiseSpecies,
+    PromiseProtoThen,
+    PromiseProtoCatch,
+    PromiseProtoFinally,
     // Symbol
     SymbolCtor,
+    SymbolFor,
+    SymbolKeyFor,
+    SymbolProtoToString,
+    SymbolProtoValueOf,
+    SymbolProtoToPrimitive,
+    SymbolProtoDescription,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -393,6 +439,7 @@ pub enum JsFunction {
         is_arrow: bool,
         is_constructor: bool,
         is_strict: bool,
+        is_generator: bool,
         name: SymId,
     },
     /// Built-in native runtime function.
@@ -408,6 +455,149 @@ pub enum JsFunction {
         bound_this: JsValue,
         bound_args: Vec<JsValue>,
     },
+    /// ES6 `Promise` resolve/reject capability function sharing a single `BoolCell`.
+    PromiseResolve {
+        promise: GcRef,
+        cell: GcRef,
+        is_reject: bool,
+    },
+    /// ES6 `Promise.all` per-element resolve handler.
+    PromiseAllElement {
+        values: GcRef,
+        remaining_cell: GcRef,
+        index: usize,
+        resolve: JsValue,
+        already_called: GcRef,
+    },
+    /// `Promise.prototype.finally` wrapper invoking `on_finally`.
+    PromiseFinallyThunk {
+        on_finally: JsValue,
+        ctor: JsValue,
+        is_throw: bool,
+    },
+    /// Internal value/throw passthrough thunk used by `Promise.prototype.finally`.
+    PromiseValueThunk { value: JsValue, is_throw: bool },
+    /// ECMA-262 `GetCapabilitiesExecutor` capturing `(resolve, reject)` into a 2-slot array.
+    PromiseCapabilityExecutor { cap_arr: GcRef },
+}
+
+/// Iteration kind for built-in ES6 collection iterators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterKind {
+    ArrayKeys,
+    ArrayValues,
+    ArrayEntries,
+    StringChars,
+    MapKeys,
+    MapValues,
+    MapEntries,
+    SetValues,
+    SetEntries,
+}
+
+/// Internal state of a built-in ES6 iterator (`Array`, `String`, `Map`, `Set`).
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinIterator {
+    /// Target object/string being iterated, or `None` once exhausted.
+    pub target: Option<GcRef>,
+    /// Current element index (or UTF-8 byte offset for `StringChars`).
+    pub index: usize,
+    pub kind: IterKind,
+}
+
+/// Execution state of an ES6 Generator object (ECMA-262 25.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenStatus {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+/// Incoming resume operation for an ES6 Generator (`.next`, `.return`, `.throw`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum GenResumeKind {
+    Next = 0,
+    Return = 1,
+    Throw = 2,
+}
+
+/// Heap-allocated, GC-traced state for a compiled ES6 Generator instance.
+#[derive(Clone, Debug)]
+pub struct GeneratorData {
+    pub script_id: u32,
+    pub table_slot: u32,
+    pub status: GenStatus,
+    /// Next state-machine basic-block PC (`0` = initial start, `>= 1` = resume label).
+    pub pc: u32,
+    /// Active closure `JsEnv` saved across yields.
+    pub saved_env: Option<GcRef>,
+    /// Snapshot of the generator frame's shadow-stack slots across yields.
+    pub saved_slots: Vec<JsValue>,
+    /// Original receiver `this` captured when the generator function was called.
+    pub this_val: JsValue,
+    /// Original call arguments captured for initial parameter binding on first `.next()`.
+    pub args: Vec<JsValue>,
+    /// Outer closure environment of the generator function.
+    pub outer_env: Option<GcRef>,
+    /// Pending resume kind and value passed to `.next(v)` / `.return(v)` / `.throw(e)`.
+    pub resume_kind: GenResumeKind,
+    pub resume_val: JsValue,
+    /// Value yielded or returned by the compiled WASM state machine.
+    pub yield_val: JsValue,
+    /// `true` if the last step suspended at a `yield`, `false` if it returned/completed.
+    pub did_yield: bool,
+    /// `true` when `yield*` suspended with a raw inner iterator result object to return directly.
+    pub yield_raw_result: bool,
+}
+
+/// Settlement state of an ES6 `Promise` (ECMA-262 25.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled,
+    Rejected,
+}
+
+/// Reaction record registered on a `Promise` via `.then()`.
+#[derive(Clone, Copy, Debug)]
+pub struct PromiseReaction {
+    /// Child promise capability `(resolve, reject)`.
+    pub resolve: JsValue,
+    pub reject: JsValue,
+    /// `onFulfilled` / `onRejected` callback (`JsValue::UNDEFINED` for identity/thrower).
+    pub handler: JsValue,
+    pub is_fulfill: bool,
+}
+
+/// Heap-allocated, GC-traced state for an ES6 `Promise` object.
+#[derive(Clone, Debug)]
+pub struct PromiseData {
+    pub state: PromiseState,
+    pub result: JsValue,
+    pub fulfill_reactions: Vec<PromiseReaction>,
+    pub reject_reactions: Vec<PromiseReaction>,
+}
+
+/// Insertion-ordered, tombstone-preserving storage for ES6 `Map` so live
+/// iterators and `forEach` observe concurrent `delete`/`clear`/`set` mutations
+/// per ECMA-262 23.1.5.2.1 without skipping entries.
+#[derive(Clone, Debug, Default)]
+pub struct MapData {
+    pub entries: Vec<Option<(JsValue, JsValue)>>,
+    pub live_len: usize,
+    /// Active `Map.prototype.forEach` frames pinning indices against GC compaction.
+    pub iter_depth: u32,
+}
+
+/// Insertion-ordered, tombstone-preserving storage for ES6 `Set`.
+#[derive(Clone, Debug, Default)]
+pub struct SetData {
+    pub entries: Vec<Option<JsValue>>,
+    pub live_len: usize,
+    /// Active `Set.prototype.forEach` frames pinning indices against GC compaction.
+    pub iter_depth: u32,
 }
 
 /// Specialized internal representation attached to a [`JsObject`].
@@ -416,10 +606,19 @@ pub enum ObjectKind {
     Ordinary,
     Array(Vec<JsValue>),
     Function(JsFunction),
-    Error { name: SymId },
+    Error {
+        name: SymId,
+    },
     BoxedPrimitive(JsValue),
-    Map(Vec<(JsValue, JsValue)>),
-    Set(Vec<JsValue>),
+    Map(MapData),
+    Set(SetData),
+    BuiltinIterator(BuiltinIterator),
+    Generator(GeneratorData),
+    Promise(PromiseData),
+    /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
+    BoolCell(bool),
+    /// Shared remaining counter for `Promise.all`.
+    PromiseAllCounter(usize),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -745,6 +944,7 @@ impl Heap {
     /// and returning the number of freed heap slots.
     pub fn collect(&mut self, roots: &[GcRef]) -> usize {
         let mut worklist: Vec<GcRef> = Vec::with_capacity(roots.len() * 2);
+        let mut pinned_collections: Vec<u32> = Vec::new();
         for &r in roots {
             if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
                 && !slot.marked
@@ -821,13 +1021,59 @@ impl Heap {
                                     }
                                 }
                             }
+                            ObjectKind::Function(JsFunction::PromiseResolve {
+                                promise,
+                                cell,
+                                ..
+                            }) => {
+                                children.push(*promise);
+                                children.push(*cell);
+                            }
+                            ObjectKind::Function(JsFunction::PromiseAllElement {
+                                values,
+                                remaining_cell,
+                                resolve,
+                                already_called,
+                                ..
+                            }) => {
+                                children.push(*values);
+                                children.push(*remaining_cell);
+                                children.push(*already_called);
+                                if let Some(c) = resolve.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::PromiseFinallyThunk {
+                                on_finally,
+                                ctor,
+                                ..
+                            }) => {
+                                if let Some(c) = on_finally.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                if let Some(c) = ctor.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::PromiseValueThunk {
+                                value, ..
+                            }) => {
+                                if let Some(c) = value.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::PromiseCapabilityExecutor {
+                                cap_arr,
+                            }) => {
+                                children.push(*cap_arr);
+                            }
                             ObjectKind::BoxedPrimitive(v) => {
                                 if let Some(c) = v.as_gc_ref() {
                                     children.push(c);
                                 }
                             }
-                            ObjectKind::Map(entries) => {
-                                for &(k, v) in entries {
+                            ObjectKind::Map(m) => {
+                                for &(k, v) in m.entries.iter().flatten() {
                                     if let Some(c) = k.as_gc_ref() {
                                         children.push(c);
                                     }
@@ -836,13 +1082,74 @@ impl Heap {
                                     }
                                 }
                             }
-                            ObjectKind::Set(entries) => {
-                                for &v in entries {
+                            ObjectKind::Set(s) => {
+                                for &v in s.entries.iter().flatten() {
                                     if let Some(c) = v.as_gc_ref() {
                                         children.push(c);
                                     }
                                 }
                             }
+                            ObjectKind::BuiltinIterator(it) => {
+                                if let Some(t) = it.target {
+                                    children.push(t);
+                                    if matches!(
+                                        it.kind,
+                                        IterKind::MapKeys
+                                            | IterKind::MapValues
+                                            | IterKind::MapEntries
+                                            | IterKind::SetValues
+                                            | IterKind::SetEntries
+                                    ) {
+                                        pinned_collections.push(t.0);
+                                    }
+                                }
+                            }
+                            ObjectKind::Generator(g) => {
+                                if let Some(e) = g.saved_env {
+                                    children.push(e);
+                                }
+                                if let Some(e) = g.outer_env {
+                                    children.push(e);
+                                }
+                                if let Some(c) = g.this_val.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                if let Some(c) = g.resume_val.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                if let Some(c) = g.yield_val.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                for &v in &g.saved_slots {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                for &v in &g.args {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                            ObjectKind::Promise(p) => {
+                                if let Some(c) = p.result.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                for rx in
+                                    p.fulfill_reactions.iter().chain(p.reject_reactions.iter())
+                                {
+                                    if let Some(c) = rx.resolve.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = rx.reject.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = rx.handler.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                            ObjectKind::BoolCell(_) | ObjectKind::PromiseAllCounter(_) => {}
                         }
                     }
                 }
@@ -857,12 +1164,35 @@ impl Heap {
             }
         }
 
-        // Sweep unmarked slots into the O(1) free list.
+        pinned_collections.sort_unstable();
+        pinned_collections.dedup();
+
+        // Sweep unmarked slots into the O(1) free list, and compact Map/Set
+        // tombstones when no live iterator or `forEach` frame pins indices.
         let mut freed = 0usize;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(s) = slot {
                 if s.marked {
                     s.marked = false;
+                    if let HeapObj::Object(obj) = &mut s.obj {
+                        match &mut obj.kind {
+                            ObjectKind::Map(m)
+                                if m.iter_depth == 0
+                                    && m.entries.len() > m.live_len.saturating_mul(2) + 16
+                                    && pinned_collections.binary_search(&(idx as u32)).is_err() =>
+                            {
+                                m.entries.retain(Option::is_some);
+                            }
+                            ObjectKind::Set(set)
+                                if set.iter_depth == 0
+                                    && set.entries.len() > set.live_len.saturating_mul(2) + 16
+                                    && pinned_collections.binary_search(&(idx as u32)).is_err() =>
+                            {
+                                set.entries.retain(Option::is_some);
+                            }
+                            _ => {}
+                        }
+                    }
                 } else {
                     *slot = None;
                     self.free.push(idx as u32);
@@ -876,14 +1206,20 @@ impl Heap {
         freed
     }
 
-    /// Collects all `script_id`s still referenced by live compiled closures.
+    /// Collects all `script_id`s still referenced by live compiled closures or generators.
     pub fn collect_live_script_ids(&self, out: &mut Vec<u32>) {
         out.clear();
         for slot in self.slots.iter().flatten() {
-            if let HeapObj::Object(obj) = &slot.obj
-                && let ObjectKind::Function(JsFunction::Compiled { script_id, .. }) = &obj.kind
-            {
-                out.push(*script_id);
+            if let HeapObj::Object(obj) = &slot.obj {
+                match &obj.kind {
+                    ObjectKind::Function(JsFunction::Compiled { script_id, .. }) => {
+                        out.push(*script_id);
+                    }
+                    ObjectKind::Generator(g) if g.status != GenStatus::Completed => {
+                        out.push(g.script_id);
+                    }
+                    _ => {}
+                }
             }
         }
     }

@@ -1,16 +1,20 @@
 //! Core ECMAScript runtime: realm intrinsics, tracing GC root management,
 //! prototype/descriptor property semantics, coercions, operators, and calls.
 
+use std::collections::{HashMap, VecDeque};
+
 use crate::builtins;
 use crate::gc::{
-    Heap, JsEnv, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs, PropertySlot,
+    GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
+    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, PropertySlot,
     ShadowStack, ShapeTable,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
-    Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_ENUMERABLE, SYM_GET, SYM_LENGTH, SYM_MESSAGE,
-    SYM_NAME, SYM_PROTO, SYM_PROTOTYPE, SYM_SET, SYM_SIZE, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
-    SYM_WRITABLE,
+    FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_DONE, SYM_ENUMERABLE,
+    SYM_GET, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE, SYM_RETURN,
+    SYM_SET, SYM_SIZE, SYM_THEN, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF, SYM_WK_HAS_INSTANCE,
+    SYM_WK_ITERATOR, SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER,
@@ -19,6 +23,8 @@ use crate::value::{
 };
 
 const MAX_CALL_DEPTH: usize = 128;
+const MAX_MICROTASKS_PER_TURN: usize = 100_000;
+pub const MAX_ITER_ELEMS: usize = 1_000_000;
 
 /// Callback invoked by `eval(...)` and `Function(...)` to compile and execute
 /// JavaScript source dynamically via `sho.ring_enter`.
@@ -32,6 +38,7 @@ pub struct CompiledFuncMeta {
     pub is_arrow: bool,
     pub is_constructor: bool,
     pub is_strict: bool,
+    pub is_generator: bool,
     pub name: String,
 }
 
@@ -44,6 +51,39 @@ pub struct CompiledScript {
     pub const_strings: Vec<GcRef>,
 }
 
+/// Preferred-type hint for ECMA-262 `ToPrimitive(input, preferredType)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToPrimitiveHint {
+    Default,
+    Number,
+    String,
+}
+
+impl ToPrimitiveHint {
+    #[inline]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Number => "number",
+            Self::String => "string",
+        }
+    }
+}
+
+/// Queued ECMA-262 Promise Job executed in FIFO order during microtask draining.
+#[derive(Clone, Debug)]
+pub enum Microtask {
+    Reaction {
+        reaction: PromiseReaction,
+        argument: JsValue,
+    },
+    ThenableJob {
+        promise: GcRef,
+        thenable: JsValue,
+        then_fn: JsValue,
+    },
+}
+
 /// Pre-allocated intrinsic prototype references owned by a realm.
 #[derive(Clone, Copy)]
 pub struct Intrinsics {
@@ -53,6 +93,7 @@ pub struct Intrinsics {
     pub string_proto: GcRef,
     pub number_proto: GcRef,
     pub boolean_proto: GcRef,
+    pub symbol_proto: GcRef,
     pub error_proto: GcRef,
     pub type_error_proto: GcRef,
     pub reference_error_proto: GcRef,
@@ -62,10 +103,20 @@ pub struct Intrinsics {
     pub eval_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
+    pub iterator_proto: GcRef,
+    pub array_iterator_proto: GcRef,
+    pub string_iterator_proto: GcRef,
+    pub map_iterator_proto: GcRef,
+    pub set_iterator_proto: GcRef,
+    pub generator_function_proto: GcRef,
+    pub generator_proto: GcRef,
+    pub promise_proto: GcRef,
+    pub promise_ctor: GcRef,
+    pub array_proto_values: GcRef,
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 15] {
+    fn all_roots(&self) -> [GcRef; 26] {
         [
             self.object_proto,
             self.function_proto,
@@ -73,6 +124,7 @@ impl Intrinsics {
             self.string_proto,
             self.number_proto,
             self.boolean_proto,
+            self.symbol_proto,
             self.error_proto,
             self.type_error_proto,
             self.reference_error_proto,
@@ -82,6 +134,16 @@ impl Intrinsics {
             self.eval_error_proto,
             self.map_proto,
             self.set_proto,
+            self.iterator_proto,
+            self.array_iterator_proto,
+            self.string_iterator_proto,
+            self.map_iterator_proto,
+            self.set_iterator_proto,
+            self.generator_function_proto,
+            self.generator_proto,
+            self.promise_proto,
+            self.promise_ctor,
+            self.array_proto_values,
         ]
     }
 }
@@ -98,15 +160,22 @@ pub struct Runtime {
     pub call_depth: usize,
     pub next_symbol_id: u32,
     pub symbol_descriptions: Vec<Option<String>>,
+    /// Global symbol registry (`Symbol.for` / `Symbol.keyFor`).
+    pub symbol_registry: HashMap<String, u32>,
+    pub symbol_registry_rev: HashMap<u32, String>,
     /// Global lexical bindings (`let` / `const` / `class` declared at top-level
     /// script scope, distinct from `var` properties on `globalThis`).
     pub global_lex: Vec<(SymId, JsValue, bool)>,
+    /// FIFO ECMAScript Promise microtask job queue.
+    pub microtasks: VecDeque<Microtask>,
     /// Hook for dynamic `eval()` / `Function()` compilation.
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
     pub scripts: Vec<Option<CompiledScript>>,
     /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
     pub active_scripts: Vec<u32>,
+    /// True strictly while dispatching a class `super(...)` constructor invocation.
+    pub in_super_call: bool,
 }
 
 impl Default for Runtime {
@@ -137,6 +206,7 @@ impl Runtime {
         let string_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let number_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let boolean_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let symbol_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let error_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let type_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let reference_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
@@ -146,6 +216,15 @@ impl Runtime {
         let eval_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let map_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let set_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let generator_function_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(function_proto)));
+        let generator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let promise_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -155,6 +234,7 @@ impl Runtime {
             string_proto,
             number_proto,
             boolean_proto,
+            symbol_proto,
             error_proto,
             type_error_proto,
             reference_error_proto,
@@ -164,7 +244,23 @@ impl Runtime {
             eval_error_proto,
             map_proto,
             set_proto,
+            iterator_proto,
+            array_iterator_proto,
+            string_iterator_proto,
+            map_iterator_proto,
+            set_iterator_proto,
+            generator_function_proto,
+            generator_proto,
+            promise_proto,
+            // Replaced during `install_realm_builtins`.
+            promise_ctor: object_proto,
+            array_proto_values: object_proto,
         };
+
+        let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
+        for &(id, _, desc) in WELL_KNOWN_SYMBOLS {
+            symbol_descriptions[id as usize] = Some(desc.to_owned());
+        }
 
         let mut rt = Self {
             heap,
@@ -175,12 +271,16 @@ impl Runtime {
             global_obj,
             pending_exception: JsValue::UNDEFINED,
             call_depth: 0,
-            next_symbol_id: 1,
-            symbol_descriptions: vec![None],
+            next_symbol_id: FIRST_USER_SYMBOL_ID,
+            symbol_descriptions,
+            symbol_registry: HashMap::new(),
+            symbol_registry_rev: HashMap::new(),
             global_lex: Vec::new(),
+            microtasks: VecDeque::new(),
             eval_compiler: None,
             scripts: Vec::new(),
             active_scripts: Vec::new(),
+            in_super_call: false,
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -233,6 +333,37 @@ impl Runtime {
         }
         for script in self.scripts.iter().flatten() {
             roots.extend_from_slice(&script.const_strings);
+        }
+        for job in &self.microtasks {
+            match job {
+                Microtask::Reaction { reaction, argument } => {
+                    if let Some(r) = reaction.resolve.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = reaction.reject.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = reaction.handler.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = argument.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+                Microtask::ThenableJob {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    roots.push(*promise);
+                    if let Some(r) = thenable.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = then_fn.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+            }
         }
         for &v in extra_vals {
             if let Some(r) = v.as_gc_ref() {
@@ -354,6 +485,7 @@ impl Runtime {
         is_arrow: bool,
         is_constructor: bool,
         is_strict: bool,
+        is_generator: bool,
         name: &str,
     ) -> GcRef {
         if let Some(e) = env {
@@ -362,16 +494,22 @@ impl Runtime {
             self.maybe_gc();
         }
         let name_sym = self.interner.intern(name);
+        let fn_proto = if is_generator {
+            self.intrinsics.generator_function_proto
+        } else {
+            self.intrinsics.function_proto
+        };
         let fn_ref = self.heap.alloc_object(JsObject::new_function(
-            Some(self.intrinsics.function_proto),
+            Some(fn_proto),
             JsFunction::Compiled {
                 script_id,
                 table_slot,
                 arity,
                 env,
                 is_arrow,
-                is_constructor,
+                is_constructor: is_constructor && !is_generator,
                 is_strict,
+                is_generator,
                 name: name_sym,
             },
         ));
@@ -388,7 +526,17 @@ impl Runtime {
             name_val,
             PropertyAttrs::new(false, false, true),
         );
-        if is_constructor {
+        if is_generator {
+            let gen_proto_obj = self.heap.alloc_object(JsObject::new_ordinary(Some(
+                self.intrinsics.generator_proto,
+            )));
+            self.define_own_data_property(
+                fn_ref,
+                SYM_PROTOTYPE,
+                JsValue::from_object(gen_proto_obj),
+                PropertyAttrs::new(true, false, false),
+            );
+        } else if is_constructor {
             let proto_obj = self
                 .heap
                 .alloc_object(JsObject::new_ordinary(Some(self.intrinsics.object_proto)));
@@ -519,17 +667,51 @@ impl Runtime {
         }
     }
 
-    /// Converts an arbitrary property key `JsValue` into an interned [`SymId`].
+    /// Allocates a new unique ES6 Symbol with optional description.
+    pub fn alloc_symbol(&mut self, desc: Option<String>) -> JsResult<u32> {
+        let id = self.next_symbol_id;
+        if id >= SymId::SYMBOL_BIT {
+            self.throw_range_error("Maximum symbol table size exceeded");
+            return Err(JsThrow);
+        }
+        self.next_symbol_id = id + 1;
+        self.symbol_descriptions.push(desc);
+        Ok(id)
+    }
+
+    /// Formats `Symbol(desc)` per ECMA-262 `SymbolDescriptiveString`.
+    pub fn symbol_descriptive_string(&self, id: u32) -> String {
+        let desc = self
+            .symbol_descriptions
+            .get(id as usize)
+            .and_then(Option::as_deref)
+            .unwrap_or("");
+        format!("Symbol({desc})")
+    }
+
+    /// Formats a property key (string or ES6 Symbol) for diagnostics/TypeErrors.
+    pub fn format_key(&self, key: SymId) -> String {
+        if let Some(sym_id) = key.as_js_symbol() {
+            self.symbol_descriptive_string(sym_id)
+        } else {
+            self.interner.get(key).to_owned()
+        }
+    }
+
+    /// Converts an arbitrary property key `JsValue` into a [`SymId`] per ECMA-262 `ToPropertyKey`.
     pub fn to_property_key(&mut self, key: JsValue) -> JsResult<SymId> {
         if let Some(s_ref) = key.as_string_ref() {
             let s = self.heap.get_string(s_ref).to_owned();
             return Ok(self.interner.intern(&s));
         }
         if let Some(sym_id) = key.as_symbol_id() {
-            let tag = format!("@@sym:{sym_id}");
-            return Ok(self.interner.intern(&tag));
+            return Ok(SymId::from_js_symbol(sym_id));
         }
-        let s = self.to_string_rust(key)?;
+        let prim = self.to_primitive_hint(key, ToPrimitiveHint::String)?;
+        if let Some(sym_id) = prim.as_symbol_id() {
+            return Ok(SymId::from_js_symbol(sym_id));
+        }
+        let s = self.to_string_rust(prim)?;
         Ok(self.interner.intern(&s))
     }
 
@@ -540,11 +722,11 @@ impl Runtime {
             TAG_STRING => Some(self.intrinsics.string_proto),
             TAG_NUMBER => Some(self.intrinsics.number_proto),
             TAG_BOOL => Some(self.intrinsics.boolean_proto),
+            TAG_SYMBOL => Some(self.intrinsics.symbol_proto),
             _ => None,
         }
     }
 
-    /// Reads property `key` from `val` walking the full prototype chain and
     /// Reads property `key` from `val`, invoking any accessor getter with `val` as `this`.
     pub fn get_property_sym(&mut self, val: JsValue, key: SymId) -> JsResult<JsValue> {
         self.get_property_sym_with_receiver(val, key, val)
@@ -558,7 +740,7 @@ impl Runtime {
         receiver: JsValue,
     ) -> JsResult<JsValue> {
         if val.is_nullish() {
-            let k = self.interner.get(key).to_owned();
+            let k = self.format_key(key);
             let what = if val.is_null() { "null" } else { "undefined" };
             self.throw_type_error(&format!("Cannot read properties of {what} (reading '{k}')"));
             return Err(JsThrow);
@@ -570,8 +752,8 @@ impl Runtime {
                 let len = self.heap.get_string(s_ref).encode_utf16().count();
                 return Ok(JsValue::from_number(len as f64));
             }
-            let key_str = self.interner.get(key);
-            if let Some(idx) = parse_array_index_str(key_str)
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
                 && let Some(ch) = self.heap.get_string(s_ref).chars().nth(idx)
             {
                 return Ok(self.alloc_string(ch.to_string()));
@@ -586,19 +768,19 @@ impl Runtime {
                     if key == SYM_LENGTH {
                         return Ok(JsValue::from_number(elems.len() as f64));
                     }
-                    let key_str = self.interner.get(key);
-                    if let Some(idx) = parse_array_index_str(key_str)
+                    if let Some(key_str) = self.interner.try_get(key)
+                        && let Some(idx) = parse_array_index_str(key_str)
                         && let Some(&elem) = elems.get(idx)
                         && !elem.is_empty()
                     {
                         return Ok(elem);
                     }
                 }
-                ObjectKind::Map(entries) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(entries.len() as f64));
+                ObjectKind::Map(m) if key == SYM_SIZE => {
+                    return Ok(JsValue::from_number(m.live_len as f64));
                 }
-                ObjectKind::Set(entries) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(entries.len() as f64));
+                ObjectKind::Set(s) if key == SYM_SIZE => {
+                    return Ok(JsValue::from_number(s.live_len as f64));
                 }
                 _ => {}
             }
@@ -677,7 +859,7 @@ impl Runtime {
         strict: bool,
     ) -> JsResult<bool> {
         if val.is_nullish() {
-            let k = self.interner.get(key).to_owned();
+            let k = self.format_key(key);
             let what = if val.is_null() { "null" } else { "undefined" };
             self.throw_type_error(&format!("Cannot set properties of {what} (setting '{k}')"));
             return Err(JsThrow);
@@ -733,8 +915,9 @@ impl Runtime {
                 }
                 return Ok(true);
             }
-            let key_str = self.interner.get(key);
-            if let Some(idx) = parse_array_index_str(key_str) {
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+            {
                 return self.set_array_element(obj_ref, idx, new_val, strict);
             }
         }
@@ -747,7 +930,7 @@ impl Runtime {
                 PropertySlot::Data(_) => {
                     if !prop.attrs.writable() {
                         if strict {
-                            let k = self.interner.get(key).to_owned();
+                            let k = self.format_key(key);
                             self.throw_type_error(&format!(
                                 "Cannot assign to read only property '{k}'"
                             ));
@@ -762,7 +945,7 @@ impl Runtime {
                 PropertySlot::Accessor { setter, .. } => {
                     if setter.is_undefined() {
                         if strict {
-                            let k = self.interner.get(key).to_owned();
+                            let k = self.format_key(key);
                             self.throw_type_error(&format!(
                                 "Cannot set property '{k}' which has only a getter"
                             ));
@@ -795,7 +978,7 @@ impl Runtime {
                     PropertySlot::Accessor { setter, .. } => {
                         if setter.is_undefined() {
                             if strict {
-                                let k = self.interner.get(key).to_owned();
+                                let k = self.format_key(key);
                                 self.throw_type_error(&format!(
                                     "Cannot set property '{k}' which has only a getter"
                                 ));
@@ -809,7 +992,7 @@ impl Runtime {
                     PropertySlot::Data(_) => {
                         if !prop.attrs.writable() {
                             if strict {
-                                let k = self.interner.get(key).to_owned();
+                                let k = self.format_key(key);
                                 self.throw_type_error(&format!(
                                     "Cannot assign to read only property '{k}'"
                                 ));
@@ -827,7 +1010,7 @@ impl Runtime {
 
         if !self.heap.get_object(obj_ref).extensible {
             if strict {
-                let k = self.interner.get(key).to_owned();
+                let k = self.format_key(key);
                 self.throw_type_error(&format!(
                     "Cannot add property '{k}', object is not extensible"
                 ));
@@ -908,8 +1091,9 @@ impl Runtime {
                 }
                 return Ok(false);
             }
-            let key_str = self.interner.get(key);
-            if let Some(idx) = parse_array_index_str(key_str) {
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+            {
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
                     && idx < elems.len()
                 {
@@ -924,7 +1108,7 @@ impl Runtime {
         };
         if !prop.attrs.configurable() {
             if strict {
-                let k = self.interner.get(key).to_owned();
+                let k = self.format_key(key);
                 self.throw_type_error(&format!("Cannot delete property '{k}'"));
                 return Err(JsThrow);
             }
@@ -955,7 +1139,8 @@ impl Runtime {
             if key == SYM_LENGTH {
                 return true;
             }
-            if let Some(idx) = parse_array_index_str(self.interner.get(key))
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
                 && idx < elems.len()
             {
                 return true;
@@ -989,19 +1174,232 @@ impl Runtime {
         Ok(self.has_property_sym(obj_ref, sym))
     }
 
-    pub fn instanceof_op(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
-        let Some(ctor_ref) = rhs.as_object_ref() else {
-            self.throw_type_error("Right-hand side of 'instanceof' is not an object");
+    /// ECMA-262 `GetMethod(V, P)`.
+    pub fn get_method(&mut self, val: JsValue, key: SymId) -> JsResult<Option<JsValue>> {
+        let func = self.get_property_sym(val, key)?;
+        if func.is_nullish() {
+            return Ok(None);
+        }
+        if !self.is_callable(func) {
+            let k = self.format_key(key);
+            self.throw_type_error(&format!("Property '{k}' is not callable"));
             return Err(JsThrow);
+        }
+        Ok(Some(func))
+    }
+
+    /// Allocates an ECMA-262 iterator result object `{ value, done }`.
+    pub fn alloc_iter_result(&mut self, value: JsValue, done: bool) -> JsResult<JsValue> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(value).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = self.alloc_ordinary_object();
+        let res_ref = res.as_object_ref().unwrap();
+        self.define_own_data_property(res_ref, SYM_VALUE, value, PropertyAttrs::DATA_DEFAULT);
+        self.define_own_data_property(
+            res_ref,
+            SYM_DONE,
+            JsValue::from_bool(done),
+            PropertyAttrs::DATA_DEFAULT,
+        );
+        self.shadow.pop_to(saved_sp);
+        Ok(res)
+    }
+
+    /// ECMA-262 `GetIterator(obj)` returning `(iterator, nextMethod)`.
+    pub fn get_iterator(&mut self, iterable: JsValue) -> JsResult<(JsValue, JsValue)> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(iterable).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let method = match self.get_method(iterable, SYM_WK_ITERATOR) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                self.shadow.pop_to(saved_sp);
+                self.throw_type_error("Value is not iterable");
+                return Err(JsThrow);
+            }
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let res = self.get_iterator_with_method(iterable, method);
+        self.shadow.pop_to(saved_sp);
+        res
+    }
+
+    /// ECMA-262 `GetIterator(obj, sync, method)` using a pre-fetched `@@iterator` method.
+    pub fn get_iterator_with_method(
+        &mut self,
+        iterable: JsValue,
+        method: JsValue,
+    ) -> JsResult<(JsValue, JsValue)> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(iterable).is_none() || self.shadow.push(method).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let iter = match self.call_value(method, iterable, &[]) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if !iter.is_object() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_type_error("Result of the Symbol.iterator method is not an object");
+            return Err(JsThrow);
+        }
+        if self.shadow.push(iter).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let next_method = match self.get_property_sym(iter, SYM_NEXT) {
+            Ok(m) => m,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        self.shadow.pop_to(saved_sp);
+        Ok((iter, next_method))
+    }
+
+    /// ECMA-262 `IteratorStep` + `IteratorValue`: returns `Ok(None)` when done,
+    /// `Ok(Some(val))` for each yielded value, or `Err(JsThrow)` on error.
+    pub fn iterator_step(
+        &mut self,
+        iter: JsValue,
+        next_method: JsValue,
+    ) -> JsResult<Option<JsValue>> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(iter).is_none() || self.shadow.push(next_method).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let result = match self.call_value(next_method, iter, &[]) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if !result.is_object() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_type_error("Iterator result is not an object");
+            return Err(JsThrow);
+        }
+        if self.shadow.push(result).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let done_val = match self.get_property_sym(result, SYM_DONE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if self.to_boolean(done_val) {
+            self.shadow.pop_to(saved_sp);
+            return Ok(None);
+        }
+        let value = match self.get_property_sym(result, SYM_VALUE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        self.shadow.pop_to(saved_sp);
+        Ok(Some(value))
+    }
+
+    /// ECMA-262 `IteratorClose(iterator, completion)`.
+    ///
+    /// When `is_abrupt_throw` is true, any exception thrown by `iterator.return()`
+    /// is suppressed and the original `pending_exception` is preserved.
+    pub fn iterator_close(&mut self, iter: JsValue, is_abrupt_throw: bool) -> JsResult<()> {
+        let saved_sp = self.shadow.sp();
+        let saved_exc = self.pending_exception;
+        if self.shadow.push(iter).is_none() || self.shadow.push(saved_exc).is_none() {
+            self.shadow.pop_to(saved_sp);
+            if is_abrupt_throw {
+                self.pending_exception = saved_exc;
+                return Err(JsThrow);
+            }
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        if is_abrupt_throw {
+            self.pending_exception = JsValue::UNDEFINED;
+        }
+        let ret_method = match self.get_method(iter, SYM_RETURN) {
+            Ok(m) => m,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                if is_abrupt_throw {
+                    self.pending_exception = saved_exc;
+                }
+                return Err(JsThrow);
+            }
+        };
+        if let Some(method) = ret_method {
+            let inner = self.call_value(method, iter, &[]);
+            if is_abrupt_throw {
+                self.pending_exception = saved_exc;
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+            let inner_val = match inner {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            if !inner_val.is_object() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_type_error("Iterator result is not an object");
+                return Err(JsThrow);
+            }
+        }
+        self.shadow.pop_to(saved_sp);
+        if is_abrupt_throw {
+            self.pending_exception = saved_exc;
+            Err(JsThrow)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// ECMA-262 `OrdinaryHasInstance(C, O)`.
+    pub fn ordinary_has_instance(&mut self, ctor: JsValue, lhs: JsValue) -> JsResult<bool> {
+        let Some(ctor_ref) = ctor.as_object_ref() else {
+            return Ok(false);
         };
         if !self.heap.get_object(ctor_ref).is_callable() {
-            self.throw_type_error("Right-hand side of 'instanceof' is not callable");
-            return Err(JsThrow);
+            return Ok(false);
+        }
+        // Unwrap bound functions per ECMA-262 7.3.19 step 2.
+        if let ObjectKind::Function(JsFunction::Bound { target, .. }) =
+            self.heap.get_object(ctor_ref).kind
+        {
+            return self.instanceof_op(lhs, JsValue::from_object(target));
         }
         let Some(lhs_ref) = lhs.as_object_ref() else {
             return Ok(false);
         };
-        let proto_val = self.get_property_sym(rhs, SYM_PROTOTYPE)?;
+        let proto_val = self.get_property_sym(ctor, SYM_PROTOTYPE)?;
         let Some(target_proto) = proto_val.as_object_ref() else {
             self.throw_type_error("Function has non-object prototype in instanceof check");
             return Err(JsThrow);
@@ -1019,6 +1417,38 @@ impl Runtime {
             cur = self.heap.get_object(p).proto;
         }
         Ok(false)
+    }
+
+    /// ECMA-262 `InstanceofOperator(V, target)` honoring `Symbol.hasInstance`.
+    pub fn instanceof_op(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
+        let Some(ctor_ref) = rhs.as_object_ref() else {
+            self.throw_type_error("Right-hand side of 'instanceof' is not an object");
+            return Err(JsThrow);
+        };
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(lhs).is_none() || self.shadow.push(rhs).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let handler = match self.get_method(rhs, SYM_WK_HAS_INSTANCE) {
+            Ok(h) => h,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if let Some(method) = handler {
+            let res = self.call_value(method, rhs, &[lhs]);
+            self.shadow.pop_to(saved_sp);
+            return res.map(|v| self.to_boolean(v));
+        }
+        self.shadow.pop_to(saved_sp);
+        if !self.heap.get_object(ctor_ref).is_callable() {
+            self.throw_type_error("Right-hand side of 'instanceof' is not callable");
+            return Err(JsThrow);
+        }
+        self.ordinary_has_instance(rhs, lhs)
     }
 
     pub fn is_proto_cycle(&self, obj: GcRef, new_proto: GcRef) -> bool {
@@ -1049,18 +1479,67 @@ impl Runtime {
         let shape = self.shapes.get(obj.shape);
         for p in &shape.props {
             if p.attrs.enumerable()
+                && !p.key.is_symbol()
                 && !matches!(
                     obj.slots.get(p.slot as usize),
                     None | Some(PropertySlot::Deleted)
                 )
             {
-                let name = self.interner.get(p.key);
-                if !name.starts_with("@@sym:") {
-                    keys.push(name.to_owned());
-                }
+                keys.push(self.interner.get(p.key).to_owned());
             }
         }
         keys
+    }
+
+    /// Collects own enumerable property keys (array indices, string keys, then
+    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order.
+    pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
+        let mut keys = Vec::new();
+        let arr_len = match &self.heap.get_object(obj_ref).kind {
+            ObjectKind::Array(elems) => elems.len(),
+            _ => 0,
+        };
+        for i in 0..arr_len {
+            let s = i.to_string();
+            keys.push(self.interner.intern(&s));
+        }
+        let obj = self.heap.get_object(obj_ref);
+        let shape = self.shapes.get(obj.shape);
+        let mut sym_keys = Vec::new();
+        for p in &shape.props {
+            if p.attrs.enumerable()
+                && !matches!(
+                    obj.slots.get(p.slot as usize),
+                    None | Some(PropertySlot::Deleted)
+                )
+            {
+                if p.key.is_symbol() {
+                    sym_keys.push(p.key);
+                } else {
+                    keys.push(p.key);
+                }
+            }
+        }
+        keys.extend(sym_keys);
+        keys
+    }
+
+    /// Collects all own Symbol property keys (enumerable and non-enumerable) in insertion order.
+    pub fn own_symbol_keys(&self, obj_ref: GcRef) -> Vec<u32> {
+        let obj = self.heap.get_object(obj_ref);
+        let shape = self.shapes.get(obj.shape);
+        let mut out = Vec::new();
+        for p in &shape.props {
+            if let Some(sym_id) = p.key.as_js_symbol()
+                && !matches!(
+                    obj.slots.get(p.slot as usize),
+                    None | Some(PropertySlot::Deleted)
+                )
+            {
+                out.push(sym_id);
+            }
+        }
+        out
     }
 
     /// Collects all own + inherited enumerable keys for `for..in`.
@@ -1280,7 +1759,8 @@ impl Runtime {
                     );
                     return d;
                 }
-                if let Some(idx) = parse_array_index_str(self.interner.get(key))
+                if let Some(key_str) = self.interner.try_get(key)
+                    && let Some(idx) = parse_array_index_str(key_str)
                     && let Some(&val) = elems.get(idx)
                 {
                     let d = self.alloc_ordinary_object();
@@ -1442,28 +1922,72 @@ impl Runtime {
         }
     }
 
-    /// ECMA-262 `ToPrimitive(val, hint_string)`.
-    pub fn to_primitive(&mut self, val: JsValue, prefer_string: bool) -> JsResult<JsValue> {
+    /// ECMA-262 `ToPrimitive(val, hint)` honoring `Symbol.toPrimitive`.
+    pub fn to_primitive_hint(&mut self, val: JsValue, hint: ToPrimitiveHint) -> JsResult<JsValue> {
         let Some(obj_ref) = val.as_object_ref() else {
             return Ok(val);
         };
-        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind {
-            return Ok(inner);
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(val).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
         }
+        let exotic = match self.get_method(val, SYM_WK_TO_PRIMITIVE) {
+            Ok(m) => m,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if let Some(method) = exotic {
+            if self.shadow.push(method).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let hint_val = self.alloc_string(hint.as_str().to_owned());
+            let res = self.call_value(method, val, &[hint_val]);
+            self.shadow.pop_to(saved_sp);
+            let res = res?;
+            if !res.is_object() {
+                return Ok(res);
+            }
+            self.throw_type_error("Cannot convert object to primitive value");
+            return Err(JsThrow);
+        }
+        let prefer_string = hint == ToPrimitiveHint::String;
         let methods = if prefer_string {
             [SYM_TO_STRING, SYM_VALUE_OF]
         } else {
             [SYM_VALUE_OF, SYM_TO_STRING]
         };
         for sym in methods {
-            let method = self.get_property_sym(val, sym)?;
+            let method = match self.get_property_sym(val, sym) {
+                Ok(m) => m,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
             if self.is_callable(method) {
-                let res = self.call_value(method, val, &[])?;
+                let res = match self.call_value(method, val, &[]) {
+                    Ok(r) => r,
+                    Err(JsThrow) => {
+                        self.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if !res.is_object() {
+                    self.shadow.pop_to(saved_sp);
                     return Ok(res);
                 }
             }
         }
+        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind {
+            self.shadow.pop_to(saved_sp);
+            return Ok(inner);
+        }
+        self.shadow.pop_to(saved_sp);
         self.throw_type_error("Cannot convert object to primitive value");
         Err(JsThrow)
     }
@@ -1482,7 +2006,7 @@ impl Runtime {
                 Err(JsThrow)
             }
             TAG_OBJECT => {
-                let prim = self.to_primitive(val, false)?;
+                let prim = self.to_primitive_hint(val, ToPrimitiveHint::Number)?;
                 self.to_number(prim)
             }
             _ => Ok(f64::NAN),
@@ -1501,7 +2025,7 @@ impl Runtime {
                 Err(JsThrow)
             }
             TAG_OBJECT => {
-                let prim = self.to_primitive(val, true)?;
+                let prim = self.to_primitive_hint(val, ToPrimitiveHint::String)?;
                 self.to_string_rust(prim)
             }
             _ => Ok("undefined".to_owned()),
@@ -1511,21 +2035,22 @@ impl Runtime {
     /// Non-throwing display formatting used by `eval_ipc` top-level output and `console.log`.
     pub fn format_display(&mut self, val: JsValue) -> String {
         if let Some(sym_id) = val.as_symbol_id() {
-            let desc = self
-                .symbol_descriptions
-                .get(sym_id as usize)
-                .and_then(Option::as_deref)
-                .unwrap_or("");
-            return format!("Symbol({desc})");
+            return self.symbol_descriptive_string(sym_id);
         }
+        let saved_sp = self.shadow.sp();
         let saved_exc = self.pending_exception;
-        match self.to_string_rust(val) {
-            Ok(s) => s,
-            Err(JsThrow) => {
-                self.pending_exception = saved_exc;
-                "[object Object]".to_owned()
-            }
+        if self.shadow.push(saved_exc).is_none() || self.shadow.push(val).is_none() {
+            self.shadow.pop_to(saved_sp);
+            return "[object Object]".to_owned();
         }
+        self.pending_exception = JsValue::UNDEFINED;
+        let out = match self.to_string_rust(val) {
+            Ok(s) => s,
+            Err(JsThrow) => "[object Object]".to_owned(),
+        };
+        self.pending_exception = saved_exc;
+        self.shadow.pop_to(saved_sp);
+        out
     }
 
     pub fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
@@ -1595,11 +2120,11 @@ impl Runtime {
             return self.abstract_eq(a, nb);
         }
         if (a.is_string() || a.is_number() || a.is_symbol()) && b.is_object() {
-            let pb = self.to_primitive(b, false)?;
+            let pb = self.to_primitive_hint(b, ToPrimitiveHint::Default)?;
             return self.abstract_eq(a, pb);
         }
         if a.is_object() && (b.is_string() || b.is_number() || b.is_symbol()) {
-            let pa = self.to_primitive(a, false)?;
+            let pa = self.to_primitive_hint(a, ToPrimitiveHint::Default)?;
             return self.abstract_eq(pa, b);
         }
         Ok(false)
@@ -1614,12 +2139,12 @@ impl Runtime {
             return Ok(JsValue::from_number(a + b));
         }
         let saved_sp = self.shadow.sp();
-        let lp = self.to_primitive(lhs, false)?;
+        let lp = self.to_primitive_hint(lhs, ToPrimitiveHint::Default)?;
         if self.shadow.push(lp).is_none() {
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
-        let rp = match self.to_primitive(rhs, false) {
+        let rp = match self.to_primitive_hint(rhs, ToPrimitiveHint::Default) {
             Ok(v) => v,
             Err(JsThrow) => {
                 self.shadow.pop_to(saved_sp);
@@ -1733,12 +2258,12 @@ impl Runtime {
     fn abstract_lt(&mut self, x: JsValue, y: JsValue, left_first: bool) -> JsResult<Option<bool>> {
         let saved_sp = self.shadow.sp();
         let (px, py) = if left_first {
-            let px = self.to_primitive(x, false)?;
+            let px = self.to_primitive_hint(x, ToPrimitiveHint::Number)?;
             if self.shadow.push(px).is_none() {
                 self.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            let py = match self.to_primitive(y, false) {
+            let py = match self.to_primitive_hint(y, ToPrimitiveHint::Number) {
                 Ok(v) => v,
                 Err(JsThrow) => {
                     self.shadow.pop_to(saved_sp);
@@ -1747,12 +2272,12 @@ impl Runtime {
             };
             (px, py)
         } else {
-            let py = self.to_primitive(y, false)?;
+            let py = self.to_primitive_hint(y, ToPrimitiveHint::Number)?;
             if self.shadow.push(py).is_none() {
                 self.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            let px = match self.to_primitive(x, false) {
+            let px = match self.to_primitive_hint(x, ToPrimitiveHint::Number) {
                 Ok(v) => v,
                 Err(JsThrow) => {
                     self.shadow.pop_to(saved_sp);
@@ -1826,6 +2351,17 @@ impl Runtime {
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
+        let call_saved_sp = self.shadow.sp();
+        let mut root_ok =
+            self.shadow.push(callee).is_some() && self.shadow.push(this_arg).is_some();
+        for &a in args {
+            root_ok = root_ok && self.shadow.push(a).is_some();
+        }
+        if !root_ok {
+            self.shadow.pop_to(call_saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
         self.call_depth += 1;
         let res = match func {
             JsFunction::Native { func, .. } => {
@@ -1846,6 +2382,7 @@ impl Runtime {
                 table_slot,
                 env,
                 is_strict,
+                is_generator,
                 ..
             } => {
                 let effective_this = if !is_strict && this_arg.is_nullish() {
@@ -1853,9 +2390,193 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                self.invoke_compiled(script_id, table_slot, effective_this, args, env)
+                if is_generator {
+                    let env_rooted = env
+                        .is_none_or(|e| self.shadow.push(JsValue::from_env(e)).is_some())
+                        && self.shadow.push(effective_this).is_some();
+                    if !env_rooted {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        Err(JsThrow)
+                    } else {
+                        match self.get_property_sym(callee, SYM_PROTOTYPE) {
+                            Ok(proto_val) => {
+                                let gen_proto = proto_val
+                                    .as_object_ref()
+                                    .unwrap_or(self.intrinsics.generator_proto);
+                                let mut obj = JsObject::new_ordinary(Some(gen_proto));
+                                obj.kind = ObjectKind::Generator(GeneratorData {
+                                    script_id,
+                                    table_slot,
+                                    status: GenStatus::SuspendedStart,
+                                    pc: 0,
+                                    saved_env: env,
+                                    saved_slots: Vec::new(),
+                                    this_val: effective_this,
+                                    args: args.to_vec(),
+                                    outer_env: env,
+                                    resume_kind: GenResumeKind::Next,
+                                    resume_val: JsValue::UNDEFINED,
+                                    yield_val: JsValue::UNDEFINED,
+                                    did_yield: false,
+                                    yield_raw_result: false,
+                                });
+                                let gen_ref = self.heap.alloc_object(obj);
+                                Ok(JsValue::from_object(gen_ref))
+                            }
+                            Err(JsThrow) => Err(JsThrow),
+                        }
+                    }
+                } else {
+                    self.invoke_compiled(script_id, table_slot, effective_this, args, env)
+                }
+            }
+            JsFunction::PromiseResolve {
+                promise,
+                cell,
+                is_reject,
+            } => {
+                let already = match self.heap.get_object(cell).kind {
+                    ObjectKind::BoolCell(b) => b,
+                    _ => true,
+                };
+                if !already {
+                    if let ObjectKind::BoolCell(b) = &mut self.heap.get_object_mut(cell).kind {
+                        *b = true;
+                    }
+                    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    if is_reject {
+                        self.reject_promise(promise, val);
+                    } else {
+                        self.resolve_promise(promise, val);
+                    }
+                }
+                Ok(JsValue::UNDEFINED)
+            }
+            JsFunction::PromiseAllElement {
+                values,
+                remaining_cell,
+                index,
+                resolve,
+                already_called,
+            } => {
+                let called = match self.heap.get_object(already_called).kind {
+                    ObjectKind::BoolCell(b) => b,
+                    _ => true,
+                };
+                if called {
+                    Ok(JsValue::UNDEFINED)
+                } else {
+                    if let ObjectKind::BoolCell(b) =
+                        &mut self.heap.get_object_mut(already_called).kind
+                    {
+                        *b = true;
+                    }
+                    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(values).kind {
+                        if index >= elems.len() {
+                            elems.resize(index + 1, JsValue::UNDEFINED);
+                        }
+                        elems[index] = val;
+                    }
+                    let rem = match &mut self.heap.get_object_mut(remaining_cell).kind {
+                        ObjectKind::PromiseAllCounter(c) => {
+                            *c = c.saturating_sub(1);
+                            *c
+                        }
+                        _ => 1,
+                    };
+                    if rem == 0 {
+                        self.call_value(
+                            resolve,
+                            JsValue::UNDEFINED,
+                            &[JsValue::from_object(values)],
+                        )
+                        .map(|_| JsValue::UNDEFINED)
+                    } else {
+                        Ok(JsValue::UNDEFINED)
+                    }
+                }
+            }
+            JsFunction::PromiseFinallyThunk {
+                on_finally,
+                ctor,
+                is_throw,
+            } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                if self.shadow.push(on_finally).is_none() || self.shadow.push(ctor).is_none() {
+                    self.throw_range_error("Maximum call stack size exceeded");
+                    Err(JsThrow)
+                } else {
+                    match self.call_value(on_finally, JsValue::UNDEFINED, &[]) {
+                        Err(JsThrow) => Err(JsThrow),
+                        Ok(fin_res) => {
+                            if self.shadow.push(fin_res).is_none() {
+                                self.throw_range_error("Maximum call stack size exceeded");
+                                Err(JsThrow)
+                            } else {
+                                match self.promise_resolve_ctor(ctor, fin_res) {
+                                    Err(JsThrow) => Err(JsThrow),
+                                    Ok(resolved) => {
+                                        if self.shadow.push(resolved).is_none() {
+                                            self.throw_range_error(
+                                                "Maximum call stack size exceeded",
+                                            );
+                                            Err(JsThrow)
+                                        } else {
+                                            let thunk =
+                                                self.alloc_promise_value_thunk(val, is_throw);
+                                            let thunk_val = JsValue::from_object(thunk);
+                                            if self.shadow.push(thunk_val).is_none() {
+                                                self.throw_range_error(
+                                                    "Maximum call stack size exceeded",
+                                                );
+                                                Err(JsThrow)
+                                            } else {
+                                                match self.get_property_sym(resolved, SYM_THEN) {
+                                                    Err(JsThrow) => Err(JsThrow),
+                                                    Ok(then_fn) => self.call_value(
+                                                        then_fn,
+                                                        resolved,
+                                                        &[thunk_val],
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            JsFunction::PromiseValueThunk { value, is_throw } => {
+                if is_throw {
+                    self.pending_exception = value;
+                    Err(JsThrow)
+                } else {
+                    Ok(value)
+                }
+            }
+            JsFunction::PromiseCapabilityExecutor { cap_arr } => {
+                let res_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let rej_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+                let already_set = match &self.heap.get_object(cap_arr).kind {
+                    ObjectKind::Array(e) => !e[0].is_undefined() || !e[1].is_undefined(),
+                    _ => true,
+                };
+                if already_set {
+                    self.throw_type_error("Promise capability executor already called");
+                    Err(JsThrow)
+                } else {
+                    if let ObjectKind::Array(e) = &mut self.heap.get_object_mut(cap_arr).kind {
+                        e[0] = res_arg;
+                        e[1] = rej_arg;
+                    }
+                    Ok(JsValue::UNDEFINED)
+                }
             }
         };
+        self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
         res
     }
@@ -1873,6 +2594,16 @@ impl Runtime {
             }
         };
         if self.call_depth >= MAX_CALL_DEPTH {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let ctor_saved_sp = self.shadow.sp();
+        let mut root_ok = self.shadow.push(callee).is_some();
+        for &a in args {
+            root_ok = root_ok && self.shadow.push(a).is_some();
+        }
+        if !root_ok {
+            self.shadow.pop_to(ctor_saved_sp);
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
@@ -1905,7 +2636,16 @@ impl Runtime {
                 is_constructor,
                 ..
             } => self.construct_compiled(callee, script_id, table_slot, env, is_constructor, args),
+            JsFunction::PromiseResolve { .. }
+            | JsFunction::PromiseAllElement { .. }
+            | JsFunction::PromiseFinallyThunk { .. }
+            | JsFunction::PromiseValueThunk { .. }
+            | JsFunction::PromiseCapabilityExecutor { .. } => {
+                self.throw_type_error("Function is not a constructor");
+                Err(JsThrow)
+            }
         };
+        self.shadow.pop_to(ctor_saved_sp);
         self.call_depth -= 1;
         res
     }
@@ -2019,6 +2759,576 @@ impl Runtime {
             Err(JsThrow)
         }
     }
+
+    /// Resumes an ES6 Generator instance via `.next(v)`, `.return(v)`, or `.throw(e)`.
+    pub fn resume_generator(
+        &mut self,
+        gen_val: JsValue,
+        kind: GenResumeKind,
+        arg_val: JsValue,
+    ) -> JsResult<JsValue> {
+        let Some(gen_ref) = gen_val.as_object_ref() else {
+            self.throw_type_error("Generator.prototype method requires a Generator");
+            return Err(JsThrow);
+        };
+        let (status, script_id, table_slot, outer_env, init_args) =
+            match &self.heap.get_object(gen_ref).kind {
+                ObjectKind::Generator(g) => (
+                    g.status,
+                    g.script_id,
+                    g.table_slot,
+                    g.outer_env,
+                    if g.status == GenStatus::SuspendedStart {
+                        g.args.clone()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+                _ => {
+                    self.throw_type_error("Generator.prototype method requires a Generator");
+                    return Err(JsThrow);
+                }
+            };
+
+        match status {
+            GenStatus::Executing => {
+                self.throw_type_error("Generator is already running");
+                return Err(JsThrow);
+            }
+            GenStatus::Completed => {
+                return match kind {
+                    GenResumeKind::Next => self.alloc_iter_result(JsValue::UNDEFINED, true),
+                    GenResumeKind::Return => self.alloc_iter_result(arg_val, true),
+                    GenResumeKind::Throw => {
+                        self.pending_exception = arg_val;
+                        Err(JsThrow)
+                    }
+                };
+            }
+            GenStatus::SuspendedStart => {
+                if kind == GenResumeKind::Return {
+                    if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+                        Self::complete_generator(g);
+                    }
+                    return self.alloc_iter_result(arg_val, true);
+                }
+                if kind == GenResumeKind::Throw {
+                    if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+                        Self::complete_generator(g);
+                    }
+                    self.pending_exception = arg_val;
+                    return Err(JsThrow);
+                }
+            }
+            GenStatus::SuspendedYield => {}
+        }
+
+        if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+            g.status = GenStatus::Executing;
+            g.resume_kind = kind;
+            g.resume_val = arg_val;
+            g.did_yield = false;
+            g.yield_raw_result = false;
+            g.yield_val = JsValue::UNDEFINED;
+        }
+
+        let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &init_args, outer_env);
+        match call_res {
+            Err(JsThrow) => {
+                if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
+                    Self::complete_generator(g);
+                }
+                Err(JsThrow)
+            }
+            Ok(_) => {
+                let (did_yield, yield_raw, out_val) =
+                    match &mut self.heap.get_object_mut(gen_ref).kind {
+                        ObjectKind::Generator(g) => {
+                            let dy = g.did_yield;
+                            let raw = g.yield_raw_result;
+                            let val = g.yield_val;
+                            g.args.clear();
+                            g.resume_val = JsValue::UNDEFINED;
+                            g.yield_val = JsValue::UNDEFINED;
+                            g.yield_raw_result = false;
+                            if dy {
+                                g.status = GenStatus::SuspendedYield;
+                            } else {
+                                Self::complete_generator(g);
+                            }
+                            (dy, raw, val)
+                        }
+                        _ => unreachable!(),
+                    };
+                if did_yield && yield_raw {
+                    Ok(out_val)
+                } else {
+                    self.alloc_iter_result(out_val, !did_yield)
+                }
+            }
+        }
+    }
+
+    fn complete_generator(g: &mut GeneratorData) {
+        g.status = GenStatus::Completed;
+        g.saved_slots.clear();
+        g.args.clear();
+        g.saved_env = None;
+        g.outer_env = None;
+        g.this_val = JsValue::UNDEFINED;
+        g.resume_val = JsValue::UNDEFINED;
+        g.yield_val = JsValue::UNDEFINED;
+        g.did_yield = false;
+        g.yield_raw_result = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // ES6 Promise & Microtask Job Queue (ECMA-262 25.4)
+    // -----------------------------------------------------------------------
+
+    pub fn alloc_promise(&mut self, proto: GcRef) -> GcRef {
+        self.maybe_gc_with_extra(&[], &[proto]);
+        let mut obj = JsObject::new_ordinary(Some(proto));
+        obj.kind = ObjectKind::Promise(PromiseData {
+            state: PromiseState::Pending,
+            result: JsValue::UNDEFINED,
+            fulfill_reactions: Vec::new(),
+            reject_reactions: Vec::new(),
+        });
+        self.heap.alloc_object(obj)
+    }
+
+    pub fn alloc_bool_cell(&mut self, initial: bool) -> GcRef {
+        let mut obj = JsObject::new_ordinary(None);
+        obj.kind = ObjectKind::BoolCell(initial);
+        self.heap.alloc_object(obj)
+    }
+
+    pub fn alloc_promise_all_counter(&mut self, initial: usize) -> GcRef {
+        let mut obj = JsObject::new_ordinary(None);
+        obj.kind = ObjectKind::PromiseAllCounter(initial);
+        self.heap.alloc_object(obj)
+    }
+
+    pub fn alloc_promise_value_thunk(&mut self, value: JsValue, is_throw: bool) -> GcRef {
+        self.maybe_gc_with_extra(&[value], &[]);
+        self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseValueThunk { value, is_throw },
+        ))
+    }
+
+    pub fn alloc_promise_finally_thunk(
+        &mut self,
+        on_finally: JsValue,
+        ctor: JsValue,
+        is_throw: bool,
+    ) -> GcRef {
+        self.maybe_gc_with_extra(&[on_finally, ctor], &[]);
+        self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseFinallyThunk {
+                on_finally,
+                ctor,
+                is_throw,
+            },
+        ))
+    }
+
+    /// ECMA-262 `CreateResolvingFunctions(promise)`.
+    pub fn create_resolving_functions(&mut self, promise: GcRef) -> (JsValue, JsValue) {
+        let cell = self.alloc_bool_cell(false);
+        let resolve_ref = self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseResolve {
+                promise,
+                cell,
+                is_reject: false,
+            },
+        ));
+        self.define_own_data_property(
+            resolve_ref,
+            SYM_LENGTH,
+            JsValue::from_number(1.0),
+            PropertyAttrs::new(false, false, true),
+        );
+        let reject_ref = self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseResolve {
+                promise,
+                cell,
+                is_reject: true,
+            },
+        ));
+        self.define_own_data_property(
+            reject_ref,
+            SYM_LENGTH,
+            JsValue::from_number(1.0),
+            PropertyAttrs::new(false, false, true),
+        );
+        (
+            JsValue::from_object(resolve_ref),
+            JsValue::from_object(reject_ref),
+        )
+    }
+
+    /// ECMA-262 `FulfillPromise(promise, value)`.
+    pub fn fulfill_promise(&mut self, promise: GcRef, value: JsValue) {
+        let reactions = match &mut self.heap.get_object_mut(promise).kind {
+            ObjectKind::Promise(p) if p.state == PromiseState::Pending => {
+                p.state = PromiseState::Fulfilled;
+                p.result = value;
+                p.reject_reactions.clear();
+                std::mem::take(&mut p.fulfill_reactions)
+            }
+            _ => return,
+        };
+        for reaction in reactions {
+            self.microtasks.push_back(Microtask::Reaction {
+                reaction,
+                argument: value,
+            });
+        }
+    }
+
+    /// ECMA-262 `RejectPromise(promise, reason)`.
+    pub fn reject_promise(&mut self, promise: GcRef, reason: JsValue) {
+        let reactions = match &mut self.heap.get_object_mut(promise).kind {
+            ObjectKind::Promise(p) if p.state == PromiseState::Pending => {
+                p.state = PromiseState::Rejected;
+                p.result = reason;
+                p.fulfill_reactions.clear();
+                std::mem::take(&mut p.reject_reactions)
+            }
+            _ => return,
+        };
+        for reaction in reactions {
+            self.microtasks.push_back(Microtask::Reaction {
+                reaction,
+                argument: reason,
+            });
+        }
+    }
+
+    /// ECMA-262 Promise Resolution Procedure (self-check + thenable assimilation).
+    pub fn resolve_promise(&mut self, promise: GcRef, resolution: JsValue) {
+        if resolution.as_object_ref() == Some(promise) {
+            let err = self.alloc_error(
+                self.intrinsics.type_error_proto,
+                "TypeError",
+                "Chaining cycle detected for promise",
+            );
+            self.reject_promise(promise, err);
+            return;
+        }
+        if !resolution.is_object() {
+            self.fulfill_promise(promise, resolution);
+            return;
+        }
+        let saved_sp = self.shadow.sp();
+        let saved_exc = self.pending_exception;
+        if self.shadow.push(JsValue::from_object(promise)).is_none()
+            || self.shadow.push(resolution).is_none()
+            || self.shadow.push(saved_exc).is_none()
+        {
+            self.shadow.pop_to(saved_sp);
+            let err = self.alloc_error(
+                self.intrinsics.range_error_proto,
+                "RangeError",
+                "Maximum call stack size exceeded",
+            );
+            self.reject_promise(promise, err);
+            return;
+        }
+        self.pending_exception = JsValue::UNDEFINED;
+        let then_res = self.get_property_sym(resolution, SYM_THEN);
+        match then_res {
+            Err(JsThrow) => {
+                let err = self.pending_exception;
+                self.pending_exception = saved_exc;
+                self.shadow.pop_to(saved_sp);
+                self.reject_promise(promise, err);
+            }
+            Ok(then_val) => {
+                self.pending_exception = saved_exc;
+                self.shadow.pop_to(saved_sp);
+                if !self.is_callable(then_val) {
+                    self.fulfill_promise(promise, resolution);
+                } else {
+                    self.microtasks.push_back(Microtask::ThenableJob {
+                        promise,
+                        thenable: resolution,
+                        then_fn: then_val,
+                    });
+                }
+            }
+        }
+    }
+
+    /// ECMA-262 `SpeciesConstructor(O, defaultConstructor)`.
+    pub fn species_constructor(&mut self, obj: JsValue, default_ctor: GcRef) -> JsResult<JsValue> {
+        let ctor = self.get_property_sym(obj, SYM_CONSTRUCTOR)?;
+        if ctor.is_undefined() {
+            return Ok(JsValue::from_object(default_ctor));
+        }
+        if !ctor.is_object() {
+            self.throw_type_error("Constructor is not an object");
+            return Err(JsThrow);
+        }
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(ctor).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let species = self.get_property_sym(ctor, SYM_WK_SPECIES);
+        self.shadow.pop_to(saved_sp);
+        let species = species?;
+        if species.is_nullish() {
+            return Ok(JsValue::from_object(default_ctor));
+        }
+        if !self.is_callable(species) {
+            self.throw_type_error("Symbol.species is not a constructor");
+            return Err(JsThrow);
+        }
+        Ok(species)
+    }
+
+    /// ECMA-262 `NewPromiseCapability(C)` returning `(promise, resolve, reject)`.
+    pub fn new_promise_capability(
+        &mut self,
+        ctor: JsValue,
+    ) -> JsResult<(JsValue, JsValue, JsValue)> {
+        if !self.is_callable(ctor) {
+            self.throw_type_error("Promise constructor is not callable");
+            return Err(JsThrow);
+        }
+        // Fast path for the built-in `Promise` constructor.
+        if ctor.as_object_ref() == Some(self.intrinsics.promise_ctor) {
+            let p = self.alloc_promise(self.intrinsics.promise_proto);
+            let (resolve, reject) = self.create_resolving_functions(p);
+            return Ok((JsValue::from_object(p), resolve, reject));
+        }
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(ctor).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let cap_arr = self.alloc_array(vec![JsValue::UNDEFINED, JsValue::UNDEFINED]);
+        let cap_ref = cap_arr.as_object_ref().unwrap();
+        if self.shadow.push(cap_arr).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let exec_fn = self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseCapabilityExecutor { cap_arr: cap_ref },
+        ));
+        let exec_val = JsValue::from_object(exec_fn);
+        if self.shadow.push(exec_val).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let promise = match self.construct_value(ctor, &[exec_val]) {
+            Ok(p) => p,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let (resolve, reject) = match &self.heap.get_object(cap_ref).kind {
+            ObjectKind::Array(e) => (e[0], e[1]),
+            _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+        };
+        self.shadow.pop_to(saved_sp);
+        if !self.is_callable(resolve) || !self.is_callable(reject) {
+            self.throw_type_error("Promise resolve or reject function is not callable");
+            return Err(JsThrow);
+        }
+        Ok((promise, resolve, reject))
+    }
+
+    /// ECMA-262 `PromiseResolve(C, x)`.
+    pub fn promise_resolve_ctor(&mut self, ctor: JsValue, x: JsValue) -> JsResult<JsValue> {
+        if !ctor.is_object() {
+            self.throw_type_error("Promise.resolve called on non-object");
+            return Err(JsThrow);
+        }
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(ctor).is_none() || self.shadow.push(x).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        if let Some(x_ref) = x.as_object_ref()
+            && matches!(self.heap.get_object(x_ref).kind, ObjectKind::Promise(_))
+        {
+            let x_ctor = match self.get_property_sym(x, SYM_CONSTRUCTOR) {
+                Ok(c) => c,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            if self.same_value(x_ctor, ctor) {
+                self.shadow.pop_to(saved_sp);
+                return Ok(x);
+            }
+        }
+        let (promise, resolve, _reject) = match self.new_promise_capability(ctor) {
+            Ok(cap) => cap,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if self.shadow.push(promise).is_none() || self.shadow.push(resolve).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = self.call_value(resolve, JsValue::UNDEFINED, &[x]);
+        self.shadow.pop_to(saved_sp);
+        res?;
+        Ok(promise)
+    }
+
+    /// ECMA-262 `PerformPromiseThen(promise, onFulfilled, onRejected, resultCapability)`.
+    pub fn perform_promise_then(
+        &mut self,
+        promise_ref: GcRef,
+        on_fulfilled: JsValue,
+        on_rejected: JsValue,
+        resolve: JsValue,
+        reject: JsValue,
+    ) {
+        let on_ful = if self.is_callable(on_fulfilled) {
+            on_fulfilled
+        } else {
+            JsValue::UNDEFINED
+        };
+        let on_rej = if self.is_callable(on_rejected) {
+            on_rejected
+        } else {
+            JsValue::UNDEFINED
+        };
+        let ful_rx = PromiseReaction {
+            resolve,
+            reject,
+            handler: on_ful,
+            is_fulfill: true,
+        };
+        let rej_rx = PromiseReaction {
+            resolve,
+            reject,
+            handler: on_rej,
+            is_fulfill: false,
+        };
+        let (state, result) = match &mut self.heap.get_object_mut(promise_ref).kind {
+            ObjectKind::Promise(p) => match p.state {
+                PromiseState::Pending => {
+                    p.fulfill_reactions.push(ful_rx);
+                    p.reject_reactions.push(rej_rx);
+                    return;
+                }
+                st => (st, p.result),
+            },
+            _ => return,
+        };
+        let reaction = if state == PromiseState::Fulfilled {
+            ful_rx
+        } else {
+            rej_rx
+        };
+        self.microtasks.push_back(Microtask::Reaction {
+            reaction,
+            argument: result,
+        });
+    }
+
+    /// Drains all queued ECMAScript Promise microtask jobs in FIFO order, bounded
+    /// by `MAX_MICROTASKS_PER_TURN` to prevent infinite Promise self-requeue DoS.
+    pub fn drain_microtasks(&mut self) {
+        let mut executed = 0usize;
+        while let Some(job) = self.microtasks.pop_front() {
+            if executed >= MAX_MICROTASKS_PER_TURN {
+                self.microtasks.clear();
+                break;
+            }
+            executed += 1;
+            let saved_sp = self.shadow.sp();
+            let saved_exc = self.pending_exception;
+            if self.shadow.push(saved_exc).is_none() {
+                self.shadow.pop_to(saved_sp);
+                break;
+            }
+            self.pending_exception = JsValue::UNDEFINED;
+            match job {
+                Microtask::ThenableJob {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    if self.shadow.push(JsValue::from_object(promise)).is_none()
+                        || self.shadow.push(thenable).is_none()
+                        || self.shadow.push(then_fn).is_none()
+                    {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    let (res_fn, rej_fn) = self.create_resolving_functions(promise);
+                    if self.shadow.push(res_fn).is_none() || self.shadow.push(rej_fn).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    if self
+                        .call_value(then_fn, thenable, &[res_fn, rej_fn])
+                        .is_err()
+                    {
+                        let err = self.pending_exception;
+                        self.pending_exception = JsValue::UNDEFINED;
+                        let _ = self.call_value(rej_fn, JsValue::UNDEFINED, &[err]);
+                    }
+                }
+                Microtask::Reaction { reaction, argument } => {
+                    let root_ok = self.shadow.push(argument).is_some()
+                        && self.shadow.push(reaction.handler).is_some()
+                        && self.shadow.push(reaction.resolve).is_some()
+                        && self.shadow.push(reaction.reject).is_some();
+                    if !root_ok {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    let (is_reject_out, out_val) = if reaction.handler.is_undefined() {
+                        (!reaction.is_fulfill, argument)
+                    } else {
+                        match self.call_value(reaction.handler, JsValue::UNDEFINED, &[argument]) {
+                            Ok(v) => (false, v),
+                            Err(JsThrow) => {
+                                let err = self.pending_exception;
+                                self.pending_exception = JsValue::UNDEFINED;
+                                (true, err)
+                            }
+                        }
+                    };
+                    if is_reject_out {
+                        if !reaction.reject.is_undefined() {
+                            let _ =
+                                self.call_value(reaction.reject, JsValue::UNDEFINED, &[out_val]);
+                        }
+                    } else if !reaction.resolve.is_undefined() {
+                        let _ = self.call_value(reaction.resolve, JsValue::UNDEFINED, &[out_val]);
+                    }
+                }
+            }
+            self.shadow.pop_to(saved_sp);
+            self.pending_exception = saved_exc;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2058,7 +3368,8 @@ mod tests {
         rt.set_property_sym(b, sym_next, a, true).unwrap();
 
         let env_ref = rt.alloc_env(None, 2);
-        let fn_ref = rt.alloc_compiled_fn(0, 99, 1, Some(env_ref), false, true, true, "cyclic");
+        let fn_ref =
+            rt.alloc_compiled_fn(0, 99, 1, Some(env_ref), false, true, true, false, "cyclic");
         rt.heap.get_env_mut(env_ref).slots[0] = JsValue::from_object(fn_ref);
 
         // Build a rooted object chain on the shadow stack that MUST survive GC.
