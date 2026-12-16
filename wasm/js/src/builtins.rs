@@ -1,8 +1,8 @@
 //! ECMAScript standard built-in constructors, prototypes, and global functions.
 
 use crate::gc::{
-    BuiltinIterator, GenResumeKind, IterKind, JsFunction, JsObject, NativeFn, ObjectKind,
-    PropertyAttrs,
+    BuiltinIterator, GenResumeKind, IterKind, JsFunction, JsObject, MapData, NativeFn, ObjectKind,
+    PropertyAttrs, SetData,
 };
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
@@ -2756,11 +2756,11 @@ pub fn call_native(
             }
             let saved_sp = rt.shadow.sp();
             let r = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind = ObjectKind::Map(Vec::new());
+                rt.heap.get_object_mut(existing).kind = ObjectKind::Map(MapData::default());
                 existing
             } else {
                 let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
-                obj.kind = ObjectKind::Map(Vec::new());
+                obj.kind = ObjectKind::Map(MapData::default());
                 rt.heap.alloc_object(obj)
             };
             let map_val = JsValue::from_object(r);
@@ -2872,14 +2872,11 @@ pub fn call_native(
                 return Err(JsThrow);
             };
             let key = arg(0);
-            let entries = match &rt.heap.get_object(r).kind {
-                ObjectKind::Map(e) => e.clone(),
-                _ => {
-                    rt.throw_type_error("Map.prototype.get requires Map");
-                    return Err(JsThrow);
-                }
+            let ObjectKind::Map(m) = &rt.heap.get_object(r).kind else {
+                rt.throw_type_error("Map.prototype.get requires Map");
+                return Err(JsThrow);
             };
-            for (k, v) in entries {
+            for &(k, v) in m.entries.iter().flatten() {
                 if rt.same_value_zero(k, key) {
                     return Ok(v);
                 }
@@ -2904,15 +2901,15 @@ pub fn call_native(
                 return Err(JsThrow);
             };
             let key = arg(0);
-            let entries = match &rt.heap.get_object(r).kind {
-                ObjectKind::Map(e) => e.clone(),
-                _ => {
-                    rt.throw_type_error("Map.prototype.has requires Map");
-                    return Err(JsThrow);
-                }
+            let ObjectKind::Map(m) = &rt.heap.get_object(r).kind else {
+                rt.throw_type_error("Map.prototype.has requires Map");
+                return Err(JsThrow);
             };
             Ok(JsValue::from_bool(
-                entries.iter().any(|&(k, _)| rt.same_value_zero(k, key)),
+                m.entries
+                    .iter()
+                    .flatten()
+                    .any(|&(k, _)| rt.same_value_zero(k, key)),
             ))
         }
         NativeFn::MapProtoDelete => {
@@ -2922,25 +2919,30 @@ pub fn call_native(
             };
             let key = arg(0);
             let pos = match &rt.heap.get_object(r).kind {
-                ObjectKind::Map(e) => e.iter().position(|&(k, _)| rt.same_value_zero(k, key)),
+                ObjectKind::Map(m) => m
+                    .entries
+                    .iter()
+                    .position(|slot| slot.is_some_and(|(k, _)| rt.same_value_zero(k, key))),
                 _ => {
                     rt.throw_type_error("Map.prototype.delete requires Map");
                     return Err(JsThrow);
                 }
             };
             if let Some(i) = pos
-                && let ObjectKind::Map(e) = &mut rt.heap.get_object_mut(r).kind
+                && let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind
             {
-                e.remove(i);
+                m.entries[i] = None;
+                m.live_len = m.live_len.saturating_sub(1);
                 return Ok(JsValue::TRUE);
             }
             Ok(JsValue::FALSE)
         }
         NativeFn::MapProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
-                && let ObjectKind::Map(e) = &mut rt.heap.get_object_mut(r).kind
+                && let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind
             {
-                e.clear();
+                m.entries.fill(None);
+                m.live_len = 0;
                 return Ok(JsValue::UNDEFINED);
             }
             rt.throw_type_error("Map.prototype.clear requires Map");
@@ -2951,38 +2953,50 @@ pub fn call_native(
                 rt.throw_type_error("Map.prototype.forEach requires Map");
                 return Err(JsThrow);
             };
-            let entries = match &rt.heap.get_object(r).kind {
-                ObjectKind::Map(e) => e.clone(),
-                _ => {
-                    rt.throw_type_error("Map.prototype.forEach requires Map");
-                    return Err(JsThrow);
-                }
-            };
-            let mut flat = Vec::with_capacity(entries.len() * 2);
-            for (k, v) in entries {
-                flat.push(k);
-                flat.push(v);
-            }
-            let saved_sp = rt.shadow.sp();
-            let snap_val = rt.alloc_array(flat);
-            let snap_ref = snap_val.as_object_ref().unwrap();
-            if rt.shadow.push(snap_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Map(_)) {
+                rt.throw_type_error("Map.prototype.forEach requires Map");
                 return Err(JsThrow);
             }
             let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("Map.prototype.forEach callback is not a function");
+                return Err(JsThrow);
+            }
             let cb_this = arg(1);
-            let n = array_len(rt, snap_ref) / 2;
-            for i in 0..n {
-                let k = array_get(rt, snap_ref, i * 2);
-                let v = array_get(rt, snap_ref, i * 2 + 1);
+            if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
+                m.iter_depth = m.iter_depth.saturating_add(1);
+            }
+            let mut idx = 0usize;
+            let mut res = Ok(JsValue::UNDEFINED);
+            loop {
+                let next = match &rt.heap.get_object(r).kind {
+                    ObjectKind::Map(m) => {
+                        let mut cur = idx;
+                        let mut found = None;
+                        while cur < m.entries.len() {
+                            if let Some(pair) = m.entries[cur] {
+                                found = Some((cur + 1, pair));
+                                break;
+                            }
+                            cur += 1;
+                        }
+                        found
+                    }
+                    _ => None,
+                };
+                let Some((next_idx, (k, v))) = next else {
+                    break;
+                };
+                idx = next_idx;
                 if rt.call_value(cb, cb_this, &[v, k, this_arg]).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
+                    res = Err(JsThrow);
+                    break;
                 }
             }
-            rt.shadow.pop_to(saved_sp);
-            Ok(JsValue::UNDEFINED)
+            if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
+                m.iter_depth = m.iter_depth.saturating_sub(1);
+            }
+            res
         }
         NativeFn::MapProtoKeys => create_map_iterator(rt, this_arg, IterKind::MapKeys),
         NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
@@ -2999,11 +3013,11 @@ pub fn call_native(
             }
             let saved_sp = rt.shadow.sp();
             let r = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind = ObjectKind::Set(Vec::new());
+                rt.heap.get_object_mut(existing).kind = ObjectKind::Set(SetData::default());
                 existing
             } else {
                 let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
-                obj.kind = ObjectKind::Set(Vec::new());
+                obj.kind = ObjectKind::Set(SetData::default());
                 rt.heap.alloc_object(obj)
             };
             let set_val = JsValue::from_object(r);
@@ -3090,15 +3104,15 @@ pub fn call_native(
                 return Err(JsThrow);
             };
             let val = arg(0);
-            let entries = match &rt.heap.get_object(r).kind {
-                ObjectKind::Set(e) => e.clone(),
-                _ => {
-                    rt.throw_type_error("Set.prototype.has requires Set");
-                    return Err(JsThrow);
-                }
+            let ObjectKind::Set(s) = &rt.heap.get_object(r).kind else {
+                rt.throw_type_error("Set.prototype.has requires Set");
+                return Err(JsThrow);
             };
             Ok(JsValue::from_bool(
-                entries.iter().any(|&v| rt.same_value_zero(v, val)),
+                s.entries
+                    .iter()
+                    .flatten()
+                    .any(|&v| rt.same_value_zero(v, val)),
             ))
         }
         NativeFn::SetProtoDelete => {
@@ -3108,25 +3122,30 @@ pub fn call_native(
             };
             let val = arg(0);
             let pos = match &rt.heap.get_object(r).kind {
-                ObjectKind::Set(e) => e.iter().position(|&v| rt.same_value_zero(v, val)),
+                ObjectKind::Set(s) => s
+                    .entries
+                    .iter()
+                    .position(|slot| slot.is_some_and(|v| rt.same_value_zero(v, val))),
                 _ => {
                     rt.throw_type_error("Set.prototype.delete requires Set");
                     return Err(JsThrow);
                 }
             };
             if let Some(i) = pos
-                && let ObjectKind::Set(e) = &mut rt.heap.get_object_mut(r).kind
+                && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind
             {
-                e.remove(i);
+                s.entries[i] = None;
+                s.live_len = s.live_len.saturating_sub(1);
                 return Ok(JsValue::TRUE);
             }
             Ok(JsValue::FALSE)
         }
         NativeFn::SetProtoClear => {
             if let Some(r) = this_arg.as_object_ref()
-                && let ObjectKind::Set(e) = &mut rt.heap.get_object_mut(r).kind
+                && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind
             {
-                e.clear();
+                s.entries.fill(None);
+                s.live_len = 0;
                 return Ok(JsValue::UNDEFINED);
             }
             rt.throw_type_error("Set.prototype.clear requires Set");
@@ -3137,32 +3156,50 @@ pub fn call_native(
                 rt.throw_type_error("Set.prototype.forEach requires Set");
                 return Err(JsThrow);
             };
-            let entries = match &rt.heap.get_object(r).kind {
-                ObjectKind::Set(e) => e.clone(),
-                _ => {
-                    rt.throw_type_error("Set.prototype.forEach requires Set");
-                    return Err(JsThrow);
-                }
-            };
-            let saved_sp = rt.shadow.sp();
-            let snap_val = rt.alloc_array(entries);
-            let snap_ref = snap_val.as_object_ref().unwrap();
-            if rt.shadow.push(snap_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
+            if !matches!(rt.heap.get_object(r).kind, ObjectKind::Set(_)) {
+                rt.throw_type_error("Set.prototype.forEach requires Set");
                 return Err(JsThrow);
             }
             let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("Set.prototype.forEach callback is not a function");
+                return Err(JsThrow);
+            }
             let cb_this = arg(1);
-            let n = array_len(rt, snap_ref);
-            for i in 0..n {
-                let v = array_get(rt, snap_ref, i);
+            if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+                s.iter_depth = s.iter_depth.saturating_add(1);
+            }
+            let mut idx = 0usize;
+            let mut res = Ok(JsValue::UNDEFINED);
+            loop {
+                let next = match &rt.heap.get_object(r).kind {
+                    ObjectKind::Set(s) => {
+                        let mut cur = idx;
+                        let mut found = None;
+                        while cur < s.entries.len() {
+                            if let Some(v) = s.entries[cur] {
+                                found = Some((cur + 1, v));
+                                break;
+                            }
+                            cur += 1;
+                        }
+                        found
+                    }
+                    _ => None,
+                };
+                let Some((next_idx, v)) = next else {
+                    break;
+                };
+                idx = next_idx;
                 if rt.call_value(cb, cb_this, &[v, v, this_arg]).is_err() {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
+                    res = Err(JsThrow);
+                    break;
                 }
             }
-            rt.shadow.pop_to(saved_sp);
-            Ok(JsValue::UNDEFINED)
+            if let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+                s.iter_depth = s.iter_depth.saturating_sub(1);
+            }
+            res
         }
         NativeFn::SetProtoValues => create_set_iterator(rt, this_arg, IterKind::SetValues),
         NativeFn::SetProtoEntries => create_set_iterator(rt, this_arg, IterKind::SetEntries),
@@ -3429,14 +3466,20 @@ fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
         key = JsValue::from_number(0.0);
     }
     let existing = match &rt.heap.get_object(r).kind {
-        ObjectKind::Map(e) => e.iter().position(|&(k, _)| rt.same_value_zero(k, key)),
+        ObjectKind::Map(m) => m
+            .entries
+            .iter()
+            .position(|slot| slot.is_some_and(|(k, _)| rt.same_value_zero(k, key))),
         _ => None,
     };
-    if let ObjectKind::Map(e) = &mut rt.heap.get_object_mut(r).kind {
+    if let ObjectKind::Map(m) = &mut rt.heap.get_object_mut(r).kind {
         if let Some(idx) = existing {
-            e[idx].1 = val;
+            if let Some((_, v)) = &mut m.entries[idx] {
+                *v = val;
+            }
         } else {
-            e.push((key, val));
+            m.entries.push(Some((key, val)));
+            m.live_len += 1;
         }
     }
 }
@@ -3448,11 +3491,16 @@ fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
         val = JsValue::from_number(0.0);
     }
     let exists = match &rt.heap.get_object(r).kind {
-        ObjectKind::Set(e) => e.iter().any(|&v| rt.same_value_zero(v, val)),
+        ObjectKind::Set(s) => s
+            .entries
+            .iter()
+            .flatten()
+            .any(|&v| rt.same_value_zero(v, val)),
         _ => false,
     };
-    if !exists && let ObjectKind::Set(e) = &mut rt.heap.get_object_mut(r).kind {
-        e.push(val);
+    if !exists && let ObjectKind::Set(s) = &mut rt.heap.get_object_mut(r).kind {
+        s.entries.push(Some(val));
+        s.live_len += 1;
     }
 }
 
@@ -3777,18 +3825,29 @@ fn map_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
     let Some(map_ref) = target_opt else {
         return rt.alloc_iter_result(JsValue::UNDEFINED, true);
     };
-    let entry = match &rt.heap.get_object(map_ref).kind {
-        ObjectKind::Map(entries) => entries.get(idx).copied(),
+    let found = match &rt.heap.get_object(map_ref).kind {
+        ObjectKind::Map(m) => {
+            let mut cur = idx;
+            let mut hit = None;
+            while cur < m.entries.len() {
+                if let Some(pair) = m.entries[cur] {
+                    hit = Some((cur + 1, pair));
+                    break;
+                }
+                cur += 1;
+            }
+            hit
+        }
         _ => None,
     };
-    let Some((k, v)) = entry else {
+    let Some((next_idx, (k, v))) = found else {
         if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
             it.target = None;
         }
         return rt.alloc_iter_result(JsValue::UNDEFINED, true);
     };
     if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
-        it.index = idx + 1;
+        it.index = next_idx;
     }
     match kind {
         IterKind::MapKeys => rt.alloc_iter_result(k, false),
@@ -3828,18 +3887,29 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
     let Some(set_ref) = target_opt else {
         return rt.alloc_iter_result(JsValue::UNDEFINED, true);
     };
-    let entry = match &rt.heap.get_object(set_ref).kind {
-        ObjectKind::Set(entries) => entries.get(idx).copied(),
+    let found = match &rt.heap.get_object(set_ref).kind {
+        ObjectKind::Set(s) => {
+            let mut cur = idx;
+            let mut hit = None;
+            while cur < s.entries.len() {
+                if let Some(val) = s.entries[cur] {
+                    hit = Some((cur + 1, val));
+                    break;
+                }
+                cur += 1;
+            }
+            hit
+        }
         _ => None,
     };
-    let Some(v) = entry else {
+    let Some((next_idx, v)) = found else {
         if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
             it.target = None;
         }
         return rt.alloc_iter_result(JsValue::UNDEFINED, true);
     };
     if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
-        it.index = idx + 1;
+        it.index = next_idx;
     }
     match kind {
         IterKind::SetValues => rt.alloc_iter_result(v, false),

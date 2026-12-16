@@ -1254,3 +1254,92 @@ fn es_review_regressions_generator_cfg_gc_promise_and_parser() {
         r#"[["a","b","c",[10,20,30]],["x","y",[12,null,18,null]],"ok-this",[0,1,2],42,[null,"v=hi!"],true,true,77,true,true,true,true,true,780,true]"#
     );
 }
+
+#[test]
+fn es_map_set_live_mutation_during_iteration_and_foreach() {
+    let out = eval_one(
+        r#"
+        // 1. Deleting the current element during Set for..of must visit every element
+        const s1 = new Set([1, 2, 3, 4]);
+        const visited1 = [];
+        for (const x of s1) {
+            visited1.push(x);
+            s1.delete(x);
+        }
+
+        // 2. Deleting a later element skips it; re-adding it visits it at the end
+        const s2 = new Set([1, 2, 3, 4]);
+        const visited2 = [];
+        for (const x of s2) {
+            visited2.push(x);
+            if (x === 1) {
+                s2.delete(2);
+                s2.add(2);
+            }
+        }
+
+        // 3. clear() followed by add() during Set iteration visits the newly added element
+        const s3 = new Set([1, 2, 3]);
+        const visited3 = [];
+        for (const x of s3) {
+            visited3.push(x);
+            if (x === 1) {
+                s3.clear();
+                s3.add(99);
+            }
+        }
+
+        // 4. Map delete + re-set during for..of
+        const m1 = new Map([["a", 1], ["b", 2], ["c", 3]]);
+        const mVisited = [];
+        for (const [k, v] of m1) {
+            mVisited.push(k + ":" + v);
+            m1.delete(k);
+            if (k === "a") m1.set("d", 4);
+        }
+
+        // 5. Set.prototype.forEach and Map.prototype.forEach live mutation semantics
+        const s4 = new Set([10, 20, 30]);
+        const feSet = [];
+        s4.forEach(v => {
+            feSet.push(v);
+            s4.delete(v);
+            if (v === 20) s4.add(40);
+        });
+
+        const m2 = new Map([["x", 1], ["y", 2], ["z", 3]]);
+        const feMap = [];
+        m2.forEach((v, k) => {
+            feMap.push(k + "=" + v);
+            if (k === "x") {
+                m2.delete("y");
+                m2.set("w", 4);
+            }
+        });
+
+        // 6. Repeated insert/delete churn with GC triggers keeps .size accurate and compacts tombstones
+        const churn = new Set();
+        for (let i = 0; i < 400; i++) {
+            const obj = { i, s: "pad".repeat(16) };
+            churn.add(obj);
+            churn.delete(obj);
+        }
+        churn.add("survivor");
+        const churnVals = [...churn];
+
+        JSON.stringify([
+            visited1, s1.size,
+            visited2,
+            visited3, s3.size,
+            mVisited, m1.size,
+            feSet, s4.size,
+            feMap, m2.size,
+            churnVals, churn.size
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[[1,2,3,4],0,[1,3,4,2],[1,99],1,["a:1","b:2","c:3","d:4"],0,[10,20,30,40],0,["x=1","z=3","w=4"],3,["survivor"],1]"#
+    );
+}

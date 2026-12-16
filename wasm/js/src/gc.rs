@@ -580,6 +580,26 @@ pub struct PromiseData {
     pub reject_reactions: Vec<PromiseReaction>,
 }
 
+/// Insertion-ordered, tombstone-preserving storage for ES6 `Map` so live
+/// iterators and `forEach` observe concurrent `delete`/`clear`/`set` mutations
+/// per ECMA-262 23.1.5.2.1 without skipping entries.
+#[derive(Clone, Debug, Default)]
+pub struct MapData {
+    pub entries: Vec<Option<(JsValue, JsValue)>>,
+    pub live_len: usize,
+    /// Active `Map.prototype.forEach` frames pinning indices against GC compaction.
+    pub iter_depth: u32,
+}
+
+/// Insertion-ordered, tombstone-preserving storage for ES6 `Set`.
+#[derive(Clone, Debug, Default)]
+pub struct SetData {
+    pub entries: Vec<Option<JsValue>>,
+    pub live_len: usize,
+    /// Active `Set.prototype.forEach` frames pinning indices against GC compaction.
+    pub iter_depth: u32,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -590,8 +610,8 @@ pub enum ObjectKind {
         name: SymId,
     },
     BoxedPrimitive(JsValue),
-    Map(Vec<(JsValue, JsValue)>),
-    Set(Vec<JsValue>),
+    Map(MapData),
+    Set(SetData),
     BuiltinIterator(BuiltinIterator),
     Generator(GeneratorData),
     Promise(PromiseData),
@@ -924,6 +944,7 @@ impl Heap {
     /// and returning the number of freed heap slots.
     pub fn collect(&mut self, roots: &[GcRef]) -> usize {
         let mut worklist: Vec<GcRef> = Vec::with_capacity(roots.len() * 2);
+        let mut pinned_collections: Vec<u32> = Vec::new();
         for &r in roots {
             if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
                 && !slot.marked
@@ -1051,8 +1072,8 @@ impl Heap {
                                     children.push(c);
                                 }
                             }
-                            ObjectKind::Map(entries) => {
-                                for &(k, v) in entries {
+                            ObjectKind::Map(m) => {
+                                for &(k, v) in m.entries.iter().flatten() {
                                     if let Some(c) = k.as_gc_ref() {
                                         children.push(c);
                                     }
@@ -1061,8 +1082,8 @@ impl Heap {
                                     }
                                 }
                             }
-                            ObjectKind::Set(entries) => {
-                                for &v in entries {
+                            ObjectKind::Set(s) => {
+                                for &v in s.entries.iter().flatten() {
                                     if let Some(c) = v.as_gc_ref() {
                                         children.push(c);
                                     }
@@ -1071,6 +1092,16 @@ impl Heap {
                             ObjectKind::BuiltinIterator(it) => {
                                 if let Some(t) = it.target {
                                     children.push(t);
+                                    if matches!(
+                                        it.kind,
+                                        IterKind::MapKeys
+                                            | IterKind::MapValues
+                                            | IterKind::MapEntries
+                                            | IterKind::SetValues
+                                            | IterKind::SetEntries
+                                    ) {
+                                        pinned_collections.push(t.0);
+                                    }
                                 }
                             }
                             ObjectKind::Generator(g) => {
@@ -1133,12 +1164,35 @@ impl Heap {
             }
         }
 
-        // Sweep unmarked slots into the O(1) free list.
+        pinned_collections.sort_unstable();
+        pinned_collections.dedup();
+
+        // Sweep unmarked slots into the O(1) free list, and compact Map/Set
+        // tombstones when no live iterator or `forEach` frame pins indices.
         let mut freed = 0usize;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(s) = slot {
                 if s.marked {
                     s.marked = false;
+                    if let HeapObj::Object(obj) = &mut s.obj {
+                        match &mut obj.kind {
+                            ObjectKind::Map(m)
+                                if m.iter_depth == 0
+                                    && m.entries.len() > m.live_len.saturating_mul(2) + 16
+                                    && pinned_collections.binary_search(&(idx as u32)).is_err() =>
+                            {
+                                m.entries.retain(Option::is_some);
+                            }
+                            ObjectKind::Set(set)
+                                if set.iter_depth == 0
+                                    && set.entries.len() > set.live_len.saturating_mul(2) + 16
+                                    && pinned_collections.binary_search(&(idx as u32)).is_err() =>
+                            {
+                                set.entries.retain(Option::is_some);
+                            }
+                            _ => {}
+                        }
+                    }
                 } else {
                     *slot = None;
                     self.free.push(idx as u32);

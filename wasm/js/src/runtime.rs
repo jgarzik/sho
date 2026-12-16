@@ -776,11 +776,11 @@ impl Runtime {
                         return Ok(elem);
                     }
                 }
-                ObjectKind::Map(entries) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(entries.len() as f64));
+                ObjectKind::Map(m) if key == SYM_SIZE => {
+                    return Ok(JsValue::from_number(m.live_len as f64));
                 }
-                ObjectKind::Set(entries) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(entries.len() as f64));
+                ObjectKind::Set(s) if key == SYM_SIZE => {
+                    return Ok(JsValue::from_number(s.live_len as f64));
                 }
                 _ => {}
             }
