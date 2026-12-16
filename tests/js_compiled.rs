@@ -1414,3 +1414,160 @@ fn es_nan_boxing_int50_overflow_neg_zero_and_bitwise_edge_cases() {
         r#"[562949953421312,-562949953421313,562949953421311,562949953421312,-562949953421312,-562949953421313,562949953421312,10000000000000000,true,true,true,705032704,4294967295,-4,-2147483648,-1]"#
     );
 }
+
+#[test]
+fn es_map_set_hash_index_churn_same_value_zero_and_gc_rebuild() {
+    let out = eval_one(
+        r#"
+        const m = new Map();
+        const s = new Set();
+
+        // SameValueZero edge cases: -0.0 === +0.0, NaN === NaN, equal distinct strings,
+        // distinct object references, Symbols, and large f64 vs Int50 numbers.
+        m.set(-0, 'zero');
+        const negZeroOk = m.get(0) === 'zero' && m.has(+0) && m.size === 1;
+        m.set(NaN, 'nan1');
+        m.set(0 / 0, 'nan2');
+        const nanOk = m.get(NaN) === 'nan2' && m.has(NaN);
+        const s1 = 'foo' + 'bar';
+        const s2 = 'fo' + 'obar';
+        m.set(s1, 99);
+        const strOk = m.get(s2) === 99;
+        const o1 = {};
+        const o2 = {};
+        m.set(o1, 'a');
+        m.set(o2, 'b');
+        const objOk = m.get(o1) === 'a' && m.get(o2) === 'b' && m.size === 5;
+        const sym = Symbol('k');
+        m.set(sym, 7);
+        const symOk = m.get(sym) === 7;
+
+        // Heavy insert/delete churn forcing multiple rehashes & GC compaction + lazy rebuild.
+        m.clear();
+        let acc = 0;
+        for (let i = 0; i < 4000; i++) {
+            const k = i & 127;
+            m.set(k, i);
+            s.add(k);
+            if ((i & 1) === 0) {
+                acc += m.get(k);
+                m.delete(k);
+                s.delete(k);
+            }
+            if ((i & 63) === 0) {
+                // Allocate garbage to trigger GC compaction of Map/Set tombstones.
+                let g = { a: i, b: 'k' + i };
+                if (g.a < 0) acc -= 1;
+            }
+        }
+        // Verify insertion order & lookup after GC compaction.
+        const order = [];
+        for (const [k] of m) order.push(k);
+        const sOrder = [];
+        for (const v of s) sOrder.push(v);
+
+        JSON.stringify([
+            negZeroOk,
+            nanOk,
+            strOk,
+            objOk,
+            symOk,
+            m.size,
+            s.size,
+            m.get(1),
+            m.has(0),
+            s.has(1),
+            s.has(0),
+            order.length === m.size,
+            sOrder.length === s.size,
+            acc
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,true,true,true,true,64,64,3969,false,true,false,true,true,3998000]"#
+    );
+}
+
+#[test]
+fn es_string_ascii_and_unicode_fast_paths_and_concat() {
+    let out = eval_one(
+        r#"
+        const a = 'sho-wasm-' + 42;
+        const b = (-7) + '-neg';
+        const c = a + ':' + b;
+        const asciiOk =
+            a === 'sho-wasm-42' &&
+            b === '-7-neg' &&
+            c.length === 18 &&
+            a.slice(4, 8) === 'wasm' &&
+            a.slice(-2) === '42' &&
+            a.substring(8, 4) === 'wasm' &&
+            a.charAt(4) === 'w' &&
+            a.charCodeAt(4) === 119 &&
+            a.indexOf('wasm') === 4 &&
+            a.indexOf('wasm', 5) === -1 &&
+            'ababa'.lastIndexOf('ba') === 3 &&
+            'ababa'.lastIndexOf('ba', 2) === 1 &&
+            a.includes('wasm') &&
+            a.startsWith('sho') &&
+            a.endsWith('42') &&
+            a[4] === 'w';
+
+        const u = 'αβγδ-αβ';
+        const uniOk =
+            u.length === 7 &&
+            u.slice(1, 4) === 'βγδ' &&
+            u.substring(4, 1) === 'βγδ' &&
+            u.charAt(2) === 'γ' &&
+            u.charCodeAt(0) === 945 &&
+            u.indexOf('αβ', 1) === 5 &&
+            u.lastIndexOf('αβ', 4) === 0;
+
+        JSON.stringify([asciiOk, uniOk]);
+        "#,
+    );
+    assert_eq!(out, r#"[true,true]"#);
+}
+
+#[test]
+fn es_object_literal_shape_template_and_edge_cases() {
+    let out = eval_one(
+        r#"
+        // Static shape template object literal (including GC-triggering sub-expressions).
+        function mkPair(k) {
+            const inner = { a: k, b: 's' + k };
+            return { x: inner, y: k * 2, z: k + 1 };
+        }
+        let sum = 0;
+        for (let i = 0; i < 500; i++) {
+            const p = mkPair(i);
+            sum += p.x.a + p.y + p.z;
+        }
+        // Duplicate keys, __proto__, accessor override, and Object.prototype setter immunity.
+        const dup = { a: 1, b: 2, a: 3 };
+        const proto = { inherited: 77 };
+        const withProto = { k: 5, __proto__: proto, m: 6 };
+        const accOver = { get v() { return 1; }, v: 99 };
+        Object.defineProperty(Object.prototype, '__sho_test_setter__', {
+            set() { throw new Error('must not fire'); },
+            configurable: true,
+        });
+        const ownImm = { __sho_test_setter__: 123 };
+        delete Object.prototype.__sho_test_setter__;
+
+        JSON.stringify([
+            sum,
+            dup.a,
+            dup.b,
+            Object.keys(dup).join(','),
+            withProto.inherited,
+            withProto.k + withProto.m,
+            accOver.v,
+            ownImm.__sho_test_setter__
+        ]);
+        "#,
+    );
+    assert_eq!(out, r#"[499500,3,2,"a,b",77,11,99,123]"#);
+}

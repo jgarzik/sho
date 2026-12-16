@@ -645,6 +645,7 @@ impl<'a> HostCaller<'a> {
                     slots.push(slot_idx);
                 }
             }
+            tab.sync_view();
         }
 
         self.store.sync_runtime_pointers();
@@ -906,12 +907,61 @@ impl Default for InstanceConfig {
     }
 }
 
+/// ABI-stable per-table element pointer/length descriptor exposed to JIT code
+/// for inline `call_indirect` bounds and element checks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TableView {
+    pub ptr: *const RawVal,
+    pub len: usize,
+}
+
+/// ABI-stable 32-byte store function entry exposed to JIT code for inline
+/// `call_indirect` canonical type verification and direct WASM dispatch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FuncTableEntry {
+    pub entry_ptr: *const u8,
+    pub vmctx: *mut VmCtx,
+    pub mem0_base: *mut u8,
+    pub store_type_id: u32,
+    pub _pad: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<FuncTableEntry>() == 32);
+};
+
 /// Runtime table storage for a single WebAssembly table.
 pub struct Table {
     pub elem_type: RefType,
     pub is_64: bool,
     pub max: Option<u64>,
     pub elems: Vec<RawVal>,
+    /// Address-stable descriptor synced whenever `elems` is allocated or grown.
+    pub(crate) view: Box<TableView>,
+}
+
+impl Table {
+    fn new(elem_type: RefType, is_64: bool, max: Option<u64>, elems: Vec<RawVal>) -> Self {
+        let view = Box::new(TableView {
+            ptr: elems.as_ptr(),
+            len: elems.len(),
+        });
+        Self {
+            elem_type,
+            is_64,
+            max,
+            elems,
+            view,
+        }
+    }
+
+    #[inline]
+    fn sync_view(&mut self) {
+        self.view.ptr = self.elems.as_ptr();
+        self.view.len = self.elems.len();
+    }
 }
 
 /// ABI-stable per-memory pointer/size descriptor exposed to JIT code.
@@ -1084,6 +1134,11 @@ pub(crate) struct StoreRuntime {
     pub cancelled: *const AtomicBool,
     pub indirect_target: ResolvedFunc,
     pub store: *mut Store,
+    /// Cumulative fuel units granted into `fuel_remaining` across all slices.
+    pub fuel_granted: u64,
+    /// Flat 32-byte `FuncTableEntry` slice synced with `Store.func_entries`.
+    pub funcs_ptr: *const FuncTableEntry,
+    pub funcs_len: usize,
 }
 
 impl StoreRuntime {
@@ -1104,6 +1159,8 @@ pub(crate) struct VmCtx {
     pub import_targets: *const ResolvedFunc,
     pub mem0_base: *mut u8,
     pub instance_id: u32,
+    pub tables: *const *const TableView,
+    pub type_ids: *const u32,
 }
 
 impl VmCtx {
@@ -1242,6 +1299,8 @@ struct InstanceState {
     memory_ids: Box<[u32]>,
     _memory_ptrs: Box<[*mut MemoryView]>,
     table_ids: Box<[u32]>,
+    _table_ptrs: Box<[*const TableView]>,
+    _type_ids: Box<[u32]>,
     global_ids: Box<[u32]>,
     _global_ptrs: Box<[*mut ValSlot]>,
     tag_ids: Box<[u32]>,
@@ -1269,6 +1328,8 @@ pub struct Store {
     tags: Vec<TagEntity>,
     exns: ExnTable,
     funcs: Vec<FuncEntity>,
+    func_entries: Vec<FuncTableEntry>,
+    type_registry: HashMap<FuncType, u32>,
     code_ranges: Vec<CodeRange>,
     mem_slabs: Vec<MemSlab>,
     call_args: Vec<ValSlot>,
@@ -1317,6 +1378,9 @@ impl Store {
             cancelled: ptr::null(),
             indirect_target: ResolvedFunc::null(),
             store: ptr::null_mut(),
+            fuel_granted: initial_slice,
+            funcs_ptr: ptr::null(),
+            funcs_len: 0,
         });
         Self {
             id: next_store_id(),
@@ -1327,6 +1391,8 @@ impl Store {
             tags: Vec::new(),
             exns: ExnTable::default(),
             funcs: Vec::new(),
+            func_entries: Vec::new(),
+            type_registry: HashMap::new(),
             code_ranges: Vec::new(),
             mem_slabs: Vec::new(),
             call_args: vec![ValSlot::ZERO; 6],
@@ -1363,12 +1429,47 @@ impl Store {
         self.register_host_func(FuncType { params, results }, Arc::new(func))
     }
 
-    fn register_host_func(&mut self, ty: FuncType, callback: HostCallback) -> FuncHandle {
+    fn intern_store_type(&mut self, ty: &FuncType) -> u32 {
+        if let Some(&id) = self.type_registry.get(ty) {
+            return id;
+        }
+        let id = self.type_registry.len() as u32;
+        self.type_registry.insert(ty.clone(), id);
+        id
+    }
+
+    fn push_func_entity(&mut self, ty: FuncType, kind: FuncKind) -> u32 {
+        let store_type_id = self.intern_store_type(&ty);
+        let entry = match &kind {
+            FuncKind::Wasm {
+                entry_ptr,
+                vmctx,
+                mem0_base,
+            } => FuncTableEntry {
+                entry_ptr: *entry_ptr,
+                vmctx: *vmctx,
+                mem0_base: *mem0_base,
+                store_type_id,
+                _pad: 0,
+            },
+            FuncKind::Host { .. } => FuncTableEntry {
+                entry_ptr: ptr::null(),
+                vmctx: ptr::null_mut(),
+                mem0_base: ptr::null_mut(),
+                store_type_id,
+                _pad: 0,
+            },
+        };
         let addr = self.funcs.len() as u32;
-        self.funcs.push(FuncEntity {
-            ty,
-            kind: FuncKind::Host { callback },
-        });
+        self.funcs.push(FuncEntity { ty, kind });
+        self.func_entries.push(entry);
+        self.store_rt.funcs_ptr = self.func_entries.as_ptr();
+        self.store_rt.funcs_len = self.func_entries.len();
+        addr
+    }
+
+    fn register_host_func(&mut self, ty: FuncType, callback: HostCallback) -> FuncHandle {
+        let addr = self.push_func_entity(ty, FuncKind::Host { callback });
         FuncHandle {
             store_id: self.id,
             id: addr,
@@ -1445,12 +1546,12 @@ impl Store {
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
         elems.resize(len, init.to_raw());
         let addr = self.tables.len() as u32;
-        self.tables.push(Table {
-            elem_type: ty.elem_type,
-            is_64: ty.limits.is_64,
-            max: ty.limits.max,
+        self.tables.push(Table::new(
+            ty.elem_type,
+            ty.limits.is_64,
+            ty.limits.max,
             elems,
-        });
+        ));
         self.total_table_elements = new_total;
         Ok(TableHandle {
             store_id: self.id,
@@ -1959,6 +2060,8 @@ impl Store {
             import_targets: ptr::null(),
             mem0_base,
             instance_id,
+            tables: ptr::null(),
+            type_ids: ptr::null(),
         });
         let vmctx_ptr: *mut VmCtx = &raw mut *vmctx;
 
@@ -1968,18 +2071,17 @@ impl Store {
             let (params, results) = compiled
                 .func_type_slices(local_idx as u32)
                 .expect("validated local func type");
-            let addr = self.funcs.len() as u32;
-            self.funcs.push(FuncEntity {
-                ty: FuncType {
+            let addr = self.push_func_entity(
+                FuncType {
                     params: params.to_vec(),
                     results: results.to_vec(),
                 },
-                kind: FuncKind::Wasm {
+                FuncKind::Wasm {
                     entry_ptr,
                     vmctx: vmctx_ptr,
                     mem0_base,
                 },
-            });
+            );
             func_addrs.push(addr);
         }
 
@@ -2059,12 +2161,12 @@ impl Store {
                         .expect("pre-allocated local table buffer");
                     elems.resize(len, init_val);
                     let addr = self.tables.len() as u32;
-                    self.tables.push(Table {
-                        elem_type: td.ty.elem_type,
-                        is_64: td.ty.limits.is_64,
-                        max: td.ty.limits.max,
+                    self.tables.push(Table::new(
+                        td.ty.elem_type,
+                        td.ty.limits.is_64,
+                        td.ty.limits.max,
                         elems,
-                    });
+                    ));
                     table_ids.push(addr);
                 }
                 self.total_table_elements = new_total_tab_elems;
@@ -2189,12 +2291,12 @@ impl Store {
                         .expect("pre-allocated local table buffer");
                     elems.resize(len, init_val);
                     let addr = self.tables.len() as u32;
-                    self.tables.push(Table {
-                        elem_type: td.ty.elem_type,
-                        is_64: td.ty.limits.is_64,
-                        max: td.ty.limits.max,
+                    self.tables.push(Table::new(
+                        td.ty.elem_type,
+                        td.ty.limits.is_64,
+                        td.ty.limits.max,
                         elems,
-                    });
+                    ));
                     table_ids.push(addr);
                 }
                 self.total_table_elements = new_total_tab_elems;
@@ -2255,13 +2357,34 @@ impl Store {
             global_ptrs.push(val_ptr);
         }
 
+        let mut table_ptrs: Vec<*const TableView> = Vec::with_capacity(table_ids.len());
+        for &addr in &table_ids {
+            let view_ptr: *const TableView = &raw const *self.tables[addr as usize].view;
+            table_ptrs.push(view_ptr);
+        }
+
+        let num_types = compiled.type_count();
+        let mut type_ids: Vec<u32> = Vec::with_capacity(num_types);
+        for ti in 0..num_types as u32 {
+            let (params, results) = compiled.type_slices(ti).expect("valid module type idx");
+            let store_tid = self.intern_store_type(&FuncType {
+                params: params.to_vec(),
+                results: results.to_vec(),
+            });
+            type_ids.push(store_tid);
+        }
+
         let memory_ptrs = memory_ptrs.into_boxed_slice();
         let global_ptrs = global_ptrs.into_boxed_slice();
+        let table_ptrs = table_ptrs.into_boxed_slice();
+        let type_ids = type_ids.into_boxed_slice();
         let func_addrs = func_addrs.into_boxed_slice();
         let import_targets = import_targets.into_boxed_slice();
 
         vmctx.memories = memory_ptrs.as_ptr();
         vmctx.globals = global_ptrs.as_ptr();
+        vmctx.tables = table_ptrs.as_ptr();
+        vmctx.type_ids = type_ids.as_ptr();
         vmctx.func_addrs = func_addrs.as_ptr();
         vmctx.import_targets = import_targets.as_ptr();
 
@@ -2270,6 +2393,8 @@ impl Store {
             memory_ids: memory_ids.into_boxed_slice(),
             _memory_ptrs: memory_ptrs,
             table_ids: table_ids.into_boxed_slice(),
+            _table_ptrs: table_ptrs,
+            _type_ids: type_ids,
             global_ids: global_ids.into_boxed_slice(),
             _global_ptrs: global_ptrs,
             tag_ids: tag_ids.into_boxed_slice(),
@@ -2507,12 +2632,21 @@ impl Store {
         }
     }
 
+    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    pub fn fuel_consumed(&self) -> u64 {
+        self.store_rt
+            .fuel_granted
+            .saturating_sub(self.store_rt.fuel_remaining)
+    }
+
     fn sync_runtime_pointers(&mut self) {
         let self_ptr: *mut Self = &raw mut *self;
         self.store_rt.call_args = self.call_args.as_mut_ptr();
         self.store_rt.call_rets = self.call_rets.as_mut_ptr();
         self.store_rt.trap_frame = &raw mut *self.trap_frame;
         self.store_rt.store = self_ptr;
+        self.store_rt.funcs_ptr = self.func_entries.as_ptr();
+        self.store_rt.funcs_len = self.func_entries.len();
         self.trap_frame.code_ranges = self.code_ranges.as_ptr();
         self.trap_frame.code_range_count = self.code_ranges.len();
         self.trap_frame.mem_slabs = self.mem_slabs.as_ptr();
@@ -2836,6 +2970,11 @@ impl Instance {
     /// Returns remaining total fuel (current slice + banked budget).
     pub fn fuel_remaining(&self) -> u64 {
         self.store.fuel_remaining()
+    }
+
+    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    pub fn fuel_consumed(&self) -> u64 {
+        self.store.fuel_consumed()
     }
 
     /// Reads linear memory `idx` bytes.
@@ -3246,6 +3385,7 @@ unsafe fn refill_fuel_slice_rt(
         rt.fuel_budget -= g;
         g
     };
+    rt.fuel_granted = rt.fuel_granted.saturating_add(grant);
     rt.fuel_remaining = grant;
     Ok(grant)
 }
@@ -4042,6 +4182,7 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
                 return Ok(-1);
             }
             tab.elems.resize(new_len as usize, RawVal(init_val));
+            tab.sync_view();
             store.total_table_elements = new_total;
             Ok(old as i64)
         })

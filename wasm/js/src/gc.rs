@@ -572,22 +572,37 @@ pub struct PromiseData {
     pub reject_reactions: Vec<PromiseReaction>,
 }
 
+/// Empty bucket sentinel in [`MapData::buckets`] / [`SetData::buckets`].
+pub const COLLECTION_BUCKET_EMPTY: u32 = u32::MAX;
+/// Deleted-key tombstone sentinel in [`MapData::buckets`] / [`SetData::buckets`].
+pub const COLLECTION_BUCKET_TOMBSTONE: u32 = u32::MAX - 1;
+
 /// Insertion-ordered, tombstone-preserving storage for ES6 `Map` so live
 /// iterators and `forEach` observe concurrent `delete`/`clear`/`set` mutations
-/// per ECMA-262 23.1.5.2.1 without skipping entries.
+/// per ECMA-262 23.1.5.2.1 without skipping entries, paired with an
+/// open-addressed hash index (`buckets`) for O(1) lookup, insert, and delete.
 #[derive(Clone, Debug, Default)]
 pub struct MapData {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
     pub live_len: usize,
+    /// Open-addressed power-of-2 hash table storing indices into `entries`.
+    pub buckets: Vec<u32>,
+    /// Number of occupied slots in `buckets` (live entries plus tombstones).
+    pub bucket_used: usize,
     /// Active `Map.prototype.forEach` frames pinning indices against GC compaction.
     pub iter_depth: u32,
 }
 
-/// Insertion-ordered, tombstone-preserving storage for ES6 `Set`.
+/// Insertion-ordered, tombstone-preserving storage for ES6 `Set` with an
+/// open-addressed hash index (`buckets`) for O(1) lookup, insert, and delete.
 #[derive(Clone, Debug, Default)]
 pub struct SetData {
     pub entries: Vec<Option<JsValue>>,
     pub live_len: usize,
+    /// Open-addressed power-of-2 hash table storing indices into `entries`.
+    pub buckets: Vec<u32>,
+    /// Number of occupied slots in `buckets` (live entries plus tombstones).
+    pub bucket_used: usize,
     /// Active `Set.prototype.forEach` frames pinning indices against GC compaction.
     pub iter_depth: u32,
 }
@@ -692,15 +707,21 @@ struct HeapSlot {
 /// Fixed-capacity 8-byte-aligned linear-memory shadow stack for precise GC
 /// rooting of active compiled JS frames, locals, temporaries, and arguments.
 ///
-/// Backed by a raw heap allocation (`NonNull<JsValue>`) accessed exclusively
-/// through per-slot raw pointer reads/writes so compiled WASM functions can
-/// cache the mutable base pointer across `js_rt_*` callbacks without violating
-/// Rust slice aliasing rules.
+/// `#[repr(C)]` layout (`sp` at +0, `cap` at +4, `ptr` at +8) matches both
+/// `wasm32` and 64-bit hosts with zero padding so compiled JS-to-WASM
+/// prologues/epilogues can inline frame bumps and pops directly off `P_RT`.
+#[repr(C)]
 pub struct ShadowStack {
+    sp: u32,
+    cap: u32,
     ptr: std::ptr::NonNull<JsValue>,
-    cap: usize,
-    sp: usize,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(ShadowStack, sp) == 0);
+    assert!(std::mem::offset_of!(ShadowStack, cap) == 4);
+    assert!(std::mem::offset_of!(ShadowStack, ptr) == 8);
+};
 
 impl Default for ShadowStack {
     fn default() -> Self {
@@ -710,7 +731,8 @@ impl Default for ShadowStack {
 
 impl Drop for ShadowStack {
     fn drop(&mut self) {
-        let layout = std::alloc::Layout::array::<JsValue>(self.cap).expect("shadow stack layout");
+        let layout =
+            std::alloc::Layout::array::<JsValue>(self.cap as usize).expect("shadow stack layout");
         // SAFETY: `self.ptr` was allocated once with this exact `layout` in `ShadowStack::new`.
         unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
     }
@@ -728,34 +750,16 @@ impl ShadowStack {
             // SAFETY: `i < cap` within the newly allocated buffer.
             unsafe { ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
         }
-        Self { ptr, cap, sp: 0 }
-    }
-
-    /// Stable mutable linear-memory base address of the shadow stack buffer.
-    #[inline]
-    pub fn base_ptr_mut(&self) -> *mut JsValue {
-        self.ptr.as_ptr()
+        Self {
+            sp: 0,
+            cap: cap as u32,
+            ptr,
+        }
     }
 
     #[inline]
     pub fn sp(&self) -> usize {
-        self.sp
-    }
-
-    /// Reserves `count` zeroed (`JsValue::UNDEFINED`) root slots and returns their base index.
-    #[inline]
-    pub fn push_frame(&mut self, count: usize) -> Option<usize> {
-        let new_sp = self.sp.checked_add(count)?;
-        if new_sp > self.cap {
-            return None;
-        }
-        let base = self.sp;
-        for i in base..new_sp {
-            // SAFETY: `i < new_sp <= self.cap`.
-            unsafe { self.ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
-        }
-        self.sp = new_sp;
-        Some(base)
+        self.sp as usize
     }
 
     /// Pushes one rooted [`JsValue`] onto the shadow stack and returns its slot index.
@@ -764,34 +768,33 @@ impl ShadowStack {
         if self.sp >= self.cap {
             return None;
         }
-        let idx = self.sp;
+        let idx = self.sp as usize;
         // SAFETY: `idx < self.cap`.
         unsafe { self.ptr.as_ptr().add(idx).write(val) };
         self.sp += 1;
         Some(idx)
     }
 
-    /// Restores the shadow stack pointer to `saved_sp`, clearing popped slots.
+    /// Restores the shadow stack pointer to `saved_sp` in O(1).
+    ///
+    /// GC only scans `0..self.sp`, and every future `push`/`push_frame`
+    /// overwrites reserved slots before any GC safepoint can observe them.
     #[inline]
     pub fn pop_to(&mut self, saved_sp: usize) {
-        debug_assert!(saved_sp <= self.sp);
-        for i in saved_sp..self.sp {
-            // SAFETY: `i < self.sp <= self.cap`.
-            unsafe { self.ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
-        }
-        self.sp = saved_sp;
+        debug_assert!(saved_sp <= self.sp as usize);
+        self.sp = saved_sp as u32;
     }
 
     #[inline]
     pub fn get(&self, slot: usize) -> JsValue {
-        assert!(slot < self.cap, "shadow stack slot out of bounds");
+        assert!(slot < self.cap as usize, "shadow stack slot out of bounds");
         // SAFETY: Bounds checked above.
         unsafe { self.ptr.as_ptr().add(slot).read() }
     }
 
     #[inline]
     pub fn set(&mut self, slot: usize, val: JsValue) {
-        assert!(slot < self.cap, "shadow stack slot out of bounds");
+        assert!(slot < self.cap as usize, "shadow stack slot out of bounds");
         // SAFETY: Bounds checked above.
         unsafe { self.ptr.as_ptr().add(slot).write(val) };
     }
@@ -799,7 +802,7 @@ impl ShadowStack {
     /// Visits every active rooted slot via raw reads (never forming a slice reference).
     #[inline]
     pub fn for_each_active(&self, mut f: impl FnMut(JsValue)) {
-        for i in 0..self.sp {
+        for i in 0..self.sp as usize {
             // SAFETY: `i < self.sp <= self.cap`.
             f(unsafe { self.ptr.as_ptr().add(i).read() });
         }
@@ -1196,6 +1199,8 @@ impl Heap {
                                     && pinned_collections.binary_search(&(idx as u32)).is_err() =>
                             {
                                 m.entries.retain(Option::is_some);
+                                m.buckets.clear();
+                                m.bucket_used = 0;
                             }
                             ObjectKind::Set(set)
                                 if set.iter_depth == 0
@@ -1203,6 +1208,8 @@ impl Heap {
                                     && pinned_collections.binary_search(&(idx as u32)).is_err() =>
                             {
                                 set.entries.retain(Option::is_some);
+                                set.buckets.clear();
+                                set.bucket_used = 0;
                             }
                             _ => {}
                         }

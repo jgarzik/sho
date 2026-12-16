@@ -425,6 +425,9 @@ pub struct Module {
     pub data_count: Option<u32>,
     pub codes: Vec<FuncBody>,
     pub data: Vec<DataSegment>,
+    /// Optional function names decoded from a `"name"` custom section
+    /// (subsection 1), sorted by function index when present.
+    pub func_names: Vec<(u32, String)>,
 }
 
 /// Catch clause inside a Core 3.0 `try_table` instruction.
@@ -2096,6 +2099,53 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, DecodeError> {
     decode_module_with_config(bytes, DecodeConfig::default())
 }
 
+/// Best-effort parser for the standard WebAssembly `"name"` custom section's
+/// function-name subsection (id = 1). Malformed subsections are ignored per
+/// spec so custom-section issues never reject a valid module.
+fn decode_name_section_funcs(
+    r: &mut Reader<'_>,
+    out: &mut Vec<(u32, String)>,
+    max_functions: usize,
+) {
+    while !r.is_empty() {
+        let Ok(sub_id) = r.read_u8() else {
+            return;
+        };
+        let Ok(sub_len) = r.read_u32() else {
+            return;
+        };
+        let Ok(sub_bytes) = r.read_bytes(sub_len as usize) else {
+            return;
+        };
+        if sub_id != 1 {
+            continue;
+        }
+        let mut sr = Reader::with_config(sub_bytes, r.config);
+        let Ok(count) = sr.read_u32() else {
+            return;
+        };
+        if (count as usize) > max_functions {
+            return;
+        }
+        let mut parsed = Vec::with_capacity((count as usize).min(1024));
+        for _ in 0..count {
+            let Ok(idx) = sr.read_u32() else {
+                return;
+            };
+            let Ok(name) = sr.read_name() else {
+                return;
+            };
+            parsed.push((idx, name));
+        }
+        if sr.pos() == sub_bytes.len() {
+            parsed.sort_unstable_by_key(|(idx, _)| *idx);
+            parsed.dedup_by_key(|(idx, _)| *idx);
+            *out = parsed;
+        }
+        return;
+    }
+}
+
 /// Decodes a complete WebAssembly binary module under explicit resource `config`.
 pub fn decode_module_with_config(
     bytes: &[u8],
@@ -2130,9 +2180,14 @@ pub fn decode_module_with_config(
         let payload = r.read_bytes(payload_len)?;
 
         if id == 0 {
-            // Custom section: validate its leading UTF-8 name, ignore payload.
+            // Custom section: validate its leading UTF-8 name; best-effort
+            // parse the standard `"name"` section's function-name map without
+            // ever failing module decode on malformed custom payloads.
             let mut sr = Reader::with_config(payload, config);
-            let _name = sr.read_name()?;
+            let name = sr.read_name()?;
+            if name == "name" && module.func_names.is_empty() {
+                decode_name_section_funcs(&mut sr, &mut module.func_names, config.max_vec_len);
+            }
             continue;
         }
 
@@ -2906,5 +2961,41 @@ mod tests {
             decode_module_with_config(three_tags, tight),
             Err(DecodeError::LimitExceeded("tags"))
         );
+    }
+
+    #[test]
+    fn decode_name_custom_section_and_ignore_malformed() {
+        // Minimal valid module with 1 function + standard `"name"` subsection 1.
+        let mut wasm = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0
+            0x03, 0x02, 0x01, 0x00, // func 0
+            0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // empty body
+        ];
+        // Custom section `"name"`: subsection 1 (func names), count=1, idx=0, "hot_loop"
+        let mut name_payload = vec![4, b'n', b'a', b'm', b'e'];
+        let mut sub1 = vec![1, 0, 8];
+        sub1.extend_from_slice(b"hot_loop");
+        name_payload.push(1); // subsection id = function names
+        name_payload.push(sub1.len() as u8);
+        name_payload.extend_from_slice(&sub1);
+        wasm.push(0); // custom section id
+        wasm.push(name_payload.len() as u8);
+        wasm.extend_from_slice(&name_payload);
+
+        let m = decode_module(&wasm).expect("valid module with name section");
+        assert_eq!(m.func_names, vec![(0, "hot_loop".to_owned())]);
+
+        // Malformed `"name"` subsection payload must be ignored without failing decode.
+        let mut bad = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x00, 0x09, 0x04, b'n', b'a', b'm', b'e', 0x01, 0x20, 0x01,
+            0x00, // truncated sub1
+        ];
+        let m_bad = decode_module(&bad).expect("malformed name section must not fail decode");
+        assert!(m_bad.func_names.is_empty());
+        // Valid non-UTF-8 custom section name still fails per spec.
+        bad[11] = 0xff;
+        assert!(decode_module(&bad).is_err());
     }
 }

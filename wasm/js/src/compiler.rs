@@ -24,11 +24,12 @@ use crate::ast::{
     ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase,
     UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
+use crate::gc::{PropertyAttrs, ShapeTable};
 use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
 use crate::parser::parse_program;
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime};
 use crate::value::{
-    JsResult, JsThrow, JsValue, TAG_EMPTY, TAG_INTERNAL_I32, TAG_UNDEFINED, V_BOOL_FALSE,
+    JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_UNDEFINED, V_BOOL_FALSE,
     V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE, V_UNDEFINED,
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
@@ -1367,7 +1368,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// Suspends the generator with `val_slot` and sets `resume_pc` for the next `.next()/.return()/.throw()`.
     fn emit_gen_suspend(&mut self, val_slot: u32, resume_pc: u32, raw_result: bool) {
         let f_yield = self.mc.import_fn("js_rt_gen_yield", 8, false);
-        let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
         self.body.local_get(P_RT);
         self.body.local_get(P_THIS);
         self.body.local_get(self.l_frame_base);
@@ -1377,9 +1377,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_cur_env);
         self.body.i32_const(i32::from(raw_result));
         self.body.call(f_yield);
+        // Inline shadow-stack frame exit: `rt.shadow.sp = l_frame_base`.
         self.body.local_get(P_RT);
         self.body.local_get(self.l_frame_base);
-        self.body.call(f_exit);
+        self.body.i32_store(2, 0);
         self.body.i32_const(0);
         self.body.return_op();
     }
@@ -1924,7 +1925,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         arrow_uses_this: bool,
     ) -> Result<(), String> {
         // Reserve the prologue placeholder by compiling the body into `self.body`
-        // and prepending the exact `js_rt_frame_enter(N)` prologue in `finish()`.
+        // and prepending the exact inline shadow-stack prologue in `finish()`.
         self.ret_tmp_slot = self.alloc_slot();
         if self.is_generator {
             self.gen_this_slot = self.alloc_slot();
@@ -2174,14 +2175,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             // Emit the generator exit block (`gen_exit_pc`).
             self.switch_gen_block(self.gen_exit_pc);
             let f_complete = self.mc.import_fn("js_rt_gen_complete", 3, false);
-            let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
             self.emit_slot_i32_get(self.gen_abrupt_slot);
             self.body.i32_const(ABRUPT_THROW);
             self.body.i32_eq();
             self.body.if_void();
             self.body.local_get(P_RT);
             self.body.local_get(self.l_frame_base);
-            self.body.call(f_exit);
+            self.body.i32_store(2, 0);
             self.body.i32_const(1);
             self.body.return_op();
             self.body.end();
@@ -2193,7 +2193,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.call(f_complete);
             self.body.local_get(P_RT);
             self.body.local_get(self.l_frame_base);
-            self.body.call(f_exit);
+            self.body.i32_store(2, 0);
             self.body.i32_const(0);
             self.body.return_op();
             return Ok(());
@@ -2214,11 +2214,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.end();
         }
 
-        // Epilogue: pop shadow frame and return `abrupt == ABRUPT_THROW ? 1 : 0`.
-        let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
+        // Inline epilogue: `rt.shadow.sp = l_frame_base`, return `abrupt == ABRUPT_THROW ? 1 : 0`.
         self.body.local_get(P_RT);
         self.body.local_get(self.l_frame_base);
-        self.body.call(f_exit);
+        self.body.i32_store(2, 0);
 
         self.body.local_get(self.l_abrupt);
         self.body.i32_const(ABRUPT_THROW);
@@ -2227,7 +2226,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    /// Prepends the exact shadow-stack frame prologue using `self.max_slots`.
+    /// Prepends the exact inline shadow-stack frame prologue using `self.max_slots`.
     fn finish(self) -> Result<FuncBody, String> {
         if self.is_generator {
             return self.finish_generator();
@@ -2239,8 +2238,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let l_faddr = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_cur_env = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_abrupt = full.add_local(JS_PARAM_COUNT, WasmType::I32);
-        let _l_tmp_i32_a = full.add_local(JS_PARAM_COUNT, WasmType::I32);
-        let _l_tmp_i32_b = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_tmp_i32_a = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_tmp_i32_b = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_tmp_i64_a = full.add_local(JS_PARAM_COUNT, WasmType::I64);
         let _l_tmp_i64_b = full.add_local(JS_PARAM_COUNT, WasmType::I64);
         let _l_tmp_f64_a = full.add_local(JS_PARAM_COUNT, WasmType::F64);
@@ -2249,33 +2248,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Any extra i32 locals added during body compilation:
         let body_encoded = self.body.encode();
 
-        let f_enter = self.mc.import_fn("js_rt_frame_enter", 2, true);
-        let f_sbase = self.mc.import_fn("js_rt_shadow_base", 1, true);
-
-        // Build prologue instructions:
-        // frame_base = js_rt_frame_enter(rt, max_slots)
-        // if (frame_base < 0) return 1 (RangeError already pending!)
-        // sbase = js_rt_shadow_base(rt)
-        // faddr = sbase + (frame_base << 3)
-        full.local_get(P_RT);
-        full.i32_const(self.max_slots.max(1) as i32);
-        full.call(f_enter);
-        full.local_tee(l_frame_base);
-        full.i32_const(-1);
-        full.i32_eq();
-        full.if_void();
-        full.i32_const(1);
-        full.return_op();
-        full.end();
-
-        full.local_get(P_RT);
-        full.call(f_sbase);
-        full.local_tee(l_sbase);
-        full.local_get(l_frame_base);
-        full.i32_const(3);
-        full.i32_shl();
-        full.i32_add();
-        full.local_set(l_faddr);
+        let f_overflow = self.mc.import_fn("js_rt_stack_overflow", 1, false);
+        let num_slots = self.max_slots.max(1);
+        emit_inline_frame_enter(
+            &mut full,
+            f_overflow,
+            num_slots,
+            l_frame_base,
+            l_sbase,
+            l_faddr,
+            l_tmp_i32_a,
+            l_tmp_i32_b,
+        );
 
         // Splice prologue before `self.body` preserving all extra locals from `self.body`.
         Ok(splice_prologue_and_body(full, body_encoded))
@@ -2291,35 +2275,25 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             return Err("SyntaxError: generator function too complex".to_owned());
         }
 
-        let f_frame_enter = self.mc.import_fn("js_rt_frame_enter", 2, true);
-        let f_sbase = self.mc.import_fn("js_rt_shadow_base", 1, true);
+        let f_overflow = self.mc.import_fn("js_rt_stack_overflow", 1, false);
         let f_gen_enter = self.mc.import_fn("js_rt_gen_enter", 4, true);
         let f_gen_env = self.mc.import_fn("js_rt_gen_saved_env", 2, true);
 
-        let num_slots = self.max_slots.max(1) as i32;
+        let num_slots = self.max_slots.max(1);
         // Assemble directly into `self.body` (which already carries all local declarations!).
-        self.body.i32_const(num_slots);
+        self.body.i32_const(num_slots as i32);
         self.body.local_set(self.l_gen_num_slots);
 
-        self.body.local_get(P_RT);
-        self.body.local_get(self.l_gen_num_slots);
-        self.body.call(f_frame_enter);
-        self.body.local_tee(self.l_frame_base);
-        self.body.i32_const(-1);
-        self.body.i32_eq();
-        self.body.if_void();
-        self.body.i32_const(1);
-        self.body.return_op();
-        self.body.end();
-
-        self.body.local_get(P_RT);
-        self.body.call(f_sbase);
-        self.body.local_tee(self.l_sbase);
-        self.body.local_get(self.l_frame_base);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_set(self.l_faddr);
+        emit_inline_frame_enter(
+            &mut self.body,
+            f_overflow,
+            num_slots,
+            self.l_frame_base,
+            self.l_sbase,
+            self.l_faddr,
+            self.l_tmp_i32_a,
+            self.l_tmp_i32_b,
+        );
 
         // pc = js_rt_gen_enter(rt, gen_slot, f_base, num_slots)
         self.body.local_get(P_RT);
@@ -4931,6 +4905,57 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Object(props) => {
+                // Fast path: when every property is a distinct static non-`__proto__`
+                // key, pre-compute the exact final `ShapeId` at compile time and
+                // allocate the object with pre-sized `slots` in one runtime call.
+                let mut static_keys: Option<Vec<&str>> = if props.is_empty() {
+                    None
+                } else {
+                    Some(Vec::with_capacity(props.len()))
+                };
+                if let Some(keys) = &mut static_keys {
+                    let mut seen: HashSet<&str> = HashSet::with_capacity(props.len());
+                    for p in props {
+                        match p {
+                            ObjProp::Prop(PropKey::Ident(k) | PropKey::Str(k), _)
+                                if k != "__proto__" && seen.insert(k.as_str()) =>
+                            {
+                                keys.push(k.as_str());
+                            }
+                            _ => {
+                                static_keys = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(keys) = static_keys {
+                    let mut shape_id = ShapeTable::EMPTY;
+                    for k in keys {
+                        let sym = self.mc.intern_sym(k);
+                        shape_id = self
+                            .mc
+                            .rt
+                            .shapes
+                            .transition_add(shape_id, SymId(sym), PropertyAttrs::DATA_DEFAULT)
+                            .0;
+                    }
+                    let vals_base = self.alloc_temp_block(props.len() as u32);
+                    for (idx, p) in props.iter().enumerate() {
+                        if let ObjProp::Prop(_, v) = p {
+                            self.compile_expr(v, vals_base + idx as u32)?;
+                        }
+                    }
+                    let f_new = self.mc.import_fn("js_rt_new_object_shape", 5, false);
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(shape_id.0 as i32);
+                    self.emit_abs_slot(vals_base);
+                    self.body.i32_const(props.len() as i32);
+                    self.emit_abs_slot(dst);
+                    self.body.call(f_new);
+                    return Ok(());
+                }
+
                 let f_new = self.mc.import_fn("js_rt_new_object", 2, false);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(dst);
@@ -4939,6 +4964,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let val_slot = self.alloc_slot();
                 for p in props {
                     match p {
+                        ObjProp::Prop(PropKey::Ident(k) | PropKey::Str(k), v)
+                            if k != "__proto__" =>
+                        {
+                            let sym = self.mc.intern_sym(k);
+                            self.compile_expr(v, val_slot)?;
+                            let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.body.i32_const(sym as i32);
+                            self.emit_abs_slot(val_slot);
+                            self.body.call(f);
+                        }
                         ObjProp::Prop(k, v) => {
                             self.compile_prop_key_to_slot(k, key_slot)?;
                             self.compile_expr(v, val_slot)?;
@@ -6689,6 +6726,85 @@ fn binop_code(op: BinOp) -> u32 {
 
 /// Splices the encoded prologue instructions before the encoded body instructions
 /// while keeping the full local declarations header from `body_encoded`.
+/// Emits an inline `ShadowStack` frame reservation directly off `P_RT`
+/// (`sp` at +0, `cap` at +4, `ptr` at +8), falling back to `js_rt_stack_overflow`
+/// only when `sp + num_slots > cap`.
+#[allow(clippy::too_many_arguments)]
+fn emit_inline_frame_enter(
+    body: &mut FuncBody,
+    f_overflow: u32,
+    num_slots: u32,
+    l_frame_base: u32,
+    l_sbase: u32,
+    l_faddr: u32,
+    l_tmp_a: u32,
+    l_tmp_b: u32,
+) {
+    body.local_get(P_RT);
+    body.i32_load(2, 0);
+    body.local_tee(l_frame_base);
+    body.i32_const(num_slots as i32);
+    body.i32_add();
+    body.local_set(l_tmp_a);
+    // Overflow if `rt.shadow.cap <u new_sp` OR `new_sp <u frame_base` (u32 wrap).
+    body.local_get(P_RT);
+    body.i32_load(2, 4);
+    body.local_get(l_tmp_a);
+    body.i32_lt_u();
+    body.local_get(l_tmp_a);
+    body.local_get(l_frame_base);
+    body.i32_lt_u();
+    body.i32_or();
+    body.if_void();
+    body.local_get(P_RT);
+    body.call(f_overflow);
+    body.i32_const(1);
+    body.return_op();
+    body.end();
+
+    // rt.shadow.sp = frame_base + num_slots
+    body.local_get(P_RT);
+    body.local_get(l_tmp_a);
+    body.i32_store(2, 0);
+
+    // sbase = rt.shadow.ptr; faddr = sbase + (frame_base << 3)
+    body.local_get(P_RT);
+    body.i32_load(2, 8);
+    body.local_tee(l_sbase);
+    body.local_get(l_frame_base);
+    body.i32_const(3);
+    body.i32_shl();
+    body.i32_add();
+    body.local_set(l_faddr);
+
+    // Initialize reserved slots to `V_UNDEFINED` before any GC safepoint.
+    if num_slots <= 12 {
+        for i in 0..num_slots {
+            body.local_get(l_faddr);
+            body.i64_const(V_UNDEFINED as i64);
+            body.i64_store(3, i * 8);
+        }
+    } else {
+        body.local_get(l_faddr);
+        body.local_tee(l_tmp_a);
+        body.i32_const((num_slots * 8) as i32);
+        body.i32_add();
+        body.local_set(l_tmp_b);
+        body.loop_void();
+        body.local_get(l_tmp_a);
+        body.i64_const(V_UNDEFINED as i64);
+        body.i64_store(3, 0);
+        body.local_get(l_tmp_a);
+        body.i32_const(8);
+        body.i32_add();
+        body.local_tee(l_tmp_a);
+        body.local_get(l_tmp_b);
+        body.i32_lt_u();
+        body.br_if(0);
+        body.end();
+    }
+}
+
 fn splice_prologue_and_body(prologue_fb: FuncBody, body_encoded: Vec<u8>) -> FuncBody {
     // Parse local declaration prefix length in both `prologue_encoded` and `body_encoded`.
     let pro_encoded = prologue_fb.encode();

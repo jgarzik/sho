@@ -2,13 +2,13 @@
 //! dynamically compiled JS-to-WASM modules, plus the `eval_ipc` guest entrypoint.
 
 use crate::compiler::eval_script_source;
-use crate::gc::{GenResumeKind, JsEnv, ObjectKind, PropertyAttrs};
+use crate::gc::{GenResumeKind, JsEnv, JsFunction, JsObject, ObjectKind, PropertyAttrs};
 use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
     SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
 };
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
-use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, ShapeId, SymId};
 
 /// Shared unary operator tags between `compiler.rs` and `abi.rs`.
 pub const UNOP_NEG: u32 = 0;
@@ -63,27 +63,13 @@ fn to_status(res: JsResult<()>) -> i32 {
 // Frame & Shadow Stack
 // ---------------------------------------------------------------------------
 
+/// Cold helper invoked by compiled JS prologues when the inline
+/// `ShadowStack` capacity check fails.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_frame_enter(rt_ptr: u32, count: u32) -> i32 {
-    with_rt(rt_ptr, |rt| match rt.shadow.push_frame(count as usize) {
-        Some(base) => base as i32,
-        None => {
-            rt.throw_range_error("Maximum call stack size exceeded");
-            -1
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_rt_frame_exit(rt_ptr: u32, frame_base: u32) {
+pub extern "C" fn js_rt_stack_overflow(rt_ptr: u32) {
     with_rt(rt_ptr, |rt| {
-        rt.shadow.pop_to(frame_base as usize);
+        rt.throw_range_error("Maximum call stack size exceeded");
     });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_rt_shadow_base(rt_ptr: u32) -> u32 {
-    with_rt(rt_ptr, |rt| rt.shadow.base_ptr_mut() as usize as u32)
 }
 
 // ---------------------------------------------------------------------------
@@ -454,6 +440,44 @@ pub extern "C" fn js_rt_new_object(rt_ptr: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let obj = rt.alloc_ordinary_object();
         rt.shadow.set(dst as usize, obj);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_new_object_shape(
+    rt_ptr: u32,
+    shape_id: u32,
+    vals_base: u32,
+    count: u32,
+    dst: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        rt.maybe_gc();
+        let n = count as usize;
+        let base = vals_base as usize;
+        let mut slots = Vec::with_capacity(n);
+        for i in 0..n {
+            slots.push(rt.shadow.get(base + i));
+        }
+        let r = rt.heap.alloc_object(JsObject {
+            shape: ShapeId(shape_id),
+            proto: Some(rt.intrinsics.object_proto),
+            slots,
+            extensible: true,
+            kind: ObjectKind::Ordinary,
+        });
+        rt.shadow.set(dst as usize, JsValue::from_object(r));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_define_prop_sym(rt_ptr: u32, obj_slot: u32, sym: u32, val_slot: u32) {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        if let Some(obj_ref) = obj.as_object_ref() {
+            rt.define_own_data_property(obj_ref, SymId(sym), val, PropertyAttrs::DATA_DEFAULT);
+        }
     });
 }
 
@@ -1234,11 +1258,35 @@ pub extern "C" fn js_rt_call(
     with_rt(rt_ptr, |rt| {
         let callee = rt.shadow.get(callee_slot as usize);
         let this_arg = rt.shadow.get(this_slot as usize);
-        let mut args = Vec::with_capacity(argc as usize);
-        for i in 0..argc {
-            args.push(rt.shadow.get((args_base + i) as usize));
+        if let Some(fn_ref) = callee.as_object_ref()
+            && let ObjectKind::Function(JsFunction::Compiled {
+                script_id,
+                table_slot,
+                env,
+                is_strict,
+                is_generator: false,
+                ..
+            }) = rt.heap.get_object(fn_ref).kind
+        {
+            return rt.call_compiled_from_shadow(
+                script_id, table_slot, env, is_strict, this_slot, this_arg, args_base, argc, dst,
+            );
         }
-        match rt.call_value(callee, this_arg, &args) {
+        let n = argc as usize;
+        let res = if n <= 8 {
+            let mut stack_args = [JsValue::UNDEFINED; 8];
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = rt.shadow.get(args_base as usize + i);
+            }
+            rt.call_value(callee, this_arg, &stack_args[..n])
+        } else {
+            let mut args = Vec::with_capacity(n);
+            for i in 0..n {
+                args.push(rt.shadow.get(args_base as usize + i));
+            }
+            rt.call_value(callee, this_arg, &args)
+        };
+        match res {
             Ok(v) => {
                 rt.shadow.set(dst as usize, v);
                 0
