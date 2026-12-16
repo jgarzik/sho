@@ -11,8 +11,8 @@ use crate::gc::{JsObject, NativeFn, ObjectKind, PropertyAttrs, RegExpData, RegEx
 use crate::intern::{
     SYM_CONSTRUCTOR, SYM_DOT_ALL, SYM_EXEC, SYM_FLAGS, SYM_GLOBAL, SYM_GROUPS, SYM_HAS_INDICES,
     SYM_IGNORE_CASE, SYM_INDEX, SYM_INDICES, SYM_INPUT, SYM_LAST_INDEX, SYM_LENGTH, SYM_MULTILINE,
-    SYM_SOURCE, SYM_STICKY, SYM_UNICODE, SYM_WK_MATCH, SYM_WK_MATCH_ALL, SYM_WK_REPLACE,
-    SYM_WK_SEARCH, SYM_WK_SPECIES, SYM_WK_SPLIT,
+    SYM_SOURCE, SYM_STICKY, SYM_UNICODE, SYM_UNICODE_SETS, SYM_WK_MATCH, SYM_WK_MATCH_ALL,
+    SYM_WK_REPLACE, SYM_WK_SEARCH, SYM_WK_SPECIES, SYM_WK_SPLIT,
 };
 use crate::js_string::JsString;
 use crate::regexp_bridge::{
@@ -69,6 +69,11 @@ pub fn install_regexp_builtins(rt: &mut Runtime) {
         ),
         (SYM_DOT_ALL, "get dotAll", NativeFn::RegExpProtoDotAll),
         (SYM_UNICODE, "get unicode", NativeFn::RegExpProtoUnicode),
+        (
+            SYM_UNICODE_SETS,
+            "get unicodeSets",
+            NativeFn::RegExpProtoUnicodeSets,
+        ),
         (SYM_STICKY, "get sticky", NativeFn::RegExpProtoSticky),
     ] {
         let g = rt.alloc_native_fn(getter_name, func, 0, false);
@@ -320,7 +325,7 @@ pub fn regexp_proto_flags(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsVal
         rt.throw_type_error("get RegExp.prototype.flags called on non-object");
         return Err(JsThrow);
     }
-    let mut out = String::with_capacity(7);
+    let mut out = String::with_capacity(8);
     for (sym, ch) in [
         (SYM_HAS_INDICES, 'd'),
         (SYM_GLOBAL, 'g'),
@@ -328,6 +333,7 @@ pub fn regexp_proto_flags(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsVal
         (SYM_MULTILINE, 'm'),
         (SYM_DOT_ALL, 's'),
         (SYM_UNICODE, 'u'),
+        (SYM_UNICODE_SETS, 'v'),
         (SYM_STICKY, 'y'),
     ] {
         let v = rt.get_property_sym(this_arg, sym)?;
@@ -681,7 +687,7 @@ pub fn regexp_proto_match_all(
             true,
         )?;
         let global = flags_str.contains('g');
-        let unicode = flags_str.contains('u');
+        let unicode = flags_str.contains('u') || flags_str.contains('v');
         let s_ref = s_val.as_string_ref().expect("string ref");
         let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.regexp_string_iterator_proto));
         obj.kind = ObjectKind::RegExpStringIterator(RegExpStringIterData {

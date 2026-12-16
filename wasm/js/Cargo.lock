@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "sho-regexp"
 version = "0.1.0"
+dependencies = [
+ "sho-unicode",
+]
+
+[[package]]
+name = "sho-unicode"
+version = "0.1.0"

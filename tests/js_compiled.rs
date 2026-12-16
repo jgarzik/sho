@@ -70,6 +70,38 @@ fn regexp_wasm_module() -> Arc<Module> {
     }))
 }
 
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/unicode");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("build wasm/unicode");
+        assert!(
+            output.status.success(),
+            "building wasm/unicode failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_unicode.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read sho_unicode.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile sho_unicode.wasm")
+    }))
+}
+
 fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let kernel = Kernel::new(1);
     let compiled = js_wasm_module();
@@ -82,8 +114,9 @@ fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec =
-        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
@@ -436,8 +469,9 @@ fn es_recursion_limit_and_default_deny_code_load() {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec =
-        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 
@@ -2724,4 +2758,53 @@ fn es_new_target_tagged_templates_and_direct_eval() {
         "#,
     );
     assert_eq!(out, "[true,true,true]");
+}
+
+#[test]
+fn es2024_unicode_property_escapes_and_v_flag() {
+    let out = eval_one(
+        r#"
+        // 1. \p{} and \P{} via linked sho_unicode.wasm -> sho_regexp.wasm -> sho_js.wasm
+        const pLetter = /^\p{Letter}+$/u;
+        const pGreek = /^\p{Script=Greek}+$/u;
+        const pScxHani = /^\p{scx=Hani}$/u;
+        const pNonAscii = /^\P{ASCII}+$/u;
+        const pClass = /^[\p{Lu}\p{Nd}]+$/u;
+        const propOk =
+            pLetter.test("HelloΩé") && !pLetter.test("Hello5") &&
+            pGreek.test("αβγΩ") && !pGreek.test("abc") &&
+            pScxHani.test("\u3001") &&
+            pNonAscii.test("éΩ") && !pNonAscii.test("a") &&
+            pClass.test("A7Z0") && !pClass.test("a7");
+
+        // 2. ES2024 `v` flag: unicodeSets getter, flags canonical order, set ops, \q{}, string properties
+        const reSub = /^[[a-z]--[aeiou]]+$/v;
+        const reInt = /^[\p{ASCII}&&\p{Decimal_Number}]+$/v;
+        const reQ = /[\q{a|ab|abc}]/v;
+        const reFlag = /^\p{RGI_Emoji_Flag_Sequence}$/v;
+        const reVFlags = /abc/gvyi;
+        const reNegCi = /^[^\p{Lowercase}]$/iv;
+        const reNegPCiU = /^\P{Lowercase}$/iu;
+        const reNegPCiV = /^\P{Lowercase}$/iv;
+        let uvErr = false, negStrErr = false, badDoubleErr = false;
+        try { new RegExp("a", "uv"); } catch (e) { uvErr = e instanceof SyntaxError; }
+        try { new RegExp("[^\\q{ab}]", "v"); } catch (e) { negStrErr = e instanceof SyntaxError; }
+        try { new RegExp("[a&&b&&]", "v"); } catch (e) { badDoubleErr = e instanceof SyntaxError; }
+
+        const vOk =
+            reSub.unicodeSets === true && reSub.unicode === false &&
+            reVFlags.flags === "givy" &&
+            reSub.test("bcdfg") && !reSub.test("abe") &&
+            reInt.test("0123456789") && !reInt.test("a") &&
+            reQ.exec("abc")[0] === "abc" &&
+            reFlag.test("\u{1F1FA}\u{1F1F8}") && !reFlag.test("US") &&
+            !reNegCi.test("A") && !reNegCi.test("a") && reNegCi.test("1") &&
+            reNegPCiU.test("a") === true &&
+            reNegPCiV.test("a") === false &&
+            uvErr && negStrErr && badDoubleErr;
+
+        JSON.stringify([propOk, vOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true]");
 }

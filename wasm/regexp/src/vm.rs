@@ -208,7 +208,7 @@ impl Compiler {
             }
             Node::Char(ch) => {
                 if self.flags.ignore_case() {
-                    let canon = canonicalize(*ch, self.flags.unicode());
+                    let canon = canonicalize(*ch, self.flags.unicode_aware());
                     self.emit(Inst::CharCI { canon, backward });
                 } else {
                     self.emit(Inst::Char { ch: *ch, backward });
@@ -223,7 +223,7 @@ impl Compiler {
             Node::Class { set, negated } => {
                 let ignore_case = self.flags.ignore_case();
                 let compiled_set = if ignore_case {
-                    set.canonicalize_set(self.flags.unicode())
+                    set.canonicalize_set(self.flags.unicode_aware())
                 } else {
                     set.clone()
                 };
@@ -232,6 +232,15 @@ impl Compiler {
                     set: compiled_set,
                     negated: *negated,
                     ignore_case,
+                });
+                self.emit(Inst::Class { idx, backward });
+            }
+            Node::CanonicalClass(set) => {
+                let idx = self.classes.len() as u32;
+                self.classes.push(CompiledClass {
+                    set: set.clone(),
+                    negated: false,
+                    ignore_case: true,
                 });
                 self.emit(Inst::Class { idx, backward });
             }
@@ -409,7 +418,7 @@ impl CompiledRegExp {
             return None;
         }
         let sticky = sticky_override || self.flags.sticky();
-        let unicode = self.flags.unicode();
+        let unicode = self.flags.unicode_aware();
         let num_groups = usize::from(self.capture_count) + 1;
 
         let mut cap_start = vec![-1i32; num_groups];
@@ -480,7 +489,7 @@ impl CompiledRegExp {
         bt_stack.clear();
         look_stack.clear();
 
-        let unicode = self.flags.unicode();
+        let unicode = self.flags.unicode_aware();
         let ignore_case = self.flags.ignore_case();
         let mut pc: u32 = 0;
         let mut pos: usize = start_pos;

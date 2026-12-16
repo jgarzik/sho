@@ -275,6 +275,38 @@ fn regexp_wasm_module() -> Arc<Module> {
     }))
 }
 
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/unicode");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("build wasm/unicode");
+        assert!(
+            output.status.success(),
+            "building wasm/unicode failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_unicode.wasm");
+        let bytes = fs::read(&wasm_path).expect("read sho_unicode.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile sho_unicode.wasm")
+    }))
+}
+
 fn ensure_test262_dir() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script = root.join("tests/test262/fetch.py");
@@ -430,6 +462,7 @@ fn run_single_test(
     let h_out = caps.insert(out_tx).unwrap();
 
     let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
         .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];

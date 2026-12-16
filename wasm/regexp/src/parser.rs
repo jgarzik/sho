@@ -1,12 +1,14 @@
 //! ECMAScript ES2022 + Annex B (non-`u`) regular expression pattern parser
 //! operating directly over UTF-16 code units (`&[u16]`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::unicode::{
-    CharSet, MAX_CODE_POINT, MAX_CODE_UNIT, charset_digit, charset_space, charset_word,
-    combine_surrogates, is_id_continue, is_id_start, is_lead_surrogate, is_trail_surrogate,
+    CharSet, MAX_CODE_POINT, MAX_CODE_UNIT, canonicalize, charset_digit, charset_space,
+    charset_word, combine_surrogates, is_id_continue, is_id_start, is_lead_surrogate,
+    is_trail_surrogate,
 };
+use crate::unicode_bridge::{UnicodeProp, lookup_unicode_property};
 
 /// Maximum parenthesis nesting depth before failing cleanly.
 const MAX_NESTING: usize = 512;
@@ -26,6 +28,7 @@ impl Flags {
     pub const DOT_ALL: u8 = 1 << 4; // s
     pub const UNICODE: u8 = 1 << 5; // u
     pub const STICKY: u8 = 1 << 6; // y
+    pub const UNICODE_SETS: u8 = 1 << 7; // v
 
     #[inline]
     pub fn has_indices(self) -> bool {
@@ -52,28 +55,31 @@ impl Flags {
         (self.0 & Self::UNICODE) != 0
     }
     #[inline]
+    pub fn unicode_sets(self) -> bool {
+        (self.0 & Self::UNICODE_SETS) != 0
+    }
+    #[inline]
+    pub fn unicode_aware(self) -> bool {
+        self.unicode() || self.unicode_sets()
+    }
+    #[inline]
     pub fn sticky(self) -> bool {
         (self.0 & Self::STICKY) != 0
     }
 
-    /// Parses and validates an ES2022 flags string (UTF-16 code units).
+    /// Parses and validates an ES2024 flags string (UTF-16 code units).
     pub fn parse(units: &[u16]) -> Result<Self, String> {
         let mut bits: u8 = 0;
         for &u in units {
             let bit = match u {
-                0x64 => Self::HAS_INDICES, // 'd'
-                0x67 => Self::GLOBAL,      // 'g'
-                0x69 => Self::IGNORE_CASE, // 'i'
-                0x6D => Self::MULTILINE,   // 'm'
-                0x73 => Self::DOT_ALL,     // 's'
-                0x75 => Self::UNICODE,     // 'u'
-                0x79 => Self::STICKY,      // 'y'
-                0x76 => {
-                    return Err(
-                        "Invalid regular expression flags: 'v' flag is not supported yet"
-                            .to_owned(),
-                    );
-                }
+                0x64 => Self::HAS_INDICES,  // 'd'
+                0x67 => Self::GLOBAL,       // 'g'
+                0x69 => Self::IGNORE_CASE,  // 'i'
+                0x6D => Self::MULTILINE,    // 'm'
+                0x73 => Self::DOT_ALL,      // 's'
+                0x75 => Self::UNICODE,      // 'u'
+                0x76 => Self::UNICODE_SETS, // 'v'
+                0x79 => Self::STICKY,       // 'y'
                 _ => {
                     return Err(format!(
                         "Invalid regular expression flags: unknown flag U+{u:04X}"
@@ -85,12 +91,17 @@ impl Flags {
             }
             bits |= bit;
         }
+        if (bits & Self::UNICODE) != 0 && (bits & Self::UNICODE_SETS) != 0 {
+            return Err(
+                "Invalid regular expression flags: 'u' and 'v' cannot both be set".to_owned(),
+            );
+        }
         Ok(Self(bits))
     }
 
-    /// Returns canonical alphabetical flags string (`dgimsuy`).
+    /// Returns canonical alphabetical flags string (`dgimsuvy`).
     pub fn to_canonical_string(self) -> String {
-        let mut s = String::with_capacity(7);
+        let mut s = String::with_capacity(8);
         if self.has_indices() {
             s.push('d');
         }
@@ -108,6 +119,9 @@ impl Flags {
         }
         if self.unicode() {
             s.push('u');
+        }
+        if self.unicode_sets() {
+            s.push('v');
         }
         if self.sticky() {
             s.push('y');
@@ -139,6 +153,9 @@ pub enum Node {
         set: CharSet,
         negated: bool,
     },
+    /// Already-canonicalized character class used in ES2024 `v` + `i` mode so
+    /// complements and set operations preserve canonical equivalence classes.
+    CanonicalClass(CharSet),
     AssertStart,
     AssertEnd,
     AssertWordBoundary {
@@ -289,7 +306,12 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     #[inline]
     fn unicode(&self) -> bool {
-        self.flags.unicode()
+        self.flags.unicode_aware()
+    }
+
+    #[inline]
+    fn unicode_sets(&self) -> bool {
+        self.flags.unicode_sets()
     }
 
     #[inline]
@@ -855,13 +877,51 @@ impl<'a> Parser<'a> {
                 }
             }
             x if x == b'p' as u16 || x == b'P' as u16 => {
-                if self.unicode() {
-                    return Err(
-                        "RegExp Unicode property escapes (\\p{}) are not supported yet".to_owned(),
-                    );
-                }
+                let negated = x == b'P' as u16;
                 self.pos += 1;
-                Ok((Node::Char(u32::from(x)), true))
+                if self.unicode() {
+                    let prop = self.parse_unicode_property_escape()?;
+                    match prop {
+                        UnicodeProp::CodePoints(set) => {
+                            if negated {
+                                if self.unicode_sets() {
+                                    Ok((Node::Class { set, negated: true }, true))
+                                } else {
+                                    Ok((
+                                        Node::Class {
+                                            set: set.complement(MAX_CODE_POINT),
+                                            negated: false,
+                                        },
+                                        true,
+                                    ))
+                                }
+                            } else {
+                                Ok((
+                                    Node::Class {
+                                        set,
+                                        negated: false,
+                                    },
+                                    true,
+                                ))
+                            }
+                        }
+                        UnicodeProp::Strings { chars, strings } => {
+                            if negated {
+                                return Err(
+                                    "Negated \\P{} cannot be used with a property of strings"
+                                        .to_owned(),
+                                );
+                            }
+                            let mut cs = ClassSet::from_prop(chars, strings);
+                            if self.flags.ignore_case() {
+                                cs = cs.case_fold_unicode();
+                            }
+                            Ok((cs.into_node(self.flags.ignore_case()), true))
+                        }
+                    }
+                } else {
+                    Ok((Node::Char(u32::from(x)), true))
+                }
             }
             x if x == b'c' as u16 => {
                 self.pos += 1;
@@ -920,6 +980,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_char_class(&mut self) -> Result<Node, String> {
+        if self.unicode_sets() {
+            return self.parse_v_char_class();
+        }
         self.pos += 1; // consume '['
         let negated = if self.peek() == Some(b'^' as u16) {
             self.pos += 1;
@@ -1109,13 +1172,26 @@ impl<'a> Parser<'a> {
                 }
             }
             x if x == b'p' as u16 || x == b'P' as u16 => {
-                if self.unicode() {
-                    return Err(
-                        "RegExp Unicode property escapes (\\p{}) are not supported yet".to_owned(),
-                    );
-                }
+                let negated = x == b'P' as u16;
                 self.pos += 1;
-                Ok(ClassAtom::Single(u32::from(x)))
+                if self.unicode() {
+                    let prop = self.parse_unicode_property_escape()?;
+                    match prop {
+                        UnicodeProp::CodePoints(set) => {
+                            if negated {
+                                Ok(ClassAtom::Set(set.complement(MAX_CODE_POINT)))
+                            } else {
+                                Ok(ClassAtom::Set(set))
+                            }
+                        }
+                        UnicodeProp::Strings { .. } => Err(
+                            "Property of strings is only valid in Unicode sets ('v') mode"
+                                .to_owned(),
+                        ),
+                    }
+                } else {
+                    Ok(ClassAtom::Single(u32::from(x)))
+                }
             }
             _ => {
                 if self.unicode() {
@@ -1213,6 +1289,437 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses `{PropertyExpression}` immediately following `\p` or `\P`.
+    fn parse_unicode_property_escape(&mut self) -> Result<UnicodeProp, String> {
+        if self.peek() != Some(b'{' as u16) {
+            return Err("Invalid Unicode property escape: expected '{'".to_owned());
+        }
+        self.pos += 1;
+        let mut expr = String::new();
+        loop {
+            let Some(u) = self.peek() else {
+                return Err("Unterminated Unicode property escape '\\p{'".to_owned());
+            };
+            self.pos += 1;
+            if u == b'}' as u16 {
+                break;
+            }
+            if u > 0x7F {
+                return Err("Invalid non-ASCII character in Unicode property escape".to_owned());
+            }
+            expr.push(u as u8 as char);
+        }
+        lookup_unicode_property(&expr, self.unicode_sets())
+            .ok_or_else(|| format!("Invalid Unicode property name or value '{expr}'"))
+    }
+
+    /// Parses an ES2024 `v`-mode (`unicodeSets`) character class `[...]` with nested
+    /// classes, set intersection (`&&`), set subtraction (`--`), and `\q{...|...}`.
+    fn parse_v_char_class(&mut self) -> Result<Node, String> {
+        let cs = self.parse_v_class_nested()?;
+        Ok(cs.into_node(self.flags.ignore_case()))
+    }
+
+    fn parse_v_class_nested(&mut self) -> Result<ClassSet, String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err("Regular expression class nesting too deep".to_owned());
+        }
+        let res = (|| {
+            self.pos += 1; // consume '['
+            let negated = if self.peek() == Some(b'^' as u16) {
+                self.pos += 1;
+                true
+            } else {
+                false
+            };
+
+            if self.peek() == Some(b']' as u16) {
+                self.pos += 1;
+                let mut empty = ClassSet::empty();
+                if negated {
+                    empty.chars = CharSet::from_ranges(vec![(0, MAX_CODE_POINT)]);
+                }
+                return Ok(empty);
+            }
+
+            let first = self.parse_v_union_or_operand()?;
+            let mut acc = if let VOperand::SingleChar(c) = &first
+                && self.peek() == Some(b'-' as u16)
+                && self.peek_at(1) != Some(b'-' as u16)
+            {
+                // Range `a-b` forces ClassUnion mode!
+                let start_cp = *c;
+                self.pos += 1; // consume '-'
+                let end_cp = self.parse_v_range_end()?;
+                if start_cp > end_cp {
+                    return Err("Range out of order in character class".to_owned());
+                }
+                let mut set = CharSet::new();
+                set.push_range(start_cp, end_cp);
+                set.normalize();
+                let cs = self.v_maybe_fold(ClassSet::from_chars(set));
+                self.parse_v_union_tail(cs)?
+            } else if self.peek() == Some(b'-' as u16) && self.peek_at(1) == Some(b'-' as u16) {
+                let mut cur = self.v_operand_to_set(first);
+                while self.peek() == Some(b'-' as u16) && self.peek_at(1) == Some(b'-' as u16) {
+                    self.pos += 2; // consume '--'
+                    let rhs_op = self.parse_v_union_or_operand()?;
+                    let rhs = self.v_operand_to_set(rhs_op);
+                    cur = cur.subtract(&rhs);
+                }
+                if self.peek() != Some(b']' as u16) {
+                    return Err(
+                        "Invalid set operation in character class: expected ']' after '--'"
+                            .to_owned(),
+                    );
+                }
+                self.pos += 1; // consume ']'
+                cur
+            } else if self.peek() == Some(b'&' as u16) && self.peek_at(1) == Some(b'&' as u16) {
+                let mut cur = self.v_operand_to_set(first);
+                while self.peek() == Some(b'&' as u16) && self.peek_at(1) == Some(b'&' as u16) {
+                    self.pos += 2; // consume '&&'
+                    let rhs_op = self.parse_v_union_or_operand()?;
+                    let rhs = self.v_operand_to_set(rhs_op);
+                    cur = cur.intersect(&rhs);
+                }
+                if self.peek() != Some(b']' as u16) {
+                    return Err(
+                        "Invalid set operation in character class: expected ']' after '&&'"
+                            .to_owned(),
+                    );
+                }
+                self.pos += 1; // consume ']'
+                cur
+            } else {
+                let init = self.v_operand_to_set(first);
+                self.parse_v_union_tail(init)?
+            };
+
+            if negated {
+                if !acc.strings.is_empty() {
+                    return Err(
+                        "Negated character class cannot contain strings in Unicode sets mode"
+                            .to_owned(),
+                    );
+                }
+                acc.chars = acc.chars.complement(MAX_CODE_POINT);
+            }
+            Ok(acc)
+        })();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_v_union_tail(&mut self, mut acc: ClassSet) -> Result<ClassSet, String> {
+        loop {
+            let Some(u) = self.peek() else {
+                return Err("Unterminated character class '[' in regular expression".to_owned());
+            };
+            if u == b']' as u16 {
+                self.pos += 1;
+                return Ok(acc);
+            }
+            if (u == b'-' as u16 && self.peek_at(1) == Some(b'-' as u16))
+                || (u == b'&' as u16 && self.peek_at(1) == Some(b'&' as u16))
+            {
+                return Err(
+                    "Invalid set operation in character class: cannot mix union with '--' or '&&'"
+                        .to_owned(),
+                );
+            }
+            let op = self.parse_v_union_or_operand()?;
+            if let VOperand::SingleChar(start_cp) = op {
+                if self.peek() == Some(b'-' as u16) && self.peek_at(1) != Some(b'-' as u16) {
+                    self.pos += 1; // consume '-'
+                    let end_cp = self.parse_v_range_end()?;
+                    if start_cp > end_cp {
+                        return Err("Range out of order in character class".to_owned());
+                    }
+                    let mut set = CharSet::new();
+                    set.push_range(start_cp, end_cp);
+                    set.normalize();
+                    acc = acc.union(&self.v_maybe_fold(ClassSet::from_chars(set)));
+                } else {
+                    acc = acc.union(&self.v_operand_to_set(VOperand::SingleChar(start_cp)));
+                }
+            } else {
+                if self.peek() == Some(b'-' as u16) && self.peek_at(1) != Some(b'-' as u16) {
+                    return Err(
+                        "Invalid character class range with non-character operand in 'v' mode"
+                            .to_owned(),
+                    );
+                }
+                acc = acc.union(&self.v_operand_to_set(op));
+            }
+        }
+    }
+
+    fn parse_v_range_end(&mut self) -> Result<u32, String> {
+        match self.parse_v_union_or_operand()? {
+            VOperand::SingleChar(c) => Ok(c),
+            VOperand::Set(_) => {
+                Err("Invalid character class range end in Unicode sets mode".to_owned())
+            }
+        }
+    }
+
+    fn v_maybe_fold(&self, cs: ClassSet) -> ClassSet {
+        if self.flags.ignore_case() {
+            cs.case_fold_unicode()
+        } else {
+            cs
+        }
+    }
+
+    fn v_operand_to_set(&self, op: VOperand) -> ClassSet {
+        match op {
+            VOperand::SingleChar(c) => {
+                let mut set = CharSet::new();
+                set.push_char(c);
+                self.v_maybe_fold(ClassSet::from_chars(set))
+            }
+            VOperand::Set(cs) => cs,
+        }
+    }
+
+    fn parse_v_union_or_operand(&mut self) -> Result<VOperand, String> {
+        let Some(u) = self.peek() else {
+            return Err("Unterminated character class '[' in regular expression".to_owned());
+        };
+        if u == b'[' as u16 {
+            return Ok(VOperand::Set(self.parse_v_class_nested()?));
+        }
+        if u == b'\\' as u16 {
+            return self.parse_v_escape();
+        }
+        if is_v_class_syntax_char(u) {
+            return Err(format!(
+                "Invalid unescaped character U+{u:04X} in Unicode sets character class"
+            ));
+        }
+        if is_v_double_punctuator_char(u) && self.peek_at(1) == Some(u) {
+            return Err(format!(
+                "Invalid reserved double punctuator in Unicode sets character class (U+{u:04X})"
+            ));
+        }
+        let cp = self.next_code_point().unwrap();
+        Ok(VOperand::SingleChar(cp))
+    }
+
+    fn parse_v_escape(&mut self) -> Result<VOperand, String> {
+        self.pos += 1; // consume '\'
+        let Some(esc) = self.peek() else {
+            return Err("Unterminated escape in Unicode sets character class".to_owned());
+        };
+        match esc {
+            x if x == b'd' as u16 => {
+                self.pos += 1;
+                Ok(VOperand::Set(
+                    self.v_maybe_fold(ClassSet::from_chars(charset_digit())),
+                ))
+            }
+            x if x == b'D' as u16 => {
+                self.pos += 1;
+                let base = self.v_maybe_fold(ClassSet::from_chars(charset_digit()));
+                Ok(VOperand::Set(ClassSet::from_chars(
+                    base.chars.complement(MAX_CODE_POINT),
+                )))
+            }
+            x if x == b'w' as u16 => {
+                self.pos += 1;
+                Ok(VOperand::Set(self.v_maybe_fold(ClassSet::from_chars(
+                    charset_word(self.flags.ignore_case(), true),
+                ))))
+            }
+            x if x == b'W' as u16 => {
+                self.pos += 1;
+                let base = self.v_maybe_fold(ClassSet::from_chars(charset_word(
+                    self.flags.ignore_case(),
+                    true,
+                )));
+                Ok(VOperand::Set(ClassSet::from_chars(
+                    base.chars.complement(MAX_CODE_POINT),
+                )))
+            }
+            x if x == b's' as u16 => {
+                self.pos += 1;
+                Ok(VOperand::Set(
+                    self.v_maybe_fold(ClassSet::from_chars(charset_space())),
+                ))
+            }
+            x if x == b'S' as u16 => {
+                self.pos += 1;
+                let base = self.v_maybe_fold(ClassSet::from_chars(charset_space()));
+                Ok(VOperand::Set(ClassSet::from_chars(
+                    base.chars.complement(MAX_CODE_POINT),
+                )))
+            }
+            x if x == b'p' as u16 || x == b'P' as u16 => {
+                let negated = x == b'P' as u16;
+                self.pos += 1;
+                let prop = self.parse_unicode_property_escape()?;
+                match prop {
+                    UnicodeProp::CodePoints(set) => {
+                        let base = self.v_maybe_fold(ClassSet::from_chars(set));
+                        if negated {
+                            Ok(VOperand::Set(ClassSet::from_chars(
+                                base.chars.complement(MAX_CODE_POINT),
+                            )))
+                        } else {
+                            Ok(VOperand::Set(base))
+                        }
+                    }
+                    UnicodeProp::Strings { chars, strings } => {
+                        if negated {
+                            return Err("Negated \\P{} cannot be used with a property of strings"
+                                .to_owned());
+                        }
+                        Ok(VOperand::Set(
+                            self.v_maybe_fold(ClassSet::from_prop(chars, strings)),
+                        ))
+                    }
+                }
+            }
+            x if x == b'q' as u16 => {
+                self.pos += 1;
+                let cs = self.parse_v_string_disjunction()?;
+                Ok(VOperand::Set(self.v_maybe_fold(cs)))
+            }
+            _ => {
+                let cp = self.parse_v_single_escape_after_backslash(esc)?;
+                Ok(VOperand::SingleChar(cp))
+            }
+        }
+    }
+
+    fn parse_v_single_escape_after_backslash(&mut self, esc: u16) -> Result<u32, String> {
+        match esc {
+            x if x == b'b' as u16 => {
+                self.pos += 1;
+                Ok(0x0008)
+            }
+            x if x == b'f' as u16 => {
+                self.pos += 1;
+                Ok(0x000C)
+            }
+            x if x == b'n' as u16 => {
+                self.pos += 1;
+                Ok(0x000A)
+            }
+            x if x == b'r' as u16 => {
+                self.pos += 1;
+                Ok(0x000D)
+            }
+            x if x == b't' as u16 => {
+                self.pos += 1;
+                Ok(0x0009)
+            }
+            x if x == b'v' as u16 => {
+                self.pos += 1;
+                Ok(0x000B)
+            }
+            x if x == b'0' as u16 => {
+                self.pos += 1;
+                if let Some(next) = self.peek()
+                    && (b'0' as u16..=b'9' as u16).contains(&next)
+                {
+                    return Err("Invalid decimal escape in Unicode sets character class".to_owned());
+                }
+                Ok(0)
+            }
+            x if x == b'c' as u16 => {
+                self.pos += 1;
+                if let Some(next) = self.peek()
+                    && is_ascii_letter(next)
+                {
+                    self.pos += 1;
+                    Ok(u32::from(next % 32))
+                } else {
+                    Err("Invalid control escape \\c in Unicode sets character class".to_owned())
+                }
+            }
+            x if x == b'x' as u16 => {
+                self.pos += 1;
+                self.parse_hex2().ok_or_else(|| {
+                    "Invalid hex escape \\x in Unicode sets character class".to_owned()
+                })
+            }
+            x if x == b'u' as u16 => {
+                self.pos += 1;
+                self.parse_unicode_escape_strict()
+            }
+            _ => {
+                if is_syntax_char_or_slash(esc) || is_v_reserved_punctuator(esc) {
+                    self.pos += 1;
+                    Ok(u32::from(esc))
+                } else {
+                    Err(format!(
+                        "Invalid identity escape \\U+{esc:04X} in Unicode sets character class"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Parses `{alt1|alt2|...}` immediately following `\q` inside a `v`-mode class.
+    fn parse_v_string_disjunction(&mut self) -> Result<ClassSet, String> {
+        if self.peek() != Some(b'{' as u16) {
+            return Err("Invalid \\q escape: expected '{'".to_owned());
+        }
+        self.pos += 1;
+        let mut chars = CharSet::new();
+        let mut strings: BTreeSet<Vec<u32>> = BTreeSet::new();
+        let mut cur: Vec<u32> = Vec::new();
+        loop {
+            let Some(u) = self.peek() else {
+                return Err("Unterminated \\q{ string disjunction in regular expression".to_owned());
+            };
+            if u == b'}' as u16 {
+                self.pos += 1;
+                if cur.len() == 1 {
+                    chars.push_char(cur[0]);
+                } else {
+                    strings.insert(cur);
+                }
+                break;
+            }
+            if u == b'|' as u16 {
+                self.pos += 1;
+                if cur.len() == 1 {
+                    chars.push_char(cur[0]);
+                } else {
+                    strings.insert(std::mem::take(&mut cur));
+                }
+                cur.clear();
+                continue;
+            }
+            if u == b'\\' as u16 {
+                self.pos += 1;
+                let Some(esc) = self.peek() else {
+                    return Err("Unterminated escape inside \\q{...}".to_owned());
+                };
+                let cp = self.parse_v_single_escape_after_backslash(esc)?;
+                cur.push(cp);
+                continue;
+            }
+            if is_v_class_syntax_char(u) {
+                return Err(format!(
+                    "Invalid unescaped character U+{u:04X} inside \\q{{...}}"
+                ));
+            }
+            if is_v_double_punctuator_char(u) && self.peek_at(1) == Some(u) {
+                return Err(format!(
+                    "Invalid reserved double punctuator inside \\q{{...}} (U+{u:04X})"
+                ));
+            }
+            cur.push(self.next_code_point().unwrap());
+        }
+        chars.normalize();
+        Ok(ClassSet { chars, strings })
+    }
+
     fn parse_decimal_u32(&mut self) -> u32 {
         let mut val: u32 = 0;
         while let Some(u) = self.peek() {
@@ -1307,4 +1814,173 @@ fn is_syntax_char_or_slash(u: u16) -> bool {
         | 0x7C // '|'
         | 0x7D // '}'
     )
+}
+
+/// ES2024 `ClassSetSyntaxCharacter`: `(` `)` `[` `]` `{` `}` `/` `-` `\` `|`
+#[inline]
+fn is_v_class_syntax_char(u: u16) -> bool {
+    matches!(
+        u,
+        0x28 | 0x29 | 0x2D | 0x2F | 0x5B | 0x5C | 0x5D | 0x7B | 0x7C | 0x7D
+    )
+}
+
+/// ES2024 `ClassSetReservedDoublePunctuator` characters (`&&`, `!!`, ..., `~~`).
+#[inline]
+fn is_v_double_punctuator_char(u: u16) -> bool {
+    matches!(
+        u,
+        0x21 | 0x23
+            | 0x24
+            | 0x25
+            | 0x26
+            | 0x2A
+            | 0x2B
+            | 0x2C
+            | 0x2E
+            | 0x3A
+            | 0x3B
+            | 0x3C
+            | 0x3D
+            | 0x3E
+            | 0x3F
+            | 0x40
+            | 0x5E
+            | 0x60
+            | 0x7E
+    )
+}
+
+/// ES2024 `ClassSetReservedPunctuator` valid after `\` in `v`-mode classes.
+#[inline]
+fn is_v_reserved_punctuator(u: u16) -> bool {
+    matches!(
+        u,
+        0x21 | 0x23
+            | 0x25
+            | 0x26
+            | 0x2C
+            | 0x2D
+            | 0x3A
+            | 0x3B
+            | 0x3C
+            | 0x3D
+            | 0x3E
+            | 0x40
+            | 0x60
+            | 0x7E
+    )
+}
+
+enum VOperand {
+    SingleChar(u32),
+    Set(ClassSet),
+}
+
+/// ES2024 `v`-mode character-and-string set: single code points live in `chars`
+/// and empty / multi-code-point strings (`len != 1`) live in `strings`.
+#[derive(Clone, Debug)]
+struct ClassSet {
+    chars: CharSet,
+    strings: BTreeSet<Vec<u32>>,
+}
+
+impl ClassSet {
+    fn empty() -> Self {
+        Self {
+            chars: CharSet::new(),
+            strings: BTreeSet::new(),
+        }
+    }
+
+    fn from_chars(chars: CharSet) -> Self {
+        Self {
+            chars,
+            strings: BTreeSet::new(),
+        }
+    }
+
+    fn from_prop(chars: CharSet, seqs: Vec<Vec<u32>>) -> Self {
+        let mut strings = BTreeSet::new();
+        for s in seqs {
+            if s.len() != 1 {
+                strings.insert(s);
+            }
+        }
+        Self { chars, strings }
+    }
+
+    fn case_fold_unicode(&self) -> Self {
+        let chars = self.chars.canonicalize_set(true);
+        let mut strings = BTreeSet::new();
+        for s in &self.strings {
+            strings.insert(s.iter().map(|&cp| canonicalize(cp, true)).collect());
+        }
+        Self { chars, strings }
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        let chars = self.chars.union(&other.chars);
+        let mut strings = self.strings.clone();
+        strings.extend(other.strings.iter().cloned());
+        Self { chars, strings }
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        let chars = self.chars.intersect(&other.chars);
+        let strings: BTreeSet<Vec<u32>> =
+            self.strings.intersection(&other.strings).cloned().collect();
+        Self { chars, strings }
+    }
+
+    fn subtract(&self, other: &Self) -> Self {
+        let chars = self.chars.subtract(&other.chars);
+        let strings: BTreeSet<Vec<u32>> =
+            self.strings.difference(&other.strings).cloned().collect();
+        Self { chars, strings }
+    }
+
+    fn into_node(self, pre_canonicalized: bool) -> Node {
+        let make_class = |set: CharSet| {
+            if pre_canonicalized {
+                Node::CanonicalClass(set)
+            } else {
+                Node::Class {
+                    set,
+                    negated: false,
+                }
+            }
+        };
+        if self.strings.is_empty() {
+            return make_class(self.chars);
+        }
+        // ECMA-262 22.2.2.8.1: try longest strings first, then single code points,
+        // then empty string last.
+        let mut has_empty = false;
+        let mut multi: Vec<Vec<u32>> = Vec::new();
+        for s in self.strings {
+            if s.is_empty() {
+                has_empty = true;
+            } else {
+                multi.push(s);
+            }
+        }
+        multi.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let mut alts: Vec<Node> = Vec::with_capacity(multi.len() + 2);
+        for s in multi {
+            alts.push(Node::Seq(s.into_iter().map(Node::Char).collect()));
+        }
+        if !self.chars.ranges.is_empty() {
+            alts.push(make_class(self.chars));
+        }
+        if has_empty {
+            alts.push(Node::Empty);
+        }
+        if alts.len() == 1 {
+            alts.pop().unwrap()
+        } else {
+            Node::Alt(alts)
+        }
+    }
 }

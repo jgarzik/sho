@@ -4417,6 +4417,11 @@ pub fn call_native(
             this_arg,
             crate::regexp_bridge::FLAG_UNICODE,
         ),
+        NativeFn::RegExpProtoUnicodeSets => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_UNICODE_SETS,
+        ),
         NativeFn::RegExpProtoSticky => crate::regexp_builtins::regexp_flag_getter(
             rt,
             this_arg,

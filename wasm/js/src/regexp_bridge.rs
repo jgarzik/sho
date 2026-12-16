@@ -13,6 +13,7 @@ pub const FLAG_MULTILINE: u8 = 1 << 3; // m
 pub const FLAG_DOT_ALL: u8 = 1 << 4; // s
 pub const FLAG_UNICODE: u8 = 1 << 5; // u
 pub const FLAG_STICKY: u8 = 1 << 6; // y
+pub const FLAG_UNICODE_SETS: u8 = 1 << 7; // v
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "regexp")]
@@ -262,6 +263,9 @@ pub fn flags_to_string(flags: u8) -> String {
     }
     if (flags & FLAG_UNICODE) != 0 {
         out.push('u');
+    }
+    if (flags & FLAG_UNICODE_SETS) != 0 {
+        out.push('v');
     }
     if (flags & FLAG_STICKY) != 0 {
         out.push('y');

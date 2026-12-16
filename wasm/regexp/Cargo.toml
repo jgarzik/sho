@@ -11,6 +11,13 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# On `wasm32-unknown-unknown`, `sho_regexp.wasm` has zero Cargo dependencies and
+# imports `"unicode"::*` directly from the peer `sho_unicode.wasm` module via
+# `sho`'s same-`Store` library linking. Native host unit tests delegate to the
+# same `sho-unicode` crate directly.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sho-unicode = { path = "../unicode" }
+
 [profile.release]
 opt-level = "s"
 lto = true

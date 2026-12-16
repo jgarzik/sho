@@ -10,9 +10,10 @@ use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
 
 sho::include_builtin!(js);
 sho::include_builtin!(regexp);
+sho::include_builtin!(unicode);
 
 /// Compiled-in guest WebAssembly components embedded in this binary.
-const KNOWN_BUILTINS: &[&str] = &["js", "regexp"];
+const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode"];
 
 /// WebAssembly binary magic header (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -201,6 +202,7 @@ impl BuiltinRegistry {
         match name {
             "js" => Ok(js::compiled_module()),
             "regexp" => Ok(regexp::compiled_module()),
+            "unicode" => Ok(unicode::compiled_module()),
             other => Err(format!("unknown builtin module `{other}`")),
         }
     }
@@ -246,8 +248,17 @@ fn run(cli: Cli) -> Result<(), String> {
         let _forwarded_args = cli.script_args();
         let print_result = cli.print.is_some();
         let js_mod = builtins.resolve("js")?;
+        let unicode_mod = builtins.resolve("unicode")?;
         let regexp_mod = builtins.resolve("regexp")?;
-        return run_js_script(js_mod, regexp_mod, code, print_result, fuel, cli.workers);
+        return run_js_script(
+            js_mod,
+            unicode_mod,
+            regexp_mod,
+            code,
+            print_result,
+            fuel,
+            cli.workers,
+        );
     }
 
     // 2. Explicit file path or `-` (stdin).
@@ -302,8 +313,9 @@ fn run(cli: Cli) -> Result<(), String> {
         return Err("cannot start interactive REPL with `--input-type wasm`".to_owned());
     }
     let js_mod = builtins.resolve("js")?;
+    let unicode_mod = builtins.resolve("unicode")?;
     let regexp_mod = builtins.resolve("regexp")?;
-    run_repl(js_mod, regexp_mod, fuel, cli.workers)
+    run_repl(js_mod, unicode_mod, regexp_mod, fuel, cli.workers)
 }
 
 fn run_bytes(
@@ -321,8 +333,17 @@ fn run_bytes(
             let script = std::str::from_utf8(bytes)
                 .map_err(|e| format!("script is not valid UTF-8: {e}"))?;
             let js_mod = builtins.resolve("js")?;
+            let unicode_mod = builtins.resolve("unicode")?;
             let regexp_mod = builtins.resolve("regexp")?;
-            run_js_script(js_mod, regexp_mod, script, false, fuel, workers)
+            run_js_script(
+                js_mod,
+                unicode_mod,
+                regexp_mod,
+                script,
+                false,
+                fuel,
+                workers,
+            )
         }
     }
 }
@@ -352,6 +373,7 @@ fn run_wasm_bytes(bytes: &[u8], export: &str, fuel: u64, workers: usize) -> Resu
 
 fn run_js_script(
     compiled: Arc<Module>,
+    unicode_mod: Arc<Module>,
     regexp_mod: Arc<Module>,
     script: &str,
     print_result: bool,
@@ -369,7 +391,9 @@ fn run_js_script(
     let h_in = caps.insert(in_rx).map_err(|e| e.to_string())?;
     let h_out = caps.insert(out_tx).map_err(|e| e.to_string())?;
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_mod);
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_mod)
+        .with_linked_module("regexp", regexp_mod);
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.log_sink = Some(Arc::new(|line: &str| println!("{line}")));
@@ -404,6 +428,7 @@ fn run_js_script(
 
 fn run_repl(
     compiled: Arc<Module>,
+    unicode_mod: Arc<Module>,
     regexp_mod: Arc<Module>,
     fuel: u64,
     workers: usize,
@@ -413,6 +438,7 @@ fn run_repl(
     let stderr = io::stderr();
     run_repl_io(
         compiled,
+        unicode_mod,
         regexp_mod,
         fuel,
         workers,
@@ -426,6 +452,7 @@ fn run_repl(
 #[allow(clippy::too_many_arguments)]
 fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
     compiled: Arc<Module>,
+    unicode_mod: Arc<Module>,
     regexp_mod: Arc<Module>,
     fuel: u64,
     workers: usize,
@@ -444,7 +471,9 @@ fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
     let h_in = caps.insert(in_rx).map_err(|e| e.to_string())?;
     let h_out = caps.insert(out_tx).map_err(|e| e.to_string())?;
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_mod);
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_mod)
+        .with_linked_module("regexp", regexp_mod);
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.max_log_total_bytes = usize::MAX;
@@ -528,8 +557,10 @@ mod tests {
     #[test]
     fn compiled_in_js_module_is_static_and_executes() {
         let compiled = js::compiled_module();
+        let unicode_mod = unicode::compiled_module();
         let regexp_mod = regexp::compiled_module();
         assert!(compiled.is_static());
+        assert!(unicode_mod.is_static());
         assert!(regexp_mod.is_static());
 
         let kernel = Kernel::new(1);
@@ -542,8 +573,9 @@ mod tests {
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
 
-        let mut spec =
-            DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_mod);
+        let mut spec = DomainSpec::new(compiled, "eval_ipc")
+            .with_linked_module("unicode", unicode_mod)
+            .with_linked_module("regexp", regexp_mod);
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 
@@ -638,6 +670,7 @@ mod tests {
         let reg_def = BuiltinRegistry::from_cli(&cli_def);
         assert!(reg_def.resolve("js").unwrap().is_static());
         assert!(reg_def.resolve("regexp").unwrap().is_static());
+        assert!(reg_def.resolve("unicode").unwrap().is_static());
     }
 
     #[test]
@@ -672,6 +705,7 @@ mod tests {
         let mut err = Vec::new();
         run_repl_io(
             js::compiled_module(),
+            unicode::compiled_module(),
             regexp::compiled_module(),
             u64::MAX,
             1,

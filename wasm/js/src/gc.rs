@@ -442,6 +442,7 @@ pub enum NativeFn {
     RegExpProtoMultiline,
     RegExpProtoDotAll,
     RegExpProtoUnicode,
+    RegExpProtoUnicodeSets,
     RegExpProtoSticky,
     RegExpProtoMatch,
     RegExpProtoMatchAll,

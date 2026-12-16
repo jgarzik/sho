@@ -7,6 +7,7 @@
 
 pub mod parser;
 pub mod unicode;
+pub mod unicode_bridge;
 pub mod vm;
 
 use std::cell::RefCell;
@@ -485,9 +486,43 @@ mod tests {
         assert!(exec_str("(s)\\1", "iu", "s\u{017F}").is_some());
         assert!(exec_str("(s)\\1", "i", "s\u{017F}").is_none());
 
-        // Deferred features fail explicitly.
-        assert!(compile_str("\\p{Letter}", "u").is_err());
-        assert!(compile_str("a", "v").is_err());
+        // Unicode property escapes (`\p{}` / `\P{}`) backed by `sho_unicode`.
+        assert!(exec_str("^\\p{Letter}+$", "u", "HelloΩé").is_some());
+        assert!(exec_str("^\\p{Letter}+$", "u", "Hello5").is_none());
+        assert!(exec_str("^\\p{sc=Greek}+$", "u", "αβγΩ").is_some());
+        assert!(exec_str("^\\p{sc=Greek}+$", "u", "abc").is_none());
+        assert!(exec_str("^\\p{scx=Hani}$", "u", "\u{3001}").is_some());
+        assert!(exec_str("^\\P{ASCII}$", "u", "é").is_some());
+        assert!(exec_str("^\\P{ASCII}$", "u", "a").is_none());
+        assert!(exec_str("^[\\p{Lu}\\p{Nd}]+$", "u", "A7Z0").is_some());
+        assert!(exec_str("^[\\p{Lu}\\p{Nd}]+$", "u", "a7").is_none());
+        assert!(compile_str("\\p{NotAProperty}", "u").is_err());
+        assert!(compile_str("\\p{Basic_Emoji}", "u").is_err());
+
+        // Subtle `iu` vs `iv` complement semantics for `\P{Lowercase}`:
+        assert!(exec_str("^\\P{Lowercase}$", "iu", "a").is_some());
+        assert!(exec_str("^\\P{Lowercase}$", "iv", "a").is_none());
+        assert!(exec_str("^[^\\p{Lowercase}]$", "iu", "A").is_none());
+        assert!(exec_str("^[^\\p{Lowercase}]$", "iv", "A").is_none());
+        assert!(exec_str("^[^a]$", "iv", "A").is_none());
+        assert!(exec_str("^[^a]$", "iv", "b").is_some());
+
+        // ES2024 `v` flag (`unicodeSets`): set subtraction, intersection, nested classes, `\q{}`, string props
+        assert!(compile_str("a", "uv").is_err());
+        assert!(exec_str("^[[a-z]--[aeiou]]$", "v", "b").is_some());
+        assert!(exec_str("^[[a-z]--[aeiou]]$", "v", "e").is_none());
+        assert!(exec_str("^[\\p{ASCII}&&\\p{Decimal_Number}]$", "v", "7").is_some());
+        assert!(exec_str("^[\\p{ASCII}&&\\p{Decimal_Number}]$", "v", "a").is_none());
+        assert_eq!(
+            exec_str("[\\q{a|ab}]", "v", "ab"),
+            Some(vec![Some("ab".into())])
+        );
+        assert!(exec_str("^\\p{RGI_Emoji_Flag_Sequence}$", "v", "\u{1F1FA}\u{1F1F8}").is_some());
+        assert!(compile_str("[^\\q{ab}]", "v").is_err());
+        assert!(compile_str("\\P{RGI_Emoji_Flag_Sequence}", "v").is_err());
+        assert!(compile_str("[a-z--[aeiou]]", "v").is_err());
+        assert!(compile_str("[&&]", "v").is_err());
+        assert!(compile_str("[a(b]", "v").is_err());
     }
 
     #[test]

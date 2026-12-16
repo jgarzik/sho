@@ -46,6 +46,7 @@ pub const SYM_DOT_ALL: SymId = SymId(34);
 pub const SYM_UNICODE: SymId = SymId(35);
 pub const SYM_STICKY: SymId = SymId(36);
 pub const SYM_HAS_INDICES: SymId = SymId(37);
+pub const SYM_UNICODE_SETS: SymId = SymId(38);
 
 /// Realm-stable well-known ES6 Symbol IDs (`JsValue::from_symbol(JS_SYM_*)`).
 pub const JS_SYM_ITERATOR: u32 = 1;
@@ -140,6 +141,7 @@ const WELL_KNOWN: &[&str] = &[
     "unicode",
     "sticky",
     "hasIndices",
+    "unicodeSets",
 ];
 
 /// Arena-backed string interner mapping UTF-8 strings to dense [`SymId`]s.

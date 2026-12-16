@@ -87,6 +87,14 @@ fn main() {
         &manifest_dir,
         &out_dir,
         &cargo,
+        "../wasm/unicode",
+        "sho_unicode.wasm",
+        "unicode",
+    );
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
         "../wasm/regexp",
         "sho_regexp.wasm",
         "regexp",
