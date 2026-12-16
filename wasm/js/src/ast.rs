@@ -73,6 +73,7 @@ pub struct FuncNode {
     pub is_strict: bool,
     pub is_method: bool,
     pub is_generator: bool,
+    pub is_async: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +136,7 @@ pub enum Stmt {
         left: ForEachLeft,
         right: Expr,
         body: Box<Stmt>,
+        is_await: bool,
     },
     Switch {
         disc: Expr,
@@ -322,4 +324,5 @@ pub enum Expr {
         arg: Option<Box<Expr>>,
         delegate: bool,
     },
+    Await(Box<Expr>),
 }

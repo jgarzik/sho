@@ -119,6 +119,9 @@ pub struct Token {
     pub kind: TokenKind,
     /// True if one or more line terminators occurred between the previous token and this one.
     pub newline_before: bool,
+    /// True if an `Ident` token contained a `\uXXXX` or `\u{...}` Unicode escape
+    /// (preventing it from acting as a contextual keyword like `async`/`await`/`of`).
+    pub escaped_ident: bool,
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
@@ -211,10 +214,12 @@ impl<'a> Lexer<'a> {
                 tokens.push(Token {
                     kind: TokenKind::Eof,
                     newline_before,
+                    escaped_ident: false,
                 });
                 return Ok(tokens);
             };
 
+            let mut escaped_ident = false;
             let kind = match b {
                 b'\'' | b'"' => self.lex_string(b)?,
                 b'`' => self.lex_template_chunk(true)?,
@@ -248,14 +253,17 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 _ if is_ident_start_byte(b) || b == b'\\' || b >= 0x80 => {
-                    self.lex_ident_or_keyword()?
+                    let (k, esc) = self.lex_ident_or_keyword()?;
+                    escaped_ident = esc;
+                    k
                 }
                 _ => self.lex_punct()?,
             };
-            self.update_regexp_context(&kind, newline_before);
+            self.update_regexp_context(&kind, newline_before, escaped_ident);
             tokens.push(Token {
                 kind,
                 newline_before,
+                escaped_ident,
             });
         }
     }
@@ -319,10 +327,16 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::RegExp(pattern, flags))
     }
 
-    fn update_regexp_context(&mut self, kind: &TokenKind, newline_before: bool) {
+    fn update_regexp_context(
+        &mut self,
+        kind: &TokenKind,
+        newline_before: bool,
+        escaped_ident: bool,
+    ) {
         let was_dot = self.prev_was_dot;
         let was_stmt_paren_kw = self.prev_is_stmt_paren_kw;
         let prev_allow = self.allow_regexp;
+        let prev_stmt_start = self.at_stmt_start;
         self.prev_was_dot = matches!(kind, TokenKind::Dot | TokenKind::QuestionDot);
         self.prev_is_stmt_paren_kw = false;
 
@@ -350,14 +364,18 @@ impl<'a> Lexer<'a> {
                 self.at_stmt_start = false;
             }
             TokenKind::Ident(s) => {
-                if s == "with" {
+                if !escaped_ident && s == "with" {
                     self.prev_is_stmt_paren_kw = true;
                     self.allow_regexp = false;
                     self.at_stmt_start = false;
-                } else if s == "yield" && prev_allow {
-                    // `yield /re/` in expression position expects an expression.
+                } else if !escaped_ident && (s == "yield" || s == "await") && prev_allow {
+                    // `yield /re/` or `await /re/` in expression position expects an expression.
                     self.allow_regexp = true;
                     self.at_stmt_start = false;
+                } else if !escaped_ident && s == "async" && prev_stmt_start {
+                    // Preserve `at_stmt_start` for `async function f() {} /re/`.
+                    self.allow_regexp = false;
+                    self.at_stmt_start = true;
                 } else {
                     self.allow_regexp = false;
                     self.at_stmt_start = false;
@@ -792,7 +810,7 @@ impl<'a> Lexer<'a> {
             .ok_or_else(|| "SyntaxError: invalid Unicode code point in identifier".to_owned())
     }
 
-    fn lex_ident_or_keyword(&mut self) -> Result<TokenKind, String> {
+    fn lex_ident_or_keyword(&mut self) -> Result<(TokenKind, bool), String> {
         let mut word = String::new();
         let mut has_escape = false;
         let first = if self.peek() == Some(b'\\') {
@@ -825,7 +843,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if has_escape {
-            return Ok(TokenKind::Ident(word));
+            return Ok((TokenKind::Ident(word), true));
         }
         let kind = match word.as_str() {
             "var" => TokenKind::Var,
@@ -863,7 +881,7 @@ impl<'a> Lexer<'a> {
             "debugger" => TokenKind::Debugger,
             _ => TokenKind::Ident(word),
         };
-        Ok(kind)
+        Ok((kind, false))
     }
 
     fn lex_punct(&mut self) -> Result<TokenKind, String> {

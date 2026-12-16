@@ -275,6 +275,9 @@ impl<'a> ModuleCompiler<'a> {
         is_constructor: bool,
         is_fn_expr: bool,
     ) -> Result<u32, String> {
+        if func.is_async {
+            return Err("TypeError: async function compilation not yet implemented".to_owned());
+        }
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity: func.params.len() as u32,
             is_arrow: func.is_arrow,
@@ -433,7 +436,10 @@ fn collect_captures_in_stmt(
             }
             collect_captures_in_stmt(body, in_nested, out, arrow_this);
         }
-        Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
             match left {
                 ForEachLeft::Var(_, p) => {
                     collect_captures_in_pattern(p, in_nested, out, arrow_this);
@@ -729,6 +735,9 @@ fn collect_captures_in_expr(
                 collect_captures_in_expr(e, in_nested, out, arrow_this);
             }
         }
+        Expr::Await(e) => {
+            collect_captures_in_expr(e, in_nested, out, arrow_this);
+        }
     }
 }
 
@@ -886,6 +895,7 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
         Expr::Yield { arg, .. } => arg
             .as_deref()
             .is_some_and(|e| expr_references_ident(e, target)),
+        Expr::Await(e) => expr_references_ident(e, target),
     }
 }
 
@@ -2500,7 +2510,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 body,
             } => self.compile_for(init.as_deref(), test.as_deref(), update.as_deref(), body),
             Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body),
-            Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body),
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    return Err(
+                        "TypeError: for-await-of compilation not yet implemented".to_owned()
+                    );
+                }
+                self.compile_for_of(left, right, body)
+            }
             Stmt::Switch { disc, cases } => self.compile_switch(disc, cases),
             Stmt::Labeled { label, body } => {
                 if matches!(
@@ -3673,7 +3695,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 body,
             } => self.compile_gen_for(init.as_deref(), test.as_deref(), update.as_deref(), body),
             Stmt::ForIn { left, right, body } => self.compile_gen_for_in(left, right, body),
-            Stmt::ForOf { left, right, body } => self.compile_gen_for_of(left, right, body),
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await {
+                    return Err(
+                        "TypeError: for-await-of compilation not yet implemented".to_owned()
+                    );
+                }
+                self.compile_gen_for_of(left, right, body)
+            }
             Stmt::Switch { disc, cases } => self.compile_gen_switch(disc, cases),
             Stmt::Labeled { label, body } => {
                 if matches!(
@@ -5325,6 +5359,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Yield { arg, delegate } => self.compile_yield(arg.as_deref(), *delegate, dst),
+            Expr::Await(_) => Err("TypeError: await compilation not yet implemented".to_owned()),
         }
     }
 
@@ -5511,6 +5546,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 is_strict: true,
                 is_method: false,
                 is_generator: false,
+                is_async: false,
             };
             &default_ctor
         };
