@@ -19,6 +19,8 @@ Rules that are easy to miss:
   WASM services under `wasm/<name>`.
 - An unimplemented WebAssembly instruction or proposal must fail explicitly,
   never act as a no-op.
+- Always delete dead code. Never hide obsolete code behind conditional
+  compilation.
 - Every semantic change carries a unit or integration test run by
   `cargo test --workspace`.
 - Commit sequentially to `updates`; never amend commits; never create

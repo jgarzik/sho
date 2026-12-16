@@ -12,6 +12,11 @@ jobs:
         with:
           path: ~/.cache/sho/wasm-spec
           key: wasm-spec-${{ hashFiles('tests/spec/manifest.txt') }}
+      - name: Cache TC39 Test262 suite
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sho/test262
+          key: test262-${{ hashFiles('tests/test262/manifest.txt') }}
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - name: Check pure-Rust sources and dependencies

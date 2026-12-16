@@ -22,7 +22,7 @@ WebAssembly components under `wasm/`.
    |  +-------------------------------------------------------+  |
    |                             |                               |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
-   |          (OP_LOG, OP_IPC_SEND/RECV, OP_TIMEOUT/CANCEL)      |
+   |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*)        |
    |                             |                               |
    |  +-------------------------------------------------------+  |
    |  | sho kernel (pure-Rust x86-64-v3 Linux 6.1+)           |  |
@@ -167,12 +167,23 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
 - **Sole persistent guest ABI (`sho.ring_enter`).** Guests invoke one import,
   `sho.ring_enter(sq_ptr, sq_len, cq_ptr, cq_cap, min_complete) -> i32`,
   submitting 32-byte `GuestSqe`s and reaping 16-byte `GuestCqe`s (`OP_LOG`,
-  `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`). Pending SQEs
-  persist across calls with kernel-owned transfer buffers (guest memory
+  `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`,
+  `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`). Pending
+  SQEs persist across calls with kernel-owned transfer buffers (guest memory
   pointers are never handed to Linux `io_uring`), and unreaped CQEs are
   bounded (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages
   queued atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact
   required byte length in `GuestCqe.aux`.
+- **Capability-gated dynamic WASM loading.** Domains granted
+  `Rights::CODE_LOAD` (default-deny) can compile validated `.wasm` binaries
+  inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked strictly
+  against the calling instance's own exports under `"env"` while appending
+  exported functions into its growable `__indirect_function_table` for
+  zero-IPC native `call_indirect` (`OP_MODULE_INSTANTIATE`), and null/recycle
+  table slots on `OP_MODULE_UNLOAD` (while pinning physical `CodeArena`s
+  until domain teardown to prevent UAF). Dynamic modules enforce per-domain
+  module-count, binary-size, and cumulative native-code quotas and charge
+  domain fuel.
 - **Live logging and fault isolation.** `OP_LOG` enforces per-message byte,
   total byte, and entry-count quotas (`RING_ELIMIT`), buffering into
   `DomainOutcome::logs` or streaming live through `DomainSpec::log_sink`.
@@ -184,8 +195,8 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
 
 Domains hold zero ambient authority. Capabilities live in a per-domain
 `CapTable` with O(1) free-list slot reuse, rights bits (`SEND`, `RECV`,
-`LOG`), and non-aliasing 15-bit generation counters (retiring exhausted slots
-permanently and rejecting handles with bit 31 set).
+`LOG`, `CODE_LOAD`), and non-aliasing 15-bit generation counters (retiring
+exhausted slots permanently and rejecting handles with bit 31 set).
 
 Workspace layout avoids hyper-splitting while isolating guest components:
 
@@ -197,5 +208,8 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   compiling `wasm/js` into ELF `.text`/`.rodata` at build time with
   `--no-builtins` / `--no-builtin` / `--builtin` controls, raw `.wasm`
   auto-detection, stdin execution, and a persistent TTY REPL.
-- `wasm/js`: standalone `wasm32-unknown-unknown` JavaScript interpreter
-  (`sho_js.wasm`) talking exclusively over `sho.ring_enter`.
+- `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
+  (`sho_js.wasm`) with an aligned 128-bit `JsValue` ABI, fixed linear-memory
+  shadow root stack, arena tracing mark-sweep GC, hidden-class shapes,
+  inline x86-64 numeric fast paths, and dynamic compilation over
+  `sho.ring_enter`.

@@ -19,8 +19,8 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::binary::ValType;
-use crate::compile::CompiledModule;
+use crate::binary::{DecodeConfig, ValType};
+use crate::compile::{CompileConfig, CompileError, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::ipc::{
     CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId,
@@ -31,7 +31,7 @@ use crate::runtime::{
     VmCtx,
 };
 use crate::trap::{
-    Trap, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
+    Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
 };
 use crate::uring::{IoUring, IoUringFd, KernelTimespec, send_msg_ring_wakeup};
 
@@ -55,6 +55,15 @@ pub const MAX_PENDING_GUEST_SQES: usize = 256;
 /// new submissions with [`RING_ELIMIT`] (prevents unbounded host RAM growth).
 pub const MAX_READY_GUEST_CQES: usize = MAX_PENDING_GUEST_SQES * 2;
 
+/// Default maximum number of concurrently loaded dynamic WASM modules per domain.
+pub const DEFAULT_MAX_DYNAMIC_MODULES: usize = 256;
+
+/// Default maximum byte length of one dynamically submitted `.wasm` binary (1 MiB).
+pub const DEFAULT_MAX_DYNAMIC_MODULE_BYTES: usize = 1024 * 1024;
+
+/// Default maximum cumulative native W^X code bytes compiled dynamically per domain (16 MiB).
+pub const DEFAULT_MAX_DYNAMIC_CODE_BYTES: usize = 16 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Guest `sho.ring_enter` ABI constants & wire structs
 // ---------------------------------------------------------------------------
@@ -69,6 +78,18 @@ pub const OP_IPC_RECV: u16 = 3;
 pub const OP_TIMEOUT: u16 = 4;
 /// `GuestSqe.opcode`: cancel an in-flight SQE whose `user_data == arg`.
 pub const OP_CANCEL: u16 = 5;
+/// `GuestSqe.opcode`: validate and W^X-compile a `.wasm` binary (`ptr`, `len`),
+/// returning `module_id` in `GuestCqe.aux` (requires `CapTable::allows_code_load()`).
+pub const OP_MODULE_COMPILE: u16 = 6;
+/// `GuestSqe.opcode`: instantiate `handle = module_id` inside the caller's store
+/// linked solely against the caller's own exports under `"env"`, registering
+/// exported functions into the caller's exported `funcref` table and writing
+/// little-endian `u32` slot indices to `(ptr, len)` (or returning the first slot
+/// in `GuestCqe.aux` when `len == 0`).
+pub const OP_MODULE_INSTANTIATE: u16 = 7;
+/// `GuestSqe.opcode`: unload `handle = module_id`, clearing its registered table
+/// slots to null so stale indirect calls trap with `UninitializedElement`.
+pub const OP_MODULE_UNLOAD: u16 = 8;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -184,6 +205,12 @@ pub struct DomainSpec {
     /// message (still subject to log byte/entry quotas). When `Some`, messages
     /// are streamed immediately instead of buffered into [`DomainOutcome::logs`].
     pub log_sink: Option<LogSink>,
+    /// Maximum concurrently active dynamically compiled modules (default: 256).
+    pub max_dynamic_modules: usize,
+    /// Maximum byte length of a single dynamic `.wasm` binary (default: 1 MiB).
+    pub max_dynamic_module_bytes: usize,
+    /// Maximum cumulative native W^X code bytes compiled dynamically (default: 16 MiB).
+    pub max_dynamic_code_bytes: usize,
 }
 
 impl DomainSpec {
@@ -200,6 +227,64 @@ impl DomainSpec {
             max_log_total_bytes: DEFAULT_MAX_LOG_TOTAL_BYTES,
             max_log_entries: DEFAULT_MAX_LOG_ENTRIES,
             log_sink: None,
+            max_dynamic_modules: DEFAULT_MAX_DYNAMIC_MODULES,
+            max_dynamic_module_bytes: DEFAULT_MAX_DYNAMIC_MODULE_BYTES,
+            max_dynamic_code_bytes: DEFAULT_MAX_DYNAMIC_CODE_BYTES,
+        }
+    }
+}
+
+struct DynamicModuleEntry {
+    compiled: Arc<CompiledModule>,
+    allocated_slots: Vec<(u32, u32)>,
+}
+
+/// Default cumulative dynamic instantiation count per domain.
+const DEFAULT_MAX_DYNAMIC_INSTANCES: usize = 4_096;
+
+/// Default cumulative dynamic instantiation heap footprint (16 MiB) per domain.
+const DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Minimum mapped W^X page granularity charged per dynamic module compile
+/// (matches Linux x86-64 4 KiB page size and prevents VMA exhaustion via tiny
+/// or 0-byte-code modules).
+const DYNAMIC_CODE_PAGE_BYTES: usize = 4096;
+
+/// Per-domain bounded dynamic WASM loader state.
+///
+/// Tracks active compiled module handles, table slots registered for each
+/// module, recycled table slots on unload, cumulative instantiation counts and
+/// heap footprints, and cumulative native W^X mapped bytes emitted over the
+/// domain's lifetime (physical `CodeArena`s stay pinned until domain teardown
+/// so in-flight frames or closures can never UAF).
+struct DomainDynamicCodeState {
+    next_id: u32,
+    modules: HashMap<u32, DynamicModuleEntry>,
+    free_table_slots: Vec<(u32, u32)>,
+    total_code_bytes: usize,
+    total_instances: usize,
+    total_instance_bytes: usize,
+    max_modules: usize,
+    max_module_bytes: usize,
+    max_code_bytes: usize,
+    max_instances: usize,
+    max_instance_bytes: usize,
+}
+
+impl DomainDynamicCodeState {
+    fn new(max_modules: usize, max_module_bytes: usize, max_code_bytes: usize) -> Self {
+        Self {
+            next_id: 1,
+            modules: HashMap::new(),
+            free_table_slots: Vec::new(),
+            total_code_bytes: 0,
+            total_instances: 0,
+            total_instance_bytes: 0,
+            max_modules,
+            max_module_bytes,
+            max_code_bytes,
+            max_instances: DEFAULT_MAX_DYNAMIC_INSTANCES,
+            max_instance_bytes: DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES,
         }
     }
 }
@@ -793,6 +878,11 @@ impl Kernel {
             spec.log_sink,
         )));
         let ring_state = Arc::new(Mutex::new(DomainRingState::default()));
+        let dynamic_code = Arc::new(Mutex::new(DomainDynamicCodeState::new(
+            spec.max_dynamic_modules,
+            spec.max_dynamic_module_bytes,
+            spec.max_dynamic_code_bytes,
+        )));
 
         let mut imports = spec.extra_imports;
         register_kernel_abi(
@@ -800,6 +890,7 @@ impl Kernel {
             Arc::clone(&caps),
             Arc::clone(&logs),
             Arc::clone(&ring_state),
+            dynamic_code,
         );
 
         let mut instance = Instance::instantiate_unstarted(spec.module, &imports, spec.config)?;
@@ -1223,6 +1314,366 @@ fn finish_guest_recv_copy(
     })
 }
 
+fn handle_guest_module_compile(
+    caller: &mut HostCaller<'_>,
+    caps: &Mutex<CapTable>,
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    if !caps.lock().unwrap().allows_code_load() {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EPERM,
+            aux: 0,
+        });
+    }
+    let byte_len = sqe.len as usize;
+    if byte_len == 0 {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    }
+    let (max_module_bytes, remaining_code_bytes) = {
+        let dc = dynamic_code.lock().unwrap();
+        if dc.modules.len() >= dc.max_modules {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        if byte_len > dc.max_module_bytes {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
+        if rem == 0 {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        (dc.max_module_bytes, rem)
+    };
+
+    if !validate_guest_range(caller, sqe.ptr, byte_len) {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    }
+
+    // Charge fuel proportional to WASM input size before compiling.
+    let fuel_units = (byte_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64).saturating_mul(4);
+    caller.consume_fuel(fuel_units)?;
+
+    let wasm_bytes = {
+        let Some(mem) = caller.memory(0) else {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            });
+        };
+        let start = sqe.ptr as usize;
+        match mem.get(start..start + byte_len) {
+            Some(slice) => slice.to_vec(),
+            None => {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                });
+            }
+        }
+    };
+
+    let compile_cfg = CompileConfig {
+        decode: DecodeConfig {
+            max_module_bytes,
+            ..DecodeConfig::default()
+        },
+        max_code_bytes: remaining_code_bytes,
+        ..CompileConfig::default()
+    };
+    let compiled = match CompiledModule::from_bytes_with_config(&wasm_bytes, compile_cfg) {
+        Ok(m) => m,
+        Err(CompileError::LimitExceeded(_)) => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        Err(_) => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EINVAL,
+                aux: 0,
+            });
+        }
+    };
+    // Charge full mapped W^X page bytes (at least 1 Linux page = 4 KiB) so
+    // empty/tiny modules cannot bypass cumulative code quotas or exhaust VMAs.
+    let arena = compiled.arena();
+    let mapped_bytes = arena
+        .end()
+        .saturating_sub(arena.base() as usize)
+        .max(DYNAMIC_CODE_PAGE_BYTES);
+
+    let mut dc = dynamic_code.lock().unwrap();
+    if dc.modules.len() >= dc.max_modules
+        || dc
+            .total_code_bytes
+            .checked_add(mapped_bytes)
+            .is_none_or(|n| n > dc.max_code_bytes)
+    {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        });
+    }
+    let id = dc.next_id;
+    let Some(next) = id.checked_add(1) else {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        });
+    };
+    dc.next_id = next;
+    dc.total_code_bytes += mapped_bytes;
+    dc.modules.insert(
+        id,
+        DynamicModuleEntry {
+            compiled,
+            allocated_slots: Vec::new(),
+        },
+    );
+    Ok(GuestCqe {
+        user_data: sqe.user_data,
+        status: RING_OK,
+        aux: id,
+    })
+}
+
+fn handle_guest_module_instantiate(
+    caller: &mut HostCaller<'_>,
+    caps: &Mutex<CapTable>,
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    if !caps.lock().unwrap().allows_code_load() {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EPERM,
+            aux: 0,
+        });
+    }
+    let mod_id = sqe.handle;
+    let compiled = {
+        let mut dc = dynamic_code.lock().unwrap();
+        let Some(entry) = dc.modules.get(&mod_id) else {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ENOENT,
+                aux: 0,
+            });
+        };
+        let compiled = Arc::clone(&entry.compiled);
+        let footprint = compiled.instantiation_footprint_bytes();
+        if dc.total_instances >= dc.max_instances
+            || dc
+                .total_instance_bytes
+                .checked_add(footprint)
+                .is_none_or(|n| n > dc.max_instance_bytes)
+        {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        dc.total_instances += 1;
+        dc.total_instance_bytes += footprint;
+        compiled
+    };
+
+    let num_exported_funcs = compiled.exported_func_count();
+    let footprint_bytes = compiled.instantiation_footprint_bytes();
+    let out_len = sqe.len as usize;
+    if out_len > 0 {
+        let needed_bytes = match num_exported_funcs.checked_mul(4) {
+            Some(n) if n <= u32::MAX as usize => n,
+            _ => {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_ELIMIT,
+                    aux: 0,
+                });
+            }
+        };
+        if !validate_guest_range(caller, sqe.ptr, out_len) {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            });
+        }
+        if out_len < needed_bytes {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EBUFFER_TOO_SMALL,
+                aux: needed_bytes as u32,
+            });
+        }
+    }
+
+    let inst_fuel = 16u64
+        .saturating_add(num_exported_funcs as u64)
+        .saturating_add(footprint_bytes.div_ceil(FUEL_BYTES_PER_UNIT) as u64);
+    caller.consume_fuel(inst_fuel)?;
+
+    let mut free_slots = std::mem::take(&mut dynamic_code.lock().unwrap().free_table_slots);
+    let inst_res = caller.instantiate_linked_to_caller(compiled, &mut free_slots);
+    {
+        let mut dc = dynamic_code.lock().unwrap();
+        dc.free_table_slots.extend(free_slots);
+    }
+
+    let inst = match inst_res {
+        Ok(res) => res,
+        Err(LinkError::Trap(Trap::OutOfFuel)) => {
+            caller.set_pending_trap(TrapCode::OutOfFuel);
+            return Err(Trap::OutOfFuel);
+        }
+        Err(LinkError::Trap(Trap::Cancelled)) => {
+            caller.mark_cancelled();
+            return Err(Trap::Cancelled);
+        }
+        Err(LinkError::Memory(_)) => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        Err(_) => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EINVAL,
+                aux: 0,
+            });
+        }
+    };
+
+    if out_len > 0 && !inst.slots.is_empty() {
+        let mut raw = Vec::with_capacity(inst.slots.len() * 4);
+        for &slot in &inst.slots {
+            raw.extend_from_slice(&slot.to_le_bytes());
+        }
+        if caller.write_bytes(sqe.ptr, &raw).is_err() {
+            if let Some(table_addr) = inst.table_addr {
+                let pairs: Vec<(u32, u32)> = inst.slots.iter().map(|&s| (table_addr, s)).collect();
+                caller.clear_dynamic_table_slots(&pairs);
+                dynamic_code.lock().unwrap().free_table_slots.extend(pairs);
+            }
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            });
+        }
+    }
+
+    if let Some(table_addr) = inst.table_addr {
+        let mut dc = dynamic_code.lock().unwrap();
+        if let Some(entry) = dc.modules.get_mut(&mod_id) {
+            for &s in &inst.slots {
+                entry.allocated_slots.push((table_addr, s));
+            }
+        } else {
+            // `start` unloaded its own `mod_id` re-entrantly: clear and recycle
+            // the newly registered table slots so they never leak.
+            let pairs: Vec<(u32, u32)> = inst.slots.iter().map(|&s| (table_addr, s)).collect();
+            drop(dc);
+            caller.clear_dynamic_table_slots(&pairs);
+            dynamic_code.lock().unwrap().free_table_slots.extend(pairs);
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ENOENT,
+                aux: 0,
+            });
+        }
+    }
+
+    let aux = if out_len == 0 {
+        inst.slots.first().copied().unwrap_or(0)
+    } else {
+        inst.slots.len() as u32
+    };
+    Ok(GuestCqe {
+        user_data: sqe.user_data,
+        status: RING_OK,
+        aux,
+    })
+}
+
+fn handle_guest_module_unload(
+    caller: &mut HostCaller<'_>,
+    caps: &Mutex<CapTable>,
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    if !caps.lock().unwrap().allows_code_load() {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EPERM,
+            aux: 0,
+        });
+    }
+    let slot_count = {
+        let dc = dynamic_code.lock().unwrap();
+        let Some(entry) = dc.modules.get(&sqe.handle) else {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ENOENT,
+                aux: 0,
+            });
+        };
+        entry.allocated_slots.len()
+    };
+    caller.consume_fuel((slot_count.div_ceil(16).max(1)) as u64)?;
+    let Some(entry) = dynamic_code.lock().unwrap().modules.remove(&sqe.handle) else {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ENOENT,
+            aux: 0,
+        });
+    };
+    if !entry.allocated_slots.is_empty() {
+        caller.clear_dynamic_table_slots(&entry.allocated_slots);
+        dynamic_code
+            .lock()
+            .unwrap()
+            .free_table_slots
+            .extend(entry.allocated_slots);
+    }
+    Ok(GuestCqe {
+        user_data: sqe.user_data,
+        status: RING_OK,
+        aux: 0,
+    })
+}
+
 /// Registers the sole default-deny `"sho"` kernel capability ABI import:
 /// `sho.ring_enter(sq_ptr, sq_len, cq_ptr, cq_cap, min_complete) -> i32`.
 fn register_kernel_abi(
@@ -1230,6 +1681,7 @@ fn register_kernel_abi(
     caps: Arc<Mutex<CapTable>>,
     logs: Arc<Mutex<LogBuffer>>,
     ring_state: Arc<Mutex<DomainRingState>>,
+    dynamic_code: Arc<Mutex<DomainDynamicCodeState>>,
 ) {
     imports.add_func(
         "sho",
@@ -1598,6 +2050,33 @@ fn register_kernel_abi(
                                 aux: 0,
                             });
                         }
+                    }
+                    OP_MODULE_COMPILE => {
+                        let Ok(cqe) =
+                            handle_guest_module_compile(caller, &caps, &dynamic_code, &sqe)
+                        else {
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_MODULE_INSTANTIATE => {
+                        let Ok(cqe) =
+                            handle_guest_module_instantiate(caller, &caps, &dynamic_code, &sqe)
+                        else {
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_MODULE_UNLOAD => {
+                        let Ok(cqe) =
+                            handle_guest_module_unload(caller, &caps, &dynamic_code, &sqe)
+                        else {
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     _ => {
                         ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
@@ -3978,5 +4457,727 @@ mod tests {
         );
         assert!(out.logs.is_empty(), "streamed logs must not double-buffer");
         assert_eq!(*streamed.lock().unwrap(), vec!["xxx".to_owned()]);
+    }
+
+    /// Minimal valid dynamic WASM binary:
+    ///   (import "env" "memory" (memory 1))
+    ///   (import "env" "add_ten" (func (param i32) (result i32)))
+    ///   (func (export "entry") (param i32) (result i32)
+    ///     ;; mem[0x204] = add_ten(mem[0x200] + param0)
+    ///     i32.const 0x204
+    ///     i32.const 0x200
+    ///     i32.load
+    ///     local.get 0
+    ///     i32.add
+    ///     call 0
+    ///     local.tee 0
+    ///     i32.store
+    ///     local.get 0)
+    fn sample_dynamic_child_wasm() -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let push_sec = |dst: &mut Vec<u8>, id: u8, payload: &[u8]| {
+            dst.push(id);
+            dst.push(payload.len() as u8);
+            dst.extend_from_slice(payload);
+        };
+        // Type 0: (i32) -> (i32)
+        push_sec(&mut out, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
+        // Imports: env.memory (min 1), env.add_ten (type 0)
+        push_sec(
+            &mut out,
+            2,
+            &[
+                2, 3, b'e', b'n', b'v', 6, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, 1, 3,
+                b'e', b'n', b'v', 7, b'a', b'd', b'd', b'_', b't', b'e', b'n', 0x00, 0,
+            ],
+        );
+        // Func 1: type 0
+        push_sec(&mut out, 3, &[1, 0]);
+        // Export "entry" -> func 1
+        push_sec(&mut out, 7, &[1, 5, b'e', b'n', b't', b'r', b'y', 0x00, 1]);
+        // Code for func 1
+        let body: &[u8] = &[
+            0, // 0 local decls
+            0x41, 0x84, 0x04, // i32.const 0x204
+            0x41, 0x80, 0x04, // i32.const 0x200
+            0x28, 0x02, 0x00, // i32.load align=2 off=0
+            0x20, 0x00, // local.get 0
+            0x6a, // i32.add
+            0x10, 0x00, // call 0 (env.add_ten)
+            0x22, 0x00, // local.tee 0
+            0x36, 0x02, 0x00, // i32.store align=2 off=0
+            0x20, 0x00, // local.get 0
+            0x0b, // end
+        ];
+        let mut code_sec = vec![1, body.len() as u8];
+        code_sec.extend_from_slice(body);
+        push_sec(&mut out, 10, &code_sec);
+        out
+    }
+
+    #[test]
+    fn dynamic_wasm_loader_capability_linking_unload_and_quotas() {
+        use crate::binary::{DataMode, DataSegment, RefType, TableDef, TableType};
+
+        let kernel = Kernel::new(2);
+        let child_wasm = sample_dynamic_child_wasm();
+        let child_len = child_wasm.len() as i32;
+
+        // Build host-guest module that:
+        //   - imports sho.ring_enter (func 0)
+        //   - exports memory, __indirect_function_table, add_ten (func 1)
+        //   - func 2 `run(mode: i32) -> i32`:
+        //       mode 0: compile + instantiate + call_indirect(5) + check mem[0x204] + unload -> return result
+        //       mode 1: compile + instantiate + unload + stale call_indirect -> traps UninitializedElement
+        //       mode 2: attempt compile without CODE_LOAD -> returns RING_EPERM
+        //       mode 3: compile malformed bytes -> returns RING_EINVAL
+        //       mode 4: compile/instantiate/unload loop 4 times (verifies table slot recycling + quota)
+        let mut m = Module::default();
+        let _ring_fn = add_ring_enter_import(&mut m);
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        }); // type 1
+        m.memories.push(MemType {
+            limits: Limits {
+                is_64: false,
+                min: 1,
+                max: Some(2),
+            },
+        });
+        m.tables.push(TableDef {
+            ty: TableType {
+                elem_type: RefType::FuncRef,
+                limits: Limits::new(0, Some(8)),
+            },
+            init: None,
+        });
+        m.functions.extend([1, 1]); // func 1 = add_ten, func 2 = run
+        m.exports.extend([
+            Export {
+                name: "memory".to_owned(),
+                kind: ExportKind::Memory,
+                index: 0,
+            },
+            Export {
+                name: "__indirect_function_table".to_owned(),
+                kind: ExportKind::Table,
+                index: 0,
+            },
+            Export {
+                name: "add_ten".to_owned(),
+                kind: ExportKind::Func,
+                index: 1,
+            },
+            Export {
+                name: "run".to_owned(),
+                kind: ExportKind::Func,
+                index: 2,
+            },
+        ]);
+        // Place valid child WASM at 0x1000, malformed bytes at 0x2000, initial i32(30) at 0x200.
+        m.data.extend([
+            DataSegment {
+                mode: DataMode::Active {
+                    mem_idx: 0,
+                    offset: vec![Instr::I32Const(0x1000), Instr::End],
+                },
+                data: child_wasm,
+            },
+            DataSegment {
+                mode: DataMode::Active {
+                    mem_idx: 0,
+                    offset: vec![Instr::I32Const(0x2000), Instr::End],
+                },
+                data: vec![0xde, 0xad, 0xbe, 0xef],
+            },
+            DataSegment {
+                mode: DataMode::Active {
+                    mem_idx: 0,
+                    offset: vec![Instr::I32Const(0x200), Instr::End],
+                },
+                data: 30i32.to_le_bytes().to_vec(),
+            },
+        ]);
+
+        // Func 1: add_ten(x) -> x + 10
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::I32Const(10),
+                Instr::I32Add,
+                Instr::End,
+            ],
+        });
+
+        // Func 2: run(mode: i32) -> i32
+        // Locals: 0=mode, 1=mod_id, 2=slot_idx, 3=ret, 4=iter
+        let mut body = Vec::new();
+        // mode == 3: malformed compile -> return CQE.status
+        body.extend([
+            Instr::LocalGet(0),
+            Instr::I32Const(3),
+            Instr::I32Eq,
+            Instr::If(BlockType::Empty),
+        ]);
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_MODULE_COMPILE,
+            Instr::I32Const(0),
+            0x2000,
+            4,
+            0,
+            10,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            Instr::Return,
+            Instr::End,
+        ]);
+
+        // mode == 4: loop 4 times compile -> instantiate -> call_indirect(1) -> unload
+        body.extend([
+            Instr::LocalGet(0),
+            Instr::I32Const(4),
+            Instr::I32Eq,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(4),
+            Instr::LocalSet(4),
+            Instr::Loop(BlockType::Empty),
+        ]);
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_MODULE_COMPILE,
+            Instr::I32Const(0),
+            0x1000,
+            child_len,
+            0,
+            20,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            Instr::I32Const(0),
+            Instr::I32Ne,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            Instr::Return,
+            Instr::End,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(12)),
+            Instr::LocalSet(1),
+        ]);
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_MODULE_INSTANTIATE,
+            Instr::LocalGet(1),
+            0,
+            0,
+            0,
+            21,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(12)),
+            Instr::LocalSet(2),
+            // call_indirect(1, slot) -> writes 30+1+10=41
+            Instr::I32Const(1),
+            Instr::LocalGet(2),
+            Instr::CallIndirect {
+                type_idx: 1,
+                table_idx: 0,
+            },
+            Instr::LocalSet(3),
+        ]);
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_MODULE_UNLOAD,
+            Instr::LocalGet(1),
+            0,
+            0,
+            0,
+            22,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::LocalGet(4),
+            Instr::I32Const(1),
+            Instr::I32Sub,
+            Instr::LocalTee(4),
+            Instr::BrIf(0),
+            Instr::End, // loop
+            Instr::LocalGet(3),
+            Instr::Return,
+            Instr::End, // if mode == 4
+        ]);
+
+        // Modes 0, 1, 2: compile valid child WASM
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_MODULE_COMPILE,
+            Instr::I32Const(0),
+            0x1000,
+            child_len,
+            0,
+            1,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)), // status
+            Instr::I32Const(0),
+            Instr::I32Ne,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(256),
+            Instr::I32Load(ma(8)),
+            Instr::Return,
+            Instr::End,
+            Instr::I32Const(256),
+            Instr::I32Load(ma(12)), // aux = mod_id
+            Instr::LocalSet(1),
+        ]);
+        // Instantiate with output buffer at 0x300 (len=4)
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_MODULE_INSTANTIATE,
+            Instr::LocalGet(1),
+            0x300,
+            4,
+            0,
+            2,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(0x300),
+            Instr::I32Load(ma(0)),
+            Instr::LocalSet(2), // slot_idx
+            // Invoke dynamically loaded native code: 30 + 5 + 10 = 45
+            Instr::I32Const(5),
+            Instr::LocalGet(2),
+            Instr::CallIndirect {
+                type_idx: 1,
+                table_idx: 0,
+            },
+            Instr::LocalSet(3),
+        ]);
+        // Unload module (clears slot to null)
+        push_sqe_instrs(
+            &mut body,
+            64,
+            OP_MODULE_UNLOAD,
+            Instr::LocalGet(1),
+            0,
+            0,
+            0,
+            3,
+        );
+        body.extend([
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            // If mode == 1, call stale slot -> MUST trap UninitializedElement
+            Instr::LocalGet(0),
+            Instr::I32Const(1),
+            Instr::I32Eq,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(1),
+            Instr::LocalGet(2),
+            Instr::CallIndirect {
+                type_idx: 1,
+                table_idx: 0,
+            },
+            Instr::Return,
+            Instr::End,
+            // Return ret + mem[0x204] (45 + 45 = 90)
+            Instr::LocalGet(3),
+            Instr::I32Const(0x204),
+            Instr::I32Load(ma(0)),
+            Instr::I32Add,
+            Instr::End,
+        ]);
+        m.codes.push(FuncBody {
+            locals: vec![ValType::I32; 4],
+            body,
+        });
+        let compiled = compile(m);
+
+        // 1. Default-deny: without `allow_code_load`, OP_MODULE_COMPILE returns RING_EPERM.
+        let mut spec_denied = DomainSpec::new(Arc::clone(&compiled), "run");
+        spec_denied.args = vec![Val::I32(2)];
+        assert_eq!(
+            kernel.spawn(spec_denied).unwrap().join().result,
+            Ok(vec![Val::I32(RING_EPERM)])
+        );
+
+        // 2. Authorized compile -> instantiate -> native call_indirect -> shared mem & callback -> unload.
+        let mut spec_ok = DomainSpec::new(Arc::clone(&compiled), "run");
+        spec_ok.args = vec![Val::I32(0)];
+        spec_ok.caps.set_allow_code_load(true);
+        assert_eq!(
+            kernel.spawn(spec_ok).unwrap().join().result,
+            Ok(vec![Val::I32(90)])
+        );
+
+        // 3. Stale call_indirect after OP_MODULE_UNLOAD traps cleanly with UninitializedElement.
+        let mut spec_stale = DomainSpec::new(Arc::clone(&compiled), "run");
+        spec_stale.args = vec![Val::I32(1)];
+        spec_stale.caps.set_allow_code_load(true);
+        assert_eq!(
+            kernel.spawn(spec_stale).unwrap().join().result,
+            Err(Trap::UninitializedElement)
+        );
+
+        // 4. Malformed WASM binary returns RING_EINVAL cleanly without trapping domain.
+        let mut spec_bad = DomainSpec::new(Arc::clone(&compiled), "run");
+        spec_bad.args = vec![Val::I32(3)];
+        spec_bad.caps.set_allow_code_load(true);
+        assert_eq!(
+            kernel.spawn(spec_bad).unwrap().join().result,
+            Ok(vec![Val::I32(RING_EINVAL)])
+        );
+
+        // 5. Repeated compile/instantiate/unload recycles table slots and enforces cumulative code quota.
+        let mut spec_loop = DomainSpec::new(Arc::clone(&compiled), "run");
+        spec_loop.args = vec![Val::I32(4)];
+        spec_loop.caps.set_allow_code_load(true);
+        spec_loop.max_dynamic_modules = 1; // only 1 active at a time, unloaded each iteration!
+        assert_eq!(
+            kernel.spawn(spec_loop).unwrap().join().result,
+            Ok(vec![Val::I32(41)])
+        );
+
+        // 6. Tight cumulative native code quota rejects excess compilation with RING_ELIMIT.
+        let mut spec_quota = DomainSpec::new(compiled, "run");
+        spec_quota.args = vec![Val::I32(4)];
+        spec_quota.caps.set_allow_code_load(true);
+        spec_quota.max_dynamic_code_bytes = 64; // too small for even 1 compiled module
+        assert_eq!(
+            kernel.spawn(spec_quota).unwrap().join().result,
+            Ok(vec![Val::I32(RING_ELIMIT)])
+        );
+    }
+
+    #[test]
+    fn dynamic_wasm_start_preserves_trap_frame_and_enforces_mapped_quotas() {
+        let kernel = Kernel::new(1);
+
+        // Child A: valid module with a `start` function that writes 77 into mem[0x300].
+        // Type 0: () -> ()
+        // Import 0: "env"."memory" (min 1)
+        // Func 0: start -> i32.const 0x300; i32.const 77; i32.store 0
+        let child_with_start: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00,
+            0x00, // type 0: () -> ()
+            0x02, 0x0f, 0x01, // import section
+            0x03, b'e', b'n', b'v', 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, 0x01,
+            0x03, 0x02, 0x01, 0x00, // func 0: type 0
+            0x08, 0x01, 0x00, // start section: func 0
+            0x0a, 0x0d, 0x01, 0x0b, 0x00, // code: 0 locals
+            0x41, 0x80, 0x06, // i32.const 0x300 (768)
+            0x41, 0xcd, 0x00, // i32.const 77
+            0x36, 0x02, 0x00, // i32.store align=2 offset=0
+            0x0b,
+        ];
+
+        // Child B: `start` spins in an infinite loop -> must unwind outer domain with OutOfFuel.
+        let child_spin_start: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00, 0x08, 0x01, 0x00, // start func 0
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, // loop
+            0x0c, 0x00, // br 0
+            0x0b, // end loop
+            0x0b,
+        ];
+
+        // Child C: minimal empty 8-byte `(module)` (0 code bytes, still charges >= 4096 mapped bytes).
+        let child_empty: Vec<u8> = b"\0asm\x01\x00\x00\x00".to_vec();
+
+        // Build host guest module accepting `mode: i32`:
+        //   0 = compile + instantiate child_with_start, verify mem[0x300]==77, then OOB load -> MemoryOutOfBounds
+        //   1 = compile + instantiate child_with_start, then `unreachable` -> Unreachable
+        //   2 = compile + instantiate child_spin_start -> OutOfFuel
+        //   3 = compile child_empty 3 times under max_dynamic_code_bytes = 8192 -> 3rd returns RING_ELIMIT
+        use crate::binary::{DataMode, DataSegment, Limits, MemType};
+        let mut m = Module::default();
+        add_ring_enter_import(&mut m);
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        }); // type 1
+        m.functions.push(1);
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(2),
+                is_64: false,
+            },
+        });
+        m.exports.push(Export {
+            name: "memory".to_owned(),
+            kind: ExportKind::Memory,
+            index: 0,
+        });
+        m.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        m.data.push(DataSegment {
+            mode: DataMode::Active {
+                mem_idx: 0,
+                offset: vec![Instr::I32Const(0x1000), Instr::End],
+            },
+            data: child_with_start.clone(),
+        });
+        m.data.push(DataSegment {
+            mode: DataMode::Active {
+                mem_idx: 0,
+                offset: vec![Instr::I32Const(0x2000), Instr::End],
+            },
+            data: child_spin_start.clone(),
+        });
+        m.data.push(DataSegment {
+            mode: DataMode::Active {
+                mem_idx: 0,
+                offset: vec![Instr::I32Const(0x3000), Instr::End],
+            },
+            data: child_empty.clone(),
+        });
+
+        let mut body = Vec::new();
+        // mode == 3: compile empty module 3 times, return 3rd status.
+        body.extend([
+            Instr::LocalGet(0),
+            Instr::I32Const(3),
+            Instr::I32Eq,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(0),
+            Instr::LocalSet(1), // i = 0
+            Instr::Loop(BlockType::Empty),
+        ]);
+        push_sqe_instrs(
+            &mut body,
+            0,
+            OP_MODULE_COMPILE,
+            Instr::I32Const(0),
+            0x3000,
+            child_empty.len() as i32,
+            0,
+            10,
+        );
+        body.extend([
+            Instr::I32Const(0),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256 + 8),
+            Instr::I32Load(ma(0)),
+            Instr::LocalTee(2),
+            Instr::I32Const(0),
+            Instr::I32LtS,
+            Instr::If(BlockType::Empty),
+            Instr::LocalGet(2),
+            Instr::Return,
+            Instr::End,
+            Instr::LocalGet(1),
+            Instr::I32Const(1),
+            Instr::I32Add,
+            Instr::LocalTee(1),
+            Instr::I32Const(3),
+            Instr::I32LtU,
+            Instr::BrIf(0),
+            Instr::End,
+            Instr::I32Const(0),
+            Instr::Return,
+            Instr::End,
+        ]);
+
+        // Select child ptr/len: mode == 2 -> child_spin_start, else child_with_start
+        body.extend([
+            Instr::LocalGet(0),
+            Instr::I32Const(2),
+            Instr::I32Eq,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(0x2000),
+            Instr::LocalSet(1),
+            Instr::I32Const(child_spin_start.len() as i32),
+            Instr::LocalSet(2),
+            Instr::Else,
+            Instr::I32Const(0x1000),
+            Instr::LocalSet(1),
+            Instr::I32Const(child_with_start.len() as i32),
+            Instr::LocalSet(2),
+            Instr::End,
+        ]);
+
+        // Compile selected child (write ptr & len dynamically into SQE at 0)
+        push_sqe_instrs(
+            &mut body,
+            0,
+            OP_MODULE_COMPILE,
+            Instr::I32Const(0),
+            0,
+            0,
+            0,
+            1,
+        );
+        body.extend([
+            Instr::I32Const(8),
+            Instr::LocalGet(1),
+            Instr::I32Store(ma(0)),
+            Instr::I32Const(12),
+            Instr::LocalGet(2),
+            Instr::I32Store(ma(0)),
+            Instr::I32Const(0),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            Instr::I32Const(256 + 12),
+            Instr::I32Load(ma(0)),
+            Instr::LocalSet(3), // mod_id
+        ]);
+
+        // Instantiate child (runs `start` re-entrantly!)
+        push_sqe_instrs(
+            &mut body,
+            0,
+            OP_MODULE_INSTANTIATE,
+            Instr::LocalGet(3),
+            0,
+            0,
+            0,
+            2,
+        );
+        body.extend([
+            Instr::I32Const(0),
+            Instr::I32Const(1),
+            Instr::I32Const(256),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(0),
+            Instr::Drop,
+            // Verify `start` ran (mem[0x300] == 77)
+            Instr::I32Const(0x300),
+            Instr::I32Load(ma(0)),
+            Instr::I32Const(77),
+            Instr::I32Ne,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(-99),
+            Instr::Return,
+            Instr::End,
+            // mode == 0 -> hardware SIGSEGV OOB load (proves outer TrapFrame still active!)
+            Instr::LocalGet(0),
+            Instr::I32Eqz,
+            Instr::If(BlockType::Empty),
+            Instr::I32Const(0x20000), // beyond 1-page memory
+            Instr::I32Load(ma(0)),
+            Instr::Return,
+            Instr::End,
+            // mode == 1 -> software trap (`unreachable`)
+            Instr::Unreachable,
+            Instr::End,
+        ]);
+
+        m.codes.push(FuncBody {
+            locals: vec![ValType::I32; 4],
+            body,
+        });
+        let compiled = compile(m);
+
+        // 1. Hardware SIGSEGV after re-entrant `start` recovers cleanly as MemoryOutOfBounds!
+        let mut s0 = DomainSpec::new(Arc::clone(&compiled), "run");
+        s0.args = vec![Val::I32(0)];
+        s0.caps.set_allow_code_load(true);
+        assert_eq!(
+            kernel.spawn(s0).unwrap().join().result,
+            Err(Trap::MemoryOutOfBounds)
+        );
+
+        // 2. Software trap after re-entrant `start` unwinds cleanly as Unreachable!
+        let mut s1 = DomainSpec::new(Arc::clone(&compiled), "run");
+        s1.args = vec![Val::I32(1)];
+        s1.caps.set_allow_code_load(true);
+        assert_eq!(
+            kernel.spawn(s1).unwrap().join().result,
+            Err(Trap::Unreachable)
+        );
+
+        // 3. Re-entrant `start` spinning infinitely unwinds cleanly as OutOfFuel!
+        let mut s2 = DomainSpec::new(Arc::clone(&compiled), "run");
+        s2.args = vec![Val::I32(2)];
+        s2.caps.set_allow_code_load(true);
+        s2.config.fuel_budget = 50_000;
+        assert_eq!(
+            kernel.spawn(s2).unwrap().join().result,
+            Err(Trap::OutOfFuel)
+        );
+
+        // 4. Empty 0-byte-code modules still charge 4096 mapped bytes each against code quota.
+        let mut s3 = DomainSpec::new(compiled, "run");
+        s3.args = vec![Val::I32(3)];
+        s3.caps.set_allow_code_load(true);
+        s3.max_dynamic_code_bytes = 8192; // fits 2 pages, 3rd hits RING_ELIMIT
+        assert_eq!(
+            kernel.spawn(s3).unwrap().join().result,
+            Ok(vec![Val::I32(RING_ELIMIT)])
+        );
     }
 }

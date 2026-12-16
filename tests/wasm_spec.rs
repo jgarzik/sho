@@ -380,6 +380,7 @@ struct SpecRunner {
     skipped_defs: HashSet<String>,
     skipped_registered: HashSet<String>,
     skipped_deferred_features: usize,
+    skipped_text_only: usize,
     passed: usize,
     failures: Vec<String>,
 }
@@ -399,6 +400,7 @@ impl SpecRunner {
             skipped_defs: HashSet::new(),
             skipped_registered: HashSet::new(),
             skipped_deferred_features: 0,
+            skipped_text_only: 0,
             passed: 0,
             failures: Vec::new(),
         }
@@ -813,13 +815,25 @@ impl SpecRunner {
                 } => {
                     let bytes = match module.encode() {
                         Ok(b) => b,
-                        Err(_) => {
-                            self.passed += 1;
+                        Err(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_invalid ({message:?}) encode error: {e}"
+                            ));
                             continue;
                         }
                     };
                     match self.engine.compile(&bytes) {
-                        Err(_) => self.passed += 1,
+                        Err(e) if is_deferred_core3_feature(&e) => {
+                            self.skipped_deferred_features += 1;
+                        }
+                        Err(CompileError::Validate(_)) | Err(CompileError::Decode(_)) => {
+                            self.passed += 1;
+                        }
+                        Err(other) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_invalid ({message:?}) got unexpected error: {other}"
+                            ));
+                        }
                         Ok(_) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_invalid ({message:?}) unexpectedly compiled!"
@@ -833,18 +847,30 @@ impl SpecRunner {
                     ..
                 } => {
                     if matches!(module, QuoteWat::QuoteModule(_, _)) {
-                        self.passed += 1;
+                        self.skipped_text_only += 1;
                         continue;
                     }
                     let bytes = match module.encode() {
                         Ok(b) => b,
-                        Err(_) => {
-                            self.passed += 1;
+                        Err(e) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_malformed ({message:?}) encode error: {e}"
+                            ));
                             continue;
                         }
                     };
                     match self.engine.compile(&bytes) {
-                        Err(_) => self.passed += 1,
+                        Err(e) if is_deferred_core3_feature(&e) => {
+                            self.skipped_deferred_features += 1;
+                        }
+                        Err(CompileError::Decode(_)) | Err(CompileError::Validate(_)) => {
+                            self.passed += 1;
+                        }
+                        Err(other) => {
+                            self.failures.push(format!(
+                                "{rel_name}:{line}: assert_malformed ({message:?}) got unexpected error: {other}"
+                            ));
+                        }
                         Ok(_) => {
                             self.failures.push(format!(
                                 "{rel_name}:{line}: assert_malformed ({message:?}) unexpectedly decoded & compiled!"
@@ -985,6 +1011,7 @@ fn official_wasm_core3_spec_suite() {
 
     let mut total_passed = 0usize;
     let mut total_deferred = 0usize;
+    let mut total_text_only = 0usize;
     let mut files_run = 0usize;
     let mut all_failures: Vec<String> = Vec::new();
 
@@ -1002,11 +1029,12 @@ fn official_wasm_core3_spec_suite() {
         runner.run_file(&rel, &path);
         total_passed += runner.passed;
         total_deferred += runner.skipped_deferred_features;
+        total_text_only += runner.skipped_text_only;
         all_failures.extend(runner.failures);
     }
 
     eprintln!(
-        "WebAssembly Core 3.0 spec summary: {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {} failures",
+        "WebAssembly Core 3.0 spec summary: {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {total_text_only} text-only skipped, {} failures",
         all_failures.len()
     );
     if !all_failures.is_empty() {

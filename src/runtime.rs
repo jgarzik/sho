@@ -443,35 +443,38 @@ impl From<GuestMemoryError> for HostError {
 
 /// Safe view handed to registered host functions when invoked by guest WASM.
 ///
-/// Borrows only the disjoint store fields a host callback may touch
-/// (`caller_mem_ids`, `memories`, `tags`, `exns`, `store_rt`, `pending_trap`)
-/// so `rt_call_host` invokes the callback directly without cloning `Arc`s or
-/// aliasing `Store`.
+/// Holds an exclusive borrow of the active [`Store`] alongside the calling
+/// instance index so host callbacks can access guest linear memories, charge
+/// fuel, allocate exceptions, and (for trusted kernel opcodes) dynamically
+/// instantiate validated modules inside the caller's store with zero aliasing.
 pub struct HostCaller<'a> {
-    store_id: u64,
-    caller_mem_ids: &'a [u32],
-    memories: &'a mut [Box<MemoryEntity>],
-    tags: &'a [TagEntity],
-    exns: &'a mut ExnTable,
-    total_funcs: usize,
-    store_rt: &'a mut StoreRuntime,
+    store: &'a mut Store,
+    caller_inst_id: Option<usize>,
     caller_ctx: *mut VmCtx,
-    pending_trap: &'a mut Option<TrapCode>,
+}
+
+/// Table slots registered for exported functions of a dynamically instantiated
+/// module inside a domain's [`Store`].
+pub(crate) struct DynamicInstResult {
+    pub table_addr: Option<u32>,
+    pub slots: Vec<u32>,
 }
 
 impl<'a> HostCaller<'a> {
     /// Immutable slice over committed bytes of linear memory `mem_idx`.
     #[inline]
     pub fn memory(&self, mem_idx: usize) -> Option<&[u8]> {
-        let addr = *self.caller_mem_ids.get(mem_idx)? as usize;
-        Some(self.memories[addr].mem.as_slice())
+        let inst_id = self.caller_inst_id?;
+        let addr = *self.store.instances.get(inst_id)?.memory_ids.get(mem_idx)? as usize;
+        Some(self.store.memories[addr].mem.as_slice())
     }
 
     /// Mutable slice over committed bytes of linear memory `mem_idx`.
     #[inline]
     pub fn memory_mut(&mut self, mem_idx: usize) -> Option<&mut [u8]> {
-        let addr = *self.caller_mem_ids.get(mem_idx)? as usize;
-        Some(self.memories[addr].mem.as_mut_slice())
+        let inst_id = self.caller_inst_id?;
+        let addr = *self.store.instances.get(inst_id)?.memory_ids.get(mem_idx)? as usize;
+        Some(self.store.memories[addr].mem.as_mut_slice())
     }
 
     /// Reads a UTF-8 slice from linear memory `0`.
@@ -502,12 +505,12 @@ impl<'a> HostCaller<'a> {
     /// Charges `units` of execution fuel from the running store, yielding on
     /// slice exhaustion and trapping with [`Trap::OutOfFuel`] if the budget runs dry.
     pub fn consume_fuel(&mut self, units: u64) -> Result<(), Trap> {
-        // SAFETY: `self.store_rt` is exclusively borrowed and `self.caller_ctx`
+        // SAFETY: `self.store.store_rt` is exclusively borrowed and `self.caller_ctx`
         // is forwarded opaquely only to the optional `fuel_yield_hook`.
-        match unsafe { consume_fuel_units_rt(self.store_rt, self.caller_ctx, units) } {
+        match unsafe { consume_fuel_units_rt(&mut self.store.store_rt, self.caller_ctx, units) } {
             Ok(()) => Ok(()),
             Err(code) => {
-                *self.pending_trap = Some(code);
+                self.store.pending_trap = Some(code);
                 Err(code.into_trap(None))
             }
         }
@@ -516,52 +519,176 @@ impl<'a> HostCaller<'a> {
     /// Allocates a new WebAssembly exception in this store with `tag` and `fields`
     /// that the host callback can throw via `Err(HostError::throw(exn))`.
     pub fn new_exception(&mut self, tag: TagHandle, fields: &[Val]) -> Result<ExnRef, LinkError> {
-        allocate_host_exception(
-            self.store_id,
-            self.tags,
-            self.exns,
-            self.total_funcs,
-            tag,
-            fields,
-        )
+        self.store.new_exception(tag, fields)
     }
 
     /// Returns the [`TagHandle`] of an existing exception in this store.
     pub fn exception_tag(&self, exn: ExnRef) -> Option<TagHandle> {
-        if exn.store_id != self.store_id {
-            return None;
-        }
-        self.exns.get(exn.id).map(|e| TagHandle {
-            store_id: self.store_id,
-            id: e.tag_addr,
-        })
+        self.store.exception_tag(exn)
     }
 
     /// Returns the typed payload values of an existing exception in this store.
     pub fn exception_fields(&self, exn: ExnRef) -> Option<Vec<Val>> {
-        if exn.store_id != self.store_id {
-            return None;
-        }
-        let e = self.exns.get(exn.id)?;
-        let tag = self.tags.get(e.tag_addr as usize)?;
-        Some(
-            tag.params
-                .iter()
-                .zip(e.fields.iter())
-                .map(|(&ty, &slot)| Val::from_slot(self.store_id, ty, slot))
-                .collect(),
-        )
+        self.store.exception_fields(exn)
     }
 
     /// Returns true if the hosting kernel has requested cancellation of this domain.
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.store_rt.is_cancelled()
+        self.store.store_rt.is_cancelled()
     }
 
     /// Records a clean `Trap::Cancelled` unwind once this host callback returns.
     pub(crate) fn mark_cancelled(&mut self) {
-        *self.pending_trap = Some(TrapCode::Cancelled);
+        self.store.pending_trap = Some(TrapCode::Cancelled);
     }
+
+    /// Records a pending aborting trap code (e.g. `OutOfFuel` / `Cancelled`)
+    /// so `rt_call_host` unwinds the domain immediately on return.
+    pub(crate) fn set_pending_trap(&mut self, code: TrapCode) {
+        self.store.pending_trap = Some(code);
+    }
+
+    /// Instantiates `compiled` inside the calling domain's [`Store`], linking
+    /// strictly against the calling instance's own exports under `"env"` (zero
+    /// ambient authority) and registering all exported functions of the new
+    /// instance into the caller's exported `funcref` table (`__indirect_function_table`
+    /// or first exported `funcref` table).
+    pub(crate) fn instantiate_linked_to_caller(
+        &mut self,
+        compiled: Arc<CompiledModule>,
+        free_slots: &mut Vec<(u32, u32)>,
+    ) -> Result<DynamicInstResult, LinkError> {
+        let Some(caller_idx) = self.caller_inst_id else {
+            return Err(LinkError::ExportNotFound("caller instance".to_owned()));
+        };
+        let caller_inst = InstanceId {
+            store_id: self.store.id,
+            id: caller_idx as u32,
+        };
+
+        // Build strictly scoped imports containing ONLY the caller's own exports under "env".
+        let mut imports = Imports::new();
+        imports.add_instance("env", self.store, caller_inst);
+
+        // Locate the caller's exported `funcref` table if the dynamic module exports functions.
+        let num_exported_funcs = compiled.exported_func_count();
+        let target_table_addr = if num_exported_funcs > 0 {
+            let addr = find_caller_funcref_table(self.store, caller_inst)
+                .ok_or_else(|| LinkError::ExportNotFound("__indirect_function_table".to_owned()))?;
+            Some(addr)
+        } else {
+            None
+        };
+
+        // Instantiate inside the caller's Store and execute `start` (if any).
+        let new_inst = self.store.instantiate_unstarted(compiled, &imports)?;
+        if let Err(trap) = self.store.run_start(new_inst) {
+            return Err(LinkError::Trap(trap));
+        }
+
+        // Collect all exported `FuncHandle`s of the new instance in export order.
+        let exported_funcs: Vec<u32> = self
+            .store
+            .exports(new_inst)
+            .into_iter()
+            .filter_map(|(_, ev)| match ev {
+                ExternVal::Func(h) => Some(h.id),
+                _ => None,
+            })
+            .collect();
+
+        // Re-validate table capacity & limits AFTER `instantiate_unstarted` and
+        // `run_start` (closing TOCTOU windows) and reserve upfront so slot
+        // registration is atomic and infallible.
+        let mut slots = Vec::with_capacity(exported_funcs.len());
+        if let Some(table_addr) = target_table_addr {
+            let reusable = free_slots.iter().filter(|&&(t, _)| t == table_addr).count();
+            let growth_needed = exported_funcs.len().saturating_sub(reusable);
+            if growth_needed > 0 {
+                let tab = &mut self.store.tables[table_addr as usize];
+                let new_len = (tab.elems.len() as u64)
+                    .checked_add(growth_needed as u64)
+                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+                // Wire ABI reports slot indices as `u32`, so enforce `u32::MAX` even on Table64.
+                if new_len > u64::from(u32::MAX) {
+                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
+                }
+                if let Some(max) = tab.max
+                    && new_len > max
+                {
+                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
+                }
+                let growth_u32 = u32::try_from(growth_needed)
+                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+                let new_total = self
+                    .store
+                    .total_table_elements
+                    .checked_add(growth_u32)
+                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+                if new_total > self.store.max_table_elements {
+                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
+                }
+                tab.elems
+                    .try_reserve(growth_needed)
+                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+            }
+            let tab = &mut self.store.tables[table_addr as usize];
+            for func_addr in exported_funcs {
+                if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
+                    let (_, slot_idx) = free_slots.swap_remove(pos);
+                    tab.elems[slot_idx as usize] = RawVal(u64::from(func_addr));
+                    slots.push(slot_idx);
+                } else {
+                    let slot_idx = tab.elems.len() as u32;
+                    tab.elems.push(RawVal(u64::from(func_addr)));
+                    self.store.total_table_elements += 1;
+                    slots.push(slot_idx);
+                }
+            }
+        }
+
+        self.store.sync_runtime_pointers();
+        Ok(DynamicInstResult {
+            table_addr: target_table_addr,
+            slots,
+        })
+    }
+
+    /// Overwrites dynamically registered table slots back to `NULL_REF` on
+    /// `OP_MODULE_UNLOAD` so stale indirect calls trap with `UninitializedElement`.
+    pub(crate) fn clear_dynamic_table_slots(&mut self, slots: &[(u32, u32)]) {
+        for &(table_addr, slot_idx) in slots {
+            if let Some(tab) = self.store.tables.get_mut(table_addr as usize)
+                && let Some(elem) = tab.elems.get_mut(slot_idx as usize)
+            {
+                *elem = RawVal::NULL_REF;
+            }
+        }
+    }
+}
+
+/// Finds the caller instance's exported `funcref` table, preferring
+/// `"__indirect_function_table"` and falling back to its first exported `FuncRef` table.
+fn find_caller_funcref_table(store: &Store, caller_inst: InstanceId) -> Option<u32> {
+    if let Some(ExternVal::Table(h)) = store.export(caller_inst, "__indirect_function_table")
+        && store
+            .tables
+            .get(h.id as usize)
+            .is_some_and(|t| t.elem_type == RefType::FuncRef)
+    {
+        return Some(h.id);
+    }
+    for (_, ev) in store.exports(caller_inst) {
+        if let ExternVal::Table(h) = ev
+            && store
+                .tables
+                .get(h.id as usize)
+                .is_some_and(|t| t.elem_type == RefType::FuncRef)
+        {
+            return Some(h.id);
+        }
+    }
+    None
 }
 
 /// Opaque handle to a WebAssembly instance living inside a [`Store`].
@@ -2461,40 +2588,36 @@ impl Store {
         results: &mut [Val],
     ) -> Result<(), Trap> {
         let store_id = self.id;
-        let total_funcs = self.funcs.len();
         self.last_host_error = None;
         self.pending_trap = None;
         self.sync_runtime_pointers();
 
-        let entry = &self.funcs[func_addr as usize];
-        let FuncKind::Host { callback } = &entry.kind else {
-            unreachable!("checked Host");
+        let callback = {
+            let entry = &self.funcs[func_addr as usize];
+            let FuncKind::Host { callback } = &entry.kind else {
+                unreachable!("checked Host");
+            };
+            for (slot, &ty) in results.iter_mut().zip(entry.ty.results.iter()) {
+                *slot = Val::default_for(ty);
+            }
+            Arc::clone(callback)
         };
-        for (slot, &ty) in results.iter_mut().zip(entry.ty.results.iter()) {
-            *slot = Val::default_for(ty);
-        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut caller = HostCaller {
-                store_id,
-                caller_mem_ids: &[],
-                memories: &mut self.memories,
-                tags: &self.tags,
-                exns: &mut self.exns,
-                total_funcs,
-                store_rt: &mut self.store_rt,
+                store: self,
+                caller_inst_id: None,
                 caller_ctx: ptr::null_mut(),
-                pending_trap: &mut self.pending_trap,
             };
             callback(&mut caller, args, results)
         }));
         if let Some(code) = self.pending_trap.take() {
             return Err(code.into_trap(None));
         }
+        let total_funcs = self.funcs.len();
         match outcome {
             Ok(Ok(())) => {
-                for (i, (&val, &expected)) in
-                    results.iter().zip(entry.ty.results.iter()).enumerate()
-                {
+                let result_tys = &self.funcs[func_addr as usize].ty.results;
+                for (i, (&val, &expected)) in results.iter().zip(result_tys.iter()).enumerate() {
                     if let Err(err) =
                         validate_host_val(i, val, expected, store_id, total_funcs, &self.exns)
                     {
@@ -2530,7 +2653,13 @@ impl Store {
         results: &mut [Val],
     ) -> Result<(), Trap> {
         ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
-        if !self.on_external_fiber && self.owned_stack.is_none() {
+        // Snapshot the outer `TrapFrame` recovery registers so re-entrant
+        // execution (such as a dynamic module's `start` function inside
+        // `OP_MODULE_INSTANTIATE`) restores the caller's live recovery context
+        // instead of clobbering it or re-initializing `owned_stack`.
+        let prev_tf = *self.trap_frame;
+        let on_guarded_stack = self.on_external_fiber || prev_tf.active != 0;
+        if !on_guarded_stack && self.owned_stack.is_none() {
             let stack =
                 FiberStack::new(self.stack_bytes).map_err(|e| Trap::HostError(e.to_string()))?;
             self.apply_stack_bounds(stack.bounds());
@@ -2556,10 +2685,10 @@ impl Store {
         // `self` mutations so provenance is fresh under Stacked/Tree Borrows.
         self.sync_runtime_pointers();
 
-        let code = if self.on_external_fiber {
+        let code = if on_guarded_stack {
             let trap_frame_ptr = self.store_rt.trap_frame;
             let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
-            // SAFETY: Already executing on the kernel's guarded `FiberStack`.
+            // SAFETY: Already executing on a guarded fiber stack.
             unsafe {
                 (enter_jit_fn())(
                     trap_frame_ptr,
@@ -2596,10 +2725,28 @@ impl Store {
             call_state.code
         };
 
+        let trapped_fuel =
+            (self.trap_frame.has_trapped_fuel != 0).then_some(self.trap_frame.trapped_fuel);
+        self.trap_frame.has_trapped_fuel = 0;
+
+        // Restore outer recovery context if this was a re-entrant call, preserving
+        // any newly registered `code_ranges` / `mem_slabs`.
+        if prev_tf.active != 0 {
+            self.trap_frame.active = prev_tf.active;
+            self.trap_frame.recover_rip = prev_tf.recover_rip;
+            self.trap_frame.saved_rsp = prev_tf.saved_rsp;
+            self.trap_frame.saved_rbp = prev_tf.saved_rbp;
+            self.trap_frame.saved_rbx = prev_tf.saved_rbx;
+            self.trap_frame.saved_r12 = prev_tf.saved_r12;
+            self.trap_frame.saved_r13 = prev_tf.saved_r13;
+            self.trap_frame.saved_r14 = prev_tf.saved_r14;
+            self.trap_frame.saved_r15 = prev_tf.saved_r15;
+            self.sync_runtime_pointers();
+        }
+
         if code != 0 {
-            if self.trap_frame.has_trapped_fuel != 0 {
-                self.store_rt.fuel_remaining = self.trap_frame.trapped_fuel;
-                self.trap_frame.has_trapped_fuel = 0;
+            if let Some(tfuel) = trapped_fuel {
+                self.store_rt.fuel_remaining = tfuel;
             }
             let tc = TrapCode::from_u64(code);
             if tc == TrapCode::UncaughtException {
@@ -3175,113 +3322,122 @@ pub(crate) unsafe extern "C" fn rt_call_host(
             let store_ptr = (*(*ctx).store_rt).store;
             let store = &mut *store_ptr;
             let store_id = store.id;
-            let total_funcs = store.funcs.len();
             store.pending_trap = None;
-
-            // Disjoint field borrows on `store`: `entry` (`store.funcs`),
-            // `caller_mem_ids` (`store.instances`), `store.call_args`,
-            // `store.call_rets`, and `HostCaller` (`store.memories`,
-            // `store.tags`, `store.exns`, `store.total_exn_slots`,
-            // `store.store_rt`, `store.pending_trap`).
-            let entry = &store.funcs[func_addr as usize];
-            let FuncKind::Host { callback } = &entry.kind else {
-                return Err(TrapCode::HostError);
-            };
-            let num_params = entry.ty.params.len();
-            let num_results = entry.ty.results.len();
 
             let mut stack_args = [Val::I32(0); 8];
             let mut heap_args: Vec<Val> = Vec::new();
-            let args: &[Val] = if num_params <= stack_args.len() {
-                for (i, &ty) in entry.ty.params.iter().enumerate() {
-                    stack_args[i] = Val::from_slot(store_id, ty, store.call_args[i]);
-                }
-                &stack_args[..num_params]
-            } else {
-                heap_args.reserve_exact(num_params);
-                for (i, &ty) in entry.ty.params.iter().enumerate() {
-                    heap_args.push(Val::from_slot(store_id, ty, store.call_args[i]));
-                }
-                &heap_args
-            };
-
             let mut stack_rets = [Val::I32(0); 8];
             let mut heap_rets: Vec<Val> = Vec::new();
-            let rets: &mut [Val] = if num_results <= stack_rets.len() {
-                for (i, &ty) in entry.ty.results.iter().enumerate() {
-                    stack_rets[i] = Val::default_for(ty);
+            let (callback, num_params, num_results) = {
+                let entry = &store.funcs[func_addr as usize];
+                let FuncKind::Host { callback } = &entry.kind else {
+                    return Err(TrapCode::HostError);
+                };
+                let np = entry.ty.params.len();
+                let nr = entry.ty.results.len();
+                if np <= stack_args.len() {
+                    for (i, &ty) in entry.ty.params.iter().enumerate() {
+                        stack_args[i] = Val::from_slot(store_id, ty, store.call_args[i]);
+                    }
+                } else {
+                    heap_args.reserve_exact(np);
+                    for (i, &ty) in entry.ty.params.iter().enumerate() {
+                        heap_args.push(Val::from_slot(store_id, ty, store.call_args[i]));
+                    }
                 }
+                if nr <= stack_rets.len() {
+                    for (i, &ty) in entry.ty.results.iter().enumerate() {
+                        stack_rets[i] = Val::default_for(ty);
+                    }
+                } else {
+                    heap_rets.reserve_exact(nr);
+                    for &ty in entry.ty.results.iter() {
+                        heap_rets.push(Val::default_for(ty));
+                    }
+                }
+                (Arc::clone(callback), np, nr)
+            };
+
+            let args: &[Val] = if num_params <= stack_args.len() {
+                &stack_args[..num_params]
+            } else {
+                &heap_args
+            };
+            let rets: &mut [Val] = if num_results <= stack_rets.len() {
                 &mut stack_rets[..num_results]
             } else {
-                heap_rets.reserve_exact(num_results);
-                for &ty in entry.ty.results.iter() {
-                    heap_rets.push(Val::default_for(ty));
-                }
                 &mut heap_rets
             };
 
-            let caller_mem_ids: &[u32] = store
-                .instances
-                .get(caller_inst_id)
-                .map_or(&[], |inst| &inst.memory_ids);
-
             let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut caller = HostCaller {
-                    store_id,
-                    caller_mem_ids,
-                    memories: &mut store.memories,
-                    tags: &store.tags,
-                    exns: &mut store.exns,
-                    total_funcs,
-                    store_rt: &mut store.store_rt,
+                    store,
+                    caller_inst_id: Some(caller_inst_id),
                     caller_ctx: ctx,
-                    pending_trap: &mut store.pending_trap,
                 };
                 callback(&mut caller, args, rets)
             }));
 
-            if let Some(code) = store.pending_trap.take() {
-                return Err(code);
-            }
-            match call_outcome {
-                Ok(Ok(())) => {
-                    for (i, (&val, &expected)) in
-                        rets.iter().zip(entry.ty.results.iter()).enumerate()
-                    {
-                        if let Err(err) =
-                            validate_host_val(i, val, expected, store_id, total_funcs, &store.exns)
+            let outcome = if let Some(code) = store.pending_trap.take() {
+                Err(code)
+            } else {
+                let total_funcs = store.funcs.len();
+                match call_outcome {
+                    Ok(Ok(())) => {
+                        let result_tys = &store.funcs[func_addr as usize].ty.results;
+                        let mut valid_err = None;
+                        for (i, (&val, &expected)) in rets.iter().zip(result_tys.iter()).enumerate()
                         {
+                            if let Err(err) = validate_host_val(
+                                i,
+                                val,
+                                expected,
+                                store_id,
+                                total_funcs,
+                                &store.exns,
+                            ) {
+                                valid_err = Some(err);
+                                break;
+                            }
+                        }
+                        if let Some(err) = valid_err {
                             store.last_host_error =
                                 Some(format!("host import invalid return: {err}"));
-                            return Err(TrapCode::HostError);
+                            Err(TrapCode::HostError)
+                        } else {
+                            for (i, &v) in rets.iter().enumerate() {
+                                store.call_rets[i] = v.to_slot();
+                            }
+                            Ok(HostCallOutcome::Return(
+                                rets.first().map_or(0, |v| v.to_slot().lo),
+                            ))
                         }
                     }
-                    for (i, &v) in rets.iter().enumerate() {
-                        store.call_rets[i] = v.to_slot();
-                    }
-                    Ok(HostCallOutcome::Return(
-                        rets.first().map_or(0, |v| v.to_slot().lo),
-                    ))
-                }
-                Ok(Err(err)) => match err.thrown_exception() {
-                    Some(exn) => {
-                        if exn.store_id != store_id || !store.exns.contains(exn.id) {
-                            store.last_host_error =
-                                Some("host threw unknown exception handle".to_owned());
-                            return Err(TrapCode::HostError);
+                    Ok(Err(err)) => match err.thrown_exception() {
+                        Some(exn) => {
+                            if exn.store_id != store_id || !store.exns.contains(exn.id) {
+                                store.last_host_error =
+                                    Some("host threw unknown exception handle".to_owned());
+                                Err(TrapCode::HostError)
+                            } else {
+                                Ok(HostCallOutcome::Throw(exn))
+                            }
                         }
-                        Ok(HostCallOutcome::Throw(exn))
-                    }
-                    None => {
-                        store.last_host_error = Some(err.into_string());
+                        None => {
+                            store.last_host_error = Some(err.into_string());
+                            Err(TrapCode::HostError)
+                        }
+                    },
+                    Err(payload) => {
+                        store.last_host_error = Some(format_panic_payload(payload));
                         Err(TrapCode::HostError)
                     }
-                },
-                Err(payload) => {
-                    store.last_host_error = Some(format_panic_payload(payload));
-                    Err(TrapCode::HostError)
                 }
-            }
+            };
+            // Final operation on `store`: refresh raw pointers in `store_rt` so
+            // JIT code observes valid provenance after any child reborrow inside `callback`.
+            store.sync_runtime_pointers();
+            outcome
         })
     };
     match outcome {

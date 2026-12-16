@@ -1,0 +1,890 @@
+//! Guest-managed tracing mark-sweep garbage collector, linear-memory shadow
+//! root stack, hidden-class object shapes, and heap object representations.
+//!
+//! Collects cyclic object, array, prototype, closure-environment, `Map`, and
+//! `Set` graphs deterministically with zero `Rc`/`RefCell` leaks.
+
+use crate::value::{GcRef, JsValue, ShapeId, SymId};
+
+/// Fixed capacity of the 16-byte-aligned linear-memory shadow root stack
+/// (`16_384 * 16 = 256 KiB`). Because the backing buffer never reallocates,
+/// compiled WASM functions cache its linear-memory base address in their
+/// prologue for direct inline slot loads/stores while keeping every live
+/// value precisely GC-rooted.
+pub const SHADOW_STACK_CAPACITY: usize = 16_384;
+
+/// Initial object count before the first automatic mark-sweep cycle.
+const INITIAL_GC_THRESHOLD: usize = 2_048;
+
+/// Property descriptor attribute bitmask (ECMA-262 6.1.7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PropertyAttrs(u8);
+
+impl PropertyAttrs {
+    pub const NONE: Self = Self(0);
+    pub const WRITABLE: Self = Self(1 << 0);
+    pub const ENUMERABLE: Self = Self(1 << 1);
+    pub const CONFIGURABLE: Self = Self(1 << 2);
+    pub const ACCESSOR: Self = Self(1 << 3);
+
+    /// Standard ordinary data property (`{ writable: true, enumerable: true, configurable: true }`).
+    pub const DATA_DEFAULT: Self =
+        Self(Self::WRITABLE.0 | Self::ENUMERABLE.0 | Self::CONFIGURABLE.0);
+
+    /// Built-in method / non-enumerable configurable data property
+    /// (`{ writable: true, enumerable: false, configurable: true }`).
+    pub const METHOD_DEFAULT: Self = Self(Self::WRITABLE.0 | Self::CONFIGURABLE.0);
+
+    /// Read-only constant property (`{ writable: false, enumerable: false, configurable: false }`).
+    pub const CONST_HIDDEN: Self = Self(0);
+
+    #[inline]
+    pub const fn new(writable: bool, enumerable: bool, configurable: bool) -> Self {
+        let mut bits = 0u8;
+        if writable {
+            bits |= Self::WRITABLE.0;
+        }
+        if enumerable {
+            bits |= Self::ENUMERABLE.0;
+        }
+        if configurable {
+            bits |= Self::CONFIGURABLE.0;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn accessor(enumerable: bool, configurable: bool) -> Self {
+        let mut bits = Self::ACCESSOR.0;
+        if enumerable {
+            bits |= Self::ENUMERABLE.0;
+        }
+        if configurable {
+            bits |= Self::CONFIGURABLE.0;
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn writable(self) -> bool {
+        (self.0 & Self::WRITABLE.0) != 0
+    }
+
+    #[inline]
+    pub const fn enumerable(self) -> bool {
+        (self.0 & Self::ENUMERABLE.0) != 0
+    }
+
+    #[inline]
+    pub const fn configurable(self) -> bool {
+        (self.0 & Self::CONFIGURABLE.0) != 0
+    }
+
+    #[inline]
+    pub const fn is_accessor(self) -> bool {
+        (self.0 & Self::ACCESSOR.0) != 0
+    }
+}
+
+/// Property storage slot inside a [`JsObject`].
+#[derive(Clone, Copy, Debug)]
+pub enum PropertySlot {
+    Data(JsValue),
+    Accessor { getter: JsValue, setter: JsValue },
+    Deleted,
+}
+
+/// Property entry stored in a [`Shape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeProp {
+    pub key: SymId,
+    pub slot: u32,
+    pub attrs: PropertyAttrs,
+}
+
+/// Hidden class / object shape describing property insertion order, slot
+/// offsets, and descriptor attributes shared across structurally identical
+/// objects.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub props: Vec<ShapeProp>,
+    pub next_slot: u32,
+    transitions: Vec<(SymId, PropertyAttrs, ShapeId)>,
+}
+
+/// Arena of immutable object [`Shape`]s with cached transition edges.
+pub struct ShapeTable {
+    shapes: Vec<Shape>,
+}
+
+impl Default for ShapeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShapeTable {
+    /// Empty root shape shared by newly allocated objects.
+    pub const EMPTY: ShapeId = ShapeId(0);
+
+    pub fn new() -> Self {
+        Self {
+            shapes: vec![Shape {
+                props: Vec::new(),
+                next_slot: 0,
+                transitions: Vec::new(),
+            }],
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, id: ShapeId) -> &Shape {
+        &self.shapes[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn lookup(&self, id: ShapeId, key: SymId) -> Option<ShapeProp> {
+        self.shapes[id.0 as usize]
+            .props
+            .iter()
+            .copied()
+            .find(|p| p.key == key)
+    }
+
+    /// Follows or creates a cached hidden-class transition adding `key` with `attrs`.
+    /// Returns `(new_shape_id, slot_index)`.
+    pub fn transition_add(
+        &mut self,
+        from: ShapeId,
+        key: SymId,
+        attrs: PropertyAttrs,
+    ) -> (ShapeId, usize) {
+        if let Some(&(_, _, target)) = self.shapes[from.0 as usize]
+            .transitions
+            .iter()
+            .find(|&&(k, a, _)| k == key && a == attrs)
+        {
+            let slot = self.shapes[target.0 as usize]
+                .props
+                .last()
+                .expect("transition target non-empty")
+                .slot as usize;
+            return (target, slot);
+        }
+
+        let slot = self.shapes[from.0 as usize].next_slot;
+        let mut props = self.shapes[from.0 as usize].props.clone();
+        props.push(ShapeProp { key, slot, attrs });
+        let new_id = ShapeId(self.shapes.len() as u32);
+        self.shapes.push(Shape {
+            props,
+            next_slot: slot + 1,
+            transitions: Vec::new(),
+        });
+        // Cap transition fan-out on dictionary-like shapes to keep shape table bounded.
+        if self.shapes[from.0 as usize].transitions.len() < 32 {
+            self.shapes[from.0 as usize]
+                .transitions
+                .push((key, attrs, new_id));
+        }
+        (new_id, slot as usize)
+    }
+
+    /// Creates a shape derived from `from` with `key`'s attributes updated to `new_attrs`.
+    pub fn transition_reconfigure(
+        &mut self,
+        from: ShapeId,
+        key: SymId,
+        new_attrs: PropertyAttrs,
+    ) -> ShapeId {
+        let mut props = self.shapes[from.0 as usize].props.clone();
+        let next_slot = self.shapes[from.0 as usize].next_slot;
+        if let Some(p) = props.iter_mut().find(|p| p.key == key) {
+            p.attrs = new_attrs;
+        }
+        let new_id = ShapeId(self.shapes.len() as u32);
+        self.shapes.push(Shape {
+            props,
+            next_slot,
+            transitions: Vec::new(),
+        });
+        new_id
+    }
+
+    /// Creates a shape derived from `from` with `key` removed (retaining existing slot offsets).
+    pub fn transition_delete(&mut self, from: ShapeId, key: SymId) -> (ShapeId, Option<usize>) {
+        let cur = &self.shapes[from.0 as usize];
+        let Some(pos) = cur.props.iter().position(|p| p.key == key) else {
+            return (from, None);
+        };
+        let slot = cur.props[pos].slot as usize;
+        let mut props = cur.props.clone();
+        props.remove(pos);
+        let next_slot = cur.next_slot;
+        let new_id = ShapeId(self.shapes.len() as u32);
+        self.shapes.push(Shape {
+            props,
+            next_slot,
+            transitions: Vec::new(),
+        });
+        (new_id, Some(slot))
+    }
+}
+
+/// Built-in native function identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeFn {
+    // Global functions
+    ParseInt,
+    ParseFloat,
+    IsNaN,
+    IsFinite,
+    Eval,
+    FunctionCtor,
+    // Console & sho IPC
+    ConsoleLog,
+    IpcSend,
+    IpcRecv,
+    // Object constructor & prototype
+    ObjectCtor,
+    ObjectCreate,
+    ObjectDefineProperty,
+    ObjectGetOwnPropertyDescriptor,
+    ObjectGetOwnPropertyNames,
+    ObjectGetPrototypeOf,
+    ObjectSetPrototypeOf,
+    ObjectKeys,
+    ObjectValues,
+    ObjectEntries,
+    ObjectAssign,
+    ObjectFreeze,
+    ObjectIsFrozen,
+    ObjectHasOwn,
+    ObjectIs,
+    ObjectProtoHasOwnProperty,
+    ObjectProtoToString,
+    ObjectProtoValueOf,
+    // Function prototype
+    FunctionProtoCall,
+    FunctionProtoApply,
+    FunctionProtoBind,
+    FunctionProtoToString,
+    // Array constructor & prototype
+    ArrayCtor,
+    ArrayIsArray,
+    ArrayFrom,
+    ArrayOf,
+    ArrayProtoPush,
+    ArrayProtoPop,
+    ArrayProtoShift,
+    ArrayProtoUnshift,
+    ArrayProtoSlice,
+    ArrayProtoSplice,
+    ArrayProtoConcat,
+    ArrayProtoJoin,
+    ArrayProtoIndexOf,
+    ArrayProtoLastIndexOf,
+    ArrayProtoIncludes,
+    ArrayProtoReverse,
+    ArrayProtoSort,
+    ArrayProtoMap,
+    ArrayProtoFilter,
+    ArrayProtoReduce,
+    ArrayProtoForEach,
+    ArrayProtoFind,
+    ArrayProtoFindIndex,
+    ArrayProtoSome,
+    ArrayProtoEvery,
+    ArrayProtoFlat,
+    ArrayProtoToString,
+    // String constructor & prototype
+    StringCtor,
+    StringFromCharCode,
+    StringProtoCharAt,
+    StringProtoCharCodeAt,
+    StringProtoSlice,
+    StringProtoSubstring,
+    StringProtoIndexOf,
+    StringProtoLastIndexOf,
+    StringProtoIncludes,
+    StringProtoStartsWith,
+    StringProtoEndsWith,
+    StringProtoSplit,
+    StringProtoTrim,
+    StringProtoTrimStart,
+    StringProtoTrimEnd,
+    StringProtoToUpperCase,
+    StringProtoToLowerCase,
+    StringProtoRepeat,
+    StringProtoReplace,
+    StringProtoReplaceAll,
+    StringProtoPadStart,
+    StringProtoPadEnd,
+    StringProtoToString,
+    // Number constructor & prototype
+    NumberCtor,
+    NumberIsNaN,
+    NumberIsFinite,
+    NumberIsInteger,
+    NumberIsSafeInteger,
+    NumberProtoToFixed,
+    NumberProtoToString,
+    // Boolean constructor & prototype
+    BooleanCtor,
+    BooleanProtoToString,
+    // Math
+    MathFloor,
+    MathCeil,
+    MathRound,
+    MathTrunc,
+    MathAbs,
+    MathSqrt,
+    MathPow,
+    MathMin,
+    MathMax,
+    MathSign,
+    MathClz32,
+    MathImul,
+    MathFround,
+    MathSin,
+    MathCos,
+    MathTan,
+    MathLog,
+    MathExp,
+    // JSON
+    JsonStringify,
+    JsonParse,
+    // Error constructors & prototype
+    ErrorCtor,
+    TypeErrorCtor,
+    ReferenceErrorCtor,
+    SyntaxErrorCtor,
+    RangeErrorCtor,
+    UriErrorCtor,
+    EvalErrorCtor,
+    ErrorProtoToString,
+    // Map & Set
+    MapCtor,
+    MapProtoGet,
+    MapProtoSet,
+    MapProtoHas,
+    MapProtoDelete,
+    MapProtoClear,
+    MapProtoForEach,
+    SetCtor,
+    SetProtoAdd,
+    SetProtoHas,
+    SetProtoDelete,
+    SetProtoClear,
+    SetProtoForEach,
+    // Symbol
+    SymbolCtor,
+}
+
+/// Callable function backing stored inside [`ObjectKind::Function`].
+#[derive(Clone, Debug)]
+pub enum JsFunction {
+    /// Compiled JS-to-WASM function registered in `__indirect_function_table`.
+    Compiled {
+        script_id: u32,
+        table_slot: u32,
+        arity: u32,
+        env: Option<GcRef>,
+        is_arrow: bool,
+        is_constructor: bool,
+        is_strict: bool,
+        name: SymId,
+    },
+    /// Built-in native runtime function.
+    Native {
+        func: NativeFn,
+        arity: u32,
+        is_constructor: bool,
+        name: SymId,
+    },
+    /// Function created via `Function.prototype.bind`.
+    Bound {
+        target: GcRef,
+        bound_this: JsValue,
+        bound_args: Vec<JsValue>,
+    },
+}
+
+/// Specialized internal representation attached to a [`JsObject`].
+#[derive(Clone, Debug)]
+pub enum ObjectKind {
+    Ordinary,
+    Array(Vec<JsValue>),
+    Function(JsFunction),
+    Error { name: SymId },
+    BoxedPrimitive(JsValue),
+    Map(Vec<(JsValue, JsValue)>),
+    Set(Vec<JsValue>),
+}
+
+/// GC-managed ECMAScript object with hidden-class shape, prototype link,
+/// own property slots, extensibility flag, and optional specialized payload.
+#[derive(Clone, Debug)]
+pub struct JsObject {
+    pub shape: ShapeId,
+    pub proto: Option<GcRef>,
+    pub slots: Vec<PropertySlot>,
+    pub extensible: bool,
+    pub kind: ObjectKind,
+}
+
+impl JsObject {
+    pub fn new_ordinary(proto: Option<GcRef>) -> Self {
+        Self {
+            shape: ShapeTable::EMPTY,
+            proto,
+            slots: Vec::new(),
+            extensible: true,
+            kind: ObjectKind::Ordinary,
+        }
+    }
+
+    pub fn new_array(proto: Option<GcRef>, elems: Vec<JsValue>) -> Self {
+        Self {
+            shape: ShapeTable::EMPTY,
+            proto,
+            slots: Vec::new(),
+            extensible: true,
+            kind: ObjectKind::Array(elems),
+        }
+    }
+
+    pub fn new_function(proto: Option<GcRef>, func: JsFunction) -> Self {
+        Self {
+            shape: ShapeTable::EMPTY,
+            proto,
+            slots: Vec::new(),
+            extensible: true,
+            kind: ObjectKind::Function(func),
+        }
+    }
+
+    #[inline]
+    pub fn is_callable(&self) -> bool {
+        matches!(self.kind, ObjectKind::Function(_))
+    }
+
+    #[inline]
+    pub fn is_array(&self) -> bool {
+        matches!(self.kind, ObjectKind::Array(_))
+    }
+}
+
+/// GC-managed closure capture environment holding indexed lexical cells.
+#[derive(Clone, Debug)]
+pub struct JsEnv {
+    pub parent: Option<GcRef>,
+    pub slots: Vec<JsValue>,
+}
+
+/// Tagged heap allocation stored in [`Heap`].
+#[derive(Clone, Debug)]
+pub enum HeapObj {
+    String(String),
+    Object(JsObject),
+    Env(JsEnv),
+}
+
+struct HeapSlot {
+    marked: bool,
+    obj: HeapObj,
+}
+
+/// Fixed-capacity 16-byte-aligned linear-memory shadow stack for precise GC
+/// rooting of active compiled JS frames, locals, temporaries, and arguments.
+///
+/// Backed by a raw heap allocation (`NonNull<JsValue>`) accessed exclusively
+/// through per-slot raw pointer reads/writes so compiled WASM functions can
+/// cache the mutable base pointer across `js_rt_*` callbacks without violating
+/// Rust slice aliasing rules.
+pub struct ShadowStack {
+    ptr: std::ptr::NonNull<JsValue>,
+    cap: usize,
+    sp: usize,
+}
+
+impl Default for ShadowStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ShadowStack {
+    fn drop(&mut self) {
+        let layout = std::alloc::Layout::array::<JsValue>(self.cap).expect("shadow stack layout");
+        // SAFETY: `self.ptr` was allocated once with this exact `layout` in `ShadowStack::new`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
+    }
+}
+
+impl ShadowStack {
+    pub fn new() -> Self {
+        let cap = SHADOW_STACK_CAPACITY;
+        let layout = std::alloc::Layout::array::<JsValue>(cap).expect("shadow stack layout");
+        // SAFETY: `cap > 0` and `size_of::<JsValue>() == 16`, so layout size is non-zero.
+        let raw = unsafe { std::alloc::alloc(layout).cast::<JsValue>() };
+        let ptr =
+            std::ptr::NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        for i in 0..cap {
+            // SAFETY: `i < cap` within the newly allocated buffer.
+            unsafe { ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
+        }
+        Self { ptr, cap, sp: 0 }
+    }
+
+    /// Stable mutable linear-memory base address of the shadow stack buffer.
+    #[inline]
+    pub fn base_ptr_mut(&self) -> *mut JsValue {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn sp(&self) -> usize {
+        self.sp
+    }
+
+    /// Reserves `count` zeroed (`JsValue::UNDEFINED`) root slots and returns their base index.
+    #[inline]
+    pub fn push_frame(&mut self, count: usize) -> Option<usize> {
+        let new_sp = self.sp.checked_add(count)?;
+        if new_sp > self.cap {
+            return None;
+        }
+        let base = self.sp;
+        for i in base..new_sp {
+            // SAFETY: `i < new_sp <= self.cap`.
+            unsafe { self.ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
+        }
+        self.sp = new_sp;
+        Some(base)
+    }
+
+    /// Pushes one rooted [`JsValue`] onto the shadow stack and returns its slot index.
+    #[inline]
+    pub fn push(&mut self, val: JsValue) -> Option<usize> {
+        if self.sp >= self.cap {
+            return None;
+        }
+        let idx = self.sp;
+        // SAFETY: `idx < self.cap`.
+        unsafe { self.ptr.as_ptr().add(idx).write(val) };
+        self.sp += 1;
+        Some(idx)
+    }
+
+    /// Restores the shadow stack pointer to `saved_sp`, clearing popped slots.
+    #[inline]
+    pub fn pop_to(&mut self, saved_sp: usize) {
+        debug_assert!(saved_sp <= self.sp);
+        for i in saved_sp..self.sp {
+            // SAFETY: `i < self.sp <= self.cap`.
+            unsafe { self.ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
+        }
+        self.sp = saved_sp;
+    }
+
+    #[inline]
+    pub fn get(&self, slot: usize) -> JsValue {
+        assert!(slot < self.cap, "shadow stack slot out of bounds");
+        // SAFETY: Bounds checked above.
+        unsafe { self.ptr.as_ptr().add(slot).read() }
+    }
+
+    #[inline]
+    pub fn set(&mut self, slot: usize, val: JsValue) {
+        assert!(slot < self.cap, "shadow stack slot out of bounds");
+        // SAFETY: Bounds checked above.
+        unsafe { self.ptr.as_ptr().add(slot).write(val) };
+    }
+
+    /// Visits every active rooted slot via raw reads (never forming a slice reference).
+    #[inline]
+    pub fn for_each_active(&self, mut f: impl FnMut(JsValue)) {
+        for i in 0..self.sp {
+            // SAFETY: `i < self.sp <= self.cap`.
+            f(unsafe { self.ptr.as_ptr().add(i).read() });
+        }
+    }
+}
+
+/// Arena-based tracing mark-sweep garbage collector.
+pub struct Heap {
+    slots: Vec<Option<HeapSlot>>,
+    free: Vec<u32>,
+    live_count: usize,
+    gc_threshold: usize,
+    pub collections: u64,
+    pub total_allocated: u64,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(256),
+            free: Vec::new(),
+            live_count: 0,
+            gc_threshold: INITIAL_GC_THRESHOLD,
+            collections: 0,
+            total_allocated: 0,
+        }
+    }
+
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    #[inline]
+    pub fn should_collect(&self) -> bool {
+        self.live_count >= self.gc_threshold
+    }
+
+    pub fn alloc(&mut self, obj: HeapObj) -> GcRef {
+        self.live_count += 1;
+        self.total_allocated += 1;
+        let entry = HeapSlot { marked: false, obj };
+        if let Some(id) = self.free.pop() {
+            self.slots[id as usize] = Some(entry);
+            GcRef(id)
+        } else {
+            let id = self.slots.len() as u32;
+            self.slots.push(Some(entry));
+            GcRef(id)
+        }
+    }
+
+    #[inline]
+    pub fn alloc_string(&mut self, s: String) -> GcRef {
+        self.alloc(HeapObj::String(s))
+    }
+
+    #[inline]
+    pub fn alloc_object(&mut self, obj: JsObject) -> GcRef {
+        self.alloc(HeapObj::Object(obj))
+    }
+
+    #[inline]
+    pub fn alloc_env(&mut self, env: JsEnv) -> GcRef {
+        self.alloc(HeapObj::Env(env))
+    }
+
+    #[inline]
+    pub fn get(&self, r: GcRef) -> &HeapObj {
+        &self.slots[r.0 as usize]
+            .as_ref()
+            .expect("dangling GcRef")
+            .obj
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, r: GcRef) -> &mut HeapObj {
+        &mut self.slots[r.0 as usize]
+            .as_mut()
+            .expect("dangling GcRef")
+            .obj
+    }
+
+    #[inline]
+    pub fn is_live(&self, r: GcRef) -> bool {
+        self.slots.get(r.0 as usize).is_some_and(Option::is_some)
+    }
+
+    #[inline]
+    pub fn get_string(&self, r: GcRef) -> &str {
+        match self.get(r) {
+            HeapObj::String(s) => s.as_str(),
+            _ => panic!("expected HeapObj::String"),
+        }
+    }
+
+    #[inline]
+    pub fn get_object(&self, r: GcRef) -> &JsObject {
+        match self.get(r) {
+            HeapObj::Object(o) => o,
+            _ => panic!("expected HeapObj::Object"),
+        }
+    }
+
+    #[inline]
+    pub fn get_object_mut(&mut self, r: GcRef) -> &mut JsObject {
+        match self.get_mut(r) {
+            HeapObj::Object(o) => o,
+            _ => panic!("expected HeapObj::Object"),
+        }
+    }
+
+    #[inline]
+    pub fn get_env(&self, r: GcRef) -> &JsEnv {
+        match self.get(r) {
+            HeapObj::Env(e) => e,
+            _ => panic!("expected HeapObj::Env"),
+        }
+    }
+
+    #[inline]
+    pub fn get_env_mut(&mut self, r: GcRef) -> &mut JsEnv {
+        match self.get_mut(r) {
+            HeapObj::Env(e) => e,
+            _ => panic!("expected HeapObj::Env"),
+        }
+    }
+
+    /// Executes a complete stop-the-world mark-sweep collection from `roots`,
+    /// reclaiming unreachable objects (including arbitrary reference cycles)
+    /// and returning the number of freed heap slots.
+    pub fn collect(&mut self, roots: &[GcRef]) -> usize {
+        let mut worklist: Vec<GcRef> = Vec::with_capacity(roots.len() * 2);
+        for &r in roots {
+            if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
+                && !slot.marked
+            {
+                slot.marked = true;
+                worklist.push(r);
+            }
+        }
+
+        while let Some(r) = worklist.pop() {
+            // Collect child references without holding a mutable borrow across mark pushes.
+            let mut children: Vec<GcRef> = Vec::new();
+            if let Some(Some(slot)) = self.slots.get(r.0 as usize) {
+                match &slot.obj {
+                    HeapObj::String(_) => {}
+                    HeapObj::Env(env) => {
+                        if let Some(p) = env.parent {
+                            children.push(p);
+                        }
+                        for &v in &env.slots {
+                            if let Some(c) = v.as_gc_ref() {
+                                children.push(c);
+                            }
+                        }
+                    }
+                    HeapObj::Object(obj) => {
+                        if let Some(p) = obj.proto {
+                            children.push(p);
+                        }
+                        for prop in &obj.slots {
+                            match *prop {
+                                PropertySlot::Data(v) => {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                PropertySlot::Accessor { getter, setter } => {
+                                    if let Some(c) = getter.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = setter.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                PropertySlot::Deleted => {}
+                            }
+                        }
+                        match &obj.kind {
+                            ObjectKind::Ordinary | ObjectKind::Error { .. } => {}
+                            ObjectKind::Array(elems) => {
+                                for &v in elems {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::Compiled { env: Some(e), .. }) => {
+                                children.push(*e);
+                            }
+                            ObjectKind::Function(JsFunction::Compiled { env: None, .. })
+                            | ObjectKind::Function(JsFunction::Native { .. }) => {}
+                            ObjectKind::Function(JsFunction::Bound {
+                                target,
+                                bound_this,
+                                bound_args,
+                            }) => {
+                                children.push(*target);
+                                if let Some(c) = bound_this.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                for &v in bound_args {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                            ObjectKind::BoxedPrimitive(v) => {
+                                if let Some(c) = v.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            ObjectKind::Map(entries) => {
+                                for &(k, v) in entries {
+                                    if let Some(c) = k.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                            ObjectKind::Set(entries) => {
+                                for &v in entries {
+                                    if let Some(c) = v.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for child in children {
+                if let Some(Some(slot)) = self.slots.get_mut(child.0 as usize)
+                    && !slot.marked
+                {
+                    slot.marked = true;
+                    worklist.push(child);
+                }
+            }
+        }
+
+        // Sweep unmarked slots into the O(1) free list.
+        let mut freed = 0usize;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(s) = slot {
+                if s.marked {
+                    s.marked = false;
+                } else {
+                    *slot = None;
+                    self.free.push(idx as u32);
+                    self.live_count -= 1;
+                    freed += 1;
+                }
+            }
+        }
+        self.collections += 1;
+        self.gc_threshold = (self.live_count.saturating_mul(2)).max(INITIAL_GC_THRESHOLD);
+        freed
+    }
+
+    /// Collects all `script_id`s still referenced by live compiled closures.
+    pub fn collect_live_script_ids(&self, out: &mut Vec<u32>) {
+        out.clear();
+        for slot in self.slots.iter().flatten() {
+            if let HeapObj::Object(obj) = &slot.obj
+                && let ObjectKind::Function(JsFunction::Compiled { script_id, .. }) = &obj.kind
+            {
+                out.push(*script_id);
+            }
+        }
+    }
+}

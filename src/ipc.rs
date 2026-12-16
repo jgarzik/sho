@@ -30,6 +30,7 @@ impl Rights {
     pub const SEND: Self = Self(1 << 0);
     pub const RECV: Self = Self(1 << 1);
     pub const LOG: Self = Self(1 << 2);
+    pub const CODE_LOAD: Self = Self(1 << 3);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -485,6 +486,7 @@ pub struct CapTable {
     /// O(1) free-list of vacated, non-retired slot indices ready for reuse.
     free_slots: Vec<u16>,
     allow_log: bool,
+    allow_code_load: bool,
 }
 
 impl CapTable {
@@ -500,6 +502,17 @@ impl CapTable {
     #[inline]
     pub fn allows_log(&self) -> bool {
         self.allow_log
+    }
+
+    /// Grants or revokes permission for the domain to dynamically compile,
+    /// instantiate, and unload WebAssembly modules via `sho.ring_enter`.
+    pub fn set_allow_code_load(&mut self, allow: bool) {
+        self.allow_code_load = allow;
+    }
+
+    #[inline]
+    pub fn allows_code_load(&self) -> bool {
+        self.allow_code_load
     }
 
     /// Inserts `endpoint` into the table in O(1) amortized time and returns its
