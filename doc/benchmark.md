@@ -25,6 +25,10 @@ runtime overhead:
    separate Layer A (`sho` WASM -> x64 JIT) from Layer B (`wasm/js` compiler,
    ABI, runtime, and GC).
 
+As `shojs` adds native `io_uring` filesystem and networking support (see
+[roadmap.md](roadmap.md)), the A/B harness extends to matched Node.js HTTP
+server and streaming file I/O workloads.
+
 Passing `--perf` collects Linux `perf stat` counters (`cycles`, `instructions`,
 IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
 `perf record` profiles using `SHO_DEBUG=perfmap` (`/tmp/perf-<pid>.map`) and

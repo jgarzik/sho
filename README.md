@@ -1,12 +1,29 @@
 # sho
 
-`sho` is a pure-Rust, x86-64-v3 Linux 6.1+ WebAssembly microkernel and
-embeddable execution substrate for a WASM-native headless browser. The core
+`sho` is a pure-Rust, x86-64-v3 Linux 6.1+ WebAssembly Core 3.0 microkernel,
+modular `.wasm` component toolkit, and embeddable runtime substrate. The core
 engine compiles WebAssembly directly to position-independent x86-64-v3 machine
 code with zero external WASM or compiler crates in the runtime, hosting
 isolated guest components (including `sho_js.wasm`, a pure-Rust JavaScript
 engine that compiles standard ECMAScript directly to WebAssembly at runtime) on
 a preemptive, `io_uring`-backed SMP scheduler.
+
+## Product family
+
+The repository builds toward four deliverables:
+
+- **`sho-lib`** (currently crate `sho`): embeddable x86-64-v3 WebAssembly
+  Core 3.0 engine and capability-checked `io_uring` microkernel.
+- **`sho-kit`** (currently `wasm/`): modular pure-Rust `.wasm` components
+  (JavaScript, RegExp, Unicode, and browser subsystems) culminating in a
+  browser.
+- **`shojs`** (near-term app; currently `sho-cli`, binary `sho`): Node.js-like
+  CLI runtime targeting >80% Node.js core parity for drop-in execution and A/B
+  testing and benchmarking against Node.js/V8.
+- **`websho`** (long-term app): headless web browser assembled from `sho-lib`
+  and `sho-kit`, controlled over high-speed WebSockets and Protocol Buffers.
+
+## Highlights
 
 Specializing for `x86-64-v3` Linux 6.1+ lets `sho` use hardware instructions
 and kernel primitives directly:
@@ -35,19 +52,25 @@ and kernel primitives directly:
   IPC, monotonic timers, UTC wall-clock time (`OP_CLOCK_NOW`), cancellation,
   and capability-gated dynamic WebAssembly compilation/linking/unloading
   (`OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`).
-- Full WebAssembly Core 3.0 execution (including WasmGC and typed function
-  references) verified against the official Core 3.0 `.wast` specification
-  suite and pure-Rust differential fuzzing (`examples/fuzz_runner.rs`), and
-  standard ECMAScript execution (compiled JS-to-WASM, ES2024 RegExp, Unicode
-  17.0.0, ES modules, `ShadowRealm`, `WebAssembly` JS API, and foundational
-  `Intl`/`Temporal`) verified against hash-locked upstream TC39 Test262 suites.
+- Complete WebAssembly Core 3.0 binary execution (including WasmGC and typed
+  function references, exceeding the >90% Wasm 3.0 milestone) verified against
+  the official Core 3.0 `.wast` specification suite and differential fuzzing
+  (`examples/fuzz_runner.rs`), plus standard ECMAScript execution (compiled
+  JS-to-WASM, ES2024 RegExp, Unicode 17.0.0, ES modules, `ShadowRealm`,
+  `WebAssembly` JS API, and foundational `Intl`/`Temporal`) verified against
+  hash-locked upstream TC39 Test262 suites on the path to >90% full standard
+  JS.
 
 ## Goals
 
-- Maintain a small, auditable, pure-Rust WebAssembly sandbox library (`sho`)
-  with minimal runtime dependencies (`libc` only).
-- Run first-party browser components as isolated WebAssembly domains behind
-  one capability-checked completion-ring ABI.
+- Maintain a small, auditable, pure-Rust WebAssembly engine library (`sho-lib`,
+  currently `sho`) with minimal runtime dependencies (`libc` only).
+- Deliver `shojs` as a near-term Node.js stand-in (>80% Node.js core parity)
+  with native Linux `io_uring` filesystem and networking performance that can
+  be A/B tested and benchmarked head-to-head against Node.js/V8.
+- Assemble `sho-kit` as a modular suite of zero-dependency pure-Rust `.wasm`
+  components that power both `shojs` and the long-term `websho` headless
+  browser (controlled via high-speed WebSockets and Protocol Buffers).
 - Eliminate cold-start overhead for built-in components by compiling them at
   build time into immutable ELF `.text`, `.data.rel.ro`, and `.rodata`.
 - Scale cleanly on multicore x86-64 hardware with per-core runqueues,
@@ -98,8 +121,9 @@ cargo test --workspace --release --locked
 
 | Reader | Start here |
 |---|---|
-| Architects | [DESIGN.md](DESIGN.md): WasmKit API, AOT, `io_uring`, JIT |
-| Contributors | [CONTRIBUTING.md](CONTRIBUTING.md): setup, tests, rules |
+| Architects | [DESIGN.md](DESIGN.md): product family, WasmKit API, AOT, `io_uring`, JIT |
+| Contributors | [CONTRIBUTING.md](CONTRIBUTING.md): setup, tests, dependency policy |
+| WASM module authors | [doc/wasm-modules.md](doc/wasm-modules.md): parallel `html`/`css`/`dom` guide |
 | Performance | [doc/benchmark.md](doc/benchmark.md): A/B harness and counters |
 | Planning | [doc/roadmap.md](doc/roadmap.md): open milestones and priorities |
 | Agents | [AGENTS.md](AGENTS.md): repository invariants |

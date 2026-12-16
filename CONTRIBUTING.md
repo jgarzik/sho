@@ -75,13 +75,19 @@ harness (`tools/bench-js` and `examples/js_bench.rs`).
 
 - **Target only x86-64-v3 Linux 6.1+.** Do not add cross-OS or
   cross-architecture portability layers.
-- **Pure Rust with minimal dependencies.** The core `sho` library crate
-  (`[dependencies]` and `[build-dependencies]`) is strictly `libc` only: do
-  not add C, C++, native build crates (`cc`, `cmake`, `bindgen`), or external
-  Rust WebAssembly crates. Thin CLI crates (`sho-cli`) may use pure-Rust CLI
-  libraries (`clap`), and external test harnesses (such as `wast`) are allowed
-  strictly in `[dev-dependencies]`. Pin Cargo dependencies to major versions
-  only.
+- **Pure Rust with opinionated minimal dependencies.**
+  - `sho-lib` (the core `sho` crate `[dependencies]` and `[build-dependencies]`)
+    is strictly pure Rust with `libc` only: no C, C++, native build crates
+    (`cc`, `cmake`, `bindgen`), or external Rust WebAssembly crates.
+  - `sho-kit` guest `.wasm` modules (`wasm/*`) default to zero Cargo
+    dependencies on `wasm32-unknown-unknown`.
+  - Thin application crates (`sho-cli`/`shojs`, `websho`) may use pure-Rust CLI
+    and protocol crates (such as `clap`). Violating the zero-dependency
+    preference for `sho-kit` or app crates is permitted only with pure-Rust
+    crates (zero C/C++/`*-sys`) when security or data clearly justify it (for
+    example, audited TLS/cryptography), preferring the app edge over `sho-kit`.
+  - Test harnesses (such as `wast`) belong strictly in `[dev-dependencies]`.
+    Pin Cargo dependencies to major versions only.
 - **Fail fast on missing features.** An unimplemented WebAssembly opcode or
   proposal must return an explicit error, never act as a no-op.
 - **Delete dead code.** Always delete obsolete code; never hide it behind
@@ -91,6 +97,8 @@ harness (`tools/bench-js` and `examples/js_bench.rs`).
   integration tests under `tests/`.
 - **Keep docs current.** Update affected documentation in the same commit as
   the code change. Wrap prose at 78–80 columns and use sentence-case headings.
+  For independent `sho-kit` `.wasm` module work (`html`, `css`, `dom`), follow
+  [doc/wasm-modules.md](doc/wasm-modules.md).
 - **Commit cleanly on `updates`.** Use small, logical, bisectable commits
   that each build and pass all checks. Never amend commits. Never create
   changelog files; git history is the changelog.

@@ -51,3 +51,7 @@ correctness, W^X, or SFI isolation.
    hash table on `Shape.props` above ~8 keys and box cold `ObjectKind`
    payloads out of the inline `HeapObj` enum so hot object headers stay in one
    cache line.
+8. **Zero-copy `Buffer` and HTTP parser fast paths.** Once `sho.ring_enter`
+   exposes async `io_uring` socket/file I/O for `shojs`, route `Buffer` slices
+   and HTTP/1.1 header parsing directly over shared linear-memory buffers to
+   minimize copies between kernel completions and JS handlers.
