@@ -5,7 +5,7 @@ embeddable execution substrate for a WASM-native headless browser. The core
 engine compiles WebAssembly directly to position-independent x86-64-v3 machine
 code with zero external WASM or compiler crates in the runtime, hosting
 isolated guest components (including `sho_js.wasm`, a pure-Rust JavaScript
-interpreter compiled into the `sho` binary at build time) on a preemptive,
+engine that compiles ES6+ directly to WebAssembly at runtime) on a preemptive,
 `io_uring`-backed SMP scheduler.
 
 Specializing for `x86-64-v3` Linux 6.1+ lets `sho` use hardware instructions
@@ -30,10 +30,12 @@ and kernel primitives directly:
 - Default-deny capability handles, an embedder-facing `io_uring`-backed
   `CompletionRing` (`as_raw_fd()` for external event loops), and one
   persistent guest kernel ABI (`sho.ring_enter`) covering logging, bounded
-  IPC, monotonic timers, and cancellation.
+  IPC, monotonic timers, cancellation, and capability-gated dynamic
+  WebAssembly compilation/linking/unloading (`OP_MODULE_COMPILE`,
+  `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`).
 - WebAssembly Core 3.0 wire grammar and execution verified against the
-  official Core 3.0 `.wast` specification suite, failing fast on deferred
-  proposals (WasmGC / typed function references).
+  official Core 3.0 `.wast` specification suite, and ES6+ JavaScript execution
+  verified against hash-locked upstream TC39 Test262 subsets.
 
 ## Goals
 

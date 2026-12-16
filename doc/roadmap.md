@@ -6,32 +6,23 @@ lives in [DESIGN.md](../DESIGN.md).
 
 ## 1. Production JavaScript engine and ECMAScript compliance
 
-Grow the sandboxed JavaScript guest (`wasm/js`) into a spec-compliant
-[ECMAScript](https://tc39.es/ecma262/) engine compiled directly to WebAssembly
-and executed natively on `sho`'s x86-64-v3 backend (keeping all JS machinery
-in WASM userspace and the trusted kernel language-agnostic):
+Expand the sandboxed compiled JS-to-WASM engine (`wasm/js`) toward full
+[ECMAScript](https://tc39.es/ecma262/) conformance while keeping all JS
+machinery in WASM userspace and the trusted kernel language-agnostic:
 
-- **Direct JS-to-WASM compilation and dynamic loading.** Compile JS source to
-  validated WebAssembly inside `wasm/js`, loading compiled modules into the
-  domain's `Store` through capability-gated `sho.ring_enter` opcodes
-  (`OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`) linked
-  solely to the domain's authorized exports for zero-IPC native execution.
-  Only reconsider a secondary bytecode tier if benchmarks justify it.
-- **Guest runtime and tracing GC.** Aligned 128-bit `JsValue`, arena-based
-  mark-sweep tracing GC with linear-memory shadow-stack roots, compile-time
-  lexical slot resolution, interned property keys, shape-friendly object
-  layouts, prototype chains, property descriptors, accessors, dense arrays,
-  and inline fast paths / monomorphic ICs / lazy compilation.
-- **Core language and built-ins.** Full lexical, statement, and expression
-  grammar (scoping/TDZ, destructuring, spread/rest, classes, `eval`/`Function`,
-  generators, `async`/`await`, `RegExp`), plus `Symbol`, `Proxy`/`Reflect`,
-  collections (`Map`/`Set`), `Promise`, typed arrays, `BigInt`, `Date`,
-  `Error` subclasses, and full `JSON`.
-- **Test262 compliance.** Wire hash-locked upstream ECMAScript Test262 subsets
-  into automated testing and track pass rates monotonically.
-- **Host hooks and event loop.** Realms, microtask/Promise job queues, ES
-  module loading, `OP_TIMEOUT` timers via `sho.ring_enter`, and the
-  `WebAssembly` JS API.
+- **Remaining language and built-ins.** Generators, `async`/`await`,
+  `Promise` microtask job queues, `RegExp`, `Proxy`/`Reflect`, `BigInt`,
+  `Date`, typed arrays / `ArrayBuffer`, `WeakMap`/`WeakSet`, well-known
+  `Symbol.*` hooks, and direct-eval lexical scoping.
+- **Compiler and runtime optimizations.** Monomorphic inline caches for
+  property/method lookups, lazy compilation for inner functions, fast
+  direct-call specialization, and escape/unboxed numeric register promotion
+  in hot loops.
+- **Broader Test262 compliance.** Expand curated hash-locked `tc39/test262`
+  subsets in `tests/test262/` as features land and drive zero-failure gates
+  across statements, built-ins, and strict-mode semantics.
+- **Host hooks and event loop.** Realms, ES module loading, `OP_TIMEOUT`
+  timers via `sho.ring_enter`, and the `WebAssembly` JS API.
 
 ## 2. Complete WebAssembly Core 3.0 execution
 

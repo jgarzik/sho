@@ -40,12 +40,18 @@ nice cargo build --workspace --release --locked
 - Official WebAssembly Core 3.0 `.wast` specification tests
   (`tests/wasm_spec.rs`, fetched and SHA-256-verified on first run into
   `~/.cache/sho/wasm-spec/`; set `SHO_OFFLINE=1` to require a warm cache).
-- End-to-end integration and SMP `io_uring`/`CompletionRing` stress tests
-  (`tests/integration.rs`), plus `sho` binary CLI tests
+- End-to-end integration, compiled JS-to-WASM compliance, and SMP
+  `io_uring`/`CompletionRing` stress tests (`tests/integration.rs`,
+  `tests/js_compiled.rs`), plus `sho` binary CLI tests
   (`sho-cli/tests/cli.rs`).
+- Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
+  fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
+  set `SHO_OFFLINE=1` to require a warm cache).
 
 `cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
-ECMAScript subset compliance and adversarial unit tests for `wasm/js`.
+runtime, tracing GC, shape/JSON, parser, and WASM-compiler unit tests for
+`wasm/js`. Run `cargo run --release --locked --example js_bench` for
+reproducible compiled JS-to-WASM benchmarks.
 
 ## Engineering rules
 
