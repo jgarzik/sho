@@ -17,8 +17,8 @@ use crate::intern::{
     SYM_WK_ITERATOR, SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
-    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER,
-    TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
+    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_OBJECT,
+    TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
     parse_array_index_str, string_to_number, to_int32, to_uint32,
 };
 
@@ -717,10 +717,12 @@ impl Runtime {
 
     /// Returns the effective prototype chain entry point for any non-nullish value.
     fn prototype_for_value(&self, val: JsValue) -> Option<GcRef> {
-        match val.tag {
+        if val.is_number() {
+            return Some(self.intrinsics.number_proto);
+        }
+        match val.hi_tag() {
             TAG_OBJECT => val.as_object_ref(),
             TAG_STRING => Some(self.intrinsics.string_proto),
-            TAG_NUMBER => Some(self.intrinsics.number_proto),
             TAG_BOOL => Some(self.intrinsics.boolean_proto),
             TAG_SYMBOL => Some(self.intrinsics.symbol_proto),
             _ => None,
@@ -1889,11 +1891,13 @@ impl Runtime {
 
     #[inline]
     pub fn typeof_str(&self, val: JsValue) -> &'static str {
-        match val.tag {
+        if val.is_number() {
+            return "number";
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED => "undefined",
             TAG_NULL => "object",
             TAG_BOOL => "boolean",
-            TAG_NUMBER => "number",
             TAG_STRING => "string",
             TAG_SYMBOL => "symbol",
             TAG_OBJECT => {
@@ -1909,14 +1913,17 @@ impl Runtime {
 
     #[inline]
     pub fn to_boolean(&self, val: JsValue) -> bool {
-        match val.tag {
+        if let Some(i) = val.as_int() {
+            return i != 0;
+        }
+        if val.is_f64() {
+            let n = f64::from_bits(val.to_bits());
+            return n != 0.0 && !n.is_nan();
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED | TAG_NULL | TAG_EMPTY => false,
-            TAG_BOOL => val.payload != 0,
-            TAG_NUMBER => {
-                let n = f64::from_bits(val.payload);
-                n != 0.0 && !n.is_nan()
-            }
-            TAG_STRING => !self.heap.get_string(GcRef(val.payload as u32)).is_empty(),
+            TAG_BOOL => val.lo_u32() != 0,
+            TAG_STRING => !self.heap.get_string(GcRef(val.lo_u32())).is_empty(),
             TAG_OBJECT | TAG_SYMBOL => true,
             _ => false,
         }
@@ -1993,14 +2000,14 @@ impl Runtime {
     }
 
     pub fn to_number(&mut self, val: JsValue) -> JsResult<f64> {
-        match val.tag {
+        if let Some(n) = val.as_number() {
+            return Ok(n);
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED => Ok(f64::NAN),
             TAG_NULL => Ok(0.0),
-            TAG_BOOL => Ok(if val.payload != 0 { 1.0 } else { 0.0 }),
-            TAG_NUMBER => Ok(f64::from_bits(val.payload)),
-            TAG_STRING => Ok(string_to_number(
-                self.heap.get_string(GcRef(val.payload as u32)),
-            )),
+            TAG_BOOL => Ok(if val.lo_u32() != 0 { 1.0 } else { 0.0 }),
+            TAG_STRING => Ok(string_to_number(self.heap.get_string(GcRef(val.lo_u32())))),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a number");
                 Err(JsThrow)
@@ -2014,12 +2021,17 @@ impl Runtime {
     }
 
     pub fn to_string_rust(&mut self, val: JsValue) -> JsResult<String> {
-        match val.tag {
+        if let Some(i) = val.as_int() {
+            return Ok(i.to_string());
+        }
+        if val.is_f64() {
+            return Ok(format_number(f64::from_bits(val.to_bits())));
+        }
+        match val.hi_tag() {
             TAG_UNDEFINED => Ok("undefined".to_owned()),
             TAG_NULL => Ok("null".to_owned()),
-            TAG_BOOL => Ok(if val.payload != 0 { "true" } else { "false" }.to_owned()),
-            TAG_NUMBER => Ok(format_number(f64::from_bits(val.payload))),
-            TAG_STRING => Ok(self.heap.get_string(GcRef(val.payload as u32)).to_owned()),
+            TAG_BOOL => Ok(if val.lo_u32() != 0 { "true" } else { "false" }.to_owned()),
+            TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).to_owned()),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a string");
                 Err(JsThrow)
@@ -2054,40 +2066,47 @@ impl Runtime {
     }
 
     pub fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
-        if a.tag != b.tag {
+        if a.is_number() && b.is_number() {
+            if a.is_int() && b.is_int() {
+                return a.to_bits() == b.to_bits();
+            }
+            return a.as_number().unwrap() == b.as_number().unwrap();
+        }
+        if a.hi_tag() != b.hi_tag() {
             return false;
         }
-        match a.tag {
+        match a.hi_tag() {
             TAG_UNDEFINED | TAG_NULL => true,
-            TAG_BOOL | TAG_OBJECT | TAG_SYMBOL => a.payload == b.payload,
-            TAG_NUMBER => f64::from_bits(a.payload) == f64::from_bits(b.payload),
+            TAG_BOOL | TAG_OBJECT | TAG_SYMBOL => a.to_bits() == b.to_bits(),
             TAG_STRING => {
-                self.heap.get_string(GcRef(a.payload as u32))
-                    == self.heap.get_string(GcRef(b.payload as u32))
+                self.heap.get_string(GcRef(a.lo_u32())) == self.heap.get_string(GcRef(b.lo_u32()))
             }
             _ => false,
         }
     }
 
     pub fn same_value(&self, a: JsValue, b: JsValue) -> bool {
-        if a.tag != b.tag {
-            return false;
-        }
-        if a.tag == TAG_NUMBER {
-            let na = f64::from_bits(a.payload);
-            let nb = f64::from_bits(b.payload);
+        if a.is_number() && b.is_number() {
+            if a.is_int() && b.is_int() {
+                return a.to_bits() == b.to_bits();
+            }
+            let na = a.as_number().unwrap();
+            let nb = b.as_number().unwrap();
             if na.is_nan() && nb.is_nan() {
                 return true;
             }
-            return a.payload == b.payload;
+            return na.to_bits() == nb.to_bits();
         }
         self.strict_eq(a, b)
     }
 
     pub fn same_value_zero(&self, a: JsValue, b: JsValue) -> bool {
-        if a.tag == TAG_NUMBER && b.tag == TAG_NUMBER {
-            let na = f64::from_bits(a.payload);
-            let nb = f64::from_bits(b.payload);
+        if a.is_number() && b.is_number() {
+            if a.is_int() && b.is_int() {
+                return a.to_bits() == b.to_bits();
+            }
+            let na = a.as_number().unwrap();
+            let nb = b.as_number().unwrap();
             if na.is_nan() && nb.is_nan() {
                 return true;
             }
@@ -2097,7 +2116,10 @@ impl Runtime {
     }
 
     pub fn abstract_eq(&mut self, a: JsValue, b: JsValue) -> JsResult<bool> {
-        if a.tag == b.tag {
+        if a.is_number() && b.is_number() {
+            return Ok(self.strict_eq(a, b));
+        }
+        if !a.is_number() && !b.is_number() && a.hi_tag() == b.hi_tag() {
             return Ok(self.strict_eq(a, b));
         }
         if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
@@ -2111,12 +2133,12 @@ impl Runtime {
             let na = self.to_number(a)?;
             return Ok(na == b.as_number().unwrap());
         }
-        if a.is_bool() {
-            let na = JsValue::from_number(if a.payload != 0 { 1.0 } else { 0.0 });
+        if let Some(ba) = a.as_bool() {
+            let na = JsValue::from_i32(i32::from(ba));
             return self.abstract_eq(na, b);
         }
-        if b.is_bool() {
-            let nb = JsValue::from_number(if b.payload != 0 { 1.0 } else { 0.0 });
+        if let Some(bb) = b.as_bool() {
+            let nb = JsValue::from_i32(i32::from(bb));
             return self.abstract_eq(a, nb);
         }
         if (a.is_string() || a.is_number() || a.is_symbol()) && b.is_object() {
@@ -3337,9 +3359,9 @@ mod tests {
     use crate::json;
 
     #[test]
-    fn js_value_128bit_alignment_and_ieee754_semantics() {
-        assert_eq!(std::mem::size_of::<JsValue>(), 16);
-        assert_eq!(std::mem::align_of::<JsValue>(), 16);
+    fn js_value_64bit_nan_boxing_and_ieee754_semantics() {
+        assert_eq!(std::mem::size_of::<JsValue>(), 8);
+        assert_eq!(std::mem::align_of::<JsValue>(), 8);
 
         let rt = Runtime::new();
         let pos_zero = JsValue::from_number(0.0);

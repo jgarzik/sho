@@ -6,8 +6,8 @@
 
 use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
-/// Fixed capacity of the 16-byte-aligned linear-memory shadow root stack
-/// (`16_384 * 16 = 256 KiB`). Because the backing buffer never reallocates,
+/// Fixed capacity of the 8-byte-aligned linear-memory shadow root stack
+/// (`16_384 * 8 = 128 KiB`). Because the backing buffer never reallocates,
 /// compiled WASM functions cache its linear-memory base address in their
 /// prologue for direct inline slot loads/stores while keeping every live
 /// value precisely GC-rooted.

@@ -3,8 +3,9 @@
 //! Compiles parsed ES6+ ASTs directly into validated WebAssembly modules
 //! targeting `sho`'s x86-64-v3 backend, with:
 //! - Compile-time lexical scope and closure capture resolution.
-//! - Direct inline WASM fast paths over 16-byte aligned `ShadowStack` slots for
-//!   numeric arithmetic, comparisons, literal stores, slot copies, and truthiness.
+//! - Direct inline WASM fast paths over 8-byte NaN-boxed `ShadowStack` slots for
+//!   50-bit integer and `f64` arithmetic, comparisons, bitwise ops, literal stores,
+//!   slot copies, and truthiness.
 //! - Structured `try` / `catch` / `finally` / `return` / `break` / `continue`
 //!   unwinding that preserves GC rooting and shadow-stack invariants on every path.
 //! - Dynamic module compilation, linking, and automatic unloading over
@@ -27,7 +28,8 @@ use crate::host::{host_module_compile, host_module_instantiate, host_module_unlo
 use crate::parser::parse_program;
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime};
 use crate::value::{
-    JsResult, JsThrow, JsValue, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER, TAG_UNDEFINED,
+    JsResult, JsThrow, JsValue, TAG_EMPTY, TAG_INTERNAL_I32, TAG_UNDEFINED, V_BOOL_FALSE,
+    V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE, V_UNDEFINED,
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
 
@@ -1159,6 +1161,8 @@ struct FuncCompiler<'a, 'b> {
     l_abrupt: u32,
     l_tmp_i32_a: u32,
     l_tmp_i32_b: u32,
+    l_tmp_i64_a: u32,
+    l_tmp_i64_b: u32,
     l_tmp_f64_a: u32,
     l_gen_pc: u32,
     l_gen_num_slots: u32,
@@ -1205,6 +1209,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let l_abrupt = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let l_tmp_i32_a = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let l_tmp_i32_b = body.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let l_tmp_i64_a = body.add_local(JS_PARAM_COUNT, WasmType::I64);
+        let l_tmp_i64_b = body.add_local(JS_PARAM_COUNT, WasmType::I64);
         let l_tmp_f64_a = body.add_local(JS_PARAM_COUNT, WasmType::F64);
         let l_gen_pc = body.add_local(JS_PARAM_COUNT, WasmType::I32);
         let l_gen_num_slots = body.add_local(JS_PARAM_COUNT, WasmType::I32);
@@ -1228,6 +1234,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_abrupt,
             l_tmp_i32_a,
             l_tmp_i32_b,
+            l_tmp_i64_a,
+            l_tmp_i64_b,
             l_tmp_f64_a,
             l_gen_pc,
             l_gen_num_slots,
@@ -1295,33 +1303,31 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
     }
 
-    /// Stores an internal `i32` state value in `slot`'s `aux` word (`tag = TAG_UNDEFINED`,
-    /// ignored by GC and preserved verbatim across generator suspensions).
+    /// Stores an internal `i32` state value in a non-GC NaN-boxed slot
+    /// (`hi32 = TAG_INTERNAL_I32`, `lo32 = v`), preserved across generator suspensions.
     fn emit_slot_i32_set_const(&mut self, slot: u32, v: i32) {
-        let off = slot * 16;
+        let off = slot * 8;
+        let bits = ((TAG_INTERNAL_I32 as u64) << 32) | (v as u32 as u64);
         self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_UNDEFINED as i32);
-        self.body.i32_store(2, off);
-        self.body.local_get(self.l_faddr);
-        self.body.i32_const(v);
-        self.body.i32_store(2, off + 4);
+        self.body.i64_const(bits as i64);
+        self.body.i64_store(3, off);
     }
 
-    /// Stores `i32` currently in `val_local` into `slot`'s `aux` word.
+    /// Stores `i32` currently in `val_local` into a non-GC internal `i32` slot.
     fn emit_slot_i32_set_local(&mut self, slot: u32, val_local: u32) {
-        let off = slot * 16;
-        self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_UNDEFINED as i32);
-        self.body.i32_store(2, off);
+        let off = slot * 8;
         self.body.local_get(self.l_faddr);
         self.body.local_get(val_local);
+        self.body.i32_store(2, off);
+        self.body.local_get(self.l_faddr);
+        self.body.i32_const(TAG_INTERNAL_I32 as i32);
         self.body.i32_store(2, off + 4);
     }
 
-    /// Pushes the `i32` stored in `slot`'s `aux` word onto the WASM stack.
+    /// Pushes the `i32` stored in an internal `i32` slot onto the WASM stack.
     fn emit_slot_i32_get(&mut self, slot: u32) {
         self.body.local_get(self.l_faddr);
-        self.body.i32_load(2, slot * 16 + 4);
+        self.body.i32_load(2, slot * 8);
     }
 
     fn emit_gen_save_env(&mut self, slot: u32) {
@@ -1401,12 +1407,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_abs_slot_addr_from_local(&mut self, abs_slot_local: u32) {
         self.body.local_get(self.l_sbase);
         self.body.local_get(abs_slot_local);
-        self.body.i32_const(4);
+        self.body.i32_const(3);
         self.body.i32_shl();
         self.body.i32_add();
     }
 
-    // Inline 16-byte slot operations (zero runtime calls!)
+    // Inline 8-byte NaN-boxed slot operations (zero runtime calls!)
 
     fn emit_const_str(&mut self, s: &str, dst: u32) {
         let idx = self.mc.intern_str_const(s);
@@ -1419,96 +1425,71 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn emit_store_undefined(&mut self, rel_slot: u32) {
-        let off = rel_slot * 16;
         self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_UNDEFINED as i32);
-        self.body.i32_store(2, off);
-        self.body.local_get(self.l_faddr);
-        self.body.i64_const(0);
-        self.body.i64_store(3, off + 8);
+        self.body.i64_const(V_UNDEFINED as i64);
+        self.body.i64_store(3, rel_slot * 8);
     }
 
     fn emit_store_empty(&mut self, rel_slot: u32) {
-        let off = rel_slot * 16;
         self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_EMPTY as i32);
-        self.body.i32_store(2, off);
-        self.body.local_get(self.l_faddr);
-        self.body.i64_const(0);
-        self.body.i64_store(3, off + 8);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_store(3, rel_slot * 8);
     }
 
     fn emit_store_null(&mut self, rel_slot: u32) {
-        let off = rel_slot * 16;
         self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_NULL as i32);
-        self.body.i32_store(2, off);
-        self.body.local_get(self.l_faddr);
-        self.body.i64_const(0);
-        self.body.i64_store(3, off + 8);
+        self.body.i64_const(V_NULL as i64);
+        self.body.i64_store(3, rel_slot * 8);
     }
 
     fn emit_store_bool(&mut self, rel_slot: u32, v: bool) {
-        let off = rel_slot * 16;
         self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_BOOL as i32);
-        self.body.i32_store(2, off);
-        self.body.local_get(self.l_faddr);
-        self.body.i64_const(i64::from(v));
-        self.body.i64_store(3, off + 8);
+        self.body
+            .i64_const(if v { V_BOOL_TRUE } else { V_BOOL_FALSE } as i64);
+        self.body.i64_store(3, rel_slot * 8);
     }
 
     fn emit_store_number(&mut self, rel_slot: u32, n: f64) {
-        let off = rel_slot * 16;
+        let bits = JsValue::from_number(n).to_bits();
         self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_NUMBER as i32);
-        self.body.i32_store(2, off);
-        self.body.local_get(self.l_faddr);
-        self.body.f64_const(n);
-        self.body.f64_store(3, off + 8);
+        self.body.i64_const(bits as i64);
+        self.body.i64_store(3, rel_slot * 8);
     }
 
     fn emit_copy_rel_to_rel(&mut self, src: u32, dst: u32) {
         if src == dst {
             return;
         }
-        let s_off = src * 16;
-        let d_off = dst * 16;
         self.body.local_get(self.l_faddr);
         self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, s_off);
-        self.body.i64_store(3, d_off);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, s_off + 8);
-        self.body.i64_store(3, d_off + 8);
+        self.body.i64_load(3, src * 8);
+        self.body.i64_store(3, dst * 8);
     }
 
     fn emit_copy_rel_to_abs_param(&mut self, src_rel: u32, dst_abs_param: u32) {
-        let s_off = src_rel * 16;
         self.emit_abs_slot_addr_from_local(dst_abs_param);
-        self.body.local_tee(self.l_tmp_i32_a);
         self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, s_off);
+        self.body.i64_load(3, src_rel * 8);
         self.body.i64_store(3, 0);
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, s_off + 8);
-        self.body.i64_store(3, 8);
     }
 
     fn emit_copy_abs_param_to_rel(&mut self, src_abs_param: u32, dst_rel: u32) {
-        let d_off = dst_rel * 16;
         self.emit_abs_slot_addr_from_local(src_abs_param);
         self.body.local_set(self.l_tmp_i32_a);
         self.body.local_get(self.l_faddr);
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i64_load(3, 0);
-        self.body.i64_store(3, d_off);
+        self.body.i64_store(3, dst_rel * 8);
+    }
+
+    /// Pushes `1` onto the WASM stack iff `rel_slot` is `undefined` or `null`, else `0`.
+    fn emit_is_nullish_i32(&mut self, rel_slot: u32) {
         self.body.local_get(self.l_faddr);
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i64_load(3, 8);
-        self.body.i64_store(3, d_off + 8);
+        self.body.i32_load(2, rel_slot * 8 + 4);
+        self.body.i32_const(TAG_UNDEFINED as i32);
+        self.body.i32_sub();
+        self.body.i32_const(1);
+        self.body.i32_le_u();
     }
 
     fn emit_load_arg_into_rel(&mut self, arg_idx: u32, dst_rel: u32) {
@@ -1568,28 +1549,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     /// Inline fast truthiness evaluation pushing `i32` (`0` or `1`) onto WASM stack.
     fn emit_to_bool_i32(&mut self, src_rel: u32) {
-        let off = src_rel * 16;
+        let off = src_rel * 8;
         self.body.local_get(self.l_faddr);
-        self.body.i32_load(2, off);
-        self.body.local_tee(self.l_tmp_i32_a);
-        // Fast path: TAG_BOOL
-        self.body.i32_const(TAG_BOOL as i32);
-        self.body.i32_eq();
+        self.body.i64_load(3, off);
+        self.body.local_tee(self.l_tmp_i64_a);
+        // Fast path 1: Int50 -> truthy iff != 0 (V_INT_BIAS)
+        self.body.i64_const(V_INT_LO as i64);
+        self.body.i64_ge_u();
         self.body.if_i32();
         self.wasm_depth += 1;
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, off + 8);
-        self.body.i64_const(0);
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(V_INT_BIAS as i64);
         self.body.i64_ne();
         self.body.else_op();
-        // Fast path: TAG_NUMBER -> n != 0.0 && n == n
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_const(TAG_NUMBER as i32);
-        self.body.i32_eq();
+        // Fast path 2: V_BOOL_TRUE -> 1
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(V_BOOL_TRUE as i64);
+        self.body.i64_eq();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.i32_const(1);
+        self.body.else_op();
+        // Fast path 3: f64 -> n != 0.0 && n == n
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(V_TAG_BASE as i64);
+        self.body.i64_lt_u();
         self.body.if_i32();
         self.wasm_depth += 1;
         self.body.local_get(self.l_faddr);
-        self.body.f64_load(3, off + 8);
+        self.body.f64_load(3, off);
         self.body.local_tee(self.l_tmp_f64_a);
         self.body.f64_const(0.0);
         self.body.f64_ne();
@@ -1598,14 +1586,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.f64_eq();
         self.body.i32_and();
         self.body.else_op();
-        // Fast path: TAG_UNDEFINED / TAG_NULL -> 0
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_const(TAG_NULL as i32);
-        self.body.i32_lt_u(); // TAG_UNDEFINED (0)
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_const(TAG_NULL as i32);
-        self.body.i32_eq();
-        self.body.i32_or();
+        // Fast path 4: UNDEFINED / NULL / FALSE -> 0
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(V_BOOL_FALSE as i64);
+        self.body.i64_le_u();
         self.body.if_i32();
         self.wasm_depth += 1;
         self.body.i32_const(0);
@@ -1615,6 +1599,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(P_RT);
         self.emit_abs_slot(src_rel);
         self.body.call(f_to_bool);
+        self.body.end();
+        self.wasm_depth -= 1;
         self.body.end();
         self.wasm_depth -= 1;
         self.body.end();
@@ -1804,7 +1790,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 VarStorage::Local { slot, tdz, .. } => {
                     if tdz {
                         self.body.local_get(self.l_faddr);
-                        self.body.i32_load(2, slot * 16);
+                        self.body.i32_load(2, slot * 8 + 4);
                         self.body.i32_const(TAG_EMPTY as i32);
                         self.body.i32_eq();
                         self.body.if_void();
@@ -1862,7 +1848,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 } => {
                     if tdz {
                         self.body.local_get(self.l_faddr);
-                        self.body.i32_load(2, slot * 16);
+                        self.body.i32_load(2, slot * 8 + 4);
                         self.body.i32_const(TAG_EMPTY as i32);
                         self.body.i32_eq();
                         self.body.if_void();
@@ -2255,6 +2241,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let _l_abrupt = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_tmp_i32_a = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_tmp_i32_b = full.add_local(JS_PARAM_COUNT, WasmType::I32);
+        let _l_tmp_i64_a = full.add_local(JS_PARAM_COUNT, WasmType::I64);
+        let _l_tmp_i64_b = full.add_local(JS_PARAM_COUNT, WasmType::I64);
         let _l_tmp_f64_a = full.add_local(JS_PARAM_COUNT, WasmType::F64);
         let _l_gen_pc = full.add_local(JS_PARAM_COUNT, WasmType::I32);
         let _l_gen_num_slots = full.add_local(JS_PARAM_COUNT, WasmType::I32);
@@ -2268,7 +2256,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // frame_base = js_rt_frame_enter(rt, max_slots)
         // if (frame_base < 0) return 1 (RangeError already pending!)
         // sbase = js_rt_shadow_base(rt)
-        // faddr = sbase + (frame_base << 4)
+        // faddr = sbase + (frame_base << 3)
         full.local_get(P_RT);
         full.i32_const(self.max_slots.max(1) as i32);
         full.call(f_enter);
@@ -2284,7 +2272,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         full.call(f_sbase);
         full.local_tee(l_sbase);
         full.local_get(l_frame_base);
-        full.i32_const(4);
+        full.i32_const(3);
         full.i32_shl();
         full.i32_add();
         full.local_set(l_faddr);
@@ -2328,7 +2316,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.call(f_sbase);
         self.body.local_tee(self.l_sbase);
         self.body.local_get(self.l_frame_base);
-        self.body.i32_const(4);
+        self.body.i32_const(3);
         self.body.i32_shl();
         self.body.i32_add();
         self.body.local_set(self.l_faddr);
@@ -4607,7 +4595,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     let eval_bb = self.new_gen_block();
                     let join_bb = self.new_gen_block();
                     self.body.local_get(self.l_faddr);
-                    self.body.i32_load(2, effective * 16);
+                    self.body.i32_load(2, effective * 8 + 4);
                     self.body.i32_const(TAG_UNDEFINED as i32);
                     self.body.i32_eq();
                     self.body.if_void();
@@ -4625,7 +4613,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.switch_gen_block(join_bb);
                 } else {
                     self.body.local_get(self.l_faddr);
-                    self.body.i32_load(2, effective * 16);
+                    self.body.i32_load(2, effective * 8 + 4);
                     self.body.i32_const(TAG_UNDEFINED as i32);
                     self.body.i32_eq();
                     self.body.if_void();
@@ -5097,15 +5085,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.body.i32_eqz();
                         }
                         LogicOp::Nullish => {
-                            self.body.local_get(self.l_faddr);
-                            self.body.i32_load(2, dst * 16);
-                            self.body.local_tee(self.l_tmp_i32_a);
-                            self.body.i32_const(TAG_UNDEFINED as i32);
-                            self.body.i32_eq();
-                            self.body.local_get(self.l_tmp_i32_a);
-                            self.body.i32_const(TAG_NULL as i32);
-                            self.body.i32_eq();
-                            self.body.i32_or();
+                            self.emit_is_nullish_i32(dst);
                         }
                     }
                     self.body.if_void();
@@ -5142,16 +5122,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.wasm_depth -= 1;
                     }
                     LogicOp::Nullish => {
-                        // Evaluate rhs iff dst is undefined (0) or null (1).
-                        self.body.local_get(self.l_faddr);
-                        self.body.i32_load(2, dst * 16);
-                        self.body.local_tee(self.l_tmp_i32_a);
-                        self.body.i32_const(TAG_UNDEFINED as i32);
-                        self.body.i32_eq();
-                        self.body.local_get(self.l_tmp_i32_a);
-                        self.body.i32_const(TAG_NULL as i32);
-                        self.body.i32_eq();
-                        self.body.i32_or();
+                        // Evaluate rhs iff dst is undefined or null.
+                        self.emit_is_nullish_i32(dst);
                         self.body.if_void();
                         self.wasm_depth += 1;
                         self.compile_expr(rhs, dst)?;
@@ -5216,15 +5188,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     if self.is_generator {
                         let non_null_bb = self.new_gen_block();
                         let join_bb = self.new_gen_block();
-                        self.body.local_get(self.l_faddr);
-                        self.body.i32_load(2, obj_slot * 16);
-                        self.body.local_tee(self.l_tmp_i32_a);
-                        self.body.i32_const(TAG_UNDEFINED as i32);
-                        self.body.i32_eq();
-                        self.body.local_get(self.l_tmp_i32_a);
-                        self.body.i32_const(TAG_NULL as i32);
-                        self.body.i32_eq();
-                        self.body.i32_or();
+                        self.emit_is_nullish_i32(obj_slot);
                         self.body.if_void();
                         self.wasm_depth += 1;
                         self.emit_store_undefined(dst);
@@ -5241,15 +5205,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.switch_gen_block(join_bb);
                         return Ok(());
                     }
-                    self.body.local_get(self.l_faddr);
-                    self.body.i32_load(2, obj_slot * 16);
-                    self.body.local_tee(self.l_tmp_i32_a);
-                    self.body.i32_const(TAG_UNDEFINED as i32);
-                    self.body.i32_eq();
-                    self.body.local_get(self.l_tmp_i32_a);
-                    self.body.i32_const(TAG_NULL as i32);
-                    self.body.i32_eq();
-                    self.body.i32_or();
+                    self.emit_is_nullish_i32(obj_slot);
                     self.body.if_void();
                     self.wasm_depth += 1;
                     self.emit_store_undefined(dst);
@@ -5673,34 +5629,49 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.compile_expr(arg, src)?;
         match op {
             UnaryOp::Not => {
-                let d_off = dst * 16;
-                self.body.local_get(self.l_faddr);
-                self.body.i32_const(TAG_BOOL as i32);
-                self.body.i32_store(2, d_off);
+                let d_off = dst * 8;
                 self.body.local_get(self.l_faddr);
                 self.emit_to_bool_i32(src);
                 self.body.i32_eqz();
                 self.body.i64_extend_i32_u();
-                self.body.i64_store(3, d_off + 8);
+                self.body.i64_const(V_BOOL_FALSE as i64);
+                self.body.i64_or();
+                self.body.i64_store(3, d_off);
                 Ok(())
             }
             UnaryOp::Neg => {
-                let s_off = src * 16;
-                let d_off = dst * 16;
+                let s_off = src * 8;
+                let d_off = dst * 8;
                 self.body.local_get(self.l_faddr);
-                self.body.i32_load(2, s_off);
-                self.body.i32_const(TAG_NUMBER as i32);
-                self.body.i32_eq();
+                self.body.i64_load(3, s_off);
+                self.body.local_tee(self.l_tmp_i64_a);
+                // Fast path 1: Int50 with n != 0 and n != INT50_MIN
+                self.body.i64_const(V_INT_LO as i64);
+                self.body.i64_gt_u();
+                self.body.local_get(self.l_tmp_i64_a);
+                self.body.i64_const(V_INT_BIAS as i64);
+                self.body.i64_ne();
+                self.body.i32_and();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                // -n + BIAS = (2 * BIAS) - val = 0xFFFC_0000_0000_0000 - val
+                self.body.local_get(self.l_faddr);
+                self.body.i64_const(V_INT_LO as i64);
+                self.body.local_get(self.l_tmp_i64_a);
+                self.body.i64_sub();
+                self.body.i64_store(3, d_off);
+                self.body.else_op();
+                // Fast path 2: unbiased f64
+                self.body.local_get(self.l_tmp_i64_a);
+                self.body.i64_const(V_TAG_BASE as i64);
+                self.body.i64_lt_u();
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.body.local_get(self.l_faddr);
-                self.body.i32_const(TAG_NUMBER as i32);
-                self.body.i32_store(2, d_off);
                 self.body.local_get(self.l_faddr);
-                self.body.local_get(self.l_faddr);
-                self.body.f64_load(3, s_off + 8);
+                self.body.f64_load(3, s_off);
                 self.body.f64_neg();
-                self.body.f64_store(3, d_off + 8);
+                self.body.f64_store(3, d_off);
                 self.body.else_op();
                 let f = self.mc.import_fn("js_rt_unary", 4, true);
                 self.body.local_get(P_RT);
@@ -5709,6 +5680,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_abs_slot(dst);
                 self.body.call(f);
                 self.emit_check_throw();
+                self.body.end();
+                self.wasm_depth -= 1;
                 self.body.end();
                 self.wasm_depth -= 1;
                 Ok(())
@@ -5735,82 +5708,312 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    /// Emits binary operation with inline native x86-64 `f64` fast paths when both
-    /// operands have `TAG_NUMBER`, falling back to `js_rt_binop` otherwise.
+    /// Emits binary operation with inline native x86-64 `Int50` and `f64` fast
+    /// paths on 64-bit NaN-boxed slots, falling back to `js_rt_binop` otherwise.
     fn emit_binop(&mut self, op: BinOp, lhs: u32, rhs: u32, dst: u32) -> Result<(), String> {
-        let l_off = lhs * 16;
-        let r_off = rhs * 16;
-        let d_off = dst * 16;
+        let l_off = lhs * 8;
+        let r_off = rhs * 8;
+        let d_off = dst * 8;
         let code = binop_code(op);
 
-        let fast_num_result = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
-        let fast_cmp_result = matches!(
+        let fast_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
+        let fast_cmp = matches!(
             op,
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::StrictEq | BinOp::StrictNeq
         );
+        let fast_bit = matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+        );
 
-        if fast_num_result || fast_cmp_result {
-            // Check (lhs.tag == TAG_NUMBER) & (rhs.tag == TAG_NUMBER)
+        if fast_arith || fast_cmp || fast_bit {
+            // Load both 64-bit NaN-boxed words once.
             self.body.local_get(self.l_faddr);
-            self.body.i32_load(2, l_off);
-            self.body.i32_const(TAG_NUMBER as i32);
-            self.body.i32_eq();
+            self.body.i64_load(3, l_off);
+            self.body.local_tee(self.l_tmp_i64_a);
+            self.body.i64_const(V_INT_LO as i64);
+            self.body.i64_ge_u();
             self.body.local_get(self.l_faddr);
-            self.body.i32_load(2, r_off);
-            self.body.i32_const(TAG_NUMBER as i32);
-            self.body.i32_eq();
+            self.body.i64_load(3, r_off);
+            self.body.local_tee(self.l_tmp_i64_b);
+            self.body.i64_const(V_INT_LO as i64);
+            self.body.i64_ge_u();
             self.body.i32_and();
             self.body.if_void();
             self.wasm_depth += 1;
 
-            if fast_num_result {
-                self.body.local_get(self.l_faddr);
-                self.body.i32_const(TAG_NUMBER as i32);
-                self.body.i32_store(2, d_off);
-                self.body.local_get(self.l_faddr);
-                self.body.local_get(self.l_faddr);
-                self.body.f64_load(3, l_off + 8);
-                self.body.local_get(self.l_faddr);
-                self.body.f64_load(3, r_off + 8);
-                match op {
-                    BinOp::Add => self.body.f64_add(),
-                    BinOp::Sub => self.body.f64_sub(),
-                    BinOp::Mul => self.body.f64_mul(),
-                    BinOp::Div => self.body.f64_div(),
-                    _ => unreachable!(),
+            // ---- Fast path 1: Both operands are Int50 ----
+            match op {
+                BinOp::Add => {
+                    // u = (a + b) - 0xFFFA_0000_0000_0000; valid Int50 iff u < 2^50
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_add();
+                    self.body.i64_const(0xFFFA_0000_0000_0000u64 as i64);
+                    self.body.i64_sub();
+                    self.body.i64_const(0x0004_0000_0000_0000u64 as i64);
+                    self.body.i64_lt_u();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_add();
+                    self.body.i64_const(0x0002_0000_0000_0000u64 as i64);
+                    self.body.i64_add();
+                    self.body.i64_store(3, d_off);
+                    self.body.else_op();
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.f64_convert_i64_s();
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.f64_convert_i64_s();
+                    self.body.f64_add();
+                    self.body.f64_store(3, d_off);
+                    self.body.end();
+                    self.wasm_depth -= 1;
                 }
-                self.body.f64_store(3, d_off + 8);
-            } else {
-                self.body.local_get(self.l_faddr);
-                self.body.i32_const(TAG_BOOL as i32);
-                self.body.i32_store(2, d_off);
-                self.body.local_get(self.l_faddr);
-                self.body.local_get(self.l_faddr);
-                self.body.f64_load(3, l_off + 8);
-                self.body.local_get(self.l_faddr);
-                self.body.f64_load(3, r_off + 8);
-                match op {
-                    BinOp::Lt => self.body.f64_lt(),
-                    BinOp::Le => self.body.f64_le(),
-                    BinOp::Gt => self.body.f64_gt(),
-                    BinOp::Ge => self.body.f64_ge(),
-                    BinOp::StrictEq => self.body.f64_eq(),
-                    BinOp::StrictNeq => self.body.f64_ne(),
-                    _ => unreachable!(),
+                BinOp::Sub => {
+                    // u = (a - b) + 2^49; valid Int50 iff u < 2^50
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_sub();
+                    self.body.i64_const(0x0002_0000_0000_0000u64 as i64);
+                    self.body.i64_add();
+                    self.body.i64_const(0x0004_0000_0000_0000u64 as i64);
+                    self.body.i64_lt_u();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_sub();
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_add();
+                    self.body.i64_store(3, d_off);
+                    self.body.else_op();
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.f64_convert_i64_s();
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.f64_convert_i64_s();
+                    self.body.f64_sub();
+                    self.body.f64_store(3, d_off);
+                    self.body.end();
+                    self.wasm_depth -= 1;
                 }
-                self.body.i64_extend_i32_u();
-                self.body.i64_store(3, d_off + 8);
+                BinOp::Mul => {
+                    // Unbias into da (l_tmp_i64_a), db (l_tmp_i64_b).
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.local_tee(self.l_tmp_i64_a);
+                    self.body.i64_const(1i64 << 24);
+                    self.body.i64_add();
+                    self.body.i64_const(1i64 << 25);
+                    self.body.i64_lt_u();
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.local_tee(self.l_tmp_i64_b);
+                    self.body.i64_const(1i64 << 24);
+                    self.body.i64_add();
+                    self.body.i64_const(1i64 << 25);
+                    self.body.i64_lt_u();
+                    self.body.i32_and();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    // prod = da * db (guaranteed |prod| <= 2^48 < 2^49).
+                    // Check -0.0: (prod == 0) & ((da | db) < 0).
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_mul();
+                    self.body.i64_const(0);
+                    self.body.i64_eq();
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_or();
+                    self.body.i64_const(0x8000_0000_0000_0000u64 as i64);
+                    self.body.i64_ge_u();
+                    self.body.i32_and();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    // Store -0.0 as raw f64 bits
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_const(0x8000_0000_0000_0000u64 as i64);
+                    self.body.i64_store(3, d_off);
+                    self.body.else_op();
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_mul();
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_add();
+                    self.body.i64_store(3, d_off);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    self.body.else_op();
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.f64_convert_i64_s();
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.f64_convert_i64_s();
+                    self.body.f64_mul();
+                    self.body.f64_store(3, d_off);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                }
+                BinOp::Div => {
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.f64_convert_i64_s();
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.f64_convert_i64_s();
+                    self.body.f64_div();
+                    self.body.f64_store(3, d_off);
+                }
+                BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::StrictEq
+                | BinOp::StrictNeq => {
+                    // Biased Int50 preserves signed ordering under raw u64 comparison!
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    match op {
+                        BinOp::Lt => self.body.i64_lt_u(),
+                        BinOp::Le => self.body.i64_le_u(),
+                        BinOp::Gt => self.body.i64_gt_u(),
+                        BinOp::Ge => self.body.i64_ge_u(),
+                        BinOp::StrictEq => self.body.i64_eq(),
+                        BinOp::StrictNeq => self.body.i64_ne(),
+                        _ => unreachable!(),
+                    }
+                    self.body.i64_extend_i32_u();
+                    self.body.i64_const(V_BOOL_FALSE as i64);
+                    self.body.i64_or();
+                    self.body.i64_store(3, d_off);
+                }
+                BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::UShr => {
+                    // Low 32 bits of biased Int50 are already JS ToInt32!
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i32_wrap_i64();
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i32_wrap_i64();
+                    match op {
+                        BinOp::BitAnd => self.body.i32_and(),
+                        BinOp::BitOr => self.body.i32_or(),
+                        BinOp::BitXor => self.body.i32_xor(),
+                        BinOp::Shl => self.body.i32_shl(),
+                        BinOp::Shr => self.body.i32_shr_s(),
+                        BinOp::UShr => self.body.i32_shr_u(),
+                        _ => unreachable!(),
+                    }
+                    if op == BinOp::UShr {
+                        self.body.i64_extend_i32_u();
+                        self.body.i64_const(V_INT_BIAS as i64);
+                        self.body.i64_or();
+                    } else {
+                        self.body.i64_extend_i32_s();
+                        self.body.i64_const(V_INT_BIAS as i64);
+                        self.body.i64_add();
+                    }
+                    self.body.i64_store(3, d_off);
+                }
+                _ => unreachable!(),
             }
 
             self.body.else_op();
-            let f = self.mc.import_fn("js_rt_binop", 5, true);
-            self.body.local_get(P_RT);
-            self.body.i32_const(code as i32);
-            self.emit_abs_slot(lhs);
-            self.emit_abs_slot(rhs);
-            self.emit_abs_slot(dst);
-            self.body.call(f);
-            self.emit_check_throw();
+
+            if fast_arith || fast_cmp {
+                // ---- Fast path 2: Both operands are unbiased f64 ----
+                self.body.local_get(self.l_tmp_i64_a);
+                self.body.i64_const(V_TAG_BASE as i64);
+                self.body.i64_lt_u();
+                self.body.local_get(self.l_tmp_i64_b);
+                self.body.i64_const(V_TAG_BASE as i64);
+                self.body.i64_lt_u();
+                self.body.i32_and();
+                self.body.if_void();
+                self.wasm_depth += 1;
+
+                if fast_arith {
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_faddr);
+                    self.body.f64_load(3, l_off);
+                    self.body.local_get(self.l_faddr);
+                    self.body.f64_load(3, r_off);
+                    match op {
+                        BinOp::Add => self.body.f64_add(),
+                        BinOp::Sub => self.body.f64_sub(),
+                        BinOp::Mul => self.body.f64_mul(),
+                        BinOp::Div => self.body.f64_div(),
+                        _ => unreachable!(),
+                    }
+                    self.body.f64_store(3, d_off);
+                } else {
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_faddr);
+                    self.body.f64_load(3, l_off);
+                    self.body.local_get(self.l_faddr);
+                    self.body.f64_load(3, r_off);
+                    match op {
+                        BinOp::Lt => self.body.f64_lt(),
+                        BinOp::Le => self.body.f64_le(),
+                        BinOp::Gt => self.body.f64_gt(),
+                        BinOp::Ge => self.body.f64_ge(),
+                        BinOp::StrictEq => self.body.f64_eq(),
+                        BinOp::StrictNeq => self.body.f64_ne(),
+                        _ => unreachable!(),
+                    }
+                    self.body.i64_extend_i32_u();
+                    self.body.i64_const(V_BOOL_FALSE as i64);
+                    self.body.i64_or();
+                    self.body.i64_store(3, d_off);
+                }
+
+                self.body.else_op();
+                let f = self.mc.import_fn("js_rt_binop", 5, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(code as i32);
+                self.emit_abs_slot(lhs);
+                self.emit_abs_slot(rhs);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                self.body.end();
+                self.wasm_depth -= 1;
+            } else {
+                let f = self.mc.import_fn("js_rt_binop", 5, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(code as i32);
+                self.emit_abs_slot(lhs);
+                self.emit_abs_slot(rhs);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+            }
+
             self.body.end();
             self.wasm_depth -= 1;
         } else {
@@ -5904,33 +6107,54 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn emit_to_number_and_add(&mut self, old_slot: u32, new_slot: u32, delta: f64) {
-        let o_off = old_slot * 16;
-        let n_off = new_slot * 16;
-        // Ensure old_slot is TAG_NUMBER (fast path: already number).
+        let o_off = old_slot * 8;
+        let n_off = new_slot * 8;
+        let is_inc = delta > 0.0;
+        let limit = if is_inc { u64::MAX } else { V_INT_LO };
+
         self.body.local_get(self.l_faddr);
-        self.body.i32_load(2, o_off);
-        self.body.i32_const(TAG_NUMBER as i32);
-        self.body.i32_ne();
+        self.body.i64_load(3, o_off);
+        self.body.local_tee(self.l_tmp_i64_a);
+        // Fast path 1: Int50 not at boundary -> raw bits ± 1!
+        self.body.i64_const(V_INT_LO as i64);
+        self.body.i64_ge_u();
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(limit as i64);
+        self.body.i64_ne();
+        self.body.i32_and();
         self.body.if_void();
         self.wasm_depth += 1;
-        let f_num = self.mc.import_fn("js_rt_to_number", 3, true);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(if is_inc { 1 } else { -1 });
+        self.body.i64_add();
+        self.body.i64_store(3, n_off);
+        self.body.else_op();
+        // Fast path 2: unbiased f64
+        self.body.local_get(self.l_tmp_i64_a);
+        self.body.i64_const(V_TAG_BASE as i64);
+        self.body.i64_lt_u();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(self.l_faddr);
+        self.body.f64_load(3, o_off);
+        self.body.f64_const(delta);
+        self.body.f64_add();
+        self.body.f64_store(3, n_off);
+        self.body.else_op();
+        // Slow path: coerce non-number or handle Int50 boundary overflow
+        let f_inc = self.mc.import_fn("js_rt_inc_dec", 4, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(old_slot);
-        self.emit_abs_slot(old_slot);
-        self.body.call(f_num);
+        self.emit_abs_slot(new_slot);
+        self.body.i32_const(if is_inc { 1 } else { -1 });
+        self.body.call(f_inc);
         self.emit_check_throw();
         self.body.end();
         self.wasm_depth -= 1;
-
-        self.body.local_get(self.l_faddr);
-        self.body.i32_const(TAG_NUMBER as i32);
-        self.body.i32_store(2, n_off);
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(self.l_faddr);
-        self.body.f64_load(3, o_off + 8);
-        self.body.f64_const(delta);
-        self.body.f64_add();
-        self.body.f64_store(3, n_off + 8);
+        self.body.end();
+        self.wasm_depth -= 1;
     }
 
     fn compile_assign(
@@ -6094,15 +6318,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.body.i32_eqz();
                         }
                         AssignOp::Nullish => {
-                            self.body.local_get(self.l_faddr);
-                            self.body.i32_load(2, dst * 16);
-                            self.body.local_tee(self.l_tmp_i32_a);
-                            self.body.i32_const(TAG_UNDEFINED as i32);
-                            self.body.i32_eq();
-                            self.body.local_get(self.l_tmp_i32_a);
-                            self.body.i32_const(TAG_NULL as i32);
-                            self.body.i32_eq();
-                            self.body.i32_or();
+                            self.emit_is_nullish_i32(dst);
                         }
                         _ => unreachable!(),
                     }
@@ -6130,15 +6346,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.body.i32_eqz();
                         }
                         AssignOp::Nullish => {
-                            self.body.local_get(self.l_faddr);
-                            self.body.i32_load(2, dst * 16);
-                            self.body.local_tee(self.l_tmp_i32_a);
-                            self.body.i32_const(TAG_UNDEFINED as i32);
-                            self.body.i32_eq();
-                            self.body.local_get(self.l_tmp_i32_a);
-                            self.body.i32_const(TAG_NULL as i32);
-                            self.body.i32_eq();
-                            self.body.i32_or();
+                            self.emit_is_nullish_i32(dst);
                         }
                         _ => unreachable!(),
                     }
@@ -6237,15 +6445,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     if self.is_generator {
                         let non_null_bb = self.new_gen_block();
                         let join_bb = self.new_gen_block();
-                        self.body.local_get(self.l_faddr);
-                        self.body.i32_load(2, this_slot * 16);
-                        self.body.local_tee(self.l_tmp_i32_a);
-                        self.body.i32_const(TAG_UNDEFINED as i32);
-                        self.body.i32_eq();
-                        self.body.local_get(self.l_tmp_i32_a);
-                        self.body.i32_const(TAG_NULL as i32);
-                        self.body.i32_eq();
-                        self.body.i32_or();
+                        self.emit_is_nullish_i32(this_slot);
                         self.body.if_void();
                         self.wasm_depth += 1;
                         self.emit_store_undefined(dst);
@@ -6269,15 +6469,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         self.switch_gen_block(join_bb);
                         return Ok(());
                     }
-                    self.body.local_get(self.l_faddr);
-                    self.body.i32_load(2, this_slot * 16);
-                    self.body.local_tee(self.l_tmp_i32_a);
-                    self.body.i32_const(TAG_UNDEFINED as i32);
-                    self.body.i32_eq();
-                    self.body.local_get(self.l_tmp_i32_a);
-                    self.body.i32_const(TAG_NULL as i32);
-                    self.body.i32_eq();
-                    self.body.i32_or();
+                    self.emit_is_nullish_i32(this_slot);
                     self.body.if_void();
                     self.wasm_depth += 1;
                     self.emit_store_undefined(dst);
@@ -6321,15 +6513,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if self.is_generator {
                 let call_bb = self.new_gen_block();
                 let join_bb = self.new_gen_block();
-                self.body.local_get(self.l_faddr);
-                self.body.i32_load(2, callee_slot * 16);
-                self.body.local_tee(self.l_tmp_i32_a);
-                self.body.i32_const(TAG_UNDEFINED as i32);
-                self.body.i32_eq();
-                self.body.local_get(self.l_tmp_i32_a);
-                self.body.i32_const(TAG_NULL as i32);
-                self.body.i32_eq();
-                self.body.i32_or();
+                self.emit_is_nullish_i32(callee_slot);
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.emit_store_undefined(dst);
@@ -6346,15 +6530,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.switch_gen_block(join_bb);
                 return Ok(());
             }
-            self.body.local_get(self.l_faddr);
-            self.body.i32_load(2, callee_slot * 16);
-            self.body.local_tee(self.l_tmp_i32_a);
-            self.body.i32_const(TAG_UNDEFINED as i32);
-            self.body.i32_eq();
-            self.body.local_get(self.l_tmp_i32_a);
-            self.body.i32_const(TAG_NULL as i32);
-            self.body.i32_eq();
-            self.body.i32_or();
+            self.emit_is_nullish_i32(callee_slot);
             self.body.if_void();
             self.wasm_depth += 1;
             self.emit_store_undefined(dst);

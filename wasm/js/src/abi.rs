@@ -343,12 +343,15 @@ pub extern "C" fn js_rt_to_bool(rt_ptr: u32, src: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_to_number(rt_ptr: u32, src: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_inc_dec(rt_ptr: u32, old_slot: u32, new_slot: u32, delta_sign: i32) -> i32 {
     with_rt(rt_ptr, |rt| {
-        let val = rt.shadow.get(src as usize);
+        let val = rt.shadow.get(old_slot as usize);
         match rt.to_number(val) {
             Ok(n) => {
-                rt.shadow.set(dst as usize, JsValue::from_number(n));
+                rt.shadow.set(old_slot as usize, JsValue::from_number(n));
+                let delta = if delta_sign >= 0 { 1.0 } else { -1.0 };
+                rt.shadow
+                    .set(new_slot as usize, JsValue::from_number(n + delta));
                 0
             }
             Err(JsThrow) => 1,
@@ -1038,12 +1041,10 @@ pub extern "C" fn js_rt_env_save_slot(rt_ptr: u32, env_ref: u32, dst_slot: u32) 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_load_slot(rt_ptr: u32, src_slot: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
-        let v = rt.shadow.get(src_slot as usize);
-        if v.tag == crate::value::TAG_ENV {
-            v.payload as u32
-        } else {
-            u32::MAX
-        }
+        rt.shadow
+            .get(src_slot as usize)
+            .as_env_ref()
+            .map_or(u32::MAX, |r| r.0)
     })
 }
 
