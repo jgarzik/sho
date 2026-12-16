@@ -37,7 +37,8 @@ def cache_root() -> pathlib.Path:
 def canonical_tree_hash(root: pathlib.Path) -> tuple[int, str]:
     digest = hashlib.sha256()
     count = 0
-    for path in sorted(root.rglob("*.js")):
+    files = sorted(root.rglob("*.js"), key=lambda p: p.relative_to(root).as_posix())
+    for path in files:
         rel = path.relative_to(root).as_posix().encode("utf-8")
         data = path.read_bytes()
         digest.update(rel + b"\0" + str(len(data)).encode("ascii") + b"\0" + data)
@@ -84,7 +85,8 @@ def ensure_test262_suite(manifest_path: pathlib.Path) -> pathlib.Path:
             with urllib.request.urlopen(req, timeout=120) as resp, open(tar_path, "wb") as out:
                 shutil.copyfileobj(resp, out)
 
-            archive_prefix = f"test262-{commit}/"
+            repo_name = repo.split("/")[-1]
+            archive_prefix = f"{repo_name}-{commit}/"
             with tarfile.open(tar_path, "r:gz") as tf:
                 for member in tf.getmembers():
                     if not member.isfile() or not member.name.startswith(archive_prefix):

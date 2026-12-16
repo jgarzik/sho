@@ -164,7 +164,7 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
 ];
 
 /// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 1_700;
+const MIN_PASS_FLOOR: usize = 1_720;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
@@ -213,6 +213,7 @@ fn ensure_test262_dir() -> PathBuf {
 
 #[derive(Default, Debug)]
 struct Frontmatter {
+    negative_phase: Option<String>,
     negative_type: Option<String>,
     flags: Vec<String>,
     features: Vec<String>,
@@ -252,8 +253,10 @@ fn parse_frontmatter(src: &str) -> Frontmatter {
                 parse_inline_or_start_list(val.trim(), &mut fm.includes, &mut cur_list, "includes");
             }
         } else if in_negative {
-            if let Some(t) = trimmed.strip_prefix("type:") {
-                fm.negative_type = Some(t.trim().to_owned());
+            if let Some(p) = trimmed.strip_prefix("phase:") {
+                fm.negative_phase = Some(p.trim().trim_matches('"').trim_matches('\'').to_owned());
+            } else if let Some(t) = trimmed.strip_prefix("type:") {
+                fm.negative_type = Some(t.trim().trim_matches('"').trim_matches('\'').to_owned());
             }
         } else if let Some(item) = trimmed.strip_prefix("- ") {
             let item = item.trim().trim_matches('"').trim_matches('\'').to_owned();
@@ -302,6 +305,15 @@ fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn strip_frontmatter(src: &str) -> &str {
+    if let Some(start) = src.find("/*---")
+        && let Some(end_rel) = src[start + 5..].find("---*/")
+    {
+        return &src[start + 5 + end_rel + 5..];
+    }
+    src
+}
+
 fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
     for flag in &fm.flags {
         if let Some(&u) = UNSUPPORTED_FLAGS.iter().find(|&&u| u == flag) {
@@ -313,16 +325,17 @@ fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
             return Some(u);
         }
     }
-    if src.contains("$262") {
+    let body = strip_frontmatter(src);
+    if body.contains("$262") {
         return Some("$262-host");
     }
-    if src.contains("with (") || src.contains("with(") {
+    if body.contains("with (") || body.contains("with(") {
         return Some("with-stmt");
     }
-    if src.contains("function*") || src.contains("function *") || src.contains("async ") {
+    if body.contains("function*") || body.contains("function *") || body.contains("async ") {
         return Some("generators/async");
     }
-    if src.contains("RegExp") {
+    if body.contains("RegExp") {
         return Some("RegExp");
     }
     None
@@ -394,11 +407,21 @@ fn run_single_test(
     }
     let test_reply = replies.last().unwrap();
     if let Some(expected_err) = &fm.negative_type {
-        if test_reply.starts_with("Error: ") && test_reply.contains(expected_err.as_str()) {
+        let matched = test_reply.strip_prefix("Error: ").is_some_and(|rest| {
+            let phase_ok = match fm.negative_phase.as_deref() {
+                Some("parse") => rest.starts_with("SyntaxError"),
+                _ => true,
+            };
+            let type_ok =
+                rest == expected_err.as_str() || rest.starts_with(&format!("{expected_err}:"));
+            phase_ok && type_ok
+        });
+        if matched {
             Ok(())
         } else {
             Err(format!(
-                "expected negative error `{expected_err}`, got `{test_reply}`"
+                "expected negative error `{expected_err}` (phase={:?}), got `{test_reply}`",
+                fm.negative_phase
             ))
         }
     } else if test_reply.starts_with("Error: ") {

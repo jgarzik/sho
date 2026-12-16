@@ -59,6 +59,7 @@ fn run_sho_script(kernel: &Kernel, js_mod: &Arc<Module>, script: &str) -> (Durat
     let outcome = handle.join();
     assert_eq!(outcome.result, Ok(vec![Val::I32(0)]));
     let reply = String::from_utf8(out_rx.recv_host().unwrap()).unwrap();
+    assert!(!reply.starts_with("Error: "), "benchmark error: {reply}");
     (t0.elapsed(), reply)
 }
 
@@ -99,6 +100,10 @@ fn run_sho_steady(
             best = elapsed;
         }
         last_reply = String::from_utf8(reply).unwrap();
+        assert!(
+            !last_reply.starts_with("Error: "),
+            "steady benchmark error: {last_reply}"
+        );
     }
     drop(in_tx);
     assert_eq!(handle.join().result, Ok(vec![Val::I32(0)]));
@@ -153,7 +158,7 @@ fn main() {
         ),
     ];
 
-    println!("sho compiled JS-to-WASM benchmark (sho_js.wasm compile: {build_ms:.1} ms)");
+    println!("sho compiled JS-to-WASM benchmark (sho_js.wasm build+JIT: {build_ms:.1} ms)");
     println!(
         "{:<26} {:>12} {:>12} {:>12}  result",
         "benchmark", "sho cold", "sho warm", "node -e"
