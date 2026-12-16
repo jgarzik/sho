@@ -314,6 +314,23 @@ pub struct TrySpan {
     pub entry_idx: u32,
 }
 
+/// Precise PC-indexed WasmGC safepoint record for a single `call` return site.
+///
+/// Entries are sorted by `ret_pc` so precise GC stack walking resolves any
+/// frame's live GC-traceable `rbp`-relative slot offsets in O(log N) time with
+/// zero overhead on non-GC paths and 100% PIC/AOT compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct StackMapEntry {
+    /// Return address byte offset from module `code_base` immediately following
+    /// the safepoint `call` instruction.
+    pub ret_pc: u32,
+    /// Start index in the module's flat `stack_map_offsets` slice.
+    pub off_start: u32,
+    /// Number of live GC-traceable `rbp`-relative slots at this safepoint.
+    pub off_len: u32,
+}
+
 pub(crate) struct DynamicCompiledData {
     pub validated: ValidatedModule,
     pub func_offsets: Vec<CodeOffset>,
@@ -323,6 +340,8 @@ pub(crate) struct DynamicCompiledData {
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
+    pub stack_maps: Vec<StackMapEntry>,
+    pub stack_map_offsets: Vec<i32>,
 }
 
 pub(crate) enum CompiledBacking {
@@ -571,6 +590,38 @@ impl CompiledModule {
         }
     }
 
+    /// Returns the sorted PC-indexed WasmGC stack map table.
+    #[inline]
+    pub(crate) fn stack_maps(&self) -> &[StackMapEntry] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.stack_maps,
+            CompiledBacking::Static(s) => s.stack_maps,
+        }
+    }
+
+    /// Returns the flat `rbp`-relative slot offset table indexed by [`StackMapEntry`].
+    #[inline]
+    pub(crate) fn stack_map_offsets(&self) -> &[i32] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.stack_map_offsets,
+            CompiledBacking::Static(s) => s.stack_map_offsets,
+        }
+    }
+
+    /// Looks up the live GC-traceable `rbp`-relative frame slot offsets for a
+    /// safepoint return PC offset `rel_ret_pc` in O(log N) time.
+    #[inline]
+    pub(crate) fn find_stack_map(&self, rel_ret_pc: u32) -> Option<&[i32]> {
+        let entries = self.stack_maps();
+        let idx = entries
+            .binary_search_by_key(&rel_ret_pc, |e| e.ret_pc)
+            .ok()?;
+        let entry = entries[idx];
+        let start = entry.off_start as usize;
+        let end = start + entry.off_len as usize;
+        self.stack_map_offsets().get(start..end)
+    }
+
     /// Finds the innermost matching catch clause for `rel_pc` and thrown store
     /// tag address `exn_tag_addr` in O(log N + nesting_depth) time via binary
     /// search on sorted disjoint [`TrySpan`]s and `parent` links.
@@ -702,6 +753,8 @@ impl CompiledModule {
                 try_tables: pic.try_tables,
                 try_spans: pic.try_spans,
                 catch_clauses: pic.catch_clauses,
+                stack_maps: pic.stack_maps,
+                stack_map_offsets: pic.stack_map_offsets,
             })),
         });
         emit_perfmap_for_module(&module);
@@ -719,6 +772,8 @@ pub(crate) struct PicCompilation {
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
+    pub stack_maps: Vec<StackMapEntry>,
+    pub stack_map_offsets: Vec<i32>,
 }
 
 struct PendingCatchClause {
@@ -967,6 +1022,8 @@ pub(crate) fn compile_to_pic(
         try_tables,
         try_spans,
         catch_clauses,
+        stack_maps: Vec::new(),
+        stack_map_offsets: Vec::new(),
     })
 }
 

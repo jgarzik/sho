@@ -21,6 +21,7 @@ pub mod validate;
 
 pub(crate) mod compile;
 pub(crate) mod fiber;
+pub(crate) mod gc;
 pub(crate) mod ipc;
 pub(crate) mod kernel;
 pub(crate) mod memory;
@@ -36,6 +37,7 @@ pub use binary::{
     SimdInstr, StorageType, StructType, SubType, TableDef, TableType, TagType, ValType,
 };
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
+pub use gc::{DEFAULT_MAX_GC_BYTES, DEFAULT_MAX_GC_OBJECTS, GcRef, I31};
 pub use ipc::{CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, Rights};
 pub use kernel::{
     CompletionRing, Cqe, CqeResult, DEFAULT_MAX_DYNAMIC_CODE_BYTES,

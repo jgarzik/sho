@@ -17,7 +17,7 @@ use crate::binary::{
     DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, ImportDesc, MemType, TableType,
     ValType, decode_module_with_config,
 };
-pub use crate::compile::{CatchKind, CompiledCatchClause, TrySpan, TryTableEntry};
+pub use crate::compile::{CatchKind, CompiledCatchClause, StackMapEntry, TrySpan, TryTableEntry};
 use crate::compile::{CompileConfig, CompileError, compile_to_pic};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
@@ -38,10 +38,11 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 8); // format version
+    h = fnv_mix(h, 9); // format version
     h = fnv_mix(h, size_of::<ValSlot>() as u64);
     h = fnv_mix(h, size_of::<TryTableEntry>() as u64);
     h = fnv_mix(h, size_of::<TrySpan>() as u64);
+    h = fnv_mix(h, size_of::<StackMapEntry>() as u64);
     h = fnv_mix(h, size_of::<MemoryView>() as u64);
     h = fnv_mix(h, offset_of!(MemoryView, base) as u64);
     h = fnv_mix(h, offset_of!(MemoryView, byte_len) as u64);
@@ -58,6 +59,8 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(StoreRuntime, indirect_target) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, funcs_ptr) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, funcs_len) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, gc_safepoint_rbp) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, gc_safepoint_pc) as u64);
     h = fnv_mix(h, size_of::<TableView>() as u64);
     h = fnv_mix(h, offset_of!(TableView, ptr) as u64);
     h = fnv_mix(h, offset_of!(TableView, len) as u64);
@@ -122,6 +125,29 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_unary) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_binary) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_shift) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, check_subtype) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, resolve_call_ref) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_new) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_new_default) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_get) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_get_s) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_get_u) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_set) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_default) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_fixed) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_data) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_new_elem) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_get) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_get_s) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_get_u) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_set) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_len) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_fill) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_copy) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_init_data) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_array_init_elem) as u64);
+    h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_ref_test) as u64);
     h
 }
 
@@ -253,6 +279,8 @@ pub struct StaticModuleData {
     pub try_tables: &'static [TryTableEntry],
     pub try_spans: &'static [TrySpan],
     pub catch_clauses: &'static [CompiledCatchClause],
+    pub stack_maps: &'static [StackMapEntry],
+    pub stack_map_offsets: &'static [i32],
     pub active_elems: &'static [StaticActiveElem],
     pub passive_elems: &'static [Option<&'static [RawVal]>],
     pub data_blob: &'static [u8],
@@ -698,6 +726,23 @@ pub fn emit_builtin_from_bytes_with_config(
     }
     writeln!(src, "];").unwrap();
 
+    writeln!(src, "static STACK_MAPS: &[::sho::aot::StackMapEntry] = &[").unwrap();
+    for sm in &pic.stack_maps {
+        writeln!(
+            src,
+            "    ::sho::aot::StackMapEntry {{ ret_pc: {}, off_start: {}, off_len: {} }},",
+            sm.ret_pc, sm.off_start, sm.off_len
+        )
+        .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static STACK_MAP_OFFSETS: &[i32] = &[").unwrap();
+    for &off in &pic.stack_map_offsets {
+        write!(src, "{off}, ").unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
     writeln!(src, "static GLOBALS: &[::sho::aot::StaticGlobal] = &[").unwrap();
     for (g, init) in module.globals.iter().zip(folded_globals.iter()) {
         writeln!(
@@ -807,6 +852,8 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "    try_tables: TRY_TABLES,").unwrap();
     writeln!(src, "    try_spans: TRY_SPANS,").unwrap();
     writeln!(src, "    catch_clauses: CATCH_CLAUSES,").unwrap();
+    writeln!(src, "    stack_maps: STACK_MAPS,").unwrap();
+    writeln!(src, "    stack_map_offsets: STACK_MAP_OFFSETS,").unwrap();
     writeln!(src, "    active_elems: ACTIVE_ELEMS,").unwrap();
     writeln!(src, "    passive_elems: PASSIVE_ELEMS,").unwrap();
     writeln!(src, "    data_blob: DATA_BLOB,").unwrap();
@@ -1032,6 +1079,8 @@ mod tests {
             try_tables: &[],
             try_spans: &[],
             catch_clauses: &[],
+            stack_maps: &[],
+            stack_map_offsets: &[],
             active_elems: &[],
             passive_elems: &[],
             data_blob: &[],
@@ -1071,6 +1120,8 @@ mod tests {
             try_tables: &[],
             try_spans: &[],
             catch_clauses: &[],
+            stack_maps: &[],
+            stack_map_offsets: &[],
             active_elems: &[],
             passive_elems: &[],
             data_blob: &[],

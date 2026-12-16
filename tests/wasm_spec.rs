@@ -364,6 +364,13 @@ fn trap_matches_message(trap: &Trap, message: &str) -> bool {
         Trap::IndirectCallTypeMismatch => message.contains("indirect call type mismatch"),
         Trap::CallStackExhausted => message.contains("call stack exhausted"),
         Trap::NullExnReference => message.contains("null exception reference"),
+        Trap::NullReference => message.contains("null reference"),
+        Trap::NullFuncReference => message.contains("null function reference"),
+        Trap::NullStructReference => message.contains("null structure reference"),
+        Trap::NullArrayReference => message.contains("null array reference"),
+        Trap::NullI31Reference => message.contains("null i31 reference"),
+        Trap::CastFailure => message.contains("cast failure"),
+        Trap::ArrayOutOfBounds => message.contains("out of bounds array access"),
         Trap::OutOfFuel | Trap::HostError(_) | Trap::Cancelled | Trap::UncaughtException(_) => {
             false
         }
