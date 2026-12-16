@@ -59,6 +59,7 @@ pub struct PendingFuncMeta {
 pub struct CompiledProgram {
     pub wasm: Vec<u8>,
     pub funcs: Vec<PendingFuncMeta>,
+    pub const_strings: Vec<String>,
 }
 
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
@@ -124,9 +125,18 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
             name: m.name,
         })
         .collect();
+    let const_strings: Vec<crate::value::GcRef> = compiled
+        .const_strings
+        .into_iter()
+        .map(|s| rt.heap.alloc_string(s))
+        .collect();
     let single_func_only = funcs.len() == 1;
     let entry_slot = funcs[0].table_slot;
-    rt.scripts[script_id as usize] = Some(CompiledScript { mod_id, funcs });
+    rt.scripts[script_id as usize] = Some(CompiledScript {
+        mod_id,
+        funcs,
+        const_strings,
+    });
 
     let global_this = JsValue::from_object(rt.global_obj);
     let res = rt.invoke_compiled(script_id, entry_slot, global_this, &[], None);
@@ -163,6 +173,7 @@ struct ModuleCompiler<'a> {
     wasm: WasmModuleBuilder,
     js_fn_type: u32,
     funcs: Vec<PendingFuncMeta>,
+    const_strings: Vec<String>,
 }
 
 impl<'a> ModuleCompiler<'a> {
@@ -178,6 +189,7 @@ impl<'a> ModuleCompiler<'a> {
             wasm,
             js_fn_type,
             funcs: Vec::new(),
+            const_strings: Vec::new(),
         }
     }
 
@@ -185,6 +197,7 @@ impl<'a> ModuleCompiler<'a> {
         CompiledProgram {
             wasm: self.wasm.finish(),
             funcs: self.funcs,
+            const_strings: self.const_strings,
         }
     }
 
@@ -207,7 +220,12 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     fn intern_str_const(&mut self, s: &str) -> u32 {
-        self.rt.intern_const_string(s.to_owned())
+        if let Some(pos) = self.const_strings.iter().position(|existing| existing == s) {
+            return pos as u32;
+        }
+        let idx = self.const_strings.len() as u32;
+        self.const_strings.push(s.to_owned());
+        idx
     }
 
     fn compile_script(&mut self, prog: &Program) -> Result<(), String> {
@@ -297,10 +315,10 @@ impl<'a> ModuleCompiler<'a> {
         let mut captured_names = HashSet::new();
         let mut arrow_uses_this = false;
         for p in params {
-            collect_captures_in_pattern(p, &mut captured_names, &mut arrow_uses_this);
+            collect_captures_in_pattern(p, false, &mut captured_names, &mut arrow_uses_this);
         }
         if let Some(r) = rest {
-            collect_captures_in_pattern(r, &mut captured_names, &mut arrow_uses_this);
+            collect_captures_in_pattern(r, false, &mut captured_names, &mut arrow_uses_this);
         }
         for s in stmts {
             collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
@@ -360,7 +378,7 @@ fn collect_captures_in_stmt(
         }
         Stmt::VarDecl { decls, .. } => {
             for d in decls {
-                collect_captures_in_pattern(&d.pat, out, arrow_this);
+                collect_captures_in_pattern(&d.pat, in_nested, out, arrow_this);
                 if let Some(e) = &d.init {
                     collect_captures_in_expr(e, in_nested, out, arrow_this);
                 }
@@ -387,7 +405,7 @@ fn collect_captures_in_stmt(
                 match init.as_ref() {
                     ForInit::Var(_, decls) => {
                         for d in decls {
-                            collect_captures_in_pattern(&d.pat, out, arrow_this);
+                            collect_captures_in_pattern(&d.pat, in_nested, out, arrow_this);
                             if let Some(e) = &d.init {
                                 collect_captures_in_expr(e, in_nested, out, arrow_this);
                             }
@@ -406,7 +424,9 @@ fn collect_captures_in_stmt(
         }
         Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
             match left {
-                ForEachLeft::Var(_, p) => collect_captures_in_pattern(p, out, arrow_this),
+                ForEachLeft::Var(_, p) => {
+                    collect_captures_in_pattern(p, in_nested, out, arrow_this);
+                }
                 ForEachLeft::Target(t) => collect_captures_in_target(t, in_nested, out, arrow_this),
             }
             collect_captures_in_expr(right, in_nested, out, arrow_this);
@@ -434,7 +454,7 @@ fn collect_captures_in_stmt(
             }
             if let Some((pat, cbody)) = catch {
                 if let Some(p) = pat {
-                    collect_captures_in_pattern(p, out, arrow_this);
+                    collect_captures_in_pattern(p, in_nested, out, arrow_this);
                 }
                 for s in cbody {
                     collect_captures_in_stmt(s, in_nested, out, arrow_this);
@@ -488,31 +508,36 @@ fn collect_captures_in_class(
     }
 }
 
-fn collect_captures_in_pattern(pat: &Pattern, out: &mut HashSet<String>, arrow_this: &mut bool) {
+fn collect_captures_in_pattern(
+    pat: &Pattern,
+    in_nested: bool,
+    out: &mut HashSet<String>,
+    arrow_this: &mut bool,
+) {
     match pat {
         Pattern::Ident(_) => {}
         Pattern::Array { elems, rest } => {
             for p in elems.iter().flatten() {
-                collect_captures_in_pattern(p, out, arrow_this);
+                collect_captures_in_pattern(p, in_nested, out, arrow_this);
             }
             if let Some(r) = rest {
-                collect_captures_in_pattern(r, out, arrow_this);
+                collect_captures_in_pattern(r, in_nested, out, arrow_this);
             }
         }
         Pattern::Object { props, rest } => {
             for (k, p) in props {
                 if let PropKey::Computed(e) = k {
-                    collect_captures_in_expr(e, false, out, arrow_this);
+                    collect_captures_in_expr(e, in_nested, out, arrow_this);
                 }
-                collect_captures_in_pattern(p, out, arrow_this);
+                collect_captures_in_pattern(p, in_nested, out, arrow_this);
             }
             if let Some(r) = rest {
-                collect_captures_in_pattern(r, out, arrow_this);
+                collect_captures_in_pattern(r, in_nested, out, arrow_this);
             }
         }
         Pattern::Default { pat, default } => {
-            collect_captures_in_pattern(pat, out, arrow_this);
-            collect_captures_in_expr(default, false, out, arrow_this);
+            collect_captures_in_pattern(pat, in_nested, out, arrow_this);
+            collect_captures_in_expr(default, in_nested, out, arrow_this);
         }
     }
 }
@@ -574,7 +599,7 @@ fn collect_captures_in_target(
             if in_nested {
                 collect_captures_in_pattern_nested(p, out, arrow_this);
             } else {
-                collect_captures_in_pattern(p, out, arrow_this);
+                collect_captures_in_pattern(p, false, out, arrow_this);
             }
         }
     }
@@ -1095,6 +1120,9 @@ struct FuncCompiler<'a, 'b> {
     // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
     next_slot: u32,
     max_slots: u32,
+    /// Dedicated shadow-stack slot staging `return` values so `finally` `break`/
+    /// `continue`/`throw` overrides cannot leak an abandoned return value into `P_RET`.
+    ret_tmp_slot: u32,
 
     // Control-flow nesting
     wasm_depth: u32,
@@ -1144,6 +1172,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_tmp_f64_a,
             next_slot: 0,
             max_slots: 0,
+            ret_tmp_slot: 0,
             wasm_depth: 0,
             targets: Vec::new(),
             next_jump_id: 3,
@@ -1206,6 +1235,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     // Inline 16-byte slot operations (zero runtime calls!)
+
+    fn emit_const_str(&mut self, s: &str, dst: u32) {
+        let idx = self.mc.intern_str_const(s);
+        let f = self.mc.import_fn("js_rt_const_str", 4, false);
+        self.body.local_get(P_RT);
+        self.body.i32_const(self.mc.script_id as i32);
+        self.body.i32_const(idx as i32);
+        self.emit_abs_slot(dst);
+        self.body.call(f);
+    }
 
     fn emit_store_undefined(&mut self, rel_slot: u32) {
         let off = rel_slot * 16;
@@ -1715,6 +1754,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(self.l_cur_env);
         self.body.i32_const(ABRUPT_NORMAL);
         self.body.local_set(self.l_abrupt);
+        self.ret_tmp_slot = self.alloc_slot();
 
         // Outer function exit block (target of `return` and uncaught `throw`).
         self.body.block_void();
@@ -1806,7 +1846,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } else {
                 let slot = self.alloc_slot();
                 self.emit_store_undefined(slot);
-                let is_const = self_expr_name == Some(n.as_str());
+                let shadowed_by_param = params.iter().any(|p| {
+                    let mut pn = Vec::new();
+                    collect_pattern_names(p, &mut pn);
+                    pn.contains(n)
+                });
+                let is_const = self_expr_name == Some(n.as_str()) && !shadowed_by_param;
                 self.declare_in_current_scope(
                     n.clone(),
                     VarStorage::Local {
@@ -1929,6 +1974,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end(); // FuncExit block
         self.wasm_depth -= 1;
 
+        // Copy staged `return` value into `P_RET` ONLY when the function exited via `return`,
+        // preventing `finally` overrides (`break`/`continue`/`throw`) from leaking stale values.
+        if !self.is_script {
+            self.body.local_get(self.l_abrupt);
+            self.body.i32_const(ABRUPT_RETURN);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.emit_copy_rel_to_abs_param(self.ret_tmp_slot, P_RET);
+            self.body.end();
+        }
+
         // Epilogue: pop shadow frame and return `abrupt == ABRUPT_THROW ? 1 : 0`.
         let f_exit = self.mc.import_fn("js_rt_frame_exit", 2, false);
         self.body.local_get(P_RT);
@@ -2036,6 +2092,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let label = self.pending_label.take();
                 let break_id = self.fresh_jump_id();
                 let continue_id = self.fresh_jump_id();
+                let saved_env = self.add_i32_local();
+                self.body.local_get(self.l_cur_env);
+                self.body.local_set(saved_env);
+
                 self.body.block_void(); // break target
                 self.wasm_depth += 1;
                 let break_depth = self.wasm_depth;
@@ -2067,17 +2127,27 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.end(); // continue block
                 self.wasm_depth -= 1;
 
+                self.body.local_get(saved_env);
+                self.body.local_set(self.l_cur_env);
+
                 self.body.br(self.wasm_depth - loop_depth);
                 self.body.end(); // loop
                 self.wasm_depth -= 1;
                 self.body.end(); // break block
                 self.wasm_depth -= 1;
+
+                self.body.local_get(saved_env);
+                self.body.local_set(self.l_cur_env);
                 Ok(())
             }
             Stmt::DoWhile { body, test } => {
                 let label = self.pending_label.take();
                 let break_id = self.fresh_jump_id();
                 let continue_id = self.fresh_jump_id();
+                let saved_env = self.add_i32_local();
+                self.body.local_get(self.l_cur_env);
+                self.body.local_set(saved_env);
+
                 self.body.block_void();
                 self.wasm_depth += 1;
                 let break_depth = self.wasm_depth;
@@ -2103,6 +2173,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.end();
                 self.wasm_depth -= 1;
 
+                self.body.local_get(saved_env);
+                self.body.local_set(self.l_cur_env);
+
                 let cond = self.alloc_slot();
                 self.compile_expr(test, cond)?;
                 self.emit_to_bool_i32(cond);
@@ -2112,6 +2185,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.wasm_depth -= 1;
                 self.body.end();
                 self.wasm_depth -= 1;
+
+                self.body.local_get(saved_env);
+                self.body.local_set(self.l_cur_env);
                 Ok(())
             }
             Stmt::For {
@@ -2139,6 +2215,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     res
                 } else {
                     let break_id = self.fresh_jump_id();
+                    let saved_env = self.add_i32_local();
+                    self.body.local_get(self.l_cur_env);
+                    self.body.local_set(saved_env);
                     self.body.block_void();
                     self.wasm_depth += 1;
                     let break_depth = self.wasm_depth;
@@ -2151,6 +2230,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.targets.pop();
                     self.body.end();
                     self.wasm_depth -= 1;
+                    self.body.local_get(saved_env);
+                    self.body.local_set(self.l_cur_env);
                     res
                 }
             }
@@ -2158,13 +2239,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Stmt::Continue(label) => self.compile_break_continue(label.as_deref(), false),
             Stmt::Return(arg) => {
                 if let Some(expr) = arg {
-                    let tmp = self.alloc_slot();
-                    self.compile_expr(expr, tmp)?;
-                    self.emit_copy_rel_to_abs_param(tmp, P_RET);
+                    self.compile_expr(expr, self.ret_tmp_slot)?;
                 } else {
-                    let tmp = self.alloc_slot();
-                    self.emit_store_undefined(tmp);
-                    self.emit_copy_rel_to_abs_param(tmp, P_RET);
+                    self.emit_store_undefined(self.ret_tmp_slot);
                 }
                 self.body.i32_const(ABRUPT_RETURN);
                 self.body.local_set(self.l_abrupt);
@@ -2323,6 +2400,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.compile_expr(e, tmp)?;
         }
 
+        let saved_loop_env = self.add_i32_local();
+        self.body.local_get(self.l_cur_env);
+        self.body.local_set(saved_loop_env);
+
         self.body.block_void();
         self.wasm_depth += 1;
         let break_depth = self.wasm_depth;
@@ -2330,6 +2411,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.loop_void();
         self.wasm_depth += 1;
         let loop_depth = self.wasm_depth;
+
+        // Snapshot iteration env (may have been cloned on prior iteration) so
+        // `continue` past inner block scopes restores the exact iteration env!
+        let iter_env = self.add_i32_local();
+        self.body.local_get(self.l_cur_env);
+        self.body.local_set(iter_env);
 
         if let Some(t) = test {
             let cond = self.alloc_slot();
@@ -2356,6 +2443,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.wasm_depth -= 1;
 
+        self.body.local_get(iter_env);
+        self.body.local_set(self.l_cur_env);
+
         // Per-iteration env clone BEFORE update so closures captured during this
         // iteration keep this iteration's binding values (ES6 14.7.4.3).
         if let Some(root_slot) = env_root_for_clone {
@@ -2377,6 +2467,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
         self.body.end();
         self.wasm_depth -= 1;
+
+        self.body.local_get(saved_loop_env);
+        self.body.local_set(self.l_cur_env);
 
         if has_lex_init {
             self.pop_scope();
@@ -2421,6 +2514,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(l_len);
         self.body.i32_const(0);
         self.body.local_set(l_idx);
+
+        let saved_outer_env = self.add_i32_local();
+        self.body.local_get(self.l_cur_env);
+        self.body.local_set(saved_outer_env);
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -2497,6 +2594,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if has_lex {
             self.pop_scope();
         }
+        self.body.local_get(saved_outer_env);
+        self.body.local_set(self.l_cur_env);
 
         self.body.local_get(l_idx);
         self.body.i32_const(1);
@@ -2508,6 +2607,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
         self.body.end();
         self.wasm_depth -= 1;
+
+        // Restore outer env even when `break` exited past an iteration or inner block `JsEnv`!
+        self.body.local_get(saved_outer_env);
+        self.body.local_set(self.l_cur_env);
         Ok(())
     }
 
@@ -2519,11 +2622,72 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Match flag: 0 = searching, 1 = matched (fallthrough active).
         let l_matched = self.add_i32_local();
-        let l_default_idx = self.add_i32_local();
         self.body.i32_const(0);
         self.body.local_set(l_matched);
-        self.body.i32_const(-1);
-        self.body.local_set(l_default_idx);
+
+        // Create single lexical scope shared across all `case`/`default` clauses (ECMA-262 14.12.2).
+        let mut all_case_stmts: Vec<&Stmt> = Vec::new();
+        for c in cases {
+            for s in &c.body {
+                all_case_stmts.push(s);
+            }
+        }
+        let mut lex = Vec::new();
+        for c in cases {
+            lex.extend(collect_block_lex_names(&c.body));
+        }
+        let mut lex_seen = HashSet::new();
+        let mut env_vars = Vec::new();
+        for (n, is_const, _) in &lex {
+            if !lex_seen.insert(n.clone()) {
+                return Err(format!(
+                    "SyntaxError: Identifier '{n}' has already been declared"
+                ));
+            }
+            if self.captured_names.contains(n) {
+                env_vars.push((n.clone(), *is_const));
+            }
+        }
+        let saved_switch_env = self.add_i32_local();
+        self.body.local_get(self.l_cur_env);
+        self.body.local_set(saved_switch_env);
+        self.push_scope(env_vars);
+        for (n, is_const, is_fn) in &lex {
+            if self.scopes.last().unwrap().vars.contains_key(n) {
+                continue;
+            }
+            let slot = self.alloc_slot();
+            if *is_fn {
+                self.emit_store_undefined(slot);
+            } else {
+                self.emit_store_empty(slot);
+            }
+            self.declare_in_current_scope(
+                n.clone(),
+                VarStorage::Local {
+                    slot,
+                    is_const: *is_const,
+                    tdz: !*is_fn,
+                },
+            );
+        }
+        for s in all_case_stmts {
+            if let Stmt::FuncDecl(f) = s
+                && let Some(name) = &f.name
+            {
+                let env_snap = self.all_envs_snapshot();
+                let child_idx = self.mc.compile_nested_function(f, &env_snap, true, false)?;
+                let tmp = self.alloc_slot();
+                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(child_idx as i32);
+                self.body.local_get(self.l_cur_env);
+                self.emit_abs_slot(tmp);
+                self.body.call(f_mk);
+                self.emit_var_init(name, tmp)?;
+            }
+        }
 
         // Two-pass evaluation: first locate matching case index (ECMA-262 evaluates case tests in order,
         // falling back to `default` only if NO case strictly matched).
@@ -2583,6 +2747,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.targets.pop();
         self.body.end();
         self.wasm_depth -= 1;
+
+        self.pop_scope();
+        self.body.local_get(saved_switch_env);
+        self.body.local_set(self.l_cur_env);
         Ok(())
     }
 
@@ -2980,12 +3148,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn compile_prop_key_to_slot(&mut self, key: &PropKey, dst: u32) -> Result<(), String> {
         match key {
             PropKey::Ident(s) | PropKey::Str(s) => {
-                let idx = self.mc.intern_str_const(s);
-                let f = self.mc.import_fn("js_rt_const_str", 3, false);
-                self.body.local_get(P_RT);
-                self.body.i32_const(idx as i32);
-                self.emit_abs_slot(dst);
-                self.body.call(f);
+                self.emit_const_str(s, dst);
                 Ok(())
             }
             PropKey::Num(n) => {
@@ -3022,12 +3185,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Str(s) => {
-                let idx = self.mc.intern_str_const(s);
-                let f = self.mc.import_fn("js_rt_const_str", 3, false);
-                self.body.local_get(P_RT);
-                self.body.i32_const(idx as i32);
-                self.emit_abs_slot(dst);
-                self.body.call(f);
+                self.emit_const_str(s, dst);
                 Ok(())
             }
             Expr::This => {
@@ -3154,13 +3312,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Template { quasis, exprs } => {
-                let s0 = self.mc.intern_str_const(&quasis[0]);
-                let f_str = self.mc.import_fn("js_rt_const_str", 3, false);
+                self.emit_const_str(&quasis[0], dst);
                 let f_cat = self.mc.import_fn("js_rt_concat_str", 4, true);
-                self.body.local_get(P_RT);
-                self.body.i32_const(s0 as i32);
-                self.emit_abs_slot(dst);
-                self.body.call(f_str);
                 let tmp = self.alloc_slot();
                 for (i, e) in exprs.iter().enumerate() {
                     self.compile_expr(e, tmp)?;
@@ -3171,11 +3324,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.call(f_cat);
                     self.emit_check_throw();
                     if !quasis[i + 1].is_empty() {
-                        let qi = self.mc.intern_str_const(&quasis[i + 1]);
-                        self.body.local_get(P_RT);
-                        self.body.i32_const(qi as i32);
-                        self.emit_abs_slot(tmp);
-                        self.body.call(f_str);
+                        self.emit_const_str(&quasis[i + 1], tmp);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(dst);
                         self.emit_abs_slot(tmp);
@@ -3333,12 +3482,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let key_slot = self.alloc_slot();
                 match prop {
                     MemberProp::Named(s) => {
-                        let idx = self.mc.intern_str_const(s);
-                        let f = self.mc.import_fn("js_rt_const_str", 3, false);
-                        self.body.local_get(P_RT);
-                        self.body.i32_const(idx as i32);
-                        self.emit_abs_slot(key_slot);
-                        self.body.call(f);
+                        self.emit_const_str(s, key_slot);
                     }
                     MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
                 }
@@ -3377,9 +3521,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             default_ctor = FuncNode {
                 name: class.name.clone(),
                 params: Vec::new(),
-                rest: None,
+                rest: if has_super {
+                    Some(Box::new(Pattern::Ident("$args".to_owned())))
+                } else {
+                    None
+                },
                 body: if has_super {
-                    vec![Stmt::Expr(Expr::SuperCall(vec![]))]
+                    vec![Stmt::Expr(Expr::SuperCall(vec![CallArg::Spread(
+                        Expr::Ident("$args".to_owned()),
+                    )]))]
                 } else {
                     Vec::new()
                 },
@@ -3522,12 +3672,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.compile_expr(obj, obj_slot)?;
                     match prop {
                         MemberProp::Named(s) => {
-                            let idx = self.mc.intern_str_const(s);
-                            let f = self.mc.import_fn("js_rt_const_str", 3, false);
-                            self.body.local_get(P_RT);
-                            self.body.i32_const(idx as i32);
-                            self.emit_abs_slot(key_slot);
-                            self.body.call(f);
+                            self.emit_const_str(s, key_slot);
                         }
                         MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
                     }

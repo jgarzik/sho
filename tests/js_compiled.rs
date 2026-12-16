@@ -419,3 +419,106 @@ fn es_recursion_limit_and_default_deny_code_load() {
         "expected capability denial error, got: {reply}"
     );
 }
+
+#[test]
+fn es_gc_rooting_stress_env_unwind_switch_scope_and_finally_return_override() {
+    let out = eval_one(
+        r#"
+        // 1. Aggressive GC rooting across Array.map (>2048 objects), Object.entries, for..in, JSON toJSON
+        const big = [];
+        for (let i = 0; i < 3000; i++) big.push(i);
+        const mapped = big.map(i => ({ v: i }));
+        const mapOk = mapped.length === 3000 && mapped[0].v === 0 && mapped[2999].v === 2999;
+
+        const jsonWithGc = JSON.stringify({
+            toJSON() {
+                for (let i = 0; i < 2500; i++) { const t = { a: i }; }
+                return { ok: 77 };
+            }
+        });
+
+        // 2. `break` / `continue` past a loop iteration with captured `JsEnv`
+        function breakCapturedEnv() {
+            let outer = 100;
+            const bump = () => ++outer;
+            const saved = [];
+            for (const x of [1, 2, 3]) {
+                saved.push(() => x);
+                if (x === 2) break;
+            }
+            return [saved.map(f => f()), bump(), outer];
+        }
+
+        // 3. 200 caught throwing `new` calls must NOT leak `call_depth`
+        function BadCtor() { throw new Error("ctor-boom"); }
+        let caughtNew = 0;
+        for (let i = 0; i < 200; i++) {
+            try { new BadCtor(); } catch (e) { caughtNew++; }
+        }
+
+        // 4. `switch` lexical scope (`let`/`const` do not leak to globalThis)
+        function switchScope(v) {
+            switch (v) {
+                case 1:
+                    const localSwitchConst = 55;
+                    return localSwitchConst;
+            }
+            return -1;
+        }
+        const swVal = switchScope(1);
+        const swLeaked = typeof localSwitchConst !== "undefined";
+
+        // 5. `finally` `break` overrides abandoned `return 1` -> function returns `undefined`
+        function finallyBreakOverridesReturn() {
+            while (true) {
+                try { return 1; } finally { break; }
+            }
+        }
+
+        // 6. Pattern default initializer captures outer variable
+        function patternCapture(def) {
+            return () => {
+                const [a = def] = [];
+                return a;
+            };
+        }
+
+        // 7. Derived class default constructor forwards args & `super` getter sees `this`
+        class Parent {
+            constructor(a, b) { this.a = a; this.b = b; }
+            get sum() { return this.a + this.b; }
+        }
+        class AutoChild extends Parent {}
+        class GetterChild extends Parent {
+            get total() { return super.sum * 2; }
+        }
+        const ac = new AutoChild(3, 4);
+        const gc = new GetterChild(5, 6);
+
+        // 8. `for..in` iterates primitive string indices & `JSON.stringify` skips Symbol keys
+        const strKeys = [];
+        for (const k in "abc") strKeys.push(k);
+        const symObj = { a: 1 };
+        symObj[Symbol("secret")] = 999;
+
+        JSON.stringify([
+            mapOk,
+            jsonWithGc,
+            breakCapturedEnv(),
+            caughtNew,
+            swVal,
+            swLeaked,
+            finallyBreakOverridesReturn() === undefined,
+            patternCapture(42)(),
+            ac.sum,
+            gc.total,
+            strKeys,
+            JSON.stringify(symObj)
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,"{\"ok\":77}",[[1,2],101,101],200,55,false,true,42,7,22,["0","1","2"],"{\"a\":1}"]"#
+    );
+}

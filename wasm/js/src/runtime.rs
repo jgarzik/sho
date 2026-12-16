@@ -14,8 +14,8 @@ use crate::intern::{
 };
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER,
-    TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_THROW, TAG_UNDEFINED, format_number,
-    number_to_array_index, parse_array_index_str, string_to_number, to_int32, to_uint32,
+    TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
+    parse_array_index_str, string_to_number, to_int32, to_uint32,
 };
 
 const MAX_CALL_DEPTH: usize = 128;
@@ -40,6 +40,8 @@ pub struct CompiledFuncMeta {
 pub struct CompiledScript {
     pub mod_id: u32,
     pub funcs: Vec<CompiledFuncMeta>,
+    /// Per-script GC-rooted string literal pool (released automatically on unload).
+    pub const_strings: Vec<GcRef>,
 }
 
 /// Pre-allocated intrinsic prototype references owned by a realm.
@@ -99,8 +101,6 @@ pub struct Runtime {
     /// Global lexical bindings (`let` / `const` / `class` declared at top-level
     /// script scope, distinct from `var` properties on `globalThis`).
     pub global_lex: Vec<(SymId, JsValue, bool)>,
-    /// Rooted string literal pool referenced by compiled WASM scripts.
-    pub const_strings: Vec<GcRef>,
     /// Hook for dynamic `eval()` / `Function()` compilation.
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
@@ -178,7 +178,6 @@ impl Runtime {
             next_symbol_id: 1,
             symbol_descriptions: vec![None],
             global_lex: Vec::new(),
-            const_strings: Vec::new(),
             eval_compiler: None,
             scripts: Vec::new(),
             active_scripts: Vec::new(),
@@ -194,33 +193,53 @@ impl Runtime {
     #[inline]
     pub fn maybe_gc(&mut self) {
         if self.heap.should_collect() {
-            self.gc_collect();
+            self.gc_collect_with_extra(&[], &[]);
+        }
+    }
+
+    #[inline]
+    fn maybe_gc_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRef]) {
+        if self.heap.should_collect() {
+            self.gc_collect_with_extra(extra_vals, extra_refs);
         }
     }
 
     /// Runs a full mark-sweep garbage collection from all precise roots
     /// (shadow stack, realm intrinsics, global object, global lexical bindings,
-    /// constant string pool, and pending exception), returning freed object count.
+    /// live scripts' constant string pools, and pending exception), returning
+    /// freed object count.
     pub fn gc_collect(&mut self) -> usize {
+        self.gc_collect_with_extra(&[], &[])
+    }
+
+    fn gc_collect_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRef]) -> usize {
         let mut roots = Vec::with_capacity(
-            self.shadow.sp() + self.global_lex.len() + self.const_strings.len() + 24,
+            self.shadow.sp() + self.global_lex.len() + extra_vals.len() + extra_refs.len() + 32,
         );
         roots.push(self.global_obj);
         roots.extend_from_slice(&self.intrinsics.all_roots());
         if let Some(r) = self.pending_exception.as_gc_ref() {
             roots.push(r);
         }
-        for &v in self.shadow.active_slice() {
+        self.shadow.for_each_active(|v| {
             if let Some(r) = v.as_gc_ref() {
                 roots.push(r);
             }
-        }
+        });
         for &(_, v, _) in &self.global_lex {
             if let Some(r) = v.as_gc_ref() {
                 roots.push(r);
             }
         }
-        roots.extend_from_slice(&self.const_strings);
+        for script in self.scripts.iter().flatten() {
+            roots.extend_from_slice(&script.const_strings);
+        }
+        for &v in extra_vals {
+            if let Some(r) = v.as_gc_ref() {
+                roots.push(r);
+            }
+        }
+        roots.extend_from_slice(extra_refs);
         let freed = self.heap.collect(&roots);
         self.unload_dead_scripts();
         freed
@@ -254,15 +273,6 @@ impl Runtime {
         JsValue::from_string(self.heap.alloc_string(s))
     }
 
-    /// Registers an immutable compiled-script string constant in the GC-rooted
-    /// pool and returns its index.
-    pub fn intern_const_string(&mut self, s: String) -> u32 {
-        let r = self.heap.alloc_string(s);
-        let idx = self.const_strings.len() as u32;
-        self.const_strings.push(r);
-        idx
-    }
-
     pub fn alloc_ordinary_object(&mut self) -> JsValue {
         self.maybe_gc();
         let r = self
@@ -272,12 +282,16 @@ impl Runtime {
     }
 
     pub fn alloc_object_with_proto(&mut self, proto: Option<GcRef>) -> GcRef {
-        self.maybe_gc();
+        if let Some(p) = proto {
+            self.maybe_gc_with_extra(&[], &[p]);
+        } else {
+            self.maybe_gc();
+        }
         self.heap.alloc_object(JsObject::new_ordinary(proto))
     }
 
     pub fn alloc_array(&mut self, elems: Vec<JsValue>) -> JsValue {
-        self.maybe_gc();
+        self.maybe_gc_with_extra(&elems, &[]);
         let r = self.heap.alloc_object(JsObject::new_array(
             Some(self.intrinsics.array_proto),
             elems,
@@ -286,7 +300,11 @@ impl Runtime {
     }
 
     pub fn alloc_env(&mut self, parent: Option<GcRef>, count: usize) -> GcRef {
-        self.maybe_gc();
+        if let Some(p) = parent {
+            self.maybe_gc_with_extra(&[], &[p]);
+        } else {
+            self.maybe_gc();
+        }
         self.heap.alloc_env(JsEnv {
             parent,
             slots: vec![JsValue::EMPTY; count],
@@ -310,7 +328,7 @@ impl Runtime {
                 name: name_sym,
             },
         ));
-        let name_val = self.alloc_string(name.to_owned());
+        let name_val = JsValue::from_string(self.heap.alloc_string(name.to_owned()));
         self.define_own_data_property(
             fn_ref,
             SYM_LENGTH,
@@ -338,8 +356,11 @@ impl Runtime {
         is_strict: bool,
         name: &str,
     ) -> GcRef {
-        self.maybe_gc();
-        let saved_sp = self.shadow.sp();
+        if let Some(e) = env {
+            self.maybe_gc_with_extra(&[], &[e]);
+        } else {
+            self.maybe_gc();
+        }
         let name_sym = self.interner.intern(name);
         let fn_ref = self.heap.alloc_object(JsObject::new_function(
             Some(self.intrinsics.function_proto),
@@ -354,8 +375,7 @@ impl Runtime {
                 name: name_sym,
             },
         ));
-        let _ = self.shadow.push(JsValue::from_object(fn_ref));
-        let name_val = self.alloc_string(name.to_owned());
+        let name_val = JsValue::from_string(self.heap.alloc_string(name.to_owned()));
         self.define_own_data_property(
             fn_ref,
             SYM_LENGTH,
@@ -369,7 +389,9 @@ impl Runtime {
             PropertyAttrs::new(false, false, true),
         );
         if is_constructor {
-            let proto_obj = self.alloc_object_with_proto(Some(self.intrinsics.object_proto));
+            let proto_obj = self
+                .heap
+                .alloc_object(JsObject::new_ordinary(Some(self.intrinsics.object_proto)));
             self.define_own_data_property(
                 proto_obj,
                 SYM_CONSTRUCTOR,
@@ -383,19 +405,16 @@ impl Runtime {
                 PropertyAttrs::new(true, false, false),
             );
         }
-        self.shadow.pop_to(saved_sp);
         fn_ref
     }
 
     pub fn alloc_error(&mut self, proto: GcRef, name: &str, message: &str) -> JsValue {
-        let saved_sp = self.shadow.sp();
         let name_sym = self.interner.intern(name);
         let mut obj = JsObject::new_ordinary(Some(proto));
         obj.kind = ObjectKind::Error { name: name_sym };
         let err_ref = self.heap.alloc_object(obj);
-        let _ = self.shadow.push(JsValue::from_object(err_ref));
         if !message.is_empty() {
-            let msg_val = self.alloc_string(message.to_owned());
+            let msg_val = JsValue::from_string(self.heap.alloc_string(message.to_owned()));
             self.define_own_data_property(
                 err_ref,
                 SYM_MESSAGE,
@@ -403,7 +422,6 @@ impl Runtime {
                 PropertyAttrs::METHOD_DEFAULT,
             );
         }
-        self.shadow.pop_to(saved_sp);
         JsValue::from_object(err_ref)
     }
 
@@ -527,8 +545,18 @@ impl Runtime {
     }
 
     /// Reads property `key` from `val` walking the full prototype chain and
-    /// invoking any accessor getter with `val` as `this`.
+    /// Reads property `key` from `val`, invoking any accessor getter with `val` as `this`.
     pub fn get_property_sym(&mut self, val: JsValue, key: SymId) -> JsResult<JsValue> {
+        self.get_property_sym_with_receiver(val, key, val)
+    }
+
+    /// Reads property `key` starting on `val`, invoking any accessor getter with `receiver` as `this`.
+    pub fn get_property_sym_with_receiver(
+        &mut self,
+        val: JsValue,
+        key: SymId,
+        receiver: JsValue,
+    ) -> JsResult<JsValue> {
         if val.is_nullish() {
             let k = self.interner.get(key).to_owned();
             let what = if val.is_null() { "null" } else { "undefined" };
@@ -602,7 +630,7 @@ impl Runtime {
                         if getter.is_undefined() {
                             return Ok(JsValue::UNDEFINED);
                         }
-                        return self.call_value(getter, val, &[]);
+                        return self.call_value(getter, receiver, &[]);
                     }
                     PropertySlot::Deleted => {}
                 }
@@ -1124,6 +1152,7 @@ impl Runtime {
         }
 
         if has_get || has_set {
+            let saved_sp = self.shadow.sp();
             let getter = if has_get {
                 let g = self.get_property_sym(desc, SYM_GET)?;
                 if !g.is_undefined() && !self.is_callable(g) {
@@ -1139,9 +1168,20 @@ impl Runtime {
             } else {
                 JsValue::UNDEFINED
             };
+            if self.shadow.push(getter).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let setter = if has_set {
-                let s = self.get_property_sym(desc, SYM_SET)?;
+                let s = match self.get_property_sym(desc, SYM_SET) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        self.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if !s.is_undefined() && !self.is_callable(s) {
+                    self.shadow.pop_to(saved_sp);
                     self.throw_type_error("Setter must be a function");
                     return Err(JsThrow);
                 }
@@ -1154,6 +1194,7 @@ impl Runtime {
             } else {
                 JsValue::UNDEFINED
             };
+            self.shadow.pop_to(saved_sp);
             self.define_own_accessor_property(
                 obj_ref,
                 key,
@@ -1389,7 +1430,7 @@ impl Runtime {
     #[inline]
     pub fn to_boolean(&self, val: JsValue) -> bool {
         match val.tag {
-            TAG_UNDEFINED | TAG_NULL | TAG_EMPTY | TAG_THROW => false,
+            TAG_UNDEFINED | TAG_NULL | TAG_EMPTY => false,
             TAG_BOOL => val.payload != 0,
             TAG_NUMBER => {
                 let n = f64::from_bits(val.payload);
@@ -1572,20 +1613,39 @@ impl Runtime {
         if let (Some(a), Some(b)) = (lhs.as_number(), rhs.as_number()) {
             return Ok(JsValue::from_number(a + b));
         }
+        let saved_sp = self.shadow.sp();
         let lp = self.to_primitive(lhs, false)?;
-        let rp = self.to_primitive(rhs, false)?;
-        if lp.is_string() || rp.is_string() {
-            let ls = self.to_string_rust(lp)?;
-            let rs = self.to_string_rust(rp)?;
-            let mut out = String::with_capacity(ls.len() + rs.len());
-            out.push_str(&ls);
-            out.push_str(&rs);
-            Ok(self.alloc_string(out))
-        } else {
-            let a = self.to_number(lp)?;
-            let b = self.to_number(rp)?;
-            Ok(JsValue::from_number(a + b))
+        if self.shadow.push(lp).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
         }
+        let rp = match self.to_primitive(rhs, false) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if self.shadow.push(rp).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = if lp.is_string() || rp.is_string() {
+            let ls = self.to_string_rust(lp);
+            let rs = ls.and_then(|ls| self.to_string_rust(rp).map(|rs| (ls, rs)));
+            rs.map(|(ls, rs)| {
+                let mut out = String::with_capacity(ls.len() + rs.len());
+                out.push_str(&ls);
+                out.push_str(&rs);
+                self.alloc_string(out)
+            })
+        } else {
+            self.to_number(lp)
+                .and_then(|a| self.to_number(rp).map(|b| JsValue::from_number(a + b)))
+        };
+        self.shadow.pop_to(saved_sp);
+        res
     }
 
     pub fn op_sub(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
@@ -1671,26 +1731,58 @@ impl Runtime {
     /// ECMA-262 `AbstractRelationalComparison(x, y, leftFirst)`.
     /// Returns `Some(true)` if `x < y`, `Some(false)` if `!(x < y)`, `None` if `NaN`.
     fn abstract_lt(&mut self, x: JsValue, y: JsValue, left_first: bool) -> JsResult<Option<bool>> {
+        let saved_sp = self.shadow.sp();
         let (px, py) = if left_first {
             let px = self.to_primitive(x, false)?;
-            let py = self.to_primitive(y, false)?;
+            if self.shadow.push(px).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let py = match self.to_primitive(y, false) {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
             (px, py)
         } else {
             let py = self.to_primitive(y, false)?;
-            let px = self.to_primitive(x, false)?;
+            if self.shadow.push(py).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let px = match self.to_primitive(x, false) {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
             (px, py)
         };
-        if let (Some(sx), Some(sy)) = (px.as_string_ref(), py.as_string_ref()) {
+        if self.shadow.push(if left_first { py } else { px }).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = if let (Some(sx), Some(sy)) = (px.as_string_ref(), py.as_string_ref()) {
             let a = self.heap.get_string(sx);
             let b = self.heap.get_string(sy);
-            return Ok(Some(a.encode_utf16().lt(b.encode_utf16())));
-        }
-        let nx = self.to_number(px)?;
-        let ny = self.to_number(py)?;
-        if nx.is_nan() || ny.is_nan() {
-            return Ok(None);
-        }
-        Ok(Some(nx < ny))
+            Ok(Some(a.encode_utf16().lt(b.encode_utf16())))
+        } else {
+            self.to_number(px).and_then(|nx| {
+                self.to_number(py).map(|ny| {
+                    if nx.is_nan() || ny.is_nan() {
+                        None
+                    } else {
+                        Some(nx < ny)
+                    }
+                })
+            })
+        };
+        self.shadow.pop_to(saved_sp);
+        res
     }
 
     pub fn op_lt(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
@@ -1812,35 +1904,57 @@ impl Runtime {
                 env,
                 is_constructor,
                 ..
-            } => {
-                if !is_constructor {
-                    self.throw_type_error("Function is not a constructor");
-                    Err(JsThrow)
-                } else {
-                    let saved_sp = self.shadow.sp();
-                    let proto_val = self.get_property_sym(callee, SYM_PROTOTYPE)?;
-                    let proto_ref = proto_val
-                        .as_object_ref()
-                        .unwrap_or(self.intrinsics.object_proto);
-                    let instance =
-                        JsValue::from_object(self.alloc_object_with_proto(Some(proto_ref)));
-                    if self.shadow.push(instance).is_none() {
-                        self.shadow.pop_to(saved_sp);
-                        self.throw_range_error("Maximum call stack size exceeded");
-                        return Err(JsThrow);
-                    }
-                    let ret = self.invoke_compiled(script_id, table_slot, instance, args, env);
-                    self.shadow.pop_to(saved_sp);
-                    match ret {
-                        Ok(v) if v.is_object() => Ok(v),
-                        Ok(_) => Ok(instance),
-                        Err(JsThrow) => Err(JsThrow),
-                    }
-                }
-            }
+            } => self.construct_compiled(callee, script_id, table_slot, env, is_constructor, args),
         };
         self.call_depth -= 1;
         res
+    }
+
+    fn construct_compiled(
+        &mut self,
+        callee: JsValue,
+        script_id: u32,
+        table_slot: u32,
+        env: Option<GcRef>,
+        is_constructor: bool,
+        args: &[JsValue],
+    ) -> JsResult<JsValue> {
+        if !is_constructor {
+            self.throw_type_error("Function is not a constructor");
+            return Err(JsThrow);
+        }
+        let saved_sp = self.shadow.sp();
+        // Root `args` across the `prototype` property lookup and instance allocation.
+        for &a in args {
+            if self.shadow.push(a).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+        }
+        let proto_val = match self.get_property_sym(callee, SYM_PROTOTYPE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let proto_ref = proto_val
+            .as_object_ref()
+            .unwrap_or(self.intrinsics.object_proto);
+        let instance = JsValue::from_object(self.alloc_object_with_proto(Some(proto_ref)));
+        if self.shadow.push(instance).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let ret = self.invoke_compiled(script_id, table_slot, instance, args, env);
+        self.shadow.pop_to(saved_sp);
+        match ret {
+            Ok(v) if v.is_object() => Ok(v),
+            Ok(_) => Ok(instance),
+            Err(JsThrow) => Err(JsThrow),
+        }
     }
 
     /// Invokes a dynamically compiled JS-to-WASM function via `call_indirect`
@@ -1883,15 +1997,19 @@ impl Runtime {
         let env_ref = env.map_or(u32::MAX, |r| r.0);
         self.active_scripts.push(script_id);
         let rt_ptr = (self as *mut Runtime) as usize as u32;
-        let status = call_compiled_js(
-            table_slot,
-            rt_ptr,
-            ret_slot as u32,
-            this_slot as u32,
-            args_base as u32,
-            args.len() as u32,
-            env_ref,
-        );
+        // SAFETY: `rt_ptr` points to this dormant `Runtime`, and `table_slot`
+        // was registered for a validated compiled JS function in `scripts[script_id]`.
+        let status = unsafe {
+            call_compiled_js(
+                table_slot,
+                rt_ptr,
+                ret_slot as u32,
+                this_slot as u32,
+                args_base as u32,
+                args.len() as u32,
+                env_ref,
+            )
+        };
         self.active_scripts.pop();
         let result = self.shadow.get(ret_slot);
         self.shadow.pop_to(saved_sp);

@@ -38,10 +38,8 @@ pub const TAG_OBJECT: u32 = 5;
 pub const TAG_SYMBOL: u32 = 6;
 /// Uninitialized lexical binding sentinel (Temporal Dead Zone).
 pub const TAG_EMPTY: u32 = 7;
-/// Abrupt completion sentinel indicating `Runtime::pending_exception` is set.
-pub const TAG_THROW: u32 = 8;
 /// Internal GC-rooted closure environment reference stored on `ShadowStack`.
-pub const TAG_ENV: u32 = 9;
+pub const TAG_ENV: u32 = 8;
 
 /// Aligned 128-bit tagged JavaScript value.
 ///
@@ -92,12 +90,6 @@ impl JsValue {
 
     pub const EMPTY: Self = Self {
         tag: TAG_EMPTY,
-        aux: 0,
-        payload: 0,
-    };
-
-    pub const THROW: Self = Self {
-        tag: TAG_THROW,
         aux: 0,
         payload: 0,
     };
@@ -200,11 +192,6 @@ impl JsValue {
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.tag == TAG_EMPTY
-    }
-
-    #[inline]
-    pub const fn is_throw(self) -> bool {
-        self.tag == TAG_THROW
     }
 
     #[inline]
@@ -462,7 +449,8 @@ fn parse_prefixed_radix(digits: &str, radix: u32) -> f64 {
 
 /// Parses a string property key as a canonical ECMAScript array index (`< 2^32 - 1`).
 pub fn parse_array_index_str(s: &str) -> Option<usize> {
-    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let n: u32 = s.parse().ok()?;

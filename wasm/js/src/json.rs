@@ -20,14 +20,43 @@ fn stringify_inner(
     mut val: JsValue,
     stack: &mut HashSet<GcRef>,
 ) -> JsResult<Option<String>> {
+    let saved_sp = rt.shadow.sp();
+    if rt.shadow.push(val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
     // Call `toJSON()` if present on an object.
     if let Some(obj_ref) = val.as_object_ref() {
-        let to_json = rt.get_property_sym(val, SYM_TO_JSON)?;
+        let to_json = match rt.get_property_sym(val, SYM_TO_JSON) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                rt.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
         if rt.is_callable(to_json) {
-            val = rt.call_value(to_json, JsValue::from_object(obj_ref), &[])?;
+            val = match rt.call_value(to_json, JsValue::from_object(obj_ref), &[]) {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            // Replace root slot with the `toJSON()` result so it stays rooted.
+            rt.shadow.set(saved_sp, val);
         }
     }
 
+    let out = stringify_value_rooted(rt, val, stack);
+    rt.shadow.pop_to(saved_sp);
+    out
+}
+
+fn stringify_value_rooted(
+    rt: &mut Runtime,
+    val: JsValue,
+    stack: &mut HashSet<GcRef>,
+) -> JsResult<Option<String>> {
     if val.is_null() {
         return Ok(Some("null".to_owned()));
     }
@@ -86,7 +115,7 @@ fn stringify_inner(
         out.push(']');
         Ok(Some(out))
     } else {
-        // Snapshot own enumerable property keys in shape order.
+        // Snapshot own enumerable string property keys in shape order (excluding symbols).
         let keys: Vec<(String, crate::value::SymId)> = {
             let obj = rt.heap.get_object(obj_ref);
             let shape = rt.shapes.get(obj.shape);
@@ -99,6 +128,7 @@ fn stringify_inner(
                             obj.slots.get(p.slot as usize),
                             None | Some(PropertySlot::Deleted)
                         )
+                        && !rt.interner.get(p.key).starts_with("@@sym:")
                 })
                 .map(|p| (rt.interner.get(p.key).to_owned(), p.key))
                 .collect()
@@ -107,7 +137,14 @@ fn stringify_inner(
         let mut first = true;
         for (key_str, sym) in keys {
             let prop_val = rt.get_property_sym(val, sym)?;
-            if let Some(serialized) = stringify_inner(rt, prop_val, stack)? {
+            let serialized = match stringify_inner(rt, prop_val, stack) {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    stack.remove(&obj_ref);
+                    return Err(JsThrow);
+                }
+            };
+            if let Some(serialized) = serialized {
                 if !first {
                     out.push(',');
                 }

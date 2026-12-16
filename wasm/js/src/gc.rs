@@ -497,8 +497,14 @@ struct HeapSlot {
 
 /// Fixed-capacity 16-byte-aligned linear-memory shadow stack for precise GC
 /// rooting of active compiled JS frames, locals, temporaries, and arguments.
+///
+/// Backed by a raw heap allocation (`NonNull<JsValue>`) accessed exclusively
+/// through per-slot raw pointer reads/writes so compiled WASM functions can
+/// cache the mutable base pointer across `js_rt_*` callbacks without violating
+/// Rust slice aliasing rules.
 pub struct ShadowStack {
-    slots: Box<[JsValue]>,
+    ptr: std::ptr::NonNull<JsValue>,
+    cap: usize,
     sp: usize,
 }
 
@@ -508,24 +514,33 @@ impl Default for ShadowStack {
     }
 }
 
+impl Drop for ShadowStack {
+    fn drop(&mut self) {
+        let layout = std::alloc::Layout::array::<JsValue>(self.cap).expect("shadow stack layout");
+        // SAFETY: `self.ptr` was allocated once with this exact `layout` in `ShadowStack::new`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr().cast::<u8>(), layout) };
+    }
+}
+
 impl ShadowStack {
     pub fn new() -> Self {
-        Self {
-            slots: vec![JsValue::UNDEFINED; SHADOW_STACK_CAPACITY].into_boxed_slice(),
-            sp: 0,
+        let cap = SHADOW_STACK_CAPACITY;
+        let layout = std::alloc::Layout::array::<JsValue>(cap).expect("shadow stack layout");
+        // SAFETY: `cap > 0` and `size_of::<JsValue>() == 16`, so layout size is non-zero.
+        let raw = unsafe { std::alloc::alloc(layout).cast::<JsValue>() };
+        let ptr =
+            std::ptr::NonNull::new(raw).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        for i in 0..cap {
+            // SAFETY: `i < cap` within the newly allocated buffer.
+            unsafe { ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
         }
-    }
-
-    /// Stable linear-memory base address of the shadow stack buffer.
-    #[inline]
-    pub fn base_ptr(&self) -> *const JsValue {
-        self.slots.as_ptr()
+        Self { ptr, cap, sp: 0 }
     }
 
     /// Stable mutable linear-memory base address of the shadow stack buffer.
     #[inline]
-    pub fn base_ptr_mut(&mut self) -> *mut JsValue {
-        self.slots.as_mut_ptr()
+    pub fn base_ptr_mut(&self) -> *mut JsValue {
+        self.ptr.as_ptr()
     }
 
     #[inline]
@@ -537,11 +552,14 @@ impl ShadowStack {
     #[inline]
     pub fn push_frame(&mut self, count: usize) -> Option<usize> {
         let new_sp = self.sp.checked_add(count)?;
-        if new_sp > self.slots.len() {
+        if new_sp > self.cap {
             return None;
         }
         let base = self.sp;
-        self.slots[base..new_sp].fill(JsValue::UNDEFINED);
+        for i in base..new_sp {
+            // SAFETY: `i < new_sp <= self.cap`.
+            unsafe { self.ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
+        }
         self.sp = new_sp;
         Some(base)
     }
@@ -549,11 +567,12 @@ impl ShadowStack {
     /// Pushes one rooted [`JsValue`] onto the shadow stack and returns its slot index.
     #[inline]
     pub fn push(&mut self, val: JsValue) -> Option<usize> {
-        if self.sp >= self.slots.len() {
+        if self.sp >= self.cap {
             return None;
         }
         let idx = self.sp;
-        self.slots[idx] = val;
+        // SAFETY: `idx < self.cap`.
+        unsafe { self.ptr.as_ptr().add(idx).write(val) };
         self.sp += 1;
         Some(idx)
     }
@@ -562,23 +581,34 @@ impl ShadowStack {
     #[inline]
     pub fn pop_to(&mut self, saved_sp: usize) {
         debug_assert!(saved_sp <= self.sp);
-        self.slots[saved_sp..self.sp].fill(JsValue::UNDEFINED);
+        for i in saved_sp..self.sp {
+            // SAFETY: `i < self.sp <= self.cap`.
+            unsafe { self.ptr.as_ptr().add(i).write(JsValue::UNDEFINED) };
+        }
         self.sp = saved_sp;
     }
 
     #[inline]
     pub fn get(&self, slot: usize) -> JsValue {
-        self.slots[slot]
+        assert!(slot < self.cap, "shadow stack slot out of bounds");
+        // SAFETY: Bounds checked above.
+        unsafe { self.ptr.as_ptr().add(slot).read() }
     }
 
     #[inline]
     pub fn set(&mut self, slot: usize, val: JsValue) {
-        self.slots[slot] = val;
+        assert!(slot < self.cap, "shadow stack slot out of bounds");
+        // SAFETY: Bounds checked above.
+        unsafe { self.ptr.as_ptr().add(slot).write(val) };
     }
 
+    /// Visits every active rooted slot via raw reads (never forming a slice reference).
     #[inline]
-    pub fn active_slice(&self) -> &[JsValue] {
-        &self.slots[..self.sp]
+    pub fn for_each_active(&self, mut f: impl FnMut(JsValue)) {
+        for i in 0..self.sp {
+            // SAFETY: `i < self.sp <= self.cap`.
+            f(unsafe { self.ptr.as_ptr().add(i).read() });
+        }
     }
 }
 

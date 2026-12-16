@@ -41,22 +41,9 @@ impl FuncBody {
         self.code.push(b);
     }
 
-    pub fn unreachable(&mut self) {
-        self.op(0x00);
-    }
-
-    pub fn nop(&mut self) {
-        self.op(0x01);
-    }
-
     pub fn block_void(&mut self) {
         self.op(0x02);
         self.op(0x40);
-    }
-
-    pub fn block_i32(&mut self) {
-        self.op(0x02);
-        self.op(WasmType::I32 as u8);
     }
 
     pub fn loop_void(&mut self) {
@@ -99,14 +86,6 @@ impl FuncBody {
     pub fn call(&mut self, func_idx: u32) {
         self.op(0x10);
         push_uleb32(&mut self.code, func_idx);
-    }
-
-    pub fn drop_op(&mut self) {
-        self.op(0x1A);
-    }
-
-    pub fn select(&mut self) {
-        self.op(0x1B);
     }
 
     pub fn local_get(&mut self, idx: u32) {
@@ -193,10 +172,6 @@ impl FuncBody {
 
     pub fn i32_add(&mut self) {
         self.op(0x6A);
-    }
-
-    pub fn i32_sub(&mut self) {
-        self.op(0x6B);
     }
 
     pub fn i32_and(&mut self) {

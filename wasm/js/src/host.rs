@@ -59,16 +59,6 @@ fn ring_submit_one(sqe: GuestSqe) -> GuestCqe {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-std::thread_local! {
-    static TEST_LOGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn take_test_logs() -> Vec<String> {
-    TEST_LOGS.with(|logs| std::mem::take(&mut *logs.borrow_mut()))
-}
-
 #[cfg(target_arch = "wasm32")]
 pub fn host_log(msg: &str) {
     let _ = ring_submit_one(GuestSqe {
@@ -81,9 +71,7 @@ pub fn host_log(msg: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_log(msg: &str) {
-    TEST_LOGS.with(|logs| logs.borrow_mut().push(msg.to_owned()));
-}
+pub fn host_log(_msg: &str) {}
 
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
@@ -217,9 +205,15 @@ pub type CompiledJsFn = extern "C" fn(u32, u32, u32, u32, u32, u32) -> i32;
 
 /// Invokes a dynamically loaded JS-to-WASM function registered in
 /// `__indirect_function_table` at `table_slot` via a single `call_indirect`.
+///
+/// # Safety
+/// - `rt_ptr` must be the valid linear-memory address of the active `Runtime`
+///   whose outer Rust borrow is dormant for the duration of this call.
+/// - `table_slot` must reference a validated compiled JS function with
+///   signature [`CompiledJsFn`] (or `0`, which returns `1` without calling).
 #[cfg(target_arch = "wasm32")]
 #[inline]
-pub fn call_compiled_js(
+pub unsafe fn call_compiled_js(
     table_slot: u32,
     rt_ptr: u32,
     ret_slot: u32,
@@ -228,16 +222,22 @@ pub fn call_compiled_js(
     argc: u32,
     env_ref: u32,
 ) -> i32 {
-    // SAFETY: On `wasm32-unknown-unknown`, function pointer values are indices
-    // into `__indirect_function_table` (table 0), and `OP_MODULE_INSTANTIATE`
-    // registered a validated function with signature `(i32,i32,i32,i32,i32,i32)->i32`
-    // at `table_slot`. Any mismatch or unloaded slot traps cleanly in WASM.
-    let f: CompiledJsFn = unsafe { std::mem::transmute(table_slot as usize) };
+    // SAFETY: Transmuting to `Option<CompiledJsFn>` respects the non-null niche
+    // validity invariant (`0` -> `None`), and any non-zero index dispatches
+    // through `__indirect_function_table` with WASM signature verification.
+    let Some(f): Option<CompiledJsFn> = (unsafe { std::mem::transmute(table_slot as usize) })
+    else {
+        return 1;
+    };
     f(rt_ptr, ret_slot, this_slot, args_base, argc, env_ref)
 }
 
+/// Host-target stub for [`call_compiled_js`].
+///
+/// # Safety
+/// Matches the `wasm32` signature; never invokes indirect code on host targets.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn call_compiled_js(
+pub unsafe fn call_compiled_js(
     _table_slot: u32,
     _rt_ptr: u32,
     _ret_slot: u32,

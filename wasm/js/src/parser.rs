@@ -320,7 +320,7 @@ impl Parser {
                     TokenKind::For | TokenKind::While | TokenKind::Do
                 );
                 self.labels.push((label.clone(), is_loop));
-                let body = self.parse_stmt();
+                let body = self.parse_single_stmt();
                 self.labels.pop();
                 Ok(Stmt::Labeled {
                     label,

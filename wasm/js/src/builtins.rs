@@ -647,22 +647,47 @@ pub fn call_native(
                 rt.throw_type_error("Object prototype may only be an Object or null");
                 return Err(JsThrow);
             };
+            let saved_sp = rt.shadow.sp();
             let obj_ref = rt.alloc_object_with_proto(proto);
+            let obj_val = JsValue::from_object(obj_ref);
+            if rt.shadow.push(obj_val).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let props = arg(1);
             if !props.is_undefined() {
                 if let Some(props_ref) = props.as_object_ref() {
                     let keys = rt.own_enumerable_keys(props_ref);
                     for k in keys {
                         let sym = rt.interner.intern(&k);
-                        let desc = rt.get_property_sym(props, sym)?;
-                        rt.define_property_from_desc(obj_ref, sym, desc)?;
+                        let desc = match rt.get_property_sym(props, sym) {
+                            Ok(d) => d,
+                            Err(JsThrow) => {
+                                rt.shadow.pop_to(saved_sp);
+                                return Err(JsThrow);
+                            }
+                        };
+                        let desc_sp = rt.shadow.sp();
+                        if rt.shadow.push(desc).is_none() {
+                            rt.shadow.pop_to(saved_sp);
+                            rt.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        let def_res = rt.define_property_from_desc(obj_ref, sym, desc);
+                        rt.shadow.pop_to(desc_sp);
+                        if def_res.is_err() {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
                     }
                 } else {
+                    rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("Properties argument must be an object");
                     return Err(JsThrow);
                 }
             }
-            Ok(JsValue::from_object(obj_ref))
+            rt.shadow.pop_to(saved_sp);
+            Ok(obj_val)
         }
         NativeFn::ObjectDefineProperty => {
             let Some(obj_ref) = arg(0).as_object_ref() else {
@@ -699,8 +724,13 @@ pub fn call_native(
                     names.push(s.to_owned());
                 }
             }
-            let vals: Vec<JsValue> = names.into_iter().map(|s| rt.alloc_string(s)).collect();
-            Ok(rt.alloc_array(vals))
+            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            for s in names {
+                let sv = rt.alloc_string(s);
+                push_array_elem(rt, out_ref, sv);
+            }
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::ObjectGetPrototypeOf => {
             let v = arg(0);
@@ -767,8 +797,13 @@ pub fn call_native(
             } else {
                 Vec::new()
             };
-            let vals: Vec<JsValue> = keys.into_iter().map(|k| rt.alloc_string(k)).collect();
-            Ok(rt.alloc_array(vals))
+            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            for k in keys {
+                let sv = rt.alloc_string(k);
+                push_array_elem(rt, out_ref, sv);
+            }
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::ObjectValues => {
             let v = arg(0);
@@ -776,12 +811,20 @@ pub fn call_native(
                 return Ok(rt.alloc_array(Vec::new()));
             };
             let keys = rt.own_enumerable_keys(obj_ref);
-            let mut vals = Vec::with_capacity(keys.len());
+            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern(&k);
-                vals.push(rt.get_property_sym(v, sym)?);
+                let val = match rt.get_property_sym(v, sym) {
+                    Ok(x) => x,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                push_array_elem(rt, out_ref, val);
             }
-            Ok(rt.alloc_array(vals))
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::ObjectEntries => {
             let v = arg(0);
@@ -789,14 +832,29 @@ pub fn call_native(
                 return Ok(rt.alloc_array(Vec::new()));
             };
             let keys = rt.own_enumerable_keys(obj_ref);
-            let mut pairs = Vec::with_capacity(keys.len());
+            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern(&k);
-                let prop_val = rt.get_property_sym(v, sym)?;
+                let prop_val = match rt.get_property_sym(v, sym) {
+                    Ok(x) => x,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                let p_sp = rt.shadow.sp();
+                if rt.shadow.push(prop_val).is_none() {
+                    rt.shadow.pop_to(saved_sp);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
                 let key_val = rt.alloc_string(k);
-                pairs.push(rt.alloc_array(vec![key_val, prop_val]));
+                let pair = rt.alloc_array(vec![key_val, prop_val]);
+                rt.shadow.pop_to(p_sp);
+                push_array_elem(rt, out_ref, pair);
             }
-            Ok(rt.alloc_array(pairs))
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::ObjectAssign => {
             let target = arg(0);
@@ -902,26 +960,60 @@ pub fn call_native(
         NativeFn::FunctionProtoApply => {
             let call_this = arg(0);
             let arg_arr = arg(1);
-            let mut call_args = Vec::new();
+            let (saved_sp, _args_val, args_ref) = alloc_rooted_empty_array(rt)?;
             if !arg_arr.is_nullish() {
                 if let Some(arr_ref) = arg_arr.as_object_ref() {
                     if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
-                        call_args = elems.clone();
+                        let cloned = elems.clone();
+                        if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(args_ref).kind {
+                            *dst = cloned;
+                        }
                     } else {
-                        let len_val = rt.get_property_sym(arg_arr, crate::intern::SYM_LENGTH)?;
-                        let len = rt.to_number(len_val)?.max(0.0) as usize;
+                        let len_val = match rt.get_property_sym(arg_arr, crate::intern::SYM_LENGTH)
+                        {
+                            Ok(v) => v,
+                            Err(JsThrow) => {
+                                rt.shadow.pop_to(saved_sp);
+                                return Err(JsThrow);
+                            }
+                        };
+                        let len_f = match rt.to_number(len_val) {
+                            Ok(n) => n,
+                            Err(JsThrow) => {
+                                rt.shadow.pop_to(saved_sp);
+                                return Err(JsThrow);
+                            }
+                        };
+                        let len = match bounded_alloc_len(rt, len_f) {
+                            Ok(n) => n,
+                            Err(JsThrow) => {
+                                rt.shadow.pop_to(saved_sp);
+                                return Err(JsThrow);
+                            }
+                        };
                         for i in 0..len {
-                            call_args.push(
-                                rt.get_property_val(arg_arr, JsValue::from_number(i as f64))?,
-                            );
+                            let elem = match rt
+                                .get_property_val(arg_arr, JsValue::from_number(i as f64))
+                            {
+                                Ok(v) => v,
+                                Err(JsThrow) => {
+                                    rt.shadow.pop_to(saved_sp);
+                                    return Err(JsThrow);
+                                }
+                            };
+                            push_array_elem(rt, args_ref, elem);
                         }
                     }
                 } else {
+                    rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("CreateListFromArrayLike called on non-object");
                     return Err(JsThrow);
                 }
             }
-            rt.call_value(this_arg, call_this, &call_args)
+            let call_args = extract_array_elems(rt, JsValue::from_object(args_ref));
+            let res = rt.call_value(this_arg, call_this, &call_args);
+            rt.shadow.pop_to(saved_sp);
+            res
         }
         NativeFn::FunctionProtoBind => {
             let Some(target) = this_arg.as_object_ref() else {
@@ -980,7 +1072,7 @@ pub fn call_native(
         NativeFn::ArrayOf => Ok(rt.alloc_array(args.to_vec())),
         NativeFn::ArrayFrom => {
             let src = arg(0);
-            let mut elems = Vec::new();
+            let (saved_sp, src_val, src_ref) = alloc_rooted_empty_array(rt)?;
             if let Some(s_ref) = src.as_string_ref() {
                 let chars: Vec<String> = rt
                     .heap
@@ -989,34 +1081,85 @@ pub fn call_native(
                     .map(|c| c.to_string())
                     .collect();
                 for ch in chars {
-                    elems.push(rt.alloc_string(ch));
+                    let sv = rt.alloc_string(ch);
+                    push_array_elem(rt, src_ref, sv);
                 }
             } else if let Some(obj_ref) = src.as_object_ref() {
                 if let ObjectKind::Array(v) = &rt.heap.get_object(obj_ref).kind {
-                    elems = v.clone();
+                    let cloned = v.clone();
+                    if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(src_ref).kind {
+                        *dst = cloned;
+                    }
                 } else if let ObjectKind::Set(v) = &rt.heap.get_object(obj_ref).kind {
-                    elems = v.clone();
+                    let cloned = v.clone();
+                    if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(src_ref).kind {
+                        *dst = cloned;
+                    }
                 } else {
-                    let len_v = rt.get_property_sym(src, crate::intern::SYM_LENGTH)?;
-                    let len = rt.to_number(len_v)?.max(0.0) as usize;
+                    let len_v = match rt.get_property_sym(src, crate::intern::SYM_LENGTH) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    let len_f = match rt.to_number(len_v) {
+                        Ok(n) => n,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    let len = match bounded_alloc_len(rt, len_f) {
+                        Ok(n) => n,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
                     for i in 0..len {
-                        elems.push(rt.get_property_val(src, JsValue::from_number(i as f64))?);
+                        let item = match rt.get_property_val(src, JsValue::from_number(i as f64)) {
+                            Ok(v) => v,
+                            Err(JsThrow) => {
+                                rt.shadow.pop_to(saved_sp);
+                                return Err(JsThrow);
+                            }
+                        };
+                        push_array_elem(rt, src_ref, item);
                     }
                 }
             }
             let map_fn = arg(1);
             if !map_fn.is_undefined() {
-                let mut mapped = Vec::with_capacity(elems.len());
-                for (i, item) in elems.into_iter().enumerate() {
-                    mapped.push(rt.call_value(
+                let (map_sp, out_val, out_ref) = match alloc_rooted_empty_array(rt) {
+                    Ok(x) => x,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                let _ = map_sp;
+                let count = array_len(rt, src_ref);
+                for i in 0..count {
+                    let item = array_get(rt, src_ref, i);
+                    let mapped = match rt.call_value(
                         map_fn,
                         arg(2),
                         &[item, JsValue::from_number(i as f64)],
-                    )?);
+                    ) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    push_array_elem(rt, out_ref, mapped);
                 }
-                return Ok(rt.alloc_array(mapped));
+                rt.shadow.pop_to(saved_sp);
+                return Ok(out_val);
             }
-            Ok(rt.alloc_array(elems))
+            rt.shadow.pop_to(saved_sp);
+            Ok(src_val)
         }
         NativeFn::ArrayProtoPush => {
             let Some(r) = this_arg.as_object_ref() else {
@@ -1218,43 +1361,55 @@ pub fn call_native(
                 return Ok(this_arg);
             };
             let cmp_fn = arg(0);
-            let mut items = extract_array_elems(rt, this_arg);
-            // Simple insertion sort preserves stability and propagates JS comparator exceptions cleanly.
-            for i in 1..items.len() {
-                let key = items[i];
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
+            let len = array_len(rt, snap_ref);
+            // Insertion sort over the GC-rooted snapshot array preserves stability
+            // and keeps every element rooted across arbitrary JS comparators.
+            for i in 1..len {
+                let key = array_get(rt, snap_ref, i);
                 let mut j = i;
                 while j > 0 {
-                    let ord = if cmp_fn.is_undefined() {
-                        if items[j - 1].is_undefined() && key.is_undefined() {
-                            0.0
-                        } else if items[j - 1].is_undefined() {
-                            1.0
+                    let prev = array_get(rt, snap_ref, j - 1);
+                    let ord_res = if cmp_fn.is_undefined() {
+                        if prev.is_undefined() && key.is_undefined() {
+                            Ok(0.0)
+                        } else if prev.is_undefined() {
+                            Ok(1.0)
                         } else if key.is_undefined() {
-                            -1.0
+                            Ok(-1.0)
                         } else {
-                            let sa = rt.to_string_rust(items[j - 1])?;
-                            let sb = rt.to_string_rust(key)?;
-                            match sa.cmp(&sb) {
-                                std::cmp::Ordering::Less => -1.0,
-                                std::cmp::Ordering::Equal => 0.0,
-                                std::cmp::Ordering::Greater => 1.0,
-                            }
+                            rt.to_string_rust(prev).and_then(|sa| {
+                                rt.to_string_rust(key).map(|sb| match sa.cmp(&sb) {
+                                    std::cmp::Ordering::Less => -1.0,
+                                    std::cmp::Ordering::Equal => 0.0,
+                                    std::cmp::Ordering::Greater => 1.0,
+                                })
+                            })
                         }
                     } else {
-                        let c = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[items[j - 1], key])?;
-                        rt.to_number(c)?
+                        rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])
+                            .and_then(|c| rt.to_number(c))
+                    };
+                    let ord = match ord_res {
+                        Ok(o) => o,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
                     };
                     if ord > 0.0 {
-                        items[j] = items[j - 1];
+                        array_set(rt, snap_ref, j, prev);
                         j -= 1;
                     } else {
                         break;
                     }
                 }
-                items[j] = key;
+                array_set(rt, snap_ref, j, key);
             }
+            let sorted = extract_array_elems(rt, JsValue::from_object(snap_ref));
+            rt.shadow.pop_to(saved_sp);
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                *elems = items;
+                *elems = sorted;
             }
             Ok(this_arg)
         }
@@ -1264,18 +1419,33 @@ pub fn call_native(
                 rt.throw_type_error("Array.prototype.map callback is not a function");
                 return Err(JsThrow);
             }
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
+            let (_, out_val, out_ref) = match alloc_rooted_empty_array(rt) {
+                Ok(x) => x,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
             let cb_this = arg(1);
-            let mut out = Vec::with_capacity(items.len());
-            for (i, item) in items.into_iter().enumerate() {
-                let v = rt.call_value(
+            let len = array_len(rt, snap_ref);
+            for i in 0..len {
+                let item = array_get(rt, snap_ref, i);
+                let v = match rt.call_value(
                     cb,
                     cb_this,
                     &[item, JsValue::from_number(i as f64), this_arg],
-                )?;
-                out.push(v);
+                ) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                push_array_elem(rt, out_ref, v);
             }
-            Ok(rt.alloc_array(out))
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::ArrayProtoFilter => {
             let cb = arg(0);
@@ -1283,20 +1453,35 @@ pub fn call_native(
                 rt.throw_type_error("Array.prototype.filter callback is not a function");
                 return Err(JsThrow);
             }
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
+            let (_, out_val, out_ref) = match alloc_rooted_empty_array(rt) {
+                Ok(x) => x,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
             let cb_this = arg(1);
-            let mut out = Vec::new();
-            for (i, item) in items.into_iter().enumerate() {
-                let keep = rt.call_value(
+            let len = array_len(rt, snap_ref);
+            for i in 0..len {
+                let item = array_get(rt, snap_ref, i);
+                let keep = match rt.call_value(
                     cb,
                     cb_this,
                     &[item, JsValue::from_number(i as f64), this_arg],
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if rt.to_boolean(keep) {
-                    out.push(item);
+                    push_array_elem(rt, out_ref, item);
                 }
             }
-            Ok(rt.alloc_array(out))
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::ArrayProtoReduce => {
             let cb = arg(0);
@@ -1304,22 +1489,38 @@ pub fn call_native(
                 rt.throw_type_error("Array.prototype.reduce callback is not a function");
                 return Err(JsThrow);
             }
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
+            let len = array_len(rt, snap_ref);
             let (mut acc, start_idx) = if args.len() > 1 {
                 (arg(1), 0usize)
-            } else if let Some(&first) = items.first() {
-                (first, 1usize)
+            } else if len > 0 {
+                (array_get(rt, snap_ref, 0), 1usize)
             } else {
+                rt.shadow.pop_to(saved_sp);
                 rt.throw_type_error("Reduce of empty array with no initial value");
                 return Err(JsThrow);
             };
-            for (i, &item) in items.iter().enumerate().skip(start_idx) {
-                acc = rt.call_value(
+            let Some(acc_slot) = rt.shadow.push(acc) else {
+                rt.shadow.pop_to(saved_sp);
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            };
+            for i in start_idx..len {
+                let item = array_get(rt, snap_ref, i);
+                acc = match rt.call_value(
                     cb,
                     JsValue::UNDEFINED,
                     &[acc, item, JsValue::from_number(i as f64), this_arg],
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                rt.shadow.set(acc_slot, acc);
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(acc)
         }
         NativeFn::ArrayProtoForEach => {
@@ -1328,79 +1529,128 @@ pub fn call_native(
                 rt.throw_type_error("Array.prototype.forEach callback is not a function");
                 return Err(JsThrow);
             }
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
             let cb_this = arg(1);
-            for (i, item) in items.into_iter().enumerate() {
-                rt.call_value(
-                    cb,
-                    cb_this,
-                    &[item, JsValue::from_number(i as f64), this_arg],
-                )?;
+            let len = array_len(rt, snap_ref);
+            for i in 0..len {
+                let item = array_get(rt, snap_ref, i);
+                if rt
+                    .call_value(
+                        cb,
+                        cb_this,
+                        &[item, JsValue::from_number(i as f64), this_arg],
+                    )
+                    .is_err()
+                {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(JsValue::UNDEFINED)
         }
         NativeFn::ArrayProtoFind => {
             let cb = arg(0);
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
             let cb_this = arg(1);
-            for (i, item) in items.into_iter().enumerate() {
-                let ok = rt.call_value(
+            let len = array_len(rt, snap_ref);
+            for i in 0..len {
+                let item = array_get(rt, snap_ref, i);
+                let ok = match rt.call_value(
                     cb,
                     cb_this,
                     &[item, JsValue::from_number(i as f64), this_arg],
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if rt.to_boolean(ok) {
+                    rt.shadow.pop_to(saved_sp);
                     return Ok(item);
                 }
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(JsValue::UNDEFINED)
         }
         NativeFn::ArrayProtoFindIndex => {
             let cb = arg(0);
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
             let cb_this = arg(1);
-            for (i, item) in items.into_iter().enumerate() {
-                let ok = rt.call_value(
+            let len = array_len(rt, snap_ref);
+            for i in 0..len {
+                let item = array_get(rt, snap_ref, i);
+                let ok = match rt.call_value(
                     cb,
                     cb_this,
                     &[item, JsValue::from_number(i as f64), this_arg],
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if rt.to_boolean(ok) {
+                    rt.shadow.pop_to(saved_sp);
                     return Ok(JsValue::from_number(i as f64));
                 }
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(JsValue::from_number(-1.0))
         }
         NativeFn::ArrayProtoSome => {
             let cb = arg(0);
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
             let cb_this = arg(1);
-            for (i, item) in items.into_iter().enumerate() {
-                let ok = rt.call_value(
+            let len = array_len(rt, snap_ref);
+            for i in 0..len {
+                let item = array_get(rt, snap_ref, i);
+                let ok = match rt.call_value(
                     cb,
                     cb_this,
                     &[item, JsValue::from_number(i as f64), this_arg],
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if rt.to_boolean(ok) {
+                    rt.shadow.pop_to(saved_sp);
                     return Ok(JsValue::TRUE);
                 }
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(JsValue::FALSE)
         }
         NativeFn::ArrayProtoEvery => {
             let cb = arg(0);
-            let items = extract_array_elems(rt, this_arg);
+            let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
             let cb_this = arg(1);
-            for (i, item) in items.into_iter().enumerate() {
-                let ok = rt.call_value(
+            let len = array_len(rt, snap_ref);
+            for i in 0..len {
+                let item = array_get(rt, snap_ref, i);
+                let ok = match rt.call_value(
                     cb,
                     cb_this,
                     &[item, JsValue::from_number(i as f64), this_arg],
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if !rt.to_boolean(ok) {
+                    rt.shadow.pop_to(saved_sp);
                     return Ok(JsValue::FALSE);
                 }
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(JsValue::TRUE)
         }
         NativeFn::ArrayProtoFlat => {
@@ -1590,8 +1840,13 @@ pub fn call_native(
             } else {
                 s.split(&sep).map(str::to_owned).collect()
             };
-            let vals: Vec<JsValue> = parts.into_iter().map(|p| rt.alloc_string(p)).collect();
-            Ok(rt.alloc_array(vals))
+            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            for p in parts {
+                let sv = rt.alloc_string(p);
+                push_array_elem(rt, out_ref, sv);
+            }
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::StringProtoTrim => {
             let s = rt.to_string_rust(this_arg)?;
@@ -1636,7 +1891,8 @@ pub fn call_native(
         }
         NativeFn::StringProtoPadStart => {
             let s = rt.to_string_rust(this_arg)?;
-            let target = to_integer_or_infinity(rt.to_number(arg(0))?).max(0.0) as usize;
+            let target_f = to_integer_or_infinity(rt.to_number(arg(0))?);
+            let target = bounded_alloc_len(rt, target_f)?;
             let cur_len = s.chars().count();
             if target <= cur_len {
                 return Ok(rt.alloc_string(s));
@@ -1655,7 +1911,8 @@ pub fn call_native(
         }
         NativeFn::StringProtoPadEnd => {
             let s = rt.to_string_rust(this_arg)?;
-            let target = to_integer_or_infinity(rt.to_number(arg(0))?).max(0.0) as usize;
+            let target_f = to_integer_or_infinity(rt.to_number(arg(0))?);
+            let target = bounded_alloc_len(rt, target_f)?;
             let cur_len = s.chars().count();
             if target <= cur_len {
                 return Ok(rt.alloc_string(s));
@@ -1918,19 +2175,54 @@ pub fn call_native(
                 rt.throw_type_error("Constructor Map requires 'new'");
                 return Err(JsThrow);
             }
+            let saved_sp = rt.shadow.sp();
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
             obj.kind = ObjectKind::Map(Vec::new());
             let r = rt.heap.alloc_object(obj);
+            let map_val = JsValue::from_object(r);
+            if rt.shadow.push(map_val).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             if let Some(init_ref) = arg(0).as_object_ref()
-                && let ObjectKind::Array(pairs) = rt.heap.get_object(init_ref).kind.clone()
+                && matches!(rt.heap.get_object(init_ref).kind, ObjectKind::Array(_))
             {
-                for pair in pairs {
-                    let k = rt.get_property_val(pair, JsValue::from_number(0.0))?;
-                    let v = rt.get_property_val(pair, JsValue::from_number(1.0))?;
+                let (_, snap_ref) = match root_array_snapshot(rt, arg(0)) {
+                    Ok(x) => x,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                let count = array_len(rt, snap_ref);
+                for i in 0..count {
+                    let pair = array_get(rt, snap_ref, i);
+                    let k = match rt.get_property_val(pair, JsValue::from_number(0.0)) {
+                        Ok(x) => x,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    let k_sp = rt.shadow.sp();
+                    if rt.shadow.push(k).is_none() {
+                        rt.shadow.pop_to(saved_sp);
+                        rt.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let v = match rt.get_property_val(pair, JsValue::from_number(1.0)) {
+                        Ok(x) => x,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    rt.shadow.pop_to(k_sp);
                     map_set(rt, r, k, v);
                 }
             }
-            Ok(JsValue::from_object(r))
+            rt.shadow.pop_to(saved_sp);
+            Ok(map_val)
         }
         NativeFn::MapProtoGet => {
             let Some(r) = this_arg.as_object_ref() else {
@@ -2024,11 +2316,30 @@ pub fn call_native(
                     return Err(JsThrow);
                 }
             };
+            let mut flat = Vec::with_capacity(entries.len() * 2);
+            for (k, v) in entries {
+                flat.push(k);
+                flat.push(v);
+            }
+            let saved_sp = rt.shadow.sp();
+            let snap_val = rt.alloc_array(flat);
+            let snap_ref = snap_val.as_object_ref().unwrap();
+            if rt.shadow.push(snap_val).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let cb = arg(0);
             let cb_this = arg(1);
-            for (k, v) in entries {
-                rt.call_value(cb, cb_this, &[v, k, this_arg])?;
+            let n = array_len(rt, snap_ref) / 2;
+            for i in 0..n {
+                let k = array_get(rt, snap_ref, i * 2);
+                let v = array_get(rt, snap_ref, i * 2 + 1);
+                if rt.call_value(cb, cb_this, &[v, k, this_arg]).is_err() {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(JsValue::UNDEFINED)
         }
         NativeFn::SetCtor => {
@@ -2120,11 +2431,24 @@ pub fn call_native(
                     return Err(JsThrow);
                 }
             };
+            let saved_sp = rt.shadow.sp();
+            let snap_val = rt.alloc_array(entries);
+            let snap_ref = snap_val.as_object_ref().unwrap();
+            if rt.shadow.push(snap_val).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let cb = arg(0);
             let cb_this = arg(1);
-            for v in entries {
-                rt.call_value(cb, cb_this, &[v, v, this_arg])?;
+            let n = array_len(rt, snap_ref);
+            for i in 0..n {
+                let v = array_get(rt, snap_ref, i);
+                if rt.call_value(cb, cb_this, &[v, v, this_arg]).is_err() {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
             }
+            rt.shadow.pop_to(saved_sp);
             Ok(JsValue::UNDEFINED)
         }
         NativeFn::SymbolCtor => {
@@ -2187,6 +2511,76 @@ fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
     };
     if !exists && let ObjectKind::Set(e) = &mut rt.heap.get_object_mut(r).kind {
         e.push(val);
+    }
+}
+
+const MAX_BUILTIN_ALLOC_LEN: usize = 1_000_000;
+
+fn bounded_alloc_len(rt: &mut Runtime, len: f64) -> JsResult<usize> {
+    if len <= 0.0 || len.is_nan() {
+        return Ok(0);
+    }
+    if !len.is_finite() || len > MAX_BUILTIN_ALLOC_LEN as f64 {
+        rt.throw_range_error("Invalid length");
+        return Err(JsThrow);
+    }
+    Ok(len as usize)
+}
+
+fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(usize, JsValue, GcRef)> {
+    let saved_sp = rt.shadow.sp();
+    let arr_val = rt.alloc_array(Vec::new());
+    let arr_ref = arr_val.as_object_ref().unwrap();
+    if rt.shadow.push(arr_val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    Ok((saved_sp, arr_val, arr_ref))
+}
+
+fn root_array_snapshot(rt: &mut Runtime, val: JsValue) -> JsResult<(usize, GcRef)> {
+    let items = extract_array_elems(rt, val);
+    let saved_sp = rt.shadow.sp();
+    let snap_val = rt.alloc_array(items);
+    let snap_ref = snap_val.as_object_ref().unwrap();
+    if rt.shadow.push(snap_val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    Ok((saved_sp, snap_ref))
+}
+
+#[inline]
+fn push_array_elem(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) {
+    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+        elems.push(val);
+    }
+}
+
+#[inline]
+fn array_len(rt: &Runtime, arr_ref: GcRef) -> usize {
+    if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
+        elems.len()
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn array_get(rt: &Runtime, arr_ref: GcRef, idx: usize) -> JsValue {
+    if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
+        elems.get(idx).copied().unwrap_or(JsValue::UNDEFINED)
+    } else {
+        JsValue::UNDEFINED
+    }
+}
+
+#[inline]
+fn array_set(rt: &mut Runtime, arr_ref: GcRef, idx: usize, val: JsValue) {
+    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind
+        && let Some(slot) = elems.get_mut(idx)
+    {
+        *slot = val;
     }
 }
 
