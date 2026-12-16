@@ -251,6 +251,7 @@ pub enum NativeFn {
     ObjectDefineProperty,
     ObjectGetOwnPropertyDescriptor,
     ObjectGetOwnPropertyNames,
+    ObjectGetOwnPropertySymbols,
     ObjectGetPrototypeOf,
     ObjectSetPrototypeOf,
     ObjectKeys,
@@ -269,6 +270,7 @@ pub enum NativeFn {
     FunctionProtoApply,
     FunctionProtoBind,
     FunctionProtoToString,
+    FunctionProtoHasInstance,
     // Array constructor & prototype
     ArrayCtor,
     ArrayIsArray,
@@ -329,9 +331,11 @@ pub enum NativeFn {
     NumberIsSafeInteger,
     NumberProtoToFixed,
     NumberProtoToString,
+    NumberProtoValueOf,
     // Boolean constructor & prototype
     BooleanCtor,
     BooleanProtoToString,
+    BooleanProtoValueOf,
     // Math
     MathFloor,
     MathCeil,
@@ -379,6 +383,12 @@ pub enum NativeFn {
     SetProtoForEach,
     // Symbol
     SymbolCtor,
+    SymbolFor,
+    SymbolKeyFor,
+    SymbolProtoToString,
+    SymbolProtoValueOf,
+    SymbolProtoToPrimitive,
+    SymbolProtoDescription,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].

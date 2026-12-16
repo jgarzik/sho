@@ -128,7 +128,7 @@ fn stringify_value_rooted(
                             obj.slots.get(p.slot as usize),
                             None | Some(PropertySlot::Deleted)
                         )
-                        && !rt.interner.get(p.key).starts_with("@@sym:")
+                        && !p.key.is_symbol()
                 })
                 .map(|p| (rt.interner.get(p.key).to_owned(), p.key))
                 .collect()

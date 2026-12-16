@@ -10,10 +10,38 @@
 #[repr(transparent)]
 pub struct GcRef(pub u32);
 
-/// Interned property-name identifier for O(1) shape and property comparisons.
+/// Interned property-name or ES6 Symbol property-key identifier for O(1)
+/// shape and property comparisons.
+///
+/// Bit 31 (`0x8000_0000`) distinguishes ES6 `Symbol` property keys (lower 31
+/// bits hold the realm symbol id) from interned string property keys (bit 31 = 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct SymId(pub u32);
+
+impl SymId {
+    pub const SYMBOL_BIT: u32 = 0x8000_0000;
+
+    #[inline]
+    pub const fn from_js_symbol(id: u32) -> Self {
+        debug_assert!(id < Self::SYMBOL_BIT);
+        Self(Self::SYMBOL_BIT | id)
+    }
+
+    #[inline]
+    pub const fn is_symbol(self) -> bool {
+        (self.0 & Self::SYMBOL_BIT) != 0
+    }
+
+    #[inline]
+    pub const fn as_js_symbol(self) -> Option<u32> {
+        if self.is_symbol() {
+            Some(self.0 & !Self::SYMBOL_BIT)
+        } else {
+            None
+        }
+    }
+}
 
 /// Hidden-class / object-shape identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

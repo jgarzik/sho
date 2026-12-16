@@ -1,6 +1,8 @@
 //! Core ECMAScript runtime: realm intrinsics, tracing GC root management,
 //! prototype/descriptor property semantics, coercions, operators, and calls.
 
+use std::collections::HashMap;
+
 use crate::builtins;
 use crate::gc::{
     Heap, JsEnv, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs, PropertySlot,
@@ -8,9 +10,10 @@ use crate::gc::{
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
-    Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_ENUMERABLE, SYM_GET, SYM_LENGTH, SYM_MESSAGE,
-    SYM_NAME, SYM_PROTO, SYM_PROTOTYPE, SYM_SET, SYM_SIZE, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
-    SYM_WRITABLE,
+    FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_ENUMERABLE, SYM_GET,
+    SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_PROTO, SYM_PROTOTYPE, SYM_SET, SYM_SIZE, SYM_TO_STRING,
+    SYM_VALUE, SYM_VALUE_OF, SYM_WK_HAS_INSTANCE, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE,
+    WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER,
@@ -44,6 +47,25 @@ pub struct CompiledScript {
     pub const_strings: Vec<GcRef>,
 }
 
+/// Preferred-type hint for ECMA-262 `ToPrimitive(input, preferredType)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToPrimitiveHint {
+    Default,
+    Number,
+    String,
+}
+
+impl ToPrimitiveHint {
+    #[inline]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Number => "number",
+            Self::String => "string",
+        }
+    }
+}
+
 /// Pre-allocated intrinsic prototype references owned by a realm.
 #[derive(Clone, Copy)]
 pub struct Intrinsics {
@@ -53,6 +75,7 @@ pub struct Intrinsics {
     pub string_proto: GcRef,
     pub number_proto: GcRef,
     pub boolean_proto: GcRef,
+    pub symbol_proto: GcRef,
     pub error_proto: GcRef,
     pub type_error_proto: GcRef,
     pub reference_error_proto: GcRef,
@@ -65,7 +88,7 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 15] {
+    fn all_roots(&self) -> [GcRef; 16] {
         [
             self.object_proto,
             self.function_proto,
@@ -73,6 +96,7 @@ impl Intrinsics {
             self.string_proto,
             self.number_proto,
             self.boolean_proto,
+            self.symbol_proto,
             self.error_proto,
             self.type_error_proto,
             self.reference_error_proto,
@@ -98,6 +122,9 @@ pub struct Runtime {
     pub call_depth: usize,
     pub next_symbol_id: u32,
     pub symbol_descriptions: Vec<Option<String>>,
+    /// Global symbol registry (`Symbol.for` / `Symbol.keyFor`).
+    pub symbol_registry: HashMap<String, u32>,
+    pub symbol_registry_rev: HashMap<u32, String>,
     /// Global lexical bindings (`let` / `const` / `class` declared at top-level
     /// script scope, distinct from `var` properties on `globalThis`).
     pub global_lex: Vec<(SymId, JsValue, bool)>,
@@ -137,6 +164,7 @@ impl Runtime {
         let string_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let number_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let boolean_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let symbol_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let error_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let type_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let reference_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
@@ -155,6 +183,7 @@ impl Runtime {
             string_proto,
             number_proto,
             boolean_proto,
+            symbol_proto,
             error_proto,
             type_error_proto,
             reference_error_proto,
@@ -166,6 +195,11 @@ impl Runtime {
             set_proto,
         };
 
+        let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
+        for &(id, _, desc) in WELL_KNOWN_SYMBOLS {
+            symbol_descriptions[id as usize] = Some(desc.to_owned());
+        }
+
         let mut rt = Self {
             heap,
             shapes,
@@ -175,8 +209,10 @@ impl Runtime {
             global_obj,
             pending_exception: JsValue::UNDEFINED,
             call_depth: 0,
-            next_symbol_id: 1,
-            symbol_descriptions: vec![None],
+            next_symbol_id: FIRST_USER_SYMBOL_ID,
+            symbol_descriptions,
+            symbol_registry: HashMap::new(),
+            symbol_registry_rev: HashMap::new(),
             global_lex: Vec::new(),
             eval_compiler: None,
             scripts: Vec::new(),
@@ -519,17 +555,51 @@ impl Runtime {
         }
     }
 
-    /// Converts an arbitrary property key `JsValue` into an interned [`SymId`].
+    /// Allocates a new unique ES6 Symbol with optional description.
+    pub fn alloc_symbol(&mut self, desc: Option<String>) -> JsResult<u32> {
+        let id = self.next_symbol_id;
+        if id >= SymId::SYMBOL_BIT {
+            self.throw_range_error("Maximum symbol table size exceeded");
+            return Err(JsThrow);
+        }
+        self.next_symbol_id = id + 1;
+        self.symbol_descriptions.push(desc);
+        Ok(id)
+    }
+
+    /// Formats `Symbol(desc)` per ECMA-262 `SymbolDescriptiveString`.
+    pub fn symbol_descriptive_string(&self, id: u32) -> String {
+        let desc = self
+            .symbol_descriptions
+            .get(id as usize)
+            .and_then(Option::as_deref)
+            .unwrap_or("");
+        format!("Symbol({desc})")
+    }
+
+    /// Formats a property key (string or ES6 Symbol) for diagnostics/TypeErrors.
+    pub fn format_key(&self, key: SymId) -> String {
+        if let Some(sym_id) = key.as_js_symbol() {
+            self.symbol_descriptive_string(sym_id)
+        } else {
+            self.interner.get(key).to_owned()
+        }
+    }
+
+    /// Converts an arbitrary property key `JsValue` into a [`SymId`] per ECMA-262 `ToPropertyKey`.
     pub fn to_property_key(&mut self, key: JsValue) -> JsResult<SymId> {
         if let Some(s_ref) = key.as_string_ref() {
             let s = self.heap.get_string(s_ref).to_owned();
             return Ok(self.interner.intern(&s));
         }
         if let Some(sym_id) = key.as_symbol_id() {
-            let tag = format!("@@sym:{sym_id}");
-            return Ok(self.interner.intern(&tag));
+            return Ok(SymId::from_js_symbol(sym_id));
         }
-        let s = self.to_string_rust(key)?;
+        let prim = self.to_primitive_hint(key, ToPrimitiveHint::String)?;
+        if let Some(sym_id) = prim.as_symbol_id() {
+            return Ok(SymId::from_js_symbol(sym_id));
+        }
+        let s = self.to_string_rust(prim)?;
         Ok(self.interner.intern(&s))
     }
 
@@ -540,11 +610,11 @@ impl Runtime {
             TAG_STRING => Some(self.intrinsics.string_proto),
             TAG_NUMBER => Some(self.intrinsics.number_proto),
             TAG_BOOL => Some(self.intrinsics.boolean_proto),
+            TAG_SYMBOL => Some(self.intrinsics.symbol_proto),
             _ => None,
         }
     }
 
-    /// Reads property `key` from `val` walking the full prototype chain and
     /// Reads property `key` from `val`, invoking any accessor getter with `val` as `this`.
     pub fn get_property_sym(&mut self, val: JsValue, key: SymId) -> JsResult<JsValue> {
         self.get_property_sym_with_receiver(val, key, val)
@@ -558,7 +628,7 @@ impl Runtime {
         receiver: JsValue,
     ) -> JsResult<JsValue> {
         if val.is_nullish() {
-            let k = self.interner.get(key).to_owned();
+            let k = self.format_key(key);
             let what = if val.is_null() { "null" } else { "undefined" };
             self.throw_type_error(&format!("Cannot read properties of {what} (reading '{k}')"));
             return Err(JsThrow);
@@ -570,8 +640,8 @@ impl Runtime {
                 let len = self.heap.get_string(s_ref).encode_utf16().count();
                 return Ok(JsValue::from_number(len as f64));
             }
-            let key_str = self.interner.get(key);
-            if let Some(idx) = parse_array_index_str(key_str)
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
                 && let Some(ch) = self.heap.get_string(s_ref).chars().nth(idx)
             {
                 return Ok(self.alloc_string(ch.to_string()));
@@ -586,8 +656,8 @@ impl Runtime {
                     if key == SYM_LENGTH {
                         return Ok(JsValue::from_number(elems.len() as f64));
                     }
-                    let key_str = self.interner.get(key);
-                    if let Some(idx) = parse_array_index_str(key_str)
+                    if let Some(key_str) = self.interner.try_get(key)
+                        && let Some(idx) = parse_array_index_str(key_str)
                         && let Some(&elem) = elems.get(idx)
                         && !elem.is_empty()
                     {
@@ -677,7 +747,7 @@ impl Runtime {
         strict: bool,
     ) -> JsResult<bool> {
         if val.is_nullish() {
-            let k = self.interner.get(key).to_owned();
+            let k = self.format_key(key);
             let what = if val.is_null() { "null" } else { "undefined" };
             self.throw_type_error(&format!("Cannot set properties of {what} (setting '{k}')"));
             return Err(JsThrow);
@@ -733,8 +803,9 @@ impl Runtime {
                 }
                 return Ok(true);
             }
-            let key_str = self.interner.get(key);
-            if let Some(idx) = parse_array_index_str(key_str) {
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+            {
                 return self.set_array_element(obj_ref, idx, new_val, strict);
             }
         }
@@ -747,7 +818,7 @@ impl Runtime {
                 PropertySlot::Data(_) => {
                     if !prop.attrs.writable() {
                         if strict {
-                            let k = self.interner.get(key).to_owned();
+                            let k = self.format_key(key);
                             self.throw_type_error(&format!(
                                 "Cannot assign to read only property '{k}'"
                             ));
@@ -762,7 +833,7 @@ impl Runtime {
                 PropertySlot::Accessor { setter, .. } => {
                     if setter.is_undefined() {
                         if strict {
-                            let k = self.interner.get(key).to_owned();
+                            let k = self.format_key(key);
                             self.throw_type_error(&format!(
                                 "Cannot set property '{k}' which has only a getter"
                             ));
@@ -795,7 +866,7 @@ impl Runtime {
                     PropertySlot::Accessor { setter, .. } => {
                         if setter.is_undefined() {
                             if strict {
-                                let k = self.interner.get(key).to_owned();
+                                let k = self.format_key(key);
                                 self.throw_type_error(&format!(
                                     "Cannot set property '{k}' which has only a getter"
                                 ));
@@ -809,7 +880,7 @@ impl Runtime {
                     PropertySlot::Data(_) => {
                         if !prop.attrs.writable() {
                             if strict {
-                                let k = self.interner.get(key).to_owned();
+                                let k = self.format_key(key);
                                 self.throw_type_error(&format!(
                                     "Cannot assign to read only property '{k}'"
                                 ));
@@ -827,7 +898,7 @@ impl Runtime {
 
         if !self.heap.get_object(obj_ref).extensible {
             if strict {
-                let k = self.interner.get(key).to_owned();
+                let k = self.format_key(key);
                 self.throw_type_error(&format!(
                     "Cannot add property '{k}', object is not extensible"
                 ));
@@ -908,8 +979,9 @@ impl Runtime {
                 }
                 return Ok(false);
             }
-            let key_str = self.interner.get(key);
-            if let Some(idx) = parse_array_index_str(key_str) {
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+            {
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
                     && idx < elems.len()
                 {
@@ -924,7 +996,7 @@ impl Runtime {
         };
         if !prop.attrs.configurable() {
             if strict {
-                let k = self.interner.get(key).to_owned();
+                let k = self.format_key(key);
                 self.throw_type_error(&format!("Cannot delete property '{k}'"));
                 return Err(JsThrow);
             }
@@ -955,7 +1027,8 @@ impl Runtime {
             if key == SYM_LENGTH {
                 return true;
             }
-            if let Some(idx) = parse_array_index_str(self.interner.get(key))
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
                 && idx < elems.len()
             {
                 return true;
@@ -989,19 +1062,38 @@ impl Runtime {
         Ok(self.has_property_sym(obj_ref, sym))
     }
 
-    pub fn instanceof_op(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
-        let Some(ctor_ref) = rhs.as_object_ref() else {
-            self.throw_type_error("Right-hand side of 'instanceof' is not an object");
+    /// ECMA-262 `GetMethod(V, P)`.
+    pub fn get_method(&mut self, val: JsValue, key: SymId) -> JsResult<Option<JsValue>> {
+        let func = self.get_property_sym(val, key)?;
+        if func.is_nullish() {
+            return Ok(None);
+        }
+        if !self.is_callable(func) {
+            let k = self.format_key(key);
+            self.throw_type_error(&format!("Property '{k}' is not callable"));
             return Err(JsThrow);
+        }
+        Ok(Some(func))
+    }
+
+    /// ECMA-262 `OrdinaryHasInstance(C, O)`.
+    pub fn ordinary_has_instance(&mut self, ctor: JsValue, lhs: JsValue) -> JsResult<bool> {
+        let Some(ctor_ref) = ctor.as_object_ref() else {
+            return Ok(false);
         };
         if !self.heap.get_object(ctor_ref).is_callable() {
-            self.throw_type_error("Right-hand side of 'instanceof' is not callable");
-            return Err(JsThrow);
+            return Ok(false);
+        }
+        // Unwrap bound functions per ECMA-262 7.3.19 step 2.
+        if let ObjectKind::Function(JsFunction::Bound { target, .. }) =
+            self.heap.get_object(ctor_ref).kind
+        {
+            return self.instanceof_op(lhs, JsValue::from_object(target));
         }
         let Some(lhs_ref) = lhs.as_object_ref() else {
             return Ok(false);
         };
-        let proto_val = self.get_property_sym(rhs, SYM_PROTOTYPE)?;
+        let proto_val = self.get_property_sym(ctor, SYM_PROTOTYPE)?;
         let Some(target_proto) = proto_val.as_object_ref() else {
             self.throw_type_error("Function has non-object prototype in instanceof check");
             return Err(JsThrow);
@@ -1019,6 +1111,38 @@ impl Runtime {
             cur = self.heap.get_object(p).proto;
         }
         Ok(false)
+    }
+
+    /// ECMA-262 `InstanceofOperator(V, target)` honoring `Symbol.hasInstance`.
+    pub fn instanceof_op(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<bool> {
+        let Some(ctor_ref) = rhs.as_object_ref() else {
+            self.throw_type_error("Right-hand side of 'instanceof' is not an object");
+            return Err(JsThrow);
+        };
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(lhs).is_none() || self.shadow.push(rhs).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let handler = match self.get_method(rhs, SYM_WK_HAS_INSTANCE) {
+            Ok(h) => h,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if let Some(method) = handler {
+            let res = self.call_value(method, rhs, &[lhs]);
+            self.shadow.pop_to(saved_sp);
+            return res.map(|v| self.to_boolean(v));
+        }
+        self.shadow.pop_to(saved_sp);
+        if !self.heap.get_object(ctor_ref).is_callable() {
+            self.throw_type_error("Right-hand side of 'instanceof' is not callable");
+            return Err(JsThrow);
+        }
+        self.ordinary_has_instance(rhs, lhs)
     }
 
     pub fn is_proto_cycle(&self, obj: GcRef, new_proto: GcRef) -> bool {
@@ -1049,18 +1173,67 @@ impl Runtime {
         let shape = self.shapes.get(obj.shape);
         for p in &shape.props {
             if p.attrs.enumerable()
+                && !p.key.is_symbol()
                 && !matches!(
                     obj.slots.get(p.slot as usize),
                     None | Some(PropertySlot::Deleted)
                 )
             {
-                let name = self.interner.get(p.key);
-                if !name.starts_with("@@sym:") {
-                    keys.push(name.to_owned());
-                }
+                keys.push(self.interner.get(p.key).to_owned());
             }
         }
         keys
+    }
+
+    /// Collects own enumerable property keys (array indices, string keys, then
+    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order.
+    pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
+        let mut keys = Vec::new();
+        let arr_len = match &self.heap.get_object(obj_ref).kind {
+            ObjectKind::Array(elems) => elems.len(),
+            _ => 0,
+        };
+        for i in 0..arr_len {
+            let s = i.to_string();
+            keys.push(self.interner.intern(&s));
+        }
+        let obj = self.heap.get_object(obj_ref);
+        let shape = self.shapes.get(obj.shape);
+        let mut sym_keys = Vec::new();
+        for p in &shape.props {
+            if p.attrs.enumerable()
+                && !matches!(
+                    obj.slots.get(p.slot as usize),
+                    None | Some(PropertySlot::Deleted)
+                )
+            {
+                if p.key.is_symbol() {
+                    sym_keys.push(p.key);
+                } else {
+                    keys.push(p.key);
+                }
+            }
+        }
+        keys.extend(sym_keys);
+        keys
+    }
+
+    /// Collects all own Symbol property keys (enumerable and non-enumerable) in insertion order.
+    pub fn own_symbol_keys(&self, obj_ref: GcRef) -> Vec<u32> {
+        let obj = self.heap.get_object(obj_ref);
+        let shape = self.shapes.get(obj.shape);
+        let mut out = Vec::new();
+        for p in &shape.props {
+            if let Some(sym_id) = p.key.as_js_symbol()
+                && !matches!(
+                    obj.slots.get(p.slot as usize),
+                    None | Some(PropertySlot::Deleted)
+                )
+            {
+                out.push(sym_id);
+            }
+        }
+        out
     }
 
     /// Collects all own + inherited enumerable keys for `for..in`.
@@ -1280,7 +1453,8 @@ impl Runtime {
                     );
                     return d;
                 }
-                if let Some(idx) = parse_array_index_str(self.interner.get(key))
+                if let Some(key_str) = self.interner.try_get(key)
+                    && let Some(idx) = parse_array_index_str(key_str)
                     && let Some(&val) = elems.get(idx)
                 {
                     let d = self.alloc_ordinary_object();
@@ -1442,28 +1616,72 @@ impl Runtime {
         }
     }
 
-    /// ECMA-262 `ToPrimitive(val, hint_string)`.
-    pub fn to_primitive(&mut self, val: JsValue, prefer_string: bool) -> JsResult<JsValue> {
+    /// ECMA-262 `ToPrimitive(val, hint)` honoring `Symbol.toPrimitive`.
+    pub fn to_primitive_hint(&mut self, val: JsValue, hint: ToPrimitiveHint) -> JsResult<JsValue> {
         let Some(obj_ref) = val.as_object_ref() else {
             return Ok(val);
         };
-        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind {
-            return Ok(inner);
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(val).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
         }
+        let exotic = match self.get_method(val, SYM_WK_TO_PRIMITIVE) {
+            Ok(m) => m,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if let Some(method) = exotic {
+            if self.shadow.push(method).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let hint_val = self.alloc_string(hint.as_str().to_owned());
+            let res = self.call_value(method, val, &[hint_val]);
+            self.shadow.pop_to(saved_sp);
+            let res = res?;
+            if !res.is_object() {
+                return Ok(res);
+            }
+            self.throw_type_error("Cannot convert object to primitive value");
+            return Err(JsThrow);
+        }
+        let prefer_string = hint == ToPrimitiveHint::String;
         let methods = if prefer_string {
             [SYM_TO_STRING, SYM_VALUE_OF]
         } else {
             [SYM_VALUE_OF, SYM_TO_STRING]
         };
         for sym in methods {
-            let method = self.get_property_sym(val, sym)?;
+            let method = match self.get_property_sym(val, sym) {
+                Ok(m) => m,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
             if self.is_callable(method) {
-                let res = self.call_value(method, val, &[])?;
+                let res = match self.call_value(method, val, &[]) {
+                    Ok(r) => r,
+                    Err(JsThrow) => {
+                        self.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
                 if !res.is_object() {
+                    self.shadow.pop_to(saved_sp);
                     return Ok(res);
                 }
             }
         }
+        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind {
+            self.shadow.pop_to(saved_sp);
+            return Ok(inner);
+        }
+        self.shadow.pop_to(saved_sp);
         self.throw_type_error("Cannot convert object to primitive value");
         Err(JsThrow)
     }
@@ -1482,7 +1700,7 @@ impl Runtime {
                 Err(JsThrow)
             }
             TAG_OBJECT => {
-                let prim = self.to_primitive(val, false)?;
+                let prim = self.to_primitive_hint(val, ToPrimitiveHint::Number)?;
                 self.to_number(prim)
             }
             _ => Ok(f64::NAN),
@@ -1501,7 +1719,7 @@ impl Runtime {
                 Err(JsThrow)
             }
             TAG_OBJECT => {
-                let prim = self.to_primitive(val, true)?;
+                let prim = self.to_primitive_hint(val, ToPrimitiveHint::String)?;
                 self.to_string_rust(prim)
             }
             _ => Ok("undefined".to_owned()),
@@ -1511,12 +1729,7 @@ impl Runtime {
     /// Non-throwing display formatting used by `eval_ipc` top-level output and `console.log`.
     pub fn format_display(&mut self, val: JsValue) -> String {
         if let Some(sym_id) = val.as_symbol_id() {
-            let desc = self
-                .symbol_descriptions
-                .get(sym_id as usize)
-                .and_then(Option::as_deref)
-                .unwrap_or("");
-            return format!("Symbol({desc})");
+            return self.symbol_descriptive_string(sym_id);
         }
         let saved_exc = self.pending_exception;
         match self.to_string_rust(val) {
@@ -1595,11 +1808,11 @@ impl Runtime {
             return self.abstract_eq(a, nb);
         }
         if (a.is_string() || a.is_number() || a.is_symbol()) && b.is_object() {
-            let pb = self.to_primitive(b, false)?;
+            let pb = self.to_primitive_hint(b, ToPrimitiveHint::Default)?;
             return self.abstract_eq(a, pb);
         }
         if a.is_object() && (b.is_string() || b.is_number() || b.is_symbol()) {
-            let pa = self.to_primitive(a, false)?;
+            let pa = self.to_primitive_hint(a, ToPrimitiveHint::Default)?;
             return self.abstract_eq(pa, b);
         }
         Ok(false)
@@ -1614,12 +1827,12 @@ impl Runtime {
             return Ok(JsValue::from_number(a + b));
         }
         let saved_sp = self.shadow.sp();
-        let lp = self.to_primitive(lhs, false)?;
+        let lp = self.to_primitive_hint(lhs, ToPrimitiveHint::Default)?;
         if self.shadow.push(lp).is_none() {
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
-        let rp = match self.to_primitive(rhs, false) {
+        let rp = match self.to_primitive_hint(rhs, ToPrimitiveHint::Default) {
             Ok(v) => v,
             Err(JsThrow) => {
                 self.shadow.pop_to(saved_sp);
@@ -1733,12 +1946,12 @@ impl Runtime {
     fn abstract_lt(&mut self, x: JsValue, y: JsValue, left_first: bool) -> JsResult<Option<bool>> {
         let saved_sp = self.shadow.sp();
         let (px, py) = if left_first {
-            let px = self.to_primitive(x, false)?;
+            let px = self.to_primitive_hint(x, ToPrimitiveHint::Number)?;
             if self.shadow.push(px).is_none() {
                 self.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            let py = match self.to_primitive(y, false) {
+            let py = match self.to_primitive_hint(y, ToPrimitiveHint::Number) {
                 Ok(v) => v,
                 Err(JsThrow) => {
                     self.shadow.pop_to(saved_sp);
@@ -1747,12 +1960,12 @@ impl Runtime {
             };
             (px, py)
         } else {
-            let py = self.to_primitive(y, false)?;
+            let py = self.to_primitive_hint(y, ToPrimitiveHint::Number)?;
             if self.shadow.push(py).is_none() {
                 self.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            let px = match self.to_primitive(x, false) {
+            let px = match self.to_primitive_hint(x, ToPrimitiveHint::Number) {
                 Ok(v) => v,
                 Err(JsThrow) => {
                     self.shadow.pop_to(saved_sp);

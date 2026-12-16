@@ -522,3 +522,119 @@ fn es_gc_rooting_stress_env_unwind_switch_scope_and_finally_return_override() {
         r#"[true,"{\"ok\":77}",[[1,2],101,101],200,55,false,true,42,7,22,["0","1","2"],"{\"a\":1}"]"#
     );
 }
+
+#[test]
+fn es_symbols_well_known_hooks_and_property_keys() {
+    let out = eval_one(
+        r#"
+        // 1. Symbol uniqueness, descriptions, constructor guard, registry
+        const s1 = Symbol("alpha");
+        const s2 = Symbol("alpha");
+        const sEmpty = Symbol();
+        let newSymThrew = false;
+        try { new Symbol(); } catch (e) { newSymThrew = e instanceof TypeError; }
+        let keyForThrew = false;
+        try { Symbol.keyFor("not-a-sym"); } catch (e) { keyForThrew = e instanceof TypeError; }
+        const g1 = Symbol.for("shared.key");
+        const g2 = Symbol.for("shared.key");
+
+        // 2. Non-collision with literal "@@sym:..." strings and property key separation
+        const obj = { "@@sym:1": "str1", "@@sym:13": "str13", a: 1 };
+        obj[Symbol.iterator] = "iter";
+        obj[s1] = 10;
+        Object.defineProperty(obj, s2, { value: 20, enumerable: false, configurable: true });
+        const ownNames = Object.getOwnPropertyNames(obj);
+        const ownSyms = Object.getOwnPropertySymbols(obj);
+        const forInKeys = [];
+        for (const k in obj) forInKeys.push(k);
+
+        // Object.assign, spread, and rest copy enumerable Symbol keys only
+        const assigned = Object.assign({}, obj);
+        const spreaded = { ...obj };
+        const { a, ...rested } = obj;
+
+        // 3. ToPropertyKey via [Symbol.toPrimitive] returning a Symbol
+        const symKeyHolder = { [Symbol.toPrimitive]() { return s1; } };
+        const fromPrimKey = obj[symKeyHolder];
+
+        // 4. [Symbol.toPrimitive] hints ("number", "string", "default")
+        const hints = [];
+        const custom = {
+            [Symbol.toPrimitive](hint) {
+                hints.push(hint);
+                return hint === "string" ? "hi" : 7;
+            }
+        };
+        const primNum = +custom;
+        const primStr = `${custom}`;
+        const primDef = custom + 3;
+        let badPrimThrew = false;
+        try {
+            +{ [Symbol.toPrimitive]() { return {}; } };
+        } catch (e) {
+            badPrimThrew = e instanceof TypeError;
+        }
+
+        // 5. [Symbol.toStringTag], [Symbol.hasInstance], [Symbol.isConcatSpreadable]
+        const tagged = { [Symbol.toStringTag]: "Widget" };
+        const Even = {
+            [Symbol.hasInstance](x) {
+                return typeof x === "number" && x % 2 === 0;
+            }
+        };
+        const nonSpreadableArr = [2, 3];
+        nonSpreadableArr[Symbol.isConcatSpreadable] = false;
+        const spreadableLike = { 0: 4, 1: 5, length: 2, [Symbol.isConcatSpreadable]: true };
+        const concatted = [1].concat(nonSpreadableArr, spreadableLike);
+
+        // 6. Boxing, String(sym), and prototype
+        const boxed = Object(s1);
+
+        JSON.stringify([
+            s1 !== s2,
+            s1.description,
+            sEmpty.description === undefined,
+            s1.toString(),
+            String(s1),
+            newSymThrew,
+            keyForThrew,
+            g1 === g2,
+            Symbol.keyFor(g1),
+            Symbol.keyFor(s1) === undefined,
+            obj["@@sym:1"],
+            obj[Symbol.iterator],
+            ownNames.length,
+            ownSyms.length,
+            ownSyms[0] === Symbol.iterator && ownSyms[1] === s1 && ownSyms[2] === s2,
+            forInKeys.length,
+            assigned[s1],
+            assigned[s2] === undefined,
+            spreaded[s1],
+            spreaded[s2] === undefined,
+            a,
+            rested[s1],
+            rested[s2] === undefined,
+            fromPrimKey,
+            hints,
+            primNum,
+            primStr,
+            primDef,
+            badPrimThrew,
+            Object.prototype.toString.call(tagged),
+            Object.prototype.toString.call(new Map()),
+            Object.prototype.toString.call(Math),
+            Object.prototype.toString.call(s1),
+            4 instanceof Even,
+            5 instanceof Even,
+            concatted,
+            boxed == s1,
+            boxed.valueOf() === s1,
+            Object.getPrototypeOf(s1) === Symbol.prototype
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,"alpha",true,"Symbol(alpha)","Symbol(alpha)",true,true,true,"shared.key",true,"str1","iter",3,3,true,3,10,true,10,true,1,10,true,10,["number","string","default"],7,"hi",10,true,"[object Widget]","[object Map]","[object Math]","[object Symbol]",true,false,[1,[2,3],4,5],true,true,true]"#
+    );
+}

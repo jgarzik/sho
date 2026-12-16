@@ -2,7 +2,11 @@
 
 use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
-use crate::intern::{SYM_CONSTRUCTOR, SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE};
+use crate::intern::{
+    SYM_CONSTRUCTOR, SYM_DESCRIPTION, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE,
+    SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_TO_PRIMITIVE, SYM_WK_TO_STRING_TAG,
+    WELL_KNOWN_SYMBOLS,
+};
 use crate::json;
 use crate::runtime::Runtime;
 use crate::value::{
@@ -103,6 +107,13 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(
         rt,
         obj_ctor,
+        "getOwnPropertySymbols",
+        NativeFn::ObjectGetOwnPropertySymbols,
+        1,
+    );
+    define_method(
+        rt,
+        obj_ctor,
         "getPrototypeOf",
         NativeFn::ObjectGetPrototypeOf,
         1,
@@ -147,6 +158,18 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, fn_proto, "apply", NativeFn::FunctionProtoApply, 2);
     define_method(rt, fn_proto, "bind", NativeFn::FunctionProtoBind, 1);
     define_method(rt, fn_proto, "toString", NativeFn::FunctionProtoToString, 0);
+    let has_inst_fn = rt.alloc_native_fn(
+        "[Symbol.hasInstance]",
+        NativeFn::FunctionProtoHasInstance,
+        1,
+        false,
+    );
+    rt.define_own_data_property(
+        fn_proto,
+        SYM_WK_HAS_INSTANCE,
+        JsValue::from_object(has_inst_fn),
+        PropertyAttrs::CONST_HIDDEN,
+    );
     define_data(
         rt,
         global,
@@ -316,6 +339,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     );
     define_method(rt, num_proto, "toFixed", NativeFn::NumberProtoToFixed, 1);
     define_method(rt, num_proto, "toString", NativeFn::NumberProtoToString, 1);
+    define_method(rt, num_proto, "valueOf", NativeFn::NumberProtoValueOf, 0);
     define_data(
         rt,
         global,
@@ -335,6 +359,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         NativeFn::BooleanProtoToString,
         0,
     );
+    define_method(rt, bool_proto, "valueOf", NativeFn::BooleanProtoValueOf, 0);
     define_data(
         rt,
         global,
@@ -382,6 +407,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     ] {
         define_method(rt, math, name, func, arity);
     }
+    define_to_string_tag(rt, math, "Math");
     define_data(
         rt,
         global,
@@ -394,6 +420,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     let json_obj = rt.alloc_object_with_proto(Some(obj_proto));
     define_method(rt, json_obj, "stringify", NativeFn::JsonStringify, 3);
     define_method(rt, json_obj, "parse", NativeFn::JsonParse, 2);
+    define_to_string_tag(rt, json_obj, "JSON");
     define_data(
         rt,
         global,
@@ -467,6 +494,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     ] {
         define_method(rt, map_proto, name, func, arity);
     }
+    define_to_string_tag(rt, map_proto, "Map");
     define_data(
         rt,
         global,
@@ -487,6 +515,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     ] {
         define_method(rt, set_proto, name, func, arity);
     }
+    define_to_string_tag(rt, set_proto, "Set");
     define_data(
         rt,
         global,
@@ -495,14 +524,65 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
-    // `Symbol`
+    // `Symbol` & `Symbol.prototype`
+    let sym_proto = rt.intrinsics.symbol_proto;
     let sym_ctor = rt.alloc_native_fn("Symbol", NativeFn::SymbolCtor, 0, false);
+    link_ctor_proto(rt, sym_ctor, sym_proto);
+    define_method(rt, sym_ctor, "for", NativeFn::SymbolFor, 1);
+    define_method(rt, sym_ctor, "keyFor", NativeFn::SymbolKeyFor, 1);
+    for &(id, prop_name, _) in WELL_KNOWN_SYMBOLS {
+        define_data(
+            rt,
+            sym_ctor,
+            prop_name,
+            JsValue::from_symbol(id),
+            PropertyAttrs::CONST_HIDDEN,
+        );
+    }
+    define_method(rt, sym_proto, "toString", NativeFn::SymbolProtoToString, 0);
+    define_method(rt, sym_proto, "valueOf", NativeFn::SymbolProtoValueOf, 0);
+    let sym_to_prim = rt.alloc_native_fn(
+        "[Symbol.toPrimitive]",
+        NativeFn::SymbolProtoToPrimitive,
+        1,
+        false,
+    );
+    rt.define_own_data_property(
+        sym_proto,
+        SYM_WK_TO_PRIMITIVE,
+        JsValue::from_object(sym_to_prim),
+        PropertyAttrs::new(false, false, true),
+    );
+    let sym_desc_getter = rt.alloc_native_fn(
+        "get description",
+        NativeFn::SymbolProtoDescription,
+        0,
+        false,
+    );
+    rt.define_own_accessor_property(
+        sym_proto,
+        SYM_DESCRIPTION,
+        JsValue::from_object(sym_desc_getter),
+        JsValue::UNDEFINED,
+        PropertyAttrs::accessor(false, true),
+    );
+    define_to_string_tag(rt, sym_proto, "Symbol");
     define_data(
         rt,
         global,
         "Symbol",
         JsValue::from_object(sym_ctor),
         PropertyAttrs::METHOD_DEFAULT,
+    );
+}
+
+fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
+    let val = rt.alloc_string(tag.to_owned());
+    rt.define_own_data_property(
+        obj,
+        SYM_WK_TO_STRING_TAG,
+        val,
+        PropertyAttrs::new(false, false, true),
     );
 }
 
@@ -630,6 +710,7 @@ pub fn call_native(
                     crate::value::TAG_STRING => rt.intrinsics.string_proto,
                     crate::value::TAG_NUMBER => rt.intrinsics.number_proto,
                     crate::value::TAG_BOOL => rt.intrinsics.boolean_proto,
+                    crate::value::TAG_SYMBOL => rt.intrinsics.symbol_proto,
                     _ => rt.intrinsics.object_proto,
                 };
                 let mut obj = JsObject::new_ordinary(Some(proto));
@@ -719,8 +800,7 @@ pub fn call_native(
                 names.push("length".to_owned());
             }
             for p in &rt.shapes.get(obj.shape).props {
-                let s = rt.interner.get(p.key);
-                if !s.starts_with("@@sym:") {
+                if let Some(s) = rt.interner.try_get(p.key) {
                     names.push(s.to_owned());
                 }
             }
@@ -731,6 +811,20 @@ pub fn call_native(
             }
             rt.shadow.pop_to(saved_sp);
             Ok(out_val)
+        }
+        NativeFn::ObjectGetOwnPropertySymbols => {
+            let v = arg(0);
+            if v.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            let syms = if let Some(obj_ref) = v.as_object_ref() {
+                rt.own_symbol_keys(obj_ref)
+            } else {
+                Vec::new()
+            };
+            let elems: Vec<JsValue> = syms.into_iter().map(JsValue::from_symbol).collect();
+            Ok(rt.alloc_array(elems))
         }
         NativeFn::ObjectGetPrototypeOf => {
             let v = arg(0);
@@ -750,6 +844,8 @@ pub fn call_native(
                 Ok(JsValue::from_object(rt.intrinsics.number_proto))
             } else if v.is_bool() {
                 Ok(JsValue::from_object(rt.intrinsics.boolean_proto))
+            } else if v.is_symbol() {
+                Ok(JsValue::from_object(rt.intrinsics.symbol_proto))
             } else {
                 Ok(JsValue::NULL)
             }
@@ -864,9 +960,8 @@ pub fn call_native(
             }
             for &src in args.iter().skip(1) {
                 if let Some(src_ref) = src.as_object_ref() {
-                    let keys = rt.own_enumerable_keys(src_ref);
-                    for k in keys {
-                        let sym = rt.interner.intern(&k);
+                    let keys = rt.own_enumerable_property_keys(src_ref);
+                    for sym in keys {
                         let val = rt.get_property_sym(src, sym)?;
                         rt.set_property_sym(target, sym, val, true)?;
                     }
@@ -925,28 +1020,60 @@ pub fn call_native(
             Ok(JsValue::from_bool(rt.has_own_property(obj_ref, sym)))
         }
         NativeFn::ObjectProtoToString => {
-            let tag = if this_arg.is_undefined() {
-                "Undefined"
-            } else if this_arg.is_null() {
-                "Null"
+            if this_arg.is_undefined() {
+                return Ok(rt.alloc_string("[object Undefined]".to_owned()));
+            }
+            if this_arg.is_null() {
+                return Ok(rt.alloc_string("[object Null]".to_owned()));
+            }
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(this_arg).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let custom_tag = match rt.get_property_sym(this_arg, SYM_WK_TO_STRING_TAG) {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            let tag = if let Some(s_ref) = custom_tag.as_string_ref() {
+                rt.heap.get_string(s_ref).to_owned()
             } else if this_arg.is_bool() {
-                "Boolean"
+                "Boolean".to_owned()
             } else if this_arg.is_number() {
-                "Number"
+                "Number".to_owned()
             } else if this_arg.is_string() {
-                "String"
+                "String".to_owned()
+            } else if this_arg.is_symbol() {
+                "Symbol".to_owned()
             } else if let Some(r) = this_arg.as_object_ref() {
                 match &rt.heap.get_object(r).kind {
-                    ObjectKind::Array(_) => "Array",
-                    ObjectKind::Function(_) => "Function",
-                    ObjectKind::Error { .. } => "Error",
-                    ObjectKind::Map(_) => "Map",
-                    ObjectKind::Set(_) => "Set",
-                    _ => "Object",
+                    ObjectKind::Array(_) => "Array".to_owned(),
+                    ObjectKind::Function(_) => "Function".to_owned(),
+                    ObjectKind::Error { .. } => "Error".to_owned(),
+                    ObjectKind::Map(_) => "Map".to_owned(),
+                    ObjectKind::Set(_) => "Set".to_owned(),
+                    ObjectKind::BoxedPrimitive(v) => {
+                        if v.is_bool() {
+                            "Boolean".to_owned()
+                        } else if v.is_number() {
+                            "Number".to_owned()
+                        } else if v.is_string() {
+                            "String".to_owned()
+                        } else if v.is_symbol() {
+                            "Symbol".to_owned()
+                        } else {
+                            "Object".to_owned()
+                        }
+                    }
+                    _ => "Object".to_owned(),
                 }
             } else {
-                "Object"
+                "Object".to_owned()
             };
+            rt.shadow.pop_to(saved_sp);
             Ok(rt.alloc_string(format!("[object {tag}]")))
         }
         NativeFn::ObjectProtoValueOf => Ok(this_arg),
@@ -1044,7 +1171,9 @@ pub fn call_native(
             Ok(rt.alloc_string("function () { [compiled] }".to_owned()))
         }
 
-        // ---- Array ----
+        NativeFn::FunctionProtoHasInstance => Ok(JsValue::from_bool(
+            rt.ordinary_has_instance(this_arg, arg(0))?,
+        )),
         NativeFn::ArrayCtor => {
             if args.len() == 1
                 && let Some(n) = args[0].as_number()
@@ -1259,17 +1388,66 @@ pub fn call_native(
             Ok(rt.alloc_array(removed))
         }
         NativeFn::ArrayProtoConcat => {
-            let mut out = extract_array_elems(rt, this_arg);
-            for &a in args {
-                if let Some(r) = a.as_object_ref()
-                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
-                {
-                    out.extend_from_slice(elems);
-                    continue;
+            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let mut items = Vec::with_capacity(1 + args.len());
+            items.push(this_arg);
+            items.extend_from_slice(args);
+            for item in items {
+                let spreadable = match is_concat_spreadable(rt, item) {
+                    Ok(b) => b,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                if spreadable {
+                    if let Some(r) = item.as_object_ref()
+                        && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                    {
+                        let snapshot = elems.clone();
+                        for e in snapshot {
+                            push_array_elem(rt, out_ref, e);
+                        }
+                        continue;
+                    }
+                    let len_val = match rt.get_property_sym(item, SYM_LENGTH) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    let len_f = match rt.to_number(len_val) {
+                        Ok(n) => n,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    let len = match bounded_alloc_len(rt, len_f) {
+                        Ok(n) => n,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    for i in 0..len {
+                        let idx_val = JsValue::from_number(i as f64);
+                        let elem = match rt.get_property_val(item, idx_val) {
+                            Ok(v) => v,
+                            Err(JsThrow) => {
+                                rt.shadow.pop_to(saved_sp);
+                                return Err(JsThrow);
+                            }
+                        };
+                        push_array_elem(rt, out_ref, elem);
+                    }
+                } else {
+                    push_array_elem(rt, out_ref, item);
                 }
-                out.push(a);
             }
-            Ok(rt.alloc_array(out))
+            rt.shadow.pop_to(saved_sp);
+            Ok(out_val)
         }
         NativeFn::ArrayProtoJoin | NativeFn::ArrayProtoToString => {
             let items = extract_array_elems(rt, this_arg);
@@ -1669,6 +1847,8 @@ pub fn call_native(
         NativeFn::StringCtor => {
             let s = if args.is_empty() {
                 String::new()
+            } else if !is_construct && let Some(sym_id) = arg(0).as_symbol_id() {
+                rt.symbol_descriptive_string(sym_id)
             } else {
                 rt.to_string_rust(arg(0))?
             };
@@ -2009,6 +2189,7 @@ pub fn call_native(
             }
             Ok(rt.alloc_string(format_int_radix(n as i64, radix)))
         }
+        NativeFn::NumberProtoValueOf => Ok(JsValue::from_number(unbox_number(rt, this_arg)?)),
 
         // ---- Boolean ----
         NativeFn::BooleanCtor => {
@@ -2022,19 +2203,10 @@ pub fn call_native(
             }
         }
         NativeFn::BooleanProtoToString => {
-            let b = if let Some(v) = this_arg.as_bool() {
-                v
-            } else if let Some(r) = this_arg.as_object_ref()
-                && let ObjectKind::BoxedPrimitive(v) = rt.heap.get_object(r).kind
-                && let Some(bv) = v.as_bool()
-            {
-                bv
-            } else {
-                rt.throw_type_error("Boolean.prototype.toString requires a Boolean");
-                return Err(JsThrow);
-            };
+            let b = unbox_bool(rt, this_arg)?;
             Ok(rt.alloc_string(if b { "true" } else { "false" }.to_owned()))
         }
+        NativeFn::BooleanProtoValueOf => Ok(JsValue::from_bool(unbox_bool(rt, this_arg)?)),
 
         // ---- Math ----
         NativeFn::MathFloor => Ok(JsValue::from_number(rt.to_number(arg(0))?.floor())),
@@ -2457,12 +2629,91 @@ pub fn call_native(
             } else {
                 Some(rt.to_string_rust(arg(0))?)
             };
-            let id = rt.next_symbol_id;
-            rt.next_symbol_id = rt.next_symbol_id.wrapping_add(1);
-            rt.symbol_descriptions.push(desc);
+            let id = rt.alloc_symbol(desc)?;
             Ok(JsValue::from_symbol(id))
         }
+        NativeFn::SymbolFor => {
+            let key = rt.to_string_rust(arg(0))?;
+            if let Some(&id) = rt.symbol_registry.get(&key) {
+                return Ok(JsValue::from_symbol(id));
+            }
+            let id = rt.alloc_symbol(Some(key.clone()))?;
+            rt.symbol_registry.insert(key.clone(), id);
+            rt.symbol_registry_rev.insert(id, key);
+            Ok(JsValue::from_symbol(id))
+        }
+        NativeFn::SymbolKeyFor => {
+            let Some(sym_id) = arg(0).as_symbol_id() else {
+                rt.throw_type_error("Symbol.keyFor requires a Symbol argument");
+                return Err(JsThrow);
+            };
+            if let Some(key) = rt.symbol_registry_rev.get(&sym_id).cloned() {
+                Ok(rt.alloc_string(key))
+            } else {
+                Ok(JsValue::UNDEFINED)
+            }
+        }
+        NativeFn::SymbolProtoToString => {
+            let id = unbox_symbol(rt, this_arg)?;
+            let s = rt.symbol_descriptive_string(id);
+            Ok(rt.alloc_string(s))
+        }
+        NativeFn::SymbolProtoValueOf | NativeFn::SymbolProtoToPrimitive => {
+            let id = unbox_symbol(rt, this_arg)?;
+            Ok(JsValue::from_symbol(id))
+        }
+        NativeFn::SymbolProtoDescription => {
+            let id = unbox_symbol(rt, this_arg)?;
+            match rt
+                .symbol_descriptions
+                .get(id as usize)
+                .and_then(|d| d.as_ref())
+                .cloned()
+            {
+                Some(s) => Ok(rt.alloc_string(s)),
+                None => Ok(JsValue::UNDEFINED),
+            }
+        }
     }
+}
+
+fn unbox_bool(rt: &mut Runtime, val: JsValue) -> JsResult<bool> {
+    if let Some(v) = val.as_bool() {
+        return Ok(v);
+    }
+    if let Some(r) = val.as_object_ref()
+        && let ObjectKind::BoxedPrimitive(v) = rt.heap.get_object(r).kind
+        && let Some(bv) = v.as_bool()
+    {
+        return Ok(bv);
+    }
+    rt.throw_type_error("Boolean.prototype method requires a Boolean");
+    Err(JsThrow)
+}
+
+fn unbox_symbol(rt: &mut Runtime, val: JsValue) -> JsResult<u32> {
+    if let Some(id) = val.as_symbol_id() {
+        return Ok(id);
+    }
+    if let Some(r) = val.as_object_ref()
+        && let ObjectKind::BoxedPrimitive(v) = rt.heap.get_object(r).kind
+        && let Some(id) = v.as_symbol_id()
+    {
+        return Ok(id);
+    }
+    rt.throw_type_error("Symbol.prototype method requires a Symbol");
+    Err(JsThrow)
+}
+
+fn is_concat_spreadable(rt: &mut Runtime, val: JsValue) -> JsResult<bool> {
+    let Some(obj_ref) = val.as_object_ref() else {
+        return Ok(false);
+    };
+    let spreadable = rt.get_property_sym(val, SYM_WK_IS_CONCAT_SPREADABLE)?;
+    if !spreadable.is_undefined() {
+        return Ok(rt.to_boolean(spreadable));
+    }
+    Ok(rt.heap.get_object(obj_ref).is_array())
 }
 
 fn make_error_instance(

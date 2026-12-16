@@ -572,9 +572,8 @@ pub extern "C" fn js_rt_object_spread(rt_ptr: u32, dst_slot: u32, src_slot: u32)
         let Some(src_ref) = src.as_object_ref() else {
             return 0;
         };
-        let keys = rt.own_enumerable_keys(src_ref);
-        for key_str in keys {
-            let key = rt.interner.intern(&key_str);
+        let keys = rt.own_enumerable_property_keys(src_ref);
+        for key in keys {
             let Ok(v) = rt.get_property_sym(src, key) else {
                 return 1;
             };
@@ -904,9 +903,8 @@ pub extern "C" fn js_rt_object_rest(
         let out_ref = out_obj.as_object_ref().unwrap();
         rt.shadow.set(dst as usize, out_obj);
         if let Some(src_ref) = src.as_object_ref() {
-            let keys = rt.own_enumerable_keys(src_ref);
-            for key_str in keys {
-                let k = rt.interner.intern(&key_str);
+            let keys = rt.own_enumerable_property_keys(src_ref);
+            for k in keys {
                 if excluded_syms.contains(&k) {
                     continue;
                 }
