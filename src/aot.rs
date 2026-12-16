@@ -125,7 +125,6 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_unary) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_binary) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, simd_shift) as u64);
-    h = fnv_mix(h, offset_of!(RuntimeHelpers, check_subtype) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, resolve_call_ref) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_new) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, gc_struct_new_default) as u64);

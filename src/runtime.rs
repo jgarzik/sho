@@ -1127,7 +1127,6 @@ pub(crate) struct RuntimeHelpers {
     pub simd_unary: unsafe extern "C" fn(u32, *const u8, *mut u8),
     pub simd_binary: unsafe extern "C" fn(u32, *const u8, *const u8, *mut u8),
     pub simd_shift: unsafe extern "C" fn(u32, *const u8, u32, *mut u8),
-    pub check_subtype: unsafe extern "C" fn(*mut VmCtx, u32, u32) -> u32,
     pub resolve_call_ref: unsafe extern "C" fn(*mut VmCtx, u64),
     pub gc_struct_new: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
     pub gc_struct_new_default: unsafe extern "C" fn(*mut VmCtx, u32) -> u64,
@@ -1199,7 +1198,6 @@ pub(crate) static RUNTIME_HELPERS: RuntimeHelpers = RuntimeHelpers {
     simd_unary: rt_simd_unary,
     simd_binary: rt_simd_binary,
     simd_shift: rt_simd_shift,
-    check_subtype: rt_check_subtype,
     resolve_call_ref: rt_resolve_call_ref,
     gc_struct_new: rt_gc_struct_new,
     gc_struct_new_default: rt_gc_struct_new_default,
@@ -3633,6 +3631,10 @@ impl Store {
         // `OP_MODULE_INSTANTIATE`) restores the caller's live recovery context
         // instead of clobbering it or re-initializing `owned_stack`.
         let prev_tf = *self.trap_frame;
+        let prev_sp_rbp = self.store_rt.gc_safepoint_rbp;
+        let prev_sp_pc = self.store_rt.gc_safepoint_pc;
+        self.store_rt.gc_safepoint_rbp = 0;
+        self.store_rt.gc_safepoint_pc = 0;
         let on_guarded_stack = self.on_external_fiber || prev_tf.active != 0;
         if !on_guarded_stack && self.owned_stack.is_none() {
             let stack =
@@ -3713,6 +3715,8 @@ impl Store {
         let trapped_fuel =
             (self.trap_frame.has_trapped_fuel != 0).then_some(self.trap_frame.trapped_fuel);
         self.trap_frame.has_trapped_fuel = 0;
+        self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
+        self.store_rt.gc_safepoint_pc = prev_sp_pc;
 
         // Restore outer recovery context if this was a re-entrant call, preserving
         // any newly registered `code_ranges` / `mem_slabs`.
@@ -3727,6 +3731,10 @@ impl Store {
             self.trap_frame.saved_r14 = prev_tf.saved_r14;
             self.trap_frame.saved_r15 = prev_tf.saved_r15;
             self.sync_runtime_pointers();
+        } else {
+            debug_assert!(self.active_jit_chains.is_empty());
+            self.active_jit_chains.clear();
+            self.active_temp_roots.clear();
         }
 
         if code != 0 {
@@ -5661,21 +5669,6 @@ fn gc_err_to_trap(store: &mut Store, _err: GcAllocError) -> TrapCode {
 fn clear_safepoint(store: &mut Store) {
     store.store_rt.gc_safepoint_rbp = 0;
     store.store_rt.gc_safepoint_pc = 0;
-}
-
-/// Checks `actual_cid <: expected_cid` in O(1) via the store's `TypeRegistry`
-/// supertype display (slow path for `call_indirect` / `return_call_indirect`).
-pub(crate) unsafe extern "C" fn rt_check_subtype(
-    ctx: *mut VmCtx,
-    actual_cid: u32,
-    expected_cid: u32,
-) -> u32 {
-    let store = unsafe { VmCtx::store(ctx) };
-    u32::from(
-        store
-            .types
-            .is_subtype_id(CanonicalTypeId(actual_cid), CanonicalTypeId(expected_cid)),
-    )
 }
 
 /// Resolves a `call_ref` / `return_call_ref` target into `store_rt.indirect_target`,
