@@ -33,6 +33,36 @@ Linux:
   - *Mechanism:* Replaced `Vec<PropertySlot>` (48B baseline / 24B post-EXP-01 per slot) with `Vec<JsValue>` (8B per slot), storing `(getter, setter)` out-of-line in `HeapObj::Accessor` (`TAG_ACCESSOR = 0xFFF9_0008`, adjacent to `TAG_EMPTY = 0xFFF9_0009`).
   - *A/B diagnostic finding:* Initial two-branch slot check (`as_accessor_ref()` then `!is_empty()`) regressed `object_shapes_100k` by +8.5% (22.97 ms → 25.05 ms). Placing `TAG_ACCESSOR` and `TAG_EMPTY` adjacent for a single-range `is_special_slot()` data fast path recovered `object_shapes_100k` to 22.34–23.10 ms.
   - *Result:* 6x smaller property slots vs Baseline (3x vs EXP-01) and flat 8-byte `JsValue` slot arrays ready for inline caches (`js_bench` CPU delta vs EXP-01 is within host load noise on single-object L1-hot loops).
+- **PROBE-01: `wasm/js` `opt-level = 3` vs `opt-level = "s"` — DISCARDED (not a root cause)**
+  - *Mechanism:* Rebuilt `sho_js.wasm` with `opt-level = 3` to test whether optimizing the guest runtime for size (`"s"`) caused the speed gap vs Node/V8.
+  - *Result:* Bloated `sho_js.wasm` by +45% (580 KiB → 841 KiB) and shifted steady-state latency from **+11.5% regression** (`closure_calls_100k`: 23.43 ms → 26.13 ms) to **-15.2%** (`map_set_churn_20k`), with `numeric_loop_1m` and `recursive_fib_24` flat (+0.8% / +1.3%). Kept `opt-level = "s"`.
+
+## Quantified Root-Cause Ranking vs Node.js v26 (`doc/benchmark.md`)
+
+Full 4-mode (`cold`, `warm`, `steady`, Layer-A `wasm`) + hardware `perf stat`/`perf record`
+root-cause analysis lives in [benchmark.md](benchmark.md). Key measured findings
+updating the backlog priorities below:
+
+- **Hardware PMU finding:** `sho` runs at `3.26–5.36 IPC` with `0.05%–0.31%` branch
+  misses — the gap vs V8 is **instruction count** (`28x–954x` more x86-64 instructions
+  per iteration), not branch misprediction or cache stalls.
+- **Layer-A raw WASM multiplier (`sho` JIT vs V8 WASM):** `3.57x–10.99x` on loops/fib/mem
+  (`5.4x–5.8x` insns from `rbp`-relative spills + inline fuel stubs + unfused compare/branch),
+  and **`41.81x` on `call_indirect`** (`58%` spent exiting JIT into Rust `rt_resolve_indirect`).
+- **Newly uncovered Layer-B structural hotspots (all confirmed by `perf record`):**
+  - `js_rt_call` allocates a `Vec<JsValue>` on `dlmalloc` on every JS call (`~10%` of
+    `recursive_fib_24` and `closure_calls_100k`), plus double `ShadowStack` rooting in
+    `call_value` + `invoke_compiled`.
+  - `Map`/`Set` lack a hash index and linearly scan tombstoned `Vec<Option<...>>` (`92.5%`
+    of `map_set_churn_20k`, `1,154x` slower than Node).
+  - `String.prototype.{slice,substring,indexOf,lastIndexOf}` collect `&str` into `Vec<char>`
+    on every call (`34%+` of `string_concat_slice_20k`, dropping IPC to `2.48`).
+  - Object literals with static keys (`{ a: x }`) go through `js_rt_const_str` +
+    `js_rt_set_elem` + `Interner::intern` SipHash + 0-cap `Vec` growth (`63.3%` of `cyclic_gc_10k`).
+  - Top-level script scope bindings route through `js_rt_global_get`/`set` (`1.94x–1.96x`
+    slower than function-local scope on identical loops/recursion).
+  - 3-way inline binop expansion inflates `macro_nbody_f64` (25 lines of JS) to **141 KiB**
+    of x86-64 machine code (>2x L1i).
 
 ## Banked Hypotheses — `sho` Native x86-64-v3 JIT (`src/compile.rs`, `src/x64.rs`)
 
