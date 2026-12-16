@@ -21,10 +21,14 @@ Use `nice` for local builds and tests so interactive work stays responsive:
 
 ```bash
 nice cargo fmt --all --check
+nice cargo fmt --manifest-path wasm/regexp/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/js/Cargo.toml --check
 nice cargo clippy --workspace --release --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+nice cargo test --manifest-path wasm/regexp/Cargo.toml --locked
 nice cargo test --manifest-path wasm/js/Cargo.toml --locked
 nice cargo test --workspace --locked
 nice cargo test --workspace --release --locked
@@ -48,10 +52,12 @@ nice cargo build --workspace --release --locked
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
   set `SHO_OFFLINE=1` to require a warm cache).
 
-`cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
-runtime, tracing GC, shape/JSON, parser, and WASM-compiler unit tests for
-`wasm/js`. Run `cargo run --release --locked --example js_bench` for
-reproducible compiled JS-to-WASM benchmarks.
+`cargo test --manifest-path wasm/regexp/Cargo.toml --locked` runs the ES2022
+RegExp parser, bytecode VM, Unicode case-folding, and Core 1.0 ABI unit tests
+for `wasm/regexp`. `cargo test --manifest-path wasm/js/Cargo.toml --locked`
+runs the native runtime, tracing GC, shape/JSON, parser, and WASM-compiler
+unit tests for `wasm/js`. Run `cargo run --release --locked --example js_bench`
+for reproducible compiled JS-to-WASM benchmarks.
 
 ## Engineering rules
 

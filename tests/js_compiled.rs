@@ -38,6 +38,38 @@ fn js_wasm_module() -> Arc<Module> {
     }))
 }
 
+fn regexp_wasm_module() -> Arc<Module> {
+    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(REGEXP_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/regexp");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("build wasm/regexp");
+        assert!(
+            output.status.success(),
+            "building wasm/regexp failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_regexp.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read sho_regexp.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile sho_regexp.wasm")
+    }))
+}
+
 fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let kernel = Kernel::new(1);
     let compiled = js_wasm_module();
@@ -50,7 +82,8 @@ fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc");
+    let mut spec =
+        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
@@ -403,7 +436,8 @@ fn es_recursion_limit_and_default_deny_code_load() {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc");
+    let mut spec =
+        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 
@@ -1570,4 +1604,104 @@ fn es_object_literal_shape_template_and_edge_cases() {
         "#,
     );
     assert_eq!(out, r#"[499500,3,2,"a,b",77,11,99,123]"#);
+}
+
+#[test]
+fn es2022_regexp_wasm_library_linking_full_compliance() {
+    let out = eval_one(
+        r#"
+        // 1. Literals, flags, source escaping, prototype accessors, Object.prototype.toString
+        const re = /(?<word>\w+)-\k<word>/dgi;
+        const propsOk =
+            re.flags === 'dgi' &&
+            re.hasIndices === true &&
+            re.global === true &&
+            re.ignoreCase === true &&
+            re.multiline === false &&
+            re.dotAll === false &&
+            re.unicode === false &&
+            re.sticky === false &&
+            RegExp.prototype.source === '(?:)' &&
+            RegExp.prototype.global === undefined &&
+            Object.prototype.toString.call(re) === '[object RegExp]' &&
+            new RegExp('').source === '(?:)' &&
+            /a\/b/.source === 'a\\/b';
+
+        // 2. exec, named captures, hasIndices (.indices + .indices.groups), global lastIndex
+        const m1 = re.exec('xx Foo-foo yy bar-BAR');
+        const m2 = re.exec('xx Foo-foo yy bar-BAR');
+        const m3 = re.exec('xx Foo-foo yy bar-BAR');
+        const execOk =
+            m1[0] === 'Foo-foo' &&
+            m1.index === 3 &&
+            m1.groups.word === 'Foo' &&
+            Object.getPrototypeOf(m1.groups) === null &&
+            m1.indices[0][0] === 3 && m1.indices[0][1] === 10 &&
+            m1.indices.groups.word[0] === 3 && m1.indices.groups.word[1] === 6 &&
+            m2[0] === 'bar-BAR' &&
+            m2.groups.word === 'bar' &&
+            m3 === null &&
+            re.lastIndex === 0;
+
+        // 3. Lookahead, lookbehind, dotAll, multiline, sticky, Unicode surrogates & case folding
+        const advOk =
+            /(?<=\$)\d+/.exec('price $42')[0] === '42' &&
+            /(?<!\$)\d+/.exec('$42 99')[0] === '2' &&
+            /a.b/s.test('a\nb') === true &&
+            /a.b/.test('a\nb') === false &&
+            /^bar$/m.test('foo\nbar\nbaz') === true &&
+            /^.$/u.test('\u{1F600}') === true &&
+            /^.$/.test('\u{1F600}') === false &&
+            /\w/iu.test('\u212A') === true &&
+            /\W/iu.test('\u212A') === false;
+
+        // 4. String.prototype.{match, matchAll, replace, replaceAll, search, split}
+        const matchAllWords = [...'a1 b22 c333'.matchAll(/(?<k>[a-z])(?<n>\d+)/g)]
+            .map(m => m.groups.k + '=' + m.groups.n)
+            .join(',');
+        const replacedNamed = '2026-12-16'.replace(/(?<y>\d{4})-(?<m>\d{2})-(?<d>\d{2})/, '$<d>/$<m>/$<y>');
+        const replacedFn = 'a1 b2'.replace(/(\w)(\d)/g, (m, c, n) => c.toUpperCase() + (Number(n) * 10));
+        const splitCaps = 'a1b2c'.split(/(\d)/).join('|');
+        const searchIdx = 'hello world'.search(/wor/);
+        const strMethodsOk =
+            'abc123def456'.match(/\d+/g).join(',') === '123,456' &&
+            matchAllWords === 'a=1,b=22,c=333' &&
+            replacedNamed === '16/12/2026' &&
+            replacedFn === 'A10 B20' &&
+            'a-b-c'.replaceAll(/-/g, '_') === 'a_b_c' &&
+            'foo'.replace('o', '$$&$&') === 'f$&oo' &&
+            splitCaps === 'a|1|b|2|c' &&
+            searchIdx === 6;
+
+        // 5. Distinct literal instances per evaluation + GC pressure handle reclamation
+        let distinct = true;
+        let prev = null;
+        for (let i = 0; i < 3000; i++) {
+            const cur = /abc/g;
+            if (cur === prev) distinct = false;
+            prev = cur;
+        }
+
+        // 6. RegExp subclassing
+        class MyRx extends RegExp {}
+        const sub = new MyRx('hi', 'i');
+        const subOk = sub instanceof MyRx && sub instanceof RegExp && sub.test('HI');
+
+        // 7. >16,384 global replace matches must not exhaust ShadowStack + deleted array holes
+        const bigReplaced = 'a'.repeat(20000).replace(/a/g, 'b');
+        const arr = [10, 20, 30];
+        delete arr[1];
+        const holeOk =
+            bigReplaced.length === 20000 &&
+            bigReplaced[0] === 'b' &&
+            bigReplaced[19999] === 'b' &&
+            Object.keys(arr).join(',') === '0,2' &&
+            arr.propertyIsEnumerable(1) === false &&
+            JSON.stringify(arr) === '[10,null,30]' &&
+            ((a, b, c) => b === undefined).apply(null, arr);
+
+        JSON.stringify([propsOk, execOk, advOk, strMethodsOk, distinct, subOk, holeOk]);
+        "#,
+    );
+    assert_eq!(out, r#"[true,true,true,true,true,true,true]"#);
 }

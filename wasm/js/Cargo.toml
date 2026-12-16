@@ -11,6 +11,13 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+# On `wasm32-unknown-unknown`, `sho_js.wasm` has zero Cargo dependencies and
+# imports `"regexp"::*` directly from the peer `sho_regexp.wasm` module via
+# `sho`'s same-`Store` library linking. Native host unit tests delegate to the
+# same `sho-regexp` crate directly.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sho-regexp = { path = "../regexp" }
+
 [profile.release]
 opt-level = "s"
 lto = true

@@ -215,4 +215,24 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
         stderr.contains("failed to read builtin `js`"),
         "got stderr: {stderr}"
     );
+
+    // `--no-builtin regexp` disables the compiled-in `regexp` library module.
+    let out = run_sho(&["--no-builtin", "regexp", "-p", "1+1"], None);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("compiled-in module `regexp` is disabled"),
+        "got stderr: {stderr}"
+    );
+
+    // `--builtin regexp=<path>` consults the override path.
+    let missing_rx = tmp.path().join("missing_regexp.wasm");
+    let rx_override = format!("regexp={}", missing_rx.display());
+    let out = run_sho(&["--builtin", &rx_override, "-p", "1+1"], None);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("failed to read builtin `regexp`"),
+        "got stderr: {stderr}"
+    );
 }

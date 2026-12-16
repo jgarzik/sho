@@ -96,6 +96,13 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(
         rt,
         obj_ctor,
+        "defineProperties",
+        NativeFn::ObjectDefineProperties,
+        2,
+    );
+    define_method(
+        rt,
+        obj_ctor,
         "getOwnPropertyDescriptor",
         NativeFn::ObjectGetOwnPropertyDescriptor,
         2,
@@ -291,6 +298,9 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("includes", NativeFn::StringProtoIncludes, 1),
         ("startsWith", NativeFn::StringProtoStartsWith, 1),
         ("endsWith", NativeFn::StringProtoEndsWith, 1),
+        ("match", NativeFn::StringProtoMatch, 1),
+        ("matchAll", NativeFn::StringProtoMatchAll, 1),
+        ("search", NativeFn::StringProtoSearch, 1),
         ("split", NativeFn::StringProtoSplit, 2),
         ("trim", NativeFn::StringProtoTrim, 0),
         ("trimStart", NativeFn::StringProtoTrimStart, 0),
@@ -797,9 +807,11 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(sym_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
+
+    crate::regexp_builtins::install_regexp_builtins(rt);
 }
 
-fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
+pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
     let val = rt.alloc_string(tag.to_owned());
     rt.define_own_data_property(
         obj,
@@ -809,12 +821,18 @@ fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
     );
 }
 
-fn define_data(rt: &mut Runtime, obj: GcRef, name: &str, val: JsValue, attrs: PropertyAttrs) {
+pub(crate) fn define_data(
+    rt: &mut Runtime,
+    obj: GcRef,
+    name: &str,
+    val: JsValue,
+    attrs: PropertyAttrs,
+) {
     let sym = rt.interner.intern(name);
     rt.define_own_data_property(obj, sym, val, attrs);
 }
 
-fn define_method(rt: &mut Runtime, obj: GcRef, name: &str, func: NativeFn, arity: u32) {
+pub(crate) fn define_method(rt: &mut Runtime, obj: GcRef, name: &str, func: NativeFn, arity: u32) {
     let fn_ref = rt.alloc_native_fn(name, func, arity, false);
     define_data(
         rt,
@@ -825,7 +843,7 @@ fn define_method(rt: &mut Runtime, obj: GcRef, name: &str, func: NativeFn, arity
     );
 }
 
-fn link_ctor_proto(rt: &mut Runtime, ctor: GcRef, proto: GcRef) {
+pub(crate) fn link_ctor_proto(rt: &mut Runtime, ctor: GcRef, proto: GcRef) {
     rt.define_own_data_property(
         ctor,
         SYM_PROTOTYPE,
@@ -1010,6 +1028,39 @@ pub fn call_native(
             rt.define_property_from_desc(obj_ref, sym, arg(2))?;
             Ok(arg(0))
         }
+        NativeFn::ObjectDefineProperties => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                rt.throw_type_error("Object.defineProperties called on non-object");
+                return Err(JsThrow);
+            };
+            let props_val = arg(1);
+            if props_val.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            if let Some(props_ref) = props_val.as_object_ref() {
+                let keys = rt.own_enumerable_property_keys(props_ref);
+                let saved = rt.shadow.sp();
+                let mut pairs: Vec<(crate::value::SymId, JsValue)> = Vec::with_capacity(keys.len());
+                let res = (|| -> JsResult<()> {
+                    for k in keys {
+                        let desc = rt.get_property_sym(props_val, k)?;
+                        if rt.shadow.push(desc).is_none() {
+                            rt.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        pairs.push((k, desc));
+                    }
+                    for (k, desc) in pairs {
+                        rt.define_property_from_desc(obj_ref, k, desc)?;
+                    }
+                    Ok(())
+                })();
+                rt.shadow.pop_to(saved);
+                res?;
+            }
+            Ok(arg(0))
+        }
         NativeFn::ObjectGetOwnPropertyDescriptor => {
             let Some(obj_ref) = arg(0).as_object_ref() else {
                 return Ok(JsValue::UNDEFINED);
@@ -1025,8 +1076,10 @@ pub fn call_native(
             let mut names = Vec::new();
             let obj = rt.heap.get_object(obj_ref);
             if let ObjectKind::Array(elems) = &obj.kind {
-                for i in 0..elems.len() {
-                    names.push(i.to_string());
+                for (i, v) in elems.iter().enumerate() {
+                    if !v.is_empty() {
+                        names.push(i.to_string());
+                    }
                 }
                 names.push("length".to_owned());
             }
@@ -1354,7 +1407,7 @@ pub fn call_native(
                     }
                     if let Some(ks) = rt.interner.try_get(sym)
                         && let Some(idx) = crate::value::parse_array_index_str(ks)
-                        && idx < elems.len()
+                        && elems.get(idx).is_some_and(|v| !v.is_empty())
                     {
                         return Ok(JsValue::TRUE);
                     }
@@ -1411,6 +1464,7 @@ pub fn call_native(
                     ObjectKind::Error { .. } => "Error".to_owned(),
                     ObjectKind::Map(_) => "Map".to_owned(),
                     ObjectKind::Set(_) => "Set".to_owned(),
+                    ObjectKind::RegExp(_) => "RegExp".to_owned(),
                     ObjectKind::BoxedPrimitive(v) => {
                         if v.is_bool() {
                             "Boolean".to_owned()
@@ -1447,7 +1501,10 @@ pub fn call_native(
             if !arg_arr.is_nullish() {
                 if let Some(arr_ref) = arg_arr.as_object_ref() {
                     if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
-                        let cloned = elems.clone();
+                        let cloned: Vec<JsValue> = elems
+                            .iter()
+                            .map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v })
+                            .collect();
                         if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(args_ref).kind {
                             *dst = cloned;
                         }
@@ -1693,7 +1750,12 @@ pub fn call_native(
                 return Ok(JsValue::UNDEFINED);
             };
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                return Ok(elems.pop().unwrap_or(JsValue::UNDEFINED));
+                let popped = elems.pop().unwrap_or(JsValue::UNDEFINED);
+                return Ok(if popped.is_empty() {
+                    JsValue::UNDEFINED
+                } else {
+                    popped
+                });
             }
             Ok(JsValue::UNDEFINED)
         }
@@ -1705,7 +1767,12 @@ pub fn call_native(
                 if elems.is_empty() {
                     return Ok(JsValue::UNDEFINED);
                 }
-                return Ok(elems.remove(0));
+                let first = elems.remove(0);
+                return Ok(if first.is_empty() {
+                    JsValue::UNDEFINED
+                } else {
+                    first
+                });
             }
             Ok(JsValue::UNDEFINED)
         }
@@ -2242,11 +2309,19 @@ pub fn call_native(
             } else {
                 rt.to_string_rust(arg(0))?
             };
+            let u16_len = crate::regexp_bridge::utf16_len(&s);
             let sv = rt.alloc_string(s);
             if is_construct {
                 let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.string_proto));
                 obj.kind = ObjectKind::BoxedPrimitive(sv);
-                Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+                let obj_ref = rt.heap.alloc_object(obj);
+                rt.define_own_data_property(
+                    obj_ref,
+                    SYM_LENGTH,
+                    JsValue::from_number(u16_len as f64),
+                    PropertyAttrs::CONST_HIDDEN,
+                );
+                Ok(JsValue::from_object(obj_ref))
             } else {
                 Ok(sv)
             }
@@ -2574,25 +2649,17 @@ pub fn call_native(
             rt.shadow.pop_to(saved_sp);
             res
         }
+        NativeFn::StringProtoMatch => {
+            crate::regexp_builtins::string_proto_match(rt, this_arg, arg(0))
+        }
+        NativeFn::StringProtoMatchAll => {
+            crate::regexp_builtins::string_proto_match_all(rt, this_arg, arg(0))
+        }
+        NativeFn::StringProtoSearch => {
+            crate::regexp_builtins::string_proto_search(rt, this_arg, arg(0))
+        }
         NativeFn::StringProtoSplit => {
-            let s = rt.to_string_rust(this_arg)?;
-            if arg(0).is_undefined() {
-                let sv = rt.alloc_string(s);
-                return Ok(rt.alloc_array(vec![sv]));
-            }
-            let sep = rt.to_string_rust(arg(0))?;
-            let parts: Vec<String> = if sep.is_empty() {
-                s.chars().map(|c| c.to_string()).collect()
-            } else {
-                s.split(&sep).map(str::to_owned).collect()
-            };
-            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
-            for p in parts {
-                let sv = rt.alloc_string(p);
-                push_array_elem(rt, out_ref, sv);
-            }
-            rt.shadow.pop_to(saved_sp);
-            Ok(out_val)
+            crate::regexp_builtins::string_proto_split(rt, this_arg, arg(0), arg(1))
         }
         NativeFn::StringProtoTrim => {
             let s = rt.to_string_rust(this_arg)?;
@@ -2624,16 +2691,10 @@ pub fn call_native(
             Ok(rt.alloc_string(s.repeat(n as usize)))
         }
         NativeFn::StringProtoReplace => {
-            let s = rt.to_string_rust(this_arg)?;
-            let pat = rt.to_string_rust(arg(0))?;
-            let rep = rt.to_string_rust(arg(1))?;
-            Ok(rt.alloc_string(s.replacen(&pat, &rep, 1)))
+            crate::regexp_builtins::string_proto_replace(rt, this_arg, arg(0), arg(1))
         }
         NativeFn::StringProtoReplaceAll => {
-            let s = rt.to_string_rust(this_arg)?;
-            let pat = rt.to_string_rust(arg(0))?;
-            let rep = rt.to_string_rust(arg(1))?;
-            Ok(rt.alloc_string(s.replace(&pat, &rep)))
+            crate::regexp_builtins::string_proto_replace_all(rt, this_arg, arg(0), arg(1))
         }
         NativeFn::StringProtoPadStart => {
             let s = rt.to_string_rust(this_arg)?;
@@ -3540,6 +3601,74 @@ pub fn call_native(
                 None => Ok(JsValue::UNDEFINED),
             }
         }
+        NativeFn::RegExpCtor => {
+            crate::regexp_builtins::regexp_ctor(rt, this_arg, arg(0), arg(1), is_construct)
+        }
+        NativeFn::RegExpSpecies => Ok(this_arg),
+        NativeFn::RegExpProtoExec => {
+            crate::regexp_builtins::regexp_proto_exec(rt, this_arg, arg(0))
+        }
+        NativeFn::RegExpProtoTest => {
+            crate::regexp_builtins::regexp_proto_test(rt, this_arg, arg(0))
+        }
+        NativeFn::RegExpProtoToString => {
+            crate::regexp_builtins::regexp_proto_to_string(rt, this_arg)
+        }
+        NativeFn::RegExpProtoSource => crate::regexp_builtins::regexp_proto_source(rt, this_arg),
+        NativeFn::RegExpProtoFlags => crate::regexp_builtins::regexp_proto_flags(rt, this_arg),
+        NativeFn::RegExpProtoHasIndices => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_HAS_INDICES,
+        ),
+        NativeFn::RegExpProtoGlobal => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_GLOBAL,
+        ),
+        NativeFn::RegExpProtoIgnoreCase => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_IGNORE_CASE,
+        ),
+        NativeFn::RegExpProtoMultiline => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_MULTILINE,
+        ),
+        NativeFn::RegExpProtoDotAll => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_DOT_ALL,
+        ),
+        NativeFn::RegExpProtoUnicode => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_UNICODE,
+        ),
+        NativeFn::RegExpProtoSticky => crate::regexp_builtins::regexp_flag_getter(
+            rt,
+            this_arg,
+            crate::regexp_bridge::FLAG_STICKY,
+        ),
+        NativeFn::RegExpProtoMatch => {
+            crate::regexp_builtins::regexp_proto_match(rt, this_arg, arg(0))
+        }
+        NativeFn::RegExpProtoMatchAll => {
+            crate::regexp_builtins::regexp_proto_match_all(rt, this_arg, arg(0))
+        }
+        NativeFn::RegExpProtoReplace => {
+            crate::regexp_builtins::regexp_proto_replace(rt, this_arg, arg(0), arg(1))
+        }
+        NativeFn::RegExpProtoSearch => {
+            crate::regexp_builtins::regexp_proto_search(rt, this_arg, arg(0))
+        }
+        NativeFn::RegExpProtoSplit => {
+            crate::regexp_builtins::regexp_proto_split(rt, this_arg, arg(0), arg(1))
+        }
+        NativeFn::RegExpStringIterProtoNext => {
+            crate::regexp_builtins::regexp_string_iter_next(rt, this_arg)
+        }
     }
 }
 
@@ -3899,7 +4028,7 @@ fn bounded_alloc_len(rt: &mut Runtime, len: f64) -> JsResult<usize> {
     Ok(len as usize)
 }
 
-fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(usize, JsValue, GcRef)> {
+pub(crate) fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(usize, JsValue, GcRef)> {
     let saved_sp = rt.shadow.sp();
     let arr_val = rt.alloc_array(Vec::new());
     let arr_ref = arr_val.as_object_ref().unwrap();
@@ -3923,7 +4052,7 @@ fn root_array_snapshot(rt: &mut Runtime, val: JsValue) -> JsResult<(usize, GcRef
 }
 
 #[inline]
-fn push_array_elem(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) {
+pub(crate) fn push_array_elem(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) {
     if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
         elems.push(val);
     }
@@ -4326,7 +4455,7 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
     }
 }
 
-fn derived_ordinary_receiver(
+pub(crate) fn derived_ordinary_receiver(
     rt: &mut Runtime,
     this_arg: JsValue,
     target_proto: GcRef,

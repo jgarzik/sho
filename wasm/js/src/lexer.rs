@@ -7,6 +7,7 @@ pub enum TokenKind {
     Ident(String),
     Number(f64),
     Str(String),
+    RegExp(String, String),
     /// `` `...` `` with no `${...}` interpolation.
     TemplateNoSub(String),
     /// `` `...${ `` start of an interpolated template literal.
@@ -132,6 +133,20 @@ struct Lexer<'a> {
     /// Stack of open brace depths for active `${...}` template expressions.
     template_brace_stack: Vec<usize>,
     brace_depth: usize,
+    /// True when `/` at the current position begins a RegExp literal rather than division.
+    allow_regexp: bool,
+    /// True when the next statement-level `{` or `function`/`class` is in statement position.
+    at_stmt_start: bool,
+    /// True immediately after `.` or `?.` (so keywords are property identifiers).
+    prev_was_dot: bool,
+    /// True immediately after `if`, `while`, `for`, or `with` (non-member).
+    prev_is_stmt_paren_kw: bool,
+    /// Pending `(paren_depth, is_stmt_decl)` for a `function`/`class` awaiting its body `{`.
+    pending_fn_class_stmt_brace: Option<(usize, bool)>,
+    /// Per-open-`(` flag: true if `/` after the matching `)` starts a RegExp literal.
+    paren_stack: Vec<bool>,
+    /// Per-open-non-template-`{` flag: true if `/` after the matching `}` starts a RegExp literal.
+    brace_stack: Vec<bool>,
 }
 
 impl<'a> Lexer<'a> {
@@ -142,6 +157,13 @@ impl<'a> Lexer<'a> {
             pos: 0,
             template_brace_stack: Vec::new(),
             brace_depth: 0,
+            allow_regexp: true,
+            at_stmt_start: true,
+            prev_was_dot: false,
+            prev_is_stmt_paren_kw: false,
+            pending_fn_class_stmt_brace: None,
+            paren_stack: Vec::new(),
+            brace_stack: Vec::new(),
         }
     }
 
@@ -196,11 +218,22 @@ impl<'a> Lexer<'a> {
             let kind = match b {
                 b'\'' | b'"' => self.lex_string(b)?,
                 b'`' => self.lex_template_chunk(true)?,
+                b'/' if self.allow_regexp => self.lex_regexp()?,
                 b'0'..=b'9' => self.lex_number()?,
                 b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) => self.lex_number()?,
                 b'{' => {
                     self.pos += 1;
                     self.brace_depth += 1;
+                    let is_block = if let Some((p_depth, b_flag)) = self.pending_fn_class_stmt_brace
+                        && p_depth == self.paren_stack.len()
+                    {
+                        self.pending_fn_class_stmt_brace = None;
+                        b_flag
+                    } else {
+                        // `{` at statement start or immediately after `)` (method/block body) is a block.
+                        self.at_stmt_start || !self.allow_regexp
+                    };
+                    self.brace_stack.push(is_block);
                     TokenKind::LBrace
                 }
                 b'}' => {
@@ -214,13 +247,196 @@ impl<'a> Lexer<'a> {
                         TokenKind::RBrace
                     }
                 }
-                _ if is_ident_start_byte(b) || b >= 0x80 => self.lex_ident_or_keyword()?,
+                _ if is_ident_start_byte(b) || b == b'\\' || b >= 0x80 => {
+                    self.lex_ident_or_keyword()?
+                }
                 _ => self.lex_punct()?,
             };
+            self.update_regexp_context(&kind, newline_before);
             tokens.push(Token {
                 kind,
                 newline_before,
             });
+        }
+    }
+
+    fn lex_regexp(&mut self) -> Result<TokenKind, String> {
+        self.pos += 1; // opening '/'
+        let mut pattern = String::new();
+        let mut in_class = false;
+        let mut closed = false;
+        while let Some(ch) = self.bump_char() {
+            match ch {
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                    return Err("SyntaxError: unterminated regular expression literal".to_owned());
+                }
+                '\\' => {
+                    let Some(esc) = self.bump_char() else {
+                        return Err(
+                            "SyntaxError: unterminated regular expression literal".to_owned()
+                        );
+                    };
+                    if matches!(esc, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                        return Err(
+                            "SyntaxError: unterminated regular expression literal".to_owned()
+                        );
+                    }
+                    pattern.push('\\');
+                    pattern.push(esc);
+                }
+                '[' if !in_class => {
+                    in_class = true;
+                    pattern.push('[');
+                }
+                ']' if in_class => {
+                    in_class = false;
+                    pattern.push(']');
+                }
+                '/' if !in_class => {
+                    closed = true;
+                    break;
+                }
+                _ => pattern.push(ch),
+            }
+        }
+        if !closed {
+            return Err("SyntaxError: unterminated regular expression literal".to_owned());
+        }
+        let mut flags = String::new();
+        while let Some(ch) = self.peek_char() {
+            if ch == '\\' {
+                return Err(
+                    "SyntaxError: invalid Unicode escape in regular expression flags".to_owned(),
+                );
+            }
+            if is_ident_continue_char(ch) {
+                self.pos += ch.len_utf8();
+                flags.push(ch);
+            } else {
+                break;
+            }
+        }
+        Ok(TokenKind::RegExp(pattern, flags))
+    }
+
+    fn update_regexp_context(&mut self, kind: &TokenKind, newline_before: bool) {
+        let was_dot = self.prev_was_dot;
+        let was_stmt_paren_kw = self.prev_is_stmt_paren_kw;
+        let prev_allow = self.allow_regexp;
+        self.prev_was_dot = matches!(kind, TokenKind::Dot | TokenKind::QuestionDot);
+        self.prev_is_stmt_paren_kw = false;
+
+        if was_dot {
+            // Member property name (e.g., `obj.return / 2` or `obj.if / 2`): always ends expr.
+            self.allow_regexp = false;
+            self.at_stmt_start = false;
+            return;
+        }
+
+        match kind {
+            // Literals and primary values: followed by division.
+            TokenKind::Number(_)
+            | TokenKind::Str(_)
+            | TokenKind::RegExp(_, _)
+            | TokenKind::TemplateNoSub(_)
+            | TokenKind::TemplateTail(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Null
+            | TokenKind::This
+            | TokenKind::Super
+            | TokenKind::RBracket => {
+                self.allow_regexp = false;
+                self.at_stmt_start = false;
+            }
+            TokenKind::Ident(s) => {
+                if s == "with" {
+                    self.prev_is_stmt_paren_kw = true;
+                    self.allow_regexp = false;
+                    self.at_stmt_start = false;
+                } else if s == "yield" && prev_allow {
+                    // `yield /re/` in expression position expects an expression.
+                    self.allow_regexp = true;
+                    self.at_stmt_start = false;
+                } else {
+                    self.allow_regexp = false;
+                    self.at_stmt_start = false;
+                }
+            }
+            // Template interpolation opens an expression.
+            TokenKind::TemplateHead(_) | TokenKind::TemplateMiddle(_) => {
+                self.allow_regexp = true;
+                self.at_stmt_start = false;
+            }
+            // Statement-header keywords expecting `(...)` then a statement.
+            TokenKind::If | TokenKind::While | TokenKind::For => {
+                self.prev_is_stmt_paren_kw = true;
+                self.allow_regexp = false;
+                self.at_stmt_start = false;
+            }
+            // `switch`/`catch`: their `(...)` is followed by a statement block `{`.
+            TokenKind::Switch | TokenKind::Catch => {
+                self.prev_is_stmt_paren_kw = true;
+                self.allow_regexp = false;
+                self.at_stmt_start = false;
+            }
+            // `function` / `class`: declaration if at statement start, expression otherwise.
+            TokenKind::Function | TokenKind::Class => {
+                self.pending_fn_class_stmt_brace =
+                    Some((self.paren_stack.len(), self.at_stmt_start));
+                self.allow_regexp = false;
+                self.at_stmt_start = false;
+            }
+            TokenKind::LParen => {
+                self.paren_stack.push(was_stmt_paren_kw);
+                self.allow_regexp = true;
+                self.at_stmt_start = false;
+            }
+            TokenKind::RParen => {
+                let is_stmt_header = self.paren_stack.pop().unwrap_or(false);
+                self.allow_regexp = is_stmt_header;
+                self.at_stmt_start = is_stmt_header;
+            }
+            TokenKind::LBrace => {
+                let is_block = self.brace_stack.last().copied().unwrap_or(true);
+                self.allow_regexp = true;
+                self.at_stmt_start = is_block;
+            }
+            TokenKind::RBrace => {
+                let was_block = self.brace_stack.pop().unwrap_or(true);
+                self.allow_regexp = was_block;
+                self.at_stmt_start = was_block;
+            }
+            TokenKind::Semi => {
+                self.allow_regexp = true;
+                self.at_stmt_start = true;
+                self.pending_fn_class_stmt_brace = None;
+            }
+            TokenKind::Else | TokenKind::Do | TokenKind::Try | TokenKind::Finally => {
+                self.allow_regexp = true;
+                self.at_stmt_start = true;
+            }
+            TokenKind::Arrow => {
+                // Arrow body `{` is always a block (never an object literal expression).
+                self.allow_regexp = true;
+                self.at_stmt_start = true;
+            }
+            TokenKind::Colon => {
+                // After `:` in statement/switch context, `{` can be a block; in object literal it's an object.
+                let in_block = self.brace_stack.last().copied().unwrap_or(true);
+                self.allow_regexp = true;
+                self.at_stmt_start = in_block;
+            }
+            TokenKind::PlusPlus | TokenKind::MinusMinus => {
+                // Postfix `a++ / 2` ends an expression; prefix `++` expects an operand.
+                self.allow_regexp = prev_allow || newline_before;
+                self.at_stmt_start = false;
+            }
+            // All other operators, delimiters, and expression-taking keywords expect an expression.
+            _ => {
+                self.allow_regexp = true;
+                self.at_stmt_start = false;
+            }
         }
     }
 
@@ -520,24 +736,98 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Number(acc))
     }
 
+    fn lex_ident_escape(&mut self) -> Result<char, String> {
+        self.pos += 1; // consume '\'
+        if self.peek() != Some(b'u') {
+            return Err("SyntaxError: invalid Unicode escape sequence in identifier".to_owned());
+        }
+        self.pos += 1; // consume 'u'
+        let cp = if self.peek() == Some(b'{') {
+            self.pos += 1;
+            let mut val: u32 = 0;
+            let mut digits = 0usize;
+            while let Some(b) = self.peek() {
+                if b == b'}' {
+                    self.pos += 1;
+                    break;
+                }
+                let d = match b {
+                    b'0'..=b'9' => u32::from(b - b'0'),
+                    b'a'..=b'f' => u32::from(b - b'a' + 10),
+                    b'A'..=b'F' => u32::from(b - b'A' + 10),
+                    _ => return Err("SyntaxError: invalid hex digit in Unicode escape".to_owned()),
+                };
+                self.pos += 1;
+                digits += 1;
+                val = val
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(d))
+                    .ok_or_else(|| "SyntaxError: Unicode escape out of range".to_owned())?;
+                if val > 0x10_FFFF {
+                    return Err("SyntaxError: Unicode escape out of range".to_owned());
+                }
+            }
+            if digits == 0 {
+                return Err("SyntaxError: empty Unicode escape".to_owned());
+            }
+            val
+        } else {
+            let mut val: u32 = 0;
+            for _ in 0..4 {
+                let Some(b) = self.peek() else {
+                    return Err("SyntaxError: incomplete Unicode escape".to_owned());
+                };
+                let d = match b {
+                    b'0'..=b'9' => u32::from(b - b'0'),
+                    b'a'..=b'f' => u32::from(b - b'a' + 10),
+                    b'A'..=b'F' => u32::from(b - b'A' + 10),
+                    _ => return Err("SyntaxError: invalid hex digit in Unicode escape".to_owned()),
+                };
+                self.pos += 1;
+                val = (val << 4) | d;
+            }
+            val
+        };
+        char::from_u32(cp)
+            .ok_or_else(|| "SyntaxError: invalid Unicode code point in identifier".to_owned())
+    }
+
     fn lex_ident_or_keyword(&mut self) -> Result<TokenKind, String> {
-        let start = self.pos;
-        let Some(first) = self.peek_char() else {
-            return Err("SyntaxError: unexpected end of input".to_owned());
+        let mut word = String::new();
+        let mut has_escape = false;
+        let first = if self.peek() == Some(b'\\') {
+            has_escape = true;
+            self.lex_ident_escape()?
+        } else {
+            let Some(c) = self.peek_char() else {
+                return Err("SyntaxError: unexpected end of input".to_owned());
+            };
+            self.pos += c.len_utf8();
+            c
         };
         if !is_ident_start_char(first) {
             return Err(format!("SyntaxError: unexpected character `{first}`"));
         }
-        self.pos += first.len_utf8();
+        word.push(first);
         while let Some(ch) = self.peek_char() {
-            if is_ident_continue_char(ch) {
+            if ch == '\\' {
+                has_escape = true;
+                let esc = self.lex_ident_escape()?;
+                if !is_ident_continue_char(esc) {
+                    return Err(format!("SyntaxError: invalid identifier character `{esc}`"));
+                }
+                word.push(esc);
+            } else if is_ident_continue_char(ch) {
                 self.pos += ch.len_utf8();
+                word.push(ch);
             } else {
                 break;
             }
         }
-        let word = &self.src[start..self.pos];
-        let kind = match word {
+        if has_escape {
+            return Ok(TokenKind::Ident(word));
+        }
+        let kind = match word.as_str() {
             "var" => TokenKind::Var,
             "let" => TokenKind::Let,
             "const" => TokenKind::Const,
@@ -571,7 +861,7 @@ impl<'a> Lexer<'a> {
             "false" => TokenKind::False,
             "null" => TokenKind::Null,
             "debugger" => TokenKind::Debugger,
-            _ => TokenKind::Ident(word.to_owned()),
+            _ => TokenKind::Ident(word),
         };
         Ok(kind)
     }

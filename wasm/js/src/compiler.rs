@@ -623,7 +623,7 @@ fn collect_captures_in_expr(
     arrow_this: &mut bool,
 ) {
     match expr {
-        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) => {}
+        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) | Expr::RegExp { .. } => {}
         Expr::This => {
             if in_nested {
                 *arrow_this = true;
@@ -817,7 +817,12 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
 fn expr_references_ident(expr: &Expr, target: &str) -> bool {
     match expr {
         Expr::Ident(n) => n == target,
-        Expr::Null | Expr::Bool(_) | Expr::Number(_) | Expr::Str(_) | Expr::This => false,
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. }
+        | Expr::This => false,
         Expr::Function(_) => false,
         Expr::Arrow(f) => stmts_reference_ident(&f.body, target),
         Expr::Class(c) => c
@@ -4855,6 +4860,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Str(s) => {
                 self.emit_const_str(s, dst);
+                Ok(())
+            }
+            Expr::RegExp { pattern, flags } => {
+                let pat_idx = self.mc.intern_str_const(pattern);
+                let flags_idx = self.mc.intern_str_const(flags);
+                let f = self.mc.import_fn("js_rt_new_regexp", 5, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(pat_idx as i32);
+                self.body.i32_const(flags_idx as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
                 Ok(())
             }
             Expr::This => {

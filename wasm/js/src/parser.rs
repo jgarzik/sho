@@ -1459,6 +1459,11 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Str(s))
             }
+            TokenKind::RegExp(pattern, flags) => {
+                self.bump();
+                crate::regexp_bridge::validate(&pattern, &flags)?;
+                Ok(Expr::RegExp { pattern, flags })
+            }
             TokenKind::TemplateNoSub(s) => {
                 self.bump();
                 Ok(Expr::Str(s))

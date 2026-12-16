@@ -45,6 +45,43 @@ fn js_wasm_module() -> Arc<Module> {
     }))
 }
 
+fn regexp_wasm_module() -> Arc<Module> {
+    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(REGEXP_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/regexp");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("invoke cargo to build wasm/regexp component");
+        assert!(
+            output.status.success(),
+            "building wasm/regexp failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path =
+            root.join("wasm/regexp/target/wasm32-unknown-unknown/release/sho_regexp.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read compiled sho_regexp.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("decode, validate, and x64-JIT compile sho_regexp.wasm")
+    }))
+}
+
+fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {
+    DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module())
+}
+
 fn eval_js_scripts(
     kernel: &Kernel,
     scripts: &[&str],
@@ -61,7 +98,7 @@ fn eval_js_scripts(
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc");
+    let mut spec = js_domain_spec(compiled);
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
@@ -148,7 +185,7 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
     bad_caps.set_allow_code_load(true);
     let h_bad_in = bad_caps.insert(bad_in_rx).unwrap();
     let h_bad_out = bad_caps.insert(bad_out_tx).unwrap();
-    let mut bad_spec = DomainSpec::new(Arc::clone(&compiled), "eval_ipc");
+    let mut bad_spec = js_domain_spec(Arc::clone(&compiled));
     bad_spec.caps = bad_caps;
     bad_spec.args = vec![
         Val::I32(h_bad_in.raw() as i32),
@@ -168,7 +205,7 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
     ok_caps.set_allow_code_load(true);
     let h_ok_in = ok_caps.insert(ok_in_rx).unwrap();
     let h_ok_out = ok_caps.insert(ok_out_tx).unwrap();
-    let mut ok_spec = DomainSpec::new(compiled, "eval_ipc");
+    let mut ok_spec = js_domain_spec(compiled);
     ok_spec.caps = ok_caps;
     ok_spec.args = vec![
         Val::I32(h_ok_in.raw() as i32),
@@ -225,14 +262,14 @@ fn two_isolated_js_domains_communicate_over_kernel_capability_ipc() {
     let h_b_recv_a = caps_b.insert(a_to_b_rx).unwrap();
     let h_b_send_a = caps_b.insert(b_to_a_tx).unwrap();
 
-    let mut spec_a = DomainSpec::new(Arc::clone(&compiled), "eval_ipc");
+    let mut spec_a = js_domain_spec(Arc::clone(&compiled));
     spec_a.caps = caps_a;
     spec_a.args = vec![
         Val::I32(h_a_in.raw() as i32),
         Val::I32(h_a_out.raw() as i32),
     ];
 
-    let mut spec_b = DomainSpec::new(compiled, "eval_ipc");
+    let mut spec_b = js_domain_spec(compiled);
     spec_b.caps = caps_b;
     spec_b.args = vec![
         Val::I32(h_b_in.raw() as i32),
@@ -279,7 +316,7 @@ fn smp_parallel_js_domains_spawn_and_teardown_cleanly() {
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
 
-        let mut spec = DomainSpec::new(Arc::clone(&compiled), "eval_ipc");
+        let mut spec = js_domain_spec(Arc::clone(&compiled));
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         handles.push(kernel.spawn(spec).unwrap());
@@ -545,7 +582,7 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
         caps.set_allow_code_load(true);
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
-        let mut spec = DomainSpec::new(Arc::clone(&compiled), "eval_ipc");
+        let mut spec = js_domain_spec(Arc::clone(&compiled));
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         let handle = kernel.spawn(spec).unwrap();
@@ -613,7 +650,7 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
         let h_in = caps.insert(in_rx).unwrap();
         let h_out = caps.insert(out_tx).unwrap();
 
-        let mut spec = DomainSpec::new(Arc::clone(&compiled), "eval_ipc");
+        let mut spec = js_domain_spec(Arc::clone(&compiled));
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         let handle = kernel.spawn(spec).unwrap();
