@@ -1071,3 +1071,186 @@ fn es_promises_microtask_ordering_thenables_and_combinators() {
         r#"[["sync1","sync2","m1","m2","m3"],10,"exec-boom",true,true,42,"getter-boom",["f1","f2"],"ok","nope",true,[],[1,2,3],"all-fail",true,"fast","[object Promise]",true]"#
     );
 }
+
+#[test]
+fn es_review_regressions_generator_cfg_gc_promise_and_parser() {
+    let replies = eval_batch(&[
+        r#"
+        // 1. Logical assignment &&= ||= ??= with `yield` on RHS inside a generator
+        function* logicAssignGen() {
+            let a = 1, b = 0, c = null;
+            a &&= yield "a";
+            b ||= yield "b";
+            c ??= yield "c";
+            return [a, b, c];
+        }
+        const gla = logicAssignGen();
+        const laSteps = [gla.next().value, gla.next(10).value, gla.next(20).value, gla.next(30).value];
+
+        // 2. Optional chaining calls (`obj?.m()`, `fn?.()`) with `yield` inside a generator
+        function* optCallGen(obj, fn) {
+            const r1 = obj?.add(yield "x");
+            const r2 = null?.add(yield "never");
+            const r3 = fn?.(yield "y");
+            const r4 = undefined?.(yield "never2");
+            return [r1, r2, r3, r4];
+        }
+        const goc = optCallGen({ base: 5, add(v) { return this.base + v; } }, v => v * 2);
+        const ocSteps = [goc.next().value, goc.next(7).value, goc.next(9).value];
+
+        // 3. `super.method()` inside a generator method receives instance `this`, not the Generator
+        class BaseThis {
+            id() { return this.name; }
+        }
+        class SubThis extends BaseThis {
+            constructor(name) { super(); this.name = name; }
+            *gen() { yield super.id(); }
+        }
+        const superThisVal = new SubThis("ok-this").gen().next().value;
+
+        // 4. `for (let ...)` inside a generator clones env per iteration across `yield`
+        function* forLetClosures() {
+            const fns = [];
+            for (let i = 0; i < 3; i++) {
+                yield i;
+                fns.push(() => i);
+            }
+            return fns.map(f => f());
+        }
+        const gfl = forLetClosures();
+        gfl.next(); gfl.next(); gfl.next();
+        const forLetRes = gfl.next().value;
+
+        // 5. `switch` containing block-scoped `function` declaration inside a generator
+        function* genSwitchFn(k) {
+            switch (k) {
+                case 1:
+                    function helper() { return 42; }
+                    yield helper();
+                    break;
+            }
+        }
+        const switchFnVal = genSwitchFn(1).next().value;
+
+        // 6. Bare `yield` inside template literal interpolation
+        function* tmplYield() { return `v=${yield}!`; }
+        const gty = tmplYield();
+        const tmplRes = [gty.next().value, gty.next("hi").value];
+
+        // 7. `yield*` reads `.next` once and forwards unfinished IteratorResult verbatim
+        let nextGetterCount = 0;
+        let valueGetterCount = 0;
+        let stepNum = 0;
+        const rawRes0 = {
+            done: false,
+            get value() { valueGetterCount++; return 111; }
+        };
+        const customIter = {
+            [Symbol.iterator]() { return this; },
+            get next() {
+                nextGetterCount++;
+                return () => {
+                    stepNum++;
+                    if (stepNum === 1) return rawRes0;
+                    return { done: true, value: "final" };
+                };
+            }
+        };
+        function* delRaw() { return yield* customIter; }
+        const gdr = delRaw();
+        const dr0 = gdr.next();
+        const dr1 = gdr.next();
+        const yieldStarRawOk = (dr0 === rawRes0) && nextGetterCount === 1 && valueGetterCount === 0 && dr1.done && dr1.value === "final";
+
+        // 8. `Promise.call(Object.create(Promise.prototype), fn)` throws TypeError,
+        //    while `class Sub extends Promise` succeeds via `super(...)`.
+        let fakePromiseThrew = false;
+        try {
+            Promise.call(Object.create(Promise.prototype), () => {});
+        } catch (e) {
+            fakePromiseThrew = e instanceof TypeError;
+        }
+        class SubPromise extends Promise {}
+        let subVal = null;
+        new SubPromise(res => res(77)).then(v => { subVal = v; });
+
+        // 9. `Object.create(proto, props)` honors enumerable Symbol descriptors
+        const symKey = Symbol("k");
+        const symDescObj = Object.create(null, {
+            [symKey]: { value: 99, enumerable: true }
+        });
+        const symCreateOk = symDescObj[symKey] === 99;
+
+        // 10. `Array.from` reads `Symbol.iterator` only once
+        let iterReads = 0;
+        const onceIter = {
+            get [Symbol.iterator]() {
+                iterReads++;
+                return function*() { yield 1; yield 2; };
+            }
+        };
+        const fromOnce = Array.from(onceIter);
+        const arrayFromOnceOk = iterReads === 1 && fromOnce.length === 2 && fromOnce[1] === 2;
+
+        // 11. `call_depth` does not leak across 150 throwing calls inside Promise.all / custom resolve
+        let depthErrCount = 0;
+        const throwingP = function(exec) {
+            exec(() => { throw new Error("res-err"); }, () => {});
+        };
+        throwingP.resolve = v => Promise.resolve(v);
+        for (let i = 0; i < 150; i++) {
+            try { Promise.all.call(throwingP, []); } catch (e) { depthErrCount++; }
+        }
+        const callDepthHealthy = depthErrCount === 150 && (function id(x) { return x; })(123) === 123;
+
+        // 12. `JSON.parse` malformed \uXXXX before multi-byte UTF-8 throws SyntaxError cleanly
+        let jsonBadHexErr = false;
+        try { JSON.parse('"\\uaaa😀"'); } catch (e) { jsonBadHexErr = e instanceof SyntaxError; }
+
+        // 13. Sloppy single-statement `function*` is a SyntaxError
+        let singleStmtGenErr = false;
+        try { eval("if (true) function* g() {}"); } catch (e) { singleStmtGenErr = e instanceof SyntaxError; }
+
+        // 14. GC rooting stress inside `Promise.all` and `Promise.prototype.finally`
+        let gcAllSum = 0;
+        let gcFinOk = false;
+        const gcItems = [];
+        for (let i = 0; i < 40; i++) {
+            gcItems.push(Promise.resolve({ v: i, pad: "x".repeat(64) }));
+        }
+        Promise.all(gcItems).then(arr => {
+            for (const o of arr) gcAllSum += o.v;
+        }).finally(() => {
+            const junk = [];
+            for (let i = 0; i < 60; i++) junk.push({ n: i, s: "y".repeat(64) });
+            return Promise.resolve(junk.length);
+        }).then(() => { gcFinOk = true; });
+
+        globalThis.checkRegressions = () => JSON.stringify([
+            laSteps,
+            ocSteps,
+            superThisVal,
+            forLetRes,
+            switchFnVal,
+            tmplRes,
+            yieldStarRawOk,
+            fakePromiseThrew,
+            subVal,
+            symCreateOk,
+            arrayFromOnceOk,
+            callDepthHealthy,
+            jsonBadHexErr,
+            singleStmtGenErr,
+            gcAllSum,
+            gcFinOk
+        ]);
+        "queued"
+        "#,
+        "checkRegressions()",
+    ]);
+    assert_eq!(replies[0], "queued");
+    assert_eq!(
+        replies[1],
+        r#"[["a","b","c",[10,20,30]],["x","y",[12,null,18,null]],"ok-this",[0,1,2],42,[null,"v=hi!"],true,true,77,true,true,true,true,true,780,true]"#
+    );
+}

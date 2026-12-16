@@ -3586,7 +3586,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let cond = self.alloc_slot();
                 self.compile_expr(test, cond)?;
                 let then_bb = self.new_gen_block();
-                let else_bb = self.new_gen_block();
+                let else_bb = alt.as_ref().map(|_| self.new_gen_block());
                 let join_bb = self.new_gen_block();
 
                 self.emit_to_bool_i32(cond);
@@ -3594,7 +3594,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.wasm_depth += 1;
                 self.emit_gen_goto(then_bb);
                 self.body.else_op();
-                self.emit_gen_goto(if alt.is_some() { else_bb } else { join_bb });
+                self.emit_gen_goto(else_bb.unwrap_or(join_bb));
                 self.body.end();
                 self.wasm_depth -= 1;
 
@@ -3602,8 +3602,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.compile_stmt(cons)?;
                 self.emit_gen_goto(join_bb);
 
-                if let Some(alt_stmt) = alt {
-                    self.switch_gen_block(else_bb);
+                if let (Some(alt_stmt), Some(ebb)) = (alt, else_bb) {
+                    self.switch_gen_block(ebb);
                     self.compile_stmt(alt_stmt)?;
                     self.emit_gen_goto(join_bb);
                 }
@@ -3789,6 +3789,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let break_id = self.fresh_jump_id();
         let continue_id = self.fresh_jump_id();
 
+        let mut env_root_for_clone = None;
         let has_lex_init = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
         if let Some(ForInit::Var(kind @ (VarKind::Let | VarKind::Const), decls)) = init {
             let mut names = Vec::new();
@@ -3801,7 +3802,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     env_vars.push((n.clone(), *kind == VarKind::Const));
                 }
             }
-            self.push_scope(env_vars);
+            if let Some((_, root_slot)) = self.push_scope(env_vars) {
+                env_root_for_clone = Some(root_slot);
+            }
             for n in names {
                 if !self.scopes.last().unwrap().vars.contains_key(&n) {
                     let slot = self.alloc_slot();
@@ -3826,6 +3829,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         let saved_env_slot = self.alloc_slot();
         self.emit_gen_save_env(saved_env_slot);
+        let iter_env_slot = self.alloc_slot();
 
         let cond_bb = self.new_gen_block();
         let body_bb = self.new_gen_block();
@@ -3835,6 +3839,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(cond_bb);
 
         self.switch_gen_block(cond_bb);
+        self.emit_gen_save_env(iter_env_slot);
         if let Some(t) = test {
             let cond = self.alloc_slot();
             self.compile_expr(t, cond)?;
@@ -3863,7 +3868,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(cont_bb);
 
         self.switch_gen_block(cont_bb);
-        self.emit_gen_restore_env(saved_env_slot);
+        self.emit_gen_restore_env(iter_env_slot);
+        // Per-iteration env clone BEFORE update so closures captured during this
+        // iteration keep this iteration's binding values (ES6 14.7.4.3).
+        if let Some(root_slot) = env_root_for_clone {
+            let f_clone = self.mc.import_fn("js_rt_env_clone", 3, true);
+            self.body.local_get(P_RT);
+            self.body.local_get(self.l_cur_env);
+            self.emit_abs_slot(root_slot);
+            self.body.call(f_clone);
+            self.body.local_set(self.l_cur_env);
+        }
         if let Some(u) = update {
             let tmp = self.alloc_slot();
             self.compile_expr(u, tmp)?;
@@ -4168,38 +4183,60 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let disc_slot = self.alloc_slot();
         self.compile_expr(disc, disc_slot)?;
 
+        let mut all_case_stmts: Vec<&Stmt> = Vec::new();
         let mut lex_decls = Vec::new();
         for c in cases {
+            for s in &c.body {
+                all_case_stmts.push(s);
+            }
             lex_decls.extend(collect_block_lex_names(&c.body));
         }
-        let mut env_vars: Vec<(String, bool)> = Vec::new();
-        for (n, is_const, is_fn) in &lex_decls {
-            if !*is_fn && self.captured_names.contains(n) {
-                env_vars.push((n.clone(), *is_const));
-            }
-        }
-        self.push_scope(env_vars);
         let mut lex_seen = HashSet::new();
-        for (n, is_const, is_fn) in &lex_decls {
-            if *is_fn {
-                continue;
-            }
+        let mut env_vars: Vec<(String, bool)> = Vec::new();
+        for (n, is_const, _) in &lex_decls {
             if !lex_seen.insert(n.clone()) {
                 return Err(format!(
                     "SyntaxError: Identifier '{n}' has already been declared"
                 ));
             }
+            if self.captured_names.contains(n) {
+                env_vars.push((n.clone(), *is_const));
+            }
+        }
+        self.push_scope(env_vars);
+        for (n, is_const, is_fn) in &lex_decls {
             if !self.scopes.last().unwrap().vars.contains_key(n) {
                 let slot = self.alloc_slot();
-                self.emit_store_empty(slot);
+                if *is_fn {
+                    self.emit_store_undefined(slot);
+                } else {
+                    self.emit_store_empty(slot);
+                }
                 self.declare_in_current_scope(
                     n.clone(),
                     VarStorage::Local {
                         slot,
                         is_const: *is_const,
-                        tdz: true,
+                        tdz: !*is_fn,
                     },
                 );
+            }
+        }
+        for s in all_case_stmts {
+            if let Stmt::FuncDecl(f) = s
+                && let Some(name) = &f.name
+            {
+                let env_snap = self.all_envs_snapshot();
+                let child_idx = self.mc.compile_nested_function(f, &env_snap, true, false)?;
+                let tmp = self.alloc_slot();
+                let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(child_idx as i32);
+                self.body.local_get(self.l_cur_env);
+                self.emit_abs_slot(tmp);
+                self.body.call(f_mk);
+                self.emit_var_init(name, tmp)?;
             }
         }
 
@@ -4212,15 +4249,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Evaluate case tests sequentially in source order, jumping to matching case body.
         let test_slot = self.alloc_slot();
-        let f_eq = self.mc.import_fn("js_rt_strict_eq", 3, true);
+        let cmp_slot = self.alloc_slot();
         for (i, c) in cases.iter().enumerate() {
             if let Some(t) = &c.test {
                 self.compile_expr(t, test_slot)?;
                 let next_test_bb = self.new_gen_block();
-                self.body.local_get(P_RT);
-                self.emit_abs_slot(disc_slot);
-                self.emit_abs_slot(test_slot);
-                self.body.call(f_eq);
+                self.emit_binop(BinOp::StrictEq, disc_slot, test_slot, cmp_slot)?;
+                self.emit_to_bool_i32(cmp_slot);
                 self.body.if_void();
                 self.wasm_depth += 1;
                 self.emit_gen_goto(case_bbs[i]);
@@ -4271,15 +4306,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let saved_env_slot = self.alloc_slot();
         self.emit_gen_save_env(saved_env_slot);
 
-        let catch_bb = self.new_gen_block();
+        let catch_bb = catch.map(|_| self.new_gen_block());
         let finally_bb = self.new_gen_block();
         let after_bb = self.new_gen_block();
 
-        let try_unwind = if catch.is_some() {
-            catch_bb
-        } else {
-            finally_bb
-        };
+        let try_unwind = catch_bb.unwrap_or(finally_bb);
 
         // 1. Try body
         self.gen_targets.push(GenCtrlTarget::Unwind {
@@ -4290,8 +4321,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(try_unwind);
 
         // 2. Catch block
-        if let Some((pat, cbody)) = catch {
-            self.switch_gen_block(catch_bb);
+        if let (Some((pat, cbody)), Some(cbb)) = (catch, catch_bb) {
+            self.switch_gen_block(cbb);
             self.emit_gen_restore_env(saved_env_slot);
 
             let catch_run_bb = self.new_gen_block();
@@ -5260,9 +5291,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     MemberProp::Computed(e) => self.compile_expr(e, key_slot)?,
                 }
                 let f = self.mc.import_fn("js_rt_get_super_prop", 5, true);
+                let arrow_this_slot = if self.is_arrow && self.resolve_var("$this").is_some() {
+                    let s = self.alloc_slot();
+                    self.emit_var_get("$this", s)?;
+                    Some(s)
+                } else {
+                    None
+                };
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(sup_slot);
-                if self.is_generator {
+                if let Some(s) = arrow_this_slot {
+                    self.emit_abs_slot(s);
+                } else if self.is_generator {
                     self.emit_abs_slot(self.gen_this_slot);
                 } else {
                     self.body.local_get(P_THIS);
@@ -6040,44 +6080,75 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         F: FnMut(&mut Self, u32) -> Result<(), String>,
     {
         match op {
-            AssignOp::And => {
+            AssignOp::And | AssignOp::Or | AssignOp::Nullish => {
                 self.emit_copy_rel_to_rel(cur_slot, dst);
-                self.emit_to_bool_i32(dst);
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.compile_expr(right, dst)?;
-                store(self, dst)?;
-                self.body.end();
-                self.wasm_depth -= 1;
-            }
-            AssignOp::Or => {
-                self.emit_copy_rel_to_rel(cur_slot, dst);
-                self.emit_to_bool_i32(dst);
-                self.body.i32_eqz();
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.compile_expr(right, dst)?;
-                store(self, dst)?;
-                self.body.end();
-                self.wasm_depth -= 1;
-            }
-            AssignOp::Nullish => {
-                self.emit_copy_rel_to_rel(cur_slot, dst);
-                self.body.local_get(self.l_faddr);
-                self.body.i32_load(2, dst * 16);
-                self.body.local_tee(self.l_tmp_i32_a);
-                self.body.i32_const(TAG_UNDEFINED as i32);
-                self.body.i32_eq();
-                self.body.local_get(self.l_tmp_i32_a);
-                self.body.i32_const(TAG_NULL as i32);
-                self.body.i32_eq();
-                self.body.i32_or();
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.compile_expr(right, dst)?;
-                store(self, dst)?;
-                self.body.end();
-                self.wasm_depth -= 1;
+                if self.is_generator {
+                    let rhs_bb = self.new_gen_block();
+                    let join_bb = self.new_gen_block();
+                    match op {
+                        AssignOp::And => {
+                            self.emit_to_bool_i32(dst);
+                        }
+                        AssignOp::Or => {
+                            self.emit_to_bool_i32(dst);
+                            self.body.i32_eqz();
+                        }
+                        AssignOp::Nullish => {
+                            self.body.local_get(self.l_faddr);
+                            self.body.i32_load(2, dst * 16);
+                            self.body.local_tee(self.l_tmp_i32_a);
+                            self.body.i32_const(TAG_UNDEFINED as i32);
+                            self.body.i32_eq();
+                            self.body.local_get(self.l_tmp_i32_a);
+                            self.body.i32_const(TAG_NULL as i32);
+                            self.body.i32_eq();
+                            self.body.i32_or();
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.emit_gen_goto(rhs_bb);
+                    self.body.else_op();
+                    self.emit_gen_goto(join_bb);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+
+                    self.switch_gen_block(rhs_bb);
+                    self.compile_expr(right, dst)?;
+                    store(self, dst)?;
+                    self.emit_gen_goto(join_bb);
+
+                    self.switch_gen_block(join_bb);
+                } else {
+                    match op {
+                        AssignOp::And => {
+                            self.emit_to_bool_i32(dst);
+                        }
+                        AssignOp::Or => {
+                            self.emit_to_bool_i32(dst);
+                            self.body.i32_eqz();
+                        }
+                        AssignOp::Nullish => {
+                            self.body.local_get(self.l_faddr);
+                            self.body.i32_load(2, dst * 16);
+                            self.body.local_tee(self.l_tmp_i32_a);
+                            self.body.i32_const(TAG_UNDEFINED as i32);
+                            self.body.i32_eq();
+                            self.body.local_get(self.l_tmp_i32_a);
+                            self.body.i32_const(TAG_NULL as i32);
+                            self.body.i32_eq();
+                            self.body.i32_or();
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.compile_expr(right, dst)?;
+                    store(self, dst)?;
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                }
             }
             other => {
                 let bin = match other {
@@ -6163,6 +6234,41 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } => {
                 self.compile_expr(obj, this_slot)?;
                 if *mem_opt {
+                    if self.is_generator {
+                        let non_null_bb = self.new_gen_block();
+                        let join_bb = self.new_gen_block();
+                        self.body.local_get(self.l_faddr);
+                        self.body.i32_load(2, this_slot * 16);
+                        self.body.local_tee(self.l_tmp_i32_a);
+                        self.body.i32_const(TAG_UNDEFINED as i32);
+                        self.body.i32_eq();
+                        self.body.local_get(self.l_tmp_i32_a);
+                        self.body.i32_const(TAG_NULL as i32);
+                        self.body.i32_eq();
+                        self.body.i32_or();
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.emit_store_undefined(dst);
+                        self.emit_gen_goto(join_bb);
+                        self.body.else_op();
+                        self.emit_gen_goto(non_null_bb);
+                        self.body.end();
+                        self.wasm_depth -= 1;
+
+                        self.switch_gen_block(non_null_bb);
+                        self.emit_member_get(this_slot, prop, callee_slot)?;
+                        self.emit_invoke_maybe_optional(
+                            callee_slot,
+                            this_slot,
+                            args,
+                            optional,
+                            dst,
+                        )?;
+                        self.emit_gen_goto(join_bb);
+
+                        self.switch_gen_block(join_bb);
+                        return Ok(());
+                    }
                     self.body.local_get(self.l_faddr);
                     self.body.i32_load(2, this_slot * 16);
                     self.body.local_tee(self.l_tmp_i32_a);
@@ -6185,7 +6291,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_member_get(this_slot, prop, callee_slot)?;
             }
             Expr::SuperMember(prop) => {
-                self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                if self.is_arrow && self.resolve_var("$this").is_some() {
+                    self.emit_var_get("$this", this_slot)?;
+                } else if self.is_generator {
+                    self.emit_copy_rel_to_rel(self.gen_this_slot, this_slot);
+                } else {
+                    self.emit_copy_abs_param_to_rel(P_THIS, this_slot);
+                }
                 self.compile_expr(&Expr::SuperMember(prop.clone()), callee_slot)?;
             }
             other => {
@@ -6206,6 +6318,34 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         dst: u32,
     ) -> Result<(), String> {
         if optional {
+            if self.is_generator {
+                let call_bb = self.new_gen_block();
+                let join_bb = self.new_gen_block();
+                self.body.local_get(self.l_faddr);
+                self.body.i32_load(2, callee_slot * 16);
+                self.body.local_tee(self.l_tmp_i32_a);
+                self.body.i32_const(TAG_UNDEFINED as i32);
+                self.body.i32_eq();
+                self.body.local_get(self.l_tmp_i32_a);
+                self.body.i32_const(TAG_NULL as i32);
+                self.body.i32_eq();
+                self.body.i32_or();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.emit_store_undefined(dst);
+                self.emit_gen_goto(join_bb);
+                self.body.else_op();
+                self.emit_gen_goto(call_bb);
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                self.switch_gen_block(call_bb);
+                self.emit_invoke_with_args(callee_slot, this_slot, args, dst, InvokeKind::Call)?;
+                self.emit_gen_goto(join_bb);
+
+                self.switch_gen_block(join_bb);
+                return Ok(());
+            }
             self.body.local_get(self.l_faddr);
             self.body.i32_load(2, callee_slot * 16);
             self.body.local_tee(self.l_tmp_i32_a);

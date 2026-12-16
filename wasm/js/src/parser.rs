@@ -159,9 +159,9 @@ impl Parser {
                         .to_owned(),
                 );
             }
-            TokenKind::Function if self.strict => {
+            TokenKind::Function if self.strict || matches!(self.peek_kind(1), TokenKind::Star) => {
                 return Err(
-                    "SyntaxError: function declaration cannot appear in strict single-statement context"
+                    "SyntaxError: function or generator declaration cannot appear in a single-statement context"
                         .to_owned(),
                 );
             }
@@ -755,11 +755,7 @@ impl Parser {
         } else {
             None
         };
-        let saved_gen = self.in_generator;
-        self.in_generator = false;
-        let param_res = self.parse_param_list();
-        self.in_generator = saved_gen;
-        let (params, rest) = param_res?;
+        let (params, rest) = self.parse_param_list()?;
         let (body, is_strict) = self.parse_func_body(self.strict, is_generator)?;
         Ok(FuncNode {
             name,
@@ -774,21 +770,27 @@ impl Parser {
     }
 
     fn parse_param_list(&mut self) -> Result<ParamList, String> {
-        self.expect(&TokenKind::LParen)?;
-        let mut params = Vec::new();
-        let mut rest = None;
-        while !matches!(self.cur_kind(), TokenKind::RParen | TokenKind::Eof) {
-            if self.eat(&TokenKind::DotDotDot) {
-                rest = Some(Box::new(self.parse_pattern()?));
-                break;
+        let saved_gen = self.in_generator;
+        self.in_generator = false;
+        let res = (|| {
+            self.expect(&TokenKind::LParen)?;
+            let mut params = Vec::new();
+            let mut rest = None;
+            while !matches!(self.cur_kind(), TokenKind::RParen | TokenKind::Eof) {
+                if self.eat(&TokenKind::DotDotDot) {
+                    rest = Some(Box::new(self.parse_pattern()?));
+                    break;
+                }
+                params.push(self.parse_pattern_with_default()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-            params.push(self.parse_pattern_with_default()?);
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::RParen)?;
-        Ok((params, rest))
+            self.expect(&TokenKind::RParen)?;
+            Ok((params, rest))
+        })();
+        self.in_generator = saved_gen;
+        res
     }
 
     fn parse_func_body(
@@ -999,6 +1001,8 @@ impl Parser {
                         | TokenKind::RBracket
                         | TokenKind::Comma
                         | TokenKind::Colon
+                        | TokenKind::TemplateMiddle(_)
+                        | TokenKind::TemplateTail(_)
                         | TokenKind::Eof
                 )
             {

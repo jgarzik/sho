@@ -184,7 +184,7 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
 ];
 
 /// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 3_580;
+const MIN_PASS_FLOOR: usize = 3_600;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
@@ -352,7 +352,7 @@ fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
     if body.contains("with (") || body.contains("with(") {
         return Some("with-stmt");
     }
-    if body.contains("async ") {
+    if body.contains("async function") || body.contains("async (") {
         return Some("async");
     }
     if body.contains("RegExp") {
@@ -401,10 +401,15 @@ fn run_single_test(
              function $DONE(err) {\n\
                if (__sho_done_called) { __sho_done_err = '$DONE called multiple times'; return; }\n\
                __sho_done_called = true;\n\
-               if (err) {\n\
-                 __sho_done_err = (err && typeof err === 'object' && 'message' in err)\n\
-                   ? ((err.name || 'Error') + ': ' + err.message)\n\
-                   : String(err);\n\
+                if (err) {\n\
+                 __sho_done_err = 'async error';\n\
+                 try {\n\
+                   __sho_done_err = (err && typeof err === 'object' && 'message' in err)\n\
+                     ? ((err.name || 'Error') + ': ' + err.message)\n\
+                     : String(err);\n\
+                 } catch (_) {\n\
+                   __sho_done_err = 'unprintable error';\n\
+                 }\n\
                }\n\
              }\n",
         );
