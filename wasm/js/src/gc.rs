@@ -345,6 +345,7 @@ pub enum NativeFn {
     StringProtoCharAt,
     StringProtoCharCodeAt,
     StringProtoCodePointAt,
+    StringProtoConcat,
     StringProtoSlice,
     StringProtoSubstring,
     StringProtoIndexOf,
@@ -1084,6 +1085,7 @@ pub struct JsObject {
     pub proto: Option<GcRef>,
     pub slots: Vec<JsValue>,
     pub extensible: bool,
+    pub frozen_elements: bool,
     pub kind: ObjectKind,
 }
 
@@ -1094,6 +1096,7 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            frozen_elements: false,
             kind: ObjectKind::Ordinary,
         }
     }
@@ -1104,6 +1107,7 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            frozen_elements: false,
             kind: ObjectKind::Array(elems),
         }
     }
@@ -1114,6 +1118,7 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            frozen_elements: false,
             kind: ObjectKind::Function(func),
         }
     }
@@ -1263,12 +1268,17 @@ impl ShadowStack {
     }
 }
 
+/// Byte-allocation trigger threshold for GC so large string/buffer loops reclaim
+/// dead allocations promptly even when object count stays low.
+const GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
+
 /// Arena-based tracing mark-sweep garbage collector.
 pub struct Heap {
     slots: Vec<Option<HeapSlot>>,
     free: Vec<u32>,
     live_count: usize,
     gc_threshold: usize,
+    bytes_since_gc: usize,
     pub collections: u64,
     pub total_allocated: u64,
 }
@@ -1286,6 +1296,7 @@ impl Heap {
             free: Vec::new(),
             live_count: 0,
             gc_threshold: INITIAL_GC_THRESHOLD,
+            bytes_since_gc: 0,
             collections: 0,
             total_allocated: 0,
         }
@@ -1298,10 +1309,28 @@ impl Heap {
 
     #[inline]
     pub fn should_collect(&self) -> bool {
-        self.live_count >= self.gc_threshold
+        self.live_count >= self.gc_threshold || self.bytes_since_gc >= GC_BYTES_THRESHOLD
     }
 
     pub fn alloc(&mut self, obj: HeapObj) -> GcRef {
+        match &obj {
+            HeapObj::String(s) => {
+                let bytes = s
+                    .utf16_len()
+                    .saturating_mul(if s.is_ascii() { 1 } else { 2 });
+                self.bytes_since_gc = self.bytes_since_gc.saturating_add(bytes);
+            }
+            HeapObj::Object(o) => match &o.kind {
+                ObjectKind::Array(elems) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(elems.len() * 8);
+                }
+                ObjectKind::ArrayBuffer(ab) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(ab.data.len());
+                }
+                _ => {}
+            },
+            _ => {}
+        }
         self.live_count += 1;
         self.total_allocated += 1;
         let entry = HeapSlot { marked: false, obj };
@@ -1900,6 +1929,7 @@ impl Heap {
             }
         }
         self.collections += 1;
+        self.bytes_since_gc = 0;
         self.gc_threshold = (self.live_count.saturating_mul(2)).max(INITIAL_GC_THRESHOLD);
         freed
     }

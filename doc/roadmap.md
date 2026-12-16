@@ -6,24 +6,21 @@ lives in [DESIGN.md](../DESIGN.md).
 
 ## 1. Production JavaScript engine and ECMAScript compliance
 
-Expand the sandboxed compiled JS-to-WASM engine (`wasm/js`) toward full
-[ECMAScript](https://tc39.es/ecma262/) conformance while keeping all JS
-machinery in WASM userspace and the trusted kernel language-agnostic:
+Core ES6–ES2024 language features, built-ins, `wasm/unicode`, timers, ES
+modules, `ShadowRealm`, and the `WebAssembly` JS API are shipped and gated on
+15,033 hash-locked upstream `tc39/test262` tests (`11,465` passing, 62
+zero-failure gated directories). Remaining optional work in this area:
 
-- **Remaining language and built-ins.** `Proxy`/`Reflect`, `BigInt`, `Date`,
-  typed arrays / `ArrayBuffer`, `WeakMap`/`WeakSet`, UTF-16 string storage,
-  tagged template literals, `new.target`, direct-eval lexical scoping, and
-  Unicode `wasm/unicode` support (enabling `RegExp` `\p{}` property escapes
-  and the `v` flag).
+- **Remaining modern proposals and built-ins.** Class public/private fields
+  and static blocks, `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/
+  `Atomics`, `Intl`, and `Temporal`.
 - **Compiler and runtime optimizations.** Monomorphic inline caches for
   property/method lookups, lazy compilation for inner functions, fast
   direct-call specialization, and escape/unboxed numeric register promotion
   in hot loops.
-- **Broader Test262 compliance.** Expand curated hash-locked `tc39/test262`
-  subsets in `tests/test262/` as features land and drive zero-failure gates
-  across statements, built-ins, and strict-mode semantics.
-- **Host hooks and event loop.** Realms, ES module loading, `OP_TIMEOUT`
-  timers via `sho.ring_enter`, and the `WebAssembly` JS API.
+- **Broader Test262 compliance.** Continue driving remaining failures across
+  curated `tests/test262/` directories to zero-failure gates as remaining
+  proposals land.
 
 ## 2. Complete WebAssembly Core 3.0 execution
 

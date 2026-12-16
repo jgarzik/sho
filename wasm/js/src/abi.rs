@@ -293,12 +293,16 @@ pub extern "C" fn js_rt_get_template_obj(rt_ptr: u32, script_id: u32, site_idx: 
         let raw_arr = rt.alloc_array(raw_elems);
         let raw_ref = raw_arr.as_object_ref().unwrap();
         let _ = rt.shadow.push(raw_arr);
-        rt.heap.get_object_mut(raw_ref).extensible = false;
+        let raw_obj = rt.heap.get_object_mut(raw_ref);
+        raw_obj.extensible = false;
+        raw_obj.frozen_elements = true;
         let cooked_arr = rt.alloc_array(cooked_elems);
         let cooked_ref = cooked_arr.as_object_ref().unwrap();
         let sym_raw = rt.interner.intern("raw");
         rt.define_own_data_property(cooked_ref, sym_raw, raw_arr, PropertyAttrs::CONST_HIDDEN);
-        rt.heap.get_object_mut(cooked_ref).extensible = false;
+        let cooked_obj = rt.heap.get_object_mut(cooked_ref);
+        cooked_obj.extensible = false;
+        cooked_obj.frozen_elements = true;
         rt.shadow.pop_to(saved);
         if let Some(script) = rt.scripts[script_id as usize].as_mut() {
             script.template_sites[site_idx as usize].2 = Some(cooked_ref);
@@ -867,6 +871,7 @@ pub extern "C" fn js_rt_new_object_shape(
             proto: Some(rt.intrinsics.object_proto),
             slots,
             extensible: true,
+            frozen_elements: false,
             kind: ObjectKind::Ordinary,
         });
         rt.shadow.set(dst as usize, JsValue::from_object(r));

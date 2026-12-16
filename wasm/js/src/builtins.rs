@@ -316,6 +316,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("charAt", NativeFn::StringProtoCharAt, 1),
         ("charCodeAt", NativeFn::StringProtoCharCodeAt, 1),
         ("codePointAt", NativeFn::StringProtoCodePointAt, 1),
+        ("concat", NativeFn::StringProtoConcat, 1),
         ("slice", NativeFn::StringProtoSlice, 2),
         ("substring", NativeFn::StringProtoSubstring, 2),
         ("indexOf", NativeFn::StringProtoIndexOf, 1),
@@ -1593,6 +1594,7 @@ pub fn call_native(
                 let obj = rt.heap.get_object_mut(obj_ref);
                 obj.shape = cur_shape;
                 obj.extensible = false;
+                obj.frozen_elements = true;
             }
             Ok(v)
         }
@@ -1627,6 +1629,7 @@ pub fn call_native(
                 let obj = rt.heap.get_object_mut(obj_ref);
                 obj.shape = cur_shape;
                 obj.extensible = false;
+                obj.frozen_elements = true;
             }
             Ok(v)
         }
@@ -2784,6 +2787,18 @@ pub fn call_native(
             };
             rt.shadow.pop_to(saved_sp);
             out
+        }
+        NativeFn::StringProtoConcat => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("String.prototype.concat called on null or undefined");
+                return Err(JsThrow);
+            }
+            let mut cur = rt.to_js_string(this_arg)?;
+            for &a in args {
+                let piece = rt.to_js_string(a)?;
+                cur = cur.concat(&piece);
+            }
+            Ok(rt.alloc_string(cur))
         }
         NativeFn::StringProtoCodePointAt => {
             if this_arg.is_nullish() {

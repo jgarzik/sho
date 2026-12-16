@@ -527,7 +527,7 @@ impl<'a> Lexer<'a> {
                 return Err("SyntaxError: unterminated string literal".to_owned());
             }
             if ch == '\\' {
-                self.lex_escape_into_u16(&mut out)?;
+                self.lex_escape_into_u16(&mut out, false)?;
             } else {
                 push_char_u16(&mut out, ch);
             }
@@ -574,7 +574,7 @@ impl<'a> Lexer<'a> {
                 raw.push(u16::from(b'\\'));
                 let esc_start = self.pos;
                 if let Some(ref mut cu) = cooked {
-                    if self.lex_escape_into_u16(cu).is_ok() {
+                    if self.lex_escape_into_u16(cu, true).is_ok() {
                         push_str_normalized_u16(&mut raw, &self.src[esc_start..self.pos]);
                     } else {
                         // ES2018 Template Literal Revision: invalid escape sets cooked = undefined
@@ -616,7 +616,7 @@ impl<'a> Lexer<'a> {
         Err("SyntaxError: unterminated template literal".to_owned())
     }
 
-    fn lex_escape_into_u16(&mut self, out: &mut Vec<u16>) -> Result<(), String> {
+    fn lex_escape_into_u16(&mut self, out: &mut Vec<u16>, in_template: bool) -> Result<(), String> {
         let Some(esc) = self.bump_char() else {
             return Err("SyntaxError: unterminated escape sequence".to_owned());
         };
@@ -632,6 +632,12 @@ impl<'a> Lexer<'a> {
                     return Err("SyntaxError: octal escape sequences are not allowed".to_owned());
                 }
                 out.push(0);
+            }
+            '1'..='9' if in_template => {
+                return Err(
+                    "SyntaxError: octal escape sequences are not allowed in template literals"
+                        .to_owned(),
+                );
             }
             '\'' => out.push(u16::from(b'\'')),
             '"' => out.push(u16::from(b'"')),

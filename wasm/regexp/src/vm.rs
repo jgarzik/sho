@@ -54,6 +54,14 @@ pub enum Inst {
     Any { dot_all: bool, backward: bool },
     /// Match `CompiledRegExp::classes[idx]`.
     Class { idx: u32, backward: bool },
+    /// Greedy single-class repetition (`[...]+`, `\p{...}+`, `\d*`, etc.) using
+    /// O(1) backtrack stack space regardless of input length.
+    RepeatClass {
+        idx: u32,
+        min: u32,
+        max: Option<u32>,
+        backward: bool,
+    },
     /// `^` assertion.
     AssertStart { multiline: bool },
     /// `$` assertion.
@@ -312,6 +320,45 @@ impl Compiler {
                 if *max == Some(0) {
                     return;
                 }
+                // Fast O(1)-memory path for greedy single-class repetitions (`\p{...}+`, `[...]*`, etc.).
+                if *greedy && *cap_start == *cap_end {
+                    let class_idx = match body.as_ref() {
+                        Node::Class { set, negated } => {
+                            let ignore_case = self.flags.ignore_case();
+                            let compiled_set = if ignore_case {
+                                set.canonicalize_set(self.flags.unicode_aware())
+                            } else {
+                                set.clone()
+                            };
+                            let idx = self.classes.len() as u32;
+                            self.classes.push(CompiledClass {
+                                set: compiled_set,
+                                negated: *negated,
+                                ignore_case,
+                            });
+                            Some(idx)
+                        }
+                        Node::CanonicalClass(set) => {
+                            let idx = self.classes.len() as u32;
+                            self.classes.push(CompiledClass {
+                                set: set.clone(),
+                                negated: false,
+                                ignore_case: true,
+                            });
+                            Some(idx)
+                        }
+                        _ => None,
+                    };
+                    if let Some(idx) = class_idx {
+                        self.emit(Inst::RepeatClass {
+                            idx,
+                            min: *min,
+                            max: *max,
+                            backward,
+                        });
+                        return;
+                    }
+                }
                 let cslot = self.num_counters;
                 self.num_counters += 1;
                 let eslot = self.num_empty_slots;
@@ -385,10 +432,19 @@ enum TrailEntry {
 
 /// Backtrack choice point on the explicit VM stack.
 #[derive(Clone, Copy)]
-struct BtEntry {
-    pc: u32,
-    pos: usize,
-    trail_len: usize,
+enum BtEntry {
+    Branch {
+        pc: u32,
+        pos: usize,
+        trail_len: usize,
+    },
+    ClassStep {
+        pc: u32,
+        min_pos: usize,
+        cur_pos: usize,
+        backward: bool,
+        trail_len: usize,
+    },
 }
 
 /// Active atomic lookaround frame.
@@ -507,7 +563,7 @@ impl CompiledRegExp {
                     if bt_stack.len() >= MAX_BACKTRACK_STACK {
                         return false;
                     }
-                    bt_stack.push(BtEntry {
+                    bt_stack.push(BtEntry::Branch {
                         pc: second,
                         pos,
                         trail_len: trail.len(),
@@ -547,6 +603,54 @@ impl CompiledRegExp {
                         && self.classes[idx as usize].matches(got, unicode)
                     {
                         pos = next_pos;
+                        pc += 1;
+                        continue;
+                    }
+                }
+                Inst::RepeatClass {
+                    idx,
+                    min,
+                    max,
+                    backward,
+                } => {
+                    let cls = &self.classes[idx as usize];
+                    let mut count = 0u32;
+                    let mut ok = true;
+                    while count < min {
+                        if let Some((got, next_pos)) = read_step(input, pos, unicode, backward)
+                            && cls.matches(got, unicode)
+                        {
+                            pos = next_pos;
+                            count += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let min_pos = pos;
+                        while max.is_none_or(|m| count < m) {
+                            if let Some((got, next_pos)) = read_step(input, pos, unicode, backward)
+                                && cls.matches(got, unicode)
+                            {
+                                pos = next_pos;
+                                count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if pos != min_pos {
+                            if bt_stack.len() >= MAX_BACKTRACK_STACK {
+                                return false;
+                            }
+                            bt_stack.push(BtEntry::ClassStep {
+                                pc: pc + 1,
+                                min_pos,
+                                cur_pos: pos,
+                                backward,
+                                trail_len: trail.len(),
+                            });
+                        }
                         pc += 1;
                         continue;
                     }
@@ -669,14 +773,14 @@ impl CompiledRegExp {
                         return false;
                     }
                     if greedy {
-                        bt_stack.push(BtEntry {
+                        bt_stack.push(BtEntry::Branch {
                             pc: after_pc,
                             pos,
                             trail_len: trail.len(),
                         });
                         pc = body_pc;
                     } else {
-                        bt_stack.push(BtEntry {
+                        bt_stack.push(BtEntry::Branch {
                             pc: body_pc,
                             pos,
                             trail_len: trail.len(),
@@ -779,17 +883,44 @@ impl CompiledRegExp {
                 let Some(entry) = bt_stack.pop() else {
                     return false;
                 };
-                undo_trail(
-                    trail,
-                    entry.trail_len,
-                    cap_start,
-                    cap_end,
-                    counters,
-                    loop_pos,
-                );
-                pos = entry.pos;
-                pc = entry.pc;
-                continue 'main;
+                match entry {
+                    BtEntry::Branch {
+                        pc: next_pc,
+                        pos: next_pos,
+                        trail_len,
+                    } => {
+                        undo_trail(trail, trail_len, cap_start, cap_end, counters, loop_pos);
+                        pos = next_pos;
+                        pc = next_pc;
+                        continue 'main;
+                    }
+                    BtEntry::ClassStep {
+                        pc: next_pc,
+                        min_pos,
+                        cur_pos,
+                        backward,
+                        trail_len,
+                    } => {
+                        undo_trail(trail, trail_len, cap_start, cap_end, counters, loop_pos);
+                        // Step back 1 code point / code unit toward `min_pos`.
+                        let Some((_, stepped)) = read_step(input, cur_pos, unicode, !backward)
+                        else {
+                            continue;
+                        };
+                        if stepped != min_pos {
+                            bt_stack.push(BtEntry::ClassStep {
+                                pc: next_pc,
+                                min_pos,
+                                cur_pos: stepped,
+                                backward,
+                                trail_len,
+                            });
+                        }
+                        pos = stepped;
+                        pc = next_pc;
+                        continue 'main;
+                    }
+                }
             }
         }
     }

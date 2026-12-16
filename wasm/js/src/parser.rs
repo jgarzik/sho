@@ -1848,8 +1848,9 @@ impl Parser {
     fn parse_left_hand_side_expr(&mut self) -> Result<Expr, String> {
         let mut expr = if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
+                let escaped = self.cur().escaped_ident;
                 let name = self.parse_prop_name_ident()?;
-                if name != "target" {
+                if escaped || name != "target" {
                     return Err(format!(
                         "SyntaxError: unexpected meta property `new.{name}`"
                     ));
@@ -2011,8 +2012,9 @@ impl Parser {
     fn parse_new_expr(&mut self) -> Result<Expr, String> {
         let mut callee = if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
+                let escaped = self.cur().escaped_ident;
                 let name = self.parse_prop_name_ident()?;
-                if name != "target" {
+                if escaped || name != "target" {
                     return Err(format!(
                         "SyntaxError: unexpected meta property `new.{name}`"
                     ));
@@ -2200,6 +2202,11 @@ impl Parser {
                 Ok(Expr::Function(self.parse_function(false, false, true)?))
             }
             TokenKind::Ident(name) => {
+                if self.cur().escaped_ident && is_reserved_word(&name) {
+                    return Err(format!(
+                        "SyntaxError: keyword `{name}` cannot contain escaped characters"
+                    ));
+                }
                 if (self.in_async || self.in_async_params) && name == "await" {
                     return Err(
                         "SyntaxError: `await` is not allowed as an identifier in an async function"
@@ -2566,6 +2573,48 @@ fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
         }
         _ => Err("SyntaxError: invalid destructuring assignment target".to_owned()),
     }
+}
+
+fn is_reserved_word(s: &str) -> bool {
+    matches!(
+        s,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
 }
 
 fn collect_bound_names_pat(pat: &Pattern, out: &mut Vec<String>) {

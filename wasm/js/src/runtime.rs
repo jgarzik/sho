@@ -1281,6 +1281,15 @@ impl Runtime {
         // Array exotic `length` and numeric element writes (when receiver is this array).
         if same_receiver && self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
+                if self.heap.get_object(obj_ref).frozen_elements {
+                    if strict {
+                        self.throw_type_error(
+                            "Cannot assign to read only property 'length' of Array",
+                        );
+                        return Err(JsThrow);
+                    }
+                    return Ok(false);
+                }
                 let n = self.to_number(new_val)?;
                 let new_len = to_uint32(n);
                 if f64::from(new_len) != n {
@@ -1508,7 +1517,19 @@ impl Runtime {
         new_val: JsValue,
         strict: bool,
     ) -> JsResult<bool> {
-        let extensible = self.heap.get_object(obj_ref).extensible;
+        let (extensible, frozen_elements) = {
+            let o = self.heap.get_object(obj_ref);
+            (o.extensible, o.frozen_elements)
+        };
+        if frozen_elements {
+            if strict {
+                self.throw_type_error(&format!(
+                    "Cannot assign to read only property '{idx}' of Array"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(false);
+        }
         if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
             if idx >= elems.len() {
                 if !extensible {
@@ -1591,9 +1612,20 @@ impl Runtime {
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
             {
+                let frozen_elems = self.heap.get_object(obj_ref).frozen_elements;
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
                     && idx < elems.len()
+                    && !elems[idx].is_empty()
                 {
+                    if frozen_elems {
+                        if strict {
+                            self.throw_type_error(&format!(
+                                "Cannot delete property '{idx}' of Array"
+                            ));
+                            return Err(JsThrow);
+                        }
+                        return Ok(false);
+                    }
                     elems[idx] = JsValue::EMPTY;
                 }
                 return Ok(true);
@@ -2384,6 +2416,7 @@ impl Runtime {
         let shape = self.heap.get_object(obj_ref).shape;
         let Some(prop) = self.shapes.lookup(shape, key) else {
             // Array length / numeric index descriptors.
+            let frozen_elems = self.heap.get_object(obj_ref).frozen_elements;
             if let ObjectKind::Array(elems) = &self.heap.get_object(obj_ref).kind {
                 if key == SYM_LENGTH {
                     let len = elems.len() as f64;
@@ -2398,7 +2431,7 @@ impl Runtime {
                     self.define_own_data_property(
                         dr,
                         SYM_WRITABLE,
-                        JsValue::TRUE,
+                        JsValue::from_bool(!frozen_elems),
                         PropertyAttrs::DATA_DEFAULT,
                     );
                     self.define_own_data_property(
@@ -2426,7 +2459,7 @@ impl Runtime {
                     self.define_own_data_property(
                         dr,
                         SYM_WRITABLE,
-                        JsValue::TRUE,
+                        JsValue::from_bool(!frozen_elems),
                         PropertyAttrs::DATA_DEFAULT,
                     );
                     self.define_own_data_property(
@@ -2438,7 +2471,7 @@ impl Runtime {
                     self.define_own_data_property(
                         dr,
                         SYM_CONFIGURABLE,
-                        JsValue::TRUE,
+                        JsValue::from_bool(!frozen_elems),
                         PropertyAttrs::DATA_DEFAULT,
                     );
                     return d;
@@ -2680,9 +2713,9 @@ impl Runtime {
 
     /// ECMA-262 `ToPrimitive(val, hint)` honoring `Symbol.toPrimitive`.
     pub fn to_primitive_hint(&mut self, val: JsValue, hint: ToPrimitiveHint) -> JsResult<JsValue> {
-        let Some(obj_ref) = val.as_object_ref() else {
+        if !val.is_object() {
             return Ok(val);
-        };
+        }
         let saved_sp = self.shadow.sp();
         if self.shadow.push(val).is_none() {
             self.throw_range_error("Maximum call stack size exceeded");
@@ -2738,10 +2771,6 @@ impl Runtime {
                     return Ok(res);
                 }
             }
-        }
-        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind {
-            self.shadow.pop_to(saved_sp);
-            return Ok(inner);
         }
         self.shadow.pop_to(saved_sp);
         self.throw_type_error("Cannot convert object to primitive value");
