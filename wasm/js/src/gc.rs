@@ -561,12 +561,32 @@ pub enum NativeFn {
     DateProtoToTimeString,
     DateProtoToJSON,
     DateProtoToPrimitive,
-    // ArrayBuffer, DataView, TypedArray
+    // ArrayBuffer, SharedArrayBuffer, Atomics, DataView, TypedArray
     ArrayBufferCtor,
     ArrayBufferIsView,
     ArrayBufferSpecies,
     ArrayBufferProtoByteLength,
     ArrayBufferProtoSlice,
+    SharedArrayBufferCtor,
+    SharedArrayBufferProtoByteLength,
+    SharedArrayBufferProtoMaxByteLength,
+    SharedArrayBufferProtoGrowable,
+    SharedArrayBufferProtoGrow,
+    SharedArrayBufferProtoSlice,
+    AtomicsLoad,
+    AtomicsStore,
+    AtomicsAdd,
+    AtomicsSub,
+    AtomicsAnd,
+    AtomicsOr,
+    AtomicsXor,
+    AtomicsExchange,
+    AtomicsCompareExchange,
+    AtomicsIsLockFree,
+    AtomicsPause,
+    AtomicsWait,
+    AtomicsWaitAsync,
+    AtomicsNotify,
     DataViewCtor,
     DataViewProtoBuffer,
     DataViewProtoByteLength,
@@ -1030,6 +1050,14 @@ pub struct ArrayBufferData {
     pub detached: bool,
 }
 
+/// Backing byte buffer for ES2017/ES2024 `SharedArrayBuffer`.
+#[derive(Clone, Debug)]
+pub struct SharedArrayBufferData {
+    pub data: Vec<u8>,
+    pub max_byte_length: usize,
+    pub growable: bool,
+}
+
 /// Internal slots of ES6 `DataView`.
 #[derive(Clone, Copy, Debug)]
 pub struct DataViewData {
@@ -1122,6 +1150,7 @@ pub enum ObjectKind {
     Proxy(Box<ProxyData>),
     Date(f64),
     ArrayBuffer(ArrayBufferData),
+    SharedArrayBuffer(SharedArrayBufferData),
     DataView(DataViewData),
     TypedArray(TypedArrayData),
     /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
@@ -1411,6 +1440,9 @@ impl Heap {
                 }
                 ObjectKind::ArrayBuffer(ab) => {
                     self.bytes_since_gc = self.bytes_since_gc.saturating_add(ab.data.len());
+                }
+                ObjectKind::SharedArrayBuffer(sab) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(sab.data.len());
                 }
                 ObjectKind::WasmTable(t) => {
                     self.bytes_since_gc = self.bytes_since_gc.saturating_add(t.elements.len() * 8);
@@ -1855,6 +1887,7 @@ impl Heap {
                                 | ObjectKind::PromiseAllCounter(_)
                                 | ObjectKind::Date(_)
                                 | ObjectKind::ArrayBuffer(_)
+                                | ObjectKind::SharedArrayBuffer(_)
                                 | ObjectKind::ShadowRealm(_)
                                 | ObjectKind::WasmModule(_) => {}
                                 ObjectKind::WasmInstance(mod_ref) => {

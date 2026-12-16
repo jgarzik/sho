@@ -4539,7 +4539,27 @@ pub fn call_native(
         | NativeFn::TypedArrayProtoAt
         | NativeFn::TypedArrayProtoKeys
         | NativeFn::TypedArrayProtoValues
-        | NativeFn::TypedArrayProtoEntries => {
+        | NativeFn::TypedArrayProtoEntries
+        | NativeFn::SharedArrayBufferCtor
+        | NativeFn::SharedArrayBufferProtoByteLength
+        | NativeFn::SharedArrayBufferProtoMaxByteLength
+        | NativeFn::SharedArrayBufferProtoGrowable
+        | NativeFn::SharedArrayBufferProtoGrow
+        | NativeFn::SharedArrayBufferProtoSlice
+        | NativeFn::AtomicsLoad
+        | NativeFn::AtomicsStore
+        | NativeFn::AtomicsAdd
+        | NativeFn::AtomicsSub
+        | NativeFn::AtomicsAnd
+        | NativeFn::AtomicsOr
+        | NativeFn::AtomicsXor
+        | NativeFn::AtomicsExchange
+        | NativeFn::AtomicsCompareExchange
+        | NativeFn::AtomicsIsLockFree
+        | NativeFn::AtomicsPause
+        | NativeFn::AtomicsWait
+        | NativeFn::AtomicsWaitAsync
+        | NativeFn::AtomicsNotify => {
             crate::typed_array::call_typed_array_native(rt, func, this_arg, args, is_construct)
         }
         NativeFn::DateCtor

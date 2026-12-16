@@ -187,6 +187,7 @@ pub struct Intrinsics {
     pub finalization_registry_proto: GcRef,
     pub date_proto: GcRef,
     pub array_buffer_proto: GcRef,
+    pub shared_array_buffer_proto: GcRef,
     pub data_view_proto: GcRef,
     pub typed_array_proto: GcRef,
     pub typed_array_protos: [GcRef; 11],
@@ -248,6 +249,7 @@ impl Intrinsics {
             self.finalization_registry_proto,
             self.date_proto,
             self.array_buffer_proto,
+            self.shared_array_buffer_proto,
             self.data_view_proto,
             self.typed_array_proto,
             self.iterator_proto,
@@ -399,6 +401,8 @@ impl Runtime {
             heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let date_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let array_buffer_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let shared_array_buffer_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let data_view_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let typed_array_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let typed_array_protos = std::array::from_fn(|_| {
@@ -459,6 +463,7 @@ impl Runtime {
             finalization_registry_proto,
             date_proto,
             array_buffer_proto,
+            shared_array_buffer_proto,
             data_view_proto,
             typed_array_proto,
             typed_array_protos,

@@ -3543,3 +3543,100 @@ fn es2021_weakref_and_finalization_registry() {
     assert_eq!(replies[1], "[true,0]");
     assert_eq!(replies[2], r#"["cleaned-ephemeral"]"#);
 }
+
+#[test]
+fn es2017_shared_array_buffer_and_atomics() {
+    let replies = eval_batch(&[
+        r#"
+        // 1. SharedArrayBuffer fixed + growable + slice + DataView + TypedArray views
+        const sab = new SharedArrayBuffer(16);
+        const i32 = new Int32Array(sab);
+        const dv = new DataView(sab);
+        dv.setInt32(0, 0x12345678, true);
+        const sabSlice = sab.slice(0, 4);
+        const gSab = new SharedArrayBuffer(8, { maxByteLength: 32 });
+        gSab.grow(16);
+        let shrinkErr = false, overMaxErr = false, nonGrowErr = false, crossBrandErr = false;
+        try { gSab.grow(8); } catch (e) { shrinkErr = e instanceof RangeError; }
+        try { gSab.grow(64); } catch (e) { overMaxErr = e instanceof RangeError; }
+        try { sab.grow(32); } catch (e) { nonGrowErr = e instanceof TypeError; }
+        try { Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(sab); }
+        catch (e) { crossBrandErr = e instanceof TypeError; }
+        const r1 = [
+            sab.byteLength === 16,
+            sab.maxByteLength === 16,
+            sab.growable === false,
+            i32[0] === 0x12345678,
+            sabSlice instanceof SharedArrayBuffer && new Int32Array(sabSlice)[0] === 0x12345678,
+            gSab.growable === true && gSab.byteLength === 16 && gSab.maxByteLength === 32,
+            shrinkErr && overMaxErr && nonGrowErr && crossBrandErr,
+            sab[Symbol.toStringTag] === "SharedArrayBuffer",
+            Atomics[Symbol.toStringTag] === "Atomics",
+        ].every(Boolean);
+
+        // 2. Atomics RMW + load/store + compareExchange on Int32Array & BigInt64Array
+        i32[1] = 10;
+        const stRet = Atomics.store(i32, 1, 25);
+        const addOld = Atomics.add(i32, 1, 5);      // 25 -> 30
+        const subOld = Atomics.sub(i32, 1, 12);     // 30 -> 18
+        const andOld = Atomics.and(i32, 1, 0x0f);   // 18 (0b10010) & 0b1111 = 2
+        const orOld = Atomics.or(i32, 1, 0x10);     // 2 | 16 = 18
+        const xorOld = Atomics.xor(i32, 1, 0x03);   // 18 ^ 3 = 17
+        const exOld = Atomics.exchange(i32, 1, 99); // 17 -> 99
+        const casMiss = Atomics.compareExchange(i32, 1, 42, 100); // 99 (unchanged)
+        const casHit = Atomics.compareExchange(i32, 1, 99, 777);  // 99 -> 777
+        const loaded = Atomics.load(i32, 1);
+
+        const biSab = new SharedArrayBuffer(16);
+        const bi64 = new BigInt64Array(biSab);
+        Atomics.store(bi64, 0, 100n);
+        const biOld = Atomics.add(bi64, 0, 50n);
+        const biCas = Atomics.compareExchange(bi64, 0, 150n, -5n);
+        const biFinal = Atomics.load(bi64, 0);
+
+        const r2 = [
+            stRet === 25 && addOld === 25 && subOld === 30 && andOld === 18 &&
+            orOld === 2 && xorOld === 18 && exOld === 17 &&
+            casMiss === 99 && casHit === 99 && loaded === 777,
+            biOld === 100n && biCas === 150n && biFinal === -5n,
+        ].every(Boolean);
+
+        // 3. Atomics validation, isLockFree, pause, notify, wait, waitAsync
+        let floatErr = false, clampedErr = false, oobErr = false, waitNonSabErr = false, waitBlockErr = false;
+        try { Atomics.load(new Float32Array(4), 0); } catch (e) { floatErr = e instanceof TypeError; }
+        try { Atomics.load(new Uint8ClampedArray(4), 0); } catch (e) { clampedErr = e instanceof TypeError; }
+        try { Atomics.load(i32, 99); } catch (e) { oobErr = e instanceof RangeError; }
+        try { Atomics.notify(new Int32Array(4), 0, 1); } catch (e) { waitNonSabErr = e instanceof TypeError; }
+        try { Atomics.wait(i32, 1, 777, 1); } catch (e) { waitBlockErr = e instanceof TypeError; }
+
+        const lockFreeOk =
+            Atomics.isLockFree(1) === true &&
+            Atomics.isLockFree(2) === true &&
+            Atomics.isLockFree(4) === true &&
+            Atomics.isLockFree(8) === true &&
+            Atomics.isLockFree(3) === false &&
+            Atomics.isLockFree(16) === false;
+        Atomics.pause();
+        Atomics.pause(2);
+        const notifyZero = Atomics.notify(i32, 1, 1) === 0;
+        const waNotEq = Atomics.waitAsync(i32, 1, 123, 10);
+        const waZero = Atomics.waitAsync(i32, 1, 777, 0);
+        var waAsyncVal = "";
+        const waAsync = Atomics.waitAsync(i32, 1, 777, 2);
+        waAsync.value.then(v => { waAsyncVal = v; });
+
+        const r3 = [
+            floatErr && clampedErr && oobErr && waitNonSabErr && waitBlockErr,
+            lockFreeOk && notifyZero,
+            waNotEq.async === false && waNotEq.value === "not-equal",
+            waZero.async === false && waZero.value === "timed-out",
+            waAsync.async === true && waAsync.value instanceof Promise,
+        ].every(Boolean);
+
+        JSON.stringify([r1, r2, r3]);
+        "#,
+        "waAsyncVal",
+    ]);
+    assert_eq!(replies[0], "[true,true,true]");
+    assert_eq!(replies[1], "timed-out");
+}
