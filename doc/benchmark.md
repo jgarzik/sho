@@ -408,29 +408,89 @@ x86-64 disassembly, and source line inspection.
 
 ---
 
-## Prioritized Optimization Roadmap (Compound Impact Estimate)
+## Prioritized Optimization Roadmap & Measured Progress
 
 Because **Layer A** (`sho` x86-64-v3 JIT) and **Layer B** (`wasm/js` compiler &
 runtime) multiply together, the highest-leverage sequence is:
 
-1. **P0 — `src/compile.rs` Layer-A T1 upgrade (RC-1 + RC-2a):** Single-pass
-   operand/local register cache (next-use eviction, self-loop preservation),
-   fused compare+branch, out-of-line fuel stubs + shared arena trampolines, and
-   inline `call_indirect` table+type check. *Lifts every WASM and JS workload
-   by **3x–6x** (and `call_indirect` by **10x–20x**) in one architectural step.*
-2. **P0 — `wasm/js` quick algorithmic/allocator wins (RC-2b, RC-5, RC-6, RC-7):**
-   Zero-alloc `js_rt_call` (no `Vec` per call, no double `ShadowStack` rooting),
-   O(1) hash-indexed `Map`/`Set`, ASCII fast path in `String` builtins, and
-   compile-time `SymId`/pre-sized shape templates for object literals. *Eliminates
-   the 100x–1,154x outliers with small, self-contained Rust changes.*
-3. **P1 — `wasm/js` Inline Caches & direct JS call fast path (RC-2c, RC-3):**
+1. **P0 [DONE] — `wasm/js` algorithmic, allocator, and call-frame wins (RC-2b, RC-5, RC-6, RC-7):**
+   - `74c8e5c`: O(1) open-addressed hash index on `MapData`/`SetData` (`map_set_churn_20k` 14.6x faster in Layer B alone).
+   - `602bc69`: ASCII fast paths + zero-clone borrowing in `String.prototype.*` + zero-temp `String+String`/`String+Int50` (`string_concat_slice_20k` 1.82x faster).
+   - `5aacfda`: Compile-time pre-computed `ShapeId` templates (`js_rt_new_object_shape`) for static object literals (`cyclic_gc_10k` 2.90x faster).
+   - `f134c36`: `#[repr(C)] ShadowStack` at offset 0 of `Runtime`, inline frame enter/exit bumps in `compiler.rs`, O(1) `pop_to`, and zero-alloc `js_rt_call` without double rooting (`recursive_fib_24` 2.70x, `closure_calls_100k` 2.13x).
+2. **P0 [DONE] — `src/compile.rs` Layer-A T1 baseline JIT upgrade (RC-1 + RC-2a):**
+   - `b491341`: Inline `call_indirect` / `return_call_indirect` fast path (no Rust host exit on valid WASM targets).
+   - `254870f`: Out-of-line cold fuel/trap stubs behind shared PIC arena trampolines (`PreserveAll` fuel refill + shared trap) and automatic backward `rel8` branches.
+   - `cb585fe`: Single-pass T1 virtual operand stack (`VSlot::{Slot, Reg, Imm32, Imm64, Local}`), loop-weighted `r14`/`r15` hot-local pinning (EH-safe with `try_table`), fused compare+branch (`br_if`/`if`), in-place pinned-local ALU updates, immediate ALU/shift/mul folding, Memory32 SIB `disp32` addressing, parallel-move call args, and inline scalar returns.
+3. **P1 [NEXT] — `wasm/js` Inline Caches & direct JS call fast path (RC-2c, RC-3):**
    RW-memory monomorphic/polymorphic property ICs + direct WASM-to-WASM JS call
-   path + inline frame bump. *Closes the 100x–600x gap on objects, closures,
-   recursion, and `macro_nbody_f64`.*
+   path. *Targets the remaining 48x–98x gap on `object_shapes_100k`,
+   `macro_nbody_f64`, `poly_proto_access_50k`, and `closure_calls_100k`.*
 4. **P1 — `wasm/js` unboxed WASM locals & compact outlined slow paths (RC-4, RC-8):**
    Promote non-captured numeric locals/induction variables to WASM `i64`/`f64`,
-   outline cold binop slow paths (shrinking `macro_nbody_f64` from 141 KiB back
-   into L1i), and cache top-level global lexical cells.
+   outline cold binop slow paths, and cache top-level global lexical cells.
 5. **P2 — `sho` Tier-2 optimizing SSA JIT & ping-pong `WxArena`:** Hot-function
    SSA register allocation + hoisted fuel checks (atomic `funcref` swap, zero
    W^X flips) plus bump-allocated dynamic `WxArena` for `eval`-heavy workloads.
+
+---
+
+## Post-P0 A/B Re-Benchmark (`cb585fe`, Step 1 + Step 2 Combined)
+
+Captured on the identical host (`Intel Core Ultra 9 285K`, pinned `cpu2`,
+`Linux 6.8.0-155-generic`, `Node v26.15.0`) via
+`tools/bench-js --runs 5 --perf`:
+
+- **Cold CLI geomean (excl. startup):** **3.91x faster** (`sho / node` improved
+  from `1.23x` to **`0.33x`** — `sho` now beats Node.js end-to-end on **17 of 18**
+  workloads, with `16.5 MiB` vs `46–57 MiB` RSS and `sho` AOT binary at `2.7 MiB`).
+- **Warm eval geomean (excl. startup):** **5.61x faster** (`sho / node` improved
+  from `53.6x` to **`10.7x`**).
+- **Steady hot geomean (excl. startup):** **5.80x faster** (`sho / node` improved
+  from `100.1x` to **`20.1x`**; up to **85.4x** faster on `map_set_churn_20k`,
+  **10.3x** on `cyclic_gc_10k`, **9.3x** on `string_concat_slice_20k`, **8.3x**
+  on `recursive_fib_24`).
+- **Layer-A raw WASM geomean:** **5.26x faster** (`sho / V8` improved from
+  `11.31x` to **`2.13x`**), with `wasm_numeric_loop_1m` (**1.03x** of V8,
+  `6.17M` vs `5.96M` insns) and `wasm_mem_sum_100k` (**1.03x** of V8,
+  `1.21M` vs `1.25M` insns at **9.04 IPC**) matching V8 TurboFan WASM while
+  retaining exact preemptive fuel metering and zero-branch guard-page SFI.
+
+### Before (`2b4785e`) vs After (`cb585fe`) — Cold CLI & Steady Hot JS
+
+| Benchmark | Cold `sho` (Before → After) | Cold `sho/node` | Steady `sho` (Before → After) | Speedup | Steady `sho/node` | Dyn x64 (After) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cold_expr_1_plus_2` | 2.78 → **2.14 ms** | **0.12x** | 0.0003 → 0.0001 ms | 5.27x | 47.2x | 1,655 B |
+| `numeric_loop_1m` | 18.75 → **6.59 ms** | **0.27x** | 15.46 → **4.51 ms** | **3.43x** | 10.2x | 1,885 B |
+| `recursive_fib_24` | 35.23 → **6.50 ms** | **0.33x** | 34.85 → **4.20 ms** | **8.30x** | 11.3x | 2,136 B |
+| `object_shapes_100k` | 20.33 → **7.04 ms** | **0.35x** | 16.80 → **5.07 ms** | **3.31x** | 97.6x | 2,140 B |
+| `array_map_filter_20k` | 12.33 → **4.57 ms** | **0.23x** | 8.90 → **2.25 ms** | **3.96x** | 12.0x | 2,287 B |
+| `closure_calls_100k` | 26.45 → **5.86 ms** | **0.30x** | 23.93 → **3.63 ms** | **6.59x** | 48.3x | 2,232 B |
+| `cyclic_gc_10k` | 15.37 → **3.73 ms** | **0.18x** | 12.26 → **1.19 ms** | **10.27x** | 13.2x | 1,944 B |
+| `eval_compile_unload_200` | 10.74 → **8.23 ms** | **0.47x** | 7.92 → **5.74 ms** | **1.38x** | 361.2x | 1,268 B |
+| `poly_proto_access_50k` | 37.28 → **7.48 ms** | **0.36x** | 34.50 → **5.28 ms** | **6.54x** | 81.2x | 2,935 B |
+| `string_concat_slice_20k` | 74.41 → **9.83 ms** | **0.45x** | 70.64 → **7.56 ms** | **9.34x** | 9.8x | 2,318 B |
+| `json_roundtrip_500` | 14.11 → **4.96 ms** | **0.27x** | 10.50 → **2.26 ms** | **4.64x** | 8.4x | 2,465 B |
+| `map_set_churn_20k` | 308.31 → **5.60 ms** | **0.25x** | 300.96 → **3.52 ms** | **85.40x** | 12.3x | 2,617 B |
+| `gen_iter_for_of_20k` | 30.59 → **7.48 ms** | **0.33x** | 27.58 → **4.65 ms** | **5.93x** | 31.7x | 2,410 B |
+| `promise_microtask_5k` | 20.13 → **8.36 ms** | **0.39x** | 15.11 → **3.59 ms** | **4.21x** | 15.9x | 1,311 B |
+| `try_catch_hot_and_throw` | 4.81 → **2.64 ms** | **0.13x** | 2.08 → **0.52 ms** | **3.99x** | **1.1x** | 2,357 B |
+| `macro_nbody_f64` | 132.99 → **29.26 ms** | 1.22x | 128.39 → **26.62 ms** | **4.82x** | 95.3x | 8,737 B |
+| `macro_json_tree_transform` | 22.82 → **6.70 ms** | **0.36x** | 19.48 → **2.90 ms** | **6.71x** | 6.0x | 3,803 B |
+| `macro_sieve_50k` | 18.07 → **7.35 ms** | **0.33x** | 16.65 → **4.72 ms** | **3.53x** | 17.6x | 3,134 B |
+| **Geomean (excl. startup)** | **3.91x faster** | **0.33x** | **5.80x faster** | **5.80x** | **20.1x** | — |
+
+### Before vs After — Layer-A Raw WASM & Hardware PMU (`perf stat`)
+
+| Kernel / Benchmark | `sho` ms (Before → After) | V8 ms | `sho / V8` (Before → After) | `sho` insns/it (After) | Insn ratio | `sho` IPC |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `wasm_numeric_loop_1m` | 1.859 → **0.193 ms** | 0.187 ms | 10.0x → **1.03x** | 6,170,217 | **1.0x** | 5.89 |
+| `wasm_mem_sum_100k` | 0.258 → **0.024 ms** | 0.024 ms | 11.0x → **1.03x** | 1,210,020 | **1.0x** | **9.04** |
+| `wasm_recursive_fib_24` | 0.298 → **0.137 ms** | 0.084 ms | 3.6x → **1.63x** | 4,535,301 | 2.4x | 6.31 |
+| `wasm_call_indirect_100k` | 0.901 → **0.261 ms** | 0.022 ms | 41.8x → **12.05x** | 8,718,046 | 6.0x | 6.08 |
+| `numeric_loop_1m` (JS) | 15.46 → **4.51 ms** | 0.441 ms | 10.1x → 10.2x | 181,203,336 | 9.7x | 5.29 |
+| `recursive_fib_24` (JS) | 34.85 → **4.20 ms** | 0.371 ms | 92.3x → **11.3x** | 170,313,395 | 11.7x | 5.31 |
+| `closure_calls_100k` (JS) | 23.93 → **3.63 ms** | 0.075 ms | 318.1x → **48.3x** | 153,431,008 | 25.9x | 5.33 |
+| `string_concat_slice_20k` (JS) | 70.64 → **7.56 ms** | 0.775 ms | 99.9x → **9.8x** | 304,440,637 | 11.0x | 4.53 |
+| `map_set_churn_20k` (JS) | 300.96 → **3.52 ms** | 0.285 ms | 1154.2x → **12.3x** | 252,308,305 | 21.5x | 3.35 |
+| `macro_nbody_f64` (JS) | 128.39 → **26.62 ms** | 0.279 ms | 639.5x → **95.3x** | 1,281,216,917 | 209.5x | 5.76 |
