@@ -295,6 +295,7 @@ pub extern "C" fn js_rt_get_template_obj(rt_ptr: u32, script_id: u32, site_idx: 
         let _ = rt.shadow.push(raw_arr);
         let raw_obj = rt.heap.get_object_mut(raw_ref);
         raw_obj.extensible = false;
+        raw_obj.sealed_elements = true;
         raw_obj.frozen_elements = true;
         let cooked_arr = rt.alloc_array(cooked_elems);
         let cooked_ref = cooked_arr.as_object_ref().unwrap();
@@ -302,6 +303,7 @@ pub extern "C" fn js_rt_get_template_obj(rt_ptr: u32, script_id: u32, site_idx: 
         rt.define_own_data_property(cooked_ref, sym_raw, raw_arr, PropertyAttrs::CONST_HIDDEN);
         let cooked_obj = rt.heap.get_object_mut(cooked_ref);
         cooked_obj.extensible = false;
+        cooked_obj.sealed_elements = true;
         cooked_obj.frozen_elements = true;
         rt.shadow.pop_to(saved);
         if let Some(script) = rt.scripts[script_id as usize].as_mut() {
@@ -881,6 +883,7 @@ pub extern "C" fn js_rt_new_object_shape(
             proto: Some(rt.intrinsics.object_proto),
             slots,
             extensible: true,
+            sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Ordinary,
         });
@@ -2200,16 +2203,21 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         }
         if let Some(entry_spec) = script.strip_prefix("\0RUN_MOD\n") {
             let reply = match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim()) {
-                Ok(_ns) => {
-                    rt.run_event_loop();
-                    "undefined".to_owned()
-                }
+                Ok(_ns) => match rt.run_event_loop() {
+                    Ok(()) => "undefined".to_owned(),
+                    Err(JsThrow) => {
+                        let exc = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        format!("Error: {}", rt.format_display(exc))
+                    }
+                },
                 Err(JsThrow) => {
                     let exc = rt.pending_exception;
                     rt.pending_exception = JsValue::UNDEFINED;
                     let saved_sp = rt.shadow.sp();
                     let pushed = rt.shadow.push(exc).is_some();
-                    rt.run_event_loop();
+                    let _ = rt.run_event_loop();
+                    rt.pending_exception = JsValue::UNDEFINED;
                     let s = format!("Error: {}", rt.format_display(exc));
                     if pushed {
                         rt.shadow.pop_to(saved_sp);
@@ -2225,8 +2233,14 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             Ok(val) => {
                 let saved_sp = rt.shadow.sp();
                 let pushed = rt.shadow.push(val).is_some();
-                rt.run_event_loop();
-                let s = rt.format_display(val);
+                let s = match rt.run_event_loop() {
+                    Ok(()) => rt.format_display(val),
+                    Err(JsThrow) => {
+                        let exc = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        format!("Error: {}", rt.format_display(exc))
+                    }
+                };
                 if pushed {
                     rt.shadow.pop_to(saved_sp);
                 }
@@ -2237,7 +2251,8 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 rt.pending_exception = JsValue::UNDEFINED;
                 let saved_sp = rt.shadow.sp();
                 let pushed = rt.shadow.push(exc).is_some();
-                rt.run_event_loop();
+                let _ = rt.run_event_loop();
+                rt.pending_exception = JsValue::UNDEFINED;
                 let s = format!("Error: {}", rt.format_display(exc));
                 if pushed {
                     rt.shadow.pop_to(saved_sp);

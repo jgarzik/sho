@@ -1362,7 +1362,11 @@ impl Runtime {
         // Array exotic `length` and numeric element writes (when receiver is this array).
         if same_receiver && self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
-                if self.heap.get_object(obj_ref).frozen_elements {
+                let (frozen_elements, sealed_elements) = {
+                    let o = self.heap.get_object(obj_ref);
+                    (o.frozen_elements, o.sealed_elements)
+                };
+                if frozen_elements {
                     if strict {
                         self.throw_type_error(
                             "Cannot assign to read only property 'length' of Array",
@@ -1380,6 +1384,23 @@ impl Runtime {
                 let new_len = new_len as usize;
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
                     if new_len < elems.len() {
+                        if sealed_elements {
+                            // Cannot delete non-configurable elements on a sealed array.
+                            let min_len = elems
+                                .iter()
+                                .rposition(|v| !v.is_empty())
+                                .map_or(0, |last| last + 1);
+                            if new_len < min_len {
+                                elems.truncate(min_len);
+                                if strict {
+                                    self.throw_type_error(
+                                        "Cannot delete non-configurable element of sealed Array",
+                                    );
+                                    return Err(JsThrow);
+                                }
+                                return Ok(false);
+                            }
+                        }
                         elems.truncate(new_len);
                     } else if new_len > elems.len() {
                         let add = new_len - elems.len();
@@ -1387,7 +1408,7 @@ impl Runtime {
                             self.throw_range_error("Invalid array length");
                             return Err(JsThrow);
                         }
-                        elems.resize(new_len, JsValue::UNDEFINED);
+                        elems.resize(new_len, JsValue::EMPTY);
                     }
                 }
                 return Ok(true);
@@ -1625,7 +1646,13 @@ impl Runtime {
                     self.throw_range_error("Invalid array length");
                     return Err(JsThrow);
                 }
-                elems.resize(idx + 1, JsValue::UNDEFINED);
+                elems.resize(idx + 1, JsValue::EMPTY);
+            } else if elems[idx].is_empty() && !extensible {
+                if strict {
+                    self.throw_type_error("Cannot add element to non-extensible array");
+                    return Err(JsThrow);
+                }
+                return Ok(false);
             }
             elems[idx] = new_val;
         }
@@ -1693,12 +1720,15 @@ impl Runtime {
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
             {
-                let frozen_elems = self.heap.get_object(obj_ref).frozen_elements;
+                let non_configurable = {
+                    let o = self.heap.get_object(obj_ref);
+                    o.frozen_elements || o.sealed_elements
+                };
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
                     && idx < elems.len()
                     && !elems[idx].is_empty()
                 {
-                    if frozen_elems {
+                    if non_configurable {
                         if strict {
                             self.throw_type_error(&format!(
                                 "Cannot delete property '{idx}' of Array"
@@ -2500,7 +2530,10 @@ impl Runtime {
         let shape = self.heap.get_object(obj_ref).shape;
         let Some(prop) = self.shapes.lookup(shape, key) else {
             // Array length / numeric index descriptors.
-            let frozen_elems = self.heap.get_object(obj_ref).frozen_elements;
+            let (frozen_elems, sealed_elems) = {
+                let o = self.heap.get_object(obj_ref);
+                (o.frozen_elements, o.sealed_elements)
+            };
             if let ObjectKind::Array(elems) = &self.heap.get_object(obj_ref).kind {
                 if key == SYM_LENGTH {
                     let len = elems.len() as f64;
@@ -2555,7 +2588,7 @@ impl Runtime {
                     self.define_own_data_property(
                         dr,
                         SYM_CONFIGURABLE,
-                        JsValue::from_bool(!frozen_elems),
+                        JsValue::from_bool(!(frozen_elems || sealed_elems)),
                         PropertyAttrs::DATA_DEFAULT,
                     );
                     return d;
@@ -5917,7 +5950,7 @@ impl Runtime {
     /// Runs the guest event loop until all queued microtasks and active
     /// `setTimeout`/`setInterval` timers have completed, parking via kernel
     /// `OP_TIMEOUT` (`io_uring` `IORING_OP_TIMEOUT`) between timer expirations.
-    pub fn run_event_loop(&mut self) {
+    pub fn run_event_loop(&mut self) -> JsResult<()> {
         const MAX_TIMER_TICKS: usize = 100_000;
         self.drain_microtasks();
         let mut ticks = 0usize;
@@ -5963,22 +5996,38 @@ impl Runtime {
                     }
                 }
             }
+            let mut cb_res: JsResult<()> = Ok(());
             if root_ok {
                 self.pending_exception = JsValue::UNDEFINED;
                 if self.is_callable(entry.callback) {
                     let global_this = JsValue::from_object(self.global_obj);
-                    let _ = self.call_value(entry.callback, global_this, &entry.args);
-                } else if let Some(eval_fn) = self.eval_compiler
-                    && let Ok(src) = self.to_string_rust(entry.callback)
-                {
-                    let _ = eval_fn(self, &src, false);
+                    if self
+                        .call_value(entry.callback, global_this, &entry.args)
+                        .is_err()
+                    {
+                        cb_res = Err(JsThrow);
+                    }
+                } else if let Some(eval_fn) = self.eval_compiler {
+                    match self.to_string_rust(entry.callback) {
+                        Ok(src) => {
+                            if eval_fn(self, &src, false).is_err() {
+                                cb_res = Err(JsThrow);
+                            }
+                        }
+                        Err(JsThrow) => cb_res = Err(JsThrow),
+                    }
                 }
-                self.pending_exception = JsValue::UNDEFINED;
             }
             self.shadow.pop_to(saved_sp);
+            if cb_res.is_err() {
+                // Propagate uncaught timer callback exception to host/CLI.
+                self.timers.clear();
+                return Err(JsThrow);
+            }
             self.pending_exception = saved_exc;
             self.drain_microtasks();
         }
+        Ok(())
     }
 }
 

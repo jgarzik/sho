@@ -285,6 +285,59 @@ pub fn to_uint8_clamp(n: f64) -> u8 {
     }
 }
 
+#[inline]
+fn decode_num_from_bytes(kind: TypedArrayKind, bytes: &[u8]) -> f64 {
+    match kind {
+        TypedArrayKind::Int8 => f64::from(bytes[0] as i8),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => f64::from(bytes[0]),
+        TypedArrayKind::Int16 => f64::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+        TypedArrayKind::Uint16 => f64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+        TypedArrayKind::Int32 => {
+            f64::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        TypedArrayKind::Uint32 => {
+            f64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        TypedArrayKind::Float32 => {
+            f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        TypedArrayKind::Float64 => f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 0.0,
+    }
+}
+
+#[inline]
+fn encode_num_to_bytes(kind: TypedArrayKind, n: f64) -> [u8; 8] {
+    let mut bytes = [0u8; 8];
+    match kind {
+        TypedArrayKind::Int8 => bytes[0] = (to_int32(n) as i8) as u8,
+        TypedArrayKind::Uint8 => bytes[0] = to_uint32(n) as u8,
+        TypedArrayKind::Uint8Clamped => bytes[0] = to_uint8_clamp(n),
+        TypedArrayKind::Int16 => {
+            bytes[..2].copy_from_slice(&(to_int32(n) as i16).to_le_bytes());
+        }
+        TypedArrayKind::Uint16 => {
+            bytes[..2].copy_from_slice(&(to_uint32(n) as u16).to_le_bytes());
+        }
+        TypedArrayKind::Int32 => {
+            bytes[..4].copy_from_slice(&to_int32(n).to_le_bytes());
+        }
+        TypedArrayKind::Uint32 => {
+            bytes[..4].copy_from_slice(&to_uint32(n).to_le_bytes());
+        }
+        TypedArrayKind::Float32 => {
+            bytes[..4].copy_from_slice(&(n as f32).to_le_bytes());
+        }
+        TypedArrayKind::Float64 => {
+            bytes = n.to_le_bytes();
+        }
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => {}
+    }
+    bytes
+}
+
 /// Reads element `index` of a `TypedArray` as a `JsValue` (returns `UNDEFINED` if OOB/detached).
 pub fn read_typed_array_elem(rt: &mut Runtime, ta_ref: GcRef, index: usize) -> JsValue {
     let ta = match &rt.heap.get_object(ta_ref).kind {
@@ -773,11 +826,22 @@ pub fn call_typed_array_native(
             let first = normalize_slice_idx(start, len);
             let final_idx = normalize_slice_idx(end, len);
             let new_len = final_idx.saturating_sub(first);
+            // Re-check detached state and current byte length after `to_number`
+            // coercions, because user `valueOf()` callbacks may detach the buffer.
             let copied = match &rt.heap.get_object(ab_ref).kind {
-                ObjectKind::ArrayBuffer(ab) => ab.data[first..first + new_len].to_vec(),
+                ObjectKind::ArrayBuffer(ab) => {
+                    if ab.detached {
+                        rt.throw_type_error("ArrayBuffer is detached");
+                        return Err(JsThrow);
+                    }
+                    let cur_len = ab.data.len();
+                    let start_c = first.min(cur_len);
+                    let end_c = first.saturating_add(new_len).min(cur_len);
+                    ab.data[start_c..end_c].to_vec()
+                }
                 _ => Vec::new(),
             };
-            let new_ab = alloc_array_buffer(rt, new_len)?;
+            let new_ab = alloc_array_buffer(rt, copied.len())?;
             if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(new_ab).kind {
                 ab.data.copy_from_slice(&copied);
             }
@@ -1128,22 +1192,56 @@ pub fn call_typed_array_native(
                     rt.throw_range_error("Source is too large");
                     return Err(JsThrow);
                 }
-                // Snapshot values first to safely handle overlapping buffers!
-                let mut vals = Vec::with_capacity(src_ta.length);
-                let saved = rt.shadow.sp();
-                for i in 0..src_ta.length {
-                    let v = read_typed_array_elem(rt, src_ref, i);
-                    root_push(rt, v)?;
-                    vals.push(v);
-                }
-                let res = (|| -> JsResult<()> {
-                    for (i, v) in vals.into_iter().enumerate() {
-                        write_typed_array_elem(rt, dst_ref, offset + i, v)?;
+                // Snapshot raw bytes directly (O(1) shadow stack, safe on overlapping buffers).
+                let src_elem = src_ta.kind.elem_size();
+                let src_byte_len = src_ta.length * src_elem;
+                let src_bytes = match &rt.heap.get_object(src_ta.buffer).kind {
+                    ObjectKind::ArrayBuffer(ab) => {
+                        if ab.detached {
+                            rt.throw_type_error("Source ArrayBuffer is detached");
+                            return Err(JsThrow);
+                        }
+                        if src_ta.byte_offset + src_byte_len > ab.data.len() {
+                            rt.throw_range_error("Source is out of bounds");
+                            return Err(JsThrow);
+                        }
+                        ab.data[src_ta.byte_offset..src_ta.byte_offset + src_byte_len].to_vec()
                     }
-                    Ok(())
-                })();
-                rt.shadow.pop_to(saved);
-                res?;
+                    _ => {
+                        rt.throw_type_error("Invalid source ArrayBuffer");
+                        return Err(JsThrow);
+                    }
+                };
+                let dst_elem = dst_ta.kind.elem_size();
+                let dst_start = dst_ta.byte_offset + offset * dst_elem;
+                if let ObjectKind::ArrayBuffer(dst_ab) =
+                    &mut rt.heap.get_object_mut(dst_ta.buffer).kind
+                {
+                    if dst_ab.detached {
+                        rt.throw_type_error("Target ArrayBuffer is detached");
+                        return Err(JsThrow);
+                    }
+                    let dst_byte_len = src_ta.length * dst_elem;
+                    if dst_start + dst_byte_len > dst_ab.data.len() {
+                        rt.throw_range_error("Target is out of bounds");
+                        return Err(JsThrow);
+                    }
+                    if src_ta.kind == dst_ta.kind || src_ta.kind.is_bigint() {
+                        // Same element type or BigInt64 <-> BigUint64 (identical 8-byte two's complement).
+                        dst_ab.data[dst_start..dst_start + src_bytes.len()]
+                            .copy_from_slice(&src_bytes);
+                    } else {
+                        for i in 0..src_ta.length {
+                            let n = decode_num_from_bytes(
+                                src_ta.kind,
+                                &src_bytes[i * src_elem..(i + 1) * src_elem],
+                            );
+                            let enc = encode_num_to_bytes(dst_ta.kind, n);
+                            let d_off = dst_start + i * dst_elem;
+                            dst_ab.data[d_off..d_off + dst_elem].copy_from_slice(&enc[..dst_elem]);
+                        }
+                    }
+                }
                 return Ok(JsValue::UNDEFINED);
             }
             let lv = rt.get_property_sym(src, SYM_LENGTH)?;
@@ -1532,60 +1630,138 @@ pub fn call_typed_array_native(
                 rt.throw_type_error("TypedArray.prototype.sort comparator must be a function");
                 return Err(JsThrow);
             }
-            let saved = rt.shadow.sp();
-            let mut vals = Vec::with_capacity(ta.length);
-            for i in 0..ta.length {
-                let v = read_typed_array_elem(rt, ta_ref, i);
-                root_push(rt, v)?;
-                vals.push(v);
-            }
-            let res = (|| -> JsResult<()> {
-                if cmp_fn.is_undefined() {
-                    if ta.kind.is_bigint() {
-                        vals.sort_by(|a, b| {
-                            let ba = rt.heap.get_bigint(a.as_bigint_ref().unwrap());
-                            let bb = rt.heap.get_bigint(b.as_bigint_ref().unwrap());
-                            ba.cmp(bb)
-                        });
-                    } else {
-                        vals.sort_by(|a, b| {
-                            let na = a.as_number().unwrap();
-                            let nb = b.as_number().unwrap();
-                            match (na.is_nan(), nb.is_nan()) {
-                                (true, true) => std::cmp::Ordering::Equal,
-                                (true, false) => std::cmp::Ordering::Greater,
-                                (false, true) => std::cmp::Ordering::Less,
-                                (false, false) => {
-                                    if na == 0.0 && nb == 0.0 {
-                                        nb.is_sign_positive().cmp(&na.is_sign_positive())
-                                    } else {
-                                        na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
-                                    }
+            if cmp_fn.is_undefined() {
+                // Default numeric/BigInt sort directly over raw buffer bytes (O(1) shadow stack).
+                let elem_size = ta.kind.elem_size();
+                let byte_len = ta.length * elem_size;
+                let raw = match &rt.heap.get_object(ta.buffer).kind {
+                    ObjectKind::ArrayBuffer(ab) => {
+                        if ab.detached {
+                            rt.throw_type_error("Cannot sort detached TypedArray");
+                            return Err(JsThrow);
+                        }
+                        if ta.byte_offset + byte_len > ab.data.len() {
+                            return Ok(this_arg);
+                        }
+                        ab.data[ta.byte_offset..ta.byte_offset + byte_len].to_vec()
+                    }
+                    _ => return Ok(this_arg),
+                };
+                match ta.kind {
+                    TypedArrayKind::BigInt64 => {
+                        let mut vals: Vec<i64> = raw
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|&c| i64::from_le_bytes(c))
+                            .collect();
+                        vals.sort_unstable();
+                        if let ObjectKind::ArrayBuffer(ab) =
+                            &mut rt.heap.get_object_mut(ta.buffer).kind
+                            && !ab.detached
+                            && ta.byte_offset + byte_len <= ab.data.len()
+                        {
+                            for (i, v) in vals.into_iter().enumerate() {
+                                let off = ta.byte_offset + i * 8;
+                                ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                    TypedArrayKind::BigUint64 => {
+                        let mut vals: Vec<u64> = raw
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|&c| u64::from_le_bytes(c))
+                            .collect();
+                        vals.sort_unstable();
+                        if let ObjectKind::ArrayBuffer(ab) =
+                            &mut rt.heap.get_object_mut(ta.buffer).kind
+                            && !ab.detached
+                            && ta.byte_offset + byte_len <= ab.data.len()
+                        {
+                            for (i, v) in vals.into_iter().enumerate() {
+                                let off = ta.byte_offset + i * 8;
+                                ab.data[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut vals: Vec<f64> = raw
+                            .chunks_exact(elem_size)
+                            .map(|c| decode_num_from_bytes(ta.kind, c))
+                            .collect();
+                        vals.sort_by(|&na, &nb| match (na.is_nan(), nb.is_nan()) {
+                            (true, true) => std::cmp::Ordering::Equal,
+                            (true, false) => std::cmp::Ordering::Greater,
+                            (false, true) => std::cmp::Ordering::Less,
+                            (false, false) => {
+                                if na == 0.0 && nb == 0.0 {
+                                    nb.is_sign_positive().cmp(&na.is_sign_positive())
+                                } else {
+                                    na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
                                 }
                             }
                         });
-                    }
-                } else {
-                    // Insertion/merge stable sort using JS comparator.
-                    let n = vals.len();
-                    for i in 1..n {
-                        let key = vals[i];
-                        let mut j = i;
-                        while j > 0 {
-                            let ord_v =
-                                rt.call_value(cmp_fn, JsValue::UNDEFINED, &[vals[j - 1], key])?;
-                            let ord = rt.to_number(ord_v)?;
-                            if ord > 0.0 {
-                                vals[j] = vals[j - 1];
-                                j -= 1;
-                            } else {
-                                break;
+                        if let ObjectKind::ArrayBuffer(ab) =
+                            &mut rt.heap.get_object_mut(ta.buffer).kind
+                            && !ab.detached
+                            && ta.byte_offset + byte_len <= ab.data.len()
+                        {
+                            for (i, v) in vals.into_iter().enumerate() {
+                                let enc = encode_num_to_bytes(ta.kind, v);
+                                let off = ta.byte_offset + i * elem_size;
+                                ab.data[off..off + elem_size].copy_from_slice(&enc[..elem_size]);
                             }
                         }
-                        vals[j] = key;
                     }
                 }
-                for (i, v) in vals.into_iter().enumerate() {
+                return Ok(this_arg);
+            }
+
+            // Custom JS comparator: root a single snapshot Array (O(1) shadow-stack slots).
+            let (saved, snap_val, snap_ref) = alloc_rooted_empty_array(rt)?;
+            let _ = snap_val;
+            for i in 0..ta.length {
+                let v = read_typed_array_elem(rt, ta_ref, i);
+                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(snap_ref).kind {
+                    elems.push(v);
+                }
+            }
+            let res = (|| -> JsResult<()> {
+                let n = ta.length;
+                for i in 1..n {
+                    let key = match &rt.heap.get_object(snap_ref).kind {
+                        ObjectKind::Array(e) => e[i],
+                        _ => JsValue::UNDEFINED,
+                    };
+                    let mut j = i;
+                    while j > 0 {
+                        let prev = match &rt.heap.get_object(snap_ref).kind {
+                            ObjectKind::Array(e) => e[j - 1],
+                            _ => JsValue::UNDEFINED,
+                        };
+                        let ord_v = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])?;
+                        let ord = rt.to_number(ord_v)?;
+                        if ord > 0.0 {
+                            if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind
+                            {
+                                e[j] = prev;
+                            }
+                            j -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let ObjectKind::Array(e) = &mut rt.heap.get_object_mut(snap_ref).kind {
+                        e[j] = key;
+                    }
+                }
+                for i in 0..n {
+                    let v = match &rt.heap.get_object(snap_ref).kind {
+                        ObjectKind::Array(e) => e[i],
+                        _ => JsValue::UNDEFINED,
+                    };
                     write_typed_array_elem(rt, ta_ref, i, v)?;
                 }
                 Ok(())

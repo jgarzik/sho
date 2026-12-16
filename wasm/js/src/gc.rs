@@ -1093,6 +1093,7 @@ pub struct JsObject {
     pub proto: Option<GcRef>,
     pub slots: Vec<JsValue>,
     pub extensible: bool,
+    pub sealed_elements: bool,
     pub frozen_elements: bool,
     pub kind: ObjectKind,
 }
@@ -1104,6 +1105,7 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Ordinary,
         }
@@ -1115,6 +1117,7 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Array(elems),
         }
@@ -1126,6 +1129,7 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Function(func),
         }

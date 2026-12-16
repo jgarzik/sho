@@ -114,7 +114,15 @@ fn stringify_value_rooted(
             }
         };
         let len = match rt.to_number(len_val) {
-            Ok(n) if n > 0.0 && n.is_finite() => n.min(1_000_000.0) as usize,
+            Ok(n) if n > 0.0 && n.is_finite() => {
+                let t = n.trunc();
+                if t > 16_777_216.0 {
+                    stack.remove(&obj_ref);
+                    rt.throw_range_error("Invalid string length");
+                    return Err(JsThrow);
+                }
+                t as usize
+            }
             Ok(_) => 0,
             Err(JsThrow) => {
                 stack.remove(&obj_ref);

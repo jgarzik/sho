@@ -1595,6 +1595,7 @@ pub fn call_native(
                 let obj = rt.heap.get_object_mut(obj_ref);
                 obj.shape = cur_shape;
                 obj.extensible = false;
+                obj.sealed_elements = true;
                 obj.frozen_elements = true;
             }
             Ok(v)
@@ -1605,6 +1606,9 @@ pub fn call_native(
             };
             let obj = rt.heap.get_object(obj_ref);
             if obj.extensible {
+                return Ok(JsValue::FALSE);
+            }
+            if obj.is_array() && !obj.frozen_elements {
                 return Ok(JsValue::FALSE);
             }
             let all_frozen =
@@ -1630,7 +1634,7 @@ pub fn call_native(
                 let obj = rt.heap.get_object_mut(obj_ref);
                 obj.shape = cur_shape;
                 obj.extensible = false;
-                obj.frozen_elements = true;
+                obj.sealed_elements = true;
             }
             Ok(v)
         }
@@ -1640,6 +1644,13 @@ pub fn call_native(
             };
             let obj = rt.heap.get_object(obj_ref);
             if obj.extensible {
+                return Ok(JsValue::FALSE);
+            }
+            if let ObjectKind::Array(elems) = &obj.kind
+                && !obj.sealed_elements
+                && !obj.frozen_elements
+                && elems.iter().any(|v| !v.is_empty())
+            {
                 return Ok(JsValue::FALSE);
             }
             let all_sealed = rt
@@ -2074,6 +2085,14 @@ pub fn call_native(
                 rt.throw_type_error("Array.prototype.push called on non-object");
                 return Err(JsThrow);
             };
+            let (frozen, extensible) = {
+                let o = rt.heap.get_object(r);
+                (o.frozen_elements, o.extensible)
+            };
+            if frozen || (!extensible && !args.is_empty()) {
+                rt.throw_type_error("Cannot add property to non-extensible or frozen Array");
+                return Err(JsThrow);
+            }
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
                 elems.extend_from_slice(args);
                 return Ok(JsValue::from_number(elems.len() as f64));
@@ -2085,7 +2104,19 @@ pub fn call_native(
             let Some(r) = this_arg.as_object_ref() else {
                 return Ok(JsValue::UNDEFINED);
             };
+            let (frozen, sealed) = {
+                let o = rt.heap.get_object(r);
+                (o.frozen_elements, o.sealed_elements)
+            };
+            if frozen {
+                rt.throw_type_error("Cannot pop from frozen Array");
+                return Err(JsThrow);
+            }
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                if sealed && !elems.is_empty() {
+                    rt.throw_type_error("Cannot delete property of sealed Array");
+                    return Err(JsThrow);
+                }
                 let popped = elems.pop().unwrap_or(JsValue::UNDEFINED);
                 return Ok(if popped.is_empty() {
                     JsValue::UNDEFINED
@@ -2099,9 +2130,21 @@ pub fn call_native(
             let Some(r) = this_arg.as_object_ref() else {
                 return Ok(JsValue::UNDEFINED);
             };
+            let (frozen, sealed) = {
+                let o = rt.heap.get_object(r);
+                (o.frozen_elements, o.sealed_elements)
+            };
+            if frozen {
+                rt.throw_type_error("Cannot shift from frozen Array");
+                return Err(JsThrow);
+            }
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
                 if elems.is_empty() {
                     return Ok(JsValue::UNDEFINED);
+                }
+                if sealed {
+                    rt.throw_type_error("Cannot delete property of sealed Array");
+                    return Err(JsThrow);
                 }
                 let first = elems.remove(0);
                 return Ok(if first.is_empty() {
@@ -2116,6 +2159,14 @@ pub fn call_native(
             let Some(r) = this_arg.as_object_ref() else {
                 return Ok(JsValue::from_number(0.0));
             };
+            let (frozen, extensible) = {
+                let o = rt.heap.get_object(r);
+                (o.frozen_elements, o.extensible)
+            };
+            if frozen || (!extensible && !args.is_empty()) {
+                rt.throw_type_error("Cannot add property to non-extensible or frozen Array");
+                return Err(JsThrow);
+            }
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
                 for (i, &a) in args.iter().enumerate() {
                     elems.insert(i, a);
@@ -2167,6 +2218,17 @@ pub fn call_native(
                 d.min((len as usize).saturating_sub(start))
             };
             let inserts = if args.len() > 2 { &args[2..] } else { &[] };
+            let (frozen, sealed, extensible) = {
+                let o = rt.heap.get_object(r);
+                (o.frozen_elements, o.sealed_elements, o.extensible)
+            };
+            if frozen
+                || (sealed && del_count != inserts.len())
+                || (!extensible && inserts.len() > del_count)
+            {
+                rt.throw_type_error("Cannot splice frozen, sealed, or non-extensible Array");
+                return Err(JsThrow);
+            }
             let removed = if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
                 elems
                     .splice(start..start + del_count, inserts.iter().copied())
@@ -2316,10 +2378,15 @@ pub fn call_native(
             ))
         }
         NativeFn::ArrayProtoReverse => {
-            if let Some(r) = this_arg.as_object_ref()
-                && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
-            {
-                elems.reverse();
+            if let Some(r) = this_arg.as_object_ref() {
+                let frozen = rt.heap.get_object(r).frozen_elements;
+                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                    if frozen && elems.len() > 1 {
+                        rt.throw_type_error("Cannot reverse frozen Array");
+                        return Err(JsThrow);
+                    }
+                    elems.reverse();
+                }
             }
             Ok(this_arg)
         }
@@ -2327,6 +2394,16 @@ pub fn call_native(
             let Some(r) = this_arg.as_object_ref() else {
                 return Ok(this_arg);
             };
+            {
+                let o = rt.heap.get_object(r);
+                if o.frozen_elements
+                    && let ObjectKind::Array(elems) = &o.kind
+                    && elems.len() > 1
+                {
+                    rt.throw_type_error("Cannot sort frozen Array");
+                    return Err(JsThrow);
+                }
+            }
             let cmp_fn = arg(0);
             let (saved_sp, snap_ref) = root_array_snapshot(rt, this_arg)?;
             let len = array_len(rt, snap_ref);
@@ -2375,6 +2452,10 @@ pub fn call_native(
             }
             let sorted = extract_array_elems(rt, JsValue::from_object(snap_ref));
             rt.shadow.pop_to(saved_sp);
+            if rt.heap.get_object(r).frozen_elements && sorted.len() > 1 {
+                rt.throw_type_error("Cannot sort frozen Array");
+                return Err(JsThrow);
+            }
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
                 *elems = sorted;
             }

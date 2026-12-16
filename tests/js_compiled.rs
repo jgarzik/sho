@@ -3203,3 +3203,82 @@ fn es_wtf16_keys_bigint_asintn_and_generator_new_target() {
     );
     assert_eq!(out, "[true,true,true]");
 }
+
+#[test]
+fn es_typed_array_large_slice_detach_array_seal_freeze_json_and_timer_errors() {
+    let replies = eval_batch(&[
+        r#"
+        'use strict';
+
+        // 1. ArrayBuffer.prototype.slice throws TypeError (never panics) if valueOf detaches buffer
+        const wm = new WebAssembly.Memory({ initial: 1 });
+        let sliceDetachErr = false;
+        try {
+            wm.buffer.slice({ valueOf() { wm.grow(1); return 0; } });
+        } catch (e) {
+            sliceDetachErr = e instanceof TypeError;
+        }
+
+        // 2. TypedArray.prototype.set and sort succeed cleanly on >16,384 elements (O(1) shadow stack)
+        const srcU8 = new Uint8Array(20000);
+        for (let i = 0; i < 20000; i++) srcU8[i] = i & 0xff;
+        const dstU8 = new Uint8Array(20000);
+        dstU8.set(srcU8);
+        const f64 = new Float64Array(20000);
+        for (let i = 0; i < 20000; i++) f64[i] = 20000 - i;
+        f64.sort();
+        const taLargeOk =
+            dstU8[0] === 0 && dstU8[12345] === (12345 & 0xff) && dstU8[19999] === (19999 & 0xff) &&
+            f64[0] === 1 && f64[19999] === 20000;
+
+        // 3. Object.seal on Array keeps existing elements writable, blocks add/delete/reconfigure
+        const sealed = Object.seal([1, 2, 3]);
+        sealed[0] = 55;
+        let sealDelErr = false, sealPushErr = false, sealPopErr = false;
+        try { delete sealed[0]; } catch (e) { sealDelErr = e instanceof TypeError; }
+        try { sealed.push(4); } catch (e) { sealPushErr = e instanceof TypeError; }
+        try { sealed.pop(); } catch (e) { sealPopErr = e instanceof TypeError; }
+        const sealOk =
+            sealed[0] === 55 &&
+            Object.isSealed(sealed) &&
+            !Object.isFrozen(sealed) &&
+            sealDelErr && sealPushErr && sealPopErr;
+
+        // 4. Frozen arrays and cached tagged-template arrays reject all Array.prototype mutators
+        const frozen = Object.freeze([3, 1, 2]);
+        let fPush = false, fPop = false, fShift = false, fUnshift = false, fRev = false, fSort = false, fSplice = false;
+        try { frozen.push(4); } catch (e) { fPush = e instanceof TypeError; }
+        try { frozen.pop(); } catch (e) { fPop = e instanceof TypeError; }
+        try { frozen.shift(); } catch (e) { fShift = e instanceof TypeError; }
+        try { frozen.unshift(0); } catch (e) { fUnshift = e instanceof TypeError; }
+        try { frozen.reverse(); } catch (e) { fRev = e instanceof TypeError; }
+        try { frozen.sort(); } catch (e) { fSort = e instanceof TypeError; }
+        try { frozen.splice(0, 1); } catch (e) { fSplice = e instanceof TypeError; }
+        function tag(s) {
+            let err = false;
+            try { s.push('x'); } catch (e) { err = e instanceof TypeError; }
+            return err && s.length === 1 && s[0] === 'a';
+        }
+        const freezeOk =
+            fPush && fPop && fShift && fUnshift && fRev && fSort && fSplice &&
+            frozen[0] === 3 && tag`a` && tag`a`;
+
+        // 5. JSON.stringify does not silently truncate huge arrays (throws RangeError over hard cap)
+        const hugeProxyArr = new Proxy([], {
+            get(t, k) { return k === 'length' ? 1e12 : undefined; }
+        });
+        let jsonRangeErr = false;
+        try { JSON.stringify(hugeProxyArr); } catch (e) { jsonRangeErr = e instanceof RangeError; }
+
+        JSON.stringify([sliceDetachErr, taLargeOk, sealOk, freezeOk, jsonRangeErr]);
+        "#,
+        // 6. Uncaught exception inside setTimeout propagates as Error reply instead of silent success
+        "setTimeout(() => { throw new Error('timer-boom'); }, 1); 'scheduled'",
+    ]);
+    assert_eq!(replies[0], "[true,true,true,true,true]");
+    assert!(
+        replies[1].starts_with("Error:") && replies[1].contains("timer-boom"),
+        "expected timer error reply, got: {}",
+        replies[1]
+    );
+}

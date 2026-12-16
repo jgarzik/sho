@@ -306,4 +306,22 @@ fn es_module_mjs_files_and_input_type_module() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "true 321 2\n");
+
+    // Uncaught exception inside `setTimeout` must exit non-zero and surface the error.
+    let out = run_sho(
+        &[
+            "-e",
+            "setTimeout(() => { throw new Error('cli-timer-fail'); }, 1);",
+        ],
+        None,
+    );
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit on timer throw"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cli-timer-fail"),
+        "expected timer error on stderr, got: {stderr}"
+    );
 }
