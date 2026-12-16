@@ -293,6 +293,7 @@ pub enum LinkError {
     InvalidExnRef {
         index: usize,
     },
+    ReservedModuleName(String),
     Memory(MemoryError),
     Trap(Trap),
 }
@@ -339,6 +340,12 @@ impl fmt::Display for LinkError {
             ),
             Self::InvalidExnRef { index } => {
                 write!(f, "argument {index} references an unknown exception handle")
+            }
+            Self::ReservedModuleName(name) => {
+                write!(
+                    f,
+                    "linked module name `{name}` is reserved for the kernel ABI"
+                )
             }
             Self::Memory(e) => write!(f, "{e}"),
             Self::Trap(t) => write!(f, "{t}"),
@@ -2907,6 +2914,7 @@ impl Store {
 /// wrapper over a [`Store`]).
 pub struct Instance {
     store: Box<Store>,
+    linked_ids: Vec<InstanceId>,
     id: InstanceId,
 }
 
@@ -2933,11 +2941,44 @@ impl Instance {
     ) -> Result<Box<Self>, LinkError> {
         let mut store = Box::new(Store::new(config));
         let id = store.instantiate_unstarted(compiled, imports)?;
-        Ok(Box::new(Self { store, id }))
+        Ok(Box::new(Self {
+            store,
+            linked_ids: Vec::new(),
+            id,
+        }))
     }
 
-    /// Executes the module's `start` function at most once.
+    /// Instantiates `linked_modules` in order inside the same [`Store`],
+    /// exposing each library's exports under its configured module name to
+    /// subsequent libraries and the primary `compiled` module, without running
+    /// any `start` functions yet.
+    pub(crate) fn instantiate_unstarted_with_links(
+        compiled: Arc<CompiledModule>,
+        linked_modules: &[(String, Arc<CompiledModule>)],
+        mut imports: Imports,
+        config: InstanceConfig,
+    ) -> Result<Box<Self>, LinkError> {
+        let mut store = Box::new(Store::new(config));
+        let mut linked_ids = Vec::with_capacity(linked_modules.len());
+        for (mod_name, lib_mod) in linked_modules {
+            let lib_id = store.instantiate_unstarted(Arc::clone(lib_mod), &imports)?;
+            imports.add_instance(mod_name.clone(), &store, lib_id);
+            linked_ids.push(lib_id);
+        }
+        let id = store.instantiate_unstarted(compiled, &imports)?;
+        Ok(Box::new(Self {
+            store,
+            linked_ids,
+            id,
+        }))
+    }
+
+    /// Executes linked library `start` functions (in declaration order)
+    /// followed by the primary module's `start` function, each at most once.
     pub(crate) fn run_start(&mut self) -> Result<(), Trap> {
+        for &lib_id in &self.linked_ids {
+            self.store.run_start(lib_id)?;
+        }
         self.store.run_start(self.id)
     }
 

@@ -217,6 +217,15 @@ pub struct DomainSpec {
     pub args: Vec<Val>,
     pub config: InstanceConfig,
     pub extra_imports: Imports,
+    /// Library WebAssembly modules instantiated in the same [`Store`] before
+    /// `module`, exposing their exports under the given import module name in
+    /// declaration order.
+    ///
+    /// Linked libraries share the domain's fuel budget, cancellation flag, and
+    /// fiber stack while retaining independent linear memories unless
+    /// explicitly shared. The `"sho"` module name is reserved for the kernel
+    /// ABI.
+    pub linked_modules: Vec<(String, Arc<CompiledModule>)>,
     pub caps: CapTable,
     pub stack_bytes: usize,
     /// Maximum byte length accepted for a single `OP_LOG` entry (default: 64 KiB).
@@ -245,6 +254,7 @@ impl DomainSpec {
             args: Vec::new(),
             config: InstanceConfig::default(),
             extra_imports: Imports::new(),
+            linked_modules: Vec::new(),
             caps: CapTable::new(),
             stack_bytes: DEFAULT_FIBER_STACK_BYTES,
             max_log_message_bytes: DEFAULT_MAX_LOG_MESSAGE_BYTES,
@@ -255,6 +265,18 @@ impl DomainSpec {
             max_dynamic_module_bytes: DEFAULT_MAX_DYNAMIC_MODULE_BYTES,
             max_dynamic_code_bytes: DEFAULT_MAX_DYNAMIC_CODE_BYTES,
         }
+    }
+
+    /// Appends a same-`Store` library module whose exports are exposed to
+    /// subsequent linked libraries and the primary module under
+    /// `import_module`.
+    pub fn with_linked_module(
+        mut self,
+        import_module: impl Into<String>,
+        module: Arc<CompiledModule>,
+    ) -> Self {
+        self.linked_modules.push((import_module.into(), module));
+        self
     }
 }
 
@@ -939,6 +961,12 @@ impl Kernel {
             spec.max_dynamic_code_bytes,
         )));
 
+        for (mod_name, _) in &spec.linked_modules {
+            if mod_name == "sho" {
+                return Err(LinkError::ReservedModuleName(mod_name.clone()));
+            }
+        }
+
         let mut imports = spec.extra_imports;
         register_kernel_abi(
             &mut imports,
@@ -948,7 +976,16 @@ impl Kernel {
             Arc::clone(&dynamic_code),
         );
 
-        let mut instance = Instance::instantiate_unstarted(spec.module, &imports, spec.config)?;
+        let mut instance = if spec.linked_modules.is_empty() {
+            Instance::instantiate_unstarted(spec.module, &imports, spec.config)?
+        } else {
+            Instance::instantiate_unstarted_with_links(
+                spec.module,
+                &spec.linked_modules,
+                imports,
+                spec.config,
+            )?
+        };
         let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
         let cancelled = Arc::new(AtomicBool::new(false));
         instance.set_stack_bounds(stack.bounds());
@@ -5259,5 +5296,304 @@ mod tests {
         assert_eq!(outcome.stats.dynamic_compiles, 2);
         assert!(outcome.stats.dynamic_wasm_bytes > 0);
         assert!(outcome.stats.fuel_consumed > 0);
+    }
+
+    #[test]
+    fn linked_modules_share_store_and_fuel_with_isolated_memories_and_ordered_start() {
+        let kernel = Kernel::new(1);
+
+        // Library A ("lib_a"): own 1-page memory, `start` writes 10 to mem[0],
+        // exports `get_a() -> i32`, `set_a(i32)`, and `spin()`.
+        let mut lib_a = Module::default();
+        lib_a.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        }); // 0: () -> ()
+        lib_a.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        }); // 1: () -> i32
+        lib_a.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![],
+        }); // 2: (i32) -> ()
+        lib_a.functions = vec![0, 1, 2, 0];
+        lib_a.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+                is_64: false,
+            },
+        });
+        lib_a.start = Some(0);
+        lib_a.exports.push(Export {
+            name: "get_a".into(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        lib_a.exports.push(Export {
+            name: "set_a".into(),
+            kind: ExportKind::Func,
+            index: 2,
+        });
+        lib_a.exports.push(Export {
+            name: "spin".into(),
+            kind: ExportKind::Func,
+            index: 3,
+        });
+        // fn 0 (start): mem[0] = 10
+        lib_a.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::I32Const(10),
+                Instr::I32Store(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::End,
+            ],
+        });
+        // fn 1 (get_a): return mem[0]
+        lib_a.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::I32Load(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::End,
+            ],
+        });
+        // fn 2 (set_a): mem[0] = param 0
+        lib_a.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::LocalGet(0),
+                Instr::I32Store(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::End,
+            ],
+        });
+        // fn 3 (spin): infinite loop to verify shared fuel metering
+        lib_a.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Loop(BlockType::Empty),
+                Instr::Br(0),
+                Instr::End,
+                Instr::End,
+            ],
+        });
+        let compiled_a = compile(lib_a);
+
+        // Library B ("lib_b"): imports lib_a.get_a and lib_a.set_a; `start`
+        // multiplies lib_a's mem[0] by 3 (10 -> 30), proving lib_a.start ran
+        // before lib_b.start. Exports `read_b() -> i32` reading its own mem[0].
+        let mut lib_b = Module::default();
+        lib_b.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        }); // 0: () -> i32
+        lib_b.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![],
+        }); // 1: (i32) -> ()
+        lib_b.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        }); // 2: () -> ()
+        lib_b.imports.push(Import {
+            module: "lib_a".into(),
+            name: "get_a".into(),
+            desc: ImportDesc::Func(0),
+        }); // func 0
+        lib_b.imports.push(Import {
+            module: "lib_a".into(),
+            name: "set_a".into(),
+            desc: ImportDesc::Func(1),
+        }); // func 1
+        lib_b.functions = vec![2, 0]; // func 2 (start), func 3 (read_b)
+        lib_b.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+                is_64: false,
+            },
+        });
+        lib_b.start = Some(2);
+        lib_b.exports.push(Export {
+            name: "read_b".into(),
+            kind: ExportKind::Func,
+            index: 3,
+        });
+        // func 2 (start): lib_a.set_a(lib_a.get_a() * 3); own mem[0] = 7
+        lib_b.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Call(0),
+                Instr::I32Const(3),
+                Instr::I32Mul,
+                Instr::Call(1),
+                Instr::I32Const(0),
+                Instr::I32Const(7),
+                Instr::I32Store(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::End,
+            ],
+        });
+        // func 3 (read_b): return own mem[0]
+        lib_b.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::I32Load(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::End,
+            ],
+        });
+        let compiled_b = compile(lib_b);
+
+        // Primary module: own 1-page memory, imports lib_a.{get_a, set_a, spin}
+        // and lib_b.read_b. `start` writes 5 to its own mem[0] and adds 2 to lib_a (30 -> 32).
+        // `run(mode)`:
+        //   mode == 0 -> returns own_mem[0] + lib_b.read_b() + lib_a.get_a() = 5 + 7 + 32 = 44
+        //   mode == 1 -> calls lib_a.spin()
+        let mut primary = Module::default();
+        primary.types.push(FuncType {
+            params: vec![],
+            results: vec![ValType::I32],
+        }); // 0: () -> i32
+        primary.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![],
+        }); // 1: (i32) -> ()
+        primary.types.push(FuncType {
+            params: vec![],
+            results: vec![],
+        }); // 2: () -> ()
+        primary.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        }); // 3: (i32) -> i32
+        primary.imports.push(Import {
+            module: "lib_a".into(),
+            name: "get_a".into(),
+            desc: ImportDesc::Func(0),
+        }); // 0
+        primary.imports.push(Import {
+            module: "lib_a".into(),
+            name: "set_a".into(),
+            desc: ImportDesc::Func(1),
+        }); // 1
+        primary.imports.push(Import {
+            module: "lib_a".into(),
+            name: "spin".into(),
+            desc: ImportDesc::Func(2),
+        }); // 2
+        primary.imports.push(Import {
+            module: "lib_b".into(),
+            name: "read_b".into(),
+            desc: ImportDesc::Func(0),
+        }); // 3
+        primary.functions = vec![2, 3]; // 4 = start, 5 = run
+        primary.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+                is_64: false,
+            },
+        });
+        primary.start = Some(4);
+        primary.exports.push(Export {
+            name: "run".into(),
+            kind: ExportKind::Func,
+            index: 5,
+        });
+        // func 4 (start): own mem[0] = 5; lib_a.set_a(lib_a.get_a() + 2)
+        primary.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::I32Const(0),
+                Instr::I32Const(5),
+                Instr::I32Store(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::Call(0),
+                Instr::I32Const(2),
+                Instr::I32Add,
+                Instr::Call(1),
+                Instr::End,
+            ],
+        });
+        // func 5 (run)
+        primary.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::If(BlockType::Empty),
+                Instr::Call(2),
+                Instr::End,
+                Instr::I32Const(0),
+                Instr::I32Load(MemArg {
+                    align: 2,
+                    offset: 0,
+                    mem_idx: 0,
+                }),
+                Instr::Call(3),
+                Instr::I32Add,
+                Instr::Call(0),
+                Instr::I32Add,
+                Instr::End,
+            ],
+        });
+        let compiled_primary = compile(primary);
+
+        // 1. Happy path: ordered `start` + 3 separate linear memories at offset 0.
+        let mut spec = DomainSpec::new(Arc::clone(&compiled_primary), "run")
+            .with_linked_module("lib_a", Arc::clone(&compiled_a))
+            .with_linked_module("lib_b", Arc::clone(&compiled_b));
+        spec.args = vec![Val::I32(0)];
+        let outcome = kernel.spawn(spec).unwrap().join();
+        assert_eq!(outcome.result, Ok(vec![Val::I32(44)]));
+
+        // 2. Shared fuel budget: infinite loop inside linked library traps OutOfFuel.
+        let mut fuel_spec = DomainSpec::new(Arc::clone(&compiled_primary), "run")
+            .with_linked_module("lib_a", Arc::clone(&compiled_a))
+            .with_linked_module("lib_b", Arc::clone(&compiled_b));
+        fuel_spec.args = vec![Val::I32(1)];
+        fuel_spec.config.fuel_budget = 2_000;
+        let fuel_outcome = kernel.spawn(fuel_spec).unwrap().join();
+        assert_eq!(fuel_outcome.result, Err(Trap::OutOfFuel));
+
+        // 3. Reserved module name "sho" is rejected explicitly.
+        let bad_name_spec = DomainSpec::new(Arc::clone(&compiled_primary), "run")
+            .with_linked_module("sho", Arc::clone(&compiled_a));
+        assert!(matches!(
+            kernel.spawn(bad_name_spec),
+            Err(LinkError::ReservedModuleName(ref name)) if name == "sho"
+        ));
+
+        // 4. Missing linked library fails fast with LinkError::MissingImport.
+        let missing_spec = DomainSpec::new(compiled_primary, "run");
+        assert!(matches!(
+            kernel.spawn(missing_spec),
+            Err(LinkError::MissingImport { ref module, .. }) if module == "lib_a"
+        ));
     }
 }
