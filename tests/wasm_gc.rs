@@ -432,3 +432,379 @@ fn smp_kernel_fibers_preserve_live_gc_objects_across_preemption() {
         );
     }
 }
+
+/// Regression test for review finding #1: `rt_call_host` must keep caller JIT
+/// frames and host args/results rooted while boxing `Val::ExternRef(Some(_))`
+/// return values (which may trigger automatic GC).
+#[test]
+fn rt_call_host_result_boxing_preserves_caller_gc_frames_and_results() {
+    let module = compile_wat(
+        r#"
+        (module
+          (type $box (struct (field $v i32)))
+          (type $arr (array (mut i64)))
+          (import "env" "bounce" (func $bounce (param anyref) (result externref anyref)))
+
+          (func (export "run") (result i32)
+            (local $keep (ref $box))
+            (local $ret_ext externref)
+            (local $ret_any anyref)
+            (local.set $keep (struct.new $box (i32.const 42)))
+            ;; Push heap usage right up to the 2048-byte GC threshold so boxing
+            ;; `Val::ExternRef(Some(7))` in `rt_call_host` triggers `collect_gc()`.
+            (drop (array.new_default $arr (i32.const 240)))
+            (call $bounce (struct.new $box (i32.const 99)))
+            (local.set $ret_any)
+            (local.set $ret_ext)
+            (if (ref.is_null (local.get $ret_ext))
+              (then (unreachable))
+            )
+            (i32.add
+              (struct.get $box $v (local.get $keep))
+              (struct.get $box $v (ref.cast (ref $box) (local.get $ret_any))))
+          )
+        )
+        "#,
+    );
+
+    let mut store = Store::new(InstanceConfig {
+        max_gc_bytes: 2048,
+        ..InstanceConfig::default()
+    });
+    let mut imports = Imports::new();
+    imports.add_func(
+        "env",
+        "bounce",
+        vec![ValType::ANYREF],
+        vec![ValType::EXTERNREF, ValType::ANYREF],
+        |_caller, args, rets| {
+            rets[0] = Val::ExternRef(Some(7));
+            rets[1] = args[0];
+            Ok(())
+        },
+    );
+
+    let inst = store.instantiate(module, &imports).unwrap();
+    let out = store.call(inst, "run", &[]).unwrap();
+    assert_eq!(out, vec![Val::I32(141)]);
+    assert!(
+        store.gc_cycles() >= 1,
+        "expected automatic GC during ExternRef result boxing"
+    );
+}
+
+/// Regression test for review finding #2: oversized `array.new_default` /
+/// `array.new` in both runtime instructions and global initializers must fail
+/// quota checks BEFORE allocating backing storage.
+#[test]
+fn oversized_array_new_rejects_before_backing_allocation() {
+    let runtime_mod = compile_wat(
+        r#"
+        (module
+          (type $a64 (array (mut i64)))
+          (func (export "boom") (result anyref)
+            (array.new_default $a64 (i32.const 0x7fffffff))
+          )
+        )
+        "#,
+    );
+    let mut store = Store::new(InstanceConfig::default());
+    let inst = store.instantiate(runtime_mod, &Imports::new()).unwrap();
+    let err = store.call(inst, "boom", &[]).unwrap_err();
+    assert!(
+        matches!(err, LinkError::Trap(Trap::HostError(ref msg)) if msg.contains("quota")),
+        "expected quota trap, got {err:?}"
+    );
+
+    let const_mod = compile_wat(
+        r#"
+        (module
+          (type $a128 (array (mut v128)))
+          (global (ref $a128) (array.new_default $a128 (i32.const 0x7fffffff)))
+        )
+        "#,
+    );
+    let mut store2 = Store::new(InstanceConfig::default());
+    assert!(matches!(
+        store2.instantiate(const_mod, &Imports::new()),
+        Err(LinkError::GcQuotaExceeded)
+    ));
+}
+
+/// Regression test for review finding #3: static AOT rejects WasmGC modules
+/// explicitly rather than emitting empty func placeholders or under-sizing `call_args`.
+#[test]
+fn aot_rejects_wasmgc_modules_explicitly() {
+    let buf = wast::parser::ParseBuffer::new(
+        r#"
+        (module
+          (type $s (struct (field i32) (field i32) (field i32) (field i32)
+                           (field i32) (field i32) (field i32) (field i32)))
+          (func (export "mk") (result anyref)
+            (struct.new_default $s)
+          )
+        )
+        "#,
+    )
+    .unwrap();
+    let mut parsed: wast::Wat<'_> = wast::parser::parse(&buf).unwrap();
+    let wasm_bytes = parsed.encode().unwrap();
+    let tmp = std::env::temp_dir().join("sho_aot_gc_reject_test");
+    let err = sho::aot::emit_builtin_from_bytes("gc_reject", &wasm_bytes, &tmp).unwrap_err();
+    assert!(
+        matches!(err, sho::aot::AotError::UnsupportedFeature(_)),
+        "expected AotError::UnsupportedFeature, got {err:?}"
+    );
+}
+
+/// Regression test for review finding #4: boxing multiple `Val::ExternRef`s in
+/// `Store::new_exception` and `Store::call` arguments must preserve earlier
+/// boxed values and later unrooted `Val::GcRef` inputs across automatic GC.
+#[test]
+fn boxing_externref_in_new_exception_and_call_args_preserves_siblings() {
+    let module = compile_wat(
+        r#"
+        (module
+          (type $box (struct (field $v i32)))
+          (type $arr (array (mut i64)))
+          (func (export "make_box") (param i32) (result anyref)
+            (struct.new $box (local.get 0))
+          )
+          (func (export "churn") (param i32)
+            (drop (array.new_default $arr (local.get 0)))
+          )
+          (func (export "check_args") (param externref anyref) (result i32)
+            (if (ref.is_null (local.get 0))
+              (then (unreachable))
+            )
+            (struct.get $box $v (ref.cast (ref $box) (local.get 1)))
+          )
+        )
+        "#,
+    );
+
+    let mut store = Store::new(InstanceConfig {
+        max_gc_bytes: 2048,
+        ..InstanceConfig::default()
+    });
+    let inst = store.instantiate(module, &Imports::new()).unwrap();
+
+    // 1. `new_exception` with two ExternRefs when heap is 32 bytes below threshold
+    // (32 + 248*8 = 2016 bytes): boxing field 0 hits 2048, boxing field 1 triggers GC!
+    let tag = store
+        .new_tag(vec![ValType::EXTERNREF, ValType::EXTERNREF])
+        .unwrap();
+    store.collect_gc();
+    store.call(inst, "churn", &[Val::I32(248)]).unwrap();
+    let cycles_before_exn = store.gc_cycles();
+    let exn = store
+        .new_exception(tag, &[Val::ExternRef(Some(11)), Val::ExternRef(Some(22))])
+        .unwrap();
+    assert!(
+        store.gc_cycles() > cycles_before_exn,
+        "expected GC during new_exception ExternRef boxing"
+    );
+    let fields = store.exception_fields(exn).unwrap();
+    assert_eq!(
+        fields,
+        vec![Val::ExternRef(Some(11)), Val::ExternRef(Some(22))]
+    );
+
+    // 2. `store.call` with `(ExternRef(Some(5)), unrooted_gc_ref)`:
+    // 244*8 + 32 = 1984 (after GC from exn, keep live exn's 64 bytes in mind:
+    // 64 + 1984 = 2048, so use 236*8 + 32 = 1920 -> 1920+64 = 1984; + box(48) = 2032;
+    // then boxing ExternRef(Some(5)) (32 bytes) -> 2064 > 2048 triggers GC!).
+    store.collect_gc();
+    store.call(inst, "churn", &[Val::I32(236)]).unwrap();
+    let unrooted = store.call(inst, "make_box", &[Val::I32(77)]).unwrap()[0];
+    let cycles_before_call = store.gc_cycles();
+    let out = store
+        .call(inst, "check_args", &[Val::ExternRef(Some(5)), unrooted])
+        .unwrap();
+    assert!(
+        store.gc_cycles() > cycles_before_call,
+        "expected GC during store.call ExternRef arg boxing"
+    );
+    assert_eq!(out, vec![Val::I32(77)]);
+}
+
+/// Regression test for review finding #5: `unreachable; array.new_fixed 0 0xffffffff`
+/// must validate in O(1) time without looping 2^32 times.
+#[test]
+fn unreachable_array_new_fixed_u32_max_validates_quickly() {
+    use sho::binary::{
+        ArrayType, CompositeType, FieldType, FuncBody, FuncType, Module, StorageType, SubType,
+    };
+    use sho::validate::validate_module;
+
+    let mut m = Module::default();
+    m.types.push(SubType {
+        is_final: true,
+        supers: vec![],
+        composite: CompositeType::Array(ArrayType {
+            element: FieldType {
+                storage: StorageType::Val(ValType::I32),
+                mutable: false,
+            },
+        }),
+    });
+    m.types.push(SubType::func(FuncType {
+        params: vec![],
+        results: vec![],
+    }));
+    m.functions.push(1);
+    let mut body = vec![sho::binary::Instr::Unreachable];
+    for _ in 0..16 {
+        body.push(sho::binary::Instr::Gc(sho::GcInstr::ArrayNewFixed {
+            type_idx: 0,
+            len: u32::MAX,
+        }));
+        body.push(sho::binary::Instr::Drop);
+    }
+    body.push(sho::binary::Instr::End);
+    m.codes.push(FuncBody {
+        locals: vec![],
+        body,
+    });
+
+    let start = std::time::Instant::now();
+    validate_module(m).expect("valid unreachable array.new_fixed");
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "unreachable array.new_fixed took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+/// Regression test for review finding #6: `Store::new_func` and `Store::new_tag`
+/// reject `HeapType::Concrete` cleanly instead of panicking or aliasing `RecGroupIdx(0)`.
+#[test]
+fn standalone_host_func_and_tag_reject_concrete_heap_types() {
+    use sho::{HeapType, RefType};
+
+    let mut store = Store::new(InstanceConfig::default());
+    let concrete0 = ValType::Ref(RefType::new(true, HeapType::Concrete(0)));
+    let concrete3 = ValType::Ref(RefType::new(true, HeapType::Concrete(3)));
+
+    assert!(matches!(
+        store.new_func(vec![concrete0], vec![], |_, _, _| Ok(())),
+        Err(LinkError::ArgumentTypeMismatch { .. })
+    ));
+    assert!(matches!(
+        store.new_func(vec![], vec![concrete3], |_, _, _| Ok(())),
+        Err(LinkError::ArgumentTypeMismatch { .. })
+    ));
+    assert!(matches!(
+        store.new_tag(vec![concrete0]),
+        Err(LinkError::ArgumentTypeMismatch { .. })
+    ));
+}
+
+/// Regression test for review finding #8: host functions and standalone host
+/// tags satisfy open `(sub (func ...))` imports and `call_indirect` / `call_ref`.
+#[test]
+fn host_func_and_tag_link_against_non_final_sub_types_and_call_indirect() {
+    let module = compile_wat(
+        r#"
+        (module
+          (type $t1 (sub (func (param i32) (result i32))))
+          (type $t2 (sub $t1 (func (param i32) (result i32))))
+          (type $etag (sub (func (param i32))))
+
+          (import "env" "add_func_cb" (func $f_sub (type $t2)))
+          (import "env" "handle_cb" (func $f_open (type $t1)))
+          (import "env" "open_tag" (tag $e (type $etag)))
+
+          (table $t 2 2 funcref)
+          (elem (i32.const 0) $f_sub $f_open)
+
+          (func (export "run") (param $x i32) (result i32)
+            (local $acc i32)
+            (local.set $acc (call_indirect $t (type $t1) (local.get $x) (i32.const 0)))
+            (local.set $acc
+              (i32.add
+                (local.get $acc)
+                (call_indirect $t (type $t1) (local.get $x) (i32.const 1))))
+            (local.set $acc
+              (i32.add
+                (local.get $acc)
+                (call_ref $t2 (local.get $x) (ref.func $f_sub))))
+            (i32.add
+              (local.get $acc)
+              (block $caught (result i32)
+                (try_table (catch $e $caught)
+                  (throw $e (i32.const 5))
+                )
+                (i32.const 0)
+              ))
+          )
+        )
+        "#,
+    );
+
+    let mut store = Store::new(InstanceConfig::default());
+    let handle_cb = store
+        .new_func(vec![ValType::I32], vec![ValType::I32], |_, args, rets| {
+            rets[0] = Val::I32(args[0].as_i32().unwrap() + 10);
+            Ok(())
+        })
+        .unwrap();
+    let open_tag = store.new_tag(vec![ValType::I32]).unwrap();
+
+    let mut imports = Imports::new();
+    imports.add_func(
+        "env",
+        "add_func_cb",
+        vec![ValType::I32],
+        vec![ValType::I32],
+        |_, args, rets| {
+            rets[0] = Val::I32(args[0].as_i32().unwrap() * 2);
+            Ok(())
+        },
+    );
+    imports.add_func_handle("env", "handle_cb", handle_cb);
+    imports.add_tag("env", "open_tag", open_tag);
+
+    let inst = store.instantiate(module, &imports).unwrap();
+    let res = store.call(inst, "run", &[Val::I32(7)]).unwrap();
+    // (7*2) + (7+10) + (7*2) + 5 = 14 + 17 + 14 + 5 = 50
+    assert_eq!(res, vec![Val::I32(50)]);
+}
+
+/// Regression test for review finding #9: validator rejects hand-built modules
+/// whose `rec_groups` and flat `types` lists disagree.
+#[test]
+fn validator_rejects_inconsistent_rec_groups_and_types() {
+    use sho::binary::{
+        CompositeType, FieldType, Module, RecGroup, StorageType, StructType, SubType,
+    };
+    use sho::validate::{ValidateError, validate_module};
+
+    let f_i32 = FieldType {
+        storage: StorageType::Val(ValType::I32),
+        mutable: false,
+    };
+    let s1 = SubType {
+        is_final: true,
+        supers: vec![],
+        composite: CompositeType::Struct(StructType {
+            fields: vec![f_i32],
+        }),
+    };
+    let s8 = SubType {
+        is_final: true,
+        supers: vec![],
+        composite: CompositeType::Struct(StructType {
+            fields: vec![f_i32; 8],
+        }),
+    };
+    let m = Module {
+        rec_groups: vec![RecGroup { types: vec![s1] }],
+        types: vec![s8],
+        ..Module::default()
+    };
+    assert!(matches!(
+        validate_module(m),
+        Err(ValidateError::InvalidTypeDefinition(_))
+    ));
+}

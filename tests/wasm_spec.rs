@@ -46,13 +46,25 @@ fn is_deferred_core3_feature(err: &CompileError) -> bool {
 
 fn make_spectest_imports(store: &mut Store) -> Imports {
     let mut imports = Imports::new();
-    let p0 = store.new_func(vec![], vec![], |_, _, _| Ok(()));
-    let p_i32 = store.new_func(vec![ValType::I32], vec![], |_, _, _| Ok(()));
-    let p_i64 = store.new_func(vec![ValType::I64], vec![], |_, _, _| Ok(()));
-    let p_f32 = store.new_func(vec![ValType::F32], vec![], |_, _, _| Ok(()));
-    let p_f64 = store.new_func(vec![ValType::F64], vec![], |_, _, _| Ok(()));
-    let p_i32_f32 = store.new_func(vec![ValType::I32, ValType::F32], vec![], |_, _, _| Ok(()));
-    let p_f64_f64 = store.new_func(vec![ValType::F64, ValType::F64], vec![], |_, _, _| Ok(()));
+    let p0 = store.new_func(vec![], vec![], |_, _, _| Ok(())).unwrap();
+    let p_i32 = store
+        .new_func(vec![ValType::I32], vec![], |_, _, _| Ok(()))
+        .unwrap();
+    let p_i64 = store
+        .new_func(vec![ValType::I64], vec![], |_, _, _| Ok(()))
+        .unwrap();
+    let p_f32 = store
+        .new_func(vec![ValType::F32], vec![], |_, _, _| Ok(()))
+        .unwrap();
+    let p_f64 = store
+        .new_func(vec![ValType::F64], vec![], |_, _, _| Ok(()))
+        .unwrap();
+    let p_i32_f32 = store
+        .new_func(vec![ValType::I32, ValType::F32], vec![], |_, _, _| Ok(()))
+        .unwrap();
+    let p_f64_f64 = store
+        .new_func(vec![ValType::F64, ValType::F64], vec![], |_, _, _| Ok(()))
+        .unwrap();
     imports.add_func_handle("spectest", "print", p0);
     imports.add_func_handle("spectest", "print_i32", p_i32);
     imports.add_func_handle("spectest", "print_i64", p_i64);

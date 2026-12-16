@@ -522,12 +522,51 @@ impl TypeRegistry {
         Ok(module_ids)
     }
 
+    /// Resolves a standalone host [`FuncType`] containing only abstract or
+    /// primitive value types (rejecting any module-local [`HeapType::Concrete`]).
+    pub fn resolve_standalone_func_type(
+        &self,
+        ft: &FuncType,
+    ) -> Result<CanonFuncType, TypeRegistryError> {
+        let mut params = Vec::with_capacity(ft.params.len());
+        for &vt in &ft.params {
+            if let ValType::Ref(rt) = vt
+                && let HeapType::Concrete(idx) = rt.heap
+            {
+                return Err(TypeRegistryError::UnknownTypeIndex(idx));
+            }
+            let cvt = self
+                .resolve_val_type(vt, &[])
+                .ok_or(TypeRegistryError::UnknownTypeIndex(0))?;
+            params.push(cvt);
+        }
+        let mut results = Vec::with_capacity(ft.results.len());
+        for &vt in &ft.results {
+            if let ValType::Ref(rt) = vt
+                && let HeapType::Concrete(idx) = rt.heap
+            {
+                return Err(TypeRegistryError::UnknownTypeIndex(idx));
+            }
+            let cvt = self
+                .resolve_val_type(vt, &[])
+                .ok_or(TypeRegistryError::UnknownTypeIndex(0))?;
+            results.push(cvt);
+        }
+        Ok(CanonFuncType {
+            params: params.into_boxed_slice(),
+            results: results.into_boxed_slice(),
+        })
+    }
+
     /// Convenience helper registering a standalone non-recursive function type
-    /// (for host functions and legacy unit tests).
+    /// (for host functions and legacy unit tests). Rejects module-local
+    /// [`HeapType::Concrete`] indices explicitly so they never alias the
+    /// singleton rec-group self-reference.
     pub fn register_func_type(
         &mut self,
         ft: &FuncType,
     ) -> Result<CanonicalTypeId, TypeRegistryError> {
+        let _ = self.resolve_standalone_func_type(ft)?;
         let group = RecGroup {
             types: vec![SubType {
                 is_final: true,
@@ -537,6 +576,24 @@ impl TypeRegistry {
         };
         let ids = self.register_rec_groups(&[group])?;
         Ok(ids[0])
+    }
+
+    /// Returns `true` if a standalone host function/tag with canonical signature
+    /// `host_ft` structurally matches `expected` when `expected` is a singleton
+    /// non-subtype function declaration (`(sub (func ...))` or `(sub final (func ...))`).
+    #[inline]
+    pub fn is_standalone_structural_match(
+        &self,
+        host_ft: &CanonFuncType,
+        expected: CanonicalTypeId,
+    ) -> bool {
+        let Some(entry) = self.get(expected) else {
+            return false;
+        };
+        if entry.rec_group_len != 1 || entry.super_type.is_some() {
+            return false;
+        }
+        entry.as_func() == Some(host_ft)
     }
 
     /// Resolves a module-local [`HeapType`] into a [`CanonHeapType`].

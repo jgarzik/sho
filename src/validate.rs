@@ -420,6 +420,19 @@ pub fn validate_module_with_config(
         });
     }
 
+    // Reject hand-built modules whose `rec_groups` and flat `types` disagree.
+    if !module.rec_groups.is_empty()
+        && !module
+            .rec_groups
+            .iter()
+            .flat_map(|g| g.types.iter())
+            .eq(module.types.iter())
+    {
+        return Err(ValidateError::InvalidTypeDefinition(
+            "Module::rec_groups does not match Module::types".to_owned(),
+        ));
+    }
+
     // Canonicalize iso-recursive type groups and validate all Core 3.0 subtype declarations.
     let rec_groups = module.ensure_rec_groups();
     let mut type_registry = TypeRegistry::new();
@@ -1690,7 +1703,16 @@ impl<'a> FuncValidator<'a> {
                 let (cid, at) =
                     check_array_type_idx(self.ctx.registry, self.ctx.canon_types, type_idx)?;
                 let elem_ty = at.element.storage.unpack();
-                for _ in 0..len {
+                // In unreachable code once `vals.len() <= ctrl.height`, `pop_any`
+                // yields `StackVal::Unknown` with no state change; bound pops to
+                // the live operand count above `height` so `len = u32::MAX` validates
+                // in O(height) time instead of 2^32 iterations.
+                let to_pop = if self.current_ctrl().unreachable {
+                    (len as usize).min(self.vals.len().saturating_sub(self.current_ctrl().height))
+                } else {
+                    len as usize
+                };
+                for _ in 0..to_pop {
                     self.pop_expect(elem_ty)?;
                 }
                 self.push_val(CanonValType::Ref(CanonRefType::new(

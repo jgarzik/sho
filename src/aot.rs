@@ -157,6 +157,7 @@ pub enum AotError {
     Io(std::io::Error),
     Compile(CompileError),
     UnsupportedImportKind { module: String, name: String },
+    UnsupportedFeature(&'static str),
 }
 
 impl fmt::Display for AotError {
@@ -172,6 +173,9 @@ impl fmt::Display for AotError {
                     f,
                     "unsupported non-function import `{module}.{name}` in AOT"
                 )
+            }
+            Self::UnsupportedFeature(feat) => {
+                write!(f, "unsupported WebAssembly feature in AOT: {feat}")
             }
         }
     }
@@ -386,6 +390,7 @@ pub fn emit_builtin_from_bytes_with_config(
         decode_module_with_config(wasm_bytes, config.decode).map_err(CompileError::Decode)?;
     let validated = validate_module_with_config(decoded, DecodeConfig { ..config.decode })
         .map_err(CompileError::Validate)?;
+    check_aot_support(&validated)?;
     let pic = compile_to_pic(&validated, config)?;
     let module = validated.module();
 
@@ -907,6 +912,95 @@ fn validate_name(name: &str) -> Result<(), AotError> {
         || name.as_bytes()[0].is_ascii_digit()
     {
         return Err(AotError::InvalidName(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Rejects WasmGC, rec-group/subtyping, and typed-funcref modules in static
+/// AOT artifacts (which only serialize flat final function signatures).
+fn check_aot_support(validated: &crate::validate::ValidatedModule) -> Result<(), AotError> {
+    use crate::binary::{HeapType, Instr, RefType};
+
+    let is_legacy_ref =
+        |rt: RefType| rt == RefType::FUNCREF || rt == RefType::EXTERNREF || rt == RefType::EXNREF;
+    let is_legacy_val = |vt: ValType| match vt {
+        ValType::Ref(rt) => is_legacy_ref(rt),
+        _ => true,
+    };
+    let has_gc_instr = |instrs: &[Instr]| {
+        instrs.iter().any(|i| {
+            matches!(
+                i,
+                Instr::CallRef(_)
+                    | Instr::ReturnCallRef(_)
+                    | Instr::RefEq
+                    | Instr::RefAsNonNull
+                    | Instr::BrOnNull(_)
+                    | Instr::BrOnNonNull(_)
+                    | Instr::Gc(_)
+            ) || matches!(
+                i,
+                Instr::RefNull(ht) if !matches!(ht, HeapType::Func | HeapType::Extern | HeapType::Exn)
+            )
+        })
+    };
+
+    let module = validated.module();
+    if module.rec_groups.iter().any(|rg| rg.types.len() != 1) {
+        return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+    }
+    for st in &module.types {
+        if !st.is_final || !st.supers.is_empty() {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+        let Some(ft) = st.as_func() else {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        };
+        if !ft
+            .params
+            .iter()
+            .chain(ft.results.iter())
+            .all(|&t| is_legacy_val(t))
+        {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for tt in validated.tables() {
+        if !is_legacy_ref(tt.elem_type) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for gt in validated.globals() {
+        if !is_legacy_val(gt.val_type) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for elem in &module.elements {
+        if !is_legacy_ref(elem.elem_type) && elem.elem_type != RefType::new(false, HeapType::Func) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+        if let ElemItems::Exprs(exprs) = &elem.items
+            && exprs.iter().any(|e| has_gc_instr(e))
+        {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for g in &module.globals {
+        if has_gc_instr(&g.init) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for td in &module.tables {
+        if let Some(init) = &td.init
+            && has_gc_instr(init)
+        {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
+    }
+    for body in &module.codes {
+        if !body.locals.iter().all(|&t| is_legacy_val(t)) || has_gc_instr(&body.body) {
+            return Err(AotError::UnsupportedFeature("WasmGC / typed references"));
+        }
     }
     Ok(())
 }

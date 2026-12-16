@@ -1311,11 +1311,13 @@ struct FuncEntity {
     ty: FuncType,
     canon_type_id: CanonicalTypeId,
     canon_ty: CanonFuncType,
+    is_standalone_host: bool,
     kind: FuncKind,
 }
 
 struct TagEntity {
     canon_type_id: CanonicalTypeId,
+    is_standalone_host: bool,
     params: Arc<[ValType]>,
     canon_params: Box<[CanonValType]>,
 }
@@ -1996,12 +1998,15 @@ impl Store {
     }
 
     /// Registers a typed host function in this store and returns its [`FuncHandle`].
+    ///
+    /// Rejects module-local concrete heap types (`HeapType::Concrete`) with
+    /// [`LinkError::ArgumentTypeMismatch`].
     pub fn new_func<F>(
         &mut self,
         params: Vec<ValType>,
         results: Vec<ValType>,
         func: F,
-    ) -> FuncHandle
+    ) -> Result<FuncHandle, LinkError>
     where
         F: Fn(&mut HostCaller<'_>, &[Val], &mut [Val]) -> Result<(), HostError>
             + Send
@@ -2011,18 +2016,29 @@ impl Store {
         self.register_host_func(FuncType { params, results }, Arc::new(func))
     }
 
-    fn intern_standalone_func_type(&mut self, ty: &FuncType) -> (CanonicalTypeId, CanonFuncType) {
+    fn intern_standalone_func_type(
+        &mut self,
+        ty: &FuncType,
+    ) -> Result<(CanonicalTypeId, CanonFuncType), LinkError> {
+        let cft = self.types.resolve_standalone_func_type(ty).map_err(|_| {
+            let bad = ty
+                .params
+                .iter()
+                .chain(ty.results.iter())
+                .copied()
+                .find(|t| matches!(t.as_ref_type().map(|r| r.heap), Some(HeapType::Concrete(_))))
+                .unwrap_or(ValType::FUNCREF);
+            LinkError::ArgumentTypeMismatch {
+                index: 0,
+                expected: ValType::FUNCREF,
+                found: bad,
+            }
+        })?;
         let cid = self
             .types
             .register_func_type(ty)
-            .expect("host/static standalone func type within registry bounds");
-        let cft = self
-            .types
-            .get(cid)
-            .and_then(|e| e.as_func())
-            .expect("registered func type")
-            .clone();
-        (cid, cft)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        Ok((cid, cft))
     }
 
     fn push_func_entity_with_canon(
@@ -2030,6 +2046,7 @@ impl Store {
         ty: FuncType,
         canon_type_id: CanonicalTypeId,
         canon_ty: CanonFuncType,
+        is_standalone_host: bool,
         kind: FuncKind,
     ) -> u32 {
         let store_type_id = canon_type_id.as_u32();
@@ -2058,6 +2075,7 @@ impl Store {
             ty,
             canon_type_id,
             canon_ty,
+            is_standalone_host,
             kind,
         });
         self.func_entries.push(entry);
@@ -2066,13 +2084,18 @@ impl Store {
         addr
     }
 
-    fn register_host_func(&mut self, ty: FuncType, callback: HostCallback) -> FuncHandle {
-        let (cid, cft) = self.intern_standalone_func_type(&ty);
-        let addr = self.push_func_entity_with_canon(ty, cid, cft, FuncKind::Host { callback });
-        FuncHandle {
+    fn register_host_func(
+        &mut self,
+        ty: FuncType,
+        callback: HostCallback,
+    ) -> Result<FuncHandle, LinkError> {
+        let (cid, cft) = self.intern_standalone_func_type(&ty)?;
+        let addr =
+            self.push_func_entity_with_canon(ty, cid, cft, true, FuncKind::Host { callback });
+        Ok(FuncHandle {
             store_id: self.id,
             id: addr,
-        }
+        })
     }
 
     /// Allocates a standalone linear memory in this store within aggregate limits.
@@ -2189,33 +2212,26 @@ impl Store {
     }
 
     /// Allocates a standalone WebAssembly exception tag in this store.
-    pub fn new_tag(&mut self, params: Vec<ValType>) -> TagHandle {
+    ///
+    /// Rejects module-local concrete heap types (`HeapType::Concrete`) with
+    /// [`LinkError::ArgumentTypeMismatch`].
+    pub fn new_tag(&mut self, params: Vec<ValType>) -> Result<TagHandle, LinkError> {
         let ft = FuncType {
             params: params.clone(),
             results: Vec::new(),
         };
-        let canon_type_id = self
-            .types
-            .register_func_type(&ft)
-            .expect("standalone host tag uses abstract/primitive types");
-        let canon_params: Box<[CanonValType]> = params
-            .iter()
-            .map(|&vt| {
-                self.types
-                    .resolve_val_type(vt, &[])
-                    .expect("standalone host tag uses abstract/primitive types")
-            })
-            .collect();
+        let (canon_type_id, cft) = self.intern_standalone_func_type(&ft)?;
         let addr = self.tags.len() as u32;
         self.tags.push(TagEntity {
             canon_type_id,
+            is_standalone_host: true,
             params: Arc::from(params.into_boxed_slice()),
-            canon_params,
+            canon_params: cft.params,
         });
-        TagHandle {
+        Ok(TagHandle {
             store_id: self.id,
             id: addr,
-        }
+        })
     }
 
     /// Allocates a new WebAssembly exception instance in this store for `tag`
@@ -2247,13 +2263,28 @@ impl Store {
         raw_fields
             .try_reserve_exact(fields.len())
             .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        // Root all validated `GcRef` inputs and each boxed `ExternRef` slot until
+        // the exception is committed to `self.exns` so boxing field `k` cannot
+        // collect earlier boxed fields or later unboxed `GcRef` fields.
+        let temp_root_base = self.active_temp_roots.len();
         for &val in fields {
-            raw_fields.push(self.val_to_slot_checked(val)?);
+            if let Val::GcRef(Some(r)) = val {
+                self.active_temp_roots.push(r.raw);
+            }
         }
-        let id = self
+        for &val in fields {
+            let slot = self.val_to_slot_checked(val).inspect_err(|_| {
+                self.active_temp_roots.truncate(temp_root_base);
+            })?;
+            self.active_temp_roots.push(slot.as_raw());
+            raw_fields.push(slot);
+        }
+        let alloc_res = self
             .exns
             .alloc(tag.id, raw_fields.into_boxed_slice())
-            .map_err(LinkError::Memory)?;
+            .map_err(LinkError::Memory);
+        self.active_temp_roots.truncate(temp_root_base);
+        let id = alloc_res?;
         Ok(ExnRef {
             store_id: self.id,
             id,
@@ -2338,7 +2369,7 @@ impl Store {
         // Phase 1: Validate & resolve all imports BEFORE mutating the store.
         enum PendingFuncImport {
             Existing(u32),
-            NewHost(FuncType, HostCallback),
+            NewHost(FuncType, CanonicalTypeId, CanonFuncType, HostCallback),
         }
 
         let mut pending_funcs: Vec<PendingFuncImport> = Vec::new();
@@ -2360,23 +2391,31 @@ impl Store {
                     match imp.desc {
                         ImportDesc::Func(ty_idx) => {
                             let expected_cid = store_type_ids[ty_idx as usize];
-                            let expected = module
-                                .func_type(ty_idx)
-                                .expect("validated func import is func");
                             match entry {
                                 ImportEntry::HostFunc(got_ty, cb) => {
-                                    let got_cid =
-                                        self.types.register_func_type(got_ty).map_err(|_| {
-                                            LinkError::Memory(MemoryError::LimitExceeded)
-                                        })?;
-                                    if !self.types.is_subtype_id(got_cid, expected_cid) {
+                                    let Ok(got_cft) =
+                                        self.types.resolve_standalone_func_type(got_ty)
+                                    else {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.clone(),
+                                            name: imp.name.clone(),
+                                        });
+                                    };
+                                    let expected_ft =
+                                        self.types.get(expected_cid).and_then(|e| e.as_func());
+                                    if expected_ft != Some(&got_cft) {
                                         return Err(LinkError::ImportTypeMismatch {
                                             module: imp.module.clone(),
                                             name: imp.name.clone(),
                                         });
                                     }
+                                    // Adopt the import's canonical type ID so host functions
+                                    // satisfy open `(sub (func ...))` declarations, `call_ref`,
+                                    // and `call_indirect` seamlessly.
                                     pending_funcs.push(PendingFuncImport::NewHost(
                                         got_ty.clone(),
+                                        expected_cid,
+                                        got_cft,
                                         Arc::clone(cb),
                                     ));
                                 }
@@ -2393,13 +2432,19 @@ impl Store {
                                             name: imp.name.clone(),
                                         });
                                     };
-                                    if !self.types.is_subtype_id(f.canon_type_id, expected_cid) {
+                                    let ok =
+                                        self.types.is_subtype_id(f.canon_type_id, expected_cid)
+                                            || (f.is_standalone_host
+                                                && self.types.is_standalone_structural_match(
+                                                    &f.canon_ty,
+                                                    expected_cid,
+                                                ));
+                                    if !ok {
                                         return Err(LinkError::ImportTypeMismatch {
                                             module: imp.module.clone(),
                                             name: imp.name.clone(),
                                         });
                                     }
-                                    let _ = expected;
                                     pending_funcs.push(PendingFuncImport::Existing(h.id));
                                 }
                                 _ => {
@@ -2538,7 +2583,16 @@ impl Store {
                                     });
                                 };
                                 let expected_cid = store_type_ids[expected_tag.type_idx as usize];
-                                if t.canon_type_id != expected_cid {
+                                let ok = t.canon_type_id == expected_cid
+                                    || (t.is_standalone_host && {
+                                        let host_ft = CanonFuncType {
+                                            params: t.canon_params.clone(),
+                                            results: Box::new([]),
+                                        };
+                                        self.types
+                                            .is_standalone_structural_match(&host_ft, expected_cid)
+                                    });
+                                if !ok {
                                     return Err(LinkError::ImportTypeMismatch {
                                         module: imp.module.clone(),
                                         name: imp.name.clone(),
@@ -2567,18 +2621,27 @@ impl Store {
                     };
                     match entry {
                         ImportEntry::HostFunc(got_ty, cb) => {
-                            let got_cid = self
-                                .types
-                                .register_func_type(got_ty)
-                                .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-                            if !self.types.is_subtype_id(got_cid, expected_cid) {
+                            let Ok(got_cft) = self.types.resolve_standalone_func_type(got_ty)
+                            else {
+                                return Err(LinkError::ImportTypeMismatch {
+                                    module: imp.module.to_owned(),
+                                    name: imp.name.to_owned(),
+                                });
+                            };
+                            if self.types.get(expected_cid).and_then(|e| e.as_func())
+                                != Some(&got_cft)
+                            {
                                 return Err(LinkError::ImportTypeMismatch {
                                     module: imp.module.to_owned(),
                                     name: imp.name.to_owned(),
                                 });
                             }
-                            pending_funcs
-                                .push(PendingFuncImport::NewHost(got_ty.clone(), Arc::clone(cb)));
+                            pending_funcs.push(PendingFuncImport::NewHost(
+                                got_ty.clone(),
+                                expected_cid,
+                                got_cft,
+                                Arc::clone(cb),
+                            ));
                         }
                         ImportEntry::Extern(ExternVal::Func(h)) => {
                             if h.store_id != self.id {
@@ -2593,7 +2656,12 @@ impl Store {
                                     name: imp.name.to_owned(),
                                 });
                             };
-                            if !self.types.is_subtype_id(f.canon_type_id, expected_cid) {
+                            let ok = self.types.is_subtype_id(f.canon_type_id, expected_cid)
+                                || (f.is_standalone_host
+                                    && self
+                                        .types
+                                        .is_standalone_structural_match(&f.canon_ty, expected_cid));
+                            if !ok {
                                 return Err(LinkError::ImportTypeMismatch {
                                     module: imp.module.to_owned(),
                                     name: imp.name.to_owned(),
@@ -2709,7 +2777,8 @@ impl Store {
         for pending in pending_funcs {
             let addr = match pending {
                 PendingFuncImport::Existing(addr) => addr,
-                PendingFuncImport::NewHost(ty, cb) => self.register_host_func(ty, cb).id,
+                PendingFuncImport::NewHost(ty, cid, cft, callback) => self
+                    .push_func_entity_with_canon(ty, cid, cft, false, FuncKind::Host { callback }),
             };
             func_addrs.push(addr);
             let target = match &self.funcs[addr as usize].kind {
@@ -2798,6 +2867,7 @@ impl Store {
                 },
                 cid,
                 canon_ty,
+                false,
                 FuncKind::Wasm {
                     entry_ptr,
                     vmctx: vmctx_ptr,
@@ -2893,6 +2963,7 @@ impl Store {
                     let addr = self.tags.len() as u32;
                     self.tags.push(TagEntity {
                         canon_type_id,
+                        is_standalone_host: false,
                         params,
                         canon_params,
                     });
@@ -3102,6 +3173,7 @@ impl Store {
                     let addr = self.tags.len() as u32;
                     self.tags.push(TagEntity {
                         canon_type_id,
+                        is_standalone_host: false,
                         params,
                         canon_params,
                     });
@@ -3654,9 +3726,15 @@ impl Store {
         self.trap_frame.has_trapped_fuel = 0;
         self.trap_frame.trapped_fuel = 0;
         // Convert public args into ABI slots (boxing any `Val::ExternRef(Some)`).
-        // Temporarily root converted slots until JIT enters so boxing cannot
-        // collect earlier arguments in the same call!
+        // Pre-root ALL validated `Val::GcRef` inputs before boxing any `ExternRef`
+        // so boxing arg `i` cannot sweep a later unrooted `GcRef` arg `j > i`,
+        // and root each converted slot until JIT enters.
         let temp_root_base = self.active_temp_roots.len();
+        for &v in args {
+            if let Val::GcRef(Some(r)) = v {
+                self.active_temp_roots.push(r.raw);
+            }
+        }
         for (i, &v) in args.iter().enumerate() {
             let slot = self.val_to_slot_checked(v).map_err(|e| {
                 self.active_temp_roots.truncate(temp_root_base);
@@ -4161,6 +4239,8 @@ fn eval_const_expr_gc(
                     .and_then(|e| e.as_struct())
                     .expect("validated struct type");
                 let n = st.fields.len();
+                gc.check_quota(GcHeap::struct_bytes(n))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
                 let start = stack.len() - n;
                 let fields: Box<[ValSlot]> = stack.drain(start..).collect();
                 let raw = gc
@@ -4174,6 +4254,8 @@ fn eval_const_expr_gc(
                     .get(cid)
                     .and_then(|e| e.as_struct())
                     .expect("validated struct type");
+                gc.check_quota(GcHeap::struct_bytes(st.fields.len()))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
                 let fields: Box<[ValSlot]> = st
                     .fields
                     .iter()
@@ -4192,6 +4274,8 @@ fn eval_const_expr_gc(
                     .expect("validated array type");
                 let len = stack.pop().unwrap().lo as u32 as usize;
                 let init = stack.pop().unwrap();
+                gc.check_quota(GcHeap::array_bytes(at.element.storage, len))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
                 let trace_refs = storage_may_hold_gc_ref(types, at.element.storage);
                 let data = GcArrayData::new_filled(at.element.storage, len, init, trace_refs)
                     .map_err(|_| LinkError::GcQuotaExceeded)?;
@@ -4207,6 +4291,8 @@ fn eval_const_expr_gc(
                     .and_then(|e| e.as_array())
                     .expect("validated array type");
                 let len = stack.pop().unwrap().lo as u32 as usize;
+                gc.check_quota(GcHeap::array_bytes(at.element.storage, len))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
                 let init = default_slot_for_storage(at.element.storage);
                 let trace_refs = storage_may_hold_gc_ref(types, at.element.storage);
                 let data = GcArrayData::new_filled(at.element.storage, len, init, trace_refs)
@@ -4223,6 +4309,8 @@ fn eval_const_expr_gc(
                     .and_then(|e| e.as_array())
                     .expect("validated array type");
                 let n = len as usize;
+                gc.check_quota(GcHeap::array_bytes(at.element.storage, n))
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
                 let start = stack.len() - n;
                 let trace_refs = storage_may_hold_gc_ref(types, at.element.storage);
                 let mut data =
@@ -4526,11 +4614,11 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 callback(&mut caller, args, rets)
             }));
 
-            store.active_temp_roots.truncate(temp_root_base);
-            if chain_pushed {
-                store.active_jit_chains.pop();
-            }
-
+            // Keep `active_jit_chains` and argument `active_temp_roots` live
+            // across host return validation and `val_to_slot_checked` boxing so
+            // any GC cycle triggered while boxing `Val::ExternRef(Some(_))`
+            // results still traces the caller's native JIT frames and all
+            // host args + validated `GcRef` results.
             let outcome = if let Some(code) = store.pending_trap.take() {
                 Err(code)
             } else {
@@ -4557,7 +4645,12 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                                 Some(format!("host import invalid return: {err}"));
                             Err(TrapCode::HostError)
                         } else {
-                            let ret_root_base = store.active_temp_roots.len();
+                            // Root every validated `GcRef` result before boxing any `ExternRef`.
+                            for &v in rets.iter() {
+                                if let Val::GcRef(Some(r)) = v {
+                                    store.active_temp_roots.push(r.raw);
+                                }
+                            }
                             let mut conv_err = None;
                             for (i, &v) in rets.iter().enumerate() {
                                 match store.val_to_slot_checked(v) {
@@ -4571,7 +4664,6 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                                     }
                                 }
                             }
-                            store.active_temp_roots.truncate(ret_root_base);
                             if let Some(err) = conv_err {
                                 store.last_host_error = Some(err.to_string());
                                 Err(TrapCode::HostError)
@@ -4605,6 +4697,10 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                     }
                 }
             };
+            store.active_temp_roots.truncate(temp_root_base);
+            if chain_pushed {
+                store.active_jit_chains.pop();
+            }
             // Final operation on `store`: refresh raw pointers in `store_rt` so
             // JIT code observes valid provenance after any child reborrow inside `callback`.
             store.sync_runtime_pointers();
@@ -4849,10 +4945,14 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
                     };
                     let expected_cid =
                         CanonicalTypeId(caller_inst.store_type_ids[expected_type_idx as usize]);
-                    if !store
+                    let type_ok = store
                         .types
                         .is_subtype_id(callee.canon_type_id, expected_cid)
-                    {
+                        || (callee.is_standalone_host
+                            && store
+                                .types
+                                .is_standalone_structural_match(&callee.canon_ty, expected_cid));
+                    if !type_ok {
                         return Err(TrapCode::IndirectCallTypeMismatch);
                     }
                     store_rt.indirect_target = match callee.kind {
@@ -5748,6 +5848,10 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32)
                 store.collect_gc();
                 store.active_temp_roots.truncate(base);
             }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
             let mut fields = Vec::new();
             if fields.try_reserve_exact(num_fields).is_err() {
                 clear_safepoint(store);
@@ -5791,6 +5895,10 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new_default(ctx: *mut VmCtx, type_i
             let incoming = GcHeap::struct_bytes(num_fields);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
             }
             let mut fields = Vec::new();
             if fields.try_reserve_exact(num_fields).is_err() {
@@ -5999,6 +6107,10 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, 
                 store.collect_gc();
                 store.active_temp_roots.truncate(base);
             }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
+            }
             let res = GcArrayData::new_filled(storage, len_usize, init, trace_refs)
                 .and_then(|data| store.gc.alloc_array(cid, data))
                 .map_err(|e| gc_err_to_trap(store, e));
@@ -6042,6 +6154,10 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_default(
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
             }
             let init = default_slot_for_storage(storage);
             let res = GcArrayData::new_filled(storage, len_usize, init, trace_refs)
@@ -6094,6 +6210,10 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_fixed(
                 }
                 store.collect_gc();
                 store.active_temp_roots.truncate(base);
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
             }
             let res = GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, trace_refs)
                 .and_then(|mut data| {
@@ -6167,6 +6287,10 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
             }
             let mut data = match GcArrayData::new_filled(storage, len_usize, ValSlot::ZERO, false) {
                 Ok(d) => d,
@@ -6245,6 +6369,10 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
             let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
+            }
+            if let Err(e) = store.gc.check_quota(incoming) {
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, e));
             }
             let mut elems = Vec::new();
             if elems.try_reserve_exact(len_usize).is_err() {
@@ -7711,10 +7839,12 @@ mod tests {
         });
 
         // Host function registered in store and stored into a shared table later.
-        let host_inc = store.new_func(vec![ValType::I32], vec![ValType::I32], |_, args, rets| {
-            rets[0] = Val::I32(args[0].as_i32().unwrap() + 100);
-            Ok(())
-        });
+        let host_inc = store
+            .new_func(vec![ValType::I32], vec![ValType::I32], |_, args, rets| {
+                rets[0] = Val::I32(args[0].as_i32().unwrap() + 100);
+                Ok(())
+            })
+            .unwrap();
 
         // Module A: defines memory (1..4), mutable global (10), table (4 funcref),
         // func `even(n)` tail-calling imported `B.odd`, plus `oob_read()` that faults in A.
@@ -8322,28 +8452,32 @@ mod tests {
     #[test]
     fn exception_handling_wasm_host_wasm_and_tail_call_unwind() {
         let mut store = Store::new(InstanceConfig::default());
-        let shared_tag = store.new_tag(vec![ValType::I32, ValType::I64]);
+        let shared_tag = store.new_tag(vec![ValType::I32, ValType::I64]).unwrap();
 
         // Host function 0: allocates a fresh exception with `shared_tag` and throws it into WASM.
-        let host_throw_new = store.new_func(
-            vec![ValType::I32, ValType::I64],
-            vec![],
-            move |caller, args, _| {
-                let exn = caller
-                    .new_exception(shared_tag, args)
-                    .map_err(|e| HostError::new(e.to_string()))?;
-                Err(HostError::throw(exn))
-            },
-        );
+        let host_throw_new = store
+            .new_func(
+                vec![ValType::I32, ValType::I64],
+                vec![],
+                move |caller, args, _| {
+                    let exn = caller
+                        .new_exception(shared_tag, args)
+                        .map_err(|e| HostError::new(e.to_string()))?;
+                    Err(HostError::throw(exn))
+                },
+            )
+            .unwrap();
 
         // Host function 1: inspects an incoming `exnref` and rethrows it via `HostError::throw`.
-        let host_rethrow = store.new_func(vec![ValType::EXNREF], vec![], move |caller, args, _| {
-            let Val::ExnRef(Some(exn)) = args[0] else {
-                return Err(HostError::new("expected non-null exnref"));
-            };
-            assert_eq!(caller.exception_tag(exn), Some(shared_tag));
-            Err(HostError::throw(exn))
-        });
+        let host_rethrow = store
+            .new_func(vec![ValType::EXNREF], vec![], move |caller, args, _| {
+                let Val::ExnRef(Some(exn)) = args[0] else {
+                    return Err(HostError::new("expected non-null exnref"));
+                };
+                assert_eq!(caller.exception_tag(exn), Some(shared_tag));
+                Err(HostError::throw(exn))
+            })
+            .unwrap();
 
         let mut m = Module::default();
         // Type 0: (i32, i64) -> ()   (tag type + host_throw_new)
@@ -8606,7 +8740,7 @@ mod tests {
     #[test]
     fn v128_simd_with_host_imports_exceptions_globals_and_memory64() {
         let mut store = Store::new(InstanceConfig::default());
-        let v128_tag = store.new_tag(vec![ValType::V128]);
+        let v128_tag = store.new_tag(vec![ValType::V128]).unwrap();
         let v128_glob = store
             .new_global(
                 GlobalType {
@@ -8616,16 +8750,18 @@ mod tests {
                 Val::V128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128),
             )
             .unwrap();
-        let host_xor = store.new_func(
-            vec![ValType::V128, ValType::V128],
-            vec![ValType::V128],
-            |_caller, args, rets| {
-                let a = args[0].as_v128().unwrap();
-                let b = args[1].as_v128().unwrap();
-                rets[0] = Val::V128(a ^ b);
-                Ok(())
-            },
-        );
+        let host_xor = store
+            .new_func(
+                vec![ValType::V128, ValType::V128],
+                vec![ValType::V128],
+                |_caller, args, rets| {
+                    let a = args[0].as_v128().unwrap();
+                    let b = args[1].as_v128().unwrap();
+                    rets[0] = Val::V128(a ^ b);
+                    Ok(())
+                },
+            )
+            .unwrap();
 
         let mut m = Module::default();
         // Type 0: (v128) -> ()
@@ -8879,8 +9015,8 @@ mod tests {
                 Val::ExnRef(None),
             )
             .unwrap();
-        let tag_a = store_a.new_tag(vec![ValType::I32]);
-        let tag_b = store_b.new_tag(vec![ValType::I32]);
+        let tag_a = store_a.new_tag(vec![ValType::I32]).unwrap();
+        let tag_b = store_b.new_tag(vec![ValType::I32]).unwrap();
         let exn_a = store_a.new_exception(tag_a, &[Val::I32(111)]).unwrap();
         let _exn_b = store_b.new_exception(tag_b, &[Val::I32(222)]).unwrap();
 
@@ -8912,8 +9048,9 @@ mod tests {
         ));
 
         // Direct host call throwing foreign ExnRef fails with HostError (never aliases exn_b).
-        let bad_host =
-            store_b.new_func(vec![], vec![], move |_, _, _| Err(HostError::throw(exn_a)));
+        let bad_host = store_b
+            .new_func(vec![], vec![], move |_, _, _| Err(HostError::throw(exn_a)))
+            .unwrap();
         assert!(matches!(
             store_b.call_func(bad_host, &[]),
             Err(LinkError::Trap(Trap::HostError(_)))
@@ -9048,7 +9185,7 @@ mod tests {
         ));
 
         // Exception payload slot budget stops wide-tag OOM cleanly.
-        let wide_tag = store.new_tag(vec![ValType::I64; 1024]);
+        let wide_tag = store.new_tag(vec![ValType::I64; 1024]).unwrap();
         let payload = vec![Val::I64(7); 1024];
         let mut allocated = 0usize;
         loop {

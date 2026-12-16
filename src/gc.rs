@@ -572,6 +572,25 @@ impl GcHeap {
             || next_objs > self.max_objects
     }
 
+    /// Pre-checks object count and byte quotas for a single allocation of
+    /// `incoming_bytes` BEFORE allocating backing storage so oversized guest
+    /// requests cannot trigger multi-GiB allocations before quota rejection.
+    #[inline]
+    pub(crate) fn check_quota(&self, incoming_bytes: usize) -> Result<(), GcAllocError> {
+        let next_objs = self
+            .live_objects
+            .checked_add(1)
+            .ok_or(GcAllocError::QuotaExceeded)?;
+        let next_bytes = self
+            .live_bytes
+            .checked_add(incoming_bytes)
+            .ok_or(GcAllocError::QuotaExceeded)?;
+        if next_objs > self.max_objects || next_bytes > self.max_bytes {
+            return Err(GcAllocError::QuotaExceeded);
+        }
+        Ok(())
+    }
+
     /// Computes charged byte size for a struct with `num_fields` fields.
     #[inline]
     pub(crate) const fn struct_bytes(num_fields: usize) -> usize {
