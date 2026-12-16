@@ -646,6 +646,8 @@ pub enum NativeFn {
     TypedArrayProtoEntries,
     // ECMA-402 Intl
     Intl(crate::intl::IntlFn),
+    // ES2026 Temporal
+    Temporal(crate::temporal::TemporalFn),
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -1171,6 +1173,8 @@ pub enum ObjectKind {
     PrivateName(PrivateNameData),
     /// ECMA-402 `Intl` internationalization objects.
     Intl(Box<crate::intl::IntlObject>),
+    /// ES2026 `Temporal` date/time/duration objects.
+    Temporal(Box<crate::temporal::TemporalObject>),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -1893,6 +1897,7 @@ impl Heap {
                                 | ObjectKind::ArrayBuffer(_)
                                 | ObjectKind::SharedArrayBuffer(_)
                                 | ObjectKind::ShadowRealm(_)
+                                | ObjectKind::Temporal(_)
                                 | ObjectKind::WasmModule(_) => {}
                                 ObjectKind::WasmInstance(mod_ref) => {
                                     children.push(*mod_ref);

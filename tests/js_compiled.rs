@@ -3760,3 +3760,110 @@ fn ecma402_intl_foundational_builtins() {
         "#]);
     assert_eq!(replies[0], "[true,true,true,true,true]");
 }
+
+#[test]
+fn es2026_temporal_foundational_builtins() {
+    let replies = eval_batch(&[r#"
+        // 1. Temporal.Now & Temporal.Instant & Date.prototype.toTemporalInstant
+        const nowInst = Temporal.Now.instant();
+        const nowZdt = Temporal.Now.zonedDateTimeISO();
+        const nowDate = Temporal.Now.plainDateISO();
+        const nowTime = Temporal.Now.plainTimeISO();
+        const inst = Temporal.Instant.from("2025-03-15T14:30:45.123456789Z");
+        const instPlus = inst.add({ hours: 2, minutes: 30 });
+        const instDiff = inst.until(instPlus, { largestUnit: "minute" });
+        const instRound = inst.round("second");
+        const fromDate = new Date("2025-01-01T00:00:00.000Z").toTemporalInstant();
+        let valueOfErr = false;
+        try { inst.valueOf(); } catch (e) { valueOfErr = e instanceof TypeError; }
+        const r1 = [
+            Temporal.Now.timeZoneId() === "UTC",
+            nowInst instanceof Temporal.Instant && nowInst.epochMilliseconds > 1700000000000,
+            nowZdt instanceof Temporal.ZonedDateTime && nowZdt.timeZoneId === "UTC",
+            nowDate instanceof Temporal.PlainDate && nowTime instanceof Temporal.PlainTime,
+            inst.toString() === "2025-03-15T14:30:45.123456789Z",
+            instPlus.toString() === "2025-03-15T17:00:45.123456789Z",
+            instDiff.minutes === 150 && instDiff.seconds === 0,
+            instRound.toString() === "2025-03-15T14:30:45Z",
+            fromDate.epochNanoseconds === 1735689600000000000n,
+            Temporal.Instant.compare(inst, instPlus) === -1,
+            inst.equals(Temporal.Instant.fromEpochNanoseconds(inst.epochNanoseconds)),
+            valueOfErr,
+        ].every(Boolean);
+
+        // 2. Temporal.Duration
+        const dur = Temporal.Duration.from("P1Y2M3DT4H5M6.5S");
+        const durNeg = dur.negated();
+        const durTime = Temporal.Duration.from({ hours: 1, minutes: 30 });
+        const durSum = durTime.add({ minutes: 45 });
+        let mixedSignErr = false;
+        try { new Temporal.Duration(1, -1); } catch (e) { mixedSignErr = e instanceof RangeError; }
+        const r2 = [
+            dur.years === 1 && dur.months === 2 && dur.days === 3 && dur.hours === 4 &&
+                dur.minutes === 5 && dur.seconds === 6 && dur.milliseconds === 500,
+            dur.toString() === "P1Y2M3DT4H5M6.5S",
+            dur.sign === 1 && !dur.blank,
+            durNeg.sign === -1 && durNeg.toString() === "-P1Y2M3DT4H5M6.5S",
+            durNeg.abs().toString() === dur.toString(),
+            durSum.hours === 2 && durSum.minutes === 15,
+            durTime.total("minute") === 90,
+            new Temporal.Duration().blank === true,
+            mixedSignErr,
+        ].every(Boolean);
+
+        // 3. Temporal.PlainDate, PlainTime, PlainDateTime
+        const pd = Temporal.PlainDate.from("2024-02-29");
+        const pdNextYear = pd.add({ years: 1 }); // constrained to 2025-02-28
+        let rejectErr = false;
+        try { pd.add({ years: 1 }, { overflow: "reject" }); } catch (e) { rejectErr = e instanceof RangeError; }
+        const pt = Temporal.PlainTime.from("23:45:10.25");
+        const ptWrap = pt.add({ minutes: 30 }); // wraps to 00:15:10.25
+        const pdt = pd.toPlainDateTime(pt);
+        const pdtPlus = pdt.add({ hours: 2 });
+        const r3 = [
+            pd.calendarId === "iso8601" && pd.inLeapYear === true && pd.daysInMonth === 29 && pd.daysInYear === 366,
+            pd.dayOfWeek === 4 && pd.dayOfYear === 60 && pd.monthCode === "M02",
+            pdNextYear.toString() === "2025-02-28",
+            rejectErr,
+            pd.until(pdNextYear).days === 365,
+            ptWrap.toString() === "00:15:10.25",
+            pdt.toString() === "2024-02-29T23:45:10.25",
+            pdtPlus.toString() === "2024-03-01T01:45:10.25",
+            pdt.toPlainDate().equals(pd) && pdt.toPlainTime().equals(pt),
+        ].every(Boolean);
+
+        // 4. Temporal.PlainYearMonth & Temporal.PlainMonthDay
+        const ym = Temporal.PlainYearMonth.from("2024-02");
+        const ymPlus = ym.add({ months: 13 });
+        const md = Temporal.PlainMonthDay.from("07-04");
+        const r4 = [
+            ym.year === 2024 && ym.month === 2 && ym.daysInMonth === 29 && ym.inLeapYear === true,
+            ymPlus.toString() === "2025-03",
+            ym.toPlainDate({ day: 15 }).toString() === "2024-02-15",
+            md.monthCode === "M07" && md.day === 4 && md.toString() === "07-04",
+            md.toPlainDate({ year: 2026 }).toString() === "2026-07-04",
+        ].every(Boolean);
+
+        // 5. Temporal.ZonedDateTime (UTC + fixed ±HH:MM offset) + explicit RangeError on non-ISO / non-UTC IANA
+        const zdtUtc = Temporal.ZonedDateTime.from("2025-03-15T14:30:00+00:00[UTC]");
+        const zdtPlus2 = zdtUtc.withTimeZone("+02:00");
+        const zdtSod = zdtPlus2.startOfDay();
+        let badCalErr = false, badTzErr = false;
+        try { Temporal.PlainDate.from("2025-03-15[u-ca=hebrew]"); } catch (e) { badCalErr = e instanceof RangeError; }
+        try { Temporal.ZonedDateTime.from("2025-03-15T14:30:00Z[America/New_York]"); }
+        catch (e) { badTzErr = e instanceof RangeError; }
+        const r5 = [
+            zdtUtc.timeZoneId === "UTC" && zdtUtc.offset === "+00:00" && zdtUtc.hour === 14,
+            zdtPlus2.timeZoneId === "+02:00" && zdtPlus2.offset === "+02:00" && zdtPlus2.hour === 16,
+            zdtPlus2.epochNanoseconds === zdtUtc.epochNanoseconds,
+            zdtPlus2.toString() === "2025-03-15T16:30:00+02:00[+02:00]",
+            zdtSod.hour === 0 && zdtSod.minute === 0 && zdtSod.toPlainDate().toString() === "2025-03-15",
+            zdtUtc.toInstant().equals(Temporal.Instant.from("2025-03-15T14:30:00Z")),
+            badCalErr && badTzErr,
+            Temporal[Symbol.toStringTag] === "Temporal",
+        ].every(Boolean);
+
+        JSON.stringify([r1, r2, r3, r4, r5]);
+        "#]);
+    assert_eq!(replies[0], "[true,true,true,true,true]");
+}

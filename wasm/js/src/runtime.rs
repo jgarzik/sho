@@ -231,6 +231,14 @@ pub struct Intrinsics {
     pub intl_segmenter_proto: GcRef,
     pub intl_segments_proto: GcRef,
     pub intl_segment_iterator_proto: GcRef,
+    pub temporal_instant_proto: GcRef,
+    pub temporal_duration_proto: GcRef,
+    pub temporal_plain_date_proto: GcRef,
+    pub temporal_plain_time_proto: GcRef,
+    pub temporal_plain_date_time_proto: GcRef,
+    pub temporal_plain_year_month_proto: GcRef,
+    pub temporal_plain_month_day_proto: GcRef,
+    pub temporal_zoned_date_time_proto: GcRef,
 }
 
 impl Intrinsics {
@@ -301,6 +309,14 @@ impl Intrinsics {
             self.intl_segmenter_proto,
             self.intl_segments_proto,
             self.intl_segment_iterator_proto,
+            self.temporal_instant_proto,
+            self.temporal_duration_proto,
+            self.temporal_plain_date_proto,
+            self.temporal_plain_time_proto,
+            self.temporal_plain_date_time_proto,
+            self.temporal_plain_year_month_proto,
+            self.temporal_plain_month_day_proto,
+            self.temporal_zoned_date_time_proto,
         ];
         out.extend_from_slice(&self.typed_array_protos);
         out.extend_from_slice(&self.typed_array_ctors);
@@ -471,6 +487,20 @@ impl Runtime {
         let intl_segments_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let intl_segment_iterator_proto =
             heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let temporal_instant_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_duration_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_date_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_time_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_date_time_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_year_month_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_month_day_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_zoned_date_time_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -542,6 +572,14 @@ impl Runtime {
             intl_segmenter_proto,
             intl_segments_proto,
             intl_segment_iterator_proto,
+            temporal_instant_proto,
+            temporal_duration_proto,
+            temporal_plain_date_proto,
+            temporal_plain_time_proto,
+            temporal_plain_date_time_proto,
+            temporal_plain_year_month_proto,
+            temporal_plain_month_day_proto,
+            temporal_zoned_date_time_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
