@@ -560,13 +560,13 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         root_push(rt, s_val)?;
-        let global_v = rt.get_property_sym(this_arg, SYM_GLOBAL)?;
-        let global = rt.to_boolean(global_v);
+        let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
+        let flags_str = rt.to_string_rust(flags_v)?;
+        let global = flags_str.contains('g');
         if !global {
             return regexp_exec(rt, this_arg, s_val);
         }
-        let unicode_v = rt.get_property_sym(this_arg, SYM_UNICODE)?;
-        let full_unicode = rt.to_boolean(unicode_v);
+        let full_unicode = flags_str.contains('u') || flags_str.contains('v');
         rt.set_property_sym(this_arg, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
 
         let (_, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
@@ -604,7 +604,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
             count += 1;
             if is_empty {
                 let li_val = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
-                let this_idx = to_length_u64(rt, li_val)? as usize;
+                let this_idx = to_length_u64(rt, li_val)?;
                 let next_idx = advance_string_index(&s_str, this_idx, full_unicode);
                 rt.set_property_sym(
                     this_arg,
@@ -708,7 +708,7 @@ pub fn regexp_string_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
             let m0_str = rt.to_string_rust(m0)?;
             if m0_str.is_empty() {
                 let li_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
-                let this_idx = to_length_u64(rt, li_val)? as usize;
+                let this_idx = to_length_u64(rt, li_val)?;
                 let s_str = rt.heap.get_string(data.string).to_owned();
                 let next_idx = advance_string_index(&s_str, this_idx, data.unicode);
                 rt.set_property_sym(
@@ -790,11 +790,11 @@ pub fn regexp_proto_replace(
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
         root_push(rt, s_val)?;
-        let global_v = rt.get_property_sym(this_arg, SYM_GLOBAL)?;
-        let global = rt.to_boolean(global_v);
+        let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
+        let flags_str = rt.to_string_rust(flags_v)?;
+        let global = flags_str.contains('g');
         let full_unicode = if global {
-            let u_v = rt.get_property_sym(this_arg, SYM_UNICODE)?;
-            let u = rt.to_boolean(u_v);
+            let u = flags_str.contains('u') || flags_str.contains('v');
             rt.set_property_sym(this_arg, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
             u
         } else {
@@ -820,7 +820,7 @@ pub fn regexp_proto_replace(
             let m0_str = rt.to_string_rust(m0)?;
             if m0_str.is_empty() {
                 let li_val = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
-                let this_idx = to_length_u64(rt, li_val)? as usize;
+                let this_idx = to_length_u64(rt, li_val)?;
                 let next_idx = advance_string_index(&s_str, this_idx, full_unicode);
                 rt.set_property_sym(
                     this_arg,
@@ -986,7 +986,7 @@ pub fn regexp_proto_split(
             )?;
             let z = regexp_exec(rt, splitter, s_val)?;
             if z.is_null() {
-                q = advance_string_index(&s_str, q, unicode_matching);
+                q = advance_string_index(&s_str, q as u64, unicode_matching) as usize;
                 continue;
             }
             let z_sp = rt.shadow.sp();
@@ -1005,7 +1005,7 @@ pub fn regexp_proto_split(
             };
             if e == p {
                 rt.shadow.pop_to(z_sp);
-                q = advance_string_index(&s_str, q, unicode_matching);
+                q = advance_string_index(&s_str, q as u64, unicode_matching) as usize;
                 continue;
             }
             let t = rt.alloc_string(slice_by_utf16(&s_str, p, q));
@@ -1181,7 +1181,7 @@ fn assert_global_if_regexp(rt: &mut Runtime, arg: JsValue, method: &str) -> JsRe
 /// `String.prototype.match(regexp)` (ECMA-262 22.1.3.12).
 pub fn string_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) -> JsResult<JsValue> {
     require_object_coercible(rt, this_arg, "String.prototype.match")?;
-    if !arg0.is_nullish()
+    if arg0.is_object()
         && let Some(matcher) = rt.get_method(arg0, SYM_WK_MATCH)?
     {
         return rt.call_value(matcher, arg0, &[this_arg]);
@@ -1213,7 +1213,7 @@ pub fn string_proto_match_all(
     arg0: JsValue,
 ) -> JsResult<JsValue> {
     require_object_coercible(rt, this_arg, "String.prototype.matchAll")?;
-    if !arg0.is_nullish() {
+    if arg0.is_object() {
         assert_global_if_regexp(rt, arg0, "String.prototype.matchAll")?;
         if let Some(matcher) = rt.get_method(arg0, SYM_WK_MATCH_ALL)? {
             return rt.call_value(matcher, arg0, &[this_arg]);
@@ -1246,7 +1246,7 @@ pub fn string_proto_search(
     arg0: JsValue,
 ) -> JsResult<JsValue> {
     require_object_coercible(rt, this_arg, "String.prototype.search")?;
-    if !arg0.is_nullish()
+    if arg0.is_object()
         && let Some(searcher) = rt.get_method(arg0, SYM_WK_SEARCH)?
     {
         return rt.call_value(searcher, arg0, &[this_arg]);
@@ -1303,7 +1303,7 @@ pub fn string_proto_replace(
     arg1: JsValue,
 ) -> JsResult<JsValue> {
     require_object_coercible(rt, this_arg, "String.prototype.replace")?;
-    if !arg0.is_nullish()
+    if arg0.is_object()
         && let Some(replacer) = rt.get_method(arg0, SYM_WK_REPLACE)?
     {
         return rt.call_value(replacer, arg0, &[this_arg, arg1]);
@@ -1362,7 +1362,7 @@ pub fn string_proto_replace_all(
     arg1: JsValue,
 ) -> JsResult<JsValue> {
     require_object_coercible(rt, this_arg, "String.prototype.replaceAll")?;
-    if !arg0.is_nullish() {
+    if arg0.is_object() {
         assert_global_if_regexp(rt, arg0, "String.prototype.replaceAll")?;
         if let Some(replacer) = rt.get_method(arg0, SYM_WK_REPLACE)? {
             return rt.call_value(replacer, arg0, &[this_arg, arg1]);
@@ -1440,7 +1440,7 @@ pub fn string_proto_split(
     arg1: JsValue,
 ) -> JsResult<JsValue> {
     require_object_coercible(rt, this_arg, "String.prototype.split")?;
-    if !arg0.is_nullish()
+    if arg0.is_object()
         && let Some(splitter) = rt.get_method(arg0, SYM_WK_SPLIT)?
     {
         return rt.call_value(splitter, arg0, &[this_arg, arg1]);

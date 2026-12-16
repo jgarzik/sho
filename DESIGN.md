@@ -18,7 +18,7 @@ WebAssembly components under `wasm/`.
    |                                                             |
    |  +-------------------------------------------------------+  |
    |  | WASM userspace components (micro isolation: SFI)      |  |
-   |  |   sho_js.wasm | guest .wasm modules                   |  |
+   |  |   sho_js.wasm | sho_regexp.wasm | guest .wasm modules |  |
    |  +-------------------------------------------------------+  |
    |                             |                               |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
@@ -205,14 +205,22 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   remain `pub(crate)`.
 - `sho-cli`: thin Node-compatible CLI (`sho [OPTIONS] [ENTRY] [ARGS]...`)
   depending on `sho` in `[dependencies]` and `[build-dependencies]`,
-  compiling `wasm/js` into ELF `.text`/`.rodata` at build time with
-  `--no-builtins` / `--no-builtin` / `--builtin` controls, raw `.wasm`
-  auto-detection, stdin execution, and a persistent TTY REPL.
+  compiling `wasm/js` and `wasm/regexp` into ELF `.text`/`.rodata` at build
+  time with `--no-builtins` / `--no-builtin` / `--builtin` controls, raw
+  `.wasm` auto-detection, stdin execution, and a persistent TTY REPL.
+- `wasm/regexp`: standalone `wasm32-unknown-unknown` pure-Rust ES2022 RegExp
+  bytecode compiler and explicit-stack backtracking VM (`sho_regexp.wasm`)
+  with zero external dependencies, UTF-16 code-unit & Unicode Simple Case
+  Folding support, Annex B non-`u` syntax, and Core 1.0 scalar `rx_*` exports
+  linked into `sho_js.wasm` via `DomainSpec::linked_modules` (same `Store`,
+  isolated linear memories, shared fuel, GC-swept handle reclamation).
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
   (`sho_js.wasm`) with a 64-bit NaN-boxed `JsValue` ABI (unbiased IEEE-754
   `f64` plus 50-bit biased `Int50` immediates), compact 8-byte object property
   slots with GC-boxed accessor pairs, fixed linear-memory shadow root stack,
   arena tracing mark-sweep GC, hidden-class shapes with bit-tagged Symbol keys,
   ES6 iterator protocol, compiled WASM state-machine generators
-  (`function*`/`yield`/`yield*`), `Promise` FIFO microtask queue, inline
-  x86-64 numeric fast paths, and dynamic compilation over `sho.ring_enter`.
+  (`function*`/`yield`/`yield*`), `Promise` FIFO microtask queue, ES2022
+  `RegExp` and `String.prototype` well-known Symbol hooks backed by
+  `sho_regexp.wasm`, inline x86-64 numeric fast paths, and dynamic compilation
+  over `sho.ring_enter`.

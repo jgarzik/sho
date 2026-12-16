@@ -247,7 +247,9 @@ impl<'a> Lexer<'a> {
                         TokenKind::RBrace
                     }
                 }
-                _ if is_ident_start_byte(b) || b >= 0x80 => self.lex_ident_or_keyword()?,
+                _ if is_ident_start_byte(b) || b == b'\\' || b >= 0x80 => {
+                    self.lex_ident_or_keyword()?
+                }
                 _ => self.lex_punct()?,
             };
             self.update_regexp_context(&kind, newline_before);
@@ -734,24 +736,98 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::Number(acc))
     }
 
+    fn lex_ident_escape(&mut self) -> Result<char, String> {
+        self.pos += 1; // consume '\'
+        if self.peek() != Some(b'u') {
+            return Err("SyntaxError: invalid Unicode escape sequence in identifier".to_owned());
+        }
+        self.pos += 1; // consume 'u'
+        let cp = if self.peek() == Some(b'{') {
+            self.pos += 1;
+            let mut val: u32 = 0;
+            let mut digits = 0usize;
+            while let Some(b) = self.peek() {
+                if b == b'}' {
+                    self.pos += 1;
+                    break;
+                }
+                let d = match b {
+                    b'0'..=b'9' => u32::from(b - b'0'),
+                    b'a'..=b'f' => u32::from(b - b'a' + 10),
+                    b'A'..=b'F' => u32::from(b - b'A' + 10),
+                    _ => return Err("SyntaxError: invalid hex digit in Unicode escape".to_owned()),
+                };
+                self.pos += 1;
+                digits += 1;
+                val = val
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(d))
+                    .ok_or_else(|| "SyntaxError: Unicode escape out of range".to_owned())?;
+                if val > 0x10_FFFF {
+                    return Err("SyntaxError: Unicode escape out of range".to_owned());
+                }
+            }
+            if digits == 0 {
+                return Err("SyntaxError: empty Unicode escape".to_owned());
+            }
+            val
+        } else {
+            let mut val: u32 = 0;
+            for _ in 0..4 {
+                let Some(b) = self.peek() else {
+                    return Err("SyntaxError: incomplete Unicode escape".to_owned());
+                };
+                let d = match b {
+                    b'0'..=b'9' => u32::from(b - b'0'),
+                    b'a'..=b'f' => u32::from(b - b'a' + 10),
+                    b'A'..=b'F' => u32::from(b - b'A' + 10),
+                    _ => return Err("SyntaxError: invalid hex digit in Unicode escape".to_owned()),
+                };
+                self.pos += 1;
+                val = (val << 4) | d;
+            }
+            val
+        };
+        char::from_u32(cp)
+            .ok_or_else(|| "SyntaxError: invalid Unicode code point in identifier".to_owned())
+    }
+
     fn lex_ident_or_keyword(&mut self) -> Result<TokenKind, String> {
-        let start = self.pos;
-        let Some(first) = self.peek_char() else {
-            return Err("SyntaxError: unexpected end of input".to_owned());
+        let mut word = String::new();
+        let mut has_escape = false;
+        let first = if self.peek() == Some(b'\\') {
+            has_escape = true;
+            self.lex_ident_escape()?
+        } else {
+            let Some(c) = self.peek_char() else {
+                return Err("SyntaxError: unexpected end of input".to_owned());
+            };
+            self.pos += c.len_utf8();
+            c
         };
         if !is_ident_start_char(first) {
             return Err(format!("SyntaxError: unexpected character `{first}`"));
         }
-        self.pos += first.len_utf8();
+        word.push(first);
         while let Some(ch) = self.peek_char() {
-            if is_ident_continue_char(ch) {
+            if ch == '\\' {
+                has_escape = true;
+                let esc = self.lex_ident_escape()?;
+                if !is_ident_continue_char(esc) {
+                    return Err(format!("SyntaxError: invalid identifier character `{esc}`"));
+                }
+                word.push(esc);
+            } else if is_ident_continue_char(ch) {
                 self.pos += ch.len_utf8();
+                word.push(ch);
             } else {
                 break;
             }
         }
-        let word = &self.src[start..self.pos];
-        let kind = match word {
+        if has_escape {
+            return Ok(TokenKind::Ident(word));
+        }
+        let kind = match word.as_str() {
             "var" => TokenKind::Var,
             "let" => TokenKind::Let,
             "const" => TokenKind::Const,
@@ -785,7 +861,7 @@ impl<'a> Lexer<'a> {
             "false" => TokenKind::False,
             "null" => TokenKind::Null,
             "debugger" => TokenKind::Debugger,
-            _ => TokenKind::Ident(word.to_owned()),
+            _ => TokenKind::Ident(word),
         };
         Ok(kind)
     }

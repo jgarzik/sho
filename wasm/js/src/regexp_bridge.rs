@@ -289,21 +289,26 @@ pub fn slice_by_utf16(s: &str, start_u16: usize, end_u16: usize) -> String {
 }
 
 /// ECMA-262 22.2.5.2.3 `AdvanceStringIndex(S, index, unicode)`.
-pub fn advance_string_index(s: &str, index: usize, unicode: bool) -> usize {
+pub fn advance_string_index(s: &str, index: u64, unicode: bool) -> u64 {
     if !unicode {
+        return index.saturating_add(1);
+    }
+    let len = utf16_len(s) as u64;
+    if index.saturating_add(1) >= len {
         return index.saturating_add(1);
     }
     if s.is_ascii() {
         return index.saturating_add(1);
     }
+    let idx = index as usize;
     let mut u16_pos = 0usize;
     for ch in s.chars() {
         let ch_u16 = ch.len_utf16();
-        if u16_pos == index {
-            return index + ch_u16;
+        if u16_pos == idx {
+            return index.saturating_add(ch_u16 as u64);
         }
-        if u16_pos > index {
-            return index + 1;
+        if u16_pos > idx {
+            return index.saturating_add(1);
         }
         u16_pos += ch_u16;
     }

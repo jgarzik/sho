@@ -39,14 +39,9 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "Promise.withResolvers",
     "Proxy",
     "Reflect",
-    "RegExp",
+    "RegExp.escape",
     "SharedArrayBuffer",
     "Symbol.asyncIterator",
-    "Symbol.match",
-    "Symbol.matchAll",
-    "Symbol.replace",
-    "Symbol.search",
-    "Symbol.split",
     "Temporal",
     "TypedArray",
     "Uint8Array",
@@ -74,10 +69,9 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "iterator-helpers",
     "json-parse-with-source",
     "new.target",
-    "regexp-dotall",
-    "regexp-lookbehind",
-    "regexp-match-indices",
-    "regexp-named-groups",
+    "regexp-buffer-boundaries",
+    "regexp-duplicate-named-groups",
+    "regexp-modifiers",
     "regexp-unicode-property-escapes",
     "regexp-v-flag",
     "resizable-arraybuffer",
@@ -149,6 +143,14 @@ const CURATED_SUBDIRS: &[&str] = &[
     "test/built-ins/GeneratorPrototype",
     "test/built-ins/Map",
     "test/built-ins/Set",
+    "test/language/literals/regexp",
+    "test/built-ins/RegExp",
+    "test/built-ins/String/prototype/match",
+    "test/built-ins/String/prototype/matchAll",
+    "test/built-ins/String/prototype/replace",
+    "test/built-ins/String/prototype/replaceAll",
+    "test/built-ins/String/prototype/search",
+    "test/built-ins/String/prototype/split",
 ];
 
 /// Zero-failure gated directories: any failure in these directories fails CI immediately.
@@ -181,10 +183,21 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/Math/floor",
     "test/built-ins/Math/sqrt",
     "test/built-ins/Object/is",
+    "test/built-ins/RegExp/Symbol.species",
+    "test/built-ins/RegExp/dotall",
+    "test/built-ins/RegExp/lookBehind",
+    "test/built-ins/RegExp/match-indices",
+    "test/built-ins/RegExp/named-groups",
+    "test/built-ins/RegExp/prototype/Symbol.match",
+    "test/built-ins/RegExp/prototype/Symbol.matchAll",
+    "test/built-ins/RegExp/prototype/Symbol.replace",
+    "test/built-ins/RegExp/prototype/Symbol.search",
+    "test/built-ins/RegExp/prototype/test",
+    "test/built-ins/RegExp/prototype/toString",
 ];
 
 /// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 3_600;
+const MIN_PASS_FLOOR: usize = 4_950;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
@@ -387,9 +400,6 @@ fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
     if body.contains("async function") || body.contains("async (") {
         return Some("async");
     }
-    if body.contains("RegExp") {
-        return Some("RegExp");
-    }
     None
 }
 
@@ -543,7 +553,7 @@ fn test262_curated_ecmascript_compliance() {
     let harness_dir = suite_root.join("harness");
     let assert_js = fs::read_to_string(harness_dir.join("assert.js")).expect("read assert.js");
     let sta_js = fs::read_to_string(harness_dir.join("sta.js")).expect("read sta.js");
-    let base_harness = format!("{sta_js}\n{assert_js}\n");
+    let base_harness = format!("function print() {{}}\n{sta_js}\n{assert_js}\n");
 
     let mut harness_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut files = Vec::new();
@@ -620,6 +630,11 @@ fn test262_curated_ecmascript_compliance() {
     let failed = AtomicUsize::new(0);
     let gated_failures: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
     let show_stats = std::env::var_os("SHO_TEST262_STATS").is_some();
+    let max_samples = if std::env::var("SHO_TEST262_STATS").as_deref() == Ok("all") {
+        usize::MAX
+    } else {
+        4
+    };
     let dir_stats: Mutex<BTreeMap<String, DirStat>> = Mutex::new(BTreeMap::new());
 
     std::thread::scope(|s| {
@@ -655,7 +670,7 @@ fn test262_curated_ecmascript_compliance() {
                                 let mut map = dir_stats.lock().unwrap();
                                 let entry = map.entry(subdir.to_owned()).or_default();
                                 entry.failed += 1;
-                                if entry.samples.len() < 4 {
+                                if entry.samples.len() < max_samples {
                                     entry.samples.push(format!("{}: {err}", t.rel));
                                 }
                             }

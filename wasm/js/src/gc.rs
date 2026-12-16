@@ -241,6 +241,7 @@ pub enum NativeFn {
     ObjectCtor,
     ObjectCreate,
     ObjectDefineProperty,
+    ObjectDefineProperties,
     ObjectGetOwnPropertyDescriptor,
     ObjectGetOwnPropertyNames,
     ObjectGetOwnPropertySymbols,

@@ -96,6 +96,13 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(
         rt,
         obj_ctor,
+        "defineProperties",
+        NativeFn::ObjectDefineProperties,
+        2,
+    );
+    define_method(
+        rt,
+        obj_ctor,
         "getOwnPropertyDescriptor",
         NativeFn::ObjectGetOwnPropertyDescriptor,
         2,
@@ -1021,6 +1028,39 @@ pub fn call_native(
             rt.define_property_from_desc(obj_ref, sym, arg(2))?;
             Ok(arg(0))
         }
+        NativeFn::ObjectDefineProperties => {
+            let Some(obj_ref) = arg(0).as_object_ref() else {
+                rt.throw_type_error("Object.defineProperties called on non-object");
+                return Err(JsThrow);
+            };
+            let props_val = arg(1);
+            if props_val.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            if let Some(props_ref) = props_val.as_object_ref() {
+                let keys = rt.own_enumerable_property_keys(props_ref);
+                let saved = rt.shadow.sp();
+                let mut pairs: Vec<(crate::value::SymId, JsValue)> = Vec::with_capacity(keys.len());
+                let res = (|| -> JsResult<()> {
+                    for k in keys {
+                        let desc = rt.get_property_sym(props_val, k)?;
+                        if rt.shadow.push(desc).is_none() {
+                            rt.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        pairs.push((k, desc));
+                    }
+                    for (k, desc) in pairs {
+                        rt.define_property_from_desc(obj_ref, k, desc)?;
+                    }
+                    Ok(())
+                })();
+                rt.shadow.pop_to(saved);
+                res?;
+            }
+            Ok(arg(0))
+        }
         NativeFn::ObjectGetOwnPropertyDescriptor => {
             let Some(obj_ref) = arg(0).as_object_ref() else {
                 return Ok(JsValue::UNDEFINED);
@@ -1036,8 +1076,10 @@ pub fn call_native(
             let mut names = Vec::new();
             let obj = rt.heap.get_object(obj_ref);
             if let ObjectKind::Array(elems) = &obj.kind {
-                for i in 0..elems.len() {
-                    names.push(i.to_string());
+                for (i, v) in elems.iter().enumerate() {
+                    if !v.is_empty() {
+                        names.push(i.to_string());
+                    }
                 }
                 names.push("length".to_owned());
             }
@@ -1705,7 +1747,12 @@ pub fn call_native(
                 return Ok(JsValue::UNDEFINED);
             };
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                return Ok(elems.pop().unwrap_or(JsValue::UNDEFINED));
+                let popped = elems.pop().unwrap_or(JsValue::UNDEFINED);
+                return Ok(if popped.is_empty() {
+                    JsValue::UNDEFINED
+                } else {
+                    popped
+                });
             }
             Ok(JsValue::UNDEFINED)
         }
@@ -2254,11 +2301,19 @@ pub fn call_native(
             } else {
                 rt.to_string_rust(arg(0))?
             };
+            let u16_len = crate::regexp_bridge::utf16_len(&s);
             let sv = rt.alloc_string(s);
             if is_construct {
                 let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.string_proto));
                 obj.kind = ObjectKind::BoxedPrimitive(sv);
-                Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+                let obj_ref = rt.heap.alloc_object(obj);
+                rt.define_own_data_property(
+                    obj_ref,
+                    SYM_LENGTH,
+                    JsValue::from_number(u16_len as f64),
+                    PropertyAttrs::CONST_HIDDEN,
+                );
+                Ok(JsValue::from_object(obj_ref))
             } else {
                 Ok(sv)
             }

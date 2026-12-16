@@ -833,12 +833,6 @@ impl Runtime {
                 }
                 _ => {}
             }
-            if key == SYM_PROTO {
-                return Ok(match self.heap.get_object(obj_ref).proto {
-                    Some(p) => JsValue::from_object(p),
-                    None => JsValue::NULL,
-                });
-            }
         }
 
         // Walk the prototype chain.
@@ -865,6 +859,21 @@ impl Runtime {
                     }
                     return self.call_value(getter, receiver, &[]);
                 }
+            }
+            if key == SYM_PROTO && obj_ref == self.intrinsics.object_proto {
+                return Ok(match self.prototype_for_value(receiver) {
+                    Some(p) => {
+                        if let Some(recv_ref) = receiver.as_object_ref() {
+                            match self.heap.get_object(recv_ref).proto {
+                                Some(rp) => JsValue::from_object(rp),
+                                None => JsValue::NULL,
+                            }
+                        } else {
+                            JsValue::from_object(p)
+                        }
+                    }
+                    None => JsValue::NULL,
+                });
             }
             cur = proto;
         }
@@ -927,8 +936,8 @@ impl Runtime {
             return Ok(false);
         };
 
-        // Handle `__proto__` mutation cleanly (with cycle check).
-        if key == SYM_PROTO {
+        // Handle `__proto__` mutation cleanly (only when `Object.prototype` is in chain).
+        if key == SYM_PROTO && self.inherits_from_object_proto(obj_ref) {
             let new_proto = if new_val.is_null() {
                 None
             } else if let Some(p) = new_val.as_object_ref() {
@@ -1147,7 +1156,7 @@ impl Runtime {
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
                     && idx < elems.len()
                 {
-                    elems[idx] = JsValue::UNDEFINED;
+                    elems[idx] = JsValue::EMPTY;
                 }
                 return Ok(true);
             }
@@ -1191,7 +1200,7 @@ impl Runtime {
             }
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < elems.len()
+                && elems.get(idx).is_some_and(|v| !v.is_empty())
             {
                 return true;
             }
@@ -1499,6 +1508,22 @@ impl Runtime {
             return Err(JsThrow);
         }
         self.ordinary_has_instance(rhs, lhs)
+    }
+
+    pub fn inherits_from_object_proto(&self, obj: GcRef) -> bool {
+        let mut cur = Some(obj);
+        let mut hops = 0usize;
+        while let Some(p) = cur {
+            if p == self.intrinsics.object_proto {
+                return true;
+            }
+            if hops > 512 {
+                return false;
+            }
+            hops += 1;
+            cur = self.heap.get_object(p).proto;
+        }
+        false
     }
 
     pub fn is_proto_cycle(&self, obj: GcRef, new_proto: GcRef) -> bool {
@@ -1813,6 +1838,7 @@ impl Runtime {
                 if let Some(key_str) = self.interner.try_get(key)
                     && let Some(idx) = parse_array_index_str(key_str)
                     && let Some(&val) = elems.get(idx)
+                    && !val.is_empty()
                 {
                     let d = self.alloc_ordinary_object();
                     let dr = d.as_object_ref().unwrap();
