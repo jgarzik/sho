@@ -224,6 +224,30 @@ pub extern "C" fn js_rt_const_str(rt_ptr: u32, script_id: u32, str_idx: u32, dst
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_new_regexp(
+    rt_ptr: u32,
+    script_id: u32,
+    pat_idx: u32,
+    flags_idx: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let script = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered");
+        let pat_ref = script.const_strings[pat_idx as usize];
+        let flags_ref = script.const_strings[flags_idx as usize];
+        let pattern = rt.heap.get_string(pat_ref).to_owned();
+        let flags = rt.heap.get_string(flags_ref).to_owned();
+        to_status((|| {
+            let re_ref = rt.alloc_regexp(&pattern, &flags, None)?;
+            rt.shadow.set(dst as usize, JsValue::from_object(re_ref));
+            Ok(())
+        })())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_global_lex_decl(rt_ptr: u32, sym: u32, is_const: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let name = SymId(sym);

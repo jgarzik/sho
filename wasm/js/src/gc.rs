@@ -607,6 +607,30 @@ pub struct SetData {
     pub iter_depth: u32,
 }
 
+/// Compiled ES2022 `RegExp` internal slots (`[[OriginalSource]]`,
+/// `[[OriginalFlags]]`, and handle into `sho_regexp.wasm`).
+///
+/// The compiled handle is freed automatically when GC sweeps the object or when
+/// [`Heap`] is dropped.
+#[derive(Clone, Debug)]
+pub struct RegExpData {
+    pub handle: i32,
+    pub source: String,
+    pub flags: u8,
+    pub capture_count: u16,
+    pub named_groups: Vec<(u16, String)>,
+}
+
+/// Internal state of `%RegExpStringIteratorPrototype%` (`RegExp.prototype[@@matchAll]`).
+#[derive(Clone, Copy, Debug)]
+pub struct RegExpStringIterData {
+    pub regexp: GcRef,
+    pub string: GcRef,
+    pub global: bool,
+    pub unicode: bool,
+    pub done: bool,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -620,6 +644,8 @@ pub enum ObjectKind {
     Map(MapData),
     Set(SetData),
     BuiltinIterator(BuiltinIterator),
+    RegExp(Box<RegExpData>),
+    RegExpStringIterator(RegExpStringIterData),
     Generator(GeneratorData),
     Promise(PromiseData),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
@@ -1166,6 +1192,11 @@ impl Heap {
                                     }
                                 }
                             }
+                            ObjectKind::RegExp(_) => {}
+                            ObjectKind::RegExpStringIterator(it) => {
+                                children.push(it.regexp);
+                                children.push(it.string);
+                            }
                             ObjectKind::BoolCell(_) | ObjectKind::PromiseAllCounter(_) => {}
                         }
                     }
@@ -1215,6 +1246,11 @@ impl Heap {
                         }
                     }
                 } else {
+                    if let HeapObj::Object(obj) = &s.obj
+                        && let ObjectKind::RegExp(re) = &obj.kind
+                    {
+                        crate::regexp_bridge::free(re.handle);
+                    }
                     *slot = None;
                     self.free.push(idx as u32);
                     self.live_count -= 1;
@@ -1241,6 +1277,18 @@ impl Heap {
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        for slot in self.slots.iter().flatten() {
+            if let HeapObj::Object(obj) = &slot.obj
+                && let ObjectKind::RegExp(re) = &obj.kind
+            {
+                crate::regexp_bridge::free(re.handle);
             }
         }
     }

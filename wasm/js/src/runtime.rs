@@ -6,14 +6,16 @@ use std::collections::{HashMap, VecDeque};
 use crate::builtins;
 use crate::gc::{
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
-    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, ShadowStack, ShapeTable,
+    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, RegExpData, ShadowStack,
+    ShapeTable,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
     FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_DONE, SYM_ENUMERABLE,
-    SYM_GET, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE, SYM_RETURN,
-    SYM_SET, SYM_SIZE, SYM_THEN, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF, SYM_WK_HAS_INSTANCE,
-    SYM_WK_ITERATOR, SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
+    SYM_GET, SYM_LAST_INDEX, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE,
+    SYM_RETURN, SYM_SET, SYM_SIZE, SYM_THEN, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
+    SYM_WK_HAS_INSTANCE, SYM_WK_ITERATOR, SYM_WK_MATCH, SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE,
+    SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_OBJECT,
@@ -111,11 +113,14 @@ pub struct Intrinsics {
     pub generator_proto: GcRef,
     pub promise_proto: GcRef,
     pub promise_ctor: GcRef,
+    pub regexp_proto: GcRef,
+    pub regexp_ctor: GcRef,
+    pub regexp_string_iterator_proto: GcRef,
     pub array_proto_values: GcRef,
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 26] {
+    fn all_roots(&self) -> [GcRef; 29] {
         [
             self.object_proto,
             self.function_proto,
@@ -142,6 +147,9 @@ impl Intrinsics {
             self.generator_proto,
             self.promise_proto,
             self.promise_ctor,
+            self.regexp_proto,
+            self.regexp_ctor,
+            self.regexp_string_iterator_proto,
             self.array_proto_values,
         ]
     }
@@ -231,6 +239,9 @@ impl Runtime {
             heap.alloc_object(JsObject::new_ordinary(Some(function_proto)));
         let generator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let promise_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let regexp_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let regexp_string_iterator_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -260,6 +271,9 @@ impl Runtime {
             promise_proto,
             // Replaced during `install_realm_builtins`.
             promise_ctor: object_proto,
+            regexp_proto,
+            regexp_ctor: object_proto,
+            regexp_string_iterator_proto,
             array_proto_values: object_proto,
         };
 
@@ -3119,6 +3133,61 @@ impl Runtime {
         g.yield_val = JsValue::UNDEFINED;
         g.did_yield = false;
         g.yield_raw_result = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // ES2022 RegExp allocation & classification (backed by sho_regexp.wasm)
+    // -----------------------------------------------------------------------
+
+    /// Compiles `pattern` + `flags` via `sho_regexp.wasm` and allocates a new
+    /// ES2022 `RegExp` object with `lastIndex` initialized to `0`
+    /// (`{ writable: true, enumerable: false, configurable: false }`).
+    pub fn alloc_regexp(
+        &mut self,
+        pattern: &str,
+        flags: &str,
+        proto: Option<GcRef>,
+    ) -> JsResult<GcRef> {
+        let proto_ref = proto.unwrap_or(self.intrinsics.regexp_proto);
+        self.maybe_gc_with_extra(&[], &[proto_ref]);
+        let compiled = match crate::regexp_bridge::compile(pattern, flags) {
+            Ok(c) => c,
+            Err(msg) => {
+                self.throw_syntax_error(&msg);
+                return Err(JsThrow);
+            }
+        };
+        let mut obj = JsObject::new_ordinary(Some(proto_ref));
+        obj.kind = ObjectKind::RegExp(Box::new(RegExpData {
+            handle: compiled.handle,
+            source: pattern.to_owned(),
+            flags: compiled.flags,
+            capture_count: compiled.capture_count,
+            named_groups: compiled.named_groups,
+        }));
+        let obj_ref = self.heap.alloc_object(obj);
+        self.define_own_data_property(
+            obj_ref,
+            SYM_LAST_INDEX,
+            JsValue::from_i32(0),
+            PropertyAttrs::new(true, false, false),
+        );
+        Ok(obj_ref)
+    }
+
+    /// ECMA-262 7.2.8 `IsRegExp(argument)`.
+    pub fn is_regexp(&mut self, val: JsValue) -> JsResult<bool> {
+        let Some(obj_ref) = val.as_object_ref() else {
+            return Ok(false);
+        };
+        let matcher = self.get_property_sym(val, SYM_WK_MATCH)?;
+        if !matcher.is_undefined() {
+            return Ok(self.to_boolean(matcher));
+        }
+        Ok(matches!(
+            self.heap.get_object(obj_ref).kind,
+            ObjectKind::RegExp(_)
+        ))
     }
 
     // -----------------------------------------------------------------------

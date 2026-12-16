@@ -31,6 +31,21 @@ pub const SYM_RETURN: SymId = SymId(19);
 pub const SYM_THROW: SymId = SymId(20);
 pub const SYM_THEN: SymId = SymId(21);
 pub const SYM_DESCRIPTION: SymId = SymId(22);
+pub const SYM_LAST_INDEX: SymId = SymId(23);
+pub const SYM_INDEX: SymId = SymId(24);
+pub const SYM_INPUT: SymId = SymId(25);
+pub const SYM_GROUPS: SymId = SymId(26);
+pub const SYM_INDICES: SymId = SymId(27);
+pub const SYM_FLAGS: SymId = SymId(28);
+pub const SYM_SOURCE: SymId = SymId(29);
+pub const SYM_EXEC: SymId = SymId(30);
+pub const SYM_GLOBAL: SymId = SymId(31);
+pub const SYM_IGNORE_CASE: SymId = SymId(32);
+pub const SYM_MULTILINE: SymId = SymId(33);
+pub const SYM_DOT_ALL: SymId = SymId(34);
+pub const SYM_UNICODE: SymId = SymId(35);
+pub const SYM_STICKY: SymId = SymId(36);
+pub const SYM_HAS_INDICES: SymId = SymId(37);
 
 /// Realm-stable well-known ES6 Symbol IDs (`JsValue::from_symbol(JS_SYM_*)`).
 pub const JS_SYM_ITERATOR: u32 = 1;
@@ -41,11 +56,12 @@ pub const JS_SYM_IS_CONCAT_SPREADABLE: u32 = 5;
 pub const JS_SYM_SPECIES: u32 = 6;
 pub const JS_SYM_UNSCOPABLES: u32 = 7;
 pub const JS_SYM_MATCH: u32 = 8;
-pub const JS_SYM_REPLACE: u32 = 9;
-pub const JS_SYM_SEARCH: u32 = 10;
-pub const JS_SYM_SPLIT: u32 = 11;
-pub const JS_SYM_ASYNC_ITERATOR: u32 = 12;
-pub const FIRST_USER_SYMBOL_ID: u32 = 13;
+pub const JS_SYM_MATCH_ALL: u32 = 9;
+pub const JS_SYM_REPLACE: u32 = 10;
+pub const JS_SYM_SEARCH: u32 = 11;
+pub const JS_SYM_SPLIT: u32 = 12;
+pub const JS_SYM_ASYNC_ITERATOR: u32 = 13;
+pub const FIRST_USER_SYMBOL_ID: u32 = 14;
 
 /// Well-known ES6 Symbol property keys (`SymId` with `SYMBOL_BIT` set).
 pub const SYM_WK_ITERATOR: SymId = SymId::from_js_symbol(JS_SYM_ITERATOR);
@@ -54,6 +70,11 @@ pub const SYM_WK_TO_STRING_TAG: SymId = SymId::from_js_symbol(JS_SYM_TO_STRING_T
 pub const SYM_WK_HAS_INSTANCE: SymId = SymId::from_js_symbol(JS_SYM_HAS_INSTANCE);
 pub const SYM_WK_IS_CONCAT_SPREADABLE: SymId = SymId::from_js_symbol(JS_SYM_IS_CONCAT_SPREADABLE);
 pub const SYM_WK_SPECIES: SymId = SymId::from_js_symbol(JS_SYM_SPECIES);
+pub const SYM_WK_MATCH: SymId = SymId::from_js_symbol(JS_SYM_MATCH);
+pub const SYM_WK_MATCH_ALL: SymId = SymId::from_js_symbol(JS_SYM_MATCH_ALL);
+pub const SYM_WK_REPLACE: SymId = SymId::from_js_symbol(JS_SYM_REPLACE);
+pub const SYM_WK_SEARCH: SymId = SymId::from_js_symbol(JS_SYM_SEARCH);
+pub const SYM_WK_SPLIT: SymId = SymId::from_js_symbol(JS_SYM_SPLIT);
 
 pub const WELL_KNOWN_SYMBOLS: &[(u32, &str, &str)] = &[
     (JS_SYM_ITERATOR, "iterator", "Symbol.iterator"),
@@ -68,6 +89,7 @@ pub const WELL_KNOWN_SYMBOLS: &[(u32, &str, &str)] = &[
     (JS_SYM_SPECIES, "species", "Symbol.species"),
     (JS_SYM_UNSCOPABLES, "unscopables", "Symbol.unscopables"),
     (JS_SYM_MATCH, "match", "Symbol.match"),
+    (JS_SYM_MATCH_ALL, "matchAll", "Symbol.matchAll"),
     (JS_SYM_REPLACE, "replace", "Symbol.replace"),
     (JS_SYM_SEARCH, "search", "Symbol.search"),
     (JS_SYM_SPLIT, "split", "Symbol.split"),
@@ -102,6 +124,21 @@ const WELL_KNOWN: &[&str] = &[
     "throw",
     "then",
     "description",
+    "lastIndex",
+    "index",
+    "input",
+    "groups",
+    "indices",
+    "flags",
+    "source",
+    "exec",
+    "global",
+    "ignoreCase",
+    "multiline",
+    "dotAll",
+    "unicode",
+    "sticky",
+    "hasIndices",
 ];
 
 /// Arena-backed string interner mapping UTF-8 strings to dense [`SymId`]s.
@@ -127,6 +164,7 @@ impl Interner {
         }
         debug_assert_eq!(this.get(SYM_LENGTH), "length");
         debug_assert_eq!(this.get(SYM_DESCRIPTION), "description");
+        debug_assert_eq!(this.get(SYM_HAS_INDICES), "hasIndices");
         this
     }
 

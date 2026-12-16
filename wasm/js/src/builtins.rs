@@ -1411,6 +1411,7 @@ pub fn call_native(
                     ObjectKind::Error { .. } => "Error".to_owned(),
                     ObjectKind::Map(_) => "Map".to_owned(),
                     ObjectKind::Set(_) => "Set".to_owned(),
+                    ObjectKind::RegExp(_) => "RegExp".to_owned(),
                     ObjectKind::BoxedPrimitive(v) => {
                         if v.is_bool() {
                             "Boolean".to_owned()

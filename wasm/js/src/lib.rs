@@ -17,6 +17,7 @@ pub mod intern;
 pub mod json;
 pub mod lexer;
 pub mod parser;
+pub mod regexp_bridge;
 pub mod runtime;
 pub mod value;
 pub mod wasm_emit;
@@ -109,5 +110,46 @@ mod compiler_tests {
             "#,
         );
         assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+    }
+
+    #[test]
+    fn lexer_distinguishes_regexp_literals_from_division_and_validates_early_errors() {
+        // Division contexts
+        assert!(parse_program("const x = (10) / 2;", false).is_ok());
+        assert!(parse_program("const x = { a: 1 } / 2;", false).is_ok());
+        assert!(parse_program("const x = function() {} / 2;", false).is_ok());
+        assert!(parse_program("let a = 4; a++ / 2;", false).is_ok());
+        assert!(parse_program("const obj = { return: 8 }; obj.return / 2;", false).is_ok());
+        assert!(parse_program("let x = 10; x /= 2;", false).is_ok());
+
+        // RegExp contexts (including slash inside character class and `=` body)
+        assert!(parse_program("if (true) /foo\\/bar/gi;", false).is_ok());
+        assert!(parse_program("while (false) /[/]/u;", false).is_ok());
+        assert!(parse_program("{ let x = 1; } /=/g;", false).is_ok());
+        assert!(parse_program("function f(a = {}) {} /abc/s;", false).is_ok());
+        assert!(parse_program("const r = /(?<n>\\d+)/d;", false).is_ok());
+        assert!(parse_program("function* g() { yield /hi/i; }", false).is_ok());
+
+        // Compile literal into valid WASM module
+        let wasm = compile_src("const r = /(?<w>\\w+)/gi; r;");
+        assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+
+        // Early parse-time SyntaxErrors (even in dead code)
+        assert!(parse_program("if (false) { /[unclosed/; }", false).is_err());
+        assert!(parse_program("function dead() { /a/gg; }", false).is_err());
+        assert!(parse_program("function dead() { /a/z; }", false).is_err());
+        assert!(parse_program("const bad = /a/\u{005C}u0067;", false).is_err());
+    }
+
+    #[test]
+    fn gc_sweep_reclaims_regexp_handles_in_sho_regexp() {
+        let mut rt = Runtime::new();
+        let before = crate::regexp_bridge::live_count();
+        for _ in 0..32 {
+            let _ = rt.alloc_regexp("(?<x>a+b)", "gi", None).unwrap();
+        }
+        assert_eq!(crate::regexp_bridge::live_count(), before + 32);
+        rt.gc_collect();
+        assert_eq!(crate::regexp_bridge::live_count(), before);
     }
 }
