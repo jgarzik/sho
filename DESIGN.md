@@ -1,9 +1,37 @@
 # Architecture and design
 
-`sho` separates the trusted native execution kernel (`sho` library crate) from
-CLI shells (`sho-cli`) and guest WebAssembly workloads (`wasm/`). The kernel
-knows nothing about JavaScript or browser protocols; those live as isolated
-WebAssembly components under `wasm/`.
+`sho` separates the trusted native execution kernel (`sho-lib`, currently the
+root `sho` crate) from modular WebAssembly components (`sho-kit`, currently
+`wasm/`) and end-user applications (`shojs`, currently `sho-cli`, and the
+planned `websho` headless browser). The kernel knows nothing about JavaScript
+or browser protocols; those live as isolated WebAssembly components.
+
+## Product family and boundaries
+
+Four products share one native engine and one guest completion-ring ABI:
+
+- **`sho-lib` (current crate: `sho`):** Reusable x86-64-v3 Linux 6.1+
+  WebAssembly Core 3.0 JIT/AOT engine and `io_uring` microkernel. Keeps
+  hardware- and OS-coupled primitives (JIT, AOT, SMP fibers, `io_uring`,
+  capability enforcement) native rather than extracting them into guest WASM.
+  Strictly pure Rust with `libc` only, and default-deny on all capabilities.
+- **`sho-kit` (current directory: `wasm/`):** Collection of modular `.wasm`
+  components (`unicode`, `regexp`, `js`, and planned browser/stdlib modules
+  such as `crypto`, `streams`, `fetch`, `html`, `dom`, `css`, `layout`,
+  `storage`, `webidl`, and `wasi-adapter`). Decomposition follows efficiency:
+  extract cohesive browser/JS subsystems into separate `.wasm` modules (~80%+
+  of the browser stack) without splitting tight hot loops across linear
+  memories unnecessarily. Modules default to zero-dependency pure Rust on
+  `wasm32-unknown-unknown` (see [doc/wasm-modules.md](doc/wasm-modules.md)).
+- **`shojs` (current crate: `sho-cli`, binary: `sho`):** Near-term
+  Node.js-compatible CLI runtime linking `sho-lib` and `sho-kit`. Grants
+  Node-compatible host capabilities by default so real scripts and HTTP servers
+  run as drop-in stand-ins for A/B testing against Node.js/V8, while exposing
+  opt-in sandboxing flags (`--deny-*`, `--allow-*`, `--fuel`) backed by
+  `sho-lib`'s default-deny `CapTable`.
+- **`websho` (planned app):** Long-term headless web browser assembled from
+  `sho-lib` and `sho-kit`, controlled externally over high-speed WebSockets and
+  Protocol Buffers.
 
 ## System overview
 
