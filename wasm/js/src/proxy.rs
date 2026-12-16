@@ -103,7 +103,7 @@ pub fn sym_to_js_key(rt: &mut Runtime, key: SymId) -> JsValue {
     if let Some(sym_id) = key.as_js_symbol() {
         JsValue::from_symbol(sym_id)
     } else {
-        let s = rt.interner.get(key).to_owned();
+        let s = rt.interner.get_js_string(key);
         rt.alloc_string(s)
     }
 }
@@ -903,11 +903,8 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
         let mut seen: HashSet<SymId> = HashSet::with_capacity(raw_list.len());
         for item in raw_list {
             let sym = if item.is_string() {
-                let s = rt
-                    .heap
-                    .get_string(item.as_string_ref().unwrap())
-                    .to_property_key_string();
-                rt.interner.intern(&s)
+                let s = rt.heap.get_string(item.as_string_ref().unwrap()).clone();
+                rt.interner.intern_js_string(&s)
             } else if let Some(sym_id) = item.as_symbol_id() {
                 SymId::from_js_symbol(sym_id)
             } else {

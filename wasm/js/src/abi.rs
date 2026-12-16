@@ -692,7 +692,7 @@ pub extern "C" fn js_rt_global_typeof(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
         let name = SymId(sym);
         if let Some(&(_, val, _)) = rt.global_lex.iter().find(|(k, _, _)| *k == name) {
             if val.is_empty() {
-                let s = rt.interner.get(name).to_owned();
+                let s = rt.interner.get(name).into_owned();
                 rt.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
                 return 1;
             }
@@ -2109,7 +2109,7 @@ pub extern "C" fn js_rt_throw(rt_ptr: u32, val_slot: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_throw_tdz(rt_ptr: u32, sym: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
-        let name = rt.interner.get(SymId(sym)).to_owned();
+        let name = rt.interner.get(SymId(sym)).into_owned();
         rt.throw_reference_error(&format!("Cannot access '{name}' before initialization"));
         1
     })

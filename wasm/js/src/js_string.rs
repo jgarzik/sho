@@ -197,14 +197,16 @@ impl JsString {
     }
 
     /// Encodes `self` into an unambiguous key string for the property interner:
-    /// ASCII/valid UTF-8 stays verbatim; unpaired surrogates are preserved losslessly
-    /// via a private-use escape sequence? Wait: standard UTF-8 lossy for valid UTF-16,
-    /// plus exact WTF-16 comparison in `Map`/`Set`/`===`.
-    pub fn to_property_key_string(&self) -> String {
+    /// Encodes this WTF-16 string into canonical WTF-8 bytes.
+    ///
+    /// Valid UTF-8 sequences are encoded identically to standard UTF-8; unpaired
+    /// surrogates (`0xD800..=0xDFFF`) use their unique 3-byte CESU-8/WTF-8
+    /// representation so every WTF-16 string maps bijectively without collisions.
+    pub fn to_wtf8_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Ascii(s) => s.clone(),
+            Self::Ascii(s) => s.as_bytes().to_vec(),
             Self::Utf16(u) => {
-                let mut out = String::with_capacity(u.len());
+                let mut out = Vec::with_capacity(u.len() * 2);
                 let mut i = 0;
                 while i < u.len() {
                     let c = u[i];
@@ -214,21 +216,76 @@ impl JsString {
                     {
                         let cp = 0x1_0000
                             + (((u32::from(c) - 0xD800) << 10) | (u32::from(u[i + 1]) - 0xDC00));
+                        let mut buf = [0u8; 4];
                         if let Some(ch) = char::from_u32(cp) {
-                            out.push(ch);
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                         }
                         i += 2;
-                    } else if let Some(ch) = char::from_u32(u32::from(c)) {
-                        out.push(ch);
+                    } else if c < 0x80 {
+                        out.push(c as u8);
+                        i += 1;
+                    } else if c < 0x800 {
+                        out.push(0xC0 | ((c >> 6) as u8));
+                        out.push(0x80 | ((c & 0x3F) as u8));
                         i += 1;
                     } else {
-                        out.push('\u{FFFD}');
+                        out.push(0xE0 | ((c >> 12) as u8));
+                        out.push(0x80 | (((c >> 6) & 0x3F) as u8));
+                        out.push(0x80 | ((c & 0x3F) as u8));
                         i += 1;
                     }
                 }
                 out
             }
         }
+    }
+
+    /// Decodes canonical WTF-8 bytes losslessly back into a [`JsString`].
+    pub fn from_wtf8_bytes(bytes: &[u8]) -> Self {
+        if bytes.is_ascii() {
+            return Self::Ascii(String::from_utf8(bytes.to_vec()).unwrap_or_default());
+        }
+        let mut units = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b0 = bytes[i];
+            if b0 < 0x80 {
+                units.push(u16::from(b0));
+                i += 1;
+            } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() {
+                let cp = ((u32::from(b0 & 0x1F)) << 6) | u32::from(bytes[i + 1] & 0x3F);
+                units.push(cp as u16);
+                i += 2;
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.len() {
+                let cp = ((u32::from(b0 & 0x0F)) << 12)
+                    | ((u32::from(bytes[i + 1] & 0x3F)) << 6)
+                    | u32::from(bytes[i + 2] & 0x3F);
+                units.push(cp as u16);
+                i += 3;
+            } else if (b0 & 0xF8) == 0xF0 && i + 3 < bytes.len() {
+                let cp = ((u32::from(b0 & 0x07)) << 18)
+                    | ((u32::from(bytes[i + 1] & 0x3F)) << 12)
+                    | ((u32::from(bytes[i + 2] & 0x3F)) << 6)
+                    | u32::from(bytes[i + 3] & 0x3F);
+                if let Some(v) = cp.checked_sub(0x1_0000) {
+                    units.push((0xD800 + (v >> 10)) as u16);
+                    units.push((0xDC00 + (v & 0x3FF)) as u16);
+                } else {
+                    units.push(0xFFFD);
+                }
+                i += 4;
+            } else {
+                units.push(0xFFFD);
+                i += 1;
+            }
+        }
+        Self::from_utf16(units)
+    }
+
+    /// Converts to a lossy Rust UTF-8 string (replacing lone surrogates with U+FFFD)
+    /// for non-key contexts such as diagnostics or RegExp identifier names.
+    pub fn to_property_key_string(&self) -> String {
+        self.to_rust_string_lossy()
     }
 
     pub fn index_of_u16(&self, needle: &Self, from: usize) -> Option<usize> {

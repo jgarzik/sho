@@ -3133,3 +3133,73 @@ fn webassembly_js_api_backed_by_ring_enter() {
         r#"{"valOk":true,"execOk":true,"compErrOk":true,"objsOk":true,"boundsOk":true,"gcUnloadOk":true,"asyncOk":true}"#
     );
 }
+
+#[test]
+fn es_wtf16_keys_bigint_asintn_and_generator_new_target() {
+    let out = eval_one(
+        r#"
+        // 1. Lossless WTF-16 lone-surrogate property keys (no collision with U+FFFD or each other)
+        const o = {};
+        o['\uD800'] = 1;
+        o['\uDC00'] = 2;
+        o['\uFFFD'] = 3;
+        const lit = { '\uD800': 10, '\uDC00': 20 };
+        const ownKeys = Object.keys(o);
+        const ownNames = Object.getOwnPropertyNames(o);
+        const forInKeys = [];
+        for (const k in o) forInKeys.push(k);
+        const jsonRT = JSON.parse(JSON.stringify(lit));
+        const wtf16KeyOk =
+            o['\uD800'] === 1 &&
+            o['\uDC00'] === 2 &&
+            o['\uFFFD'] === 3 &&
+            ownKeys.length === 3 &&
+            ownKeys[0] === '\uD800' &&
+            ownKeys[1] === '\uDC00' &&
+            ownKeys[2] === '\uFFFD' &&
+            ownNames[0] === '\uD800' &&
+            forInKeys[0] === '\uD800' &&
+            lit['\uD800'] === 10 &&
+            lit['\uDC00'] === 20 &&
+            jsonRT['\uD800'] === 10 &&
+            jsonRT['\uDC00'] === 20;
+
+        // 2. BigInt.asIntN / asUintN at and above MAX_BIGINT_BITS (1048576)
+        let uintHugeNegErr = false;
+        try { BigInt.asUintN(2000000, -1n); } catch (e) { uintHugeNegErr = e instanceof RangeError; }
+        const bigIntEdgeOk =
+            BigInt.asIntN(1048576, -1n) === -1n &&
+            BigInt.asIntN(2000000, -1n) === -1n &&
+            BigInt.asIntN(2000000, 42n) === 42n &&
+            BigInt.asUintN(2000000, 42n) === 42n &&
+            BigInt.asIntN(4, -8n) === -8n &&
+            BigInt.asIntN(4, -9n) === 7n &&
+            BigInt.asIntN(4, 8n) === -8n &&
+            uintHugeNegErr;
+
+        // 3. new.target inside a resumed generator / async function must be undefined, not caller's
+        class A {
+            constructor() {
+                const it = (function* () {
+                    yield 1;
+                    const arrowNt = (() => new.target)();
+                    const evalNt = eval('new.target');
+                    return [new.target, arrowNt, evalNt];
+                })();
+                it.next();
+                this.genRes = it.next().value;
+                this.ownNt = new.target === A;
+            }
+        }
+        const a = new A();
+        const genNtOk =
+            a.ownNt &&
+            a.genRes[0] === undefined &&
+            a.genRes[1] === undefined &&
+            a.genRes[2] === undefined;
+
+        JSON.stringify([wtf16KeyOk, bigIntEdgeOk, genNtOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}

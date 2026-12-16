@@ -1237,7 +1237,13 @@ fn coerce_wasm_global_val(rt: &mut Runtime, vt: WasmValType, val: JsValue) -> Js
                 Ok(rt.alloc_bigint(crate::bigint::JsBigInt::zero()))
             } else {
                 let bi = rt.to_bigint(val)?;
-                let v = bi.as_int_n(64);
+                let v = match bi.as_int_n(64) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        rt.throw_range_error(msg);
+                        return Err(JsThrow);
+                    }
+                };
                 Ok(rt.alloc_bigint(v))
             }
         }

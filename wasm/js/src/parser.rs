@@ -7,6 +7,7 @@ use crate::ast::{
     LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase, UnaryOp, UpdateOp,
     VarDeclarator, VarKind,
 };
+use crate::js_string::JsString;
 use crate::lexer::{Token, TokenKind, tokenize};
 
 const MAX_PARSE_DEPTH: usize = 128;
@@ -806,7 +807,7 @@ impl Parser {
             }
             TokenKind::Str(s) => {
                 self.bump();
-                Ok(PropKey::Str(s.to_property_key_string()))
+                Ok(PropKey::Str(s))
             }
             TokenKind::Number(n) => {
                 self.bump();
@@ -816,7 +817,7 @@ impl Parser {
                 self.bump();
                 let bi = crate::bigint::JsBigInt::parse_literal(&raw)
                     .ok_or_else(|| format!("SyntaxError: invalid BigInt literal `{raw}n`"))?;
-                Ok(PropKey::Str(bi.to_radix_string(10)))
+                Ok(PropKey::Str(JsString::from(bi.to_radix_string(10))))
             }
             _ => {
                 let name = self.parse_prop_name_ident()?;
@@ -1330,7 +1331,11 @@ impl Parser {
             };
             let is_ctor = !is_static
                 && kind == ClassElemKind::Method
-                && matches!(&key, PropKey::Ident(s) | PropKey::Str(s) if s == "constructor");
+                && match &key {
+                    PropKey::Ident(s) => s == "constructor",
+                    PropKey::Str(s) => s.as_ascii_str() == Some("constructor"),
+                    _ => false,
+                };
             let saved_method = self.in_method;
             let saved_derived = self.in_derived_ctor;
             self.in_method = true;
@@ -1360,7 +1365,8 @@ impl Parser {
                 }
             };
             let fn_name = match &key {
-                PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                PropKey::Ident(s) => Some(s.clone()),
+                PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                 _ => None,
             };
             let func = FuncNode {
@@ -2328,7 +2334,8 @@ impl Parser {
                     let (params, rest, body, is_strict) =
                         self.parse_object_method_body(true, is_generator)?;
                     let fn_name = match &key {
-                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        PropKey::Ident(s) => Some(s.clone()),
+                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                         _ => None,
                     };
                     props.push(ObjProp::Method(
@@ -2356,7 +2363,8 @@ impl Parser {
                     let (params, rest, body, is_strict) =
                         self.parse_object_method_body(false, true)?;
                     let fn_name = match &key {
-                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        PropKey::Ident(s) => Some(s.clone()),
+                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                         _ => None,
                     };
                     props.push(ObjProp::Method(
@@ -2423,7 +2431,8 @@ impl Parser {
                     let (params, rest, body, is_strict) =
                         self.parse_object_method_body(false, false)?;
                     let fn_name = match &key {
-                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        PropKey::Ident(s) => Some(s.clone()),
+                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                         _ => None,
                     };
                     props.push(ObjProp::Method(

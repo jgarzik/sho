@@ -18,6 +18,7 @@ use crate::intern::{
     SYM_WK_ASYNC_ITERATOR, SYM_WK_HAS_INSTANCE, SYM_WK_ITERATOR, SYM_WK_MATCH, SYM_WK_SPECIES,
     SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
+use crate::js_string::JsString;
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BIGINT, TAG_BOOL, TAG_EMPTY, TAG_NULL,
     TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
@@ -1076,15 +1077,15 @@ impl Runtime {
         if let Some(sym_id) = key.as_js_symbol() {
             self.symbol_descriptive_string(sym_id)
         } else {
-            self.interner.get(key).to_owned()
+            self.interner.get(key).into_owned()
         }
     }
 
     /// Converts an arbitrary property key `JsValue` into a [`SymId`] per ECMA-262 `ToPropertyKey`.
     pub fn to_property_key(&mut self, key: JsValue) -> JsResult<SymId> {
         if let Some(s_ref) = key.as_string_ref() {
-            let s = self.heap.get_string(s_ref).to_property_key_string();
-            return Ok(self.interner.intern(&s));
+            let s = self.heap.get_string(s_ref).clone();
+            return Ok(self.interner.intern_js_string(&s));
         }
         if let Some(sym_id) = key.as_symbol_id() {
             return Ok(SymId::from_js_symbol(sym_id));
@@ -1093,8 +1094,8 @@ impl Runtime {
         if let Some(sym_id) = prim.as_symbol_id() {
             return Ok(SymId::from_js_symbol(sym_id));
         }
-        let s = self.to_js_string(prim)?.to_property_key_string();
-        Ok(self.interner.intern(&s))
+        let s = self.to_js_string(prim)?;
+        Ok(self.interner.intern_js_string(&s))
     }
 
     /// Returns the effective prototype chain entry point for any non-nullish value.
@@ -2162,7 +2163,7 @@ impl Runtime {
     }
 
     /// Collects own enumerable string keys (honoring Proxy `ownKeys` and `getOwnPropertyDescriptor`).
-    pub fn own_enumerable_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<String>> {
+    pub fn own_enumerable_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<JsString>> {
         if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
             let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
             let mut out = Vec::new();
@@ -2174,7 +2175,7 @@ impl Runtime {
                 if !desc.is_undefined() {
                     let en = self.get_property_sym(desc, SYM_ENUMERABLE)?;
                     if self.to_boolean(en) {
-                        out.push(self.interner.get(sym).to_owned());
+                        out.push(self.interner.get_js_string(sym));
                     }
                 }
             }
@@ -2186,13 +2187,13 @@ impl Runtime {
             ObjectKind::Array(elems) => {
                 for (i, v) in elems.iter().enumerate() {
                     if !v.is_empty() {
-                        keys.push(i.to_string());
+                        keys.push(JsString::from(i.to_string()));
                     }
                 }
             }
             ObjectKind::TypedArray(ta) => {
                 for i in 0..ta.length {
-                    keys.push(i.to_string());
+                    keys.push(JsString::from(i.to_string()));
                 }
             }
             _ => {}
@@ -2206,7 +2207,7 @@ impl Runtime {
                     .get(p.slot as usize)
                     .is_some_and(|v| !v.is_empty())
             {
-                keys.push(self.interner.get(p.key).to_owned());
+                keys.push(self.interner.get_js_string(p.key));
             }
         }
         Ok(keys)
@@ -2283,18 +2284,20 @@ impl Runtime {
     }
 
     /// Collects all own + inherited enumerable keys for `for..in` (honoring Proxy traps).
-    pub fn for_in_keys(&mut self, val: JsValue) -> JsResult<Vec<String>> {
+    pub fn for_in_keys(&mut self, val: JsValue) -> JsResult<Vec<JsString>> {
         if val.is_nullish() {
             return Ok(Vec::new());
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<SymId> = std::collections::HashSet::new();
         let mut out = Vec::new();
         if let Some(s_ref) = val.as_string_ref() {
             let len = self.heap.get_string(s_ref).utf16_len();
             for i in 0..len {
-                let k = i.to_string();
-                seen.insert(k.clone());
-                out.push(k);
+                let s = i.to_string();
+                let sym = self.interner.intern(&s);
+                if seen.insert(sym) {
+                    out.push(JsString::from(s));
+                }
             }
         }
         let mut cur = self.prototype_for_value(val);
@@ -2305,7 +2308,8 @@ impl Runtime {
             }
             hops += 1;
             for k in self.own_enumerable_keys(r)? {
-                if seen.insert(k.clone()) {
+                let sym = self.interner.intern_js_string(&k);
+                if seen.insert(sym) {
                     out.push(k);
                 }
             }
@@ -2672,7 +2676,7 @@ impl Runtime {
     pub fn get_global_binding(&mut self, name: SymId) -> JsResult<JsValue> {
         if let Some(&(_, val, _)) = self.global_lex.iter().find(|(k, _, _)| *k == name) {
             if val.is_empty() {
-                let s = self.interner.get(name).to_owned();
+                let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
                 return Err(JsThrow);
             }
@@ -2681,7 +2685,7 @@ impl Runtime {
         if self.has_property_sym(self.global_obj, name) {
             return self.get_property_sym(JsValue::from_object(self.global_obj), name);
         }
-        let s = self.interner.get(name).to_owned();
+        let s = self.interner.get(name).into_owned();
         self.throw_reference_error(&format!("{s} is not defined"));
         Err(JsThrow)
     }
@@ -2689,12 +2693,12 @@ impl Runtime {
     pub fn set_global_binding(&mut self, name: SymId, val: JsValue, strict: bool) -> JsResult<()> {
         if let Some(entry) = self.global_lex.iter_mut().find(|(k, _, _)| *k == name) {
             if entry.1.is_empty() {
-                let s = self.interner.get(name).to_owned();
+                let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
                 return Err(JsThrow);
             }
             if entry.2 {
-                let s = self.interner.get(name).to_owned();
+                let s = self.interner.get(name).into_owned();
                 self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
                 return Err(JsThrow);
             }
@@ -2702,7 +2706,7 @@ impl Runtime {
             return Ok(());
         }
         if strict && !self.has_property_sym(self.global_obj, name) {
-            let s = self.interner.get(name).to_owned();
+            let s = self.interner.get(name).into_owned();
             self.throw_reference_error(&format!("{s} is not defined"));
             return Err(JsThrow);
         }
@@ -4382,7 +4386,9 @@ impl Runtime {
             g.yield_val = JsValue::UNDEFINED;
         }
 
+        self.new_target_stack.push(JsValue::UNDEFINED);
         let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &init_args, outer_env);
+        self.new_target_stack.pop();
         match call_res {
             Err(JsThrow) => {
                 if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
@@ -4558,8 +4564,10 @@ impl Runtime {
                     _ => break,
                 };
 
+            self.new_target_stack.push(JsValue::UNDEFINED);
             let call_res =
                 self.invoke_compiled(script_id, table_slot, frame_val, init_args, outer_env);
+            self.new_target_stack.pop();
             init_args = &[];
             match call_res {
                 Err(JsThrow) => {
@@ -4972,7 +4980,9 @@ impl Runtime {
                 _ => break false,
             };
 
+            self.new_target_stack.push(JsValue::UNDEFINED);
             let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &[], outer_env);
+            self.new_target_stack.pop();
             match call_res {
                 Err(JsThrow) => {
                     let exc = self.pending_exception;

@@ -4,8 +4,10 @@
 //! so hot runtime paths (`length`, `prototype`, `constructor`, `toString`,
 //! `valueOf`, `message`, `name`) avoid string hashing and comparisons.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use crate::js_string::JsString;
 use crate::value::SymId;
 
 pub const SYM_EMPTY: SymId = SymId(0);
@@ -144,10 +146,11 @@ const WELL_KNOWN: &[&str] = &[
     "unicodeSets",
 ];
 
-/// Arena-backed string interner mapping UTF-8 strings to dense [`SymId`]s.
+/// Arena-backed string interner mapping canonical WTF-8 bytes (UTF-8 superset
+/// preserving lone UTF-16 surrogates losslessly) to dense [`SymId`]s.
 pub struct Interner {
-    strings: Vec<String>,
-    map: HashMap<String, SymId>,
+    entries: Vec<Vec<u8>>,
+    map: HashMap<Vec<u8>, SymId>,
 }
 
 impl Default for Interner {
@@ -159,7 +162,7 @@ impl Default for Interner {
 impl Interner {
     pub fn new() -> Self {
         let mut this = Self {
-            strings: Vec::with_capacity(64),
+            entries: Vec::with_capacity(64),
             map: HashMap::with_capacity(64),
         };
         for &s in WELL_KNOWN {
@@ -171,33 +174,77 @@ impl Interner {
         this
     }
 
-    /// Interns `s` and returns its unique [`SymId`].
+    /// Interns UTF-8 string `s` and returns its unique [`SymId`].
     pub fn intern(&mut self, s: &str) -> SymId {
-        if let Some(&id) = self.map.get(s) {
+        let bytes = s.as_bytes();
+        if let Some(&id) = self.map.get(bytes) {
             return id;
         }
-        let id = SymId(self.strings.len() as u32);
+        let id = SymId(self.entries.len() as u32);
         debug_assert!(!id.is_symbol());
-        let owned = s.to_owned();
-        self.strings.push(owned.clone());
+        let owned = bytes.to_vec();
+        self.entries.push(owned.clone());
         self.map.insert(owned, id);
         id
     }
 
-    /// Resolves string `id` back to its UTF-8 string slice.
-    #[inline]
-    pub fn get(&self, id: SymId) -> &str {
+    /// Losslessly interns a WTF-16 [`JsString`] (preserving lone surrogates) and
+    /// returns its unique [`SymId`].
+    pub fn intern_js_string(&mut self, s: &JsString) -> SymId {
+        if let Some(ascii) = s.as_ascii_str() {
+            return self.intern(ascii);
+        }
+        let wtf8 = s.to_wtf8_bytes();
+        if let Some(&id) = self.map.get(wtf8.as_slice()) {
+            return id;
+        }
+        let id = SymId(self.entries.len() as u32);
         debug_assert!(!id.is_symbol());
-        &self.strings[id.0 as usize]
+        self.entries.push(wtf8.clone());
+        self.map.insert(wtf8, id);
+        id
     }
 
-    /// Resolves `id` if it is a string property key, returning `None` for ES6 Symbol keys.
+    /// Losslessly decodes string `id` back into a WTF-16 [`JsString`].
+    pub fn get_js_string(&self, id: SymId) -> JsString {
+        debug_assert!(!id.is_symbol());
+        JsString::from_wtf8_bytes(&self.entries[id.0 as usize])
+    }
+
+    /// Losslessly decodes `id` if it is a string property key, returning `None`
+    /// for ES6 Symbol keys.
+    pub fn try_get_js_string(&self, id: SymId) -> Option<JsString> {
+        if id.is_symbol() {
+            None
+        } else {
+            self.entries
+                .get(id.0 as usize)
+                .map(|b| JsString::from_wtf8_bytes(b))
+        }
+    }
+
+    /// Resolves string `id` to a Rust UTF-8 string (borrowing when valid UTF-8,
+    /// lossily decoding lone surrogates for diagnostic messages).
+    #[inline]
+    pub fn get(&self, id: SymId) -> Cow<'_, str> {
+        debug_assert!(!id.is_symbol());
+        let bytes = &self.entries[id.0 as usize];
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(JsString::from_wtf8_bytes(bytes).to_rust_string_lossy()),
+        }
+    }
+
+    /// Resolves `id` if it is a valid UTF-8 string property key (used for ASCII
+    /// array-index fast paths); returns `None` for ES6 Symbol keys or lone-surrogate keys.
     #[inline]
     pub fn try_get(&self, id: SymId) -> Option<&str> {
         if id.is_symbol() {
             None
         } else {
-            self.strings.get(id.0 as usize).map(String::as_str)
+            self.entries
+                .get(id.0 as usize)
+                .and_then(|b| std::str::from_utf8(b).ok())
         }
     }
 }

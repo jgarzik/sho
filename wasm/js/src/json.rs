@@ -149,10 +149,10 @@ fn stringify_value_rooted(
                 return Err(JsThrow);
             }
         };
-        let keys: Vec<(String, crate::value::SymId)> = key_names
+        let keys: Vec<(crate::js_string::JsString, crate::value::SymId)> = key_names
             .into_iter()
             .map(|k| {
-                let sym = rt.interner.intern(&k);
+                let sym = rt.interner.intern_js_string(&k);
                 (k, sym)
             })
             .collect();
@@ -172,7 +172,7 @@ fn stringify_value_rooted(
                     out.push(',');
                 }
                 first = false;
-                out.push_str(&escape_json_string(&key_str));
+                key_str.write_json_quoted(&mut out);
                 out.push(':');
                 out.push_str(&serialized);
             }
@@ -183,29 +183,6 @@ fn stringify_value_rooted(
 
     stack.remove(&obj_ref);
     res
-}
-
-fn escape_json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Parses a JSON string according to RFC 8259 / ECMA-262 into GC-managed [`JsValue`]s.
@@ -372,7 +349,7 @@ impl<'a> JsonParser<'a> {
                 return Err("Expected string key in JSON object".to_owned());
             }
             let key = match self.parse_string() {
-                Ok(k) => k.to_property_key_string(),
+                Ok(k) => k,
                 Err(e) => {
                     self.depth -= 1;
                     rt.shadow.pop_to(saved_sp);
@@ -394,7 +371,7 @@ impl<'a> JsonParser<'a> {
                     return Err(e);
                 }
             };
-            let sym = rt.interner.intern(&key);
+            let sym = rt.interner.intern_js_string(&key);
             rt.define_own_data_property(obj_ref, sym, val, crate::gc::PropertyAttrs::DATA_DEFAULT);
             self.skip_ws();
             match self.peek() {

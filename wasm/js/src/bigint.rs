@@ -699,14 +699,17 @@ impl JsBigInt {
     }
 
     /// ECMA-262 `BigInt.asUintN(bits, bigint)`.
-    pub fn as_uint_n(&self, bits: u64) -> Self {
+    pub fn as_uint_n(&self, bits: u64) -> Result<Self, &'static str> {
         if bits == 0 || self.is_zero() {
-            return Self::zero();
+            return Ok(Self::zero());
         }
         if !self.neg && (self.bit_len() as u64) <= bits {
-            return self.clone();
+            return Ok(self.clone());
         }
-        let n_limbs = bits.div_ceil(32).min(MAX_BIGINT_BITS.div_ceil(32)) as usize;
+        if bits > MAX_BIGINT_BITS {
+            return Err("Maximum BigInt size exceeded");
+        }
+        let n_limbs = bits.div_ceil(32) as usize;
         let (mut tc, _) = self.to_twos_complement(n_limbs);
         let rem = (bits % 32) as u32;
         if rem != 0
@@ -719,15 +722,31 @@ impl JsBigInt {
             limbs: tc,
         };
         bi.normalize();
-        bi
+        Ok(bi)
     }
 
     /// ECMA-262 `BigInt.asIntN(bits, bigint)`.
-    pub fn as_int_n(&self, bits: u64) -> Self {
+    pub fn as_int_n(&self, bits: u64) -> Result<Self, &'static str> {
         if bits == 0 || self.is_zero() {
-            return Self::zero();
+            return Ok(Self::zero());
         }
-        let u = self.as_uint_n(bits);
+        // Fast path: `self` already fits in signed `bits`-bit range `[-2^(bits-1), 2^(bits-1) - 1]`.
+        if !self.neg {
+            if (self.bit_len() as u64) < bits {
+                return Ok(self.clone());
+            }
+        } else {
+            // `-2^(bits-1) <= self < 0` iff `(|self| - 1).bit_len() < bits`.
+            let abs_minus_one = Self {
+                neg: false,
+                limbs: self.limbs.clone(),
+            }
+            .sub(&Self::one());
+            if (abs_minus_one.bit_len() as u64) < bits {
+                return Ok(self.clone());
+            }
+        }
+        let u = self.as_uint_n(bits)?;
         let sign_bit_idx = (bits - 1) as usize;
         let sign_limb = sign_bit_idx / 32;
         let sign_mask = 1u32 << (sign_bit_idx % 32);
@@ -736,14 +755,32 @@ impl JsBigInt {
             .get(sign_limb)
             .is_some_and(|&l| (l & sign_mask) != 0);
         if !is_neg {
-            return u;
+            return Ok(u);
         }
-        // Negative: u - 2^bits.
-        if let Ok(pow2) = Self::one().shl_bits(bits) {
-            u.sub(&pow2)
-        } else {
-            u
+        // Negative result `u - 2^bits = -(2^bits - u)`. Computing `2^bits - u` via
+        // masked two's complement avoids ever forming `2^bits` (which would exceed
+        // `MAX_BIGINT_BITS` at `bits == MAX_BIGINT_BITS`).
+        let n_limbs = bits.div_ceil(32) as usize;
+        let mut mag = vec![0u32; n_limbs];
+        let mut carry = 1u64;
+        for (i, slot) in mag.iter_mut().enumerate() {
+            let limb = u.limbs.get(i).copied().unwrap_or(0);
+            let sum = u64::from(!limb) + carry;
+            *slot = sum as u32;
+            carry = sum >> 32;
         }
+        let rem = (bits % 32) as u32;
+        if rem != 0
+            && let Some(last) = mag.last_mut()
+        {
+            *last &= (1u32 << rem) - 1;
+        }
+        let mut res = Self {
+            neg: true,
+            limbs: mag,
+        };
+        res.normalize();
+        Ok(res)
     }
 
     pub fn hash_fnv1a(&self) -> u64 {

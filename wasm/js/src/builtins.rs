@@ -10,6 +10,7 @@ use crate::intern::{
     SYM_WK_ASYNC_ITERATOR, SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR,
     SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE, SYM_WK_TO_STRING_TAG, WELL_KNOWN_SYMBOLS,
 };
+use crate::js_string::JsString;
 use crate::json;
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{
@@ -1417,8 +1418,8 @@ pub fn call_native(
             let keys = crate::proxy::mop_own_property_keys(rt, obj_ref)?;
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for sym in keys {
-                if let Some(s) = rt.interner.try_get(sym) {
-                    let sv = rt.alloc_string(s.to_owned());
+                if let Some(s) = rt.interner.try_get_js_string(sym) {
+                    let sv = rt.alloc_string(s);
                     push_array_elem(rt, out_ref, sv);
                 }
             }
@@ -1496,7 +1497,7 @@ pub fn call_native(
                 rt.own_enumerable_keys(obj_ref)?
             } else if let Some(s_ref) = v.as_string_ref() {
                 (0..rt.heap.get_string(s_ref).utf16_len())
-                    .map(|i| i.to_string())
+                    .map(|i| JsString::from(i.to_string()))
                     .collect()
             } else {
                 Vec::new()
@@ -1517,7 +1518,7 @@ pub fn call_native(
             let keys = rt.own_enumerable_keys(obj_ref)?;
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
-                let sym = rt.interner.intern(&k);
+                let sym = rt.interner.intern_js_string(&k);
                 let val = match rt.get_property_sym(v, sym) {
                     Ok(x) => x,
                     Err(JsThrow) => {
@@ -1538,7 +1539,7 @@ pub fn call_native(
             let keys = rt.own_enumerable_keys(obj_ref)?;
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
-                let sym = rt.interner.intern(&k);
+                let sym = rt.interner.intern_js_string(&k);
                 let prop_val = match rt.get_property_sym(v, sym) {
                     Ok(x) => x,
                     Err(JsThrow) => {
@@ -4152,7 +4153,13 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             let bi = rt.to_bigint(arg(1))?;
-            Ok(rt.alloc_bigint(bi.as_int_n(bits_f as u64)))
+            match bi.as_int_n(bits_f as u64) {
+                Ok(v) => Ok(rt.alloc_bigint(v)),
+                Err(msg) => {
+                    rt.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            }
         }
         NativeFn::BigIntAsUintN => {
             let bits_f = to_integer_or_infinity(rt.to_number(arg(0))?);
@@ -4161,7 +4168,13 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             let bi = rt.to_bigint(arg(1))?;
-            Ok(rt.alloc_bigint(bi.as_uint_n(bits_f as u64)))
+            match bi.as_uint_n(bits_f as u64) {
+                Ok(v) => Ok(rt.alloc_bigint(v)),
+                Err(msg) => {
+                    rt.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            }
         }
         NativeFn::BigIntProtoToString => {
             let bi_ref = if let Some(br) = this_arg.as_bigint_ref() {

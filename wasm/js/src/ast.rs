@@ -46,7 +46,7 @@ pub struct VarDeclarator {
 #[derive(Clone, Debug)]
 pub enum PropKey {
     Ident(String),
-    Str(String),
+    Str(JsString),
     Num(f64),
     Computed(Box<Expr>),
 }

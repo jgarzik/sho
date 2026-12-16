@@ -256,7 +256,7 @@ pub fn eval_direct_source(
         let mut infos = Vec::with_capacity(env.names.len());
         for (slot_idx, &(sym, is_const)) in env.names.iter().enumerate() {
             infos.push(EnvVarInfo {
-                name: rt.interner.get(sym).to_owned(),
+                name: rt.interner.get(sym).into_owned(),
                 slot: slot_idx as u32,
                 is_const,
             });
@@ -3014,12 +3014,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         // Bind captured `$new_target` if any inner arrow function uses `new.target`.
+        // Generators, async functions, and async generators are never constructible,
+        // so their `new.target` is always `undefined` (even when resumed inside a constructor).
         if capture_new_target {
             let tmp = self.alloc_slot();
-            let f_nt = self.mc.import_fn("js_rt_get_new_target", 2, false);
-            self.body.local_get(P_RT);
-            self.emit_abs_slot(tmp);
-            self.body.call(f_nt);
+            if self.is_suspendable() {
+                self.emit_store_undefined(tmp);
+            } else {
+                let f_nt = self.mc.import_fn("js_rt_get_new_target", 2, false);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(tmp);
+                self.body.call(f_nt);
+            }
             self.emit_var_init("$new_target", tmp)?;
         }
 
@@ -6204,8 +6210,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn compile_prop_key_to_slot(&mut self, key: &PropKey, dst: u32) -> Result<(), String> {
         match key {
-            PropKey::Ident(s) | PropKey::Str(s) => {
+            PropKey::Ident(s) => {
                 self.emit_const_str(s, dst);
+                Ok(())
+            }
+            PropKey::Str(s) => {
+                self.emit_const_js_str(s, dst);
                 Ok(())
             }
             PropKey::Num(n) => {
@@ -6284,6 +6294,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::NewTarget => {
                 if self.is_arrow && self.resolve_var("$new_target").is_some() {
                     self.emit_var_get("$new_target", dst)
+                } else if self.is_suspendable() {
+                    self.emit_store_undefined(dst);
+                    Ok(())
                 } else {
                     let f = self.mc.import_fn("js_rt_get_new_target", 2, false);
                     self.body.local_get(P_RT);
@@ -6352,19 +6365,34 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 // Fast path: when every property is a distinct static non-`__proto__`
                 // key, pre-compute the exact final `ShapeId` at compile time and
                 // allocate the object with pre-sized `slots` in one runtime call.
-                let mut static_keys: Option<Vec<&str>> = if props.is_empty() {
+                let mut static_keys: Option<Vec<SymId>> = if props.is_empty() {
                     None
                 } else {
                     Some(Vec::with_capacity(props.len()))
                 };
                 if let Some(keys) = &mut static_keys {
-                    let mut seen: HashSet<&str> = HashSet::with_capacity(props.len());
+                    let mut seen: HashSet<SymId> = HashSet::with_capacity(props.len());
                     for p in props {
                         match p {
-                            ObjProp::Prop(PropKey::Ident(k) | PropKey::Str(k), _)
-                                if k != "__proto__" && seen.insert(k.as_str()) =>
+                            ObjProp::Prop(PropKey::Ident(k), _) if k != "__proto__" => {
+                                let sym = self.mc.rt.interner.intern(k);
+                                if seen.insert(sym) {
+                                    keys.push(sym);
+                                } else {
+                                    static_keys = None;
+                                    break;
+                                }
+                            }
+                            ObjProp::Prop(PropKey::Str(k), _)
+                                if k.as_ascii_str() != Some("__proto__") =>
                             {
-                                keys.push(k.as_str());
+                                let sym = self.mc.rt.interner.intern_js_string(k);
+                                if seen.insert(sym) {
+                                    keys.push(sym);
+                                } else {
+                                    static_keys = None;
+                                    break;
+                                }
                             }
                             _ => {
                                 static_keys = None;
@@ -6375,13 +6403,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 if let Some(keys) = static_keys {
                     let mut shape_id = ShapeTable::EMPTY;
-                    for k in keys {
-                        let sym = self.mc.intern_sym(k);
+                    for sym in keys {
                         shape_id = self
                             .mc
                             .rt
                             .shapes
-                            .transition_add(shape_id, SymId(sym), PropertyAttrs::DATA_DEFAULT)
+                            .transition_add(shape_id, sym, PropertyAttrs::DATA_DEFAULT)
                             .0;
                     }
                     let vals_base = self.alloc_temp_block(props.len() as u32);
@@ -6408,10 +6435,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let val_slot = self.alloc_slot();
                 for p in props {
                     match p {
-                        ObjProp::Prop(PropKey::Ident(k) | PropKey::Str(k), v)
-                            if k != "__proto__" =>
-                        {
+                        ObjProp::Prop(PropKey::Ident(k), v) if k != "__proto__" => {
                             let sym = self.mc.intern_sym(k);
+                            self.compile_expr(v, val_slot)?;
+                            let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.body.i32_const(sym as i32);
+                            self.emit_abs_slot(val_slot);
+                            self.body.call(f);
+                        }
+                        ObjProp::Prop(PropKey::Str(k), v)
+                            if k.as_ascii_str() != Some("__proto__") =>
+                        {
+                            let sym = self.mc.rt.interner.intern_js_string(k).0;
                             self.compile_expr(v, val_slot)?;
                             let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
                             self.body.local_get(P_RT);
