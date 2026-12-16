@@ -521,6 +521,69 @@ pub enum NativeFn {
     DateProtoToTimeString,
     DateProtoToJSON,
     DateProtoToPrimitive,
+    // ArrayBuffer, DataView, TypedArray
+    ArrayBufferCtor,
+    ArrayBufferIsView,
+    ArrayBufferSpecies,
+    ArrayBufferProtoByteLength,
+    ArrayBufferProtoSlice,
+    DataViewCtor,
+    DataViewProtoBuffer,
+    DataViewProtoByteLength,
+    DataViewProtoByteOffset,
+    DataViewGetInt8,
+    DataViewGetUint8,
+    DataViewGetInt16,
+    DataViewGetUint16,
+    DataViewGetInt32,
+    DataViewGetUint32,
+    DataViewGetFloat32,
+    DataViewGetFloat64,
+    DataViewGetBigInt64,
+    DataViewGetBigUint64,
+    DataViewSetInt8,
+    DataViewSetUint8,
+    DataViewSetInt16,
+    DataViewSetUint16,
+    DataViewSetInt32,
+    DataViewSetUint32,
+    DataViewSetFloat32,
+    DataViewSetFloat64,
+    DataViewSetBigInt64,
+    DataViewSetBigUint64,
+    TypedArrayBaseCtor,
+    TypedArrayCtor(TypedArrayKind),
+    TypedArrayFrom,
+    TypedArrayOf,
+    TypedArrayProtoBuffer,
+    TypedArrayProtoByteLength,
+    TypedArrayProtoByteOffset,
+    TypedArrayProtoLength,
+    TypedArrayProtoToStringTag,
+    TypedArrayProtoSet,
+    TypedArrayProtoSubarray,
+    TypedArrayProtoSlice,
+    TypedArrayProtoFill,
+    TypedArrayProtoCopyWithin,
+    TypedArrayProtoMap,
+    TypedArrayProtoFilter,
+    TypedArrayProtoForEach,
+    TypedArrayProtoReduce,
+    TypedArrayProtoReduceRight,
+    TypedArrayProtoFind,
+    TypedArrayProtoFindIndex,
+    TypedArrayProtoEvery,
+    TypedArrayProtoSome,
+    TypedArrayProtoIncludes,
+    TypedArrayProtoIndexOf,
+    TypedArrayProtoLastIndexOf,
+    TypedArrayProtoJoin,
+    TypedArrayProtoReverse,
+    TypedArrayProtoSort,
+    TypedArrayProtoAt,
+    TypedArrayProtoKeys,
+    TypedArrayProtoValues,
+    TypedArrayProtoEntries,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -602,6 +665,9 @@ pub enum IterKind {
     MapEntries,
     SetValues,
     SetEntries,
+    TypedArrayKeys,
+    TypedArrayValues,
+    TypedArrayEntries,
 }
 
 /// Internal state of a built-in ES6 iterator (`Array`, `String`, `Map`, `Set`).
@@ -833,6 +899,97 @@ pub enum WeakKey {
     Symbol(u32),
 }
 
+/// Element type for the 11 ECMAScript TypedArray constructors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    #[inline]
+    pub const fn elem_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    #[inline]
+    pub const fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+
+    #[inline]
+    pub const fn intrinsic_index(self) -> usize {
+        match self {
+            Self::Int8 => 0,
+            Self::Uint8 => 1,
+            Self::Uint8Clamped => 2,
+            Self::Int16 => 3,
+            Self::Uint16 => 4,
+            Self::Int32 => 5,
+            Self::Uint32 => 6,
+            Self::Float32 => 7,
+            Self::Float64 => 8,
+            Self::BigInt64 => 9,
+            Self::BigUint64 => 10,
+        }
+    }
+}
+
+/// Backing byte buffer for ES6 `ArrayBuffer`.
+#[derive(Clone, Debug)]
+pub struct ArrayBufferData {
+    pub data: Vec<u8>,
+    pub detached: bool,
+}
+
+/// Internal slots of ES6 `DataView`.
+#[derive(Clone, Copy, Debug)]
+pub struct DataViewData {
+    pub buffer: GcRef,
+    pub byte_offset: usize,
+    pub byte_length: usize,
+}
+
+/// Internal slots of an ES6 integer-indexed `%TypedArray%` view.
+#[derive(Clone, Copy, Debug)]
+pub struct TypedArrayData {
+    pub buffer: GcRef,
+    pub kind: TypedArrayKind,
+    pub byte_offset: usize,
+    pub length: usize,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -857,6 +1014,9 @@ pub enum ObjectKind {
     Promise(PromiseData),
     Proxy(Box<ProxyData>),
     Date(f64),
+    ArrayBuffer(ArrayBufferData),
+    DataView(DataViewData),
+    TypedArray(TypedArrayData),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
@@ -1478,7 +1638,14 @@ impl Heap {
                                 }
                                 ObjectKind::BoolCell(_)
                                 | ObjectKind::PromiseAllCounter(_)
-                                | ObjectKind::Date(_) => {}
+                                | ObjectKind::Date(_)
+                                | ObjectKind::ArrayBuffer(_) => {}
+                                ObjectKind::DataView(dv) => {
+                                    children.push(dv.buffer);
+                                }
+                                ObjectKind::TypedArray(ta) => {
+                                    children.push(ta.buffer);
+                                }
                             }
                         }
                     }

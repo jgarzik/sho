@@ -112,6 +112,11 @@ pub struct Intrinsics {
     pub weak_map_proto: GcRef,
     pub weak_set_proto: GcRef,
     pub date_proto: GcRef,
+    pub array_buffer_proto: GcRef,
+    pub data_view_proto: GcRef,
+    pub typed_array_proto: GcRef,
+    pub typed_array_protos: [GcRef; 11],
+    pub typed_array_ctors: [GcRef; 11],
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub string_iterator_proto: GcRef,
@@ -134,8 +139,8 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 39] {
-        [
+    fn all_roots(&self) -> Vec<GcRef> {
+        let mut out = vec![
             self.object_proto,
             self.function_proto,
             self.array_proto,
@@ -156,6 +161,9 @@ impl Intrinsics {
             self.weak_map_proto,
             self.weak_set_proto,
             self.date_proto,
+            self.array_buffer_proto,
+            self.data_view_proto,
+            self.typed_array_proto,
             self.iterator_proto,
             self.array_iterator_proto,
             self.string_iterator_proto,
@@ -175,7 +183,10 @@ impl Intrinsics {
             self.regexp_ctor,
             self.regexp_string_iterator_proto,
             self.array_proto_values,
-        ]
+        ];
+        out.extend_from_slice(&self.typed_array_protos);
+        out.extend_from_slice(&self.typed_array_ctors);
+        out
     }
 }
 
@@ -258,6 +269,12 @@ impl Runtime {
         let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let date_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let array_buffer_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let data_view_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let typed_array_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let typed_array_protos = std::array::from_fn(|_| {
+            heap.alloc_object(JsObject::new_ordinary(Some(typed_array_proto)))
+        });
         let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
@@ -301,6 +318,11 @@ impl Runtime {
             weak_map_proto,
             weak_set_proto,
             date_proto,
+            array_buffer_proto,
+            data_view_proto,
+            typed_array_proto,
+            typed_array_protos,
+            typed_array_ctors: [object_proto; 11],
             iterator_proto,
             array_iterator_proto,
             string_iterator_proto,
@@ -889,6 +911,15 @@ impl Runtime {
                 ObjectKind::Set(s) if key == SYM_SIZE => {
                     return Ok(JsValue::from_number(s.live_len as f64));
                 }
+                ObjectKind::TypedArray(_) => {
+                    if let Some(key_str) = self.interner.try_get(key)
+                        && let Some(idx) = parse_array_index_str(key_str)
+                    {
+                        return Ok(crate::typed_array::read_typed_array_elem(
+                            self, obj_ref, idx,
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -951,12 +982,22 @@ impl Runtime {
         if let Some(n) = key_val.as_number()
             && let Some(idx) = number_to_array_index(n)
         {
-            if let Some(obj_ref) = val.as_object_ref()
-                && let ObjectKind::Array(elems) = &self.heap.get_object(obj_ref).kind
-                && let Some(&v) = elems.get(idx)
-                && !v.is_empty()
-            {
-                return Ok(v);
+            if let Some(obj_ref) = val.as_object_ref() {
+                match &self.heap.get_object(obj_ref).kind {
+                    ObjectKind::Array(elems) => {
+                        if let Some(&v) = elems.get(idx)
+                            && !v.is_empty()
+                        {
+                            return Ok(v);
+                        }
+                    }
+                    ObjectKind::TypedArray(_) => {
+                        return Ok(crate::typed_array::read_typed_array_elem(
+                            self, obj_ref, idx,
+                        ));
+                    }
+                    _ => {}
+                }
             }
             if let Some(s_ref) = val.as_string_ref() {
                 let ch = self
@@ -1038,6 +1079,17 @@ impl Runtime {
             if self.heap.get_object(obj_ref).extensible {
                 self.heap.get_object_mut(obj_ref).proto = new_proto;
             }
+            return Ok(true);
+        }
+
+        // TypedArray integer-indexed exotic writes.
+        if matches!(
+            self.heap.get_object(obj_ref).kind,
+            ObjectKind::TypedArray(_)
+        ) && let Some(key_str) = self.interner.try_get(key)
+            && let Some(idx) = parse_array_index_str(key_str)
+        {
+            crate::typed_array::write_typed_array_elem(self, obj_ref, idx, new_val)?;
             return Ok(true);
         }
 
@@ -1303,9 +1355,17 @@ impl Runtime {
         if let Some(n) = key_val.as_number()
             && let Some(idx) = number_to_array_index(n)
             && let Some(obj_ref) = val.as_object_ref()
-            && self.heap.get_object(obj_ref).is_array()
         {
-            return self.set_array_element(obj_ref, idx, new_val, strict);
+            if self.heap.get_object(obj_ref).is_array() {
+                return self.set_array_element(obj_ref, idx, new_val, strict);
+            }
+            if matches!(
+                self.heap.get_object(obj_ref).kind,
+                ObjectKind::TypedArray(_)
+            ) {
+                crate::typed_array::write_typed_array_elem(self, obj_ref, idx, new_val)?;
+                return Ok(true);
+            }
         }
         let sym = self.to_property_key(key_val)?;
         self.set_property_sym(val, sym, new_val, strict)
@@ -1397,6 +1457,13 @@ impl Runtime {
             {
                 return true;
             }
+        }
+        if let ObjectKind::TypedArray(ta) = &obj.kind
+            && let Some(key_str) = self.interner.try_get(key)
+            && let Some(idx) = parse_array_index_str(key_str)
+            && idx < ta.length
+        {
+            return true;
         }
         self.shapes.lookup(obj.shape, key).is_some()
     }
@@ -1741,13 +1808,21 @@ impl Runtime {
         let mut keys = Vec::new();
         let mut array_indices: Vec<usize> = Vec::new();
         let mut is_array = false;
-        if let ObjectKind::Array(elems) = &self.heap.get_object(obj_ref).kind {
-            is_array = true;
-            for (i, v) in elems.iter().enumerate() {
-                if !v.is_empty() {
+        match &self.heap.get_object(obj_ref).kind {
+            ObjectKind::Array(elems) => {
+                is_array = true;
+                for (i, v) in elems.iter().enumerate() {
+                    if !v.is_empty() {
+                        array_indices.push(i);
+                    }
+                }
+            }
+            ObjectKind::TypedArray(ta) => {
+                for i in 0..ta.length {
                     array_indices.push(i);
                 }
             }
+            _ => {}
         }
         for i in array_indices {
             let s = i.to_string();
@@ -1810,12 +1885,20 @@ impl Runtime {
         }
         let mut keys = Vec::new();
         let obj = self.heap.get_object(obj_ref);
-        if let ObjectKind::Array(elems) = &obj.kind {
-            for (i, v) in elems.iter().enumerate() {
-                if !v.is_empty() {
+        match &obj.kind {
+            ObjectKind::Array(elems) => {
+                for (i, v) in elems.iter().enumerate() {
+                    if !v.is_empty() {
+                        keys.push(i.to_string());
+                    }
+                }
+            }
+            ObjectKind::TypedArray(ta) => {
+                for i in 0..ta.length {
                     keys.push(i.to_string());
                 }
             }
+            _ => {}
         }
         let shape = self.shapes.get(obj.shape);
         for p in &shape.props {
@@ -1856,6 +1939,7 @@ impl Runtime {
                 .enumerate()
                 .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
                 .collect(),
+            ObjectKind::TypedArray(ta) => (0..ta.length).collect(),
             _ => Vec::new(),
         };
         for i in live_indices {
@@ -2175,10 +2259,68 @@ impl Runtime {
                     return d;
                 }
             }
+            if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
+                && let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+                && idx < ta.length
+            {
+                let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
+                let d = self.alloc_ordinary_object();
+                let dr = d.as_object_ref().unwrap();
+                self.define_own_data_property(dr, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+                self.define_own_data_property(
+                    dr,
+                    SYM_WRITABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_ENUMERABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_CONFIGURABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                return d;
+            }
             return JsValue::UNDEFINED;
         };
         let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
         if slot.is_empty() {
+            if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
+                && let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+                && idx < ta.length
+            {
+                let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
+                let d = self.alloc_ordinary_object();
+                let dr = d.as_object_ref().unwrap();
+                self.define_own_data_property(dr, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+                self.define_own_data_property(
+                    dr,
+                    SYM_WRITABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_ENUMERABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_CONFIGURABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                return d;
+            }
             return JsValue::UNDEFINED;
         }
         let saved_sp = self.shadow.sp();

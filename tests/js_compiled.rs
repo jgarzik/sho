@@ -2495,3 +2495,111 @@ fn es_date_builtin_clock_calendar_and_parsing() {
     );
     assert_eq!(out, "[true,true,true,true]");
 }
+
+#[test]
+fn es_arraybuffer_dataview_and_all_typed_arrays() {
+    let out = eval_one(
+        r#"
+        // 1. ArrayBuffer + DataView endianness + all 10 getter/setter pairs
+        const ab = new ArrayBuffer(16);
+        const dv = new DataView(ab, 2, 14);
+        dv.setInt16(0, -1234, false); // big-endian
+        dv.setUint32(2, 0x12345678, true); // little-endian
+        dv.setFloat32(6, 3.5, true);
+        const ab2 = new ArrayBuffer(16);
+        const dv2 = new DataView(ab2);
+        dv2.setFloat64(0, Math.PI, false);
+        dv2.setBigInt64(8, -9007199254740995n, true);
+        const dvOk =
+            ab.byteLength === 16 &&
+            ArrayBuffer.isView(dv) === true &&
+            ArrayBuffer.isView(ab) === false &&
+            dv.buffer === ab &&
+            dv.byteOffset === 2 &&
+            dv.byteLength === 14 &&
+            dv.getInt16(0, false) === -1234 &&
+            dv.getUint8(0) === 0xFB &&
+            dv.getUint32(2, true) === 0x12345678 &&
+            dv.getFloat32(6, true) === 3.5 &&
+            dv2.getFloat64(0, false) === Math.PI &&
+            dv2.getBigInt64(8, true) === -9007199254740995n &&
+            ab.slice(2, 4).byteLength === 2 &&
+            Object.prototype.toString.call(ab) === "[object ArrayBuffer]" &&
+            Object.prototype.toString.call(dv) === "[object DataView]";
+
+        // 2. Shared backing buffer aliasing across TypedArrays + Uint8Clamped ties-to-even
+        const shared = new ArrayBuffer(8);
+        const u8 = new Uint8Array(shared);
+        const u32 = new Uint32Array(shared);
+        u32[0] = 0x04030201;
+        const clamped = new Uint8ClampedArray([-5, 0.5, 1.5, 2.5, 300, NaN]);
+        const aliasOk =
+            ArrayBuffer.isView(u8) &&
+            u8[0] === 1 && u8[1] === 2 && u8[2] === 3 && u8[3] === 4 &&
+            u8.BYTES_PER_ELEMENT === 1 &&
+            Uint32Array.BYTES_PER_ELEMENT === 4 &&
+            clamped[0] === 0 && clamped[1] === 0 && clamped[2] === 2 &&
+            clamped[3] === 2 && clamped[4] === 255 && clamped[5] === 0 &&
+            Object.prototype.toString.call(u8) === "[object Uint8Array]" &&
+            Object.prototype.toString.call(clamped) === "[object Uint8ClampedArray]" &&
+            Object.getPrototypeOf(Uint8Array) === Object.getPrototypeOf(Float64Array);
+
+        // 3. All 11 TypedArray constructors + BigInt64Array / BigUint64Array
+        const i8 = new Int8Array([-128, 127, 128]);
+        const i16 = new Int16Array([-32768, 32767]);
+        const u16 = new Uint16Array([0, 65535]);
+        const i32 = new Int32Array([-2147483648, 2147483647]);
+        const f32 = new Float32Array([1.5, -2.5]);
+        const f64 = new Float64Array([Math.E, -0, NaN]);
+        const bi64 = new BigInt64Array([-1n, 2n ** 62n]);
+        const bu64 = new BigUint64Array([-1n, 42n]);
+        const all11Ok =
+            i8[0] === -128 && i8[2] === -128 &&
+            i16[0] === -32768 && u16[1] === 65535 &&
+            i32[0] === -2147483648 && f32[0] === 1.5 &&
+            f64[0] === Math.E && Number.isNaN(f64[2]) &&
+            bi64[0] === -1n && bi64[1] === (2n ** 62n) &&
+            bu64[0] === ((1n << 64n) - 1n) && bu64[1] === 42n;
+
+        // 4. Prototype methods: set (overlapping!), subarray, slice, fill, copyWithin, sort, map/filter/reduce, iterators
+        const a = Int32Array.of(10, 2, 100, -5, 3);
+        const sorted = a.slice().sort(); // numeric sort: -5, 2, 3, 10, 100!
+        const sub = a.subarray(1, 4);
+        sub[0] = 99; // aliases `a[1]`!
+        const overlap = Uint8Array.from([1, 2, 3, 4, 5]);
+        overlap.set(overlap.subarray(0, 3), 2); // [1, 2, 1, 2, 3]
+        const cw = Uint8Array.from([1, 2, 3, 4, 5]).copyWithin(0, 3); // [4, 5, 3, 4, 5]
+        const mapped = Uint16Array.from([1, 2, 3], x => x * 10);
+        const filtered = mapped.filter(x => x >= 20);
+        const sum = filtered.reduce((acc, x) => acc + x, 0);
+        const spread = [...filtered];
+        const methodsOk =
+            sorted.join(",") === "-5,2,3,10,100" &&
+            a[1] === 99 &&
+            overlap.join(",") === "1,2,1,2,3" &&
+            cw.join(",") === "4,5,3,4,5" &&
+            mapped.join(",") === "10,20,30" &&
+            filtered.join(",") === "20,30" &&
+            sum === 50 &&
+            spread.join(",") === "20,30" &&
+            filtered.at(-1) === 30 &&
+            filtered.includes(20) === true &&
+            filtered.indexOf(30) === 1 &&
+            filtered.reverse().join(",") === "30,20" &&
+            filtered.fill(7).join(",") === "7,7" &&
+            Object.keys(filtered).join(",") === "0,1" &&
+            ("0" in filtered) === true &&
+            ("2" in filtered) === false;
+
+        // 5. Bounds & type errors
+        let dvOob = false, alignErr = false, mixBi = false;
+        try { dv.getInt32(12); } catch (e) { dvOob = e instanceof RangeError; }
+        try { new Int32Array(ab, 3); } catch (e) { alignErr = e instanceof RangeError; }
+        try { new BigInt64Array(new Uint8Array(2)); } catch (e) { mixBi = e instanceof TypeError; }
+        const errsOk = dvOob && alignErr && mixBi;
+
+        JSON.stringify([dvOk, aliasOk, all11Ok, methodsOk, errsOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true]");
+}

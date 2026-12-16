@@ -1001,6 +1001,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     crate::regexp_builtins::install_regexp_builtins(rt);
     crate::proxy::install_proxy_and_reflect(rt, global);
     crate::date::install_date_builtins(rt, global);
+    crate::typed_array::install_typed_array_builtins(rt, global);
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
@@ -4015,6 +4016,70 @@ pub fn call_native(
             rt.throw_type_error("BigInt.prototype.valueOf requires a BigInt");
             Err(JsThrow)
         }
+        NativeFn::ArrayBufferCtor
+        | NativeFn::ArrayBufferIsView
+        | NativeFn::ArrayBufferSpecies
+        | NativeFn::ArrayBufferProtoByteLength
+        | NativeFn::ArrayBufferProtoSlice
+        | NativeFn::DataViewCtor
+        | NativeFn::DataViewProtoBuffer
+        | NativeFn::DataViewProtoByteLength
+        | NativeFn::DataViewProtoByteOffset
+        | NativeFn::DataViewGetInt8
+        | NativeFn::DataViewGetUint8
+        | NativeFn::DataViewGetInt16
+        | NativeFn::DataViewGetUint16
+        | NativeFn::DataViewGetInt32
+        | NativeFn::DataViewGetUint32
+        | NativeFn::DataViewGetFloat32
+        | NativeFn::DataViewGetFloat64
+        | NativeFn::DataViewGetBigInt64
+        | NativeFn::DataViewGetBigUint64
+        | NativeFn::DataViewSetInt8
+        | NativeFn::DataViewSetUint8
+        | NativeFn::DataViewSetInt16
+        | NativeFn::DataViewSetUint16
+        | NativeFn::DataViewSetInt32
+        | NativeFn::DataViewSetUint32
+        | NativeFn::DataViewSetFloat32
+        | NativeFn::DataViewSetFloat64
+        | NativeFn::DataViewSetBigInt64
+        | NativeFn::DataViewSetBigUint64
+        | NativeFn::TypedArrayBaseCtor
+        | NativeFn::TypedArrayCtor(_)
+        | NativeFn::TypedArrayFrom
+        | NativeFn::TypedArrayOf
+        | NativeFn::TypedArrayProtoBuffer
+        | NativeFn::TypedArrayProtoByteLength
+        | NativeFn::TypedArrayProtoByteOffset
+        | NativeFn::TypedArrayProtoLength
+        | NativeFn::TypedArrayProtoToStringTag
+        | NativeFn::TypedArrayProtoSet
+        | NativeFn::TypedArrayProtoSubarray
+        | NativeFn::TypedArrayProtoSlice
+        | NativeFn::TypedArrayProtoFill
+        | NativeFn::TypedArrayProtoCopyWithin
+        | NativeFn::TypedArrayProtoMap
+        | NativeFn::TypedArrayProtoFilter
+        | NativeFn::TypedArrayProtoForEach
+        | NativeFn::TypedArrayProtoReduce
+        | NativeFn::TypedArrayProtoReduceRight
+        | NativeFn::TypedArrayProtoFind
+        | NativeFn::TypedArrayProtoFindIndex
+        | NativeFn::TypedArrayProtoEvery
+        | NativeFn::TypedArrayProtoSome
+        | NativeFn::TypedArrayProtoIncludes
+        | NativeFn::TypedArrayProtoIndexOf
+        | NativeFn::TypedArrayProtoLastIndexOf
+        | NativeFn::TypedArrayProtoJoin
+        | NativeFn::TypedArrayProtoReverse
+        | NativeFn::TypedArrayProtoSort
+        | NativeFn::TypedArrayProtoAt
+        | NativeFn::TypedArrayProtoKeys
+        | NativeFn::TypedArrayProtoValues
+        | NativeFn::TypedArrayProtoEntries => {
+            crate::typed_array::call_typed_array_native(rt, func, this_arg, args, is_construct)
+        }
         NativeFn::DateCtor
         | NativeFn::DateNow
         | NativeFn::DateParse
@@ -4887,7 +4952,12 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
         ObjectKind::BuiltinIterator(it)
             if matches!(
                 it.kind,
-                IterKind::ArrayKeys | IterKind::ArrayValues | IterKind::ArrayEntries
+                IterKind::ArrayKeys
+                    | IterKind::ArrayValues
+                    | IterKind::ArrayEntries
+                    | IterKind::TypedArrayKeys
+                    | IterKind::TypedArrayValues
+                    | IterKind::TypedArrayEntries
             ) =>
         {
             (it.target, it.index, it.kind)
@@ -4903,6 +4973,7 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     let target_val = JsValue::from_object(target_ref);
     let len = match &rt.heap.get_object(target_ref).kind {
         ObjectKind::Array(elems) => elems.len(),
+        ObjectKind::TypedArray(ta) => ta.length,
         _ => {
             let lv = rt.get_property_sym(target_val, SYM_LENGTH)?;
             let lf = rt.to_number(lv)?;
@@ -4922,7 +4993,7 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
         it.index = idx + 1;
     }
-    if kind == IterKind::ArrayKeys {
+    if matches!(kind, IterKind::ArrayKeys | IterKind::TypedArrayKeys) {
         return rt.alloc_iter_result(JsValue::from_number(idx as f64), false);
     }
     let elem = match &rt.heap.get_object(target_ref).kind {
@@ -4930,9 +5001,10 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
             let v = elems[idx];
             if v.is_empty() { JsValue::UNDEFINED } else { v }
         }
+        ObjectKind::TypedArray(_) => crate::typed_array::read_typed_array_elem(rt, target_ref, idx),
         _ => rt.get_property_val(target_val, JsValue::from_number(idx as f64))?,
     };
-    if kind == IterKind::ArrayValues {
+    if matches!(kind, IterKind::ArrayValues | IterKind::TypedArrayValues) {
         return rt.alloc_iter_result(elem, false);
     }
     let saved_sp = rt.shadow.sp();

@@ -24,6 +24,7 @@ pub mod proxy;
 pub mod regexp_bridge;
 pub mod regexp_builtins;
 pub mod runtime;
+pub mod typed_array;
 pub mod value;
 pub mod wasm_emit;
 
