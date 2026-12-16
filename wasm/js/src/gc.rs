@@ -947,6 +947,17 @@ impl Heap {
         }
     }
 
+    #[inline]
+    pub fn set_accessor(&mut self, r: GcRef, new_getter: JsValue, new_setter: JsValue) {
+        match self.get_mut(r) {
+            HeapObj::Accessor { getter, setter } => {
+                *getter = new_getter;
+                *setter = new_setter;
+            }
+            _ => panic!("expected HeapObj::Accessor"),
+        }
+    }
+
     /// Executes a complete stop-the-world mark-sweep collection from `roots`,
     /// reclaiming unreachable objects (including arbitrary reference cycles)
     /// and returning the number of freed heap slots.

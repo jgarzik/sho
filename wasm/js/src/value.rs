@@ -74,8 +74,6 @@ pub const V_CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
 
 /// Lower bound of the NaN-boxed tag space (`bits < V_TAG_BASE` => IEEE-754 `f64`).
 pub const V_TAG_BASE: u64 = 0xFFF9_0000_0000_0000;
-/// High-32-bit equivalent of `V_TAG_BASE` (`hi32 < TAG_BASE_HI` => IEEE-754 `f64`).
-pub const TAG_BASE_HI: u32 = 0xFFF9_0000;
 
 /// High-32-bit discriminant tags for non-number NaN-boxed [`JsValue`]s.
 pub const TAG_UNDEFINED: u32 = 0xFFF9_0000;
@@ -97,8 +95,6 @@ pub const TAG_EMPTY: u32 = 0xFFF9_0009;
 
 /// Lower bound of 50-bit biased signed integer immediates (`[-2^49, 2^49)`).
 pub const V_INT_LO: u64 = 0xFFFC_0000_0000_0000;
-/// High-32-bit equivalent of `V_INT_LO`.
-pub const TAG_INT_LO_HI: u32 = 0xFFFC_0000;
 /// Bias added to signed 50-bit integers: `encoded = (i as u64).wrapping_add(V_INT_BIAS)`.
 pub const V_INT_BIAS: u64 = 0xFFFE_0000_0000_0000;
 /// Minimum representable `Int50` (`-2^49 = -562_949_953_421_312`).

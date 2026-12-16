@@ -649,22 +649,35 @@ impl Runtime {
         attrs: PropertyAttrs,
     ) {
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
-        let acc_ref = self.heap.alloc_accessor(getter, setter);
-        let acc_val = JsValue::from_accessor(acc_ref);
         let shape = self.heap.get_object(obj_ref).shape;
         if let Some(prop) = self.shapes.lookup(shape, key) {
-            let new_shape = self.shapes.transition_reconfigure(shape, key, acc_attrs);
-            let obj = self.heap.get_object_mut(obj_ref);
-            obj.shape = new_shape;
-            obj.slots[prop.slot as usize] = acc_val;
+            let new_shape = if prop.attrs == acc_attrs {
+                shape
+            } else {
+                self.shapes.transition_reconfigure(shape, key, acc_attrs)
+            };
+            let existing_acc =
+                self.heap.get_object(obj_ref).slots[prop.slot as usize].as_accessor_ref();
+            if let Some(acc_ref) = existing_acc {
+                self.heap.get_object_mut(obj_ref).shape = new_shape;
+                self.heap.set_accessor(acc_ref, getter, setter);
+            } else {
+                self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
+                let acc_ref = self.heap.alloc_accessor(getter, setter);
+                let obj = self.heap.get_object_mut(obj_ref);
+                obj.shape = new_shape;
+                obj.slots[prop.slot as usize] = JsValue::from_accessor(acc_ref);
+            }
         } else {
+            self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
+            let acc_ref = self.heap.alloc_accessor(getter, setter);
             let (new_shape, slot) = self.shapes.transition_add(shape, key, acc_attrs);
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
             if slot >= obj.slots.len() {
                 obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
-            obj.slots[slot] = acc_val;
+            obj.slots[slot] = JsValue::from_accessor(acc_ref);
         }
     }
 
@@ -1690,7 +1703,7 @@ impl Runtime {
                 self.get_property_sym(desc, SYM_VALUE)?
             } else if let Some(ex) = existing {
                 let s = self.heap.get_object(obj_ref).slots[ex.slot as usize];
-                if !s.is_empty() && s.as_accessor_ref().is_none() {
+                if !s.is_special_slot() {
                     s
                 } else {
                     JsValue::UNDEFINED
@@ -1707,10 +1720,7 @@ impl Runtime {
                     return Err(JsThrow);
                 }
                 let old = self.heap.get_object(obj_ref).slots[ex.slot as usize];
-                if !old.is_empty()
-                    && old.as_accessor_ref().is_none()
-                    && !self.same_value(old, value)
-                {
+                if !old.is_special_slot() && !self.same_value(old, value) {
                     self.throw_type_error("Cannot redefine non-configurable property");
                     return Err(JsThrow);
                 }
@@ -3494,6 +3504,26 @@ mod tests {
         assert!(!rt.heap.is_live(dead_acc_ref));
         assert!(!rt.heap.is_live(dead_get));
         assert!(!rt.heap.is_live(dead_env));
+
+        // Redefining an existing accessor with matching attributes must update in place
+        // without leaking new `HeapObj::Accessor` entries or shapes.
+        let live_before = rt.heap.live_count();
+        let shape_before = rt.heap.get_object(host_ref).shape;
+        for _ in 0..16 {
+            rt.define_own_accessor_property(
+                host_ref,
+                sym_prop,
+                JsValue::from_object(getter_ref),
+                JsValue::from_object(setter_ref),
+                PropertyAttrs::new(false, true, true),
+            );
+        }
+        assert_eq!(rt.heap.live_count(), live_before);
+        assert_eq!(rt.heap.get_object(host_ref).shape, shape_before);
+        assert_eq!(
+            rt.heap.get_object(host_ref).slots[0].as_accessor_ref(),
+            Some(acc_ref)
+        );
 
         // Unroot host -> all live objects (host + accessor + getter + setter + 2 names + env + secret) collected.
         rt.shadow.pop_to(saved_sp);
