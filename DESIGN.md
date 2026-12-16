@@ -239,19 +239,25 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   linked into `sho_js.wasm` via `DomainSpec::linked_modules` (same `Store`,
   isolated linear memories, shared fuel, GC-swept handle reclamation).
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
-  (`sho_js.wasm`) with a 64-bit NaN-boxed `JsValue` ABI (unbiased IEEE-754
-  `f64`, 50-bit biased `Int50`, WTF-16 `JsString`, and arbitrary-precision
-  `BigInt`), compact 8-byte object property slots with GC-boxed accessor
-  pairs, fixed linear-memory shadow root stack, arena tracing mark-sweep GC
-  with ephemeron `WeakMap`/`WeakSet` collection and byte-budget triggers,
-  hidden-class shapes with bit-tagged Symbol keys, full ES6 `Proxy`/`Reflect`
-  MOP traps and invariants, `Date` over `OP_CLOCK_NOW`, `ArrayBuffer`,
-  `DataView`, and all 11 TypedArrays, `new.target`, ES2018 tagged templates
-  and `String.raw`, direct `eval` lexical scoping, ES6 iterator protocol,
-  compiled WASM state-machine generators (`function*`/`yield`/`yield*`),
-  ES2017+ `async`/`await` and ES2018 async iteration, `Promise` microtasks
-  and `OP_TIMEOUT` timer event loop (`setTimeout`/`setInterval`/
-  `queueMicrotask`), ES modules (`import`/`export`, live bindings, cycles,
-  dynamic `import()`), TC39 `ShadowRealm`, the `WebAssembly` JS API backed
-  by `sho.ring_enter`, ES2024 `RegExp` hooks backed by `sho_regexp.wasm` +
-  `sho_unicode.wasm`, and dynamic compilation over `sho.ring_enter`.
+  (`sho_js.wasm`) with zero external `wasm32` dependencies:
+  - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,
+    50-bit `Int50`, WTF-16 strings, arbitrary-precision `BigInt`), compact
+    8-byte object property slots with hidden-class shapes and symbol keys, a
+    fixed linear-memory shadow root stack, and an arena mark-sweep GC with
+    ephemeron `WeakMap`/`WeakSet` collection, `WeakRef`/`FinalizationRegistry`,
+    and byte-budget triggers.
+  - **Compilation and async runtime:** compiles scripts, ES modules (live
+    bindings, cycles, dynamic `import()`), direct `eval`, state-machine
+    generators, and `async`/`await` + async iteration into dynamic WebAssembly
+    modules over `sho.ring_enter`, alongside `Promise` microtasks, `OP_TIMEOUT`
+    timers, `ShadowRealm` isolation, and the `WebAssembly` JS API.
+  - **Standard library and explicit boundaries:** implements standard
+    ECMAScript built-ins (classes with public/private fields, private
+    methods/accessors, `#x in obj`, and `static` blocks; `Proxy`/`Reflect` MOP;
+    `Date` over `OP_CLOCK_NOW`; `ArrayBuffer`, `SharedArrayBuffer`, `Atomics`,
+    `DataView`, and all 11 TypedArrays; ES2024 `RegExp` linked against
+    `sho_regexp.wasm` + `sho_unicode.wasm`), plus pure-Rust foundational
+    ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM` offsets) and
+    ES2026 `Temporal` (ISO-8601 calendar, UTC and fixed `±HH:MM` offsets).
+    Unsupported non-UTC IANA time zones and non-ISO calendars fail explicitly
+    with `RangeError`.

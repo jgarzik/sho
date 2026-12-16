@@ -509,7 +509,7 @@ pub enum NativeFn {
     ReflectPreventExtensions,
     ReflectSet,
     ReflectSetPrototypeOf,
-    // WeakMap & WeakSet
+    // WeakMap, WeakSet, WeakRef & FinalizationRegistry
     WeakMapCtor,
     WeakMapProtoGet,
     WeakMapProtoSet,
@@ -519,6 +519,11 @@ pub enum NativeFn {
     WeakSetProtoAdd,
     WeakSetProtoHas,
     WeakSetProtoDelete,
+    WeakRefCtor,
+    WeakRefProtoDeref,
+    FinalizationRegistryCtor,
+    FinalizationRegistryProtoRegister,
+    FinalizationRegistryProtoUnregister,
     // BigInt
     BigIntCtor,
     BigIntAsIntN,
@@ -556,12 +561,32 @@ pub enum NativeFn {
     DateProtoToTimeString,
     DateProtoToJSON,
     DateProtoToPrimitive,
-    // ArrayBuffer, DataView, TypedArray
+    // ArrayBuffer, SharedArrayBuffer, Atomics, DataView, TypedArray
     ArrayBufferCtor,
     ArrayBufferIsView,
     ArrayBufferSpecies,
     ArrayBufferProtoByteLength,
     ArrayBufferProtoSlice,
+    SharedArrayBufferCtor,
+    SharedArrayBufferProtoByteLength,
+    SharedArrayBufferProtoMaxByteLength,
+    SharedArrayBufferProtoGrowable,
+    SharedArrayBufferProtoGrow,
+    SharedArrayBufferProtoSlice,
+    AtomicsLoad,
+    AtomicsStore,
+    AtomicsAdd,
+    AtomicsSub,
+    AtomicsAnd,
+    AtomicsOr,
+    AtomicsXor,
+    AtomicsExchange,
+    AtomicsCompareExchange,
+    AtomicsIsLockFree,
+    AtomicsPause,
+    AtomicsWait,
+    AtomicsWaitAsync,
+    AtomicsNotify,
     DataViewCtor,
     DataViewProtoBuffer,
     DataViewProtoByteLength,
@@ -619,6 +644,10 @@ pub enum NativeFn {
     TypedArrayProtoKeys,
     TypedArrayProtoValues,
     TypedArrayProtoEntries,
+    // ECMA-402 Intl
+    Intl(crate::intl::IntlFn),
+    // ES2026 Temporal
+    Temporal(crate::temporal::TemporalFn),
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -1025,6 +1054,14 @@ pub struct ArrayBufferData {
     pub detached: bool,
 }
 
+/// Backing byte buffer for ES2017/ES2024 `SharedArrayBuffer`.
+#[derive(Clone, Debug)]
+pub struct SharedArrayBufferData {
+    pub data: Vec<u8>,
+    pub max_byte_length: usize,
+    pub growable: bool,
+}
+
 /// Internal slots of ES6 `DataView`.
 #[derive(Clone, Copy, Debug)]
 pub struct DataViewData {
@@ -1042,6 +1079,54 @@ pub struct TypedArrayData {
     pub length: usize,
 }
 
+/// Registration cell inside an ES2021 `FinalizationRegistry`.
+#[derive(Clone, Debug)]
+pub struct FinalizationCell {
+    /// Weak target; set to `None` by GC when the target is reclaimed.
+    pub target: Option<WeakKey>,
+    /// Strongly held value passed to `cleanup_callback` once `target` is reclaimed.
+    pub held_value: JsValue,
+    /// Optional weak unregister token.
+    pub unregister_token: Option<WeakKey>,
+}
+
+/// Internal slots of an ES2021 `FinalizationRegistry`.
+#[derive(Clone, Debug)]
+pub struct FinalizationRegistryData {
+    pub cleanup_callback: JsValue,
+    pub cells: Vec<FinalizationCell>,
+}
+
+/// Internal kind of an ES2022 class private element (`#field`, `#method`, or `get/set #prop`).
+#[derive(Clone, Debug)]
+pub enum PrivateKind {
+    Field,
+    Method(JsValue),
+    Accessor {
+        get: Option<JsValue>,
+        set: Option<JsValue>,
+    },
+}
+
+/// Internal GC-managed ES2022 `PrivateName` record bound in a class's lexical
+/// `PrivateEnvironment`. Distinct class evaluations allocate distinct records
+/// with distinct `GcRef` identities.
+#[derive(Clone, Debug)]
+pub struct PrivateNameData {
+    pub brand_id: u32,
+    pub is_static: bool,
+    pub owner_ctor: Option<GcRef>,
+    pub kind: PrivateKind,
+}
+
+/// Per-object invisible ES2022 `[[PrivateElements]]` storage allocated lazily
+/// only for objects that receive private fields or private method/accessor brands.
+#[derive(Clone, Debug, Default)]
+pub struct PrivateStorage {
+    pub brands: Vec<u32>,
+    pub fields: Vec<(GcRef, JsValue)>,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -1056,6 +1141,8 @@ pub enum ObjectKind {
     Set(SetData),
     WeakMap(HashMap<WeakKey, JsValue>),
     WeakSet(HashSet<WeakKey>),
+    WeakRef(Option<WeakKey>),
+    FinalizationRegistry(FinalizationRegistryData),
     BuiltinIterator(BuiltinIterator),
     RegExp(Box<RegExpData>),
     RegExpStringIterator(RegExpStringIterData),
@@ -1067,6 +1154,7 @@ pub enum ObjectKind {
     Proxy(Box<ProxyData>),
     Date(f64),
     ArrayBuffer(ArrayBufferData),
+    SharedArrayBuffer(SharedArrayBufferData),
     DataView(DataViewData),
     TypedArray(TypedArrayData),
     /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
@@ -1081,6 +1169,12 @@ pub enum ObjectKind {
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
     PromiseAllCounter(usize),
+    /// Internal ES2022 class `PrivateName` lexical binding (never exposed to JS).
+    PrivateName(PrivateNameData),
+    /// ECMA-402 `Intl` internationalization objects.
+    Intl(Box<crate::intl::IntlObject>),
+    /// ES2026 `Temporal` date/time/duration objects.
+    Temporal(Box<crate::temporal::TemporalObject>),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -1096,6 +1190,7 @@ pub struct JsObject {
     pub sealed_elements: bool,
     pub frozen_elements: bool,
     pub kind: ObjectKind,
+    pub private_slots: Option<Box<PrivateStorage>>,
 }
 
 impl JsObject {
@@ -1108,6 +1203,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Ordinary,
+            private_slots: None,
         }
     }
 
@@ -1120,6 +1216,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Array(elems),
+            private_slots: None,
         }
     }
 
@@ -1132,6 +1229,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             kind: ObjectKind::Function(func),
+            private_slots: None,
         }
     }
 
@@ -1299,6 +1397,8 @@ pub struct Heap {
     pub dead_wrapped_child_fns: Vec<(u32, u32)>,
     /// `export_slot`s in the parent realm for swept `ParentRealmFn` wrappers.
     pub dead_wrapped_parent_fns: Vec<u32>,
+    /// Live `FinalizationRegistry` objects that had one or more cells cleared during GC.
+    pub pending_finalization_registries: Vec<GcRef>,
 }
 
 impl Default for Heap {
@@ -1320,6 +1420,7 @@ impl Heap {
             dead_shadow_realms: Vec::new(),
             dead_wrapped_child_fns: Vec::new(),
             dead_wrapped_parent_fns: Vec::new(),
+            pending_finalization_registries: Vec::new(),
         }
     }
 
@@ -1347,6 +1448,9 @@ impl Heap {
                 }
                 ObjectKind::ArrayBuffer(ab) => {
                     self.bytes_since_gc = self.bytes_since_gc.saturating_add(ab.data.len());
+                }
+                ObjectKind::SharedArrayBuffer(sab) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(sab.data.len());
                 }
                 ObjectKind::WasmTable(t) => {
                     self.bytes_since_gc = self.bytes_since_gc.saturating_add(t.elements.len() * 8);
@@ -1493,6 +1597,8 @@ impl Heap {
         let mut pinned_collections: Vec<u32> = Vec::new();
         let mut live_weak_maps: Vec<GcRef> = Vec::new();
         let mut live_weak_sets: Vec<GcRef> = Vec::new();
+        let mut live_weak_refs: Vec<GcRef> = Vec::new();
+        let mut live_fin_regs: Vec<GcRef> = Vec::new();
         for &r in roots {
             if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
                 && !slot.marked
@@ -1536,6 +1642,14 @@ impl Heap {
                             for &v in &obj.slots {
                                 if let Some(c) = v.as_gc_ref() {
                                     children.push(c);
+                                }
+                            }
+                            if let Some(ps) = &obj.private_slots {
+                                for &(k_ref, val) in &ps.fields {
+                                    children.push(k_ref);
+                                    if let Some(c) = val.as_gc_ref() {
+                                        children.push(c);
+                                    }
                                 }
                             }
                             match &obj.kind {
@@ -1691,6 +1805,20 @@ impl Heap {
                                 ObjectKind::WeakSet(_) => {
                                     live_weak_sets.push(r);
                                 }
+                                ObjectKind::WeakRef(_) => {
+                                    live_weak_refs.push(r);
+                                }
+                                ObjectKind::FinalizationRegistry(fr) => {
+                                    if let Some(c) = fr.cleanup_callback.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    for cell in &fr.cells {
+                                        if let Some(c) = cell.held_value.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                    live_fin_regs.push(r);
+                                }
                                 ObjectKind::BuiltinIterator(it) => {
                                     if let Some(t) = it.target {
                                         children.push(t);
@@ -1767,7 +1895,9 @@ impl Heap {
                                 | ObjectKind::PromiseAllCounter(_)
                                 | ObjectKind::Date(_)
                                 | ObjectKind::ArrayBuffer(_)
+                                | ObjectKind::SharedArrayBuffer(_)
                                 | ObjectKind::ShadowRealm(_)
+                                | ObjectKind::Temporal(_)
                                 | ObjectKind::WasmModule(_) => {}
                                 ObjectKind::WasmInstance(mod_ref) => {
                                     children.push(*mod_ref);
@@ -1792,6 +1922,32 @@ impl Heap {
                                 }
                                 ObjectKind::TypedArray(ta) => {
                                     children.push(ta.buffer);
+                                }
+                                ObjectKind::Intl(intl) => {
+                                    if let Some(bf) = intl.bound_fn_ref() {
+                                        children.push(bf);
+                                    }
+                                }
+                                ObjectKind::PrivateName(pn) => {
+                                    if let Some(owner) = pn.owner_ctor {
+                                        children.push(owner);
+                                    }
+                                    match &pn.kind {
+                                        PrivateKind::Field => {}
+                                        PrivateKind::Method(v) => {
+                                            if let Some(c) = v.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                        }
+                                        PrivateKind::Accessor { get, set } => {
+                                            if let Some(c) = get.and_then(JsValue::as_gc_ref) {
+                                                children.push(c);
+                                            }
+                                            if let Some(c) = set.and_then(JsValue::as_gc_ref) {
+                                                children.push(c);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1917,6 +2073,86 @@ impl Heap {
                     for k in dead_keys {
                         entries.remove(&k);
                     }
+                }
+            }
+        }
+
+        // Clear dead targets in live WeakRefs BEFORE sweep clears mark bits.
+        if !live_weak_refs.is_empty() {
+            let mut dead_wrs: Vec<GcRef> = Vec::new();
+            for &wr_ref in &live_weak_refs {
+                if let Some(Some(slot)) = self.slots.get(wr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &slot.obj
+                    && let ObjectKind::WeakRef(Some(WeakKey::Object(tr))) = obj.kind
+                    && !self
+                        .slots
+                        .get(tr.0 as usize)
+                        .and_then(|s| s.as_ref())
+                        .is_some_and(|s| s.marked)
+                {
+                    dead_wrs.push(wr_ref);
+                }
+            }
+            for wr_ref in dead_wrs {
+                if let Some(Some(slot)) = self.slots.get_mut(wr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &mut slot.obj
+                    && let ObjectKind::WeakRef(target) = &mut obj.kind
+                {
+                    *target = None;
+                }
+            }
+        }
+
+        // Clear dead targets & dead unregister tokens in live FinalizationRegistries BEFORE sweep.
+        if !live_fin_regs.is_empty() {
+            let mut updates: Vec<(GcRef, Vec<usize>, Vec<usize>)> = Vec::new();
+            for &fr_ref in &live_fin_regs {
+                let mut dead_targets = Vec::new();
+                let mut dead_tokens = Vec::new();
+                if let Some(Some(slot)) = self.slots.get(fr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &slot.obj
+                    && let ObjectKind::FinalizationRegistry(fr) = &obj.kind
+                {
+                    for (idx, cell) in fr.cells.iter().enumerate() {
+                        if let Some(WeakKey::Object(tr)) = cell.target
+                            && !self
+                                .slots
+                                .get(tr.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| s.marked)
+                        {
+                            dead_targets.push(idx);
+                        }
+                        if let Some(WeakKey::Object(ur)) = cell.unregister_token
+                            && !self
+                                .slots
+                                .get(ur.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| s.marked)
+                        {
+                            dead_tokens.push(idx);
+                        }
+                    }
+                }
+                if !dead_targets.is_empty() || !dead_tokens.is_empty() {
+                    updates.push((fr_ref, dead_targets, dead_tokens));
+                }
+            }
+            for (fr_ref, dead_targets, dead_tokens) in updates {
+                let has_dead_target = !dead_targets.is_empty();
+                if let Some(Some(slot)) = self.slots.get_mut(fr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &mut slot.obj
+                    && let ObjectKind::FinalizationRegistry(fr) = &mut obj.kind
+                {
+                    for idx in dead_targets {
+                        fr.cells[idx].target = None;
+                    }
+                    for idx in dead_tokens {
+                        fr.cells[idx].unregister_token = None;
+                    }
+                }
+                if has_dead_target && !self.pending_finalization_registries.contains(&fr_ref) {
+                    self.pending_finalization_registries.push(fr_ref);
                 }
             }
         }

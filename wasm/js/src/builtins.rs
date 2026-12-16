@@ -1,8 +1,9 @@
 //! ECMAScript standard built-in constructors, prototypes, and global functions.
 
 use crate::gc::{
-    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, GenResumeKind, IterKind,
-    JsFunction, JsObject, MapData, NativeFn, ObjectKind, PropertyAttrs, SetData,
+    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, FinalizationCell,
+    FinalizationRegistryData, GenResumeKind, IterKind, JsFunction, JsObject, MapData, NativeFn,
+    ObjectKind, PropertyAttrs, SetData, WeakKey,
 };
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
@@ -740,6 +741,52 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
+    // `WeakRef` & `WeakRef.prototype`
+    let wr_proto = rt.intrinsics.weak_ref_proto;
+    let wr_ctor = rt.alloc_native_fn("WeakRef", NativeFn::WeakRefCtor, 1, true);
+    link_ctor_proto(rt, wr_ctor, wr_proto);
+    define_method(rt, wr_proto, "deref", NativeFn::WeakRefProtoDeref, 0);
+    define_to_string_tag(rt, wr_proto, "WeakRef");
+    define_data(
+        rt,
+        global,
+        "WeakRef",
+        JsValue::from_object(wr_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `FinalizationRegistry` & `FinalizationRegistry.prototype`
+    let fr_proto = rt.intrinsics.finalization_registry_proto;
+    let fr_ctor = rt.alloc_native_fn(
+        "FinalizationRegistry",
+        NativeFn::FinalizationRegistryCtor,
+        1,
+        true,
+    );
+    link_ctor_proto(rt, fr_ctor, fr_proto);
+    define_method(
+        rt,
+        fr_proto,
+        "register",
+        NativeFn::FinalizationRegistryProtoRegister,
+        2,
+    );
+    define_method(
+        rt,
+        fr_proto,
+        "unregister",
+        NativeFn::FinalizationRegistryProtoUnregister,
+        1,
+    );
+    define_to_string_tag(rt, fr_proto, "FinalizationRegistry");
+    define_data(
+        rt,
+        global,
+        "FinalizationRegistry",
+        JsValue::from_object(fr_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
     // `%IteratorPrototype%` and built-in iterator prototypes
     let iter_proto = rt.intrinsics.iterator_proto;
     let iter_self_fn = rt.alloc_native_fn(
@@ -1020,6 +1067,8 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     crate::proxy::install_proxy_and_reflect(rt, global);
     crate::date::install_date_builtins(rt, global);
     crate::typed_array::install_typed_array_builtins(rt, global);
+    crate::intl::install_intl_builtins(rt, global);
+    crate::temporal::install_temporal_builtins(rt, global);
     crate::shadow_realm::install_shadow_realm(rt);
     crate::wasm_api::install_webassembly(rt);
 }
@@ -3487,24 +3536,14 @@ pub fn call_native(
 
         // ---- Map & Set ----
         NativeFn::MapCtor => {
-            let derived_ref = if !is_construct {
-                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.map_proto)
-            } else {
-                None
-            };
-            if !is_construct && derived_ref.is_none() {
+            if !is_construct {
                 rt.throw_type_error("Constructor Map requires 'new'");
                 return Err(JsThrow);
             }
             let saved_sp = rt.shadow.sp();
-            let r = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind = ObjectKind::Map(MapData::default());
-                existing
-            } else {
-                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
-                obj.kind = ObjectKind::Map(MapData::default());
-                rt.heap.alloc_object(obj)
-            };
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
+            obj.kind = ObjectKind::Map(MapData::default());
+            let r = rt.heap.alloc_object(obj);
             let map_val = JsValue::from_object(r);
             if rt.shadow.push(map_val).is_none() {
                 rt.throw_range_error("Maximum call stack size exceeded");
@@ -3720,24 +3759,14 @@ pub fn call_native(
         NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
         NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
         NativeFn::SetCtor => {
-            let derived_ref = if !is_construct {
-                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.set_proto)
-            } else {
-                None
-            };
-            if !is_construct && derived_ref.is_none() {
+            if !is_construct {
                 rt.throw_type_error("Constructor Set requires 'new'");
                 return Err(JsThrow);
             }
             let saved_sp = rt.shadow.sp();
-            let r = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind = ObjectKind::Set(SetData::default());
-                existing
-            } else {
-                let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
-                obj.kind = ObjectKind::Set(SetData::default());
-                rt.heap.alloc_object(obj)
-            };
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
+            obj.kind = ObjectKind::Set(SetData::default());
+            let r = rt.heap.alloc_object(obj);
             let set_val = JsValue::from_object(r);
             if rt.shadow.push(set_val).is_none() {
                 rt.throw_range_error("Maximum call stack size exceeded");
@@ -4210,6 +4239,141 @@ pub fn call_native(
             }
             Ok(JsValue::FALSE)
         }
+        NativeFn::WeakRefCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor WeakRef requires 'new'");
+                return Err(JsThrow);
+            }
+            let target = arg(0);
+            let Some(key) = rt.can_be_held_weakly(target) else {
+                rt.throw_type_error("WeakRef: target must be an object or non-registered symbol");
+                return Err(JsThrow);
+            };
+            rt.add_to_kept_objects(key);
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_ref_proto));
+            obj.kind = ObjectKind::WeakRef(Some(key));
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        NativeFn::WeakRefProtoDeref => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakRef.prototype.deref called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            let ObjectKind::WeakRef(target) = rt.heap.get_object(r).kind else {
+                rt.throw_type_error("WeakRef.prototype.deref called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            match target {
+                Some(key) => {
+                    rt.add_to_kept_objects(key);
+                    Ok(match key {
+                        WeakKey::Object(tr) => JsValue::from_object(tr),
+                        WeakKey::Symbol(sid) => JsValue::from_symbol(sid),
+                    })
+                }
+                None => Ok(JsValue::UNDEFINED),
+            }
+        }
+        NativeFn::FinalizationRegistryCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor FinalizationRegistry requires 'new'");
+                return Err(JsThrow);
+            }
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("FinalizationRegistry: cleanup callback must be callable");
+                return Err(JsThrow);
+            }
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.finalization_registry_proto));
+            obj.kind = ObjectKind::FinalizationRegistry(FinalizationRegistryData {
+                cleanup_callback: cb,
+                cells: Vec::new(),
+            });
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        NativeFn::FinalizationRegistryProtoRegister => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            };
+            if !matches!(
+                rt.heap.get_object(r).kind,
+                ObjectKind::FinalizationRegistry(_)
+            ) {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            }
+            let target = arg(0);
+            let held_value = arg(1);
+            let unregister_arg = arg(2);
+            let Some(target_key) = rt.can_be_held_weakly(target) else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register: target must be an object or non-registered symbol",
+                );
+                return Err(JsThrow);
+            };
+            if target.to_bits() == held_value.to_bits() {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register: target and heldValue cannot be the same",
+                );
+                return Err(JsThrow);
+            }
+            let unregister_token = if unregister_arg.is_undefined() {
+                None
+            } else {
+                let Some(tok) = rt.can_be_held_weakly(unregister_arg) else {
+                    rt.throw_type_error(
+                        "FinalizationRegistry.prototype.register: unregisterToken must be an object, non-registered symbol, or undefined",
+                    );
+                    return Err(JsThrow);
+                };
+                Some(tok)
+            };
+            if let ObjectKind::FinalizationRegistry(fr) = &mut rt.heap.get_object_mut(r).kind {
+                fr.cells.push(FinalizationCell {
+                    target: Some(target_key),
+                    held_value,
+                    unregister_token,
+                });
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::FinalizationRegistryProtoUnregister => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.unregister called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            };
+            if !matches!(
+                rt.heap.get_object(r).kind,
+                ObjectKind::FinalizationRegistry(_)
+            ) {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.unregister called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            }
+            let token_arg = arg(0);
+            let Some(token_key) = rt.can_be_held_weakly(token_arg) else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.unregister: unregisterToken must be an object or non-registered symbol",
+                );
+                return Err(JsThrow);
+            };
+            let mut removed = false;
+            if let ObjectKind::FinalizationRegistry(fr) = &mut rt.heap.get_object_mut(r).kind {
+                let before = fr.cells.len();
+                fr.cells
+                    .retain(|cell| cell.unregister_token != Some(token_key));
+                removed = fr.cells.len() < before;
+            }
+            Ok(JsValue::from_bool(removed))
+        }
         NativeFn::BigIntCtor => {
             if is_construct {
                 rt.throw_type_error("BigInt is not a constructor");
@@ -4357,8 +4521,32 @@ pub fn call_native(
         | NativeFn::TypedArrayProtoAt
         | NativeFn::TypedArrayProtoKeys
         | NativeFn::TypedArrayProtoValues
-        | NativeFn::TypedArrayProtoEntries => {
+        | NativeFn::TypedArrayProtoEntries
+        | NativeFn::SharedArrayBufferCtor
+        | NativeFn::SharedArrayBufferProtoByteLength
+        | NativeFn::SharedArrayBufferProtoMaxByteLength
+        | NativeFn::SharedArrayBufferProtoGrowable
+        | NativeFn::SharedArrayBufferProtoGrow
+        | NativeFn::SharedArrayBufferProtoSlice
+        | NativeFn::AtomicsLoad
+        | NativeFn::AtomicsStore
+        | NativeFn::AtomicsAdd
+        | NativeFn::AtomicsSub
+        | NativeFn::AtomicsAnd
+        | NativeFn::AtomicsOr
+        | NativeFn::AtomicsXor
+        | NativeFn::AtomicsExchange
+        | NativeFn::AtomicsCompareExchange
+        | NativeFn::AtomicsIsLockFree
+        | NativeFn::AtomicsPause
+        | NativeFn::AtomicsWait
+        | NativeFn::AtomicsWaitAsync
+        | NativeFn::AtomicsNotify => {
             crate::typed_array::call_typed_array_native(rt, func, this_arg, args, is_construct)
+        }
+        NativeFn::Intl(f) => crate::intl::call_intl_native(rt, f, this_arg, args, is_construct),
+        NativeFn::Temporal(f) => {
+            crate::temporal::call_temporal_native(rt, f, this_arg, args, is_construct)
         }
         NativeFn::DateCtor
         | NativeFn::DateNow
@@ -4410,12 +4598,7 @@ pub fn call_native(
             crate::proxy::call_proxy_or_reflect(rt, func, args, is_construct)
         }
         NativeFn::PromiseCtor => {
-            let derived_ref = if !is_construct {
-                derived_ordinary_receiver(rt, this_arg, rt.intrinsics.promise_proto)
-            } else {
-                None
-            };
-            if !is_construct && derived_ref.is_none() {
+            if !is_construct {
                 rt.throw_type_error("Promise constructor cannot be invoked without 'new'");
                 return Err(JsThrow);
             }
@@ -4429,18 +4612,7 @@ pub fn call_native(
                 rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            let p_ref = if let Some(existing) = derived_ref {
-                rt.heap.get_object_mut(existing).kind =
-                    ObjectKind::Promise(crate::gc::PromiseData {
-                        state: crate::gc::PromiseState::Pending,
-                        result: JsValue::UNDEFINED,
-                        fulfill_reactions: Vec::new(),
-                        reject_reactions: Vec::new(),
-                    });
-                existing
-            } else {
-                rt.alloc_promise(rt.intrinsics.promise_proto)
-            };
+            let p_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
             let p_val = JsValue::from_object(p_ref);
             let (resolve_fn, reject_fn) = rt.create_resolving_functions(p_ref);
             if rt.shadow.push(p_val).is_none()
@@ -4597,7 +4769,7 @@ pub fn call_native(
             }
         }
         NativeFn::RegExpCtor => {
-            crate::regexp_builtins::regexp_ctor(rt, this_arg, arg(0), arg(1), is_construct)
+            crate::regexp_builtins::regexp_ctor(rt, arg(0), arg(1), is_construct)
         }
         NativeFn::RegExpSpecies => Ok(this_arg),
         NativeFn::RegExpProtoExec => {
@@ -5461,29 +5633,6 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
         }
         _ => unreachable!(),
     }
-}
-
-pub(crate) fn derived_ordinary_receiver(
-    rt: &mut Runtime,
-    this_arg: JsValue,
-    target_proto: GcRef,
-) -> Option<GcRef> {
-    if !std::mem::replace(&mut rt.in_super_call, false) {
-        return None;
-    }
-    let r = this_arg.as_object_ref()?;
-    let obj = rt.heap.get_object(r);
-    if !matches!(obj.kind, ObjectKind::Ordinary) {
-        return None;
-    }
-    let mut cur = obj.proto?;
-    for _ in 0..512 {
-        if cur == target_proto {
-            return Some(r);
-        }
-        cur = rt.heap.get_object(cur).proto?;
-    }
-    None
 }
 
 fn reject_promise_cap(

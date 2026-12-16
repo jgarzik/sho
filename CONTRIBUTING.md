@@ -68,8 +68,8 @@ RegExp parser, bytecode VM, Unicode property/case-folding, `v`-flag set
 operations, and Core 1.0 ABI unit tests for `wasm/regexp`.
 `cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
 runtime, tracing GC, shape/JSON, parser, and WASM-compiler unit tests for
-`wasm/js`. Run `cargo run --release --locked --example js_bench` for
-reproducible compiled JS-to-WASM benchmarks.
+`wasm/js`. See [doc/benchmark.md](doc/benchmark.md) for the A/B benchmark
+harness (`tools/bench-js` and `examples/js_bench.rs`).
 
 ## Engineering rules
 

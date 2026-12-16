@@ -7,8 +7,8 @@ use crate::builtins;
 use crate::gc::{
     AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData,
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
-    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, RegExpData, ShadowStack,
-    ShapeTable, SuspendKind,
+    ObjectKind, PrivateKind, PrivateNameData, PrivateStorage, PromiseData, PromiseReaction,
+    PromiseState, PropertyAttrs, RegExpData, ShadowStack, ShapeTable, SuspendKind, WeakKey,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
@@ -147,6 +147,8 @@ pub enum Microtask {
         then_fn: JsValue,
     },
     Callback(JsValue),
+    /// ES2021 `FinalizationRegistry` cleanup job for a registry with cleared target cells.
+    FinalizationCleanup(GcRef),
 }
 
 /// Active timer scheduled by `setTimeout` / `setInterval` (GC-rooted).
@@ -157,6 +159,15 @@ pub struct TimerEntry {
     pub args: Vec<JsValue>,
     pub due_ms: i64,
     pub interval_ms: Option<i64>,
+}
+
+/// Active ES2024 `Atomics.waitAsync` waiter entry (GC-rooted).
+#[derive(Clone, Debug)]
+pub struct AsyncWaiter {
+    pub buffer: GcRef,
+    pub byte_offset: usize,
+    pub resolve_fn: JsValue,
+    pub timer_id: Option<u32>,
 }
 
 /// Pre-allocated intrinsic prototype references owned by a realm.
@@ -181,8 +192,11 @@ pub struct Intrinsics {
     pub set_proto: GcRef,
     pub weak_map_proto: GcRef,
     pub weak_set_proto: GcRef,
+    pub weak_ref_proto: GcRef,
+    pub finalization_registry_proto: GcRef,
     pub date_proto: GcRef,
     pub array_buffer_proto: GcRef,
+    pub shared_array_buffer_proto: GcRef,
     pub data_view_proto: GcRef,
     pub typed_array_proto: GcRef,
     pub typed_array_protos: [GcRef; 11],
@@ -216,6 +230,24 @@ pub struct Intrinsics {
     pub wasm_memory_proto: GcRef,
     pub wasm_table_proto: GcRef,
     pub wasm_global_proto: GcRef,
+    pub intl_locale_proto: GcRef,
+    pub intl_collator_proto: GcRef,
+    pub intl_number_format_proto: GcRef,
+    pub intl_date_time_format_proto: GcRef,
+    pub intl_plural_rules_proto: GcRef,
+    pub intl_list_format_proto: GcRef,
+    pub intl_relative_time_format_proto: GcRef,
+    pub intl_segmenter_proto: GcRef,
+    pub intl_segments_proto: GcRef,
+    pub intl_segment_iterator_proto: GcRef,
+    pub temporal_instant_proto: GcRef,
+    pub temporal_duration_proto: GcRef,
+    pub temporal_plain_date_proto: GcRef,
+    pub temporal_plain_time_proto: GcRef,
+    pub temporal_plain_date_time_proto: GcRef,
+    pub temporal_plain_year_month_proto: GcRef,
+    pub temporal_plain_month_day_proto: GcRef,
+    pub temporal_zoned_date_time_proto: GcRef,
 }
 
 impl Intrinsics {
@@ -240,8 +272,11 @@ impl Intrinsics {
             self.set_proto,
             self.weak_map_proto,
             self.weak_set_proto,
+            self.weak_ref_proto,
+            self.finalization_registry_proto,
             self.date_proto,
             self.array_buffer_proto,
+            self.shared_array_buffer_proto,
             self.data_view_proto,
             self.typed_array_proto,
             self.iterator_proto,
@@ -273,6 +308,24 @@ impl Intrinsics {
             self.wasm_memory_proto,
             self.wasm_table_proto,
             self.wasm_global_proto,
+            self.intl_locale_proto,
+            self.intl_collator_proto,
+            self.intl_number_format_proto,
+            self.intl_date_time_format_proto,
+            self.intl_plural_rules_proto,
+            self.intl_list_format_proto,
+            self.intl_relative_time_format_proto,
+            self.intl_segmenter_proto,
+            self.intl_segments_proto,
+            self.intl_segment_iterator_proto,
+            self.temporal_instant_proto,
+            self.temporal_duration_proto,
+            self.temporal_plain_date_proto,
+            self.temporal_plain_time_proto,
+            self.temporal_plain_date_time_proto,
+            self.temporal_plain_year_month_proto,
+            self.temporal_plain_month_day_proto,
+            self.temporal_zoned_date_time_proto,
         ];
         out.extend_from_slice(&self.typed_array_protos);
         out.extend_from_slice(&self.typed_array_ctors);
@@ -317,8 +370,6 @@ pub struct Runtime {
     pub active_scripts: Vec<u32>,
     /// Stack of active `new.target` values for non-arrow calls/constructions (GC-rooted).
     pub new_target_stack: Vec<JsValue>,
-    /// True strictly while dispatching a class `super(...)` constructor invocation.
-    pub in_super_call: bool,
     /// Registered ES module source code keyed by canonical specifier.
     pub module_sources: HashMap<String, String>,
     /// Linked/evaluated ES module records keyed by canonical specifier (GC-rooted).
@@ -337,6 +388,12 @@ pub struct Runtime {
     pub parent_export_slots: Vec<u32>,
     /// Active caller realm pointer during a `ShadowRealm` call (0 outside cross-realm calls).
     pub parent_realm_ptr: usize,
+    /// Monotonic counter allocating unique ES2022 class private brand IDs.
+    pub next_private_brand: u32,
+    /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
+    pub kept_objects: Vec<WeakKey>,
+    /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
+    pub async_waiters: Vec<AsyncWaiter>,
 }
 
 const _: () = {
@@ -384,8 +441,13 @@ impl Runtime {
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let weak_ref_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let finalization_registry_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let date_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let array_buffer_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let shared_array_buffer_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let data_view_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let typed_array_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let typed_array_protos = std::array::from_fn(|_| {
@@ -420,6 +482,34 @@ impl Runtime {
         let wasm_memory_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let wasm_table_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let wasm_global_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_locale_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_collator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_number_format_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_date_time_format_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_plural_rules_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_list_format_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_relative_time_format_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_segmenter_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_segments_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let intl_segment_iterator_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let temporal_instant_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_duration_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_date_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_time_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_date_time_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_year_month_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_plain_month_day_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let temporal_zoned_date_time_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -442,8 +532,11 @@ impl Runtime {
             set_proto,
             weak_map_proto,
             weak_set_proto,
+            weak_ref_proto,
+            finalization_registry_proto,
             date_proto,
             array_buffer_proto,
+            shared_array_buffer_proto,
             data_view_proto,
             typed_array_proto,
             typed_array_protos,
@@ -478,6 +571,24 @@ impl Runtime {
             wasm_memory_proto,
             wasm_table_proto,
             wasm_global_proto,
+            intl_locale_proto,
+            intl_collator_proto,
+            intl_number_format_proto,
+            intl_date_time_format_proto,
+            intl_plural_rules_proto,
+            intl_list_format_proto,
+            intl_relative_time_format_proto,
+            intl_segmenter_proto,
+            intl_segments_proto,
+            intl_segment_iterator_proto,
+            temporal_instant_proto,
+            temporal_duration_proto,
+            temporal_plain_date_proto,
+            temporal_plain_time_proto,
+            temporal_plain_date_time_proto,
+            temporal_plain_year_month_proto,
+            temporal_plain_month_day_proto,
+            temporal_zoned_date_time_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
@@ -507,7 +618,6 @@ impl Runtime {
             scripts: Vec::new(),
             active_scripts: Vec::new(),
             new_target_stack: Vec::new(),
-            in_super_call: false,
             module_sources: HashMap::new(),
             module_records: HashMap::new(),
             module_stack: Vec::new(),
@@ -517,6 +627,9 @@ impl Runtime {
             realm_export_free: Vec::new(),
             parent_export_slots: Vec::new(),
             parent_realm_ptr: 0,
+            next_private_brand: 1,
+            kept_objects: Vec::new(),
+            async_waiters: Vec::new(),
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -673,6 +786,20 @@ impl Runtime {
                         roots.push(r);
                     }
                 }
+                Microtask::FinalizationCleanup(fr) => {
+                    roots.push(*fr);
+                }
+            }
+        }
+        for &wk in &self.kept_objects {
+            if let WeakKey::Object(r) = wk {
+                roots.push(r);
+            }
+        }
+        for w in &self.async_waiters {
+            roots.push(w.buffer);
+            if let Some(r) = w.resolve_fn.as_gc_ref() {
+                roots.push(r);
             }
         }
         for t in &self.timers {
@@ -692,6 +819,18 @@ impl Runtime {
         }
         roots.extend_from_slice(extra_refs);
         let freed = self.heap.collect(&roots);
+        let pending_frs: Vec<GcRef> =
+            std::mem::take(&mut self.heap.pending_finalization_registries);
+        for fr_ref in pending_frs {
+            let already_queued = self
+                .microtasks
+                .iter()
+                .any(|m| matches!(m, Microtask::FinalizationCleanup(r) if *r == fr_ref));
+            if !already_queued {
+                self.microtasks
+                    .push_back(Microtask::FinalizationCleanup(fr_ref));
+            }
+        }
         // Release child-realm export slots for swept `WrappedRealmFn` wrappers.
         let dead_child_fns: Vec<(u32, u32)> = std::mem::take(&mut self.heap.dead_wrapped_child_fns);
         for (realm_id, export_slot) in dead_child_fns {
@@ -3658,7 +3797,7 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                let pushed_nt = !is_arrow && !self.in_super_call;
+                let pushed_nt = !is_arrow;
                 if pushed_nt {
                     self.new_target_stack.push(JsValue::UNDEFINED);
                 }
@@ -4074,17 +4213,39 @@ impl Runtime {
                     self.throw_type_error("Function is not a constructor");
                     Err(JsThrow)
                 } else {
-                    let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
-                    // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`).
-                    if let Ok(v) = res
-                        && new_target.to_bits() != callee.to_bits()
-                        && let Some(obj_ref) = v.as_object_ref()
-                        && let Ok(nt_proto) = self.get_property_sym(new_target, SYM_PROTOTYPE)
-                        && let Some(p_ref) = nt_proto.as_object_ref()
-                    {
-                        self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                    let pushed_nt = new_target.to_bits() != callee.to_bits();
+                    if pushed_nt {
+                        self.new_target_stack.push(new_target);
                     }
-                    res
+                    let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
+                    if pushed_nt {
+                        self.new_target_stack.pop();
+                    }
+                    // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`),
+                    // propagating any abrupt completion from reading `newTarget.prototype`.
+                    // Root `v` on `self.shadow` across the `prototype` property lookup (popped by `ctor_saved_sp`).
+                    if let Ok(v) = res {
+                        if pushed_nt && let Some(obj_ref) = v.as_object_ref() {
+                            if self.shadow.push(v).is_none() {
+                                self.throw_range_error("Maximum call stack size exceeded");
+                                Err(JsThrow)
+                            } else {
+                                match self.get_property_sym(new_target, SYM_PROTOTYPE) {
+                                    Ok(nt_proto) => {
+                                        if let Some(p_ref) = nt_proto.as_object_ref() {
+                                            self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                                        }
+                                        Ok(v)
+                                    }
+                                    Err(JsThrow) => Err(JsThrow),
+                                }
+                            }
+                        } else {
+                            Ok(v)
+                        }
+                    } else {
+                        res
+                    }
                 }
             }
             JsFunction::Bound {
@@ -4172,20 +4333,377 @@ impl Runtime {
             .as_object_ref()
             .unwrap_or(self.intrinsics.object_proto);
         let instance = JsValue::from_object(self.alloc_object_with_proto(Some(proto_ref)));
-        if self.shadow.push(instance).is_none() {
+        let Some(inst_slot) = self.shadow.push(instance) else {
             self.shadow.pop_to(saved_sp);
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
+        };
+        let args_base = self.shadow.sp() as u32;
+        for &a in args {
+            if self.shadow.push(a).is_none() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
         }
         self.new_target_stack.push(callee);
-        let ret = self.invoke_compiled(script_id, table_slot, instance, args, env);
+        let ret = self.invoke_compiled_rooted(
+            script_id,
+            table_slot,
+            inst_slot as u32,
+            args_base,
+            args.len() as u32,
+            env,
+        );
         self.new_target_stack.pop();
+        let final_this = self.shadow.get(inst_slot);
         self.shadow.pop_to(saved_sp);
         match ret {
             Ok(v) if v.is_object() => Ok(v),
-            Ok(_) => Ok(instance),
+            Ok(_) => Ok(final_this),
             Err(JsThrow) => Err(JsThrow),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // ES2022 Class Fields, Private Elements & Brands
+    // -----------------------------------------------------------------------
+
+    pub fn alloc_private_brand(&mut self) -> u32 {
+        let id = self.next_private_brand;
+        self.next_private_brand = self.next_private_brand.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn alloc_private_name(
+        &mut self,
+        brand_id: u32,
+        is_static: bool,
+        owner_ctor: Option<GcRef>,
+        kind: PrivateKind,
+    ) -> JsValue {
+        let mut obj = JsObject::new_ordinary(None);
+        obj.kind = ObjectKind::PrivateName(PrivateNameData {
+            brand_id,
+            is_static,
+            owner_ctor,
+            kind,
+        });
+        JsValue::from_object(self.heap.alloc_object(obj))
+    }
+
+    pub fn private_brand_add(&mut self, obj_val: JsValue, brand_id: u32) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot initialize private brand on non-object");
+            return Err(JsThrow);
+        };
+        let obj = self.heap.get_object_mut(obj_ref);
+        let ps = obj
+            .private_slots
+            .get_or_insert_with(|| Box::new(PrivateStorage::default()));
+        if ps.brands.contains(&brand_id) {
+            self.throw_type_error(
+                "Cannot initialize private methods of class twice on the same object",
+            );
+            return Err(JsThrow);
+        }
+        ps.brands.push(brand_id);
+        Ok(())
+    }
+
+    pub fn private_field_add(
+        &mut self,
+        obj_val: JsValue,
+        priv_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot initialize private field on non-object");
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        let obj = self.heap.get_object_mut(obj_ref);
+        let ps = obj
+            .private_slots
+            .get_or_insert_with(|| Box::new(PrivateStorage::default()));
+        if ps.fields.iter().any(|&(k, _)| k == priv_ref) {
+            self.throw_type_error("Cannot initialize private field twice on the same object");
+            return Err(JsThrow);
+        }
+        ps.fields.push((priv_ref, val));
+        Ok(())
+    }
+
+    pub fn private_get(&mut self, obj_val: JsValue, priv_val: JsValue) -> JsResult<JsValue> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot read private member from non-object");
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        let ObjectKind::PrivateName(pn) = self.heap.get_object(priv_ref).kind.clone() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        match pn.kind {
+            PrivateKind::Field => {
+                if let Some(ps) = &self.heap.get_object(obj_ref).private_slots
+                    && let Some(&(_, v)) = ps.fields.iter().find(|&&(k, _)| k == priv_ref)
+                {
+                    return Ok(v);
+                }
+                self.throw_type_error(
+                    "Cannot read private member from an object whose class did not declare it",
+                );
+                Err(JsThrow)
+            }
+            PrivateKind::Method(fn_val) => {
+                let has_brand = if pn.is_static {
+                    pn.owner_ctor == Some(obj_ref)
+                } else {
+                    self.heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id))
+                };
+                if !has_brand {
+                    self.throw_type_error(
+                        "Cannot read private method from an object whose class did not declare it",
+                    );
+                    return Err(JsThrow);
+                }
+                Ok(fn_val)
+            }
+            PrivateKind::Accessor { get, .. } => {
+                let has_brand = if pn.is_static {
+                    pn.owner_ctor == Some(obj_ref)
+                } else {
+                    self.heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id))
+                };
+                if !has_brand {
+                    self.throw_type_error(
+                        "Cannot read private accessor from an object whose class did not declare it",
+                    );
+                    return Err(JsThrow);
+                }
+                let Some(getter) = get else {
+                    self.throw_type_error("Private accessor was defined without a getter");
+                    return Err(JsThrow);
+                };
+                self.call_value(getter, obj_val, &[])
+            }
+        }
+    }
+
+    pub fn private_set(
+        &mut self,
+        obj_val: JsValue,
+        priv_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot write private member to non-object");
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        let ObjectKind::PrivateName(pn) = self.heap.get_object(priv_ref).kind.clone() else {
+            self.throw_type_error("Invalid private name");
+            return Err(JsThrow);
+        };
+        match pn.kind {
+            PrivateKind::Field => {
+                if let Some(ps) = &mut self.heap.get_object_mut(obj_ref).private_slots
+                    && let Some(entry) = ps.fields.iter_mut().find(|(k, _)| *k == priv_ref)
+                {
+                    entry.1 = val;
+                    return Ok(());
+                }
+                self.throw_type_error(
+                    "Cannot write private member to an object whose class did not declare it",
+                );
+                Err(JsThrow)
+            }
+            PrivateKind::Method(_) => {
+                self.throw_type_error("Private method is not writable");
+                Err(JsThrow)
+            }
+            PrivateKind::Accessor { set, .. } => {
+                let has_brand = if pn.is_static {
+                    pn.owner_ctor == Some(obj_ref)
+                } else {
+                    self.heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id))
+                };
+                if !has_brand {
+                    self.throw_type_error(
+                        "Cannot write private accessor to an object whose class did not declare it",
+                    );
+                    return Err(JsThrow);
+                }
+                let Some(setter) = set else {
+                    self.throw_type_error("Private accessor was defined without a setter");
+                    return Err(JsThrow);
+                };
+                self.call_value(setter, obj_val, &[val])?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn private_has(&mut self, obj_val: JsValue, priv_val: JsValue) -> JsResult<bool> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error(
+                "Cannot use 'in' operator to search for private name in non-object",
+            );
+            return Err(JsThrow);
+        };
+        let Some(priv_ref) = priv_val.as_object_ref() else {
+            return Ok(false);
+        };
+        let ObjectKind::PrivateName(pn) = self.heap.get_object(priv_ref).kind.clone() else {
+            return Ok(false);
+        };
+        match pn.kind {
+            PrivateKind::Field => Ok(self
+                .heap
+                .get_object(obj_ref)
+                .private_slots
+                .as_ref()
+                .is_some_and(|ps| ps.fields.iter().any(|&(k, _)| k == priv_ref))),
+            PrivateKind::Method(_) | PrivateKind::Accessor { .. } => {
+                if pn.is_static {
+                    Ok(pn.owner_ctor == Some(obj_ref))
+                } else {
+                    Ok(self
+                        .heap
+                        .get_object(obj_ref)
+                        .private_slots
+                        .as_ref()
+                        .is_some_and(|ps| ps.brands.contains(&pn.brand_id)))
+                }
+            }
+        }
+    }
+
+    /// Implements ECMA-262 `CreateDataPropertyOrThrow(O, P, V)` (used by class public fields).
+    pub fn create_data_property_or_throw(
+        &mut self,
+        obj_val: JsValue,
+        key_val: JsValue,
+        val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot define property on non-object");
+            return Err(JsThrow);
+        };
+        let sym = self.to_property_key(key_val)?;
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let desc = self.alloc_ordinary_object();
+            let desc_ref = desc.as_object_ref().unwrap();
+            self.define_own_data_property(desc_ref, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+            self.define_own_data_property(
+                desc_ref,
+                SYM_WRITABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                desc_ref,
+                SYM_ENUMERABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                desc_ref,
+                SYM_CONFIGURABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            return self.define_property_from_desc(obj_ref, sym, desc);
+        }
+        if let ObjectKind::Array(_) = &self.heap.get_object(obj_ref).kind
+            && !sym.is_symbol()
+            && let Some(idx) = parse_array_index_str(&self.interner.get(sym))
+        {
+            let (ext, frozen, len) = {
+                let obj = self.heap.get_object(obj_ref);
+                let len = match &obj.kind {
+                    ObjectKind::Array(elems) => elems.len(),
+                    _ => 0,
+                };
+                (obj.extensible, obj.frozen_elements, len)
+            };
+            if frozen || (!ext && idx >= len) {
+                self.throw_type_error("Cannot define property on non-extensible or frozen array");
+                return Err(JsThrow);
+            }
+            if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
+                if idx >= elems.len() {
+                    let add = (idx + 1) - elems.len();
+                    if elems.try_reserve(add).is_err() {
+                        self.throw_range_error("Invalid array length");
+                        return Err(JsThrow);
+                    }
+                    elems.resize(idx + 1, JsValue::EMPTY);
+                }
+                elems[idx] = val;
+            }
+            return Ok(());
+        }
+        let shape = self.heap.get_object(obj_ref).shape;
+        if let Some(ex) = self.shapes.lookup(shape, sym) {
+            if !ex.attrs.configurable() {
+                self.throw_type_error("Cannot redefine non-configurable property");
+                return Err(JsThrow);
+            }
+        } else if !self.heap.get_object(obj_ref).extensible {
+            self.throw_type_error("Cannot define property on non-extensible object");
+            return Err(JsThrow);
+        }
+        self.define_own_data_property(obj_ref, sym, val, PropertyAttrs::DATA_DEFAULT);
+        Ok(())
+    }
+
+    /// Defines a non-enumerable class method (`{ writable: true, enumerable: false, configurable: true }`).
+    pub fn define_class_method(
+        &mut self,
+        obj_val: JsValue,
+        key_val: JsValue,
+        fn_val: JsValue,
+    ) -> JsResult<()> {
+        let Some(obj_ref) = obj_val.as_object_ref() else {
+            self.throw_type_error("Cannot define method on non-object");
+            return Err(JsThrow);
+        };
+        let sym = self.to_property_key(key_val)?;
+        let shape = self.heap.get_object(obj_ref).shape;
+        if let Some(ex) = self.shapes.lookup(shape, sym) {
+            if !ex.attrs.configurable() {
+                self.throw_type_error("Cannot redefine non-configurable property");
+                return Err(JsThrow);
+            }
+        } else if !self.heap.get_object(obj_ref).extensible {
+            self.throw_type_error("Cannot define property on non-extensible object");
+            return Err(JsThrow);
+        }
+        self.define_own_data_property(obj_ref, sym, fn_val, PropertyAttrs::METHOD_DEFAULT);
+        Ok(())
     }
 
     /// Invokes a dynamically compiled JS-to-WASM function via `call_indirect`
@@ -4252,6 +4770,7 @@ impl Runtime {
         table_slot: u32,
         env: Option<GcRef>,
         is_strict: bool,
+        is_arrow: bool,
         this_slot: u32,
         this_arg: JsValue,
         args_base: u32,
@@ -4272,10 +4791,16 @@ impl Runtime {
         } else {
             this_slot
         };
+        if !is_arrow {
+            self.new_target_stack.push(JsValue::UNDEFINED);
+        }
         self.call_depth += 1;
         let res =
             self.invoke_compiled_rooted(script_id, table_slot, eff_this_slot, args_base, argc, env);
         self.call_depth -= 1;
+        if !is_arrow {
+            self.new_target_stack.pop();
+        }
         self.shadow.pop_to(saved_sp);
         match res {
             Ok(v) => {
@@ -5941,9 +6466,73 @@ impl Runtime {
                     let _ = self.call_value(cb, JsValue::UNDEFINED, &[]);
                     self.pending_exception = JsValue::UNDEFINED;
                 }
+                Microtask::FinalizationCleanup(fr_ref) => {
+                    if self.shadow.push(JsValue::from_object(fr_ref)).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    loop {
+                        let next_item = if let ObjectKind::FinalizationRegistry(fr) =
+                            &mut self.heap.get_object_mut(fr_ref).kind
+                        {
+                            if let Some(pos) = fr.cells.iter().position(|c| c.target.is_none()) {
+                                let cell = fr.cells.remove(pos);
+                                Some((fr.cleanup_callback, cell.held_value))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let Some((cb, held_val)) = next_item else {
+                            break;
+                        };
+                        let cell_sp = self.shadow.sp();
+                        if self.shadow.push(cb).is_none() || self.shadow.push(held_val).is_none() {
+                            self.shadow.pop_to(cell_sp);
+                            break;
+                        }
+                        let res = self.call_value(cb, JsValue::UNDEFINED, &[held_val]);
+                        self.shadow.pop_to(cell_sp);
+                        if res.is_err() {
+                            let exc = self.pending_exception;
+                            self.pending_exception = JsValue::UNDEFINED;
+                            let exc_sp = self.shadow.sp();
+                            let _ = self.shadow.push(exc);
+                            let msg = self.to_string_rust(exc).unwrap_or_else(|_| {
+                                "Uncaught FinalizationRegistry error".to_owned()
+                            });
+                            self.shadow.pop_to(exc_sp);
+                            self.pending_exception = JsValue::UNDEFINED;
+                            crate::host::host_log(&format!(
+                                "Uncaught in FinalizationRegistry: {msg}"
+                            ));
+                            let has_more = matches!(
+                                &self.heap.get_object(fr_ref).kind,
+                                ObjectKind::FinalizationRegistry(fr)
+                                    if fr.cells.iter().any(|c| c.target.is_none())
+                            );
+                            if has_more {
+                                self.microtasks
+                                    .push_back(Microtask::FinalizationCleanup(fr_ref));
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             self.shadow.pop_to(saved_sp);
             self.pending_exception = saved_exc;
+        }
+        // ECMA-262 ClearKeptObjects at end of execution turn / job drain.
+        self.kept_objects.clear();
+    }
+
+    #[inline]
+    pub fn add_to_kept_objects(&mut self, key: WeakKey) {
+        if !self.kept_objects.contains(&key) {
+            self.kept_objects.push(key);
         }
     }
 
@@ -5973,6 +6562,7 @@ impl Runtime {
                 now = crate::host::host_clock_now_ms().max(due_ms);
             }
             let entry = self.timers.remove(best_idx);
+            self.async_waiters.retain(|w| w.timer_id != Some(entry.id));
             // Reschedule interval BEFORE invoking callback so `clearInterval(id)`
             // inside the callback cancels future firings cleanly.
             if let Some(iv) = entry.interval_ms {

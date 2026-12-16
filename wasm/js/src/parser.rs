@@ -49,6 +49,8 @@ struct Parser {
     in_gen_params: bool,
     in_method: bool,
     in_derived_ctor: bool,
+    in_static_block: bool,
+    allow_new_target: bool,
     loop_depth: usize,
     switch_depth: usize,
     labels: Vec<(String, bool)>, // (label, is_loop)
@@ -70,6 +72,8 @@ impl Parser {
             in_gen_params: false,
             in_method: false,
             in_derived_ctor: false,
+            in_static_block: false,
+            allow_new_target: false,
             loop_depth: 0,
             switch_depth: 0,
             labels: Vec::new(),
@@ -208,6 +212,9 @@ impl Parser {
                 }
             }
             body.push(self.parse_stmt()?);
+        }
+        if self.is_module || self.in_function == 0 {
+            validate_stmts_private_names(&body, &[])?;
         }
         Ok(Program {
             strict: saw_strict,
@@ -1168,10 +1175,12 @@ impl Parser {
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
         let saved_gen_params = self.in_gen_params;
+        let saved_sb = self.in_static_block;
         self.in_generator = false;
         self.in_async = false;
         self.in_async_params = is_async;
         self.in_gen_params = is_generator;
+        self.in_static_block = false;
         let res = (|| {
             self.expect(&TokenKind::LParen)?;
             let mut params = Vec::new();
@@ -1193,6 +1202,7 @@ impl Parser {
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
+        self.in_static_block = saved_sb;
         res
     }
 
@@ -1208,6 +1218,7 @@ impl Parser {
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
         let saved_gen_params = self.in_gen_params;
+        let saved_sb = self.in_static_block;
         let saved_loop = self.loop_depth;
         let saved_switch = self.switch_depth;
         let saved_labels = std::mem::take(&mut self.labels);
@@ -1216,6 +1227,7 @@ impl Parser {
         self.in_async = is_async;
         self.in_async_params = false;
         self.in_gen_params = false;
+        self.in_static_block = false;
         self.in_function += 1;
         self.loop_depth = 0;
         self.switch_depth = 0;
@@ -1253,6 +1265,7 @@ impl Parser {
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
+        self.in_static_block = saved_sb;
 
         if let Some(e) = err {
             return Err(e);
@@ -1282,14 +1295,78 @@ impl Parser {
 
         let mut constructor = None;
         let mut elems = Vec::new();
+        // Track declared private names: name -> (is_static, PrivateDecl)
+        let mut priv_decls: std::collections::HashMap<String, (bool, u8)> =
+            std::collections::HashMap::new();
         let mut err = None;
         while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
             if self.eat(&TokenKind::Semi) {
                 continue;
             }
+            // ES2022 ClassStaticBlock: `static { StatementList }`
+            if self.is_contextual("static") && matches!(self.peek_kind(1), TokenKind::LBrace) {
+                self.bump(); // consume `static`
+                let saved_fn = self.in_function;
+                let saved_gen = self.in_generator;
+                let saved_async = self.in_async;
+                let saved_method = self.in_method;
+                let saved_derived = self.in_derived_ctor;
+                let saved_sb = self.in_static_block;
+                let saved_allow_nt = self.allow_new_target;
+                let saved_loop = self.loop_depth;
+                let saved_switch = self.switch_depth;
+                let saved_labels = std::mem::take(&mut self.labels);
+                self.in_function = 0;
+                self.in_generator = false;
+                self.in_async = false;
+                self.in_method = true;
+                self.in_derived_ctor = false;
+                self.in_static_block = true;
+                self.allow_new_target = true;
+                self.loop_depth = 0;
+                self.switch_depth = 0;
+                let block_res = (|| -> Result<Vec<Stmt>, String> {
+                    self.expect(&TokenKind::LBrace)?;
+                    let mut stmts = Vec::new();
+                    while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                        stmts.push(self.parse_stmt()?);
+                    }
+                    self.expect(&TokenKind::RBrace)?;
+                    Ok(stmts)
+                })();
+                self.in_function = saved_fn;
+                self.in_generator = saved_gen;
+                self.in_async = saved_async;
+                self.in_method = saved_method;
+                self.in_derived_ctor = saved_derived;
+                self.in_static_block = saved_sb;
+                self.allow_new_target = saved_allow_nt;
+                self.loop_depth = saved_loop;
+                self.switch_depth = saved_switch;
+                self.labels = saved_labels;
+                match block_res {
+                    Ok(stmts) => {
+                        if stmts_contain_bare_arguments(&stmts) {
+                            err = Some(
+                                "SyntaxError: `arguments` is not allowed in class static block"
+                                    .to_owned(),
+                            );
+                            break;
+                        }
+                        elems.push(ClassElem::StaticBlock(stmts));
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                continue;
+            }
             let is_static = if self.is_contextual("static")
-                && !matches!(self.peek_kind(1), TokenKind::LParen)
-            {
+                && !matches!(
+                    self.peek_kind(1),
+                    TokenKind::LParen | TokenKind::Assign | TokenKind::Semi | TokenKind::RBrace
+                ) {
                 self.bump();
                 true
             } else {
@@ -1299,7 +1376,7 @@ impl Parser {
                 && !self.peek_tok(1).newline_before
                 && !matches!(
                     self.peek_kind(1),
-                    TokenKind::LParen | TokenKind::Semi | TokenKind::RBrace
+                    TokenKind::LParen | TokenKind::Assign | TokenKind::Semi | TokenKind::RBrace
                 ) {
                 self.bump();
                 true
@@ -1308,13 +1385,18 @@ impl Parser {
             };
             let kind = if !is_async
                 && self.is_contextual("get")
-                && !matches!(self.peek_kind(1), TokenKind::LParen)
-            {
+                && !matches!(
+                    self.peek_kind(1),
+                    TokenKind::LParen | TokenKind::Assign | TokenKind::Semi | TokenKind::RBrace
+                ) {
                 self.bump();
                 ClassElemKind::Getter
             } else if !is_async
                 && self.is_contextual("set")
-                && !matches!(self.peek_kind(1), TokenKind::LParen)
+                && !matches!(
+                    self.peek_kind(1),
+                    TokenKind::LParen | TokenKind::Assign | TokenKind::Semi | TokenKind::RBrace
+                )
             {
                 self.bump();
                 ClassElemKind::Setter
@@ -1322,20 +1404,164 @@ impl Parser {
                 ClassElemKind::Method
             };
             let is_generator = kind == ClassElemKind::Method && self.eat(&TokenKind::Star);
-            let key = match self.parse_prop_key() {
-                Ok(k) => k,
-                Err(e) => {
+            let (key, is_private) = if let TokenKind::PrivateIdent(s) = self.cur_kind().clone() {
+                self.bump();
+                if s == "#constructor" {
+                    err = Some(
+                        "SyntaxError: class private member may not be named `#constructor`"
+                            .to_owned(),
+                    );
+                    break;
+                }
+                (PropKey::Private(s), true)
+            } else {
+                match self.parse_prop_key() {
+                    Ok(k) => (k, false),
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            };
+
+            let is_field = !is_async
+                && !is_generator
+                && kind == ClassElemKind::Method
+                && !matches!(self.cur_kind(), TokenKind::LParen);
+
+            if is_field {
+                if is_private {
+                    if let PropKey::Private(ref pname) = key
+                        && priv_decls.insert(pname.clone(), (is_static, 0)).is_some()
+                    {
+                        err = Some(format!(
+                            "SyntaxError: identifier `{pname}` has already been declared"
+                        ));
+                        break;
+                    }
+                } else {
+                    let is_ctor_name = match &key {
+                        PropKey::Ident(s) => s == "constructor",
+                        PropKey::Str(s) => s.as_ascii_str() == Some("constructor"),
+                        _ => false,
+                    };
+                    if is_ctor_name {
+                        err = Some(
+                            "SyntaxError: class field may not be named `constructor`".to_owned(),
+                        );
+                        break;
+                    }
+                    let is_proto_name = is_static
+                        && match &key {
+                            PropKey::Ident(s) => s == "prototype",
+                            PropKey::Str(s) => s.as_ascii_str() == Some("prototype"),
+                            _ => false,
+                        };
+                    if is_proto_name {
+                        err = Some(
+                            "SyntaxError: classes may not have a static property named `prototype`"
+                                .to_owned(),
+                        );
+                        break;
+                    }
+                }
+                let init = if self.eat(&TokenKind::Assign) {
+                    let saved_method = self.in_method;
+                    let saved_derived = self.in_derived_ctor;
+                    let saved_async = self.in_async;
+                    let saved_gen = self.in_generator;
+                    let saved_allow_nt = self.allow_new_target;
+                    self.in_method = true;
+                    self.in_derived_ctor = false;
+                    self.in_async = false;
+                    self.in_generator = false;
+                    self.allow_new_target = true;
+                    let init_res = self.parse_assign_expr();
+                    self.in_method = saved_method;
+                    self.in_derived_ctor = saved_derived;
+                    self.in_async = saved_async;
+                    self.in_generator = saved_gen;
+                    self.allow_new_target = saved_allow_nt;
+                    match init_res {
+                        Ok(e) => {
+                            if expr_contains_bare_arguments(&e) {
+                                err = Some(
+                                    "SyntaxError: `arguments` is not allowed in class field initializer"
+                                        .to_owned(),
+                                );
+                                break;
+                            }
+                            Some(e)
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Err(e) = self.eat_semi() {
                     err = Some(e);
                     break;
                 }
-            };
+                elems.push(ClassElem::Field {
+                    key,
+                    init,
+                    is_static,
+                    is_private,
+                });
+                continue;
+            }
+
+            if is_private {
+                if let PropKey::Private(ref pname) = key {
+                    let bit: u8 = match kind {
+                        ClassElemKind::Method => 0,
+                        ClassElemKind::Getter => 1,
+                        ClassElemKind::Setter => 2,
+                    };
+                    if let Some(&(prev_static, prev_bits)) = priv_decls.get(pname) {
+                        // Only valid duplicate: matching-staticness getter + setter.
+                        let ok = prev_static == is_static
+                            && ((prev_bits == 1 && bit == 2) || (prev_bits == 2 && bit == 1));
+                        if !ok {
+                            err = Some(format!(
+                                "SyntaxError: identifier `{pname}` has already been declared"
+                            ));
+                            break;
+                        }
+                        priv_decls.insert(pname.clone(), (is_static, prev_bits | bit));
+                    } else {
+                        priv_decls.insert(pname.clone(), (is_static, bit));
+                    }
+                }
+            } else if is_static {
+                let is_proto_name = match &key {
+                    PropKey::Ident(s) => s == "prototype",
+                    PropKey::Str(s) => s.as_ascii_str() == Some("prototype"),
+                    _ => false,
+                };
+                if is_proto_name {
+                    err = Some(
+                        "SyntaxError: classes may not have a static property named `prototype`"
+                            .to_owned(),
+                    );
+                    break;
+                }
+            }
+
             let is_ctor = !is_static
-                && kind == ClassElemKind::Method
+                && !is_private
                 && match &key {
                     PropKey::Ident(s) => s == "constructor",
                     PropKey::Str(s) => s.as_ascii_str() == Some("constructor"),
                     _ => false,
                 };
+            if is_ctor && kind != ClassElemKind::Method {
+                err = Some("SyntaxError: class constructor may not be an accessor".to_owned());
+                break;
+            }
             let saved_method = self.in_method;
             let saved_derived = self.in_derived_ctor;
             self.in_method = true;
@@ -1365,7 +1591,7 @@ impl Parser {
                 }
             };
             let fn_name = match &key {
-                PropKey::Ident(s) => Some(s.clone()),
+                PropKey::Ident(s) | PropKey::Private(s) => Some(s.clone()),
                 PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                 _ => None,
             };
@@ -1381,6 +1607,10 @@ impl Parser {
                 is_async,
             };
             if is_ctor {
+                if constructor.is_some() {
+                    err = Some("SyntaxError: a class may only have one constructor".to_owned());
+                    break;
+                }
                 if is_generator {
                     err = Some("SyntaxError: class constructor may not be a generator".to_owned());
                     break;
@@ -1391,11 +1621,12 @@ impl Parser {
                 }
                 constructor = Some(func);
             } else {
-                elems.push(ClassElem {
+                elems.push(ClassElem::Method {
                     key,
                     func,
                     kind,
                     is_static,
+                    is_private,
                 });
             }
         }
@@ -1622,10 +1853,12 @@ impl Parser {
         let saved_async = self.in_async;
         let saved_async_params = self.in_async_params;
         let saved_gen_params = self.in_gen_params;
+        let saved_sb = self.in_static_block;
         self.in_generator = false;
         self.in_async = is_async;
         self.in_async_params = false;
         self.in_gen_params = false;
+        self.in_static_block = false;
         let body_res = if matches!(self.cur_kind(), TokenKind::LBrace) {
             self.parse_func_body(self.strict, false, is_async)
         } else {
@@ -1636,6 +1869,7 @@ impl Parser {
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
+        self.in_static_block = saved_sb;
         let (body, is_strict, body_has_use_strict) = body_res?;
         validate_function_early_errors(
             None,
@@ -1704,8 +1938,30 @@ impl Parser {
         }
     }
 
+    #[inline(never)]
+    fn parse_private_in_expr(&mut self) -> Result<Expr, String> {
+        let TokenKind::PrivateIdent(name) = self.bump().kind else {
+            unreachable!()
+        };
+        self.bump(); // consume `in`
+        let rhs = self.parse_binary_expr(9)?;
+        Ok(Expr::PrivateIn {
+            name,
+            rhs: Box::new(rhs),
+        })
+    }
+
     fn parse_binary_expr(&mut self, min_prec: u8) -> Result<Expr, String> {
-        let mut lhs = self.parse_unary_expr()?;
+        // ES2022 ergonomic brand check: `#privateField in ShiftExpression` (relational prec 8).
+        let mut lhs = if min_prec <= 8
+            && self.allow_in
+            && matches!(self.cur_kind(), TokenKind::PrivateIdent(_))
+            && matches!(self.peek_kind(1), TokenKind::In)
+        {
+            self.parse_private_in_expr()?
+        } else {
+            self.parse_unary_expr()?
+        };
         let mut saw_nullish = false;
         let mut saw_and_or = false;
         while let Some((prec, right_assoc)) = self.binary_prec() {
@@ -1811,6 +2067,17 @@ impl Parser {
         if let Some(op) = unary {
             self.bump();
             let arg = self.parse_unary_expr()?;
+            if op == UnaryOp::Delete
+                && matches!(
+                    &arg,
+                    Expr::Member {
+                        prop: MemberProp::Private(_),
+                        ..
+                    }
+                )
+            {
+                return Err("SyntaxError: Private fields can not be deleted".to_owned());
+            }
             if matches!(self.cur_kind(), TokenKind::StarStar) {
                 return Err(
                     "SyntaxError: unary operator cannot be the base of exponentiation".to_owned(),
@@ -1851,6 +2118,18 @@ impl Parser {
         Ok(expr)
     }
 
+    #[inline(never)]
+    fn parse_member_prop_after_dot(&mut self) -> Result<MemberProp, String> {
+        if matches!(self.cur_kind(), TokenKind::PrivateIdent(_)) {
+            let TokenKind::PrivateIdent(name) = self.bump().kind else {
+                unreachable!()
+            };
+            Ok(MemberProp::Private(name))
+        } else {
+            Ok(MemberProp::Named(self.parse_prop_name_ident()?))
+        }
+    }
+
     fn parse_left_hand_side_expr(&mut self) -> Result<Expr, String> {
         let mut expr = if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
@@ -1861,7 +2140,7 @@ impl Parser {
                         "SyntaxError: unexpected meta property `new.{name}`"
                     ));
                 }
-                if self.in_function == 0 {
+                if self.in_function == 0 && !self.allow_new_target {
                     return Err("SyntaxError: new.target expression is not allowed here".to_owned());
                 }
                 Expr::NewTarget
@@ -1896,10 +2175,10 @@ impl Parser {
             match self.cur_kind() {
                 TokenKind::Dot => {
                     self.bump();
-                    let name = self.parse_prop_name_ident()?;
+                    let prop = self.parse_member_prop_after_dot()?;
                     expr = Expr::Member {
                         obj: Box::new(expr),
-                        prop: MemberProp::Named(name),
+                        prop,
                         optional: false,
                     };
                 }
@@ -1957,10 +2236,10 @@ impl Parser {
                                 .to_owned(),
                         );
                     } else {
-                        let name = self.parse_prop_name_ident()?;
+                        let prop = self.parse_member_prop_after_dot()?;
                         expr = Expr::Member {
                             obj: Box::new(expr),
-                            prop: MemberProp::Named(name),
+                            prop,
                             optional: true,
                         };
                     }
@@ -2025,7 +2304,7 @@ impl Parser {
                         "SyntaxError: unexpected meta property `new.{name}`"
                     ));
                 }
-                if self.in_function == 0 {
+                if self.in_function == 0 && !self.allow_new_target {
                     return Err("SyntaxError: new.target expression is not allowed here".to_owned());
                 }
                 Expr::NewTarget
@@ -2039,10 +2318,10 @@ impl Parser {
             match self.cur_kind() {
                 TokenKind::Dot => {
                     self.bump();
-                    let name = self.parse_prop_name_ident()?;
+                    let prop = self.parse_member_prop_after_dot()?;
                     callee = Expr::Member {
                         obj: Box::new(callee),
-                        prop: MemberProp::Named(name),
+                        prop,
                         optional: false,
                     };
                 }
@@ -2187,6 +2466,11 @@ impl Parser {
                                 .to_owned(),
                         );
                     }
+                    if matches!(self.cur_kind(), TokenKind::PrivateIdent(_)) {
+                        return Err(
+                            "SyntaxError: Private fields cannot be accessed on `super`".to_owned()
+                        );
+                    }
                     let name = self.parse_prop_name_ident()?;
                     Ok(Expr::SuperMember(MemberProp::Named(name)))
                 } else if self.eat(&TokenKind::LBracket) {
@@ -2213,10 +2497,11 @@ impl Parser {
                         "SyntaxError: keyword `{name}` cannot contain escaped characters"
                     ));
                 }
-                if (self.in_async || self.in_async_params) && name == "await" {
+                if (self.in_async || self.in_async_params || self.in_static_block)
+                    && name == "await"
+                {
                     return Err(
-                        "SyntaxError: `await` is not allowed as an identifier in an async function"
-                            .to_owned(),
+                        "SyntaxError: `await` is not allowed as an identifier here".to_owned()
                     );
                 }
                 if (self.in_generator || self.in_gen_params) && name == "yield" {
@@ -2723,4 +3008,588 @@ fn validate_function_early_errors(
         }
     }
     Ok(())
+}
+
+fn stmts_contain_bare_arguments(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_contains_bare_arguments)
+}
+
+fn stmt_contains_bare_arguments(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Empty
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::ImportDecl { .. }
+        | Stmt::ExportAll { .. } => false,
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_contains_bare_arguments(e),
+        Stmt::Return(e) => e.as_ref().is_some_and(expr_contains_bare_arguments),
+        Stmt::Block(ss) => stmts_contain_bare_arguments(ss),
+        Stmt::VarDecl { decls, .. } => decls.iter().any(|d| {
+            pat_contains_bare_arguments(&d.pat)
+                || d.init.as_ref().is_some_and(expr_contains_bare_arguments)
+        }),
+        Stmt::If { test, cons, alt } => {
+            expr_contains_bare_arguments(test)
+                || stmt_contains_bare_arguments(cons)
+                || alt.as_deref().is_some_and(stmt_contains_bare_arguments)
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            expr_contains_bare_arguments(test) || stmt_contains_bare_arguments(body)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            init.as_deref().is_some_and(|i| match i {
+                ForInit::Var(_, ds) => ds.iter().any(|d| {
+                    pat_contains_bare_arguments(&d.pat)
+                        || d.init.as_ref().is_some_and(expr_contains_bare_arguments)
+                }),
+                ForInit::Expr(e) => expr_contains_bare_arguments(e),
+            }) || test.as_deref().is_some_and(expr_contains_bare_arguments)
+                || update.as_deref().is_some_and(expr_contains_bare_arguments)
+                || stmt_contains_bare_arguments(body)
+        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            (match left {
+                ForEachLeft::Var(_, p) => pat_contains_bare_arguments(p),
+                ForEachLeft::Target(t) => target_contains_bare_arguments(t),
+            }) || expr_contains_bare_arguments(right)
+                || stmt_contains_bare_arguments(body)
+        }
+        Stmt::Switch { disc, cases } => {
+            expr_contains_bare_arguments(disc)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(expr_contains_bare_arguments)
+                        || stmts_contain_bare_arguments(&c.body)
+                })
+        }
+        Stmt::Labeled { body, .. } => stmt_contains_bare_arguments(body),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            stmts_contain_bare_arguments(body)
+                || catch.as_ref().is_some_and(|(p, b)| {
+                    p.as_ref().is_some_and(pat_contains_bare_arguments)
+                        || stmts_contain_bare_arguments(b)
+                })
+                || finally.as_deref().is_some_and(stmts_contain_bare_arguments)
+        }
+        // Nested non-arrow function creates its own `arguments` binding.
+        Stmt::FuncDecl(_) => false,
+        Stmt::ClassDecl(c) => class_contains_bare_arguments(c),
+        Stmt::ExportNamed { decl, .. } => decl.as_deref().is_some_and(stmt_contains_bare_arguments),
+        Stmt::ExportDefault(k) => match k.as_ref() {
+            ExportDefaultKind::Func(_) => false,
+            ExportDefaultKind::Class(c) => class_contains_bare_arguments(c),
+            ExportDefaultKind::Expr(e) => expr_contains_bare_arguments(e),
+        },
+    }
+}
+
+fn class_contains_bare_arguments(c: &ClassNode) -> bool {
+    if c.super_class
+        .as_deref()
+        .is_some_and(expr_contains_bare_arguments)
+    {
+        return true;
+    }
+    for el in &c.elems {
+        match el {
+            ClassElem::Method { key, .. } => {
+                if let PropKey::Computed(e) = key
+                    && expr_contains_bare_arguments(e)
+                {
+                    return true;
+                }
+            }
+            ClassElem::Field { key, .. } => {
+                if let PropKey::Computed(e) = key
+                    && expr_contains_bare_arguments(e)
+                {
+                    return true;
+                }
+            }
+            ClassElem::StaticBlock(_) => {}
+        }
+    }
+    false
+}
+
+fn pat_contains_bare_arguments(p: &Pattern) -> bool {
+    match p {
+        Pattern::Ident(_) => false,
+        Pattern::Array { elems, rest } => {
+            elems.iter().flatten().any(pat_contains_bare_arguments)
+                || rest.as_deref().is_some_and(pat_contains_bare_arguments)
+        }
+        Pattern::Object { props, rest } => {
+            props.iter().any(|(k, v)| {
+                matches!(k, PropKey::Computed(e) if expr_contains_bare_arguments(e))
+                    || pat_contains_bare_arguments(v)
+            }) || rest.as_deref().is_some_and(pat_contains_bare_arguments)
+        }
+        Pattern::Default { pat, default } => {
+            pat_contains_bare_arguments(pat) || expr_contains_bare_arguments(default)
+        }
+    }
+}
+
+fn target_contains_bare_arguments(t: &AssignTarget) -> bool {
+    match t {
+        AssignTarget::Ident(n) => n == "arguments",
+        AssignTarget::Member { obj, prop } => {
+            expr_contains_bare_arguments(obj)
+                || matches!(prop, MemberProp::Computed(e) if expr_contains_bare_arguments(e))
+        }
+        AssignTarget::Pattern(p) => pat_contains_bare_arguments(p),
+    }
+}
+
+fn expr_contains_bare_arguments(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(n) => n == "arguments",
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. }
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::ImportMeta
+        | Expr::Function(_) => false,
+        Expr::Arrow(f) => {
+            f.params.iter().any(pat_contains_bare_arguments)
+                || f.rest.as_deref().is_some_and(pat_contains_bare_arguments)
+                || stmts_contain_bare_arguments(&f.body)
+        }
+        Expr::Class(c) => class_contains_bare_arguments(c),
+        Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => {
+            expr_contains_bare_arguments(a)
+        }
+        Expr::PrivateIn { rhs, .. } => expr_contains_bare_arguments(rhs),
+        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_contains_bare_arguments),
+        Expr::Update { target, .. } => target_contains_bare_arguments(target),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            expr_contains_bare_arguments(a) || expr_contains_bare_arguments(b)
+        }
+        Expr::Assign { left, right, .. } => {
+            target_contains_bare_arguments(left) || expr_contains_bare_arguments(right)
+        }
+        Expr::Conditional { test, cons, alt } => {
+            expr_contains_bare_arguments(test)
+                || expr_contains_bare_arguments(cons)
+                || expr_contains_bare_arguments(alt)
+        }
+        Expr::Sequence(es) => es.iter().any(expr_contains_bare_arguments),
+        Expr::Array(es) => es.iter().any(|item| match item {
+            ArrayElem::Expr(x) | ArrayElem::Spread(x) => expr_contains_bare_arguments(x),
+            ArrayElem::Hole => false,
+        }),
+        Expr::Object(ps) => ps.iter().any(|p| match p {
+            ObjProp::Prop(k, v) => {
+                matches!(k, PropKey::Computed(x) if expr_contains_bare_arguments(x))
+                    || expr_contains_bare_arguments(v)
+            }
+            ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                matches!(k, PropKey::Computed(x) if expr_contains_bare_arguments(x))
+            }
+            ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => expr_contains_bare_arguments(v),
+        }),
+        Expr::Template { exprs, .. } => exprs.iter().any(expr_contains_bare_arguments),
+        Expr::TaggedTemplate { tag, exprs, .. } => {
+            expr_contains_bare_arguments(tag) || exprs.iter().any(expr_contains_bare_arguments)
+        }
+        Expr::Member { obj, prop, .. } => {
+            expr_contains_bare_arguments(obj)
+                || matches!(prop, MemberProp::Computed(x) if expr_contains_bare_arguments(x))
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            expr_contains_bare_arguments(callee)
+                || args.iter().any(|a| match a {
+                    CallArg::Expr(x) | CallArg::Spread(x) => expr_contains_bare_arguments(x),
+                })
+        }
+        Expr::SuperCall(args) => args.iter().any(|a| match a {
+            CallArg::Expr(x) | CallArg::Spread(x) => expr_contains_bare_arguments(x),
+        }),
+        Expr::SuperMember(p) => {
+            matches!(p, MemberProp::Computed(x) if expr_contains_bare_arguments(x))
+        }
+    }
+}
+
+fn validate_stmts_private_names(stmts: &[Stmt], scopes: &[Vec<String>]) -> Result<(), String> {
+    for s in stmts {
+        validate_stmt_private_names(s, scopes)?;
+    }
+    Ok(())
+}
+
+fn validate_stmt_private_names(stmt: &Stmt, scopes: &[Vec<String>]) -> Result<(), String> {
+    match stmt {
+        Stmt::Empty
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::ImportDecl { .. }
+        | Stmt::ExportAll { .. } => Ok(()),
+        Stmt::Expr(e) | Stmt::Throw(e) => validate_expr_private_names(e, scopes),
+        Stmt::Return(e) => {
+            if let Some(x) = e {
+                validate_expr_private_names(x, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::Block(ss) => validate_stmts_private_names(ss, scopes),
+        Stmt::VarDecl { decls, .. } => {
+            for d in decls {
+                validate_pat_private_names(&d.pat, scopes)?;
+                if let Some(init) = &d.init {
+                    validate_expr_private_names(init, scopes)?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::If { test, cons, alt } => {
+            validate_expr_private_names(test, scopes)?;
+            validate_stmt_private_names(cons, scopes)?;
+            if let Some(a) = alt {
+                validate_stmt_private_names(a, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            validate_expr_private_names(test, scopes)?;
+            validate_stmt_private_names(body, scopes)
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(i) = init {
+                match i.as_ref() {
+                    ForInit::Var(_, ds) => {
+                        for d in ds {
+                            validate_pat_private_names(&d.pat, scopes)?;
+                            if let Some(x) = &d.init {
+                                validate_expr_private_names(x, scopes)?;
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => validate_expr_private_names(e, scopes)?,
+                }
+            }
+            if let Some(t) = test {
+                validate_expr_private_names(t, scopes)?;
+            }
+            if let Some(u) = update {
+                validate_expr_private_names(u, scopes)?;
+            }
+            validate_stmt_private_names(body, scopes)
+        }
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            match left {
+                ForEachLeft::Var(_, p) => validate_pat_private_names(p, scopes)?,
+                ForEachLeft::Target(t) => validate_target_private_names(t, scopes)?,
+            }
+            validate_expr_private_names(right, scopes)?;
+            validate_stmt_private_names(body, scopes)
+        }
+        Stmt::Switch { disc, cases } => {
+            validate_expr_private_names(disc, scopes)?;
+            for c in cases {
+                if let Some(t) = &c.test {
+                    validate_expr_private_names(t, scopes)?;
+                }
+                validate_stmts_private_names(&c.body, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::Labeled { body, .. } => validate_stmt_private_names(body, scopes),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            validate_stmts_private_names(body, scopes)?;
+            if let Some((p, b)) = catch {
+                if let Some(pat) = p {
+                    validate_pat_private_names(pat, scopes)?;
+                }
+                validate_stmts_private_names(b, scopes)?;
+            }
+            if let Some(f) = finally {
+                validate_stmts_private_names(f, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::FuncDecl(f) => validate_func_private_names(f, scopes),
+        Stmt::ClassDecl(c) => validate_class_private_names(c, scopes),
+        Stmt::ExportNamed { decl, .. } => {
+            if let Some(d) = decl {
+                validate_stmt_private_names(d, scopes)?;
+            }
+            Ok(())
+        }
+        Stmt::ExportDefault(k) => match k.as_ref() {
+            ExportDefaultKind::Func(f) => validate_func_private_names(f, scopes),
+            ExportDefaultKind::Class(c) => validate_class_private_names(c, scopes),
+            ExportDefaultKind::Expr(e) => validate_expr_private_names(e, scopes),
+        },
+    }
+}
+
+fn validate_func_private_names(f: &FuncNode, scopes: &[Vec<String>]) -> Result<(), String> {
+    for p in &f.params {
+        validate_pat_private_names(p, scopes)?;
+    }
+    if let Some(r) = &f.rest {
+        validate_pat_private_names(r, scopes)?;
+    }
+    validate_stmts_private_names(&f.body, scopes)
+}
+
+fn validate_class_private_names(c: &ClassNode, scopes: &[Vec<String>]) -> Result<(), String> {
+    if let Some(sup) = &c.super_class {
+        validate_expr_private_names(sup, scopes)?;
+    }
+    let mut own = Vec::new();
+    for el in &c.elems {
+        match el {
+            ClassElem::Method {
+                key: PropKey::Private(n),
+                ..
+            }
+            | ClassElem::Field {
+                key: PropKey::Private(n),
+                ..
+            } if !own.contains(n) => {
+                own.push(n.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut next_scopes = scopes.to_vec();
+    next_scopes.push(own);
+    if let Some(ctor) = &c.constructor {
+        validate_func_private_names(ctor, &next_scopes)?;
+    }
+    for el in &c.elems {
+        match el {
+            ClassElem::Method { key, func, .. } => {
+                if let PropKey::Computed(e) = key {
+                    validate_expr_private_names(e, &next_scopes)?;
+                }
+                validate_func_private_names(func, &next_scopes)?;
+            }
+            ClassElem::Field { key, init, .. } => {
+                if let PropKey::Computed(e) = key {
+                    validate_expr_private_names(e, &next_scopes)?;
+                }
+                if let Some(i) = init {
+                    validate_expr_private_names(i, &next_scopes)?;
+                }
+            }
+            ClassElem::StaticBlock(ss) => validate_stmts_private_names(ss, &next_scopes)?,
+        }
+    }
+    Ok(())
+}
+
+fn check_private_name_in_scope(name: &str, scopes: &[Vec<String>]) -> Result<(), String> {
+    if scopes.iter().rev().any(|s| s.iter().any(|n| n == name)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "SyntaxError: Private field `{name}` must be declared in an enclosing class"
+        ))
+    }
+}
+
+fn validate_pat_private_names(p: &Pattern, scopes: &[Vec<String>]) -> Result<(), String> {
+    match p {
+        Pattern::Ident(_) => Ok(()),
+        Pattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                validate_pat_private_names(e, scopes)?;
+            }
+            if let Some(r) = rest {
+                validate_pat_private_names(r, scopes)?;
+            }
+            Ok(())
+        }
+        Pattern::Object { props, rest } => {
+            for (k, v) in props {
+                if let PropKey::Computed(e) = k {
+                    validate_expr_private_names(e, scopes)?;
+                }
+                validate_pat_private_names(v, scopes)?;
+            }
+            if let Some(r) = rest {
+                validate_pat_private_names(r, scopes)?;
+            }
+            Ok(())
+        }
+        Pattern::Default { pat, default } => {
+            validate_pat_private_names(pat, scopes)?;
+            validate_expr_private_names(default, scopes)
+        }
+    }
+}
+
+fn validate_target_private_names(t: &AssignTarget, scopes: &[Vec<String>]) -> Result<(), String> {
+    match t {
+        AssignTarget::Ident(_) => Ok(()),
+        AssignTarget::Member { obj, prop } => {
+            validate_expr_private_names(obj, scopes)?;
+            match prop {
+                MemberProp::Named(_) => Ok(()),
+                MemberProp::Computed(e) => validate_expr_private_names(e, scopes),
+                MemberProp::Private(name) => check_private_name_in_scope(name, scopes),
+            }
+        }
+        AssignTarget::Pattern(p) => validate_pat_private_names(p, scopes),
+    }
+}
+
+fn validate_expr_private_names(e: &Expr, scopes: &[Vec<String>]) -> Result<(), String> {
+    match e {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::RegExp { .. }
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::ImportMeta
+        | Expr::Ident(_) => Ok(()),
+        Expr::Function(f) | Expr::Arrow(f) => validate_func_private_names(f, scopes),
+        Expr::Class(c) => validate_class_private_names(c, scopes),
+        Expr::DynamicImport(a) | Expr::Unary(_, a) | Expr::Await(a) => {
+            validate_expr_private_names(a, scopes)
+        }
+        Expr::PrivateIn { name, rhs } => {
+            check_private_name_in_scope(name, scopes)?;
+            validate_expr_private_names(rhs, scopes)
+        }
+        Expr::Yield { arg, .. } => {
+            if let Some(a) = arg {
+                validate_expr_private_names(a, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Update { target, .. } => validate_target_private_names(target, scopes),
+        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+            validate_expr_private_names(a, scopes)?;
+            validate_expr_private_names(b, scopes)
+        }
+        Expr::Assign { left, right, .. } => {
+            validate_target_private_names(left, scopes)?;
+            validate_expr_private_names(right, scopes)
+        }
+        Expr::Conditional { test, cons, alt } => {
+            validate_expr_private_names(test, scopes)?;
+            validate_expr_private_names(cons, scopes)?;
+            validate_expr_private_names(alt, scopes)
+        }
+        Expr::Sequence(es) => {
+            for x in es {
+                validate_expr_private_names(x, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Array(es) => {
+            for item in es {
+                if let ArrayElem::Expr(x) | ArrayElem::Spread(x) = item {
+                    validate_expr_private_names(x, scopes)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Object(ps) => {
+            for p in ps {
+                match p {
+                    ObjProp::Prop(k, v) => {
+                        if let PropKey::Computed(x) = k {
+                            validate_expr_private_names(x, scopes)?;
+                        }
+                        validate_expr_private_names(v, scopes)?;
+                    }
+                    ObjProp::Method(k, f) | ObjProp::Getter(k, f) | ObjProp::Setter(k, f) => {
+                        if let PropKey::Computed(x) = k {
+                            validate_expr_private_names(x, scopes)?;
+                        }
+                        validate_func_private_names(f, scopes)?;
+                    }
+                    ObjProp::Spread(v) | ObjProp::CoverInit(_, v) => {
+                        validate_expr_private_names(v, scopes)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::Template { exprs, .. } => {
+            for x in exprs {
+                validate_expr_private_names(x, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::TaggedTemplate { tag, exprs, .. } => {
+            validate_expr_private_names(tag, scopes)?;
+            for x in exprs {
+                validate_expr_private_names(x, scopes)?;
+            }
+            Ok(())
+        }
+        Expr::Member { obj, prop, .. } => {
+            validate_expr_private_names(obj, scopes)?;
+            match prop {
+                MemberProp::Named(_) => Ok(()),
+                MemberProp::Computed(x) => validate_expr_private_names(x, scopes),
+                MemberProp::Private(name) => check_private_name_in_scope(name, scopes),
+            }
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+            validate_expr_private_names(callee, scopes)?;
+            for a in args {
+                match a {
+                    CallArg::Expr(x) | CallArg::Spread(x) => {
+                        validate_expr_private_names(x, scopes)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::SuperCall(args) => {
+            for a in args {
+                match a {
+                    CallArg::Expr(x) | CallArg::Spread(x) => {
+                        validate_expr_private_names(x, scopes)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::SuperMember(p) => match p {
+            MemberProp::Computed(x) => validate_expr_private_names(x, scopes),
+            MemberProp::Named(_) => Ok(()),
+            MemberProp::Private(name) => Err(format!(
+                "SyntaxError: Private field `{name}` cannot be accessed on `super`"
+            )),
+        },
+    }
 }

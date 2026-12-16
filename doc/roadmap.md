@@ -4,20 +4,7 @@ Remaining work in priority order, nearest first. Each milestone builds on the
 previous one and keeps `cargo test --workspace` green. Current architecture
 lives in [DESIGN.md](../DESIGN.md).
 
-## 1. Remaining JavaScript engine proposals and optimizations
-
-- **Remaining modern proposals and built-ins.** Class public/private fields
-  and static blocks, `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/
-  `Atomics`, `Intl`, and `Temporal`.
-- **Compiler and runtime optimizations.** Monomorphic inline caches for
-  property/method lookups, lazy compilation for inner functions, fast
-  direct-call specialization, and escape/unboxed numeric register promotion
-  in hot loops.
-- **Broader Test262 compliance.** Drive remaining failures across curated
-  `tests/test262/` directories to zero-failure gates as remaining proposals
-  land.
-
-## 2. Two-tier OS-process isolation and hardening
+## 1. Two-tier OS-process isolation and hardening
 
 Plug the macro security boundary behind `ChannelTransport` and
 `sho.ring_enter` without changing guest WASM code:
@@ -31,18 +18,22 @@ Plug the macro security boundary behind `ChannelTransport` and
 - **Native-code verification.** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
-## 3. Optimizing compilation tier and runtime code cache
+## 2. Optimizing compilation tier and runtime code cache
 
 Build on 100% PIC codegen and `sho::aot`:
 
 - **Tier-2 optimizing compiler.** Pure-Rust SSA optimizing tier (register
   allocation, constant folding, redundant check elimination) for hot guest
   functions and build-time `sho::aot` artifacts.
+- **JavaScript engine optimizations.** Monomorphic inline caches for
+  property/method lookups, lazy compilation for inner functions, fast
+  direct-call specialization, and escape/unboxed numeric register promotion
+  in hot loops inside `wasm/js`.
 - **Authenticated disk code cache.** Key cached native artifacts for dynamic
   `.wasm` by module hash, compiler build, CPU feature level, and
   `AOT_ABI_VERSION`.
 
-## 4. Standardized interfaces (WASI and Component Model)
+## 3. Standardized interfaces (WASI and Component Model)
 
 - **WASI 0.1 adapter.** Capability-checked `wasi_snapshot_preview1` imports
   over kernel channels and `CompletionRing`.
@@ -50,7 +41,7 @@ Build on 100% PIC codegen and `sho::aot`:
   Canonical ABI lifting/lowering, and async `wasi:http`, `wasi:sockets`, and
   `wasi:filesystem` adapters.
 
-## 5. Core browser services in WASM (`wasm/`)
+## 4. Core browser services in WASM (`wasm/`)
 
 Build browser subsystems as capability-isolated WASM components communicating
 over `sho.ring_enter`:
@@ -65,7 +56,7 @@ over `sho.ring_enter`:
 - **Storage (`wasm/storage`).** Origin-partitioned `localStorage`,
   IndexedDB, and HTTP cache backed by brokered host storage.
 
-## 6. Headless browser controller, CSS, and layout
+## 5. Headless browser controller, CSS, and layout
 
 - **Navigation and origin policy.** Browser controller managing browsing
   contexts, site-per-process allocation, CSP, permissions, and navigation

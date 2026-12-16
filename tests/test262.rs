@@ -20,30 +20,18 @@ const UNSUPPORTED_FLAGS: &[&str] = &[
 
 /// Test262 feature tags that require proposals/built-ins not yet implemented.
 const UNSUPPORTED_FEATURES: &[&str] = &[
-    "Atomics",
-    "FinalizationRegistry",
     "Float16Array",
-    "Intl",
     "IsHTMLDDA",
     "Promise.allSettled",
     "Promise.any",
     "Promise.try",
     "Promise.withResolvers",
     "RegExp.escape",
-    "SharedArrayBuffer",
-    "Temporal",
-    "WeakRef",
-    "class-fields-private",
-    "class-fields-public",
-    "class-methods-private",
-    "class-static-block",
-    "class-static-fields-private",
-    "class-static-fields-public",
-    "class-static-methods-private",
     "cross-realm",
     "decorators",
     "dynamic-import",
     "explicit-resource-management",
+    "immutable-arraybuffer",
     "import-assertions",
     "import-attributes",
     "iterator-helpers",
@@ -155,6 +143,23 @@ const CURATED_SUBDIRS: &[&str] = &[
     "test/language/expressions/new.target",
     "test/language/expressions/tagged-template",
     "test/built-ins/ShadowRealm",
+    "test/built-ins/WeakRef",
+    "test/built-ins/FinalizationRegistry",
+    "test/built-ins/SharedArrayBuffer",
+    "test/built-ins/Atomics",
+    "test/language/statements/class/elements",
+    "test/language/expressions/class/elements",
+    "test/intl402/Intl",
+    "test/intl402/Locale",
+    "test/intl402/PluralRules",
+    "test/intl402/ListFormat",
+    "test/intl402/RelativeTimeFormat",
+    "test/intl402/Segmenter",
+    "test/built-ins/Temporal/Now",
+    "test/built-ins/Temporal/Instant",
+    "test/built-ins/Temporal/PlainDate",
+    "test/built-ins/Temporal/PlainTime",
+    "test/built-ins/Temporal/PlainMonthDay",
 ];
 
 /// Zero-failure gated directories: any failure in these directories fails CI immediately.
@@ -193,7 +198,9 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/AsyncGeneratorFunction",
     "test/built-ins/AsyncGeneratorPrototype",
     "test/built-ins/AsyncIteratorPrototype",
+    "test/built-ins/Atomics",
     "test/built-ins/BigInt",
+    "test/built-ins/FinalizationRegistry",
     "test/built-ins/GeneratorPrototype",
     "test/built-ins/Math/abs",
     "test/built-ins/Math/ceil",
@@ -211,6 +218,7 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/RegExp/prototype/Symbol.search",
     "test/built-ins/RegExp/prototype/test",
     "test/built-ins/RegExp/prototype/toString",
+    "test/built-ins/SharedArrayBuffer",
     "test/built-ins/String/fromCodePoint",
     "test/built-ins/String/raw",
     "test/built-ins/String/prototype/codePointAt",
@@ -220,11 +228,12 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/String/prototype/replaceAll",
     "test/built-ins/String/prototype/search",
     "test/built-ins/String/prototype/split",
+    "test/built-ins/WeakRef",
     "test/built-ins/WeakSet",
 ];
 
 /// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 11_400;
+const MIN_PASS_FLOOR: usize = 16_000;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();

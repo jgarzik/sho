@@ -3282,3 +3282,853 @@ fn es_typed_array_large_slice_detach_array_seal_freeze_json_and_timer_errors() {
         replies[1]
     );
 }
+
+#[test]
+fn es2022_class_fields_private_members_and_static_blocks() {
+    let replies = eval_batch(&[r##"
+        // 1. Public & private instance fields, private methods, private getters/setters,
+        //    update/compound assignment, optional chaining, and `#x in obj` brand checks
+        class Counter {
+            label = "cnt";
+            uninit;
+            #val = 10;
+            #step = 2;
+            get #doubled() { return this.#val * 2; }
+            set #doubled(v) { this.#val = v / 2; }
+            #bump(n) {
+                this.#val += n;
+                return this.#val;
+            }
+            inc() { return this.#bump(this.#step); }
+            incPre() { return ++this.#val; }
+            incPost() { return this.#val++; }
+            getVal() { return this.#val; }
+            getDoubled() { return this.#doubled; }
+            setDoubled(v) { this.#doubled = v; }
+            static hasPrivate(o) {
+                return (#val in o) && (#bump in o) && (#doubled in o);
+            }
+            static optRead(o) { return o?.#val; }
+        }
+        const c = new Counter();
+        const r1 = [
+            c.label === "cnt",
+            "uninit" in c && c.uninit === undefined,
+            c.getVal() === 10,
+            c.inc() === 12,
+            c.incPre() === 13,
+            c.incPost() === 13 && c.getVal() === 14,
+            c.getDoubled() === 28,
+            (c.setDoubled(100), c.getVal() === 50),
+            Counter.hasPrivate(c) === true,
+            Counter.hasPrivate({}) === false,
+            Counter.optRead(null) === undefined,
+            Counter.optRead(c) === 50,
+            Reflect.ownKeys(c).indexOf("#val") === -1,
+            Object.getOwnPropertyDescriptor(Counter.prototype, "inc").enumerable === false,
+        ].every(Boolean);
+
+        // 2. Static fields, static private fields/methods/accessors, static blocks in source order,
+        //    and static private brand isolation on subclasses
+        const order = [];
+        class BaseStatic {
+            static a = (order.push("a"), 1);
+            static #secret = (order.push("#secret"), 40);
+            static #mul(x) { return x * 2; }
+            static get #acc() { return this.#secret + 2; }
+            static {
+                order.push("block1");
+                this.fromBlock = this.#acc;
+                this.doubled = this.#mul(this.a);
+                this.selfCheck = this === BaseStatic && BaseStatic.#secret === 40;
+            }
+            static b = (order.push("b"), this.fromBlock + 1);
+            static readSecret() { return this.#secret; }
+            static hasSecret(o) { return #secret in o; }
+        }
+        class SubStatic extends BaseStatic {}
+        let subPrivErr = false;
+        try { SubStatic.readSecret(); } catch (e) { subPrivErr = e instanceof TypeError; }
+        const r2 = [
+            order.join(",") === "a,#secret,block1,b",
+            BaseStatic.fromBlock === 42,
+            BaseStatic.doubled === 2,
+            BaseStatic.selfCheck === true,
+            BaseStatic.b === 43,
+            BaseStatic.readSecret() === 40,
+            BaseStatic.hasSecret(BaseStatic) === true,
+            BaseStatic.hasSecret(SubStatic) === false,
+            subPrivErr,
+        ].every(Boolean);
+
+        // 3. Computed field keys evaluate once in source order; DefineOwnProperty bypasses prototype setters;
+        //    field initializers run before constructor body (and after super() in derived classes)
+        const keyLog = [];
+        let setterHit = false;
+        class ProtoBase {
+            set prop(v) { setterHit = true; }
+            a = (keyLog.push("base-field"), 1);
+            constructor() { keyLog.push("base-ctor:" + this.a); }
+        }
+        let kIdx = 0;
+        class Derived extends ProtoBase {
+            ["k" + (++kIdx)] = (keyLog.push("derived-field-k1"), 10);
+            prop = 99;
+            static ["sk" + (++kIdx)] = (keyLog.push("static-field-sk2"), 20);
+            constructor() {
+                keyLog.push("derived-before-super");
+                super();
+                keyLog.push("derived-after-super:" + this.k1 + ":" + this.prop);
+            }
+        }
+        const d1 = new Derived();
+        const d2 = new Derived();
+        const r3 = [
+            !setterHit,
+            d1.k1 === 10 && d2.k1 === 10 && kIdx === 2,
+            d1.prop === 99 && Derived.sk2 === 20,
+            keyLog.join("|") ===
+                "static-field-sk2|derived-before-super|base-field|base-ctor:1|derived-field-k1|derived-after-super:10:99|derived-before-super|base-field|base-ctor:1|derived-field-k1|derived-after-super:10:99",
+        ].every(Boolean);
+
+        // 4. Nested class private shadowing + outer private capture + distinct class-expression brands
+        function makeBox(v) {
+            return class {
+                #x = v;
+                static read(o) { return o.#x; }
+                makeInner() {
+                    const outer = this;
+                    class Inner {
+                        #y = 7;
+                        sum() { return outer.#x + this.#y; }
+                    }
+                    return new Inner();
+                }
+            };
+        }
+        const B1 = makeBox(100);
+        const B2 = makeBox(200);
+        const b1 = new B1();
+        const b2 = new B2();
+        let crossBrandErr = false;
+        try { B1.read(b2); } catch (e) { crossBrandErr = e instanceof TypeError; }
+        const r4 = B1.read(b1) === 100 && B2.read(b2) === 200 && crossBrandErr && b1.makeInner().sum() === 107;
+
+        // 5. Return-override private stamping & double-init TypeError + derived Array subclassing
+        class OverrideBase { constructor(o) { return o; } }
+        class Stamper extends OverrideBase {
+            #tag = "stamped";
+            static read(o) { return o.#tag; }
+        }
+        const plain = {};
+        new Stamper(plain);
+        let doubleInitErr = false;
+        try { new Stamper(plain); } catch (e) { doubleInitErr = e instanceof TypeError; }
+        class MyList extends Array {
+            #label = "list";
+            getLabel() { return this.#label; }
+        }
+        const ml = new MyList(10, 20, 30);
+        const r5 =
+            Stamper.read(plain) === "stamped" &&
+            doubleInitErr &&
+            ml instanceof MyList &&
+            ml instanceof Array &&
+            ml.length === 3 &&
+            ml[1] === 20 &&
+            ml.getLabel() === "list";
+
+        // 6. Early syntax errors rejected at parse time
+        const badSources = [
+            "class C { #a = 1; #a = 2; }",
+            "class C { #constructor() {} }",
+            "class C { constructor = 1; }",
+            "class C { static prototype = 1; }",
+            "class C { #x = 1; m() { delete this.#x; } }",
+            "class C { #x = 1; m() { return this.#missing; } }",
+            "class C { x = arguments; }",
+            "class C { static { arguments; } }",
+            "class C { static { return 1; } }",
+            "class C { static { await 1; } }",
+            "const o = {}; o.#orphan;",
+        ];
+        const r6 = badSources.every(src => {
+            try { eval(src); return false; } catch (e) { return e instanceof SyntaxError; }
+        });
+
+        // 7. Fields named `static`, `get`, `set`, `async` + arrow `this` capture in field initializer
+        class KwFields {
+            static = 1;
+            get = 2;
+            set = 3;
+            async = 4;
+            #v = 55;
+            bound = () => this.#v + this.static;
+        }
+        const kw = new KwFields();
+        const r7 = kw.static === 1 && kw.get === 2 && kw.set === 3 && kw.async === 4 && kw.bound() === 56;
+
+        JSON.stringify([r1, r2, r3, r4, r5, r6, r7]);
+        "##]);
+    assert_eq!(replies[0], "[true,true,true,true,true,true,true]");
+}
+
+#[test]
+fn es2021_weakref_and_finalization_registry() {
+    let replies = eval_batch(&[
+        // Turn 1: validation, KeepDuringJob within same turn, WeakRef & FinalizationRegistry registration
+        r#"
+        let nonNewWr = false, primWr = false, regSymWr = false;
+        try { WeakRef({}); } catch (e) { nonNewWr = e instanceof TypeError; }
+        try { new WeakRef(42); } catch (e) { primWr = e instanceof TypeError; }
+        try { new WeakRef(Symbol.for("global")); } catch (e) { regSymWr = e instanceof TypeError; }
+
+        let nonNewFr = false, nonCallFr = false, sameHeldFr = false, regSymFr = false;
+        try { FinalizationRegistry(() => {}); } catch (e) { nonNewFr = e instanceof TypeError; }
+        try { new FinalizationRegistry(123); } catch (e) { nonCallFr = e instanceof TypeError; }
+        const frCheck = new FinalizationRegistry(() => {});
+        const sameObj = {};
+        try { frCheck.register(sameObj, sameObj); } catch (e) { sameHeldFr = e instanceof TypeError; }
+        try { frCheck.register(Symbol.for("global"), "h"); } catch (e) { regSymFr = e instanceof TypeError; }
+
+        // Non-registered symbols are valid weak targets (ES2023 CanBeHeldWeakly)
+        const localSym = Symbol("weak-sym");
+        const symWr = new WeakRef(localSym);
+        const symOk = symWr.deref() === localSym;
+
+        // KeepDuringJob: target created & deref'd in Turn 1 MUST survive GC within Turn 1
+        var wr1;
+        var heldLog = [];
+        var unregToken = {};
+        var reg = new FinalizationRegistry(v => heldLog.push(v));
+        (function() {
+            let ephemeral = { tag: "ephemeral" };
+            let cancelled = { tag: "cancelled" };
+            wr1 = new WeakRef(ephemeral);
+            reg.register(ephemeral, "cleaned-ephemeral");
+            reg.register(cancelled, "should-not-run", unregToken);
+            // Force allocations inside Turn 1 to trigger GC cycles while kept_objects pins ephemeral
+            for (let i = 0; i < 4000; i++) { ({ a: i, b: [i] }); }
+        })();
+        const keptInSameTurn = wr1.deref() && wr1.deref().tag === "ephemeral";
+        const unregTrue = reg.unregister(unregToken) === true;
+        const unregFalse = reg.unregister(unregToken) === false;
+
+        const tagsOk =
+            WeakRef.prototype[Symbol.toStringTag] === "WeakRef" &&
+            FinalizationRegistry.prototype[Symbol.toStringTag] === "FinalizationRegistry" &&
+            WeakRef.length === 1 &&
+            FinalizationRegistry.length === 1 &&
+            FinalizationRegistry.prototype.register.length === 2 &&
+            FinalizationRegistry.prototype.unregister.length === 1;
+
+        JSON.stringify([
+            nonNewWr && primWr && regSymWr,
+            nonNewFr && nonCallFr && sameHeldFr && regSymFr,
+            symOk && keptInSameTurn && unregTrue && unregFalse && tagsOk,
+        ]);
+        "#,
+        // Turn 2: kept_objects was cleared at end of Turn 1; allocate to trigger GC so ephemeral is collected
+        // and FinalizationRegistry schedules its cleanup microtask for the end of Turn 2.
+        r#"
+        for (let i = 0; i < 6000; i++) { ({ x: i, y: [i, i + 1] }); }
+        JSON.stringify([wr1.deref() === undefined, heldLog.length]);
+        "#,
+        // Turn 3: after Turn 2's microtask drain, the FinalizationRegistry cleanup callback has run!
+        r#"
+        JSON.stringify(heldLog);
+        "#,
+    ]);
+    assert_eq!(replies[0], "[true,true,true]");
+    assert_eq!(replies[1], "[true,0]");
+    assert_eq!(replies[2], r#"["cleaned-ephemeral"]"#);
+}
+
+#[test]
+fn es2017_shared_array_buffer_and_atomics() {
+    let replies = eval_batch(&[
+        r#"
+        // 1. SharedArrayBuffer fixed + growable + slice + DataView + TypedArray views
+        const sab = new SharedArrayBuffer(16);
+        const i32 = new Int32Array(sab);
+        const dv = new DataView(sab);
+        dv.setInt32(0, 0x12345678, true);
+        const sabSlice = sab.slice(0, 4);
+        const gSab = new SharedArrayBuffer(8, { maxByteLength: 32 });
+        gSab.grow(16);
+        let shrinkErr = false, overMaxErr = false, nonGrowErr = false, crossBrandErr = false;
+        try { gSab.grow(8); } catch (e) { shrinkErr = e instanceof RangeError; }
+        try { gSab.grow(64); } catch (e) { overMaxErr = e instanceof RangeError; }
+        try { sab.grow(32); } catch (e) { nonGrowErr = e instanceof TypeError; }
+        try { Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get.call(sab); }
+        catch (e) { crossBrandErr = e instanceof TypeError; }
+        const r1 = [
+            sab.byteLength === 16,
+            sab.maxByteLength === 16,
+            sab.growable === false,
+            i32[0] === 0x12345678,
+            sabSlice instanceof SharedArrayBuffer && new Int32Array(sabSlice)[0] === 0x12345678,
+            gSab.growable === true && gSab.byteLength === 16 && gSab.maxByteLength === 32,
+            shrinkErr && overMaxErr && nonGrowErr && crossBrandErr,
+            sab[Symbol.toStringTag] === "SharedArrayBuffer",
+            Atomics[Symbol.toStringTag] === "Atomics",
+        ].every(Boolean);
+
+        // 2. Atomics RMW + load/store + compareExchange on Int32Array & BigInt64Array
+        i32[1] = 10;
+        const stRet = Atomics.store(i32, 1, 25);
+        const addOld = Atomics.add(i32, 1, 5);      // 25 -> 30
+        const subOld = Atomics.sub(i32, 1, 12);     // 30 -> 18
+        const andOld = Atomics.and(i32, 1, 0x0f);   // 18 (0b10010) & 0b1111 = 2
+        const orOld = Atomics.or(i32, 1, 0x10);     // 2 | 16 = 18
+        const xorOld = Atomics.xor(i32, 1, 0x03);   // 18 ^ 3 = 17
+        const exOld = Atomics.exchange(i32, 1, 99); // 17 -> 99
+        const casMiss = Atomics.compareExchange(i32, 1, 42, 100); // 99 (unchanged)
+        const casHit = Atomics.compareExchange(i32, 1, 99, 777);  // 99 -> 777
+        const loaded = Atomics.load(i32, 1);
+
+        const biSab = new SharedArrayBuffer(16);
+        const bi64 = new BigInt64Array(biSab);
+        Atomics.store(bi64, 0, 100n);
+        const biOld = Atomics.add(bi64, 0, 50n);
+        const biCas = Atomics.compareExchange(bi64, 0, 150n, -5n);
+        const biFinal = Atomics.load(bi64, 0);
+
+        const r2 = [
+            stRet === 25 && addOld === 25 && subOld === 30 && andOld === 18 &&
+            orOld === 2 && xorOld === 18 && exOld === 17 &&
+            casMiss === 99 && casHit === 99 && loaded === 777,
+            biOld === 100n && biCas === 150n && biFinal === -5n,
+        ].every(Boolean);
+
+        // 3. Atomics validation, isLockFree, pause, notify, wait, waitAsync
+        let floatErr = false, clampedErr = false, oobErr = false, waitNonSabErr = false, waitBlockErr = false;
+        try { Atomics.load(new Float32Array(4), 0); } catch (e) { floatErr = e instanceof TypeError; }
+        try { Atomics.load(new Uint8ClampedArray(4), 0); } catch (e) { clampedErr = e instanceof TypeError; }
+        try { Atomics.load(i32, 99); } catch (e) { oobErr = e instanceof RangeError; }
+        try { Atomics.wait(new Int32Array(4), 0, 0); } catch (e) { waitNonSabErr = e instanceof TypeError; }
+        const notifyNonSabZero = Atomics.notify(new Int32Array(4), 0, 1) === 0;
+        try { Atomics.wait(i32, 1, 777, 1); } catch (e) { waitBlockErr = e instanceof TypeError; }
+
+        const lockFreeOk =
+            Atomics.isLockFree(1) === true &&
+            Atomics.isLockFree(2) === true &&
+            Atomics.isLockFree(4) === true &&
+            Atomics.isLockFree(8) === true &&
+            Atomics.isLockFree(3) === false &&
+            Atomics.isLockFree(16) === false;
+        Atomics.pause();
+        Atomics.pause(2);
+        const notifyZero = Atomics.notify(i32, 1, 1) === 0 && notifyNonSabZero;
+        const waNotEq = Atomics.waitAsync(i32, 1, 123, 10);
+        const waZero = Atomics.waitAsync(i32, 1, 777, 0);
+        var waAsyncVal = "";
+        const waAsync = Atomics.waitAsync(i32, 1, 777, 2);
+        waAsync.value.then(v => { waAsyncVal = v; });
+
+        const r3 = [
+            floatErr && clampedErr && oobErr && waitNonSabErr && waitBlockErr,
+            lockFreeOk && notifyZero,
+            waNotEq.async === false && waNotEq.value === "not-equal",
+            waZero.async === false && waZero.value === "timed-out",
+            waAsync.async === true && waAsync.value instanceof Promise,
+        ].every(Boolean);
+
+        JSON.stringify([r1, r2, r3]);
+        "#,
+        "waAsyncVal",
+    ]);
+    assert_eq!(replies[0], "[true,true,true]");
+    assert_eq!(replies[1], "timed-out");
+}
+
+#[test]
+fn ecma402_intl_foundational_builtins() {
+    let replies = eval_batch(&[r#"
+        // 1. Intl.getCanonicalLocales, Intl.supportedValuesOf, Intl.Locale
+        const canon = Intl.getCanonicalLocales(["EN-us", "en-US", "zh-hans-cn", "iw"]);
+        const loc = new Intl.Locale("en-us-u-kn-true-hc-h23", { calendar: "iso8601" });
+        const locMax = new Intl.Locale("en").maximize();
+        const locMin = locMax.minimize();
+        let badTagErr = false, badValKeyErr = false;
+        try { Intl.getCanonicalLocales(["not_a_tag!"]); } catch (e) { badTagErr = e instanceof RangeError; }
+        try { Intl.supportedValuesOf("unknown"); } catch (e) { badValKeyErr = e instanceof RangeError; }
+        const r1 = [
+            canon.join(",") === "en-US,zh-Hans-CN,he",
+            loc.language === "en" && loc.region === "US" && loc.baseName === "en-US",
+            loc.numeric === true && loc.hourCycle === "h23" && loc.calendar === "iso8601",
+            locMax.toString() === "en-Latn-US" && locMin.toString() === "en",
+            Intl.supportedValuesOf("timeZone").includes("UTC"),
+            Intl.supportedValuesOf("calendar").includes("iso8601"),
+            badTagErr && badValKeyErr,
+            Intl[Symbol.toStringTag] === "Intl",
+        ].every(Boolean);
+
+        // 2. Intl.Collator + String.prototype.localeCompare
+        const numCol = new Intl.Collator("en-US", { numeric: true });
+        const baseCol = new Intl.Collator("en-US", { sensitivity: "base" });
+        const upperCol = new Intl.Collator("en-US", { caseFirst: "upper" });
+        const files = ["file10", "file2", "file1"].sort(numCol.compare);
+        const r2 = [
+            numCol.compare === numCol.compare,
+            files.join(",") === "file1,file2,file10",
+            baseCol.compare("Hello", "hello") === 0,
+            upperCol.compare("A", "a") < 0,
+            "file2".localeCompare("file10", "en", { numeric: true }) < 0,
+            numCol.resolvedOptions().numeric === true,
+            Intl.Collator.supportedLocalesOf(["en-US", "fr-FR"]).join(",") === "en-US",
+        ].every(Boolean);
+
+        // 3. Intl.NumberFormat + Number/BigInt.prototype.toLocaleString
+        const nfDec = new Intl.NumberFormat("en-US");
+        const nfUsd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        const nfPct = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
+        const nfCompact = new Intl.NumberFormat("en-US", { notation: "compact" });
+        const nfUnit = new Intl.NumberFormat("en-US", { style: "unit", unit: "kilometer", unitDisplay: "short" });
+        const parts = nfUsd.formatToParts(1234.5);
+        const r3 = [
+            nfDec.format === nfDec.format,
+            nfDec.format(1234567.89) === "1,234,567.89",
+            nfUsd.format(1234.5) === "$1,234.50",
+            nfPct.format(0.256) === "25.6%",
+            nfCompact.format(1_500_000) === "1.5M",
+            nfUnit.format(42) === "42 km",
+            parts.some(p => p.type === "currency" && p.value === "$") &&
+                parts.some(p => p.type === "group" && p.value === ","),
+            nfDec.formatRange(10, 20) === "10 \u2013 20",
+            (12345.6).toLocaleString("en-US") === "12,345.6",
+            (9876543n).toLocaleString("en-US") === "9,876,543",
+        ].every(Boolean);
+
+        // 4. Intl.DateTimeFormat (UTC + fixed offset + explicit RangeError on non-UTC IANA) + Date.prototype.toLocale*
+        const ts = Date.UTC(2025, 0, 15, 14, 30, 45); // Wed Jan 15 2025 14:30:45 UTC
+        const dtf = new Intl.DateTimeFormat("en-US", {
+            timeZone: "UTC",
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+        });
+        const dtfOff = new Intl.DateTimeFormat("en-US", {
+            timeZone: "+02:00",
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+        });
+        let tzErr = false;
+        try { new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York" }); }
+        catch (e) { tzErr = e instanceof RangeError; }
+        const d = new Date(ts);
+        const r4 = [
+            dtf.format === dtf.format,
+            dtf.format(ts) === "January 15, 2025, 14:30",
+            dtfOff.format(ts) === "16:30",
+            dtf.formatToParts(ts).some(p => p.type === "month" && p.value === "January"),
+            dtf.resolvedOptions().timeZone === "UTC",
+            d.toLocaleDateString("en-US", { timeZone: "UTC" }) === "1/15/2025",
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", hour12: false }) === "14:30:45",
+            tzErr,
+        ].every(Boolean);
+
+        // 5. Intl.PluralRules, Intl.ListFormat, Intl.RelativeTimeFormat, Intl.Segmenter
+        const prCard = new Intl.PluralRules("en-US");
+        const prOrd = new Intl.PluralRules("en-US", { type: "ordinal" });
+        const lfAnd = new Intl.ListFormat("en-US", { type: "conjunction", style: "long" });
+        const lfOr = new Intl.ListFormat("en-US", { type: "disjunction", style: "long" });
+        const rtfAuto = new Intl.RelativeTimeFormat("en-US", { numeric: "auto" });
+        const rtfAlways = new Intl.RelativeTimeFormat("en-US", { numeric: "always" });
+        const segWord = new Intl.Segmenter("en-US", { granularity: "word" });
+        const words = [...segWord.segment("Hello, world!")].filter(s => s.isWordLike).map(s => s.segment);
+        const containing = segWord.segment("Hello, world!").containing(8);
+        const segGraph = new Intl.Segmenter("en-US", { granularity: "grapheme" });
+        const graphs = [...segGraph.segment("e\u0301a")].map(s => s.segment);
+
+        const r5 = [
+            prCard.select(1) === "one" && prCard.select(2) === "other",
+            prOrd.select(1) === "one" && prOrd.select(2) === "two" && prOrd.select(3) === "few" && prOrd.select(11) === "other",
+            lfAnd.format(["a", "b", "c"]) === "a, b, and c",
+            lfOr.format(["x", "y"]) === "x or y",
+            rtfAuto.format(-1, "day") === "yesterday" && rtfAuto.format(1, "day") === "tomorrow",
+            rtfAlways.format(3, "hours") === "in 3 hours" && rtfAlways.format(-2, "days") === "2 days ago",
+            words.join(",") === "Hello,world",
+            containing.segment === "world" && containing.index === 7 && containing.isWordLike === true,
+            graphs.length === 2 && graphs[0] === "e\u0301" && graphs[1] === "a",
+        ].every(Boolean);
+
+        JSON.stringify([r1, r2, r3, r4, r5]);
+        "#]);
+    assert_eq!(replies[0], "[true,true,true,true,true]");
+}
+
+#[test]
+fn es2026_temporal_foundational_builtins() {
+    let replies = eval_batch(&[r#"
+        // 1. Temporal.Now & Temporal.Instant & Date.prototype.toTemporalInstant
+        const nowInst = Temporal.Now.instant();
+        const nowZdt = Temporal.Now.zonedDateTimeISO();
+        const nowDate = Temporal.Now.plainDateISO();
+        const nowTime = Temporal.Now.plainTimeISO();
+        const inst = Temporal.Instant.from("2025-03-15T14:30:45.123456789Z");
+        const instPlus = inst.add({ hours: 2, minutes: 30 });
+        const instDiff = inst.until(instPlus, { largestUnit: "minute" });
+        const instRound = inst.round("second");
+        const fromDate = new Date("2025-01-01T00:00:00.000Z").toTemporalInstant();
+        let valueOfErr = false;
+        try { inst.valueOf(); } catch (e) { valueOfErr = e instanceof TypeError; }
+        const r1 = [
+            Temporal.Now.timeZoneId() === "UTC",
+            nowInst instanceof Temporal.Instant && nowInst.epochMilliseconds > 1700000000000,
+            nowZdt instanceof Temporal.ZonedDateTime && nowZdt.timeZoneId === "UTC",
+            nowDate instanceof Temporal.PlainDate && nowTime instanceof Temporal.PlainTime,
+            inst.toString() === "2025-03-15T14:30:45.123456789Z",
+            instPlus.toString() === "2025-03-15T17:00:45.123456789Z",
+            instDiff.minutes === 150 && instDiff.seconds === 0,
+            instRound.toString() === "2025-03-15T14:30:45Z",
+            fromDate.epochNanoseconds === 1735689600000000000n,
+            Temporal.Instant.compare(inst, instPlus) === -1,
+            inst.equals(Temporal.Instant.fromEpochNanoseconds(inst.epochNanoseconds)),
+            valueOfErr,
+        ].every(Boolean);
+
+        // 2. Temporal.Duration
+        const dur = Temporal.Duration.from("P1Y2M3DT4H5M6.5S");
+        const durNeg = dur.negated();
+        const durTime = Temporal.Duration.from({ hours: 1, minutes: 30 });
+        const durSum = durTime.add({ minutes: 45 });
+        let mixedSignErr = false;
+        try { new Temporal.Duration(1, -1); } catch (e) { mixedSignErr = e instanceof RangeError; }
+        const r2 = [
+            dur.years === 1 && dur.months === 2 && dur.days === 3 && dur.hours === 4 &&
+                dur.minutes === 5 && dur.seconds === 6 && dur.milliseconds === 500,
+            dur.toString() === "P1Y2M3DT4H5M6.5S",
+            dur.sign === 1 && !dur.blank,
+            durNeg.sign === -1 && durNeg.toString() === "-P1Y2M3DT4H5M6.5S",
+            durNeg.abs().toString() === dur.toString(),
+            durSum.hours === 2 && durSum.minutes === 15,
+            durTime.total("minute") === 90,
+            new Temporal.Duration().blank === true,
+            mixedSignErr,
+        ].every(Boolean);
+
+        // 3. Temporal.PlainDate, PlainTime, PlainDateTime
+        const pd = Temporal.PlainDate.from("2024-02-29");
+        const pdNextYear = pd.add({ years: 1 }); // constrained to 2025-02-28
+        let rejectErr = false;
+        try { pd.add({ years: 1 }, { overflow: "reject" }); } catch (e) { rejectErr = e instanceof RangeError; }
+        const pt = Temporal.PlainTime.from("23:45:10.25");
+        const ptWrap = pt.add({ minutes: 30 }); // wraps to 00:15:10.25
+        const pdt = pd.toPlainDateTime(pt);
+        const pdtPlus = pdt.add({ hours: 2 });
+        const r3 = [
+            pd.calendarId === "iso8601" && pd.inLeapYear === true && pd.daysInMonth === 29 && pd.daysInYear === 366,
+            pd.dayOfWeek === 4 && pd.dayOfYear === 60 && pd.monthCode === "M02",
+            pdNextYear.toString() === "2025-02-28",
+            rejectErr,
+            pd.until(pdNextYear).days === 365,
+            ptWrap.toString() === "00:15:10.25",
+            pdt.toString() === "2024-02-29T23:45:10.25",
+            pdtPlus.toString() === "2024-03-01T01:45:10.25",
+            pdt.toPlainDate().equals(pd) && pdt.toPlainTime().equals(pt),
+        ].every(Boolean);
+
+        // 4. Temporal.PlainYearMonth & Temporal.PlainMonthDay
+        const ym = Temporal.PlainYearMonth.from("2024-02");
+        const ymPlus = ym.add({ months: 13 });
+        const md = Temporal.PlainMonthDay.from("07-04");
+        const r4 = [
+            ym.year === 2024 && ym.month === 2 && ym.daysInMonth === 29 && ym.inLeapYear === true,
+            ymPlus.toString() === "2025-03",
+            ym.toPlainDate({ day: 15 }).toString() === "2024-02-15",
+            md.monthCode === "M07" && md.day === 4 && md.toString() === "07-04",
+            md.toPlainDate({ year: 2026 }).toString() === "2026-07-04",
+        ].every(Boolean);
+
+        // 5. Temporal.ZonedDateTime (UTC + fixed ±HH:MM offset) + explicit RangeError on non-ISO / non-UTC IANA
+        const zdtUtc = Temporal.ZonedDateTime.from("2025-03-15T14:30:00+00:00[UTC]");
+        const zdtPlus2 = zdtUtc.withTimeZone("+02:00");
+        const zdtSod = zdtPlus2.startOfDay();
+        let badCalErr = false, badTzErr = false;
+        try { Temporal.PlainDate.from("2025-03-15[u-ca=hebrew]"); } catch (e) { badCalErr = e instanceof RangeError; }
+        try { Temporal.ZonedDateTime.from("2025-03-15T14:30:00Z[America/New_York]"); }
+        catch (e) { badTzErr = e instanceof RangeError; }
+        const r5 = [
+            zdtUtc.timeZoneId === "UTC" && zdtUtc.offset === "+00:00" && zdtUtc.hour === 14,
+            zdtPlus2.timeZoneId === "+02:00" && zdtPlus2.offset === "+02:00" && zdtPlus2.hour === 16,
+            zdtPlus2.epochNanoseconds === zdtUtc.epochNanoseconds,
+            zdtPlus2.toString() === "2025-03-15T16:30:00+02:00[+02:00]",
+            zdtSod.hour === 0 && zdtSod.minute === 0 && zdtSod.toPlainDate().toString() === "2025-03-15",
+            zdtUtc.toInstant().equals(Temporal.Instant.from("2025-03-15T14:30:00Z")),
+            badCalErr && badTzErr,
+            Temporal[Symbol.toStringTag] === "Temporal",
+        ].every(Boolean);
+
+        JSON.stringify([r1, r2, r3, r4, r5]);
+        "#]);
+    assert_eq!(replies[0], "[true,true,true,true,true]");
+}
+
+#[test]
+fn fresh_eyes_review_regressions() {
+    let replies = eval_batch(&[
+        r#"
+        function throwsType(fn, Ctor) {
+            try { fn(); return false; } catch (e) { return e instanceof Ctor; }
+        }
+
+        // 1. Intl UTF-8 timeZone guard + 1e308 percent overflow + PluralRules validation/resolvedOptions
+        const prSig = new Intl.PluralRules("en-US", { minimumSignificantDigits: 2, maximumSignificantDigits: 4 }).resolvedOptions();
+        const r1 = [
+            throwsType(() => new Intl.DateTimeFormat("en-US", { timeZone: "+\u{1F600}" }), RangeError),
+            (1e308).toLocaleString("en-US", { style: "percent" }) === "\u221E%",
+            throwsType(() => new Intl.PluralRules("en-US", { minimumFractionDigits: 5, maximumFractionDigits: 2 }), RangeError),
+            throwsType(() => new Intl.PluralRules("en-US", { minimumSignificantDigits: 5, maximumSignificantDigits: 2 }), RangeError),
+            prSig.minimumSignificantDigits === 2 && prSig.maximumSignificantDigits === 4 &&
+                prSig.minimumFractionDigits === undefined && prSig.maximumFractionDigits === undefined,
+        ].every(Boolean);
+
+        // 2. Temporal overflow, NaN/Inf ctor, roundingIncrement, calendar annotation, conflicting offset
+        const maxInst = Temporal.Instant.fromEpochNanoseconds(8640000000000000000000n);
+        const r2 = [
+            throwsType(() => Temporal.Instant.fromEpochMilliseconds(1e38), RangeError),
+            throwsType(() => Temporal.PlainDate.from("2025-01-01").add({ years: 1e15 }), RangeError),
+            throwsType(() => new Temporal.PlainDate(NaN, 1, 1), RangeError),
+            throwsType(() => new Temporal.PlainTime(Infinity), RangeError),
+            throwsType(() => new Temporal.PlainDateTime(2025, NaN, 1), RangeError),
+            throwsType(() => new Temporal.PlainYearMonth(NaN, 1), RangeError),
+            throwsType(() => new Temporal.PlainMonthDay(1, Infinity), RangeError),
+            throwsType(() => Temporal.Duration.from("PT1H").round({ smallestUnit: "second", roundingIncrement: 0 }), RangeError),
+            throwsType(() => Temporal.PlainDateTime.from("2025-03-15T12:00:00[u-ca=hebrew]"), RangeError),
+            throwsType(() => Temporal.ZonedDateTime.from("2025-03-15T14:00:00+05:00[+02:00]"), RangeError),
+            throwsType(() => Temporal.ZonedDateTime.from("2025-03-15T14:00:00+00:00[UTC][u-ca=hebrew]"), RangeError),
+            throwsType(() => maxInst.add({ nanoseconds: 1 }), RangeError),
+            throwsType(() => maxInst.toZonedDateTimeISO("+00:30").round({ smallestUnit: "hour", roundingMode: "ceil" }), RangeError),
+        ].every(Boolean);
+
+        // 3. SharedArrayBuffer.prototype.grow re-checks length after valueOf() & Atomics.waitAsync arg coercion order
+        const sab = new SharedArrayBuffer(4, { maxByteLength: 32 });
+        const growThrew = throwsType(() => {
+            sab.grow({ valueOf() { sab.grow(16); return 8; } });
+        }, RangeError);
+        const i32 = new Int32Array(new SharedArrayBuffer(16));
+        i32[0] = 7;
+        const waitRes = Atomics.waitAsync(i32, 0, 7, { valueOf() { i32[0] = 99; return 0; } });
+        const r3 = [
+            growThrew && sab.byteLength === 16,
+            waitRes.async === false && waitRes.value === "not-equal",
+        ].every(Boolean);
+
+        // 4. Arrow `super` in static methods, `() => super()` in derived ctor returning custom object, class computed key TDZ
+        class Base {
+            static label() { return "base-static"; }
+            constructor() { return { custom: 42 }; }
+        }
+        class Sub extends Base {
+            static getLabel() { const fn = () => super.label(); return fn(); }
+            constructor() { const init = () => super(); init(); }
+        }
+        const subInst = new Sub();
+        const tdzThrew = throwsType(() => {
+            const Cls = class Inner { [Inner]() {} };
+            return Cls;
+        }, ReferenceError);
+        const r4 = [
+            Sub.getLabel() === "base-static",
+            subInst.custom === 42,
+            tdzThrew,
+        ].every(Boolean);
+
+        // 5. Dense array OOM guard + GC stress over Intl & Atomics.notify
+        const oomThrew = throwsType(() => {
+            class Huge extends Array { [2147483647] = 1; }
+            return new Huge();
+        }, RangeError);
+        let gcPartsOk = true;
+        const nf = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        const seg = new Intl.Segmenter("en-US", { granularity: "word" });
+        for (let i = 0; i < 400; i++) {
+            const parts = nf.formatToParts(12345.67 + i);
+            const opts = nf.resolvedOptions();
+            const c = seg.segment("alpha beta gamma").containing(6);
+            if (parts.length < 3 || opts.currency !== "USD" || c.segment !== "beta") {
+                gcPartsOk = false;
+                break;
+            }
+        }
+        const wSab = new SharedArrayBuffer(16);
+        const wArr = new Int32Array(wSab);
+        const waitPromises = [];
+        for (let i = 0; i < 64; i++) {
+            waitPromises.push(Atomics.waitAsync(wArr, 0, 0).value);
+        }
+        const woken = Atomics.notify(wArr, 0, 64);
+        let allOk = false;
+        Promise.all(waitPromises).then(vals => {
+            allOk = vals.length === 64 && vals.every(v => v === "ok");
+        });
+        globalThis.__reviewReg = () => JSON.stringify([r1, r2, r3, r4, oomThrew && gcPartsOk && woken === 64 && allOk]);
+        "#,
+        "globalThis.__reviewReg()",
+    ]);
+    assert_eq!(replies[1], "[true,true,true,true,true]");
+}
+
+#[test]
+fn external_review_updates_regressions() {
+    let replies = eval_batch(&[
+        r#"
+        function throwsType(fn, Ctor) {
+            try { fn(); return false; } catch (e) { return e instanceof Ctor; }
+        }
+
+        // #1 & #2: Derived ctor `this` + `super.m()` after `() => super()`, and `run(() => super())` preserving `new.target`
+        function runHelper(f) { return f(); }
+        class Base1 {
+            constructor() { this.nt = new.target; return { tag: "from-base", nt: new.target }; }
+            who() { return this.x; }
+        }
+        class Derived1 extends Base1 {
+            constructor() {
+                const f = () => super();
+                f();
+                this.x = 77;
+                this.fromSuper = super.who();
+            }
+        }
+        class Base2 {
+            constructor() { this.capturedNt = new.target; }
+        }
+        class Derived2 extends Base2 {
+            constructor() {
+                runHelper(() => super());
+                this.afterRun = true;
+            }
+        }
+        const d1 = new Derived1();
+        const d2 = new Derived2();
+        const r1 = [
+            d1.tag === "from-base" && d1.x === 77 && d1.fromSuper === 77 && d1.nt === Derived1,
+            d2 instanceof Derived2 && d2.capturedNt === Derived2 && d2.afterRun === true,
+        ].every(Boolean);
+
+        // #3, #6, #7: `static ["prototype"]()` throws TypeError; `new.target` allowed in fields & static blocks;
+        // `in_static_block` does not leak into nested function / arrow bodies or params.
+        const protoMethodThrew = throwsType(() => {
+            class Bad1 { static ["prototype"]() {} }
+            return Bad1;
+        }, TypeError);
+        const protoGetterThrew = throwsType(() => {
+            class Bad2 { static get ["prototype"]() { return 1; } }
+            return Bad2;
+        }, TypeError);
+        class NtAndAwait {
+            fieldNt = new.target;
+            static {
+                this.blockNt = new.target;
+                function innerFn() { var await = 11; return await; }
+                this.fnAwait = innerFn();
+                this.arrowAwait = ((await) => await)(22);
+            }
+        }
+        const ntInst = new NtAndAwait();
+        const r2 = [
+            protoMethodThrew && protoGetterThrew,
+            ntInst.fieldNt === undefined && NtAndAwait.blockNt === undefined,
+            NtAndAwait.fnAwait === 11 && NtAndAwait.arrowAwait === 22,
+        ].every(Boolean);
+
+        // #4, #16, #17: Intl.NumberFormat halfExpand rounding, exact BigInt formatting, multi-level Collator
+        const nf0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+        const nf2 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+        const nf3 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 3 });
+        const big = 12345678901234567891n;
+        const colBase = new Intl.Collator("en", { sensitivity: "base" });
+        const colDefault = new Intl.Collator("en");
+        const r3 = [
+            nf0.format(2.5) === "3" && nf0.format(0.5) === "1" && nf0.format(-2.5) === "-3",
+            nf3.format(0.0625) === "0.063" && nf2.format(1.125) === "1.13",
+            big.toLocaleString("en-US") === "12,345,678,901,234,567,891",
+            new Intl.NumberFormat("en-US").format(big) === "12,345,678,901,234,567,891",
+            "Aa".localeCompare("ab") === -1,
+            ["ab", "Aa"].sort(colDefault.compare).join(",") === "Aa,ab",
+            colBase.compare("a", "á") === 0 && colBase.compare("a", "A") === 0,
+        ].every(Boolean);
+
+        // #5 & #8: Atomics.waitAsync long timeout (>60s) wakes cleanly via notify; Atomics.load/store recheck detach
+        const sab = new SharedArrayBuffer(16);
+        const i32 = new Int32Array(sab);
+        let longWaitRes = "";
+        const longWa = Atomics.waitAsync(i32, 0, 0, 120000);
+        longWa.value.then(v => { longWaitRes = v; });
+        const wokeLong = Atomics.notify(i32, 0, 1);
+        const wm1 = new WebAssembly.Memory({ initial: 1 });
+        const ta1 = new Int32Array(wm1.buffer);
+        const loadDetachErr = throwsType(() => {
+            Atomics.load(ta1, { valueOf() { wm1.grow(1); return 0; } });
+        }, TypeError);
+        const wm2 = new WebAssembly.Memory({ initial: 1 });
+        const ta2 = new Int32Array(wm2.buffer);
+        const storeDetachErr = throwsType(() => {
+            Atomics.store(ta2, 0, { valueOf() { wm2.grow(1); return 5; } });
+        }, TypeError);
+        const r4 = [
+            longWa.async === true && wokeLong === 1,
+            loadDetachErr && storeDetachErr,
+        ].every(Boolean);
+
+        // #9: Throwing FinalizationRegistry cleanup callback does not strand remaining cleared cells
+        const frSeen = [];
+        const fr = new FinalizationRegistry(v => {
+            frSeen.push(v);
+            if (v === "first") throw new Error("boom");
+        });
+        {
+            let a = {}, b = {};
+            fr.register(a, "first");
+            fr.register(b, "second");
+            a = null;
+            b = null;
+        }
+        // Trigger GC cycles so both targets are collected in the same cycle.
+        for (let i = 0; i < 6000; i++) {
+            ({ k: i });
+        }
+
+        // #11, #12, #13, #14, #15, #18, #19: Temporal fixes
+        const dH = Temporal.Duration.from("PT0.0001H");
+        const dM = Temporal.Duration.from("PT0.01M");
+        const pdAdd = Temporal.PlainDate.from("2020-01-01").add({ hours: 48 });
+        const pdSub = Temporal.PlainDate.from("2020-01-03").subtract({ hours: 48 });
+        const pdUntilY = Temporal.PlainDate.from("2020-01-01").until("2021-01-01", { largestUnit: "year" });
+        const pdUntilM = Temporal.PlainDate.from("2020-01-31").until("2020-03-30", { largestUnit: "month" });
+        const r5 = [
+            throwsType(() => Temporal.Duration.from({ years: 1, hours: 1 }).round({ smallestUnit: "hour" }), RangeError),
+            throwsType(() => Temporal.Duration.from({ months: 2 }).total("day"), RangeError),
+            throwsType(() => Temporal.Duration.compare({ years: 1 }, { days: 1 }), RangeError),
+            Temporal.Duration.from({ days: 2 }).round("second").toString() === "P2D",
+            pdAdd.toString() === "2020-01-03" && pdSub.toString() === "2020-01-01",
+            pdUntilY.toString() === "P1Y" && pdUntilM.toString() === "P1M30D",
+            throwsType(() => Temporal.Instant.from("2020-01-01T00:00:00Z").until("2020-01-02T00:00:00Z", { largestUnit: "banana" }), RangeError),
+            throwsType(() => Temporal.PlainDate.from("2020-01-01").until("2021-01-01", { largestUnit: "banana" }), RangeError),
+            dH.milliseconds === 360 && dM.milliseconds === 600,
+            throwsType(() => Temporal.Duration.from("P1Y2Y"), RangeError),
+            throwsType(() => Temporal.Duration.from("P1D2Y"), RangeError),
+            throwsType(() => Temporal.Duration.from("P1DT"), RangeError),
+            throwsType(() => Temporal.PlainDate.from("2020-01-01T00:00Z"), RangeError),
+            throwsType(() => Temporal.PlainTime.from("12:00:00Z"), RangeError),
+        ].every(Boolean);
+
+        globalThis.__extReview = () => JSON.stringify([
+            r1,
+            r2,
+            r3,
+            r4 && longWaitRes === "ok",
+            r5,
+            frSeen.includes("first") && frSeen.includes("second"),
+        ]);
+        "#,
+        "globalThis.__extReview()",
+    ]);
+    assert_eq!(replies[1], "[true,true,true,true,true,true]");
+}

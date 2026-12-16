@@ -7,6 +7,7 @@ use crate::js_string::JsString;
 pub enum TokenKind {
     // Literals & identifiers
     Ident(String),
+    PrivateIdent(String),
     Number(f64),
     BigInt(String),
     Str(JsString),
@@ -257,6 +258,7 @@ impl<'a> Lexer<'a> {
                         TokenKind::RBrace
                     }
                 }
+                b'#' => self.lex_private_ident()?,
                 _ if is_ident_start_byte(b) || b == b'\\' || b >= 0x80 => {
                     let (k, esc) = self.lex_ident_or_keyword()?;
                     escaped_ident = esc;
@@ -365,6 +367,7 @@ impl<'a> Lexer<'a> {
             | TokenKind::Null
             | TokenKind::This
             | TokenKind::Super
+            | TokenKind::PrivateIdent(_)
             | TokenKind::RBracket => {
                 self.allow_regexp = false;
                 self.at_stmt_start = false;
@@ -893,6 +896,43 @@ impl<'a> Lexer<'a> {
             .ok_or_else(|| "SyntaxError: invalid Unicode code point in identifier".to_owned())
     }
 
+    fn lex_private_ident(&mut self) -> Result<TokenKind, String> {
+        self.pos += 1; // consume '#'
+        let mut word = String::from("#");
+        let first = if self.peek() == Some(b'\\') {
+            self.lex_ident_escape()?
+        } else {
+            let Some(c) = self.peek_char() else {
+                return Err("SyntaxError: unexpected end of input after `#`".to_owned());
+            };
+            self.pos += c.len_utf8();
+            c
+        };
+        if !is_ident_start_char(first) {
+            return Err(format!(
+                "SyntaxError: invalid private identifier start `{first}`"
+            ));
+        }
+        word.push(first);
+        while let Some(ch) = self.peek_char() {
+            if ch == '\\' {
+                let esc = self.lex_ident_escape()?;
+                if !is_ident_continue_char(esc) {
+                    return Err(format!(
+                        "SyntaxError: invalid private identifier character `{esc}`"
+                    ));
+                }
+                word.push(esc);
+            } else if is_ident_continue_char(ch) {
+                self.pos += ch.len_utf8();
+                word.push(ch);
+            } else {
+                break;
+            }
+        }
+        Ok(TokenKind::PrivateIdent(word))
+    }
+
     fn lex_ident_or_keyword(&mut self) -> Result<(TokenKind, bool), String> {
         let mut word = String::new();
         let mut has_escape = false;
@@ -1157,7 +1197,11 @@ fn is_ident_start_byte(b: u8) -> bool {
 
 #[inline]
 fn is_ident_start_char(ch: char) -> bool {
-    ch.is_alphabetic() || ch == '_' || ch == '$'
+    ch.is_alphabetic()
+        || matches!(
+            ch,
+            '_' | '$' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
+        )
 }
 
 #[inline]
@@ -1182,5 +1226,16 @@ fn push_str_normalized_u16(out: &mut Vec<u16>, s: &str) {
 
 #[inline]
 fn is_ident_continue_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '\u{200C}' || ch == '\u{200D}'
+    is_ident_start_char(ch)
+        || ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '\u{200C}'
+                | '\u{200D}'
+                | '\u{00B7}'
+                | '\u{0387}'
+                | '\u{0300}'..='\u{036F}'
+                | '\u{1369}'..='\u{1371}'
+                | '\u{19DA}'
+        )
 }
