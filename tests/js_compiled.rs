@@ -2004,12 +2004,47 @@ fn es2018_async_generators_for_await_of_yield_star_and_close_semantics() {
             dynTest,
         ]).then(res => { out.results = res; });
 
+        // 7. Regression: repeated synchronous `PromiseResolve` throw inside `await` must stay
+        //    strictly iterative (zero stack/ShadowStack growth) + GC churn over queued async gen!
+        const broken = Promise.resolve(1);
+        Object.defineProperty(broken, "constructor", {
+            get() { throw new Error("bp"); }
+        });
+        async function brokenLoopFn() {
+            let caught = 0;
+            for (let i = 0; i < 600; i++) {
+                try { await broken; } catch (e) { if (e.message === "bp") caught++; }
+            }
+            return caught;
+        }
+        async function* brokenLoopGen() {
+            let caught = 0;
+            for (let i = 0; i < 600; i++) {
+                try { await broken; } catch (e) { if (e.message === "bp") caught++; }
+            }
+            yield caught;
+        }
+        async function* gcBatchGen() {
+            for (let i = 0; i < 150; i++) {
+                const junk = { i, arr: [i, i + 1, i + 2] };
+                yield junk.i;
+            }
+        }
+        const gBatch = gcBatchGen();
+        const batchPromises = [];
+        for (let i = 0; i < 150; i++) batchPromises.push(gBatch.next());
+        Promise.all([
+            brokenLoopFn(),
+            brokenLoopGen().next().then(r => r.value),
+            Promise.all(batchPromises).then(rs => rs.reduce((a, r) => a + r.value, 0)),
+        ]).then(res => { out.stress = res; });
+
         globalThis.__asyncGenOut = () => JSON.stringify(out);
         "#,
         "globalThis.__asyncGenOut()",
     ]);
     assert_eq!(
         replies[1],
-        r#"{"intrinsics":["AsyncGeneratorFunction",1,true,"[object AsyncGeneratorFunction]","[object AsyncGenerator]",true,"function","anonymous"],"results":[[{"value":10,"done":false},{"value":99,"done":false},{"value":20,"done":false},{"value":"end","done":true},{"done":true}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true},["before-resolve","finally"]],{"value":"early","done":true},"rej:early-err",true,{"a":[10,20,30],"b":["p","q","r"],"c":[1,2],"breakClosed":true,"cAll":[1,2,3,4,5],"valueAccessedAfterDone":false,"throwClosed":true,"caught":"body-err:1","syncClosedOnRej":true,"syncCaught":"val-rej"},["i1","i2","inner-ret","s1","s2"],[50,51]]}"#
+        r#"{"intrinsics":["AsyncGeneratorFunction",1,true,"[object AsyncGeneratorFunction]","[object AsyncGenerator]",true,"function","anonymous"],"results":[[{"value":10,"done":false},{"value":99,"done":false},{"value":20,"done":false},{"value":"end","done":true},{"done":true}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true},["before-resolve","finally"]],{"value":"early","done":true},"rej:early-err",true,{"a":[10,20,30],"b":["p","q","r"],"c":[1,2],"breakClosed":true,"cAll":[1,2,3,4,5],"valueAccessedAfterDone":false,"throwClosed":true,"caught":"body-err:1","syncClosedOnRej":true,"syncCaught":"val-rej"},["i1","i2","inner-ret","s1","s2"],[50,51]],"stress":[600,600,11175]}"#
     );
 }
