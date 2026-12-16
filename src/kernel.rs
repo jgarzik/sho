@@ -17,7 +17,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::binary::{DecodeConfig, ValType};
 use crate::compile::{CompileConfig, CompileError, CompiledModule};
@@ -90,6 +90,9 @@ pub const OP_MODULE_INSTANTIATE: u16 = 7;
 /// `GuestSqe.opcode`: unload `handle = module_id`, clearing its registered table
 /// slots to null so stale indirect calls trap with `UninitializedElement`.
 pub const OP_MODULE_UNLOAD: u16 = 8;
+/// `GuestSqe.opcode`: read UTC wall-clock epoch milliseconds (`i64` LE) into
+/// guest memory at `(ptr, 8)` (requires `len >= 8`).
+pub const OP_CLOCK_NOW: u16 = 9;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -2191,6 +2194,42 @@ fn register_kernel_abi(
                         else {
                             rets[0] = Val::I32(RING_ECLOSED);
                             return Ok(());
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_CLOCK_NOW => {
+                        let cqe = if sqe.len < 8 {
+                            GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EINVAL,
+                                aux: 0,
+                            }
+                        } else if !validate_guest_range(caller, sqe.ptr, 8) {
+                            GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EFAULT,
+                                aux: 0,
+                            }
+                        } else {
+                            let ms: i64 = match SystemTime::now().duration_since(UNIX_EPOCH) {
+                                Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+                                Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
+                            };
+                            if let Some(mem) = caller.memory_mut(0) {
+                                let start = sqe.ptr as usize;
+                                mem[start..start + 8].copy_from_slice(&ms.to_le_bytes());
+                                GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_OK,
+                                    aux: 8,
+                                }
+                            } else {
+                                GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_EFAULT,
+                                    aux: 0,
+                                }
+                            }
                         };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
@@ -5595,5 +5634,178 @@ mod tests {
             kernel.spawn(missing_spec),
             Err(LinkError::MissingImport { ref module, .. }) if module == "lib_a"
         ));
+    }
+
+    #[test]
+    fn ring_enter_op_clock_now_writes_utc_epoch_ms_and_validates_bounds() {
+        let kernel = Kernel::new(1);
+        let mut m = Module::default();
+        let ring_fn = add_ring_enter_import(&mut m);
+        let run_ty = m.types.len() as u32;
+        m.types.push(FuncType {
+            params: vec![ValType::I32, ValType::I32], // (ptr, len) -> status
+            results: vec![ValType::I64],
+        });
+        m.functions.push(run_ty);
+        m.memories.push(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(1),
+                is_64: false,
+            },
+        });
+        m.exports.push(Export {
+            name: "memory".to_owned(),
+            kind: ExportKind::Memory,
+            index: 0,
+        });
+        m.exports.push(Export {
+            name: "run".to_owned(),
+            kind: ExportKind::Func,
+            index: 1,
+        });
+        // SQE at 0..32, CQE at 64..80, timestamp written to (local0, local1)
+        let mut body = Vec::new();
+        push_sqe_instrs_with_ptr_len(
+            &mut body,
+            0,
+            OP_CLOCK_NOW,
+            Instr::I32Const(0),
+            Instr::LocalGet(0),
+            Instr::LocalGet(1),
+            0,
+            77,
+        );
+        body.extend([
+            Instr::I32Const(0),
+            Instr::I32Const(1),
+            Instr::I32Const(64),
+            Instr::I32Const(1),
+            Instr::I32Const(1),
+            Instr::Call(ring_fn),
+            Instr::Drop,
+            // If CQE status == 0, load i64 from local0; else return status as i64.
+            Instr::I32Const(64 + 8),
+            Instr::I32Load(MemArg {
+                align: 2,
+                offset: 0,
+                mem_idx: 0,
+            }),
+            Instr::I32Eqz,
+            Instr::If(BlockType::Val(ValType::I64)),
+            Instr::LocalGet(0),
+            Instr::I64Load(MemArg {
+                align: 3,
+                offset: 0,
+                mem_idx: 0,
+            }),
+            Instr::Else,
+            Instr::I32Const(64 + 8),
+            Instr::I32Load(MemArg {
+                align: 2,
+                offset: 0,
+                mem_idx: 0,
+            }),
+            Instr::I64ExtendI32S,
+            Instr::End,
+            Instr::End,
+        ]);
+        m.codes.push(FuncBody {
+            locals: vec![],
+            body,
+        });
+        let compiled = compile(m);
+
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut ok_spec = DomainSpec::new(Arc::clone(&compiled), "run");
+        ok_spec.args = vec![Val::I32(128), Val::I32(8)];
+        let outcome = kernel.spawn(ok_spec).unwrap().join();
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let Val::I64(ts) = outcome.result.unwrap()[0] else {
+            panic!("expected i64");
+        };
+        assert!(
+            ts >= before - 10 && ts <= after + 10,
+            "ts={ts} before={before} after={after}"
+        );
+
+        // Short buffer returns RING_EINVAL.
+        let mut short_spec = DomainSpec::new(Arc::clone(&compiled), "run");
+        short_spec.args = vec![Val::I32(128), Val::I32(4)];
+        assert_eq!(
+            kernel.spawn(short_spec).unwrap().join().result.unwrap(),
+            vec![Val::I64(i64::from(RING_EINVAL))]
+        );
+
+        // Out-of-bounds buffer returns RING_EFAULT.
+        let mut oob_spec = DomainSpec::new(compiled, "run");
+        oob_spec.args = vec![Val::I32(65532), Val::I32(8)];
+        assert_eq!(
+            kernel.spawn(oob_spec).unwrap().join().result.unwrap(),
+            vec![Val::I64(i64::from(RING_EFAULT))]
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_sqe_instrs_with_ptr_len(
+        body: &mut Vec<Instr>,
+        sqe_addr: u32,
+        opcode: u16,
+        handle: Instr,
+        ptr: Instr,
+        len: Instr,
+        arg: u64,
+        user_data: u64,
+    ) {
+        body.extend([
+            Instr::I32Const(sqe_addr as i32),
+            Instr::I32Const(i32::from(opcode)),
+            Instr::I32Store(MemArg {
+                align: 2,
+                offset: 0,
+                mem_idx: 0,
+            }),
+            Instr::I32Const(sqe_addr as i32),
+            handle,
+            Instr::I32Store(MemArg {
+                align: 2,
+                offset: 4,
+                mem_idx: 0,
+            }),
+            Instr::I32Const(sqe_addr as i32),
+            ptr,
+            Instr::I32Store(MemArg {
+                align: 2,
+                offset: 8,
+                mem_idx: 0,
+            }),
+            Instr::I32Const(sqe_addr as i32),
+            len,
+            Instr::I32Store(MemArg {
+                align: 2,
+                offset: 12,
+                mem_idx: 0,
+            }),
+            Instr::I32Const(sqe_addr as i32),
+            Instr::I64Const(arg as i64),
+            Instr::I64Store(MemArg {
+                align: 3,
+                offset: 16,
+                mem_idx: 0,
+            }),
+            Instr::I32Const(sqe_addr as i32),
+            Instr::I64Const(user_data as i64),
+            Instr::I64Store(MemArg {
+                align: 3,
+                offset: 24,
+                mem_idx: 0,
+            }),
+        ]);
     }
 }

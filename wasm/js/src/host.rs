@@ -10,11 +10,15 @@ const OP_IPC_SEND: u16 = 2;
 #[cfg(target_arch = "wasm32")]
 const OP_IPC_RECV: u16 = 3;
 #[cfg(target_arch = "wasm32")]
+const OP_TIMEOUT: u16 = 4;
+#[cfg(target_arch = "wasm32")]
 const OP_MODULE_COMPILE: u16 = 6;
 #[cfg(target_arch = "wasm32")]
 const OP_MODULE_INSTANTIATE: u16 = 7;
 #[cfg(target_arch = "wasm32")]
 const OP_MODULE_UNLOAD: u16 = 8;
+#[cfg(target_arch = "wasm32")]
+const OP_CLOCK_NOW: u16 = 9;
 
 #[cfg(target_arch = "wasm32")]
 #[repr(C)]
@@ -197,6 +201,50 @@ pub fn host_module_unload(mod_id: u32) -> Result<(), i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_module_unload(_mod_id: u32) -> Result<(), i32> {
     Err(-1)
+}
+
+/// Reads current UTC wall-clock epoch milliseconds via `sho.ring_enter` (`OP_CLOCK_NOW`).
+#[cfg(target_arch = "wasm32")]
+pub fn host_clock_now_ms() -> i64 {
+    let mut buf = [0u8; 8];
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_CLOCK_NOW,
+        ptr: buf.as_mut_ptr() as u32,
+        len: 8,
+        user_data: 9,
+        ..GuestSqe::default()
+    });
+    if cqe.status == 0 {
+        i64::from_le_bytes(buf)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_clock_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+        Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
+    }
+}
+
+/// Parks the domain fiber for `ns` nanoseconds via `sho.ring_enter` (`OP_TIMEOUT`).
+#[cfg(target_arch = "wasm32")]
+pub fn host_timeout_ns(ns: u64) -> i32 {
+    ring_submit_one(GuestSqe {
+        opcode: OP_TIMEOUT,
+        arg: ns,
+        user_data: 4,
+        ..GuestSqe::default()
+    })
+    .status
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_timeout_ns(_ns: u64) -> i32 {
+    0
 }
 
 /// Uniform native ABI signature for every JS-to-WASM compiled function:
