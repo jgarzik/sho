@@ -1537,12 +1537,14 @@ impl<'a> FuncCompiler<'a> {
     fn load_vslot_into(&mut self, dst: Reg, slot: VSlot, stack_idx: usize, is_64: bool) {
         match slot {
             VSlot::Reg(r) => {
-                if r != dst {
-                    if is_64 {
+                if is_64 {
+                    if r != dst {
                         self.asm.mov_rr64(dst, r);
-                    } else {
-                        self.asm.mov_rr32(dst, r);
                     }
+                } else {
+                    // Always emit 32-bit mov (even when `r == dst`) to guarantee
+                    // zero-extension into 64-bit `dst` for table/memory/extend consumers.
+                    self.asm.mov_rr32(dst, r);
                 }
             }
             VSlot::Imm32(v) => {
@@ -1880,6 +1882,10 @@ impl<'a> FuncCompiler<'a> {
                         match slot {
                             VSlot::Reg(r) => {
                                 self.asm.store64(Reg::Rbp, dst_off, r);
+                                // Release `r` immediately so a later `alloc_reg()` cannot spill
+                                // this already-copied entry onto overlapping `stack_off(src_base + k)`.
+                                self.vstack[src_base + k] = VSlot::Slot;
+                                self.free_reg(r);
                             }
                             VSlot::Local(l) => {
                                 if let Some(preg) = self.pinned_reg(l) {
@@ -7291,6 +7297,67 @@ mod tests {
         assert_eq!(
             inst.call("fuel_loop", &[Val::I32(5000)]).unwrap(),
             vec![Val::I32(5000 * 4999 / 2)]
+        );
+    }
+
+    #[test]
+    fn t1_overlapping_multi_value_branch_under_register_pressure() {
+        // Tests `emit_branch` when `dst_base = 0`, `src_base = 1`, `arity = 10` (overlapping!)
+        // while all 9 volatile GPRs are occupied by live `VSlot::Reg` values.
+        let mut m = Module::default();
+        let ten_i32 = vec![ValType::I32; 10];
+        // Type 0: () -> (i32 x 10)
+        m.types.push(FuncType {
+            params: vec![],
+            results: ten_i32.clone(),
+        });
+        // Type 1: (i32) -> i32
+        m.types.push(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        });
+        m.functions.push(1);
+        let mut body = vec![
+            Instr::Block(BlockType::TypeIdx(0)),
+            // Extra dead slot at stack[0] so `src_base = 1`, `dst_base = 0` overlap!
+            Instr::I32Const(999),
+        ];
+        // Push 10 distinct non-constant computed values (`x + 1 .. x + 10`) to saturate all 9 GPRs.
+        for k in 1..=10i32 {
+            body.push(Instr::LocalGet(0));
+            body.push(Instr::I32Const(k));
+            body.push(Instr::I32Add);
+        }
+        body.push(Instr::Br(0));
+        body.push(Instr::End);
+        // Combine all 10 results with weighted coefficients so any overwrite/permutation fails!
+        // Stack has [v1, v2, ..., v10]; fold from top: sum_{k=1..=10} k * (x + k).
+        body.push(Instr::I32Const(10));
+        body.push(Instr::I32Mul);
+        for k in (1..=9i32).rev() {
+            body.push(Instr::LocalSet(1)); // acc
+            body.push(Instr::I32Const(k));
+            body.push(Instr::I32Mul);
+            body.push(Instr::LocalGet(1));
+            body.push(Instr::I32Add);
+        }
+        body.push(Instr::End);
+        m.codes.push(FuncBody {
+            locals: vec![ValType::I32],
+            body,
+        });
+        m.exports.push(Export {
+            name: "mv_br".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+
+        let mut inst = run_module(m, &Imports::new(), InstanceConfig::default());
+        let x = 100i32;
+        let expected: i32 = (1..=10).map(|k| k * (x + k)).sum();
+        assert_eq!(
+            inst.call("mv_br", &[Val::I32(x)]).unwrap(),
+            vec![Val::I32(expected)]
         );
     }
 }
