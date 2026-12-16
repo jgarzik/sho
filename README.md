@@ -21,7 +21,9 @@ and kernel primitives directly:
   (`PROT_READ | PROT_EXEC`) code memory, and thread-local `SIGSEGV` trap
   recovery.
 - Shared-nothing `Store` cross-module linking (memories, tables, globals,
-  functions, tags, and table initializer expressions) and zero-cost
+  functions, tags, and table initializer expressions), per-store WasmGC
+  managed heap (`struct`/`array`/`i31ref`, iso-recursive subtyping, typed
+  `call_ref`/`return_call_ref`, precise PC-indexed stack maps), and zero-cost
   PC-indexed WebAssembly exception handling (`try_table`, `throw`,
   `throw_ref`, `ExnRef`).
 - Shared-nothing WASM domains multiplexed onto per-core work-stealing SMP
@@ -33,11 +35,12 @@ and kernel primitives directly:
   IPC, monotonic timers, UTC wall-clock time (`OP_CLOCK_NOW`), cancellation,
   and capability-gated dynamic WebAssembly compilation/linking/unloading
   (`OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`).
-- WebAssembly Core 3.0 wire grammar and execution verified against the
-  official Core 3.0 `.wast` specification suite, and ES6–ES2024 JavaScript
-  execution (including `wasm/unicode`, ES2024 RegExp, ES modules,
-  `ShadowRealm`, and the `WebAssembly` JS API) verified against hash-locked
-  upstream TC39 Test262 suites.
+- Full WebAssembly Core 3.0 execution (including WasmGC and typed function
+  references) verified against the official Core 3.0 `.wast` specification
+  suite and pure-Rust differential fuzzing (`examples/fuzz_runner.rs`), and
+  ES6–ES2024 JavaScript execution (including `wasm/unicode`, ES2024 RegExp, ES
+  modules, `ShadowRealm`, and the `WebAssembly` JS API) verified against
+  hash-locked upstream TC39 Test262 suites.
 
 ## Goals
 

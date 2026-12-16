@@ -56,13 +56,16 @@ transport.
 `sho` executes WebAssembly directly via a single-pass pure-Rust x86-64-v3
 baseline emitter with no interpreter:
 
-- **Decoder and validator.** Bounded binary reader implementing the
+- **Decoder and validator.** Bounded binary reader implementing the complete
   [WebAssembly Core 3.0](https://webassembly.github.io/spec/core/) wire
-  grammar and section order. Validation enforces operand/control stack types,
-  stack-polymorphic unreachable code (including `br_table` bottom-type
-  meeting), Core 3.0 constant-expression global rules, alignment limits, and
-  index bounds before code emission. Deferred Core 3.0 proposals fail fast at
-  decode time (`DecodeError::UnsupportedFeature`).
+  grammar, including iso-recursive `rec` groups, `sub`/`sub final` types,
+  WasmGC (`0xFB`) opcodes, and typed function references. Validation enforces
+  iso-recursive structural subtyping via `TypeRegistry`, definite local
+  initialization for non-nullable reference locals, operand/control stack
+  types, stack-polymorphic unreachable code (including `br_table` least-upper-
+  bound meeting), extended WasmGC constant expressions, alignment limits, and
+  index bounds before code emission. Post-Core-3.0 proposals (threads, stack
+  switching) fail fast at decode time (`DecodeError::UnsupportedFeature`).
 - **100% PIC codegen via `VmCtx.helpers`.** Internal branches, calls, and
   `br_table` jumps are RIP-relative, and all runtime helper calls dispatch
   through a `#[repr(C)] static RUNTIME_HELPERS` table pointed to by
@@ -76,12 +79,23 @@ baseline emitter with no interpreter:
   16-byte-aligned stack frame in its prologue (`rbp`-relative locals and
   operand slots). `rsp` stays constant across the body, preserving SysV
   alignment and enabling O(1)-stack tail calls (`return_call`,
-  `return_call_indirect`). Scalar functions keep compact 8-byte slots, while
-  functions using `v128` allocate 16-byte-aligned slots; `call_args`,
-  `call_rets`, globals, and exception payloads use 16-byte-aligned `ValSlot`
-  storage. Fixed-Width and Relaxed SIMD instructions lower inline to
-  SSE4.2/AVX2/FMA3 machine code, with pure-Rust helpers for edge-case NaN,
-  saturating truncation, byte-shift, and popcount semantics.
+  `return_call_indirect`, `return_call_ref`). Scalar functions keep compact
+  8-byte slots, while functions using `v128` allocate 16-byte-aligned slots;
+  `call_args`, `call_rets`, globals, and exception payloads use
+  16-byte-aligned `ValSlot` storage. Fixed-Width and Relaxed SIMD instructions
+  lower inline to SSE4.2/AVX2/FMA3 machine code, with pure-Rust helpers for
+  edge-case NaN, saturating truncation, byte-shift, and popcount semantics.
+- **Per-store WasmGC heap and precise stack maps.** `Store` owns a canonical
+  `TypeRegistry` (with O(1) supertype display checks for cross-module linking,
+  `call_indirect`, and `ref.test`/`ref.cast`) and a generational, ABA-safe
+  `GcHeap` slot arena bounded by `max_gc_objects` and `max_gc_bytes`. Internal
+  JIT values use single-word tagged `RawVal` handles (`u64::MAX` null, unboxed
+  31-bit `I31`, generational GC struct/array handles, and boxed host
+  `externref` handles so `any.convert_extern` / `extern.convert_any` emit zero
+  instructions). Stop-the-world iterative mark-sweep collection traces globals,
+  tables, passive element segments, exception payloads, explicit host roots,
+  and live native JIT frames via sorted PC-indexed `StackMapEntry` tables
+  emitted at every call and GC allocation safepoint.
 - **Zero-cost exception handling and `Store` linking.** `Store` owns shared
   memories, tables (including Core 3.0 table initializer expressions),
   globals, host/guest functions, and exception tags (`TagHandle`, `ExnRef`),
@@ -202,8 +216,8 @@ exhausted slots permanently and rejecting handles with bit 31 set).
 Workspace layout avoids hyper-splitting while isolating guest components:
 
 - `sho` (root library crate): curated top-level WasmKit embedding facade,
-  `sho::aot`, `binary`, and `validate`; low-level engine and kernel modules
-  remain `pub(crate)`.
+  `sho::aot`, `binary`, `types`, and `validate`; low-level engine and kernel
+  modules remain `pub(crate)`.
 - `sho-cli`: thin Node-compatible CLI (`sho [OPTIONS] [ENTRY] [ARGS]...`)
   depending on `sho` in `[dependencies]` and `[build-dependencies]`,
   compiling `wasm/unicode`, `wasm/regexp`, and `wasm/js` into ELF
