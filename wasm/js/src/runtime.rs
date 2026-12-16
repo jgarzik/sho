@@ -1,19 +1,20 @@
 //! Core ECMAScript runtime: realm intrinsics, tracing GC root management,
 //! prototype/descriptor property semantics, coercions, operators, and calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::builtins;
 use crate::gc::{
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
-    ObjectKind, PropertyAttrs, PropertySlot, ShadowStack, ShapeTable,
+    ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, PropertySlot,
+    ShadowStack, ShapeTable,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
     FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_DONE, SYM_ENUMERABLE,
     SYM_GET, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE, SYM_RETURN,
-    SYM_SET, SYM_SIZE, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF, SYM_WK_HAS_INSTANCE,
-    SYM_WK_ITERATOR, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
+    SYM_SET, SYM_SIZE, SYM_THEN, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF, SYM_WK_HAS_INSTANCE,
+    SYM_WK_ITERATOR, SYM_WK_SPECIES, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER,
@@ -67,6 +68,20 @@ impl ToPrimitiveHint {
     }
 }
 
+/// Queued ECMA-262 Promise Job executed in FIFO order during microtask draining.
+#[derive(Clone, Debug)]
+pub enum Microtask {
+    Reaction {
+        reaction: PromiseReaction,
+        argument: JsValue,
+    },
+    ThenableJob {
+        promise: GcRef,
+        thenable: JsValue,
+        then_fn: JsValue,
+    },
+}
+
 /// Pre-allocated intrinsic prototype references owned by a realm.
 #[derive(Clone, Copy)]
 pub struct Intrinsics {
@@ -93,11 +108,13 @@ pub struct Intrinsics {
     pub set_iterator_proto: GcRef,
     pub generator_function_proto: GcRef,
     pub generator_proto: GcRef,
+    pub promise_proto: GcRef,
+    pub promise_ctor: GcRef,
     pub array_proto_values: GcRef,
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 24] {
+    fn all_roots(&self) -> [GcRef; 26] {
         [
             self.object_proto,
             self.function_proto,
@@ -122,6 +139,8 @@ impl Intrinsics {
             self.set_iterator_proto,
             self.generator_function_proto,
             self.generator_proto,
+            self.promise_proto,
+            self.promise_ctor,
             self.array_proto_values,
         ]
     }
@@ -145,6 +164,8 @@ pub struct Runtime {
     /// Global lexical bindings (`let` / `const` / `class` declared at top-level
     /// script scope, distinct from `var` properties on `globalThis`).
     pub global_lex: Vec<(SymId, JsValue, bool)>,
+    /// FIFO ECMAScript Promise microtask job queue.
+    pub microtasks: VecDeque<Microtask>,
     /// Hook for dynamic `eval()` / `Function()` compilation.
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
@@ -199,6 +220,7 @@ impl Runtime {
         let generator_function_proto =
             heap.alloc_object(JsObject::new_ordinary(Some(function_proto)));
         let generator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let promise_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -225,7 +247,9 @@ impl Runtime {
             set_iterator_proto,
             generator_function_proto,
             generator_proto,
-            // Replaced with the real `Array.prototype.values` function during `install_realm_builtins`.
+            promise_proto,
+            // Replaced during `install_realm_builtins`.
+            promise_ctor: object_proto,
             array_proto_values: object_proto,
         };
 
@@ -248,6 +272,7 @@ impl Runtime {
             symbol_registry: HashMap::new(),
             symbol_registry_rev: HashMap::new(),
             global_lex: Vec::new(),
+            microtasks: VecDeque::new(),
             eval_compiler: None,
             scripts: Vec::new(),
             active_scripts: Vec::new(),
@@ -303,6 +328,40 @@ impl Runtime {
         }
         for script in self.scripts.iter().flatten() {
             roots.extend_from_slice(&script.const_strings);
+        }
+        for job in &self.microtasks {
+            match job {
+                Microtask::Reaction { reaction, argument } => {
+                    if let Some(cp) = reaction.child_promise {
+                        roots.push(cp);
+                    }
+                    if let Some(r) = reaction.resolve.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = reaction.reject.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = reaction.handler.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = argument.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+                Microtask::ThenableJob {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    roots.push(*promise);
+                    if let Some(r) = thenable.as_gc_ref() {
+                        roots.push(r);
+                    }
+                    if let Some(r) = then_fn.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+            }
         }
         for &v in extra_vals {
             if let Some(r) = v.as_gc_ref() {
@@ -2343,6 +2402,147 @@ impl Runtime {
                     self.invoke_compiled(script_id, table_slot, effective_this, args, env)
                 }
             }
+            JsFunction::PromiseResolve {
+                promise,
+                cell,
+                is_reject,
+            } => {
+                let already = match self.heap.get_object(cell).kind {
+                    ObjectKind::BoolCell(b) => b,
+                    _ => true,
+                };
+                if already {
+                    return {
+                        self.call_depth -= 1;
+                        Ok(JsValue::UNDEFINED)
+                    };
+                }
+                if let ObjectKind::BoolCell(b) = &mut self.heap.get_object_mut(cell).kind {
+                    *b = true;
+                }
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                if is_reject {
+                    self.reject_promise(promise, val);
+                } else {
+                    self.resolve_promise(promise, val);
+                }
+                Ok(JsValue::UNDEFINED)
+            }
+            JsFunction::PromiseAllElement {
+                values,
+                remaining_cell,
+                index,
+                resolve,
+                already_called,
+            } => {
+                let called = match self.heap.get_object(already_called).kind {
+                    ObjectKind::BoolCell(b) => b,
+                    _ => true,
+                };
+                if called {
+                    self.call_depth -= 1;
+                    return Ok(JsValue::UNDEFINED);
+                }
+                if let ObjectKind::BoolCell(b) = &mut self.heap.get_object_mut(already_called).kind
+                {
+                    *b = true;
+                }
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(values).kind {
+                    if index >= elems.len() {
+                        elems.resize(index + 1, JsValue::UNDEFINED);
+                    }
+                    elems[index] = val;
+                }
+                let rem = match &mut self.heap.get_object_mut(remaining_cell).kind {
+                    ObjectKind::PromiseAllCounter(c) => {
+                        *c = c.saturating_sub(1);
+                        *c
+                    }
+                    _ => 1,
+                };
+                if rem == 0 {
+                    self.call_value(resolve, JsValue::UNDEFINED, &[JsValue::from_object(values)])?;
+                }
+                Ok(JsValue::UNDEFINED)
+            }
+            JsFunction::PromiseFinallyThunk {
+                on_finally,
+                ctor,
+                is_throw,
+            } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let saved_sp = self.shadow.sp();
+                if self.shadow.push(val).is_none()
+                    || self.shadow.push(on_finally).is_none()
+                    || self.shadow.push(ctor).is_none()
+                {
+                    self.shadow.pop_to(saved_sp);
+                    self.throw_range_error("Maximum call stack size exceeded");
+                    self.call_depth -= 1;
+                    return Err(JsThrow);
+                }
+                let fin_res = match self.call_value(on_finally, JsValue::UNDEFINED, &[]) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        self.shadow.pop_to(saved_sp);
+                        self.call_depth -= 1;
+                        return Err(JsThrow);
+                    }
+                };
+                let resolved = match self.promise_resolve_ctor(ctor, fin_res) {
+                    Ok(p) => p,
+                    Err(JsThrow) => {
+                        self.shadow.pop_to(saved_sp);
+                        self.call_depth -= 1;
+                        return Err(JsThrow);
+                    }
+                };
+                if self.shadow.push(resolved).is_none() {
+                    self.shadow.pop_to(saved_sp);
+                    self.throw_range_error("Maximum call stack size exceeded");
+                    self.call_depth -= 1;
+                    return Err(JsThrow);
+                }
+                let thunk = self.alloc_promise_value_thunk(val, is_throw);
+                let then_fn = match self.get_property_sym(resolved, SYM_THEN) {
+                    Ok(f) => f,
+                    Err(JsThrow) => {
+                        self.shadow.pop_to(saved_sp);
+                        self.call_depth -= 1;
+                        return Err(JsThrow);
+                    }
+                };
+                let out = self.call_value(then_fn, resolved, &[JsValue::from_object(thunk)]);
+                self.shadow.pop_to(saved_sp);
+                out
+            }
+            JsFunction::PromiseValueThunk { value, is_throw } => {
+                if is_throw {
+                    self.pending_exception = value;
+                    Err(JsThrow)
+                } else {
+                    Ok(value)
+                }
+            }
+            JsFunction::PromiseCapabilityExecutor { cap_arr } => {
+                let res_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let rej_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+                let already_set = match &self.heap.get_object(cap_arr).kind {
+                    ObjectKind::Array(e) => !e[0].is_undefined() || !e[1].is_undefined(),
+                    _ => true,
+                };
+                if already_set {
+                    self.throw_type_error("Promise capability executor already called");
+                    Err(JsThrow)
+                } else {
+                    if let ObjectKind::Array(e) = &mut self.heap.get_object_mut(cap_arr).kind {
+                        e[0] = res_arg;
+                        e[1] = rej_arg;
+                    }
+                    Ok(JsValue::UNDEFINED)
+                }
+            }
         };
         self.call_depth -= 1;
         res
@@ -2393,6 +2593,14 @@ impl Runtime {
                 is_constructor,
                 ..
             } => self.construct_compiled(callee, script_id, table_slot, env, is_constructor, args),
+            JsFunction::PromiseResolve { .. }
+            | JsFunction::PromiseAllElement { .. }
+            | JsFunction::PromiseFinallyThunk { .. }
+            | JsFunction::PromiseValueThunk { .. }
+            | JsFunction::PromiseCapabilityExecutor { .. } => {
+                self.throw_type_error("Function is not a constructor");
+                Err(JsThrow)
+            }
         };
         self.call_depth -= 1;
         res
@@ -2615,6 +2823,431 @@ impl Runtime {
                 };
                 self.alloc_iter_result(out_val, !did_yield)
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ES6 Promise & Microtask Job Queue (ECMA-262 25.4)
+    // -----------------------------------------------------------------------
+
+    pub fn alloc_promise(&mut self, proto: GcRef) -> GcRef {
+        self.maybe_gc_with_extra(&[], &[proto]);
+        let mut obj = JsObject::new_ordinary(Some(proto));
+        obj.kind = ObjectKind::Promise(PromiseData {
+            state: PromiseState::Pending,
+            result: JsValue::UNDEFINED,
+            fulfill_reactions: Vec::new(),
+            reject_reactions: Vec::new(),
+            handled: false,
+        });
+        self.heap.alloc_object(obj)
+    }
+
+    pub fn alloc_bool_cell(&mut self, initial: bool) -> GcRef {
+        let mut obj = JsObject::new_ordinary(None);
+        obj.kind = ObjectKind::BoolCell(initial);
+        self.heap.alloc_object(obj)
+    }
+
+    pub fn alloc_promise_all_counter(&mut self, initial: usize) -> GcRef {
+        let mut obj = JsObject::new_ordinary(None);
+        obj.kind = ObjectKind::PromiseAllCounter(initial);
+        self.heap.alloc_object(obj)
+    }
+
+    pub fn alloc_promise_value_thunk(&mut self, value: JsValue, is_throw: bool) -> GcRef {
+        self.maybe_gc_with_extra(&[value], &[]);
+        self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseValueThunk { value, is_throw },
+        ))
+    }
+
+    pub fn alloc_promise_finally_thunk(
+        &mut self,
+        on_finally: JsValue,
+        ctor: JsValue,
+        is_throw: bool,
+    ) -> GcRef {
+        self.maybe_gc_with_extra(&[on_finally, ctor], &[]);
+        self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseFinallyThunk {
+                on_finally,
+                ctor,
+                is_throw,
+            },
+        ))
+    }
+
+    /// ECMA-262 `CreateResolvingFunctions(promise)`.
+    pub fn create_resolving_functions(&mut self, promise: GcRef) -> (JsValue, JsValue) {
+        let cell = self.alloc_bool_cell(false);
+        let resolve_ref = self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseResolve {
+                promise,
+                cell,
+                is_reject: false,
+            },
+        ));
+        self.define_own_data_property(
+            resolve_ref,
+            SYM_LENGTH,
+            JsValue::from_number(1.0),
+            PropertyAttrs::new(false, false, true),
+        );
+        let reject_ref = self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseResolve {
+                promise,
+                cell,
+                is_reject: true,
+            },
+        ));
+        self.define_own_data_property(
+            reject_ref,
+            SYM_LENGTH,
+            JsValue::from_number(1.0),
+            PropertyAttrs::new(false, false, true),
+        );
+        (
+            JsValue::from_object(resolve_ref),
+            JsValue::from_object(reject_ref),
+        )
+    }
+
+    /// ECMA-262 `FulfillPromise(promise, value)`.
+    pub fn fulfill_promise(&mut self, promise: GcRef, value: JsValue) {
+        let reactions = match &mut self.heap.get_object_mut(promise).kind {
+            ObjectKind::Promise(p) if p.state == PromiseState::Pending => {
+                p.state = PromiseState::Fulfilled;
+                p.result = value;
+                p.reject_reactions.clear();
+                std::mem::take(&mut p.fulfill_reactions)
+            }
+            _ => return,
+        };
+        for reaction in reactions {
+            self.microtasks.push_back(Microtask::Reaction {
+                reaction,
+                argument: value,
+            });
+        }
+    }
+
+    /// ECMA-262 `RejectPromise(promise, reason)`.
+    pub fn reject_promise(&mut self, promise: GcRef, reason: JsValue) {
+        let reactions = match &mut self.heap.get_object_mut(promise).kind {
+            ObjectKind::Promise(p) if p.state == PromiseState::Pending => {
+                p.state = PromiseState::Rejected;
+                p.result = reason;
+                p.fulfill_reactions.clear();
+                std::mem::take(&mut p.reject_reactions)
+            }
+            _ => return,
+        };
+        for reaction in reactions {
+            self.microtasks.push_back(Microtask::Reaction {
+                reaction,
+                argument: reason,
+            });
+        }
+    }
+
+    /// ECMA-262 Promise Resolution Procedure (self-check + thenable assimilation).
+    pub fn resolve_promise(&mut self, promise: GcRef, resolution: JsValue) {
+        if resolution.as_object_ref() == Some(promise) {
+            let err = self.alloc_error(
+                self.intrinsics.type_error_proto,
+                "TypeError",
+                "Chaining cycle detected for promise",
+            );
+            self.reject_promise(promise, err);
+            return;
+        }
+        if !resolution.is_object() {
+            self.fulfill_promise(promise, resolution);
+            return;
+        }
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(JsValue::from_object(promise)).is_none()
+            || self.shadow.push(resolution).is_none()
+        {
+            self.shadow.pop_to(saved_sp);
+            let err = self.alloc_error(
+                self.intrinsics.range_error_proto,
+                "RangeError",
+                "Maximum call stack size exceeded",
+            );
+            self.reject_promise(promise, err);
+            return;
+        }
+        let saved_exc = self.pending_exception;
+        self.pending_exception = JsValue::UNDEFINED;
+        let then_res = self.get_property_sym(resolution, SYM_THEN);
+        match then_res {
+            Err(JsThrow) => {
+                let err = self.pending_exception;
+                self.pending_exception = saved_exc;
+                self.shadow.pop_to(saved_sp);
+                self.reject_promise(promise, err);
+            }
+            Ok(then_val) => {
+                self.pending_exception = saved_exc;
+                self.shadow.pop_to(saved_sp);
+                if !self.is_callable(then_val) {
+                    self.fulfill_promise(promise, resolution);
+                } else {
+                    self.microtasks.push_back(Microtask::ThenableJob {
+                        promise,
+                        thenable: resolution,
+                        then_fn: then_val,
+                    });
+                }
+            }
+        }
+    }
+
+    /// ECMA-262 `SpeciesConstructor(O, defaultConstructor)`.
+    pub fn species_constructor(&mut self, obj: JsValue, default_ctor: GcRef) -> JsResult<JsValue> {
+        let ctor = self.get_property_sym(obj, SYM_CONSTRUCTOR)?;
+        if ctor.is_undefined() {
+            return Ok(JsValue::from_object(default_ctor));
+        }
+        if !ctor.is_object() {
+            self.throw_type_error("Constructor is not an object");
+            return Err(JsThrow);
+        }
+        let species = self.get_property_sym(ctor, SYM_WK_SPECIES)?;
+        if species.is_nullish() {
+            return Ok(JsValue::from_object(default_ctor));
+        }
+        if !self.is_callable(species) {
+            self.throw_type_error("Symbol.species is not a constructor");
+            return Err(JsThrow);
+        }
+        Ok(species)
+    }
+
+    /// ECMA-262 `NewPromiseCapability(C)` returning `(promise, resolve, reject)`.
+    pub fn new_promise_capability(
+        &mut self,
+        ctor: JsValue,
+    ) -> JsResult<(JsValue, JsValue, JsValue)> {
+        if !self.is_callable(ctor) {
+            self.throw_type_error("Promise constructor is not callable");
+            return Err(JsThrow);
+        }
+        // Fast path for the built-in `Promise` constructor.
+        if ctor.as_object_ref() == Some(self.intrinsics.promise_ctor) {
+            let p = self.alloc_promise(self.intrinsics.promise_proto);
+            let (resolve, reject) = self.create_resolving_functions(p);
+            return Ok((JsValue::from_object(p), resolve, reject));
+        }
+        let saved_sp = self.shadow.sp();
+        let cap_arr = self.alloc_array(vec![JsValue::UNDEFINED, JsValue::UNDEFINED]);
+        let cap_ref = cap_arr.as_object_ref().unwrap();
+        if self.shadow.push(cap_arr).is_none() || self.shadow.push(ctor).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let exec_fn = self.heap.alloc_object(JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::PromiseCapabilityExecutor { cap_arr: cap_ref },
+        ));
+        let promise = match self.construct_value(ctor, &[JsValue::from_object(exec_fn)]) {
+            Ok(p) => p,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let (resolve, reject) = match &self.heap.get_object(cap_ref).kind {
+            ObjectKind::Array(e) => (e[0], e[1]),
+            _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
+        };
+        self.shadow.pop_to(saved_sp);
+        if !self.is_callable(resolve) || !self.is_callable(reject) {
+            self.throw_type_error("Promise resolve or reject function is not callable");
+            return Err(JsThrow);
+        }
+        Ok((promise, resolve, reject))
+    }
+
+    /// ECMA-262 `PromiseResolve(C, x)`.
+    pub fn promise_resolve_ctor(&mut self, ctor: JsValue, x: JsValue) -> JsResult<JsValue> {
+        if !ctor.is_object() {
+            self.throw_type_error("Promise.resolve called on non-object");
+            return Err(JsThrow);
+        }
+        if let Some(x_ref) = x.as_object_ref()
+            && matches!(self.heap.get_object(x_ref).kind, ObjectKind::Promise(_))
+        {
+            let x_ctor = self.get_property_sym(x, SYM_CONSTRUCTOR)?;
+            if self.same_value(x_ctor, ctor) {
+                return Ok(x);
+            }
+        }
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(x).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let (promise, resolve, _reject) = match self.new_promise_capability(ctor) {
+            Ok(cap) => cap,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if self.shadow.push(promise).is_none() || self.shadow.push(resolve).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = self.call_value(resolve, JsValue::UNDEFINED, &[x]);
+        self.shadow.pop_to(saved_sp);
+        res?;
+        Ok(promise)
+    }
+
+    /// ECMA-262 `PerformPromiseThen(promise, onFulfilled, onRejected, resultCapability)`.
+    pub fn perform_promise_then(
+        &mut self,
+        promise_ref: GcRef,
+        on_fulfilled: JsValue,
+        on_rejected: JsValue,
+        child_promise: Option<GcRef>,
+        resolve: JsValue,
+        reject: JsValue,
+    ) {
+        let on_ful = if self.is_callable(on_fulfilled) {
+            on_fulfilled
+        } else {
+            JsValue::UNDEFINED
+        };
+        let on_rej = if self.is_callable(on_rejected) {
+            on_rejected
+        } else {
+            JsValue::UNDEFINED
+        };
+        let ful_rx = PromiseReaction {
+            child_promise,
+            resolve,
+            reject,
+            handler: on_ful,
+            is_fulfill: true,
+        };
+        let rej_rx = PromiseReaction {
+            child_promise,
+            resolve,
+            reject,
+            handler: on_rej,
+            is_fulfill: false,
+        };
+        let (state, result) = match &mut self.heap.get_object_mut(promise_ref).kind {
+            ObjectKind::Promise(p) => {
+                p.handled = true;
+                match p.state {
+                    PromiseState::Pending => {
+                        p.fulfill_reactions.push(ful_rx);
+                        p.reject_reactions.push(rej_rx);
+                        return;
+                    }
+                    st => (st, p.result),
+                }
+            }
+            _ => return,
+        };
+        let reaction = if state == PromiseState::Fulfilled {
+            ful_rx
+        } else {
+            rej_rx
+        };
+        self.microtasks.push_back(Microtask::Reaction {
+            reaction,
+            argument: result,
+        });
+    }
+
+    /// Drains all queued ECMAScript Promise microtask jobs in FIFO order.
+    pub fn drain_microtasks(&mut self) {
+        while let Some(job) = self.microtasks.pop_front() {
+            let saved_sp = self.shadow.sp();
+            let saved_exc = self.pending_exception;
+            self.pending_exception = JsValue::UNDEFINED;
+            match job {
+                Microtask::ThenableJob {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    if self.shadow.push(JsValue::from_object(promise)).is_none()
+                        || self.shadow.push(thenable).is_none()
+                        || self.shadow.push(then_fn).is_none()
+                    {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    let (res_fn, rej_fn) = self.create_resolving_functions(promise);
+                    if self.shadow.push(res_fn).is_none() || self.shadow.push(rej_fn).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    if self
+                        .call_value(then_fn, thenable, &[res_fn, rej_fn])
+                        .is_err()
+                    {
+                        let err = self.pending_exception;
+                        self.pending_exception = JsValue::UNDEFINED;
+                        let _ = self.call_value(rej_fn, JsValue::UNDEFINED, &[err]);
+                    }
+                }
+                Microtask::Reaction { reaction, argument } => {
+                    let mut root_ok = self.shadow.push(argument).is_some()
+                        && self.shadow.push(reaction.handler).is_some()
+                        && self.shadow.push(reaction.resolve).is_some()
+                        && self.shadow.push(reaction.reject).is_some();
+                    if let Some(cp) = reaction.child_promise {
+                        root_ok = root_ok && self.shadow.push(JsValue::from_object(cp)).is_some();
+                    }
+                    if !root_ok {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    let (is_reject_out, out_val) = if reaction.handler.is_undefined() {
+                        (!reaction.is_fulfill, argument)
+                    } else {
+                        match self.call_value(reaction.handler, JsValue::UNDEFINED, &[argument]) {
+                            Ok(v) => (false, v),
+                            Err(JsThrow) => {
+                                let err = self.pending_exception;
+                                self.pending_exception = JsValue::UNDEFINED;
+                                (true, err)
+                            }
+                        }
+                    };
+                    if is_reject_out {
+                        if !reaction.reject.is_undefined() {
+                            let _ =
+                                self.call_value(reaction.reject, JsValue::UNDEFINED, &[out_val]);
+                        } else if let Some(cp) = reaction.child_promise {
+                            self.reject_promise(cp, out_val);
+                        }
+                    } else if !reaction.resolve.is_undefined() {
+                        let _ = self.call_value(reaction.resolve, JsValue::UNDEFINED, &[out_val]);
+                    } else if let Some(cp) = reaction.child_promise {
+                        self.resolve_promise(cp, out_val);
+                    }
+                }
+            }
+            self.shadow.pop_to(saved_sp);
+            self.pending_exception = saved_exc;
         }
     }
 }

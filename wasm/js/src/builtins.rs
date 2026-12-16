@@ -6,9 +6,9 @@ use crate::gc::{
 };
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
-    SYM_CONSTRUCTOR, SYM_DESCRIPTION, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE,
-    SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR, SYM_WK_TO_PRIMITIVE,
-    SYM_WK_TO_STRING_TAG, WELL_KNOWN_SYMBOLS,
+    SYM_CONSTRUCTOR, SYM_DESCRIPTION, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE, SYM_THEN,
+    SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR, SYM_WK_SPECIES,
+    SYM_WK_TO_PRIMITIVE, SYM_WK_TO_STRING_TAG, WELL_KNOWN_SYMBOLS,
 };
 use crate::json;
 use crate::runtime::Runtime;
@@ -668,6 +668,36 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, gen_proto, "return", NativeFn::GeneratorProtoReturn, 1);
     define_method(rt, gen_proto, "throw", NativeFn::GeneratorProtoThrow, 1);
     define_to_string_tag(rt, gen_proto, "Generator");
+
+    // `Promise` & `Promise.prototype`
+    let prom_proto = rt.intrinsics.promise_proto;
+    let prom_ctor = rt.alloc_native_fn("Promise", NativeFn::PromiseCtor, 1, true);
+    rt.intrinsics.promise_ctor = prom_ctor;
+    link_ctor_proto(rt, prom_ctor, prom_proto);
+    define_method(rt, prom_ctor, "resolve", NativeFn::PromiseResolve, 1);
+    define_method(rt, prom_ctor, "reject", NativeFn::PromiseReject, 1);
+    define_method(rt, prom_ctor, "all", NativeFn::PromiseAll, 1);
+    define_method(rt, prom_ctor, "race", NativeFn::PromiseRace, 1);
+    let prom_species =
+        rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
+    rt.define_own_accessor_property(
+        prom_ctor,
+        SYM_WK_SPECIES,
+        JsValue::from_object(prom_species),
+        JsValue::UNDEFINED,
+        PropertyAttrs::accessor(false, true),
+    );
+    define_method(rt, prom_proto, "then", NativeFn::PromiseProtoThen, 2);
+    define_method(rt, prom_proto, "catch", NativeFn::PromiseProtoCatch, 1);
+    define_method(rt, prom_proto, "finally", NativeFn::PromiseProtoFinally, 1);
+    define_to_string_tag(rt, prom_proto, "Promise");
+    define_data(
+        rt,
+        global,
+        "Promise",
+        JsValue::from_object(prom_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
 
     // `Symbol` & `Symbol.prototype`
     let sym_proto = rt.intrinsics.symbol_proto;
@@ -2930,6 +2960,108 @@ pub fn call_native(
         NativeFn::GeneratorProtoThrow => {
             rt.resume_generator(this_arg, GenResumeKind::Throw, arg(0))
         }
+        NativeFn::PromiseCtor => {
+            if !is_construct {
+                rt.throw_type_error("Promise constructor cannot be invoked without 'new'");
+                return Err(JsThrow);
+            }
+            let executor = arg(0);
+            if !rt.is_callable(executor) {
+                rt.throw_type_error("Promise resolver is not a function");
+                return Err(JsThrow);
+            }
+            let saved_sp = rt.shadow.sp();
+            let p_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
+            let p_val = JsValue::from_object(p_ref);
+            let (resolve_fn, reject_fn) = rt.create_resolving_functions(p_ref);
+            if rt.shadow.push(p_val).is_none()
+                || rt.shadow.push(resolve_fn).is_none()
+                || rt.shadow.push(reject_fn).is_none()
+            {
+                rt.shadow.pop_to(saved_sp);
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            if rt
+                .call_value(executor, JsValue::UNDEFINED, &[resolve_fn, reject_fn])
+                .is_err()
+            {
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject_fn, JsValue::UNDEFINED, &[exc]);
+            }
+            rt.shadow.pop_to(saved_sp);
+            Ok(p_val)
+        }
+        NativeFn::PromiseResolve => rt.promise_resolve_ctor(this_arg, arg(0)),
+        NativeFn::PromiseReject => {
+            let (promise, _resolve, reject) = rt.new_promise_capability(this_arg)?;
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(promise).is_none() || rt.shadow.push(reject).is_none() {
+                rt.shadow.pop_to(saved_sp);
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let res = rt.call_value(reject, JsValue::UNDEFINED, &[arg(0)]);
+            rt.shadow.pop_to(saved_sp);
+            res?;
+            Ok(promise)
+        }
+        NativeFn::PromiseSpecies => Ok(this_arg),
+        NativeFn::PromiseAll => promise_all(rt, this_arg, arg(0)),
+        NativeFn::PromiseRace => promise_race(rt, this_arg, arg(0)),
+        NativeFn::PromiseProtoThen => {
+            let Some(p_ref) = this_arg.as_object_ref() else {
+                rt.throw_type_error("Promise.prototype.then requires a Promise");
+                return Err(JsThrow);
+            };
+            if !matches!(rt.heap.get_object(p_ref).kind, ObjectKind::Promise(_)) {
+                rt.throw_type_error("Promise.prototype.then requires a Promise");
+                return Err(JsThrow);
+            }
+            let saved_sp = rt.shadow.sp();
+            let species = rt.species_constructor(this_arg, rt.intrinsics.promise_ctor)?;
+            let (child_val, resolve, reject) = rt.new_promise_capability(species)?;
+            let child_ref = child_val.as_object_ref();
+            rt.perform_promise_then(p_ref, arg(0), arg(1), child_ref, resolve, reject);
+            rt.shadow.pop_to(saved_sp);
+            Ok(child_val)
+        }
+        NativeFn::PromiseProtoCatch => {
+            let then_fn = rt.get_property_sym(this_arg, SYM_THEN)?;
+            rt.call_value(then_fn, this_arg, &[JsValue::UNDEFINED, arg(0)])
+        }
+        NativeFn::PromiseProtoFinally => {
+            if !this_arg.is_object() {
+                rt.throw_type_error("Promise.prototype.finally called on non-object");
+                return Err(JsThrow);
+            }
+            let ctor = rt.species_constructor(this_arg, rt.intrinsics.promise_ctor)?;
+            let on_finally = arg(0);
+            let (then_fin, catch_fin) = if !rt.is_callable(on_finally) {
+                (on_finally, on_finally)
+            } else {
+                let tf = rt.alloc_promise_finally_thunk(on_finally, ctor, false);
+                let cf = rt.alloc_promise_finally_thunk(on_finally, ctor, true);
+                (JsValue::from_object(tf), JsValue::from_object(cf))
+            };
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(then_fin).is_none() || rt.shadow.push(catch_fin).is_none() {
+                rt.shadow.pop_to(saved_sp);
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let then_fn = match rt.get_property_sym(this_arg, SYM_THEN) {
+                Ok(f) => f,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            let res = rt.call_value(then_fn, this_arg, &[then_fin, catch_fin]);
+            rt.shadow.pop_to(saved_sp);
+            res
+        }
         NativeFn::SymbolCtor => {
             let desc = if arg(0).is_undefined() {
                 None
@@ -3471,5 +3603,258 @@ fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
             res
         }
         _ => unreachable!(),
+    }
+}
+
+fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<JsValue> {
+    if !ctor.is_object() {
+        rt.throw_type_error("Promise.all called on non-object");
+        return Err(JsThrow);
+    }
+    let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
+    let saved_sp = rt.shadow.sp();
+    if rt.shadow.push(promise).is_none()
+        || rt.shadow.push(resolve).is_none()
+        || rt.shadow.push(reject).is_none()
+    {
+        rt.shadow.pop_to(saved_sp);
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+
+    let resolve_sym = rt.interner.intern("resolve");
+    let promise_resolve = match rt.get_property_sym(ctor, resolve_sym) {
+        Ok(f) if rt.is_callable(f) => f,
+        Ok(_) => {
+            let err = rt.alloc_error(
+                rt.intrinsics.type_error_proto,
+                "TypeError",
+                "Promise.resolve is not callable",
+            );
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
+        Err(JsThrow) => {
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
+    };
+
+    let (iter, next_fn) = match rt.get_iterator(iterable) {
+        Ok(pair) => pair,
+        Err(JsThrow) => {
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
+    };
+
+    let values_val = rt.alloc_array(Vec::new());
+    let values_ref = values_val.as_object_ref().unwrap();
+    let remaining_cell = rt.alloc_promise_all_counter(1);
+    if rt.shadow.push(promise_resolve).is_none()
+        || rt.shadow.push(iter).is_none()
+        || rt.shadow.push(next_fn).is_none()
+        || rt.shadow.push(values_val).is_none()
+        || rt
+            .shadow
+            .push(JsValue::from_object(remaining_cell))
+            .is_none()
+    {
+        rt.shadow.pop_to(saved_sp);
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+
+    let mut index = 0usize;
+    loop {
+        let step = match rt.iterator_step(iter, next_fn) {
+            Ok(s) => s,
+            Err(JsThrow) => {
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+                rt.shadow.pop_to(saved_sp);
+                return Ok(promise);
+            }
+        };
+        let Some(next_val) = step else {
+            let rem = match &mut rt.heap.get_object_mut(remaining_cell).kind {
+                ObjectKind::PromiseAllCounter(c) => {
+                    *c = c.saturating_sub(1);
+                    *c
+                }
+                _ => 1,
+            };
+            if rem == 0 {
+                let _ = rt.call_value(resolve, JsValue::UNDEFINED, &[values_val]);
+            }
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        };
+
+        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(values_ref).kind {
+            elems.push(JsValue::UNDEFINED);
+        }
+        let next_promise = match rt.call_value(promise_resolve, ctor, &[next_val]) {
+            Ok(p) => p,
+            Err(JsThrow) => {
+                let _ = rt.iterator_close(iter, true);
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+                rt.shadow.pop_to(saved_sp);
+                return Ok(promise);
+            }
+        };
+        let iter_sp = rt.shadow.sp();
+        if rt.shadow.push(next_promise).is_none() {
+            rt.shadow.pop_to(saved_sp);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let already_called = rt.alloc_bool_cell(false);
+        let on_ful = rt.heap.alloc_object(JsObject::new_function(
+            Some(rt.intrinsics.function_proto),
+            JsFunction::PromiseAllElement {
+                values: values_ref,
+                remaining_cell,
+                index,
+                resolve,
+                already_called,
+            },
+        ));
+        if let ObjectKind::PromiseAllCounter(c) = &mut rt.heap.get_object_mut(remaining_cell).kind {
+            *c += 1;
+        }
+        let then_res = rt
+            .get_property_sym(next_promise, SYM_THEN)
+            .and_then(|then_fn| {
+                rt.call_value(
+                    then_fn,
+                    next_promise,
+                    &[JsValue::from_object(on_ful), reject],
+                )
+            });
+        rt.shadow.pop_to(iter_sp);
+        if then_res.is_err() {
+            let _ = rt.iterator_close(iter, true);
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
+        index += 1;
+    }
+}
+
+fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<JsValue> {
+    if !ctor.is_object() {
+        rt.throw_type_error("Promise.race called on non-object");
+        return Err(JsThrow);
+    }
+    let (promise, resolve, reject) = rt.new_promise_capability(ctor)?;
+    let saved_sp = rt.shadow.sp();
+    if rt.shadow.push(promise).is_none()
+        || rt.shadow.push(resolve).is_none()
+        || rt.shadow.push(reject).is_none()
+    {
+        rt.shadow.pop_to(saved_sp);
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+
+    let resolve_sym = rt.interner.intern("resolve");
+    let promise_resolve = match rt.get_property_sym(ctor, resolve_sym) {
+        Ok(f) if rt.is_callable(f) => f,
+        Ok(_) => {
+            let err = rt.alloc_error(
+                rt.intrinsics.type_error_proto,
+                "TypeError",
+                "Promise.resolve is not callable",
+            );
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
+        Err(JsThrow) => {
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
+    };
+
+    let (iter, next_fn) = match rt.get_iterator(iterable) {
+        Ok(pair) => pair,
+        Err(JsThrow) => {
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
+    };
+    if rt.shadow.push(promise_resolve).is_none()
+        || rt.shadow.push(iter).is_none()
+        || rt.shadow.push(next_fn).is_none()
+    {
+        rt.shadow.pop_to(saved_sp);
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+
+    loop {
+        let step = match rt.iterator_step(iter, next_fn) {
+            Ok(s) => s,
+            Err(JsThrow) => {
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+                rt.shadow.pop_to(saved_sp);
+                return Ok(promise);
+            }
+        };
+        let Some(next_val) = step else {
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        };
+        let next_promise = match rt.call_value(promise_resolve, ctor, &[next_val]) {
+            Ok(p) => p,
+            Err(JsThrow) => {
+                let _ = rt.iterator_close(iter, true);
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+                rt.shadow.pop_to(saved_sp);
+                return Ok(promise);
+            }
+        };
+        let iter_sp = rt.shadow.sp();
+        if rt.shadow.push(next_promise).is_none() {
+            rt.shadow.pop_to(saved_sp);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let then_res = rt
+            .get_property_sym(next_promise, SYM_THEN)
+            .and_then(|then_fn| rt.call_value(then_fn, next_promise, &[resolve, reject]));
+        rt.shadow.pop_to(iter_sp);
+        if then_res.is_err() {
+            let _ = rt.iterator_close(iter, true);
+            let err = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
+            rt.shadow.pop_to(saved_sp);
+            return Ok(promise);
+        }
     }
 }

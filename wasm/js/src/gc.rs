@@ -401,6 +401,16 @@ pub enum NativeFn {
     GeneratorProtoNext,
     GeneratorProtoReturn,
     GeneratorProtoThrow,
+    // Promise
+    PromiseCtor,
+    PromiseResolve,
+    PromiseReject,
+    PromiseAll,
+    PromiseRace,
+    PromiseSpecies,
+    PromiseProtoThen,
+    PromiseProtoCatch,
+    PromiseProtoFinally,
     // Symbol
     SymbolCtor,
     SymbolFor,
@@ -439,6 +449,30 @@ pub enum JsFunction {
         bound_this: JsValue,
         bound_args: Vec<JsValue>,
     },
+    /// ES6 `Promise` resolve/reject capability function sharing a single `BoolCell`.
+    PromiseResolve {
+        promise: GcRef,
+        cell: GcRef,
+        is_reject: bool,
+    },
+    /// ES6 `Promise.all` per-element resolve handler.
+    PromiseAllElement {
+        values: GcRef,
+        remaining_cell: GcRef,
+        index: usize,
+        resolve: JsValue,
+        already_called: GcRef,
+    },
+    /// `Promise.prototype.finally` wrapper invoking `on_finally`.
+    PromiseFinallyThunk {
+        on_finally: JsValue,
+        ctor: JsValue,
+        is_throw: bool,
+    },
+    /// Internal value/throw passthrough thunk used by `Promise.prototype.finally`.
+    PromiseValueThunk { value: JsValue, is_throw: bool },
+    /// ECMA-262 `GetCapabilitiesExecutor` capturing `(resolve, reject)` into a 2-slot array.
+    PromiseCapabilityExecutor { cap_arr: GcRef },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -510,18 +544,55 @@ pub struct GeneratorData {
     pub did_yield: bool,
 }
 
+/// Settlement state of an ES6 `Promise` (ECMA-262 25.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled,
+    Rejected,
+}
+
+/// Reaction record registered on a `Promise` via `.then()`.
+#[derive(Clone, Copy, Debug)]
+pub struct PromiseReaction {
+    /// Child promise capability `(promise, resolve, reject)` or `None` if unobserved.
+    pub child_promise: Option<GcRef>,
+    pub resolve: JsValue,
+    pub reject: JsValue,
+    /// `onFulfilled` / `onRejected` callback (`JsValue::UNDEFINED` for identity/thrower).
+    pub handler: JsValue,
+    pub is_fulfill: bool,
+}
+
+/// Heap-allocated, GC-traced state for an ES6 `Promise` object.
+#[derive(Clone, Debug)]
+pub struct PromiseData {
+    pub state: PromiseState,
+    pub result: JsValue,
+    pub fulfill_reactions: Vec<PromiseReaction>,
+    pub reject_reactions: Vec<PromiseReaction>,
+    pub handled: bool,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
     Ordinary,
     Array(Vec<JsValue>),
     Function(JsFunction),
-    Error { name: SymId },
+    Error {
+        name: SymId,
+    },
     BoxedPrimitive(JsValue),
     Map(Vec<(JsValue, JsValue)>),
     Set(Vec<JsValue>),
     BuiltinIterator(BuiltinIterator),
     Generator(GeneratorData),
+    Promise(PromiseData),
+    /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
+    BoolCell(bool),
+    /// Shared remaining counter for `Promise.all`.
+    PromiseAllCounter(usize),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -923,6 +994,52 @@ impl Heap {
                                     }
                                 }
                             }
+                            ObjectKind::Function(JsFunction::PromiseResolve {
+                                promise,
+                                cell,
+                                ..
+                            }) => {
+                                children.push(*promise);
+                                children.push(*cell);
+                            }
+                            ObjectKind::Function(JsFunction::PromiseAllElement {
+                                values,
+                                remaining_cell,
+                                resolve,
+                                already_called,
+                                ..
+                            }) => {
+                                children.push(*values);
+                                children.push(*remaining_cell);
+                                children.push(*already_called);
+                                if let Some(c) = resolve.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::PromiseFinallyThunk {
+                                on_finally,
+                                ctor,
+                                ..
+                            }) => {
+                                if let Some(c) = on_finally.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                if let Some(c) = ctor.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::PromiseValueThunk {
+                                value, ..
+                            }) => {
+                                if let Some(c) = value.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::PromiseCapabilityExecutor {
+                                cap_arr,
+                            }) => {
+                                children.push(*cap_arr);
+                            }
                             ObjectKind::BoxedPrimitive(v) => {
                                 if let Some(c) = v.as_gc_ref() {
                                     children.push(c);
@@ -977,6 +1094,28 @@ impl Heap {
                                     }
                                 }
                             }
+                            ObjectKind::Promise(p) => {
+                                if let Some(c) = p.result.as_gc_ref() {
+                                    children.push(c);
+                                }
+                                for rx in
+                                    p.fulfill_reactions.iter().chain(p.reject_reactions.iter())
+                                {
+                                    if let Some(cp) = rx.child_promise {
+                                        children.push(cp);
+                                    }
+                                    if let Some(c) = rx.resolve.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = rx.reject.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = rx.handler.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                            }
+                            ObjectKind::BoolCell(_) | ObjectKind::PromiseAllCounter(_) => {}
                         }
                     }
                 }

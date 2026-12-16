@@ -967,3 +967,107 @@ fn es_generators_yield_delegation_try_finally_and_closures() {
         r#"[[{"value":"a","done":false},{"value":"b","done":false},{"value":22,"done":true},{"done":true}],["B:2",2,3,4],[5,10],[1,2],true,true,false,{"value":42,"done":true},"boom",[{"value":"t1","done":false},{"value":"c:E","done":false},{"value":"fin","done":false},{"done":true}],[{"value":"t1","done":false},{"value":"fin","done":false},{"value":99,"done":true}],[{"value":10,"done":false},{"value":21,"done":false},{"value":"inner-fin","done":false},{"value":"inner-done","done":false},{"value":100,"done":false},{"value":200,"done":false},{"done":true}],[{"value":10,"done":false},{"value":"inner-fin","done":false},{"value":777,"done":false}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true}],[0,1,1,2,3,5],true,[0,1,1,2],{"value":[1,2,3],"done":true},[10,11],"[object Generator]",true]"#
     );
 }
+
+#[test]
+fn es_promises_microtask_ordering_thenables_and_combinators() {
+    let replies = eval_batch(&[
+        r#"
+        globalThis.log = [];
+
+        // 1. FIFO microtask ordering & sync-before-microtask (including nested eval!)
+        log.push("sync1");
+        Promise.resolve("m1").then(v => {
+            log.push(v);
+            return "m3";
+        }).then(v => log.push(v));
+        eval('Promise.resolve("m2").then(v => log.push(v));');
+        log.push("sync2");
+
+        // 2. Single-resolution guard, sync throw, self-cycle TypeError, ctor guards
+        let res1 = null, err1 = null, cycleErr = false;
+        new Promise((res, rej) => { res(10); res(20); rej(30); }).then(v => { res1 = v; });
+        new Promise(() => { throw new Error("exec-boom"); }).catch(e => { err1 = e.message; });
+        let selfP;
+        selfP = new Promise(res => { Promise.resolve().then(() => res(selfP)); });
+        selfP.catch(e => { cycleErr = e instanceof TypeError; });
+
+        let noNewThrew = false;
+        try { Promise(() => {}); } catch (e) { noNewThrew = e instanceof TypeError; }
+
+        // 3. Thenable assimilation & throwing getter
+        let thenableVal = null, badThenableErr = null;
+        Promise.resolve({
+            then(res) {
+                res({ then(r2) { r2(42); } });
+            }
+        }).then(v => { thenableVal = v; });
+        const badThenable = {};
+        Object.defineProperty(badThenable, "then", {
+            get() { throw new Error("getter-boom"); }
+        });
+        Promise.resolve(badThenable).catch(e => { badThenableErr = e.message; });
+
+        // 4. Promise.prototype.finally preserving value & rejection, awaiting async cleanup
+        let finLog = [];
+        let finFul = null, finRej = null;
+        Promise.resolve("ok")
+            .finally(() => { finLog.push("f1"); return Promise.resolve("ignored"); })
+            .then(v => { finFul = v; });
+        Promise.reject("nope")
+            .finally(() => { finLog.push("f2"); })
+            .catch(e => { finRej = e; });
+
+        // 5. Promise.resolve identity + Promise.all (with generator & out-of-order resolution) + Promise.race
+        const origP = Promise.resolve(99);
+        const sameP = Promise.resolve(origP) === origP;
+
+        let allEmpty = null, allGen = null, allRej = null, allNonIterRej = false;
+        Promise.all([]).then(v => { allEmpty = v; });
+        let resolveFirst;
+        const slow = new Promise(r => { resolveFirst = r; });
+        function* genPromises() {
+            yield slow;
+            yield Promise.resolve(2);
+            yield 3;
+        }
+        Promise.all(genPromises()).then(v => { allGen = v; });
+        resolveFirst(1);
+        Promise.all([Promise.resolve(1), Promise.reject("all-fail")]).catch(e => { allRej = e; });
+        Promise.all(123).catch(e => { allNonIterRej = e instanceof TypeError; });
+
+        let raceWinner = null;
+        let slowRes;
+        const slowP = new Promise(r => { slowRes = r; });
+        Promise.race([slowP, Promise.resolve("fast")]).then(v => { raceWinner = v; });
+        slowRes("slow");
+
+        globalThis.checkPromise = () => JSON.stringify([
+            log,
+            res1,
+            err1,
+            cycleErr,
+            noNewThrew,
+            thenableVal,
+            badThenableErr,
+            finLog,
+            finFul,
+            finRej,
+            sameP,
+            allEmpty,
+            allGen,
+            allRej,
+            allNonIterRej,
+            raceWinner,
+            Object.prototype.toString.call(origP),
+            Promise[Symbol.species] === Promise
+        ]);
+        "queued"
+        "#,
+        "checkPromise()",
+    ]);
+    assert_eq!(replies[0], "queued");
+    assert_eq!(
+        replies[1],
+        r#"[["sync1","sync2","m1","m2","m3"],10,"exec-boom",true,true,42,"getter-boom",["f1","f2"],"ok","nope",true,[],[1,2,3],"all-fail",true,"fast","[object Promise]",true]"#
+    );
+}
