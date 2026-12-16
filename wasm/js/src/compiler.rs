@@ -676,7 +676,9 @@ fn collect_captures_in_expr(
                         }
                         collect_captures_in_func(f, out, arrow_this);
                     }
-                    ObjProp::Spread(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
+                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                        collect_captures_in_expr(e, in_nested, out, arrow_this)
+                    }
                 }
             }
         }
@@ -854,7 +856,9 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
             ArrayElem::Hole => false,
         }),
         Expr::Object(ps) => ps.iter().any(|p| match p {
-            ObjProp::Prop(_, e) | ObjProp::Spread(e) => expr_references_ident(e, target),
+            ObjProp::Prop(_, e) | ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
+                expr_references_ident(e, target)
+            }
             _ => false,
         }),
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
@@ -5465,6 +5469,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_abs_slot(val_slot);
                             self.body.call(f);
                             self.emit_check_throw();
+                        }
+                        ObjProp::CoverInit(..) => {
+                            return Err(
+                                "SyntaxError: invalid shorthand property initializer".to_owned()
+                            );
                         }
                     }
                 }

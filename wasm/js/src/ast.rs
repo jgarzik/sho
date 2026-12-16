@@ -256,6 +256,8 @@ pub enum ObjProp {
     Getter(PropKey, FuncNode),
     Setter(PropKey, FuncNode),
     Spread(Expr),
+    /// Cover initialized name (`{ a = default }`) valid only in destructuring assignment patterns.
+    CoverInit(String, Expr),
 }
 
 #[derive(Clone, Debug)]

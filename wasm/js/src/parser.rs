@@ -17,6 +17,7 @@ pub fn parse_program(src: &str, force_strict: bool) -> Result<Program, String> {
 }
 
 type ParamList = (Vec<Pattern>, Option<Box<Pattern>>);
+type ParsedMethodBody = (Vec<Pattern>, Option<Box<Pattern>>, Vec<Stmt>, bool);
 
 struct Parser {
     tokens: Vec<Token>,
@@ -27,6 +28,8 @@ struct Parser {
     in_async: bool,
     in_async_params: bool,
     in_gen_params: bool,
+    in_method: bool,
+    in_derived_ctor: bool,
     loop_depth: usize,
     switch_depth: usize,
     labels: Vec<(String, bool)>, // (label, is_loop)
@@ -45,6 +48,8 @@ impl Parser {
             in_async: false,
             in_async_params: false,
             in_gen_params: false,
+            in_method: false,
+            in_derived_ctor: false,
             loop_depth: 0,
             switch_depth: 0,
             labels: Vec::new(),
@@ -311,6 +316,17 @@ impl Parser {
                 let label = if !self.cur().newline_before
                     && let TokenKind::Ident(name) = self.cur_kind().clone()
                 {
+                    if self.in_async && name == "await" {
+                        return Err(
+                            "SyntaxError: `await` is not a valid label in an async function"
+                                .to_owned(),
+                        );
+                    }
+                    if self.in_generator && name == "yield" {
+                        return Err(
+                            "SyntaxError: `yield` is not a valid label in a generator".to_owned()
+                        );
+                    }
                     self.bump();
                     if !self.labels.iter().any(|(l, _)| l == &name) {
                         return Err(format!("SyntaxError: undefined label `{name}`"));
@@ -330,6 +346,17 @@ impl Parser {
                 let label = if !self.cur().newline_before
                     && let TokenKind::Ident(name) = self.cur_kind().clone()
                 {
+                    if self.in_async && name == "await" {
+                        return Err(
+                            "SyntaxError: `await` is not a valid label in an async function"
+                                .to_owned(),
+                        );
+                    }
+                    if self.in_generator && name == "yield" {
+                        return Err(
+                            "SyntaxError: `yield` is not a valid label in a generator".to_owned()
+                        );
+                    }
                     self.bump();
                     if !self
                         .labels
@@ -349,6 +376,16 @@ impl Parser {
                 Ok(Stmt::Continue(label))
             }
             TokenKind::Ident(label) if matches!(self.peek_kind(1), TokenKind::Colon) => {
+                if self.in_async && label == "await" {
+                    return Err(
+                        "SyntaxError: `await` is not a valid label in an async function".to_owned(),
+                    );
+                }
+                if self.in_generator && label == "yield" {
+                    return Err(
+                        "SyntaxError: `yield` is not a valid label in a generator".to_owned()
+                    );
+                }
                 self.bump();
                 self.bump(); // `:`
                 let is_loop = matches!(
@@ -842,8 +879,28 @@ impl Parser {
         } else {
             None
         };
-        let (params, rest) = self.parse_param_list(is_async, is_generator)?;
-        let (body, is_strict) = self.parse_func_body(self.strict, is_generator, is_async)?;
+        let saved_method = self.in_method;
+        let saved_derived = self.in_derived_ctor;
+        self.in_method = is_method;
+        self.in_derived_ctor = false;
+        let parsed: Result<_, String> = (|| {
+            let (params, rest) = self.parse_param_list(is_async, is_generator)?;
+            let (body, is_strict, body_has_use_strict) =
+                self.parse_func_body(self.strict, is_generator, is_async)?;
+            validate_function_early_errors(
+                if is_method { None } else { name.as_deref() },
+                &params,
+                rest.as_deref(),
+                &body,
+                false,
+                is_strict,
+                body_has_use_strict,
+            )?;
+            Ok((params, rest, body, is_strict))
+        })();
+        self.in_method = saved_method;
+        self.in_derived_ctor = saved_derived;
+        let (params, rest, body, is_strict) = parsed?;
         Ok(FuncNode {
             name,
             params,
@@ -899,7 +956,7 @@ impl Parser {
         parent_strict: bool,
         is_generator: bool,
         is_async: bool,
-    ) -> Result<(Vec<Stmt>, bool), String> {
+    ) -> Result<(Vec<Stmt>, bool, bool), String> {
         self.expect(&TokenKind::LBrace)?;
         let saved_strict = self.strict;
         let saved_gen = self.in_generator;
@@ -920,12 +977,16 @@ impl Parser {
 
         let mut body = Vec::new();
         let mut is_strict = parent_strict;
+        let mut body_has_use_strict = false;
         let mut in_prologue = true;
         let mut err = None;
         while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
             if in_prologue && matches!(self.cur_kind(), TokenKind::Str(s) if s == "use strict") {
                 is_strict = true;
+                body_has_use_strict = true;
                 self.strict = true;
+            } else if in_prologue && matches!(self.cur_kind(), TokenKind::Str(_)) {
+                // Other directive prologue strings keep `in_prologue = true`.
             } else {
                 in_prologue = false;
             }
@@ -952,7 +1013,7 @@ impl Parser {
             return Err(e);
         }
         self.expect(&TokenKind::RBrace)?;
-        Ok((body, is_strict))
+        Ok((body, is_strict, body_has_use_strict))
     }
 
     fn parse_class(&mut self, require_name: bool) -> Result<ClassNode, String> {
@@ -1023,15 +1084,32 @@ impl Parser {
                     break;
                 }
             };
-            let (params, rest) = match self.parse_param_list(is_async, is_generator) {
-                Ok(p) => p,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            };
-            let (body, _) = match self.parse_func_body(true, is_generator, is_async) {
-                Ok(b) => b,
+            let is_ctor = !is_static
+                && kind == ClassElemKind::Method
+                && matches!(&key, PropKey::Ident(s) | PropKey::Str(s) if s == "constructor");
+            let saved_method = self.in_method;
+            let saved_derived = self.in_derived_ctor;
+            self.in_method = true;
+            self.in_derived_ctor = is_ctor && super_class.is_some();
+            let method_res: Result<_, String> = (|| {
+                let (params, rest) = self.parse_param_list(is_async, is_generator)?;
+                let (body, _, body_has_use_strict) =
+                    self.parse_func_body(true, is_generator, is_async)?;
+                validate_function_early_errors(
+                    None,
+                    &params,
+                    rest.as_deref(),
+                    &body,
+                    false,
+                    true,
+                    body_has_use_strict,
+                )?;
+                Ok((params, rest, body))
+            })();
+            self.in_method = saved_method;
+            self.in_derived_ctor = saved_derived;
+            let (params, rest, body) = match method_res {
+                Ok(v) => v,
                 Err(e) => {
                     err = Some(e);
                     break;
@@ -1052,10 +1130,7 @@ impl Parser {
                 is_generator,
                 is_async,
             };
-            if !is_static
-                && kind == ClassElemKind::Method
-                && matches!(&key, PropKey::Ident(s) | PropKey::Str(s) if s == "constructor")
-            {
+            if is_ctor {
                 if is_generator {
                     err = Some("SyntaxError: class constructor may not be a generator".to_owned());
                     break;
@@ -1305,13 +1380,22 @@ impl Parser {
             self.parse_func_body(self.strict, false, is_async)
         } else {
             self.parse_assign_expr()
-                .map(|expr| (vec![Stmt::Return(Some(expr))], self.strict))
+                .map(|expr| (vec![Stmt::Return(Some(expr))], self.strict, false))
         };
         self.in_generator = saved_gen;
         self.in_async = saved_async;
         self.in_async_params = saved_async_params;
         self.in_gen_params = saved_gen_params;
-        let (body, is_strict) = body_res?;
+        let (body, is_strict, body_has_use_strict) = body_res?;
+        validate_function_early_errors(
+            None,
+            &params,
+            rest.as_deref(),
+            &body,
+            true,
+            is_strict,
+            body_has_use_strict,
+        )?;
         Ok(Expr::Arrow(FuncNode {
             name: None,
             params,
@@ -1708,12 +1792,30 @@ impl Parser {
             TokenKind::Super => {
                 self.bump();
                 if matches!(self.cur_kind(), TokenKind::LParen) {
+                    if !self.in_derived_ctor {
+                        return Err(
+                            "SyntaxError: `super()` call is only allowed in derived class constructors"
+                                .to_owned(),
+                        );
+                    }
                     let args = self.parse_call_args()?;
                     Ok(Expr::SuperCall(args))
                 } else if self.eat(&TokenKind::Dot) {
+                    if !self.in_method {
+                        return Err(
+                            "SyntaxError: `super` property access is only allowed in methods"
+                                .to_owned(),
+                        );
+                    }
                     let name = self.parse_prop_name_ident()?;
                     Ok(Expr::SuperMember(MemberProp::Named(name)))
                 } else if self.eat(&TokenKind::LBracket) {
+                    if !self.in_method {
+                        return Err(
+                            "SyntaxError: `super` property access is only allowed in methods"
+                                .to_owned(),
+                        );
+                    }
                     let idx = self.parse_expr()?;
                     self.expect(&TokenKind::RBracket)?;
                     Ok(Expr::SuperMember(MemberProp::Computed(Box::new(idx))))
@@ -1760,153 +1862,160 @@ impl Parser {
 
     fn parse_array_literal(&mut self) -> Result<Expr, String> {
         self.expect(&TokenKind::LBracket)?;
-        let mut elems = Vec::new();
-        while !matches!(self.cur_kind(), TokenKind::RBracket | TokenKind::Eof) {
-            if self.eat(&TokenKind::Comma) {
-                elems.push(ArrayElem::Hole);
-                continue;
+        let saved_in = self.allow_in;
+        self.allow_in = true;
+        let res = (|| {
+            let mut elems = Vec::new();
+            while !matches!(self.cur_kind(), TokenKind::RBracket | TokenKind::Eof) {
+                if self.eat(&TokenKind::Comma) {
+                    elems.push(ArrayElem::Hole);
+                    continue;
+                }
+                if self.eat(&TokenKind::DotDotDot) {
+                    elems.push(ArrayElem::Spread(self.parse_assign_expr()?));
+                } else {
+                    elems.push(ArrayElem::Expr(self.parse_assign_expr()?));
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-            if self.eat(&TokenKind::DotDotDot) {
-                elems.push(ArrayElem::Spread(self.parse_assign_expr()?));
-            } else {
-                elems.push(ArrayElem::Expr(self.parse_assign_expr()?));
-            }
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::RBracket)?;
-        Ok(Expr::Array(elems))
+            self.expect(&TokenKind::RBracket)?;
+            Ok(Expr::Array(elems))
+        })();
+        self.allow_in = saved_in;
+        res
+    }
+
+    fn parse_object_method_body(
+        &mut self,
+        is_async: bool,
+        is_generator: bool,
+    ) -> Result<ParsedMethodBody, String> {
+        let saved_method = self.in_method;
+        let saved_derived = self.in_derived_ctor;
+        self.in_method = true;
+        self.in_derived_ctor = false;
+        let res = (|| {
+            let (params, rest) = self.parse_param_list(is_async, is_generator)?;
+            let (body, is_strict, body_has_use_strict) =
+                self.parse_func_body(self.strict, is_generator, is_async)?;
+            validate_function_early_errors(
+                None,
+                &params,
+                rest.as_deref(),
+                &body,
+                false,
+                is_strict,
+                body_has_use_strict,
+            )?;
+            Ok((params, rest, body, is_strict))
+        })();
+        self.in_method = saved_method;
+        self.in_derived_ctor = saved_derived;
+        res
     }
 
     fn parse_object_literal(&mut self) -> Result<Expr, String> {
         self.expect(&TokenKind::LBrace)?;
-        let mut props = Vec::new();
-        while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
-            if self.eat(&TokenKind::DotDotDot) {
-                props.push(ObjProp::Spread(self.parse_assign_expr()?));
-                if !self.eat(&TokenKind::Comma) {
-                    break;
+        let saved_in = self.allow_in;
+        self.allow_in = true;
+        let res = (|| {
+            let mut props = Vec::new();
+            while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                if self.eat(&TokenKind::DotDotDot) {
+                    props.push(ObjProp::Spread(self.parse_assign_expr()?));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Async method / async generator method shorthand:
-            //   `async method() {}`, `async *method() {}`, `async [expr]() {}`
-            if self.is_contextual("async")
-                && !self.peek_tok(1).newline_before
-                && !matches!(
-                    self.peek_kind(1),
-                    TokenKind::Colon
-                        | TokenKind::Comma
-                        | TokenKind::RBrace
-                        | TokenKind::LParen
-                        | TokenKind::Assign
-                )
-            {
-                self.bump();
-                let is_generator = self.eat(&TokenKind::Star);
-                let key = self.parse_prop_key()?;
-                let (params, rest) = self.parse_param_list(true, is_generator)?;
-                let (body, is_strict) = self.parse_func_body(self.strict, is_generator, true)?;
-                let fn_name = match &key {
-                    PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
-                    _ => None,
-                };
-                props.push(ObjProp::Method(
-                    key,
-                    FuncNode {
-                        name: fn_name,
-                        params,
-                        rest,
-                        body,
-                        is_arrow: false,
-                        is_strict,
-                        is_method: true,
-                        is_generator,
-                        is_async: true,
-                    },
-                ));
-                if !self.eat(&TokenKind::Comma) {
-                    break;
+                // Async method / async generator method shorthand:
+                //   `async method() {}`, `async *method() {}`, `async [expr]() {}`
+                if self.is_contextual("async")
+                    && !self.peek_tok(1).newline_before
+                    && !matches!(
+                        self.peek_kind(1),
+                        TokenKind::Colon
+                            | TokenKind::Comma
+                            | TokenKind::RBrace
+                            | TokenKind::LParen
+                            | TokenKind::Assign
+                    )
+                {
+                    self.bump();
+                    let is_generator = self.eat(&TokenKind::Star);
+                    let key = self.parse_prop_key()?;
+                    let (params, rest, body, is_strict) =
+                        self.parse_object_method_body(true, is_generator)?;
+                    let fn_name = match &key {
+                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        _ => None,
+                    };
+                    props.push(ObjProp::Method(
+                        key,
+                        FuncNode {
+                            name: fn_name,
+                            params,
+                            rest,
+                            body,
+                            is_arrow: false,
+                            is_strict,
+                            is_method: true,
+                            is_generator,
+                            is_async: true,
+                        },
+                    ));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Generator method shorthand: `*method() {}` / `*[expr]() {}`
-            if self.eat(&TokenKind::Star) {
-                let key = self.parse_prop_key()?;
-                let (params, rest) = self.parse_param_list(false, true)?;
-                let (body, is_strict) = self.parse_func_body(self.strict, true, false)?;
-                let fn_name = match &key {
-                    PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
-                    _ => None,
-                };
-                props.push(ObjProp::Method(
-                    key,
-                    FuncNode {
-                        name: fn_name,
-                        params,
-                        rest,
-                        body,
-                        is_arrow: false,
-                        is_strict,
-                        is_method: true,
-                        is_generator: true,
-                        is_async: false,
-                    },
-                ));
-                if !self.eat(&TokenKind::Comma) {
-                    break;
+                // Generator method shorthand: `*method() {}` / `*[expr]() {}`
+                if self.eat(&TokenKind::Star) {
+                    let key = self.parse_prop_key()?;
+                    let (params, rest, body, is_strict) =
+                        self.parse_object_method_body(false, true)?;
+                    let fn_name = match &key {
+                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        _ => None,
+                    };
+                    props.push(ObjProp::Method(
+                        key,
+                        FuncNode {
+                            name: fn_name,
+                            params,
+                            rest,
+                            body,
+                            is_arrow: false,
+                            is_strict,
+                            is_method: true,
+                            is_generator: true,
+                            is_async: false,
+                        },
+                    ));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // Check getter / setter: `get prop() {}` / `set prop(v) {}`
-            if (self.is_contextual("get") || self.is_contextual("set"))
-                && !matches!(
-                    self.peek_kind(1),
-                    TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace | TokenKind::LParen
-                )
-            {
-                let is_get = matches!(self.bump().kind, TokenKind::Ident(ref s) if s == "get");
-                let key = self.parse_prop_key()?;
-                let (params, rest) = self.parse_param_list(false, false)?;
-                let (body, is_strict) = self.parse_func_body(self.strict, false, false)?;
-                let func = FuncNode {
-                    name: None,
-                    params,
-                    rest,
-                    body,
-                    is_arrow: false,
-                    is_strict,
-                    is_method: true,
-                    is_generator: false,
-                    is_async: false,
-                };
-                if is_get {
-                    props.push(ObjProp::Getter(key, func));
-                } else {
-                    props.push(ObjProp::Setter(key, func));
-                }
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-                continue;
-            }
-
-            let key = self.parse_prop_key()?;
-            if self.eat(&TokenKind::Colon) {
-                let val = self.parse_assign_expr()?;
-                props.push(ObjProp::Prop(key, val));
-            } else if matches!(self.cur_kind(), TokenKind::LParen) {
-                let (params, rest) = self.parse_param_list(false, false)?;
-                let (body, is_strict) = self.parse_func_body(self.strict, false, false)?;
-                let fn_name = match &key {
-                    PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
-                    _ => None,
-                };
-                props.push(ObjProp::Method(
-                    key,
-                    FuncNode {
-                        name: fn_name,
+                // Check getter / setter: `get prop() {}` / `set prop(v) {}`
+                if (self.is_contextual("get") || self.is_contextual("set"))
+                    && !matches!(
+                        self.peek_kind(1),
+                        TokenKind::Colon
+                            | TokenKind::Comma
+                            | TokenKind::RBrace
+                            | TokenKind::LParen
+                            | TokenKind::Assign
+                    )
+                {
+                    let is_get = matches!(self.bump().kind, TokenKind::Ident(ref s) if s == "get");
+                    let key = self.parse_prop_key()?;
+                    let (params, rest, body, is_strict) =
+                        self.parse_object_method_body(false, false)?;
+                    let func = FuncNode {
+                        name: None,
                         params,
                         rest,
                         body,
@@ -1915,35 +2024,78 @@ impl Parser {
                         is_method: true,
                         is_generator: false,
                         is_async: false,
-                    },
-                ));
-            } else if let PropKey::Ident(name) = key {
-                if (self.in_async || self.in_async_params) && name == "await" {
-                    return Err(
-                        "SyntaxError: `await` is not allowed as an identifier in an async function"
-                            .to_owned(),
-                    );
+                    };
+                    if is_get {
+                        props.push(ObjProp::Getter(key, func));
+                    } else {
+                        props.push(ObjProp::Setter(key, func));
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
                 }
-                if (self.in_generator || self.in_gen_params) && name == "yield" {
-                    return Err(
-                        "SyntaxError: `yield` is not allowed as an identifier in a generator"
-                            .to_owned(),
-                    );
-                }
-                props.push(ObjProp::Prop(
-                    PropKey::Ident(name.clone()),
-                    Expr::Ident(name),
-                ));
-            } else {
-                return Err("SyntaxError: expected `:` in object literal".to_owned());
-            }
 
-            if !self.eat(&TokenKind::Comma) {
-                break;
+                let key = self.parse_prop_key()?;
+                if self.eat(&TokenKind::Colon) {
+                    let val = self.parse_assign_expr()?;
+                    props.push(ObjProp::Prop(key, val));
+                } else if matches!(self.cur_kind(), TokenKind::LParen) {
+                    let (params, rest, body, is_strict) =
+                        self.parse_object_method_body(false, false)?;
+                    let fn_name = match &key {
+                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        _ => None,
+                    };
+                    props.push(ObjProp::Method(
+                        key,
+                        FuncNode {
+                            name: fn_name,
+                            params,
+                            rest,
+                            body,
+                            is_arrow: false,
+                            is_strict,
+                            is_method: true,
+                            is_generator: false,
+                            is_async: false,
+                        },
+                    ));
+                } else if let PropKey::Ident(name) = key {
+                    if (self.in_async || self.in_async_params) && name == "await" {
+                        return Err(
+                            "SyntaxError: `await` is not allowed as an identifier in an async function"
+                                .to_owned(),
+                        );
+                    }
+                    if (self.in_generator || self.in_gen_params) && name == "yield" {
+                        return Err(
+                            "SyntaxError: `yield` is not allowed as an identifier in a generator"
+                                .to_owned(),
+                        );
+                    }
+                    if self.eat(&TokenKind::Assign) {
+                        let default = self.parse_assign_expr()?;
+                        props.push(ObjProp::CoverInit(name, default));
+                    } else {
+                        props.push(ObjProp::Prop(
+                            PropKey::Ident(name.clone()),
+                            Expr::Ident(name),
+                        ));
+                    }
+                } else {
+                    return Err("SyntaxError: expected `:` in object literal".to_owned());
+                }
+
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-        }
-        self.expect(&TokenKind::RBrace)?;
-        Ok(Expr::Object(props))
+            self.expect(&TokenKind::RBrace)?;
+            Ok(Expr::Object(props))
+        })();
+        self.allow_in = saved_in;
+        res
     }
 }
 
@@ -2016,6 +2168,15 @@ fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
                     ObjProp::Prop(key, val) => {
                         props.push((key.clone(), expr_to_pattern(val.clone())?));
                     }
+                    ObjProp::CoverInit(name, default) => {
+                        props.push((
+                            PropKey::Ident(name.clone()),
+                            Pattern::Default {
+                                pat: Box::new(Pattern::Ident(name.clone())),
+                                default: Box::new(default.clone()),
+                            },
+                        ));
+                    }
                     ObjProp::Spread(e) => {
                         if idx + 1 != items.len() {
                             return Err("SyntaxError: rest property must be last".to_owned());
@@ -2033,4 +2194,103 @@ fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
         }
         _ => Err("SyntaxError: invalid destructuring assignment target".to_owned()),
     }
+}
+
+fn collect_bound_names_pat(pat: &Pattern, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Ident(n) => out.push(n.clone()),
+        Pattern::Default { pat, .. } => collect_bound_names_pat(pat, out),
+        Pattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                collect_bound_names_pat(e, out);
+            }
+            if let Some(r) = rest {
+                collect_bound_names_pat(r, out);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (_, p) in props {
+                collect_bound_names_pat(p, out);
+            }
+            if let Some(r) = rest {
+                collect_bound_names_pat(r, out);
+            }
+        }
+    }
+}
+
+fn validate_function_early_errors(
+    name: Option<&str>,
+    params: &[Pattern],
+    rest: Option<&Pattern>,
+    body: &[Stmt],
+    is_arrow: bool,
+    is_strict: bool,
+    body_has_use_strict: bool,
+) -> Result<(), String> {
+    let is_simple = rest.is_none() && params.iter().all(|p| matches!(p, Pattern::Ident(_)));
+    if !is_simple && body_has_use_strict {
+        return Err(
+            "SyntaxError: illegal 'use strict' directive in function with non-simple parameter list"
+                .to_owned(),
+        );
+    }
+    if is_strict && matches!(name, Some("eval" | "arguments")) {
+        return Err(
+            "SyntaxError: unexpected eval or arguments in strict mode function name".to_owned(),
+        );
+    }
+    let mut param_names = Vec::new();
+    for p in params {
+        collect_bound_names_pat(p, &mut param_names);
+    }
+    if let Some(r) = rest {
+        collect_bound_names_pat(r, &mut param_names);
+    }
+    if is_strict {
+        for n in &param_names {
+            if n == "eval" || n == "arguments" {
+                return Err(
+                    "SyntaxError: unexpected eval or arguments in strict mode parameter".to_owned(),
+                );
+            }
+        }
+    }
+    if is_arrow || is_strict || !is_simple {
+        let mut seen = std::collections::HashSet::with_capacity(param_names.len());
+        for n in &param_names {
+            if !seen.insert(n.as_str()) {
+                return Err(format!("SyntaxError: duplicate parameter name `{n}`"));
+            }
+        }
+    }
+    if !param_names.is_empty() {
+        let mut lex_names = Vec::new();
+        for s in body {
+            match s {
+                Stmt::VarDecl {
+                    kind: VarKind::Let | VarKind::Const,
+                    decls,
+                } => {
+                    for d in decls {
+                        collect_bound_names_pat(&d.pat, &mut lex_names);
+                    }
+                }
+                Stmt::ClassDecl(c) => {
+                    if let Some(cn) = &c.name {
+                        lex_names.push(cn.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ln in &lex_names {
+            if param_names.iter().any(|p| p == ln) {
+                return Err(format!(
+                    "SyntaxError: identifier `{ln}` has already been declared"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
