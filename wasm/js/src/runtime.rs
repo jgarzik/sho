@@ -148,11 +148,14 @@ impl Intrinsics {
 }
 
 /// Complete sandboxed ECMAScript realm runtime.
+#[repr(C)]
 pub struct Runtime {
+    /// Kept at offset 0 (`sp` +0, `cap` +4, `ptr` +8) so compiled JS-to-WASM
+    /// functions inline shadow-stack frame bumps and pops directly off `P_RT`.
+    pub shadow: ShadowStack,
     pub heap: Heap,
     pub shapes: ShapeTable,
     pub interner: Interner,
-    pub shadow: ShadowStack,
     pub intrinsics: Intrinsics,
     pub global_obj: GcRef,
     pub pending_exception: JsValue,
@@ -176,6 +179,10 @@ pub struct Runtime {
     /// True strictly while dispatching a class `super(...)` constructor invocation.
     pub in_super_call: bool,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(Runtime, shadow) == 0);
+};
 
 impl Default for Runtime {
     fn default() -> Self {
@@ -2471,15 +2478,22 @@ impl Runtime {
             return Err(JsThrow);
         }
         let call_saved_sp = self.shadow.sp();
-        let mut root_ok =
-            self.shadow.push(callee).is_some() && self.shadow.push(this_arg).is_some();
-        for &a in args {
-            root_ok = root_ok && self.shadow.push(a).is_some();
-        }
-        if !root_ok {
+        let Some(_callee_slot) = self.shadow.push(callee) else {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        };
+        let Some(this_slot) = self.shadow.push(this_arg) else {
             self.shadow.pop_to(call_saved_sp);
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
+        };
+        let args_base = self.shadow.sp();
+        for &a in args {
+            if self.shadow.push(a).is_none() {
+                self.shadow.pop_to(call_saved_sp);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
         }
         self.call_depth += 1;
         let res = match func {
@@ -2546,7 +2560,17 @@ impl Runtime {
                         }
                     }
                 } else {
-                    self.invoke_compiled(script_id, table_slot, effective_this, args, env)
+                    if !is_strict && this_arg.is_nullish() {
+                        self.shadow.set(this_slot, effective_this);
+                    }
+                    self.invoke_compiled_rooted(
+                        script_id,
+                        table_slot,
+                        this_slot as u32,
+                        args_base as u32,
+                        args.len() as u32,
+                        env,
+                    )
                 }
             }
             JsFunction::PromiseResolve {
@@ -2818,6 +2842,102 @@ impl Runtime {
 
     /// Invokes a dynamically compiled JS-to-WASM function via `call_indirect`
     /// with all arguments, `this`, and return slot precisely GC-rooted on `self.shadow`.
+    /// Invokes a compiled JS function whose `this` and `args` are ALREADY rooted
+    /// on `self.shadow` at `this_slot` and `args_base..args_base+argc`, avoiding
+    /// duplicate shadow-stack pushes and heap `Vec` allocations.
+    #[inline]
+    pub fn invoke_compiled_rooted(
+        &mut self,
+        script_id: u32,
+        table_slot: u32,
+        this_slot: u32,
+        args_base: u32,
+        argc: u32,
+        env: Option<GcRef>,
+    ) -> JsResult<JsValue> {
+        let saved_sp = self.shadow.sp();
+        let Some(ret_slot) = self.shadow.push(JsValue::UNDEFINED) else {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        };
+        if let Some(env_gcref) = env
+            && self.shadow.push(JsValue::from_env(env_gcref)).is_none()
+        {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let env_ref = env.map_or(u32::MAX, |r| r.0);
+        self.active_scripts.push(script_id);
+        let rt_ptr = (self as *mut Runtime) as usize as u32;
+        // SAFETY: `rt_ptr` points to this dormant `Runtime`, `table_slot` is a
+        // validated compiled JS function, and `this_slot` + `args_base..args_base+argc`
+        // + `ret_slot` + `env` are all rooted on `self.shadow`.
+        let status = unsafe {
+            call_compiled_js(
+                table_slot,
+                rt_ptr,
+                ret_slot as u32,
+                this_slot,
+                args_base,
+                argc,
+                env_ref,
+            )
+        };
+        self.active_scripts.pop();
+        let result = self.shadow.get(ret_slot);
+        self.shadow.pop_to(saved_sp);
+        if status == 0 {
+            Ok(result)
+        } else {
+            Err(JsThrow)
+        }
+    }
+
+    /// Direct zero-alloc fast path used by `js_rt_call` when the callee is a
+    /// non-generator compiled JS function whose `callee`, `this`, and `args`
+    /// already reside in the caller's rooted `ShadowStack` frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_compiled_from_shadow(
+        &mut self,
+        script_id: u32,
+        table_slot: u32,
+        env: Option<GcRef>,
+        is_strict: bool,
+        this_slot: u32,
+        this_arg: JsValue,
+        args_base: u32,
+        argc: u32,
+        dst: u32,
+    ) -> i32 {
+        if self.call_depth >= MAX_CALL_DEPTH {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return 1;
+        }
+        let saved_sp = self.shadow.sp();
+        let eff_this_slot = if !is_strict && this_arg.is_nullish() {
+            let Some(s) = self.shadow.push(JsValue::from_object(self.global_obj)) else {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return 1;
+            };
+            s as u32
+        } else {
+            this_slot
+        };
+        self.call_depth += 1;
+        let res =
+            self.invoke_compiled_rooted(script_id, table_slot, eff_this_slot, args_base, argc, env);
+        self.call_depth -= 1;
+        self.shadow.pop_to(saved_sp);
+        match res {
+            Ok(v) => {
+                self.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    }
+
     pub fn invoke_compiled(
         &mut self,
         script_id: u32,
