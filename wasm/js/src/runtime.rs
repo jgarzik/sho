@@ -839,8 +839,11 @@ impl Runtime {
             }
         }
 
-        // Array exotic own properties: `length` and dense numeric indices.
+        // Array / Proxy / Map / Set exotic own properties.
         if let Some(obj_ref) = val.as_object_ref() {
+            if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+                return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
             let obj = self.heap.get_object(obj_ref);
             match &obj.kind {
                 ObjectKind::Array(elems) => {
@@ -873,6 +876,9 @@ impl Runtime {
                 break;
             }
             hops += 1;
+            if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+                return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
             let (shape, proto) = {
                 let o = self.heap.get_object(obj_ref);
                 (o.shape, o.proto)
@@ -943,12 +949,24 @@ impl Runtime {
     }
 
     /// Sets property `key` on `val` respecting descriptors, inherited setters,
-    /// `writable`, `extensible`, array `length`/indices, and `strict` mode.
+    /// `writable`, `extensible`, array `length`/indices, Proxy traps, and `strict` mode.
     pub fn set_property_sym(
         &mut self,
         val: JsValue,
         key: SymId,
         new_val: JsValue,
+        strict: bool,
+    ) -> JsResult<bool> {
+        self.set_property_sym_with_receiver(val, key, new_val, val, strict)
+    }
+
+    /// Sets property `key` on `val` with explicit `receiver` (ECMA-262 `[[Set]](P, V, Receiver)`).
+    pub fn set_property_sym_with_receiver(
+        &mut self,
+        val: JsValue,
+        key: SymId,
+        new_val: JsValue,
+        receiver: JsValue,
         strict: bool,
     ) -> JsResult<bool> {
         if val.is_nullish() {
@@ -965,8 +983,22 @@ impl Runtime {
             return Ok(false);
         };
 
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let ok = crate::proxy::proxy_set(self, obj_ref, key, new_val, receiver)?;
+            if !ok && strict {
+                let k = self.format_key(key);
+                self.throw_type_error(&format!(
+                    "'set' on proxy: trap returned falsish for property '{k}'"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(ok);
+        }
+
+        let same_receiver = receiver.to_bits() == val.to_bits();
+
         // Handle `__proto__` mutation cleanly (only when `Object.prototype` is in chain).
-        if key == SYM_PROTO && self.inherits_from_object_proto(obj_ref) {
+        if key == SYM_PROTO && same_receiver && self.inherits_from_object_proto(obj_ref) {
             let new_proto = if new_val.is_null() {
                 None
             } else if let Some(p) = new_val.as_object_ref() {
@@ -984,8 +1016,8 @@ impl Runtime {
             return Ok(true);
         }
 
-        // Array exotic `length` and numeric element writes.
-        if self.heap.get_object(obj_ref).is_array() {
+        // Array exotic `length` and numeric element writes (when receiver is this array).
+        if same_receiver && self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
                 let n = self.to_number(new_val)?;
                 let new_len = to_uint32(n);
@@ -1030,8 +1062,11 @@ impl Runtime {
                     }
                     return Ok(false);
                 }
-                self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
-                return Ok(true);
+                if same_receiver {
+                    self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
+                    return Ok(true);
+                }
+                return self.ordinary_set_on_receiver(receiver, key, new_val, strict);
             }
             if let Some(acc_ref) = slot.as_accessor_ref() {
                 let (_, setter) = self.heap.get_accessor(acc_ref);
@@ -1045,12 +1080,12 @@ impl Runtime {
                     }
                     return Ok(false);
                 }
-                self.call_value(setter, val, &[new_val])?;
+                self.call_value(setter, receiver, &[new_val])?;
                 return Ok(true);
             }
         }
 
-        // Check prototype chain for inherited setters or non-writable data properties.
+        // Check prototype chain for inherited setters, Proxy traps, or non-writable data properties.
         let mut cur = self.heap.get_object(obj_ref).proto;
         let mut hops = 0usize;
         while let Some(proto_ref) = cur {
@@ -1058,6 +1093,17 @@ impl Runtime {
                 break;
             }
             hops += 1;
+            if matches!(self.heap.get_object(proto_ref).kind, ObjectKind::Proxy(_)) {
+                let ok = crate::proxy::proxy_set(self, proto_ref, key, new_val, receiver)?;
+                if !ok && strict {
+                    let k = self.format_key(key);
+                    self.throw_type_error(&format!(
+                        "'set' on proxy: trap returned falsish for property '{k}'"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(ok);
+            }
             let (shape, next_proto) = {
                 let o = self.heap.get_object(proto_ref);
                 (o.shape, o.proto)
@@ -1089,11 +1135,15 @@ impl Runtime {
                         }
                         return Ok(false);
                     }
-                    self.call_value(setter, val, &[new_val])?;
+                    self.call_value(setter, receiver, &[new_val])?;
                     return Ok(true);
                 }
             }
             cur = next_proto;
+        }
+
+        if !same_receiver {
+            return self.ordinary_set_on_receiver(receiver, key, new_val, strict);
         }
 
         if !self.heap.get_object(obj_ref).extensible {
@@ -1108,6 +1158,84 @@ impl Runtime {
         }
 
         self.define_own_data_property(obj_ref, key, new_val, PropertyAttrs::DATA_DEFAULT);
+        Ok(true)
+    }
+
+    fn ordinary_set_on_receiver(
+        &mut self,
+        receiver: JsValue,
+        key: SymId,
+        new_val: JsValue,
+        strict: bool,
+    ) -> JsResult<bool> {
+        let Some(recv_ref) = receiver.as_object_ref() else {
+            return Ok(false);
+        };
+        if matches!(self.heap.get_object(recv_ref).kind, ObjectKind::Proxy(_)) {
+            let desc = self.alloc_ordinary_object();
+            let desc_ref = desc.as_object_ref().unwrap();
+            let saved = self.shadow.sp();
+            if self.shadow.push(desc).is_none() || self.shadow.push(new_val).is_none() {
+                self.shadow.pop_to(saved);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let existing = crate::proxy::mop_get_own_property_descriptor(self, recv_ref, key)?;
+            self.define_own_data_property(
+                desc_ref,
+                SYM_VALUE,
+                new_val,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            if existing.is_undefined() {
+                self.define_own_data_property(
+                    desc_ref,
+                    SYM_WRITABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    desc_ref,
+                    SYM_ENUMERABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    desc_ref,
+                    SYM_CONFIGURABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+            }
+            let ok = crate::proxy::mop_define_own_property(self, recv_ref, key, desc);
+            self.shadow.pop_to(saved);
+            return ok;
+        }
+        let shape = self.heap.get_object(recv_ref).shape;
+        if let Some(prop) = self.shapes.lookup(shape, key) {
+            let slot = self.heap.get_object(recv_ref).slots[prop.slot as usize];
+            if slot.as_accessor_ref().is_some() || !prop.attrs.writable() {
+                if strict {
+                    let k = self.format_key(key);
+                    self.throw_type_error(&format!("Cannot assign to read only property '{k}'"));
+                    return Err(JsThrow);
+                }
+                return Ok(false);
+            }
+            self.heap.get_object_mut(recv_ref).slots[prop.slot as usize] = new_val;
+            return Ok(true);
+        }
+        if !self.heap.get_object(recv_ref).extensible {
+            if strict {
+                let k = self.format_key(key);
+                self.throw_type_error(&format!(
+                    "Cannot add property '{k}', object is not extensible"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(false);
+        }
+        self.define_own_data_property(recv_ref, key, new_val, PropertyAttrs::DATA_DEFAULT);
         Ok(true)
     }
 
@@ -1171,6 +1299,17 @@ impl Runtime {
         let Some(obj_ref) = val.as_object_ref() else {
             return Ok(true);
         };
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let ok = crate::proxy::proxy_delete(self, obj_ref, key)?;
+            if !ok && strict {
+                let k = self.format_key(key);
+                self.throw_type_error(&format!(
+                    "'deleteProperty' on proxy: trap returned falsish for property '{k}'"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(ok);
+        }
         if self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
                 if strict {
@@ -1259,7 +1398,7 @@ impl Runtime {
             return Err(JsThrow);
         };
         let sym = self.to_property_key(key_val)?;
-        Ok(self.has_property_sym(obj_ref, sym))
+        crate::proxy::mop_has_property(self, obj_ref, sym)
     }
 
     /// ECMA-262 `GetMethod(V, P)`.
@@ -1571,8 +1710,79 @@ impl Runtime {
         false
     }
 
-    /// Collects own enumerable string keys (array indices first, then shape order).
-    pub fn own_enumerable_keys(&self, obj_ref: GcRef) -> Vec<String> {
+    /// Collects all own property keys (array indices, string keys, then Symbol
+    /// keys) of an ordinary object in ECMA-262 `OrdinaryOwnPropertyKeys` order.
+    pub fn ordinary_own_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
+        let mut keys = Vec::new();
+        let mut array_indices: Vec<usize> = Vec::new();
+        let mut is_array = false;
+        if let ObjectKind::Array(elems) = &self.heap.get_object(obj_ref).kind {
+            is_array = true;
+            for (i, v) in elems.iter().enumerate() {
+                if !v.is_empty() {
+                    array_indices.push(i);
+                }
+            }
+        }
+        for i in array_indices {
+            let s = i.to_string();
+            keys.push(self.interner.intern(&s));
+        }
+        let mut idx_props: Vec<(usize, SymId)> = Vec::new();
+        let mut str_props: Vec<SymId> = Vec::new();
+        let mut sym_props: Vec<SymId> = Vec::new();
+        let obj = self.heap.get_object(obj_ref);
+        let shape = self.shapes.get(obj.shape);
+        for p in &shape.props {
+            if obj
+                .slots
+                .get(p.slot as usize)
+                .is_some_and(|v| !v.is_empty())
+            {
+                if p.key.is_symbol() {
+                    sym_props.push(p.key);
+                } else if let Some(s) = self.interner.try_get(p.key)
+                    && let Some(idx) = parse_array_index_str(s)
+                {
+                    idx_props.push((idx, p.key));
+                } else {
+                    str_props.push(p.key);
+                }
+            }
+        }
+        idx_props.sort_by_key(|&(i, _)| i);
+        for (_, sym) in idx_props {
+            if !keys.contains(&sym) {
+                keys.push(sym);
+            }
+        }
+        if is_array && !str_props.contains(&SYM_LENGTH) {
+            keys.push(SYM_LENGTH);
+        }
+        keys.extend(str_props);
+        keys.extend(sym_props);
+        keys
+    }
+
+    /// Collects own enumerable string keys (honoring Proxy `ownKeys` and `getOwnPropertyDescriptor`).
+    pub fn own_enumerable_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<String>> {
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
+            let mut out = Vec::new();
+            for sym in all {
+                if sym.is_symbol() {
+                    continue;
+                }
+                let desc = crate::proxy::mop_get_own_property_descriptor(self, obj_ref, sym)?;
+                if !desc.is_undefined() {
+                    let en = self.get_property_sym(desc, SYM_ENUMERABLE)?;
+                    if self.to_boolean(en) {
+                        out.push(self.interner.get(sym).to_owned());
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let mut keys = Vec::new();
         let obj = self.heap.get_object(obj_ref);
         if let ObjectKind::Array(elems) = &obj.kind {
@@ -1594,12 +1804,26 @@ impl Runtime {
                 keys.push(self.interner.get(p.key).to_owned());
             }
         }
-        keys
+        Ok(keys)
     }
 
     /// Collects own enumerable property keys (array indices, string keys, then
-    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order.
-    pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
+    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order, honoring Proxies.
+    pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<SymId>> {
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
+            let mut out = Vec::new();
+            for sym in all {
+                let desc = crate::proxy::mop_get_own_property_descriptor(self, obj_ref, sym)?;
+                if !desc.is_undefined() {
+                    let en = self.get_property_sym(desc, SYM_ENUMERABLE)?;
+                    if self.to_boolean(en) {
+                        out.push(sym);
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let mut keys = Vec::new();
         let live_indices: Vec<usize> = match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => elems
@@ -1631,7 +1855,7 @@ impl Runtime {
             }
         }
         keys.extend(sym_keys);
-        keys
+        Ok(keys)
     }
 
     /// Collects all own Symbol property keys (enumerable and non-enumerable) in insertion order.
@@ -1652,10 +1876,10 @@ impl Runtime {
         out
     }
 
-    /// Collects all own + inherited enumerable keys for `for..in`.
-    pub fn for_in_keys(&self, val: JsValue) -> Vec<String> {
+    /// Collects all own + inherited enumerable keys for `for..in` (honoring Proxy traps).
+    pub fn for_in_keys(&mut self, val: JsValue) -> JsResult<Vec<String>> {
         if val.is_nullish() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -1674,31 +1898,47 @@ impl Runtime {
                 break;
             }
             hops += 1;
-            for k in self.own_enumerable_keys(r) {
+            for k in self.own_enumerable_keys(r)? {
                 if seen.insert(k.clone()) {
                     out.push(k);
                 }
             }
-            cur = self.heap.get_object(r).proto;
+            cur = crate::proxy::mop_get_prototype_of(self, r)?;
         }
-        out
+        Ok(out)
     }
 
-    /// Implements `Object.defineProperty(obj, key, desc)`.
+    /// Implements `Object.defineProperty(obj, key, desc)` (throws `TypeError` on rejection).
     pub fn define_property_from_desc(
         &mut self,
         obj_ref: GcRef,
         key: SymId,
         desc: JsValue,
     ) -> JsResult<()> {
+        if !crate::proxy::mop_define_own_property(self, obj_ref, key, desc)? {
+            let k = self.format_key(key);
+            self.throw_type_error(&format!("Cannot define property '{k}'"));
+            return Err(JsThrow);
+        }
+        Ok(())
+    }
+
+    /// Ordinary `[[DefineOwnProperty]]` returning `Ok(false)` on descriptor/extensibility
+    /// rejection (throwing only on invalid descriptor objects per `ToPropertyDescriptor`).
+    pub fn ordinary_define_own_property(
+        &mut self,
+        obj_ref: GcRef,
+        key: SymId,
+        desc: JsValue,
+    ) -> JsResult<bool> {
         let Some(desc_ref) = desc.as_object_ref() else {
             self.throw_type_error("Property description must be an object");
             return Err(JsThrow);
         };
-        let has_get = self.has_property_sym(desc_ref, SYM_GET);
-        let has_set = self.has_property_sym(desc_ref, SYM_SET);
-        let has_value = self.has_property_sym(desc_ref, SYM_VALUE);
-        let has_writable = self.has_property_sym(desc_ref, SYM_WRITABLE);
+        let has_get = crate::proxy::mop_has_property(self, desc_ref, SYM_GET)?;
+        let has_set = crate::proxy::mop_has_property(self, desc_ref, SYM_SET)?;
+        let has_value = crate::proxy::mop_has_property(self, desc_ref, SYM_VALUE)?;
+        let has_writable = crate::proxy::mop_has_property(self, desc_ref, SYM_WRITABLE)?;
         if (has_get || has_set) && (has_value || has_writable) {
             self.throw_type_error(
                 "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
@@ -1710,17 +1950,16 @@ impl Runtime {
         let existing = self.shapes.lookup(shape, key);
 
         if existing.is_none() && !self.heap.get_object(obj_ref).extensible {
-            self.throw_type_error("Cannot define property on non-extensible object");
-            return Err(JsThrow);
+            return Ok(false);
         }
 
-        let enumerable = if self.has_property_sym(desc_ref, SYM_ENUMERABLE) {
+        let enumerable = if crate::proxy::mop_has_property(self, desc_ref, SYM_ENUMERABLE)? {
             let v = self.get_property_sym(desc, SYM_ENUMERABLE)?;
             self.to_boolean(v)
         } else {
             existing.is_some_and(|p| p.attrs.enumerable())
         };
-        let configurable = if self.has_property_sym(desc_ref, SYM_CONFIGURABLE) {
+        let configurable = if crate::proxy::mop_has_property(self, desc_ref, SYM_CONFIGURABLE)? {
             let v = self.get_property_sym(desc, SYM_CONFIGURABLE)?;
             self.to_boolean(v)
         } else {
@@ -1731,12 +1970,13 @@ impl Runtime {
             && !ex.attrs.configurable()
         {
             if configurable || enumerable != ex.attrs.enumerable() {
-                self.throw_type_error("Cannot redefine non-configurable property");
-                return Err(JsThrow);
+                return Ok(false);
             }
-            if (has_get || has_set) != ex.attrs.is_accessor() {
-                self.throw_type_error("Cannot redefine non-configurable property");
-                return Err(JsThrow);
+            if (has_get || has_set) && !ex.attrs.is_accessor() {
+                return Ok(false);
+            }
+            if (has_value || has_writable) && ex.attrs.is_accessor() {
+                return Ok(false);
             }
         }
 
@@ -1783,6 +2023,19 @@ impl Runtime {
             } else {
                 JsValue::UNDEFINED
             };
+            if let Some(ex) = existing
+                && !ex.attrs.configurable()
+                && let Some(acc_ref) =
+                    self.heap.get_object(obj_ref).slots[ex.slot as usize].as_accessor_ref()
+            {
+                let (old_g, old_s) = self.heap.get_accessor(acc_ref);
+                if (has_get && !self.same_value(old_g, getter))
+                    || (has_set && !self.same_value(old_s, setter))
+                {
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(false);
+                }
+            }
             self.shadow.pop_to(saved_sp);
             self.define_own_accessor_property(
                 obj_ref,
@@ -1815,13 +2068,11 @@ impl Runtime {
                 && !ex.attrs.writable()
             {
                 if writable {
-                    self.throw_type_error("Cannot redefine non-configurable property");
-                    return Err(JsThrow);
+                    return Ok(false);
                 }
                 let old = self.heap.get_object(obj_ref).slots[ex.slot as usize];
                 if !old.is_special_slot() && !self.same_value(old, value) {
-                    self.throw_type_error("Cannot redefine non-configurable property");
-                    return Err(JsThrow);
+                    return Ok(false);
                 }
             }
             self.define_own_data_property(
@@ -1831,7 +2082,7 @@ impl Runtime {
                 PropertyAttrs::new(writable, enumerable, configurable),
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Implements `Object.getOwnPropertyDescriptor(obj, key)`.
@@ -2002,6 +2253,21 @@ impl Runtime {
     pub fn is_callable(&self, val: JsValue) -> bool {
         val.as_object_ref()
             .is_some_and(|r| self.heap.get_object(r).is_callable())
+    }
+
+    pub fn is_constructor(&self, val: JsValue) -> bool {
+        let Some(r) = val.as_object_ref() else {
+            return false;
+        };
+        match &self.heap.get_object(r).kind {
+            ObjectKind::Function(JsFunction::Compiled { is_constructor, .. })
+            | ObjectKind::Function(JsFunction::Native { is_constructor, .. }) => *is_constructor,
+            ObjectKind::Function(JsFunction::Bound { target, .. }) => {
+                self.is_constructor(JsValue::from_object(*target))
+            }
+            ObjectKind::Proxy(p) => p.is_constructor,
+            _ => false,
+        }
     }
 
     #[inline]
@@ -2570,6 +2836,20 @@ impl Runtime {
             self.throw_type_error("Value is not a function");
             return Err(JsThrow);
         };
+        if let ObjectKind::Proxy(p) = &self.heap.get_object(fn_ref).kind {
+            if !p.is_callable {
+                self.throw_type_error("Proxy target is not callable");
+                return Err(JsThrow);
+            }
+            if self.call_depth >= MAX_CALL_DEPTH {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.call_depth += 1;
+            let res = crate::proxy::proxy_call(self, fn_ref, this_arg, args);
+            self.call_depth -= 1;
+            return res;
+        }
         let func = match &self.heap.get_object(fn_ref).kind {
             ObjectKind::Function(f) => f.clone(),
             _ => {
@@ -2935,6 +3215,13 @@ impl Runtime {
                 self.pending_exception = err;
                 Err(JsThrow)
             }
+            JsFunction::ProxyRevoke { proxy } => {
+                if let ObjectKind::Proxy(p) = &mut self.heap.get_object_mut(proxy).kind {
+                    p.target = None;
+                    p.handler = None;
+                }
+                Ok(JsValue::UNDEFINED)
+            }
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
@@ -2942,10 +3229,33 @@ impl Runtime {
     }
 
     pub fn construct_value(&mut self, callee: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+        self.construct_value_with_new_target(callee, args, callee)
+    }
+
+    pub fn construct_value_with_new_target(
+        &mut self,
+        callee: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> JsResult<JsValue> {
         let Some(fn_ref) = callee.as_object_ref() else {
             self.throw_type_error("Value is not a constructor");
             return Err(JsThrow);
         };
+        if let ObjectKind::Proxy(p) = &self.heap.get_object(fn_ref).kind {
+            if !p.is_constructor {
+                self.throw_type_error("Proxy target is not a constructor");
+                return Err(JsThrow);
+            }
+            if self.call_depth >= MAX_CALL_DEPTH {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.call_depth += 1;
+            let res = crate::proxy::proxy_construct(self, fn_ref, args, new_target);
+            self.call_depth -= 1;
+            return res;
+        }
         let func = match &self.heap.get_object(fn_ref).kind {
             ObjectKind::Function(f) => f.clone(),
             _ => {
@@ -2958,7 +3268,8 @@ impl Runtime {
             return Err(JsThrow);
         }
         let ctor_saved_sp = self.shadow.sp();
-        let mut root_ok = self.shadow.push(callee).is_some();
+        let mut root_ok =
+            self.shadow.push(callee).is_some() && self.shadow.push(new_target).is_some();
         for &a in args {
             root_ok = root_ok && self.shadow.push(a).is_some();
         }
@@ -2978,7 +3289,17 @@ impl Runtime {
                     self.throw_type_error("Function is not a constructor");
                     Err(JsThrow)
                 } else {
-                    builtins::call_native(self, func, JsValue::UNDEFINED, args, true)
+                    let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
+                    // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`).
+                    if let Ok(v) = res
+                        && new_target.to_bits() != callee.to_bits()
+                        && let Some(obj_ref) = v.as_object_ref()
+                        && let Ok(nt_proto) = self.get_property_sym(new_target, SYM_PROTOTYPE)
+                        && let Some(p_ref) = nt_proto.as_object_ref()
+                    {
+                        self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                    }
+                    res
                 }
             }
             JsFunction::Bound {
@@ -2987,7 +3308,13 @@ impl Runtime {
                 let mut combined = Vec::with_capacity(bound_args.len() + args.len());
                 combined.extend_from_slice(&bound_args);
                 combined.extend_from_slice(args);
-                self.construct_value(JsValue::from_object(target), &combined)
+                let target_val = JsValue::from_object(target);
+                let next_nt = if new_target.to_bits() == callee.to_bits() {
+                    target_val
+                } else {
+                    new_target
+                };
+                self.construct_value_with_new_target(target_val, &combined, next_nt)
             }
             JsFunction::Compiled {
                 script_id,
@@ -2995,7 +3322,14 @@ impl Runtime {
                 env,
                 is_constructor,
                 ..
-            } => self.construct_compiled(callee, script_id, table_slot, env, is_constructor, args),
+            } => self.construct_compiled(
+                new_target,
+                script_id,
+                table_slot,
+                env,
+                is_constructor,
+                args,
+            ),
             JsFunction::PromiseResolve { .. }
             | JsFunction::PromiseAllElement { .. }
             | JsFunction::PromiseFinallyThunk { .. }
@@ -3005,7 +3339,8 @@ impl Runtime {
             | JsFunction::AsyncGenAwaitResume { .. }
             | JsFunction::AsyncGenAwaitReturnResume { .. }
             | JsFunction::AsyncFromSyncContinuation { .. }
-            | JsFunction::AsyncFromSyncCloseOnReject { .. } => {
+            | JsFunction::AsyncFromSyncCloseOnReject { .. }
+            | JsFunction::ProxyRevoke { .. } => {
                 self.throw_type_error("Function is not a constructor");
                 Err(JsThrow)
             }

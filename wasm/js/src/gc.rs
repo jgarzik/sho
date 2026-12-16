@@ -457,6 +457,22 @@ pub enum NativeFn {
     AsyncFromSyncIteratorProtoNext,
     AsyncFromSyncIteratorProtoReturn,
     AsyncFromSyncIteratorProtoThrow,
+    // Proxy & Reflect
+    ProxyCtor,
+    ProxyRevocable,
+    ReflectApply,
+    ReflectConstruct,
+    ReflectDefineProperty,
+    ReflectDeleteProperty,
+    ReflectGet,
+    ReflectGetOwnPropertyDescriptor,
+    ReflectGetPrototypeOf,
+    ReflectHas,
+    ReflectIsExtensible,
+    ReflectOwnKeys,
+    ReflectPreventExtensions,
+    ReflectSet,
+    ReflectSetPrototypeOf,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -522,6 +538,8 @@ pub enum JsFunction {
     AsyncFromSyncContinuation { done: bool },
     /// Internal reaction closing the wrapped sync iterator on awaited value rejection (ES2022).
     AsyncFromSyncCloseOnReject { sync_iter: JsValue },
+    /// Revocation function returned by `Proxy.revocable(target, handler)`.
+    ProxyRevoke { proxy: GcRef },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -750,6 +768,15 @@ pub struct RegExpStringIterData {
     pub done: bool,
 }
 
+/// Internal slots of an ES6 `Proxy` exotic object (ECMA-262 10.5).
+#[derive(Clone, Copy, Debug)]
+pub struct ProxyData {
+    pub target: Option<GcRef>,
+    pub handler: Option<GcRef>,
+    pub is_callable: bool,
+    pub is_constructor: bool,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -770,6 +797,7 @@ pub enum ObjectKind {
     AsyncGenerator(Box<AsyncGeneratorData>),
     AsyncFromSyncIterator(AsyncFromSyncIterData),
     Promise(PromiseData),
+    Proxy(Box<ProxyData>),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
@@ -822,7 +850,11 @@ impl JsObject {
 
     #[inline]
     pub fn is_callable(&self) -> bool {
-        matches!(self.kind, ObjectKind::Function(_))
+        match &self.kind {
+            ObjectKind::Function(_) => true,
+            ObjectKind::Proxy(p) => p.is_callable,
+            _ => false,
+        }
     }
 
     #[inline]
@@ -1249,6 +1281,17 @@ impl Heap {
                             }) => {
                                 if let Some(c) = sync_iter.as_gc_ref() {
                                     children.push(c);
+                                }
+                            }
+                            ObjectKind::Function(JsFunction::ProxyRevoke { proxy }) => {
+                                children.push(*proxy);
+                            }
+                            ObjectKind::Proxy(p) => {
+                                if let Some(t) = p.target {
+                                    children.push(t);
+                                }
+                                if let Some(h) = p.handler {
+                                    children.push(h);
                                 }
                             }
                             ObjectKind::BoxedPrimitive(v) => {

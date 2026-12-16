@@ -934,6 +934,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     );
 
     crate::regexp_builtins::install_regexp_builtins(rt);
+    crate::proxy::install_proxy_and_reflect(rt, global);
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
@@ -1135,7 +1136,7 @@ pub fn call_native(
             let props = arg(1);
             if !props.is_undefined() {
                 if let Some(props_ref) = props.as_object_ref() {
-                    let keys = rt.own_enumerable_property_keys(props_ref);
+                    let keys = rt.own_enumerable_property_keys(props_ref)?;
                     for sym in keys {
                         let desc = match rt.get_property_sym(props, sym) {
                             Ok(d) => d,
@@ -1186,7 +1187,7 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             if let Some(props_ref) = props_val.as_object_ref() {
-                let keys = rt.own_enumerable_property_keys(props_ref);
+                let keys = rt.own_enumerable_property_keys(props_ref)?;
                 let saved = rt.shadow.sp();
                 let mut pairs: Vec<(crate::value::SymId, JsValue)> = Vec::with_capacity(keys.len());
                 let res = (|| -> JsResult<()> {
@@ -1213,32 +1214,20 @@ pub fn call_native(
                 return Ok(JsValue::UNDEFINED);
             };
             let sym = rt.to_property_key(arg(1))?;
-            Ok(rt.get_own_property_descriptor(obj_ref, sym))
+            crate::proxy::mop_get_own_property_descriptor(rt, obj_ref, sym)
         }
         NativeFn::ObjectGetOwnPropertyNames => {
             let Some(obj_ref) = arg(0).as_object_ref() else {
                 rt.throw_type_error("Cannot convert undefined or null to object");
                 return Err(JsThrow);
             };
-            let mut names = Vec::new();
-            let obj = rt.heap.get_object(obj_ref);
-            if let ObjectKind::Array(elems) = &obj.kind {
-                for (i, v) in elems.iter().enumerate() {
-                    if !v.is_empty() {
-                        names.push(i.to_string());
-                    }
-                }
-                names.push("length".to_owned());
-            }
-            for p in &rt.shapes.get(obj.shape).props {
-                if let Some(s) = rt.interner.try_get(p.key) {
-                    names.push(s.to_owned());
-                }
-            }
+            let keys = crate::proxy::mop_own_property_keys(rt, obj_ref)?;
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
-            for s in names {
-                let sv = rt.alloc_string(s);
-                push_array_elem(rt, out_ref, sv);
+            for sym in keys {
+                if let Some(s) = rt.interner.try_get(sym) {
+                    let sv = rt.alloc_string(s.to_owned());
+                    push_array_elem(rt, out_ref, sv);
+                }
             }
             rt.shadow.pop_to(saved_sp);
             Ok(out_val)
@@ -1249,8 +1238,11 @@ pub fn call_native(
                 rt.throw_type_error("Cannot convert undefined or null to object");
                 return Err(JsThrow);
             }
-            let syms = if let Some(obj_ref) = v.as_object_ref() {
-                rt.own_symbol_keys(obj_ref)
+            let syms: Vec<u32> = if let Some(obj_ref) = v.as_object_ref() {
+                crate::proxy::mop_own_property_keys(rt, obj_ref)?
+                    .into_iter()
+                    .filter_map(|sym| sym.as_js_symbol())
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -1264,11 +1256,8 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             if let Some(obj_ref) = v.as_object_ref() {
-                Ok(rt
-                    .heap
-                    .get_object(obj_ref)
-                    .proto
-                    .map_or(JsValue::NULL, JsValue::from_object))
+                let p = crate::proxy::mop_get_prototype_of(rt, obj_ref)?;
+                Ok(p.map_or(JsValue::NULL, JsValue::from_object))
             } else if v.is_string() {
                 Ok(JsValue::from_object(rt.intrinsics.string_proto))
             } else if v.is_number() {
@@ -1291,22 +1280,15 @@ pub fn call_native(
             let new_proto = if proto.is_null() {
                 None
             } else if let Some(p) = proto.as_object_ref() {
-                if rt.is_proto_cycle(obj_ref, p) {
-                    rt.throw_type_error("Cyclic __proto__ value");
-                    return Err(JsThrow);
-                }
                 Some(p)
             } else {
                 rt.throw_type_error("Object prototype may only be an Object or null");
                 return Err(JsThrow);
             };
-            if !rt.heap.get_object(obj_ref).extensible
-                && rt.heap.get_object(obj_ref).proto != new_proto
-            {
-                rt.throw_type_error("Object is not extensible");
+            if !crate::proxy::mop_set_prototype_of(rt, obj_ref, new_proto)? {
+                rt.throw_type_error("Cannot set prototype of object");
                 return Err(JsThrow);
             }
-            rt.heap.get_object_mut(obj_ref).proto = new_proto;
             Ok(target)
         }
         NativeFn::ObjectKeys => {
@@ -1316,7 +1298,7 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             let keys = if let Some(obj_ref) = v.as_object_ref() {
-                rt.own_enumerable_keys(obj_ref)
+                rt.own_enumerable_keys(obj_ref)?
             } else if let Some(s_ref) = v.as_string_ref() {
                 (0..rt.heap.get_string(s_ref).utf16_len())
                     .map(|i| i.to_string())
@@ -1337,7 +1319,7 @@ pub fn call_native(
             let Some(obj_ref) = v.as_object_ref() else {
                 return Ok(rt.alloc_array(Vec::new()));
             };
-            let keys = rt.own_enumerable_keys(obj_ref);
+            let keys = rt.own_enumerable_keys(obj_ref)?;
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern(&k);
@@ -1358,7 +1340,7 @@ pub fn call_native(
             let Some(obj_ref) = v.as_object_ref() else {
                 return Ok(rt.alloc_array(Vec::new()));
             };
-            let keys = rt.own_enumerable_keys(obj_ref);
+            let keys = rt.own_enumerable_keys(obj_ref)?;
             let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
             for k in keys {
                 let sym = rt.interner.intern(&k);
@@ -1391,7 +1373,7 @@ pub fn call_native(
             }
             for &src in args.iter().skip(1) {
                 if let Some(src_ref) = src.as_object_ref() {
-                    let keys = rt.own_enumerable_property_keys(src_ref);
+                    let keys = rt.own_enumerable_property_keys(src_ref)?;
                     for sym in keys {
                         let val = rt.get_property_sym(src, sym)?;
                         rt.set_property_sym(target, sym, val, true)?;
@@ -1472,8 +1454,11 @@ pub fn call_native(
         }
         NativeFn::ObjectPreventExtensions => {
             let v = arg(0);
-            if let Some(obj_ref) = v.as_object_ref() {
-                rt.heap.get_object_mut(obj_ref).extensible = false;
+            if let Some(obj_ref) = v.as_object_ref()
+                && !crate::proxy::mop_prevent_extensions(rt, obj_ref)?
+            {
+                rt.throw_type_error("Cannot prevent extensions on object");
+                return Err(JsThrow);
             }
             Ok(v)
         }
@@ -1481,7 +1466,9 @@ pub fn call_native(
             let Some(obj_ref) = arg(0).as_object_ref() else {
                 return Ok(JsValue::FALSE);
             };
-            Ok(JsValue::from_bool(rt.heap.get_object(obj_ref).extensible))
+            Ok(JsValue::from_bool(crate::proxy::mop_is_extensible(
+                rt, obj_ref,
+            )?))
         }
         NativeFn::ObjectHasOwn => {
             let Some(obj_ref) = arg(0).as_object_ref() else {
@@ -1489,7 +1476,8 @@ pub fn call_native(
                 return Err(JsThrow);
             };
             let sym = rt.to_property_key(arg(1))?;
-            Ok(JsValue::from_bool(rt.has_own_property(obj_ref, sym)))
+            let desc = crate::proxy::mop_get_own_property_descriptor(rt, obj_ref, sym)?;
+            Ok(JsValue::from_bool(!desc.is_undefined()))
         }
         NativeFn::ObjectIs => Ok(JsValue::from_bool(rt.same_value(arg(0), arg(1)))),
         NativeFn::ObjectProtoHasOwnProperty => {
@@ -1499,7 +1487,8 @@ pub fn call_native(
             }
             let sym = rt.to_property_key(arg(0))?;
             if let Some(obj_ref) = this_arg.as_object_ref() {
-                Ok(JsValue::from_bool(rt.has_own_property(obj_ref, sym)))
+                let desc = crate::proxy::mop_get_own_property_descriptor(rt, obj_ref, sym)?;
+                Ok(JsValue::from_bool(!desc.is_undefined()))
             } else if let Some(s_ref) = this_arg.as_string_ref() {
                 if sym == SYM_LENGTH {
                     return Ok(JsValue::TRUE);
@@ -1753,11 +1742,10 @@ pub fn call_native(
             }
             Ok(rt.alloc_array(args.to_vec()))
         }
-        NativeFn::ArrayIsArray => Ok(JsValue::from_bool(
-            arg(0)
-                .as_object_ref()
-                .is_some_and(|r| rt.heap.get_object(r).is_array()),
-        )),
+        NativeFn::ArrayIsArray => Ok(JsValue::from_bool(crate::proxy::is_array_checked(
+            rt,
+            arg(0),
+        )?)),
         NativeFn::ArrayOf => Ok(rt.alloc_array(args.to_vec())),
         NativeFn::ArrayFrom => {
             let src = arg(0);
@@ -3598,6 +3586,23 @@ pub fn call_native(
         }
         NativeFn::AsyncFromSyncIteratorProtoThrow => {
             rt.async_from_sync_iterator_method(this_arg, GenResumeKind::Throw, args)
+        }
+        NativeFn::ProxyCtor
+        | NativeFn::ProxyRevocable
+        | NativeFn::ReflectApply
+        | NativeFn::ReflectConstruct
+        | NativeFn::ReflectDefineProperty
+        | NativeFn::ReflectDeleteProperty
+        | NativeFn::ReflectGet
+        | NativeFn::ReflectGetOwnPropertyDescriptor
+        | NativeFn::ReflectGetPrototypeOf
+        | NativeFn::ReflectHas
+        | NativeFn::ReflectIsExtensible
+        | NativeFn::ReflectOwnKeys
+        | NativeFn::ReflectPreventExtensions
+        | NativeFn::ReflectSet
+        | NativeFn::ReflectSetPrototypeOf => {
+            crate::proxy::call_proxy_or_reflect(rt, func, args, is_construct)
         }
         NativeFn::PromiseCtor => {
             let derived_ref = if !is_construct {

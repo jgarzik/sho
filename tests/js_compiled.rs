@@ -2131,3 +2131,135 @@ fn wtf16_js_string_storage_surrogates_and_codepoints() {
     );
     assert_eq!(out, "[true,true,true,true,true,true,true]");
 }
+
+#[test]
+fn es6_proxy_and_reflect_full_mop_and_invariants() {
+    let out = eval_one(
+        r#"
+        // 1. All 13 Proxy traps + Reflect forwarding
+        const log = [];
+        const target = function (x, y) { this.sum = x + y; return x * y; };
+        target.a = 10;
+        const p = new Proxy(target, {
+            getPrototypeOf(t) { log.push("getProto"); return Reflect.getPrototypeOf(t); },
+            setPrototypeOf(t, proto) { log.push("setProto"); return Reflect.setPrototypeOf(t, proto); },
+            isExtensible(t) { log.push("isExt"); return Reflect.isExtensible(t); },
+            preventExtensions(t) { log.push("prevExt"); return Reflect.preventExtensions(t); },
+            getOwnPropertyDescriptor(t, k) { log.push("getDesc:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+            defineProperty(t, k, d) { log.push("defProp:" + String(k)); return Reflect.defineProperty(t, k, d); },
+            has(t, k) { log.push("has:" + String(k)); return Reflect.has(t, k); },
+            get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); },
+            set(t, k, v, r) { log.push("set:" + String(k)); return Reflect.set(t, k, v, r); },
+            deleteProperty(t, k) { log.push("del:" + String(k)); return Reflect.deleteProperty(t, k); },
+            ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); },
+            apply(t, thisArg, args) { log.push("apply"); return Reflect.apply(t, thisArg, args); },
+            construct(t, args, nt) { log.push("construct"); return Reflect.construct(t, args, nt); },
+        });
+
+        const getA = p.a;
+        p.b = 20;
+        const hasB = "b" in p;
+        const delB = delete p.b;
+        const keys = Object.keys(p);
+        const callRes = p(6, 7);
+        const ctorRes = new p(3, 4);
+        const descA = Object.getOwnPropertyDescriptor(p, "a");
+        Object.defineProperty(p, "c", { value: 30, enumerable: true, configurable: true, writable: true });
+        const protoOk = Object.getPrototypeOf(p) === Function.prototype;
+        const extBefore = Object.isExtensible(p);
+        Object.preventExtensions(p);
+        const extAfter = Object.isExtensible(p);
+
+        const trapsOk =
+            typeof p === "function" &&
+            getA === 10 &&
+            hasB === true &&
+            delB === true &&
+            keys.includes("a") &&
+            callRes === 42 &&
+            ctorRes.sum === 7 &&
+            descA.value === 10 &&
+            p.c === 30 &&
+            protoOk &&
+            extBefore === true &&
+            extAfter === false &&
+            log.includes("get:a") &&
+            log.includes("set:b") &&
+            log.includes("has:b") &&
+            log.includes("del:b") &&
+            log.includes("ownKeys") &&
+            log.includes("apply") &&
+            log.includes("construct") &&
+            log.includes("getDesc:a") &&
+            log.includes("defProp:c") &&
+            log.includes("getProto") &&
+            log.includes("isExt") &&
+            log.includes("prevExt");
+
+        // 2. Proxy.revocable + revoked TypeError + Array.isArray unwrap
+        const rev = Proxy.revocable([1, 2], {});
+        const arrBefore = Array.isArray(rev.proxy);
+        rev.revoke();
+        rev.revoke(); // idempotent
+        let revGetErr = false, revIsArrErr = false;
+        try { rev.proxy.x; } catch (e) { revGetErr = e instanceof TypeError; }
+        try { Array.isArray(rev.proxy); } catch (e) { revIsArrErr = e instanceof TypeError; }
+        const revOk = arrBefore && revGetErr && revIsArrErr;
+
+        // 3. Proxy invariants enforcement
+        const frozen = Object.freeze({ fixed: 99 });
+        const badProxy = new Proxy(frozen, {
+            get() { return 100; },
+            has() { return false; },
+            deleteProperty() { return true; },
+            isExtensible() { return true; },
+            ownKeys() { return []; },
+        });
+        let invGet = false, invHas = false, invDel = false, invExt = false, invKeys = false;
+        try { badProxy.fixed; } catch (e) { invGet = e instanceof TypeError; }
+        try { "fixed" in badProxy; } catch (e) { invHas = e instanceof TypeError; }
+        try { delete badProxy.fixed; } catch (e) { invDel = e instanceof TypeError; }
+        try { Object.isExtensible(badProxy); } catch (e) { invExt = e instanceof TypeError; }
+        try { Reflect.ownKeys(badProxy); } catch (e) { invKeys = e instanceof TypeError; }
+        const invOk = invGet && invHas && invDel && invExt && invKeys;
+
+        // 4. Reflect.construct with custom newTarget + Reflect.get/set receiver + Reflect.toStringTag
+        function Base(v) { this.v = v; }
+        function Sub() {}
+        Sub.prototype.tag = "sub";
+        const inst = Reflect.construct(Base, [55], Sub);
+        const recObj = { get x() { return this.y * 2; }, set x(v) { this.y = v + 1; }, y: 3 };
+        const altRec = { y: 10 };
+        const reflGetRec = Reflect.get(recObj, "x", altRec);
+        Reflect.set(recObj, "x", 20, altRec);
+        const reflOk =
+            inst instanceof Sub &&
+            inst.v === 55 &&
+            inst.tag === "sub" &&
+            reflGetRec === 20 &&
+            altRec.y === 21 &&
+            Object.prototype.toString.call(Reflect) === "[object Reflect]";
+
+        // 5. Proxy as prototype, for..in, JSON.stringify, Proxy() without new
+        const protoProxy = new Proxy({ inherited: 123 }, {
+            get(t, k, r) { return k === "magic" ? r.own + 1 : Reflect.get(t, k, r); }
+        });
+        const child = Object.create(protoProxy);
+        child.own = 41;
+        const forInCollected = [];
+        for (const k in child) forInCollected.push(k);
+        let noNewErr = false;
+        try { Proxy({}, {}); } catch (e) { noNewErr = e instanceof TypeError; }
+        const miscOk =
+            child.magic === 42 &&
+            child.inherited === 123 &&
+            forInCollected.includes("own") &&
+            forInCollected.includes("inherited") &&
+            JSON.stringify(new Proxy({ a: 1, b: 2 }, {})) === '{"a":1,"b":2}' &&
+            noNewErr;
+
+        JSON.stringify([trapsOk, revOk, invOk, reflOk, miscOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true]");
+}

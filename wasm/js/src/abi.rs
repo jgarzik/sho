@@ -605,7 +605,9 @@ pub extern "C" fn js_rt_object_spread(rt_ptr: u32, dst_slot: u32, src_slot: u32)
         let Some(src_ref) = src.as_object_ref() else {
             return 0;
         };
-        let keys = rt.own_enumerable_property_keys(src_ref);
+        let Ok(keys) = rt.own_enumerable_property_keys(src_ref) else {
+            return 1;
+        };
         for key in keys {
             let Ok(v) = rt.get_property_sym(src, key) else {
                 return 1;
@@ -828,7 +830,9 @@ pub extern "C" fn js_rt_get_super_prop(
 pub extern "C" fn js_rt_for_in_keys(rt_ptr: u32, obj_slot: u32, dst_arr: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(obj_slot as usize);
-        let keys = rt.for_in_keys(val);
+        let Ok(keys) = rt.for_in_keys(val) else {
+            return 1;
+        };
         // Root the destination array in `dst_arr` BEFORE allocating key strings.
         let arr = rt.alloc_array(Vec::new());
         let arr_ref = arr.as_object_ref().unwrap();
@@ -1449,7 +1453,9 @@ pub extern "C" fn js_rt_object_rest(
         let out_ref = out_obj.as_object_ref().unwrap();
         rt.shadow.set(dst as usize, out_obj);
         if let Some(src_ref) = src.as_object_ref() {
-            let keys = rt.own_enumerable_property_keys(src_ref);
+            let Ok(keys) = rt.own_enumerable_property_keys(src_ref) else {
+                return 1;
+            };
             for k in keys {
                 if excluded_syms.contains(&k) {
                     continue;

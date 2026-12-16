@@ -94,23 +94,40 @@ fn stringify_value_rooted(
         return Err(JsThrow);
     }
 
-    let res = if rt.heap.get_object(obj_ref).is_array() {
-        let len = match &rt.heap.get_object(obj_ref).kind {
-            ObjectKind::Array(elems) => elems.len(),
-            _ => 0,
+    let is_arr = match crate::proxy::is_array_checked(rt, val) {
+        Ok(b) => b,
+        Err(JsThrow) => {
+            stack.remove(&obj_ref);
+            return Err(JsThrow);
+        }
+    };
+    let res = if is_arr {
+        let len_val = match rt.get_property_sym(val, crate::intern::SYM_LENGTH) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                stack.remove(&obj_ref);
+                return Err(JsThrow);
+            }
+        };
+        let len = match rt.to_number(len_val) {
+            Ok(n) if n > 0.0 && n.is_finite() => n.min(1_000_000.0) as usize,
+            Ok(_) => 0,
+            Err(JsThrow) => {
+                stack.remove(&obj_ref);
+                return Err(JsThrow);
+            }
         };
         let mut out = String::from("[");
         for i in 0..len {
             if i > 0 {
                 out.push(',');
             }
-            let elem = match &rt.heap.get_object(obj_ref).kind {
-                ObjectKind::Array(elems) => elems
-                    .get(i)
-                    .copied()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(JsValue::UNDEFINED),
-                _ => JsValue::UNDEFINED,
+            let elem = match rt.get_property_val(val, JsValue::from_number(i as f64)) {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    stack.remove(&obj_ref);
+                    return Err(JsThrow);
+                }
             };
             match stringify_inner(rt, elem, stack)? {
                 Some(s) => out.push_str(&s),
@@ -120,24 +137,21 @@ fn stringify_value_rooted(
         out.push(']');
         Ok(Some(out))
     } else {
-        // Snapshot own enumerable string property keys in shape order (excluding symbols).
-        let keys: Vec<(String, crate::value::SymId)> = {
-            let obj = rt.heap.get_object(obj_ref);
-            let shape = rt.shapes.get(obj.shape);
-            shape
-                .props
-                .iter()
-                .filter(|p| {
-                    p.attrs.enumerable()
-                        && obj
-                            .slots
-                            .get(p.slot as usize)
-                            .is_some_and(|v| !v.is_empty())
-                        && !p.key.is_symbol()
-                })
-                .map(|p| (rt.interner.get(p.key).to_owned(), p.key))
-                .collect()
+        // Snapshot own enumerable string property keys (honoring Proxy traps).
+        let key_names = match rt.own_enumerable_keys(obj_ref) {
+            Ok(k) => k,
+            Err(JsThrow) => {
+                stack.remove(&obj_ref);
+                return Err(JsThrow);
+            }
         };
+        let keys: Vec<(String, crate::value::SymId)> = key_names
+            .into_iter()
+            .map(|k| {
+                let sym = rt.interner.intern(&k);
+                (k, sym)
+            })
+            .collect();
         let mut out = String::from("{");
         let mut first = true;
         for (key_str, sym) in keys {

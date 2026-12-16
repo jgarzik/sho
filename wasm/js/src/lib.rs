@@ -18,6 +18,7 @@ pub mod js_string;
 pub mod json;
 pub mod lexer;
 pub mod parser;
+pub mod proxy;
 pub mod regexp_bridge;
 pub mod regexp_builtins;
 pub mod runtime;
