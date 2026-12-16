@@ -243,15 +243,20 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   `f64`, 50-bit biased `Int50`, WTF-16 `JsString`, and arbitrary-precision
   `BigInt`), compact 8-byte object property slots with GC-boxed accessor
   pairs, fixed linear-memory shadow root stack, arena tracing mark-sweep GC
-  with ephemeron `WeakMap`/`WeakSet` collection and byte-budget triggers,
-  hidden-class shapes with bit-tagged Symbol keys, full ES6 `Proxy`/`Reflect`
-  MOP traps and invariants, `Date` over `OP_CLOCK_NOW`, `ArrayBuffer`,
-  `DataView`, and all 11 TypedArrays, `new.target`, ES2018 tagged templates
-  and `String.raw`, direct `eval` lexical scoping, ES6 iterator protocol,
-  compiled WASM state-machine generators (`function*`/`yield`/`yield*`),
-  ES2017+ `async`/`await` and ES2018 async iteration, `Promise` microtasks
-  and `OP_TIMEOUT` timer event loop (`setTimeout`/`setInterval`/
-  `queueMicrotask`), ES modules (`import`/`export`, live bindings, cycles,
-  dynamic `import()`), TC39 `ShadowRealm`, the `WebAssembly` JS API backed
-  by `sho.ring_enter`, ES2024 `RegExp` hooks backed by `sho_regexp.wasm` +
-  `sho_unicode.wasm`, and dynamic compilation over `sho.ring_enter`.
+  with ephemeron `WeakMap`/`WeakSet` collection, ES2021 `WeakRef`/
+  `FinalizationRegistry`, and byte-budget triggers, hidden-class shapes with
+  bit-tagged Symbol keys, ES2022 class public/private fields, private
+  methods/accessors, `#x in obj` brand checks, and `static { ... }` blocks,
+  full ES6 `Proxy`/`Reflect` MOP traps and invariants, `Date` over
+  `OP_CLOCK_NOW`, `ArrayBuffer`, `SharedArrayBuffer`, `Atomics`, `DataView`,
+  and all 11 TypedArrays, foundational ECMA-402 `Intl` (`en`/`en-US`/`und`,
+  UTC/fixed offsets) and ES2026 `Temporal` (ISO-8601, UTC/fixed offsets),
+  `new.target`, ES2018 tagged templates and `String.raw`, direct `eval`
+  lexical scoping, ES6 iterator protocol, compiled WASM state-machine
+  generators (`function*`/`yield`/`yield*`), ES2017+ `async`/`await` and
+  ES2018 async iteration, `Promise` microtasks and `OP_TIMEOUT` timer event
+  loop (`setTimeout`/`setInterval`/`queueMicrotask`), ES modules
+  (`import`/`export`, live bindings, cycles, dynamic `import()`), TC39
+  `ShadowRealm`, the `WebAssembly` JS API backed by `sho.ring_enter`, ES2024
+  `RegExp` hooks backed by `sho_regexp.wasm` + `sho_unicode.wasm`, and
+  dynamic compilation over `sho.ring_enter`.

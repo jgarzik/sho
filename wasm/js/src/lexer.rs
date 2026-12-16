@@ -1197,7 +1197,11 @@ fn is_ident_start_byte(b: u8) -> bool {
 
 #[inline]
 fn is_ident_start_char(ch: char) -> bool {
-    ch.is_alphabetic() || ch == '_' || ch == '$'
+    ch.is_alphabetic()
+        || matches!(
+            ch,
+            '_' | '$' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
+        )
 }
 
 #[inline]
@@ -1222,5 +1226,16 @@ fn push_str_normalized_u16(out: &mut Vec<u16>, s: &str) {
 
 #[inline]
 fn is_ident_continue_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '\u{200C}' || ch == '\u{200D}'
+    is_ident_start_char(ch)
+        || ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '\u{200C}'
+                | '\u{200D}'
+                | '\u{00B7}'
+                | '\u{0387}'
+                | '\u{0300}'..='\u{036F}'
+                | '\u{1369}'..='\u{1371}'
+                | '\u{19DA}'
+        )
 }

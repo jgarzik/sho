@@ -1020,7 +1020,12 @@ fn parse_temporal_tz(tz: &str) -> Result<(String, i64), String> {
     {
         return Ok(("UTC".to_owned(), 0));
     }
-    if let Ok((canon, offset_ns)) = parse_utc_offset(tz) {
+    // Time zone identifiers only allow ±HH:MM (minute-precision offsets), never sub-minute seconds.
+    let b = tz.as_bytes();
+    let is_minute_offset = (b.len() == 6 && (b[0] == b'+' || b[0] == b'-') && b[3] == b':')
+        || (b.len() == 5 && (b[0] == b'+' || b[0] == b'-'))
+        || (b.len() == 3 && (b[0] == b'+' || b[0] == b'-'));
+    if is_minute_offset && let Ok((canon, offset_ns)) = parse_utc_offset(tz) {
         return Ok((canon, offset_ns));
     }
     Err(format!(
@@ -1428,6 +1433,8 @@ struct ParsedIso {
     offset_ns: Option<i64>,
     has_z: bool,
     tz_annotation: Option<String>,
+    calendar_annotation: Option<String>,
+    calendar_critical: bool,
 }
 
 fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
@@ -1437,6 +1444,8 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
     // Split bracketed annotations `[...]` at the end
     let mut main = raw;
     let mut tz_annotation: Option<String> = None;
+    let mut calendar_annotation: Option<String> = None;
+    let mut calendar_critical = false;
     let mut annotations: Vec<&str> = Vec::new();
     while main.ends_with(']') {
         let Some(open) = main.rfind('[') else {
@@ -1447,10 +1456,30 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
     }
     annotations.reverse();
     for (idx, ann) in annotations.iter().enumerate() {
+        let is_critical = ann.starts_with('!');
         let trimmed = ann.strip_prefix('!').unwrap_or(ann);
         if let Some((k, v)) = trimmed.split_once('=') {
+            if k.is_empty()
+                || !k.as_bytes()[0].is_ascii_lowercase()
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+            {
+                return Err(format!("Invalid RFC 9557 annotation key `{k}`"));
+            }
+            if v.is_empty() {
+                return Err(format!("Empty RFC 9557 annotation value for `{k}`"));
+            }
             if k == "u-ca" {
-                check_calendar(v)?;
+                if calendar_annotation.is_some() && is_critical {
+                    return Err("Duplicate critical calendar annotation".to_owned());
+                }
+                if calendar_annotation.is_none() {
+                    calendar_annotation = Some(v.to_owned());
+                    calendar_critical = is_critical;
+                }
+            } else if is_critical {
+                return Err(format!("Unknown critical annotation `[!{k}={v}]`"));
             }
         } else if idx == 0 {
             tz_annotation = Some(trimmed.to_owned());
@@ -1468,6 +1497,8 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
             offset_ns: off,
             has_z,
             tz_annotation,
+            calendar_annotation,
+            calendar_critical,
         });
     }
     if main.len() >= 5 && main.as_bytes()[2] == b':' {
@@ -1478,6 +1509,8 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
             offset_ns: off,
             has_z,
             tz_annotation,
+            calendar_annotation,
+            calendar_critical,
         });
     }
 
@@ -1490,6 +1523,8 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
             offset_ns: None,
             has_z: false,
             tz_annotation,
+            calendar_annotation,
+            calendar_critical,
         });
     }
     if main.len() == 5 && main.as_bytes()[2] == b'-' {
@@ -1500,6 +1535,8 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
             offset_ns: None,
             has_z: false,
             tz_annotation,
+            calendar_annotation,
+            calendar_critical,
         });
     }
 
@@ -1522,6 +1559,8 @@ fn parse_iso_string(raw: &str) -> Result<ParsedIso, String> {
         offset_ns,
         has_z,
         tz_annotation,
+        calendar_annotation,
+        calendar_critical,
     })
 }
 
@@ -1583,6 +1622,7 @@ fn parse_iso_time_and_offset(s: &str) -> Result<(PlainTimeData, Option<i64>, boo
     };
     let parts: Vec<&str> = hms.split(':').collect();
     let (h, m, sec): (i64, i64, i64) = match parts.as_slice() {
+        [hh] if hh.len() == 2 => (hh.parse().map_err(|_| format!("Invalid hour: {s}"))?, 0, 0),
         [hh, mm] => (
             hh.parse().map_err(|_| format!("Invalid hour: {s}"))?,
             mm.parse().map_err(|_| format!("Invalid minute: {s}"))?,
@@ -1914,6 +1954,12 @@ fn to_plain_date(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<PlainD
                 return Err(JsThrow);
             }
         };
+        if let Some(cal) = &parsed.calendar_annotation
+            && let Err(msg) = check_calendar(cal)
+        {
+            rt.throw_range_error(&msg);
+            return Err(JsThrow);
+        }
         if let Some(d) = parsed.date {
             return Ok(d);
         }
@@ -1995,6 +2041,13 @@ fn to_plain_time(rt: &mut Runtime, v: JsValue, opts: JsValue) -> JsResult<PlainT
                 return Err(JsThrow);
             }
         };
+        if let Some(cal) = &parsed.calendar_annotation
+            && parsed.calendar_critical
+            && let Err(msg) = check_calendar(cal)
+        {
+            rt.throw_range_error(&msg);
+            return Err(JsThrow);
+        }
         if let Some(t) = parsed.time {
             return Ok(t);
         }
@@ -2736,6 +2789,10 @@ pub fn call_temporal_native(
             let m = to_integer_or_infinity(rt.to_number(arg(1))?) as i64;
             let d = to_integer_or_infinity(rt.to_number(arg(2))?) as i64;
             if !arg(3).is_undefined() {
+                if !arg(3).is_string() {
+                    rt.throw_type_error("Temporal calendar identifier must be a string");
+                    return Err(JsThrow);
+                }
                 let cal = rt.to_string_rust(arg(3))?;
                 if let Err(msg) = check_calendar(&cal) {
                     rt.throw_range_error(&msg);
@@ -3312,6 +3369,10 @@ pub fn call_temporal_native(
             let y = to_integer_or_infinity(rt.to_number(arg(0))?) as i64;
             let m = to_integer_or_infinity(rt.to_number(arg(1))?) as i64;
             if !arg(2).is_undefined() {
+                if !arg(2).is_string() {
+                    rt.throw_type_error("Temporal calendar identifier must be a string");
+                    return Err(JsThrow);
+                }
                 let cal = rt.to_string_rust(arg(2))?;
                 if let Err(msg) = check_calendar(&cal) {
                     rt.throw_range_error(&msg);
@@ -3492,6 +3553,10 @@ pub fn call_temporal_native(
             let m = to_integer_or_infinity(rt.to_number(arg(0))?) as i64;
             let d = to_integer_or_infinity(rt.to_number(arg(1))?) as i64;
             if !arg(2).is_undefined() {
+                if !arg(2).is_string() {
+                    rt.throw_type_error("Temporal calendar identifier must be a string");
+                    return Err(JsThrow);
+                }
                 let cal = rt.to_string_rust(arg(2))?;
                 if let Err(msg) = check_calendar(&cal) {
                     rt.throw_range_error(&msg);
@@ -3628,6 +3693,10 @@ pub fn call_temporal_native(
                 }
             };
             if !arg(2).is_undefined() {
+                if !arg(2).is_string() {
+                    rt.throw_type_error("Temporal calendar identifier must be a string");
+                    return Err(JsThrow);
+                }
                 let cal = rt.to_string_rust(arg(2))?;
                 if let Err(msg) = check_calendar(&cal) {
                     rt.throw_range_error(&msg);

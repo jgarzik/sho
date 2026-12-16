@@ -161,6 +161,15 @@ pub struct TimerEntry {
     pub interval_ms: Option<i64>,
 }
 
+/// Active ES2024 `Atomics.waitAsync` waiter entry (GC-rooted).
+#[derive(Clone, Debug)]
+pub struct AsyncWaiter {
+    pub buffer: GcRef,
+    pub byte_offset: usize,
+    pub resolve_fn: JsValue,
+    pub timer_id: Option<u32>,
+}
+
 /// Pre-allocated intrinsic prototype references owned by a realm.
 #[derive(Clone, Copy)]
 pub struct Intrinsics {
@@ -385,6 +394,8 @@ pub struct Runtime {
     pub next_private_brand: u32,
     /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
     pub kept_objects: Vec<WeakKey>,
+    /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
+    pub async_waiters: Vec<AsyncWaiter>,
 }
 
 const _: () = {
@@ -621,6 +632,7 @@ impl Runtime {
             parent_realm_ptr: 0,
             next_private_brand: 1,
             kept_objects: Vec::new(),
+            async_waiters: Vec::new(),
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -784,6 +796,12 @@ impl Runtime {
         }
         for &wk in &self.kept_objects {
             if let WeakKey::Object(r) = wk {
+                roots.push(r);
+            }
+        }
+        for w in &self.async_waiters {
+            roots.push(w.buffer);
+            if let Some(r) = w.resolve_fn.as_gc_ref() {
                 roots.push(r);
             }
         }
@@ -4198,17 +4216,33 @@ impl Runtime {
                     self.throw_type_error("Function is not a constructor");
                     Err(JsThrow)
                 } else {
-                    let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
-                    // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`).
-                    if let Ok(v) = res
-                        && new_target.to_bits() != callee.to_bits()
-                        && let Some(obj_ref) = v.as_object_ref()
-                        && let Ok(nt_proto) = self.get_property_sym(new_target, SYM_PROTOTYPE)
-                        && let Some(p_ref) = nt_proto.as_object_ref()
-                    {
-                        self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                    let pushed_nt = new_target.to_bits() != callee.to_bits();
+                    if pushed_nt {
+                        self.new_target_stack.push(new_target);
                     }
-                    res
+                    let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
+                    if pushed_nt {
+                        self.new_target_stack.pop();
+                    }
+                    // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`),
+                    // propagating any abrupt completion from reading `newTarget.prototype`.
+                    if let Ok(v) = res {
+                        if pushed_nt && let Some(obj_ref) = v.as_object_ref() {
+                            match self.get_property_sym(new_target, SYM_PROTOTYPE) {
+                                Ok(nt_proto) => {
+                                    if let Some(p_ref) = nt_proto.as_object_ref() {
+                                        self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                                    }
+                                    Ok(v)
+                                }
+                                Err(JsThrow) => Err(JsThrow),
+                            }
+                        } else {
+                            Ok(v)
+                        }
+                    } else {
+                        res
+                    }
                 }
             }
             JsFunction::Bound {
@@ -6483,6 +6517,7 @@ impl Runtime {
                 now = crate::host::host_clock_now_ms().max(due_ms);
             }
             let entry = self.timers.remove(best_idx);
+            self.async_waiters.retain(|w| w.timer_id != Some(entry.id));
             // Reschedule interval BEFORE invoking callback so `clearInterval(id)`
             // inside the callback cancels future firings cleanly.
             if let Some(iv) = entry.interval_ms {

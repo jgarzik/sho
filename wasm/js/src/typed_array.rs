@@ -559,6 +559,11 @@ fn alloc_shared_array_buffer(
     growable: bool,
 ) -> JsResult<GcRef> {
     if byte_len > MAX_ARRAY_BUFFER_BYTES || max_byte_len > MAX_ARRAY_BUFFER_BYTES {
+        if let Some(&nt) = rt.new_target_stack.last()
+            && nt.is_object()
+        {
+            let _ = rt.get_property_sym(nt, crate::intern::SYM_PROTOTYPE)?;
+        }
         rt.throw_range_error("SharedArrayBuffer allocation failed");
         return Err(JsThrow);
     }
@@ -2005,6 +2010,61 @@ pub fn call_typed_array_native(
             let first = normalize_slice_idx(start, len);
             let final_idx = normalize_slice_idx(end, len);
             let new_len = final_idx.saturating_sub(first);
+            // ECMA-262 SpeciesConstructor(O, %SharedArrayBuffer%)
+            let ctor = rt.get_property_sym(this_arg, crate::intern::SYM_CONSTRUCTOR)?;
+            let species = if ctor.is_undefined() {
+                None
+            } else if !ctor.is_object() {
+                rt.throw_type_error(
+                    "SharedArrayBuffer.prototype.slice constructor is not an object",
+                );
+                return Err(JsThrow);
+            } else {
+                let sp = rt.get_property_sym(ctor, SYM_WK_SPECIES)?;
+                if sp.is_nullish() {
+                    None
+                } else if !rt.is_callable(sp) {
+                    rt.throw_type_error(
+                        "SharedArrayBuffer.prototype.slice species is not a constructor",
+                    );
+                    return Err(JsThrow);
+                } else {
+                    Some(sp)
+                }
+            };
+            let new_sab_val = if let Some(sp) = species {
+                let constructed =
+                    rt.construct_value(sp, &[JsValue::from_number(new_len as f64)])?;
+                let Some(nr) = constructed.as_object_ref() else {
+                    rt.throw_type_error("Species constructor did not return a SharedArrayBuffer");
+                    return Err(JsThrow);
+                };
+                if nr == sab_ref {
+                    rt.throw_type_error(
+                        "SharedArrayBuffer.prototype.slice species returned the same buffer",
+                    );
+                    return Err(JsThrow);
+                }
+                match &rt.heap.get_object(nr).kind {
+                    ObjectKind::SharedArrayBuffer(nsab) if nsab.data.len() >= new_len => {}
+                    ObjectKind::SharedArrayBuffer(_) => {
+                        rt.throw_type_error(
+                            "SharedArrayBuffer.prototype.slice species buffer is too small",
+                        );
+                        return Err(JsThrow);
+                    }
+                    _ => {
+                        rt.throw_type_error(
+                            "SharedArrayBuffer.prototype.slice species did not return a SharedArrayBuffer",
+                        );
+                        return Err(JsThrow);
+                    }
+                }
+                constructed
+            } else {
+                let nsab = alloc_shared_array_buffer(rt, new_len, new_len, false)?;
+                JsValue::from_object(nsab)
+            };
             let copied = match &rt.heap.get_object(sab_ref).kind {
                 ObjectKind::SharedArrayBuffer(sab) => {
                     let cur = sab.data.len();
@@ -2014,11 +2074,13 @@ pub fn call_typed_array_native(
                 }
                 _ => Vec::new(),
             };
-            let new_sab = alloc_shared_array_buffer(rt, copied.len(), copied.len(), false)?;
-            if let ObjectKind::SharedArrayBuffer(sab) = &mut rt.heap.get_object_mut(new_sab).kind {
-                sab.data.copy_from_slice(&copied);
+            if let Some(nr) = new_sab_val.as_object_ref()
+                && let ObjectKind::SharedArrayBuffer(sab) = &mut rt.heap.get_object_mut(nr).kind
+            {
+                let n = copied.len().min(sab.data.len());
+                sab.data[..n].copy_from_slice(&copied[..n]);
             }
-            Ok(JsValue::from_object(new_sab))
+            Ok(new_sab_val)
         }
 
         // ---- Atomics ----
@@ -2071,17 +2133,57 @@ pub fn call_typed_array_native(
             Ok(JsValue::UNDEFINED)
         }
         NativeFn::AtomicsNotify => {
-            let (_, ta) = validate_integer_typed_array(rt, arg(0), true)?;
-            let _idx = validate_atomic_access(rt, &ta, arg(1))?;
-            let count = arg(2);
-            if !count.is_undefined() {
-                let _ = to_integer_or_infinity(rt.to_number(count)?).max(0.0);
+            let (_, ta) = validate_waitable_typed_array(rt, arg(0), false)?;
+            let idx = validate_atomic_access(rt, &ta, arg(1))?;
+            let count_arg = arg(2);
+            let max_wake: usize = if count_arg.is_undefined() {
+                usize::MAX
+            } else {
+                let c = to_integer_or_infinity(rt.to_number(count_arg)?);
+                if c <= 0.0 {
+                    0
+                } else if c.is_infinite() || c >= usize::MAX as f64 {
+                    usize::MAX
+                } else {
+                    c as usize
+                }
+            };
+            if !matches!(
+                rt.heap.get_object(ta.buffer).kind,
+                ObjectKind::SharedArrayBuffer(_)
+            ) || max_wake == 0
+            {
+                return Ok(JsValue::from_i32(0));
             }
-            // Single-agent runtime: no other thread can be waiting on this address.
-            Ok(JsValue::from_i32(0))
+            let byte_offset = ta.byte_offset + idx * ta.kind.elem_size();
+            let mut woken: Vec<crate::runtime::AsyncWaiter> = Vec::new();
+            let mut i = 0usize;
+            while i < rt.async_waiters.len() && woken.len() < max_wake {
+                if rt.async_waiters[i].buffer == ta.buffer
+                    && rt.async_waiters[i].byte_offset == byte_offset
+                {
+                    woken.push(rt.async_waiters.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            let woken_count = woken.len();
+            if woken_count > 0 {
+                let saved = rt.shadow.sp();
+                let ok_str = rt.alloc_string("ok");
+                let _ = root_push(rt, ok_str);
+                for w in woken {
+                    if let Some(tid) = w.timer_id {
+                        rt.timers.retain(|t| t.id != tid);
+                    }
+                    let _ = rt.call_value(w.resolve_fn, JsValue::UNDEFINED, &[ok_str]);
+                }
+                rt.shadow.pop_to(saved);
+            }
+            Ok(JsValue::from_number(woken_count as f64))
         }
         NativeFn::AtomicsWait => {
-            let (_, ta) = validate_integer_typed_array(rt, arg(0), true)?;
+            let (_, ta) = validate_waitable_typed_array(rt, arg(0), true)?;
             let _idx = validate_atomic_access(rt, &ta, arg(1))?;
             if ta.kind == TypedArrayKind::BigInt64 {
                 let _ = rt.to_bigint(arg(2))?;
@@ -2094,7 +2196,7 @@ pub fn call_typed_array_native(
             Err(JsThrow)
         }
         NativeFn::AtomicsWaitAsync => {
-            let (ta_ref, ta) = validate_integer_typed_array(rt, arg(0), true)?;
+            let (ta_ref, ta) = validate_waitable_typed_array(rt, arg(0), true)?;
             let idx = validate_atomic_access(rt, &ta, arg(1))?;
             let equal = if ta.kind == TypedArrayKind::BigInt64 {
                 let expected = rt.to_bigint(arg(2))?.to_i64_wrapping();
@@ -2149,8 +2251,9 @@ pub fn call_typed_array_native(
                 let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
                 let promise_val = JsValue::from_object(promise_ref);
                 root_push(rt, promise_val)?;
-                if timeout.is_finite() {
-                    let (resolve_fn, _reject_fn) = rt.create_resolving_functions(promise_ref);
+                let (resolve_fn, _reject_fn) = rt.create_resolving_functions(promise_ref);
+                root_push(rt, resolve_fn)?;
+                let timer_id = if timeout.is_finite() {
                     let timed_out_str = rt.alloc_string("timed-out");
                     let now = crate::host::host_clock_now_ms();
                     let delay_ms = (timeout.ceil() as i64).clamp(0, 60_000);
@@ -2163,7 +2266,16 @@ pub fn call_typed_array_native(
                         due_ms: now.saturating_add(delay_ms),
                         interval_ms: None,
                     });
-                }
+                    Some(id)
+                } else {
+                    None
+                };
+                rt.async_waiters.push(crate::runtime::AsyncWaiter {
+                    buffer: ta.buffer,
+                    byte_offset: ta.byte_offset + idx * ta.kind.elem_size(),
+                    resolve_fn,
+                    timer_id,
+                });
                 rt.define_own_data_property(
                     res_ref,
                     sym_async,
@@ -2183,6 +2295,39 @@ pub fn call_typed_array_native(
         }
         _ => unreachable!("unexpected NativeFn in call_typed_array_native"),
     }
+}
+
+fn validate_waitable_typed_array(
+    rt: &mut Runtime,
+    v: JsValue,
+    require_shared: bool,
+) -> JsResult<(GcRef, TypedArrayData)> {
+    let Some(r) = v.as_object_ref() else {
+        rt.throw_type_error("Atomics argument must be an integer TypedArray");
+        return Err(JsThrow);
+    };
+    let ObjectKind::TypedArray(ta) = rt.heap.get_object(r).kind else {
+        rt.throw_type_error("Atomics argument must be an integer TypedArray");
+        return Err(JsThrow);
+    };
+    if !matches!(ta.kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
+        rt.throw_type_error("Atomics wait/notify requires Int32Array or BigInt64Array");
+        return Err(JsThrow);
+    }
+    if require_shared
+        && !matches!(
+            rt.heap.get_object(ta.buffer).kind,
+            ObjectKind::SharedArrayBuffer(_)
+        )
+    {
+        rt.throw_type_error("Atomics wait requires a SharedArrayBuffer-backed TypedArray");
+        return Err(JsThrow);
+    }
+    if buffer_bytes(rt, ta.buffer).is_none() {
+        rt.throw_type_error("Cannot perform atomic operation on detached ArrayBuffer");
+        return Err(JsThrow);
+    }
+    Ok((r, ta))
 }
 
 fn validate_integer_typed_array(

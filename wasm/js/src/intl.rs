@@ -1181,6 +1181,30 @@ fn parse_time_zone(tz: &str) -> Result<(String, i32), String> {
 // Collator Implementation
 // ---------------------------------------------------------------------------
 
+fn validate_locale_matcher(rt: &mut Runtime, opts: JsValue) -> JsResult<()> {
+    if opts.is_undefined() {
+        return Ok(());
+    }
+    if let Some(matcher) = get_string_opt(rt, opts, "localeMatcher")?
+        && !matches!(matcher.as_str(), "lookup" | "best fit")
+    {
+        rt.throw_range_error(&format!("Invalid localeMatcher: {matcher}"));
+        return Err(JsThrow);
+    }
+    Ok(())
+}
+
+fn require_options_object(rt: &mut Runtime, options: JsValue) -> JsResult<JsValue> {
+    if options.is_undefined() {
+        Ok(JsValue::UNDEFINED)
+    } else if options.is_object() {
+        Ok(options)
+    } else {
+        rt.throw_type_error("Intl options argument must be an object");
+        Err(JsThrow)
+    }
+}
+
 fn build_collator(
     rt: &mut Runtime,
     locales: JsValue,
@@ -1193,6 +1217,7 @@ fn build_collator(
     } else {
         to_object_val(rt, options)?
     };
+    validate_locale_matcher(rt, opts)?;
     let usage = match get_string_opt(rt, opts, "usage")? {
         None => "sort".to_owned(),
         Some(u) if u == "sort" || u == "search" => u,
@@ -2621,9 +2646,17 @@ pub fn call_intl_native(
                     data.region = Some(reg.to_ascii_uppercase());
                 }
                 if let Some(ca) = get_string_opt(rt, opts, "calendar")? {
+                    if !(is_ascii_alnum(&ca) && (3..=8).contains(&ca.len())) {
+                        rt.throw_range_error(&format!("Invalid calendar option: {ca}"));
+                        return Err(JsThrow);
+                    }
                     data.calendar = Some(ca.to_ascii_lowercase());
                 }
                 if let Some(co) = get_string_opt(rt, opts, "collation")? {
+                    if !(is_ascii_alnum(&co) && (3..=8).contains(&co.len())) {
+                        rt.throw_range_error(&format!("Invalid collation option: {co}"));
+                        return Err(JsThrow);
+                    }
                     data.collation = Some(co.to_ascii_lowercase());
                 }
                 if let Some(hc) = get_string_opt(rt, opts, "hourCycle")? {
@@ -2644,6 +2677,10 @@ pub fn call_intl_native(
                     data.numeric = kn;
                 }
                 if let Some(nu) = get_string_opt(rt, opts, "numberingSystem")? {
+                    if !(is_ascii_alnum(&nu) && (3..=8).contains(&nu.len())) {
+                        rt.throw_range_error(&format!("Invalid numberingSystem option: {nu}"));
+                        return Err(JsThrow);
+                    }
                     data.numbering_system = Some(nu.to_ascii_lowercase());
                 }
                 rebuild_locale_tag(&mut data);
@@ -3067,11 +3104,8 @@ pub fn call_intl_native(
             }
             let requested = canonicalize_locale_list(rt, arg(0))?;
             let (locale, _) = resolve_locale(&requested);
-            let opts = if arg(1).is_undefined() {
-                JsValue::UNDEFINED
-            } else {
-                to_object_val(rt, arg(1))?
-            };
+            let opts = require_options_object(rt, arg(1))?;
+            validate_locale_matcher(rt, opts)?;
             let plural_type = match get_string_opt(rt, opts, "type")? {
                 None => "cardinal".to_owned(),
                 Some(t) if t == "cardinal" || t == "ordinal" => t,
@@ -3132,6 +3166,7 @@ pub fn call_intl_native(
             set_num_prop(rt, r, "minimumIntegerDigits", cfg.min_int_digits as f64);
             set_num_prop(rt, r, "minimumFractionDigits", cfg.min_frac_digits as f64);
             set_num_prop(rt, r, "maximumFractionDigits", cfg.max_frac_digits as f64);
+            set_str_prop(rt, r, "notation", "standard");
             let (saved, cats_val, cats_ref) = alloc_rooted_empty_array(rt)?;
             let cats: &[&str] = if cfg.plural_type == "ordinal" {
                 &["one", "two", "few", "other"]
@@ -3156,11 +3191,8 @@ pub fn call_intl_native(
             }
             let requested = canonicalize_locale_list(rt, arg(0))?;
             let (locale, _) = resolve_locale(&requested);
-            let opts = if arg(1).is_undefined() {
-                JsValue::UNDEFINED
-            } else {
-                to_object_val(rt, arg(1))?
-            };
+            let opts = require_options_object(rt, arg(1))?;
+            validate_locale_matcher(rt, opts)?;
             let list_type = match get_string_opt(rt, opts, "type")? {
                 None => "conjunction".to_owned(),
                 Some(t) if matches!(t.as_str(), "conjunction" | "disjunction" | "unit") => t,
@@ -3216,11 +3248,8 @@ pub fn call_intl_native(
             }
             let requested = canonicalize_locale_list(rt, arg(0))?;
             let (locale, matched) = resolve_locale(&requested);
-            let opts = if arg(1).is_undefined() {
-                JsValue::UNDEFINED
-            } else {
-                to_object_val(rt, arg(1))?
-            };
+            let opts = require_options_object(rt, arg(1))?;
+            validate_locale_matcher(rt, opts)?;
             let style = match get_string_opt(rt, opts, "style")? {
                 None => "long".to_owned(),
                 Some(s) if matches!(s.as_str(), "long" | "short" | "narrow") => s,
@@ -3318,11 +3347,8 @@ pub fn call_intl_native(
             }
             let requested = canonicalize_locale_list(rt, arg(0))?;
             let (locale, _) = resolve_locale(&requested);
-            let opts = if arg(1).is_undefined() {
-                JsValue::UNDEFINED
-            } else {
-                to_object_val(rt, arg(1))?
-            };
+            let opts = require_options_object(rt, arg(1))?;
+            validate_locale_matcher(rt, opts)?;
             let granularity = match get_string_opt(rt, opts, "granularity")? {
                 None => SegmentGranularity::Grapheme,
                 Some(g) if g == "grapheme" => SegmentGranularity::Grapheme,

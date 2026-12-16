@@ -38,7 +38,9 @@ and kernel primitives directly:
 - Full WebAssembly Core 3.0 execution (including WasmGC and typed function
   references) verified against the official Core 3.0 `.wast` specification
   suite and pure-Rust differential fuzzing (`examples/fuzz_runner.rs`), and
-  ES6–ES2024 JavaScript execution (including `wasm/unicode`, ES2024 RegExp, ES
+  standard ECMAScript execution (class fields/private members/static blocks,
+  `WeakRef`/`FinalizationRegistry`, `SharedArrayBuffer`/`Atomics`,
+  foundational `Intl` and `Temporal`, `wasm/unicode`, ES2024 RegExp, ES
   modules, `ShadowRealm`, and the `WebAssembly` JS API) verified against
   hash-locked upstream TC39 Test262 suites.
 
