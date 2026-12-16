@@ -2,13 +2,13 @@
 //! dynamically compiled JS-to-WASM modules, plus the `eval_ipc` guest entrypoint.
 
 use crate::compiler::eval_script_source;
-use crate::gc::{GenResumeKind, JsEnv, ObjectKind, PropertyAttrs};
+use crate::gc::{GenResumeKind, JsEnv, JsObject, ObjectKind, PropertyAttrs};
 use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
     SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
 };
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
-use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, ShapeId, SymId};
 
 /// Shared unary operator tags between `compiler.rs` and `abi.rs`.
 pub const UNOP_NEG: u32 = 0;
@@ -454,6 +454,44 @@ pub extern "C" fn js_rt_new_object(rt_ptr: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let obj = rt.alloc_ordinary_object();
         rt.shadow.set(dst as usize, obj);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_new_object_shape(
+    rt_ptr: u32,
+    shape_id: u32,
+    vals_base: u32,
+    count: u32,
+    dst: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        rt.maybe_gc();
+        let n = count as usize;
+        let base = vals_base as usize;
+        let mut slots = Vec::with_capacity(n);
+        for i in 0..n {
+            slots.push(rt.shadow.get(base + i));
+        }
+        let r = rt.heap.alloc_object(JsObject {
+            shape: ShapeId(shape_id),
+            proto: Some(rt.intrinsics.object_proto),
+            slots,
+            extensible: true,
+            kind: ObjectKind::Ordinary,
+        });
+        rt.shadow.set(dst as usize, JsValue::from_object(r));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_define_prop_sym(rt_ptr: u32, obj_slot: u32, sym: u32, val_slot: u32) {
+    with_rt(rt_ptr, |rt| {
+        let obj = rt.shadow.get(obj_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        if let Some(obj_ref) = obj.as_object_ref() {
+            rt.define_own_data_property(obj_ref, SymId(sym), val, PropertyAttrs::DATA_DEFAULT);
+        }
     });
 }
 

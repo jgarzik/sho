@@ -1530,3 +1530,44 @@ fn es_string_ascii_and_unicode_fast_paths_and_concat() {
     );
     assert_eq!(out, r#"[true,true]"#);
 }
+
+#[test]
+fn es_object_literal_shape_template_and_edge_cases() {
+    let out = eval_one(
+        r#"
+        // Static shape template object literal (including GC-triggering sub-expressions).
+        function mkPair(k) {
+            const inner = { a: k, b: 's' + k };
+            return { x: inner, y: k * 2, z: k + 1 };
+        }
+        let sum = 0;
+        for (let i = 0; i < 500; i++) {
+            const p = mkPair(i);
+            sum += p.x.a + p.y + p.z;
+        }
+        // Duplicate keys, __proto__, accessor override, and Object.prototype setter immunity.
+        const dup = { a: 1, b: 2, a: 3 };
+        const proto = { inherited: 77 };
+        const withProto = { k: 5, __proto__: proto, m: 6 };
+        const accOver = { get v() { return 1; }, v: 99 };
+        Object.defineProperty(Object.prototype, '__sho_test_setter__', {
+            set() { throw new Error('must not fire'); },
+            configurable: true,
+        });
+        const ownImm = { __sho_test_setter__: 123 };
+        delete Object.prototype.__sho_test_setter__;
+
+        JSON.stringify([
+            sum,
+            dup.a,
+            dup.b,
+            Object.keys(dup).join(','),
+            withProto.inherited,
+            withProto.k + withProto.m,
+            accOver.v,
+            ownImm.__sho_test_setter__
+        ]);
+        "#,
+    );
+    assert_eq!(out, r#"[499500,3,2,"a,b",77,11,99,123]"#);
+}

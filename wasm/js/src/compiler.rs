@@ -24,11 +24,12 @@ use crate::ast::{
     ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase,
     UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
+use crate::gc::{PropertyAttrs, ShapeTable};
 use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
 use crate::parser::parse_program;
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime};
 use crate::value::{
-    JsResult, JsThrow, JsValue, TAG_EMPTY, TAG_INTERNAL_I32, TAG_UNDEFINED, V_BOOL_FALSE,
+    JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_UNDEFINED, V_BOOL_FALSE,
     V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE, V_UNDEFINED,
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
@@ -4931,6 +4932,57 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Expr::Object(props) => {
+                // Fast path: when every property is a distinct static non-`__proto__`
+                // key, pre-compute the exact final `ShapeId` at compile time and
+                // allocate the object with pre-sized `slots` in one runtime call.
+                let mut static_keys: Option<Vec<&str>> = if props.is_empty() {
+                    None
+                } else {
+                    Some(Vec::with_capacity(props.len()))
+                };
+                if let Some(keys) = &mut static_keys {
+                    let mut seen: HashSet<&str> = HashSet::with_capacity(props.len());
+                    for p in props {
+                        match p {
+                            ObjProp::Prop(PropKey::Ident(k) | PropKey::Str(k), _)
+                                if k != "__proto__" && seen.insert(k.as_str()) =>
+                            {
+                                keys.push(k.as_str());
+                            }
+                            _ => {
+                                static_keys = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(keys) = static_keys {
+                    let mut shape_id = ShapeTable::EMPTY;
+                    for k in keys {
+                        let sym = self.mc.intern_sym(k);
+                        shape_id = self
+                            .mc
+                            .rt
+                            .shapes
+                            .transition_add(shape_id, SymId(sym), PropertyAttrs::DATA_DEFAULT)
+                            .0;
+                    }
+                    let vals_base = self.alloc_temp_block(props.len() as u32);
+                    for (idx, p) in props.iter().enumerate() {
+                        if let ObjProp::Prop(_, v) = p {
+                            self.compile_expr(v, vals_base + idx as u32)?;
+                        }
+                    }
+                    let f_new = self.mc.import_fn("js_rt_new_object_shape", 5, false);
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(shape_id.0 as i32);
+                    self.emit_abs_slot(vals_base);
+                    self.body.i32_const(props.len() as i32);
+                    self.emit_abs_slot(dst);
+                    self.body.call(f_new);
+                    return Ok(());
+                }
+
                 let f_new = self.mc.import_fn("js_rt_new_object", 2, false);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(dst);
@@ -4939,6 +4991,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let val_slot = self.alloc_slot();
                 for p in props {
                     match p {
+                        ObjProp::Prop(PropKey::Ident(k) | PropKey::Str(k), v)
+                            if k != "__proto__" =>
+                        {
+                            let sym = self.mc.intern_sym(k);
+                            self.compile_expr(v, val_slot)?;
+                            let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(dst);
+                            self.body.i32_const(sym as i32);
+                            self.emit_abs_slot(val_slot);
+                            self.body.call(f);
+                        }
                         ObjProp::Prop(k, v) => {
                             self.compile_prop_key_to_slot(k, key_slot)?;
                             self.compile_expr(v, val_slot)?;
