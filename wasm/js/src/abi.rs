@@ -2,10 +2,13 @@
 //! dynamically compiled JS-to-WASM modules, plus the `eval_ipc` guest entrypoint.
 
 use crate::compiler::eval_script_source;
-use crate::gc::{GenResumeKind, JsEnv, JsFunction, JsObject, ObjectKind, PropertyAttrs};
+use crate::gc::{
+    GenResumeKind, JsEnv, JsFunction, JsObject, ObjectKind, PropertyAttrs, SuspendKind,
+};
 use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
-    SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
+    SYM_DONE, SYM_LENGTH, SYM_NEXT, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE,
+    SYM_WK_ASYNC_ITERATOR, SYM_WK_ITERATOR,
 };
 use crate::runtime::{MAX_ITER_ELEMS, Runtime};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, ShapeId, SymId};
@@ -202,6 +205,7 @@ pub extern "C" fn js_rt_make_closure(
             meta.is_constructor,
             meta.is_strict,
             meta.is_generator,
+            meta.is_async,
             &meta.name,
         );
         rt.shadow.set(dst as usize, JsValue::from_object(fn_ref));
@@ -992,8 +996,9 @@ pub extern "C" fn js_rt_gen_get_this(rt_ptr: u32, gen_slot: u32, dst_slot: u32) 
     });
 }
 
-/// Suspends the generator at `yield`: snapshots the active shadow frame and
-/// `cur_env` into `GeneratorData` and records `resume_pc` and `yield_val`.
+/// Suspends a compiled state machine (`yield` or `await`): snapshots the active
+/// shadow frame and `cur_env` into `GeneratorData` and records `resume_pc`,
+/// `yield_val`, and `suspend_kind` (`0` = Yield, `1` = YieldRaw, `2` = Await).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn js_rt_gen_yield(
@@ -1004,7 +1009,7 @@ pub extern "C" fn js_rt_gen_yield(
     resume_pc: u32,
     val_slot: u32,
     cur_env: u32,
-    raw_result: u32,
+    suspend_kind: u32,
 ) {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
@@ -1027,7 +1032,7 @@ pub extern "C" fn js_rt_gen_yield(
             g.saved_env = saved_env;
             g.yield_val = yield_val;
             g.did_yield = true;
-            g.yield_raw_result = raw_result != 0;
+            g.suspend_kind = SuspendKind::from_u32(suspend_kind);
         }
     });
 }
@@ -1191,6 +1196,228 @@ pub extern "C" fn js_rt_gen_delegate_step(
     })
 }
 
+/// Opens an ES2018 async iterator (`GetIterator(obj, async)`).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_async_iter_open(
+    rt_ptr: u32,
+    iterable_slot: u32,
+    iter_slot: u32,
+    next_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let iterable = rt.shadow.get(iterable_slot as usize);
+        let res: JsResult<(JsValue, JsValue)> = (|| {
+            let method = rt.get_method(iterable, SYM_WK_ASYNC_ITERATOR)?;
+            if let Some(m) = method {
+                let iter = rt.call_value(m, iterable, &[])?;
+                if !iter.is_object() {
+                    rt.throw_type_error("Async iterator must be an object");
+                    return Err(JsThrow);
+                }
+                let saved = rt.shadow.sp();
+                if rt.shadow.push(iter).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let next_fn = rt.get_property_sym(iter, SYM_NEXT);
+                rt.shadow.pop_to(saved);
+                return Ok((iter, next_fn?));
+            }
+            rt.throw_type_error("AsyncFromSyncIterator not yet implemented");
+            Err(JsThrow)
+        })();
+        match res {
+            Ok((iter, next_fn)) => {
+                rt.shadow.set(iter_slot as usize, iter);
+                rt.shadow.set(next_slot as usize, next_fn);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Calls `next_fn.call(iter)` without awaiting; stores raw return value in `res_slot`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_async_iter_call_next(
+    rt_ptr: u32,
+    iter_slot: u32,
+    next_slot: u32,
+    res_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let iter = rt.shadow.get(iter_slot as usize);
+        let next_fn = rt.shadow.get(next_slot as usize);
+        match rt.call_value(next_fn, iter, &[]) {
+            Ok(v) => {
+                rt.shadow.set(res_slot as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Unpacks an awaited IteratorResult object in `res_slot`.
+///
+/// Returns:
+/// - `0`: not done (`.value` written to `out_slot`)
+/// - `1`: done (`.value` written to `out_slot` only when `read_val_on_done != 0`)
+/// - `2`: threw (not an object or getter threw; `pending_exception` set)
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_iter_unpack(
+    rt_ptr: u32,
+    res_slot: u32,
+    out_slot: u32,
+    read_val_on_done: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let res = rt.shadow.get(res_slot as usize);
+        if !res.is_object() {
+            rt.throw_type_error("Iterator result is not an object");
+            return 2;
+        }
+        let Ok(done_v) = rt.get_property_sym(res, SYM_DONE) else {
+            return 2;
+        };
+        let done = rt.to_boolean(done_v);
+        if done {
+            if read_val_on_done != 0 {
+                match rt.get_property_sym(res, SYM_VALUE) {
+                    Ok(v) => rt.shadow.set(out_slot as usize, v),
+                    Err(JsThrow) => return 2,
+                }
+            }
+            1
+        } else {
+            match rt.get_property_sym(res, SYM_VALUE) {
+                Ok(v) => {
+                    rt.shadow.set(out_slot as usize, v);
+                    0
+                }
+                Err(JsThrow) => 2,
+            }
+        }
+    })
+}
+
+/// Starts ECMA-262 7.4.7 `AsyncIteratorClose`: looks up and invokes `iter.return()`.
+///
+/// Returns:
+/// - `0`: no `return` method (`undefined`/`null`)
+/// - `1`: invoked `return()`; raw result stored in `res_slot` (caller must `await`)
+/// - `2`: `GetMethod` or `return()` threw synchronously (`pending_exception` set)
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_async_iter_close_start(rt_ptr: u32, iter_slot: u32, res_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let iter = rt.shadow.get(iter_slot as usize);
+        match rt.get_method(iter, SYM_RETURN) {
+            Err(JsThrow) => 2,
+            Ok(None) => 0,
+            Ok(Some(ret_fn)) => match rt.call_value(ret_fn, iter, &[]) {
+                Ok(v) => {
+                    rt.shadow.set(res_slot as usize, v);
+                    1
+                }
+                Err(JsThrow) => 2,
+            },
+        }
+    })
+}
+
+/// Validates that `val_slot` holds an object; otherwise throws `TypeError` and returns `1`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_check_is_object(rt_ptr: u32, val_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        if rt.shadow.get(val_slot as usize).is_object() {
+            0
+        } else {
+            rt.throw_type_error("Iterator result is not an object");
+            1
+        }
+    })
+}
+
+/// Throws `TypeError` when a delegated async iterator lacks a `throw` method.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_throw_no_iter_throw(rt_ptr: u32) {
+    with_rt(rt_ptr, |rt| {
+        rt.throw_type_error("The iterator does not provide a 'throw' method");
+    });
+}
+
+/// Performs the synchronous call phase of an ES2018 async `yield*` delegation step.
+///
+/// Returns:
+/// - `0`: invoked `next`/`throw`; caller must await `res_slot` and handle as Next/Throw
+/// - `1`: invoked `return`; caller must await `res_slot` and handle as Return
+/// - `2`: threw synchronously (`pending_exception` set)
+/// - `3`: `Return` and inner iterator has no `return` method (caller must await `send_slot` and return)
+/// - `4`: `Throw` with no inner `throw`, started `AsyncIteratorClose` (`res_slot` to await, then throw TypeError)
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_async_delegate_call(
+    rt_ptr: u32,
+    iter_slot: u32,
+    next_slot: u32,
+    kind: u32,
+    send_slot: u32,
+    res_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let iter = rt.shadow.get(iter_slot as usize);
+        let next_fn = rt.shadow.get(next_slot as usize);
+        let send_val = rt.shadow.get(send_slot as usize);
+        if kind == GenResumeKind::Next as u32 {
+            return match rt.call_value(next_fn, iter, &[send_val]) {
+                Ok(v) => {
+                    rt.shadow.set(res_slot as usize, v);
+                    0
+                }
+                Err(JsThrow) => 2,
+            };
+        }
+        if kind == GenResumeKind::Throw as u32 {
+            rt.pending_exception = JsValue::UNDEFINED;
+            return match rt.get_method(iter, SYM_THROW) {
+                Err(JsThrow) => 2,
+                Ok(Some(throw_fn)) => match rt.call_value(throw_fn, iter, &[send_val]) {
+                    Ok(v) => {
+                        rt.shadow.set(res_slot as usize, v);
+                        0
+                    }
+                    Err(JsThrow) => 2,
+                },
+                Ok(None) => match rt.get_method(iter, SYM_RETURN) {
+                    Err(JsThrow) => 2,
+                    Ok(Some(ret_fn)) => match rt.call_value(ret_fn, iter, &[]) {
+                        Ok(v) => {
+                            rt.shadow.set(res_slot as usize, v);
+                            4
+                        }
+                        Err(JsThrow) => 2,
+                    },
+                    Ok(None) => {
+                        rt.throw_type_error("The iterator does not provide a 'throw' method");
+                        2
+                    }
+                },
+            };
+        }
+        // GenResumeKind::Return
+        match rt.get_method(iter, SYM_RETURN) {
+            Err(JsThrow) => 2,
+            Ok(Some(ret_fn)) => match rt.call_value(ret_fn, iter, &[send_val]) {
+                Ok(v) => {
+                    rt.shadow.set(res_slot as usize, v);
+                    1
+                }
+                Err(JsThrow) => 2,
+            },
+            Ok(None) => 3,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_array_len(rt_ptr: u32, arr_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
@@ -1289,6 +1516,7 @@ pub extern "C" fn js_rt_call(
                 env,
                 is_strict,
                 is_generator: false,
+                is_async: false,
                 ..
             }) = rt.heap.get_object(fn_ref).kind
         {

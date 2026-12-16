@@ -7,7 +7,7 @@ use crate::builtins;
 use crate::gc::{
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
     ObjectKind, PromiseData, PromiseReaction, PromiseState, PropertyAttrs, RegExpData, ShadowStack,
-    ShapeTable,
+    ShapeTable, SuspendKind,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
@@ -40,6 +40,7 @@ pub struct CompiledFuncMeta {
     pub is_constructor: bool,
     pub is_strict: bool,
     pub is_generator: bool,
+    pub is_async: bool,
     pub name: String,
 }
 
@@ -506,6 +507,7 @@ impl Runtime {
         is_constructor: bool,
         is_strict: bool,
         is_generator: bool,
+        is_async: bool,
         name: &str,
     ) -> GcRef {
         if let Some(e) = env {
@@ -527,9 +529,10 @@ impl Runtime {
                 arity,
                 env,
                 is_arrow,
-                is_constructor: is_constructor && !is_generator,
+                is_constructor: is_constructor && !is_generator && !is_async,
                 is_strict,
                 is_generator,
+                is_async,
                 name: name_sym,
             },
         ));
@@ -556,7 +559,7 @@ impl Runtime {
                 JsValue::from_object(gen_proto_obj),
                 PropertyAttrs::new(true, false, false),
             );
-        } else if is_constructor {
+        } else if is_constructor && !is_async {
             let proto_obj = self
                 .heap
                 .alloc_object(JsObject::new_ordinary(Some(self.intrinsics.object_proto)));
@@ -2562,6 +2565,7 @@ impl Runtime {
                 env,
                 is_strict,
                 is_generator,
+                is_async,
                 ..
             } => {
                 let effective_this = if !is_strict && this_arg.is_nullish() {
@@ -2569,7 +2573,10 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                if is_generator {
+                if is_async {
+                    self.throw_type_error("async function runtime driver not yet implemented");
+                    Err(JsThrow)
+                } else if is_generator {
                     let env_rooted = env
                         .is_none_or(|e| self.shadow.push(JsValue::from_env(e)).is_some())
                         && self.shadow.push(effective_this).is_some();
@@ -2597,7 +2604,7 @@ impl Runtime {
                                     resume_val: JsValue::UNDEFINED,
                                     yield_val: JsValue::UNDEFINED,
                                     did_yield: false,
-                                    yield_raw_result: false,
+                                    suspend_kind: SuspendKind::Yield,
                                 });
                                 let gen_ref = self.heap.alloc_object(obj);
                                 Ok(JsValue::from_object(gen_ref))
@@ -3113,7 +3120,7 @@ impl Runtime {
             g.resume_kind = kind;
             g.resume_val = arg_val;
             g.did_yield = false;
-            g.yield_raw_result = false;
+            g.suspend_kind = SuspendKind::Yield;
             g.yield_val = JsValue::UNDEFINED;
         }
 
@@ -3130,12 +3137,12 @@ impl Runtime {
                     match &mut self.heap.get_object_mut(gen_ref).kind {
                         ObjectKind::Generator(g) => {
                             let dy = g.did_yield;
-                            let raw = g.yield_raw_result;
+                            let raw = g.suspend_kind == SuspendKind::YieldRaw;
                             let val = g.yield_val;
                             g.args.clear();
                             g.resume_val = JsValue::UNDEFINED;
                             g.yield_val = JsValue::UNDEFINED;
-                            g.yield_raw_result = false;
+                            g.suspend_kind = SuspendKind::Yield;
                             if dy {
                                 g.status = GenStatus::SuspendedYield;
                             } else {
@@ -3164,7 +3171,7 @@ impl Runtime {
         g.resume_val = JsValue::UNDEFINED;
         g.yield_val = JsValue::UNDEFINED;
         g.did_yield = false;
-        g.yield_raw_result = false;
+        g.suspend_kind = SuspendKind::Yield;
     }
 
     // -----------------------------------------------------------------------
@@ -3729,8 +3736,18 @@ mod tests {
         rt.set_property_sym(b, sym_next, a, true).unwrap();
 
         let env_ref = rt.alloc_env(None, 2);
-        let fn_ref =
-            rt.alloc_compiled_fn(0, 99, 1, Some(env_ref), false, true, true, false, "cyclic");
+        let fn_ref = rt.alloc_compiled_fn(
+            0,
+            99,
+            1,
+            Some(env_ref),
+            false,
+            true,
+            true,
+            false,
+            false,
+            "cyclic",
+        );
         rt.heap.get_env_mut(env_ref).slots[0] = JsValue::from_object(fn_ref);
 
         // Build a rooted object chain on the shadow stack that MUST survive GC.
@@ -3779,10 +3796,30 @@ mod tests {
         let env_ref = rt.alloc_env(None, 1);
         let secret = rt.alloc_string("kept-via-accessor".to_owned());
         rt.heap.get_env_mut(env_ref).slots[0] = secret;
-        let getter_ref =
-            rt.alloc_compiled_fn(0, 10, 0, Some(env_ref), false, false, true, false, "get");
-        let setter_ref =
-            rt.alloc_compiled_fn(0, 11, 1, Some(env_ref), false, false, true, false, "set");
+        let getter_ref = rt.alloc_compiled_fn(
+            0,
+            10,
+            0,
+            Some(env_ref),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "get",
+        );
+        let setter_ref = rt.alloc_compiled_fn(
+            0,
+            11,
+            1,
+            Some(env_ref),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "set",
+        );
         rt.define_own_accessor_property(
             host_ref,
             sym_prop,
@@ -3797,8 +3834,18 @@ mod tests {
         let dead_ref = dead.as_object_ref().unwrap();
         let dead_env = rt.alloc_env(None, 1);
         rt.heap.get_env_mut(dead_env).slots[0] = dead;
-        let dead_get =
-            rt.alloc_compiled_fn(0, 12, 0, Some(dead_env), false, false, true, false, "dead");
+        let dead_get = rt.alloc_compiled_fn(
+            0,
+            12,
+            0,
+            Some(dead_env),
+            false,
+            false,
+            true,
+            false,
+            false,
+            "dead",
+        );
         rt.define_own_accessor_property(
             dead_ref,
             sym_prop,

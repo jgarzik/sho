@@ -224,4 +224,39 @@ mod compiler_tests {
             );
         }
     }
+
+    #[test]
+    fn compiler_emits_valid_wasm_for_async_await_and_async_generators() {
+        let wasm = compile_src(
+            r#"
+            async function fetchAndSum(xs, base = 0) {
+                let total = base;
+                try {
+                    for await (const x of xs) {
+                        if (x < 0) break;
+                        total += await x;
+                    }
+                } catch (e) {
+                    total = -1;
+                } finally {
+                    total += await 0;
+                }
+                return total;
+            }
+            const arrow = async (a, b) => (await a) + (await b);
+            async function* gen(xs) {
+                yield await 1;
+                yield* xs;
+                return await 2;
+            }
+            class Svc {
+                async run(x) { return await this.work(x); }
+                async *stream(xs) { for await (const x of xs) yield x; }
+            }
+            [fetchAndSum, arrow, gen, Svc];
+            "#,
+        );
+        assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+        assert!(wasm.len() > 256);
+    }
 }

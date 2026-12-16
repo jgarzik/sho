@@ -75,6 +75,7 @@ pub const SYM_WK_MATCH_ALL: SymId = SymId::from_js_symbol(JS_SYM_MATCH_ALL);
 pub const SYM_WK_REPLACE: SymId = SymId::from_js_symbol(JS_SYM_REPLACE);
 pub const SYM_WK_SEARCH: SymId = SymId::from_js_symbol(JS_SYM_SEARCH);
 pub const SYM_WK_SPLIT: SymId = SymId::from_js_symbol(JS_SYM_SPLIT);
+pub const SYM_WK_ASYNC_ITERATOR: SymId = SymId::from_js_symbol(JS_SYM_ASYNC_ITERATOR);
 
 pub const WELL_KNOWN_SYMBOLS: &[(u32, &str, &str)] = &[
     (JS_SYM_ITERATOR, "iterator", "Symbol.iterator"),

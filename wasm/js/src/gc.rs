@@ -457,6 +457,7 @@ pub enum JsFunction {
         is_constructor: bool,
         is_strict: bool,
         is_generator: bool,
+        is_async: bool,
         name: SymId,
     },
     /// Built-in native runtime function.
@@ -540,7 +541,30 @@ pub enum GenResumeKind {
     Throw = 2,
 }
 
-/// Heap-allocated, GC-traced state for a compiled ES6 Generator instance.
+/// Reason a compiled suspendable state machine suspended via `js_rt_gen_yield`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SuspendKind {
+    /// Normal `yield value` (generator / async generator).
+    Yield = 0,
+    /// Sync `yield*` delegating a raw inner `{ value, done }` result object.
+    YieldRaw = 1,
+    /// `await promise` (async function / async generator / `for await`).
+    Await = 2,
+}
+
+impl SuspendKind {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::YieldRaw,
+            2 => Self::Await,
+            _ => Self::Yield,
+        }
+    }
+}
+
+/// Heap-allocated, GC-traced state for a compiled suspendable function frame
+/// (ES6 Generator, ES2017 AsyncFunction, or ES2018 AsyncGenerator).
 #[derive(Clone, Debug)]
 pub struct GeneratorData {
     pub script_id: u32,
@@ -548,25 +572,25 @@ pub struct GeneratorData {
     pub status: GenStatus,
     /// Next state-machine basic-block PC (`0` = initial start, `>= 1` = resume label).
     pub pc: u32,
-    /// Active closure `JsEnv` saved across yields.
+    /// Active closure `JsEnv` saved across suspensions.
     pub saved_env: Option<GcRef>,
-    /// Snapshot of the generator frame's shadow-stack slots across yields.
+    /// Snapshot of the suspendable frame's shadow-stack slots across suspensions.
     pub saved_slots: Vec<JsValue>,
-    /// Original receiver `this` captured when the generator function was called.
+    /// Original receiver `this` captured when the function was called.
     pub this_val: JsValue,
-    /// Original call arguments captured for initial parameter binding on first `.next()`.
+    /// Original call arguments captured for initial parameter binding on first step.
     pub args: Vec<JsValue>,
-    /// Outer closure environment of the generator function.
+    /// Outer closure environment of the suspendable function.
     pub outer_env: Option<GcRef>,
-    /// Pending resume kind and value passed to `.next(v)` / `.return(v)` / `.throw(e)`.
+    /// Pending resume kind and value passed to `.next(v)` / `.return(v)` / `.throw(e)` / `await`.
     pub resume_kind: GenResumeKind,
     pub resume_val: JsValue,
-    /// Value yielded or returned by the compiled WASM state machine.
+    /// Value yielded, awaited, or returned by the compiled WASM state machine.
     pub yield_val: JsValue,
-    /// `true` if the last step suspended at a `yield`, `false` if it returned/completed.
+    /// `true` if the last step suspended (`yield` / `await`), `false` if it returned/completed.
     pub did_yield: bool,
-    /// `true` when `yield*` suspended with a raw inner iterator result object to return directly.
-    pub yield_raw_result: bool,
+    /// Distinguishes `yield`, `yield*` raw result, and `await` suspensions.
+    pub suspend_kind: SuspendKind,
 }
 
 /// Settlement state of an ES6 `Promise` (ECMA-262 25.4).
