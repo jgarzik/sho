@@ -70,6 +70,38 @@ fn regexp_wasm_module() -> Arc<Module> {
     }))
 }
 
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/unicode");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("build wasm/unicode");
+        assert!(
+            output.status.success(),
+            "building wasm/unicode failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_unicode.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read sho_unicode.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile sho_unicode.wasm")
+    }))
+}
+
 fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let kernel = Kernel::new(1);
     let compiled = js_wasm_module();
@@ -82,8 +114,9 @@ fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec =
-        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
@@ -436,8 +469,9 @@ fn es_recursion_limit_and_default_deny_code_load() {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec =
-        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 
@@ -2046,5 +2080,1205 @@ fn es2018_async_generators_for_await_of_yield_star_and_close_semantics() {
     assert_eq!(
         replies[1],
         r#"{"intrinsics":["AsyncGeneratorFunction",1,true,"[object AsyncGeneratorFunction]","[object AsyncGenerator]",true,"function","anonymous"],"results":[[{"value":10,"done":false},{"value":99,"done":false},{"value":20,"done":false},{"value":"end","done":true},{"done":true}],[{"value":1,"done":false},{"value":777,"done":true},{"done":true},["before-resolve","finally"]],{"value":"early","done":true},"rej:early-err",true,{"a":[10,20,30],"b":["p","q","r"],"c":[1,2],"breakClosed":true,"cAll":[1,2,3,4,5],"valueAccessedAfterDone":false,"throwClosed":true,"caught":"body-err:1","syncClosedOnRej":true,"syncCaught":"val-rej"},["i1","i2","inner-ret","s1","s2"],[50,51]],"stress":[600,600,11175]}"#
+    );
+}
+
+#[test]
+fn wtf16_js_string_storage_surrogates_and_codepoints() {
+    let out = eval_one(
+        r#"
+        // 1. Astral characters have UTF-16 length 2, O(1) code-unit indexing, and codePointAt
+        const grin = "\u{1F600}";
+        const astralOk =
+            grin.length === 2 &&
+            grin.charCodeAt(0) === 0xD83D &&
+            grin.charCodeAt(1) === 0xDE00 &&
+            grin.codePointAt(0) === 0x1F600 &&
+            grin.codePointAt(1) === 0xDE00 &&
+            grin.codePointAt(2) === undefined &&
+            grin[0].charCodeAt(0) === 0xD83D &&
+            grin[1].charCodeAt(0) === 0xDE00 &&
+            String.fromCodePoint(0x1F600, 65) === grin + "A" &&
+            String.fromCharCode(0xD83D, 0xDE00) === grin;
+
+        // 2. Lone surrogates preserved losslessly through literals, templates, concat, slice, Map, JSON
+        const loneHi = "\uD800";
+        const loneLo = "\uDC00";
+        const paired = loneHi + loneLo;
+        const tpl = `a${loneHi}b`;
+        const m = new Map([[loneHi, 1], [loneLo, 2], ["\uFFFD", 3]]);
+        const loneOk =
+            loneHi.length === 1 &&
+            loneHi.charCodeAt(0) === 0xD800 &&
+            loneLo.charCodeAt(0) === 0xDC00 &&
+            loneHi !== loneLo &&
+            loneHi !== "\uFFFD" &&
+            paired.length === 2 &&
+            paired.codePointAt(0) === 0x10000 &&
+            tpl.length === 3 &&
+            tpl.charCodeAt(1) === 0xD800 &&
+            tpl.slice(1, 2) === loneHi &&
+            tpl.indexOf(loneHi) === 1 &&
+            tpl.lastIndexOf(loneHi) === 1 &&
+            tpl.includes(loneHi) &&
+            tpl.startsWith(loneHi, 1) &&
+            tpl.endsWith(loneHi, 2) &&
+            m.get(loneHi) === 1 &&
+            m.get(loneLo) === 2 &&
+            m.get("\uFFFD") === 3;
+
+        // 3. ES2019 well-formed JSON.stringify + JSON.parse surrogate preservation
+        const jsonOk =
+            JSON.stringify(loneHi) === '"\\ud800"' &&
+            JSON.stringify(loneLo) === '"\\udc00"' &&
+            JSON.stringify(paired) === '"' + paired + '"' &&
+            JSON.parse('"\\ud800"').charCodeAt(0) === 0xD800 &&
+            JSON.parse('"\\ud83d\\ude00"') === grin;
+
+        // 4. UTF-16 code-unit lexicographic comparison (0xD83D < 0xE000, whereas UTF-8 would invert!)
+        const cmpOk =
+            (grin < "\uE000") === true &&
+            ("\uE000" < grin) === false &&
+            (loneHi < "\uE000") === true;
+
+        // 5. StringIterator yields full surrogate pairs as 2-unit strings and lone surrogates as 1-unit
+        const iterItems = [..."A" + grin + loneHi + "Z"];
+        const iterOk =
+            iterItems.length === 4 &&
+            iterItems[0] === "A" &&
+            iterItems[1] === grin &&
+            iterItems[2] === loneHi &&
+            iterItems[3] === "Z";
+
+        // 6. String.fromCodePoint range validation
+        let cpErr = false;
+        try { String.fromCodePoint(0x110000); } catch (e) { cpErr = e instanceof RangeError; }
+
+        // 7. RegExp over lone surrogates & astral strings
+        const rxOk =
+            /^\uD800$/.test(loneHi) === true &&
+            /^.$/u.exec(grin)[0] === grin &&
+            grin.slice(0, 1).charCodeAt(0) === 0xD83D;
+
+        JSON.stringify([astralOk, loneOk, jsonOk, cmpOk, iterOk, cpErr, rxOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true,true,true]");
+}
+
+#[test]
+fn es6_proxy_and_reflect_full_mop_and_invariants() {
+    let out = eval_one(
+        r#"
+        // 1. All 13 Proxy traps + Reflect forwarding
+        const log = [];
+        const target = function (x, y) { this.sum = x + y; return x * y; };
+        target.a = 10;
+        const p = new Proxy(target, {
+            getPrototypeOf(t) { log.push("getProto"); return Reflect.getPrototypeOf(t); },
+            setPrototypeOf(t, proto) { log.push("setProto"); return Reflect.setPrototypeOf(t, proto); },
+            isExtensible(t) { log.push("isExt"); return Reflect.isExtensible(t); },
+            preventExtensions(t) { log.push("prevExt"); return Reflect.preventExtensions(t); },
+            getOwnPropertyDescriptor(t, k) { log.push("getDesc:" + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+            defineProperty(t, k, d) { log.push("defProp:" + String(k)); return Reflect.defineProperty(t, k, d); },
+            has(t, k) { log.push("has:" + String(k)); return Reflect.has(t, k); },
+            get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); },
+            set(t, k, v, r) { log.push("set:" + String(k)); return Reflect.set(t, k, v, r); },
+            deleteProperty(t, k) { log.push("del:" + String(k)); return Reflect.deleteProperty(t, k); },
+            ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); },
+            apply(t, thisArg, args) { log.push("apply"); return Reflect.apply(t, thisArg, args); },
+            construct(t, args, nt) { log.push("construct"); return Reflect.construct(t, args, nt); },
+        });
+
+        const getA = p.a;
+        p.b = 20;
+        const hasB = "b" in p;
+        const delB = delete p.b;
+        const keys = Object.keys(p);
+        const callRes = p(6, 7);
+        const ctorRes = new p(3, 4);
+        const descA = Object.getOwnPropertyDescriptor(p, "a");
+        Object.defineProperty(p, "c", { value: 30, enumerable: true, configurable: true, writable: true });
+        const protoOk = Object.getPrototypeOf(p) === Function.prototype;
+        const extBefore = Object.isExtensible(p);
+        Object.preventExtensions(p);
+        const extAfter = Object.isExtensible(p);
+
+        const trapsOk =
+            typeof p === "function" &&
+            getA === 10 &&
+            hasB === true &&
+            delB === true &&
+            keys.includes("a") &&
+            callRes === 42 &&
+            ctorRes.sum === 7 &&
+            descA.value === 10 &&
+            p.c === 30 &&
+            protoOk &&
+            extBefore === true &&
+            extAfter === false &&
+            log.includes("get:a") &&
+            log.includes("set:b") &&
+            log.includes("has:b") &&
+            log.includes("del:b") &&
+            log.includes("ownKeys") &&
+            log.includes("apply") &&
+            log.includes("construct") &&
+            log.includes("getDesc:a") &&
+            log.includes("defProp:c") &&
+            log.includes("getProto") &&
+            log.includes("isExt") &&
+            log.includes("prevExt");
+
+        // 2. Proxy.revocable + revoked TypeError + Array.isArray unwrap
+        const rev = Proxy.revocable([1, 2], {});
+        const arrBefore = Array.isArray(rev.proxy);
+        rev.revoke();
+        rev.revoke(); // idempotent
+        let revGetErr = false, revIsArrErr = false;
+        try { rev.proxy.x; } catch (e) { revGetErr = e instanceof TypeError; }
+        try { Array.isArray(rev.proxy); } catch (e) { revIsArrErr = e instanceof TypeError; }
+        const revOk = arrBefore && revGetErr && revIsArrErr;
+
+        // 3. Proxy invariants enforcement
+        const frozen = Object.freeze({ fixed: 99 });
+        const badProxy = new Proxy(frozen, {
+            get() { return 100; },
+            has() { return false; },
+            deleteProperty() { return true; },
+            isExtensible() { return true; },
+            ownKeys() { return []; },
+        });
+        let invGet = false, invHas = false, invDel = false, invExt = false, invKeys = false;
+        try { badProxy.fixed; } catch (e) { invGet = e instanceof TypeError; }
+        try { "fixed" in badProxy; } catch (e) { invHas = e instanceof TypeError; }
+        try { delete badProxy.fixed; } catch (e) { invDel = e instanceof TypeError; }
+        try { Object.isExtensible(badProxy); } catch (e) { invExt = e instanceof TypeError; }
+        try { Reflect.ownKeys(badProxy); } catch (e) { invKeys = e instanceof TypeError; }
+        const invOk = invGet && invHas && invDel && invExt && invKeys;
+
+        // 4. Reflect.construct with custom newTarget + Reflect.get/set receiver + Reflect.toStringTag
+        function Base(v) { this.v = v; }
+        function Sub() {}
+        Sub.prototype.tag = "sub";
+        const inst = Reflect.construct(Base, [55], Sub);
+        const recObj = { get x() { return this.y * 2; }, set x(v) { this.y = v + 1; }, y: 3 };
+        const altRec = { y: 10 };
+        const reflGetRec = Reflect.get(recObj, "x", altRec);
+        Reflect.set(recObj, "x", 20, altRec);
+        const reflOk =
+            inst instanceof Sub &&
+            inst.v === 55 &&
+            inst.tag === "sub" &&
+            reflGetRec === 20 &&
+            altRec.y === 21 &&
+            Object.prototype.toString.call(Reflect) === "[object Reflect]";
+
+        // 5. Proxy as prototype, for..in, JSON.stringify, Proxy() without new
+        const protoProxy = new Proxy({ inherited: 123 }, {
+            get(t, k, r) { return k === "magic" ? r.own + 1 : Reflect.get(t, k, r); }
+        });
+        const child = Object.create(protoProxy);
+        child.own = 41;
+        const forInCollected = [];
+        for (const k in child) forInCollected.push(k);
+        let noNewErr = false;
+        try { Proxy({}, {}); } catch (e) { noNewErr = e instanceof TypeError; }
+        const miscOk =
+            child.magic === 42 &&
+            child.inherited === 123 &&
+            forInCollected.includes("own") &&
+            forInCollected.includes("inherited") &&
+            JSON.stringify(new Proxy({ a: 1, b: 2 }, {})) === '{"a":1,"b":2}' &&
+            noNewErr;
+
+        JSON.stringify([trapsOk, revOk, invOk, reflOk, miscOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true]");
+}
+
+#[test]
+fn es6_weakmap_weakset_and_ephemeron_gc() {
+    let out = eval_one(
+        r#"
+        // 1. WeakMap basic ops, iterable constructor, ES2023 non-registered Symbol keys
+        const k1 = { id: 1 };
+        const k2 = { id: 2 };
+        const symLocal = Symbol("local");
+        const symReg = Symbol.for("registered");
+        const wm = new WeakMap([[k1, "one"], [symLocal, "sym"]]);
+        wm.set(k2, "two");
+        const wmBasic =
+            wm.get(k1) === "one" &&
+            wm.get(k2) === "two" &&
+            wm.get(symLocal) === "sym" &&
+            wm.has(k1) === true &&
+            wm.has(123) === false &&
+            wm.get(123) === undefined &&
+            wm.delete(k1) === true &&
+            wm.delete(k1) === false &&
+            wm.has(k1) === false &&
+            Object.prototype.toString.call(wm) === "[object WeakMap]";
+
+        // Invalid keys throw TypeError on set/add (including registered symbols!)
+        let primErr = false, regSymErr = false, noNewWm = false;
+        try { wm.set(42, "bad"); } catch (e) { primErr = e instanceof TypeError; }
+        try { wm.set(symReg, "bad"); } catch (e) { regSymErr = e instanceof TypeError; }
+        try { WeakMap(); } catch (e) { noNewWm = e instanceof TypeError; }
+
+        // 2. WeakSet basic ops + iterable constructor + invalid key rejection
+        const ws = new WeakSet([k1, k2, symLocal]);
+        const wsBasic =
+            ws.has(k1) === true &&
+            ws.has(symLocal) === true &&
+            ws.has("str") === false &&
+            ws.delete(k2) === true &&
+            ws.has(k2) === false &&
+            ws.add(k2) === ws &&
+            ws.has(k2) === true &&
+            Object.prototype.toString.call(ws) === "[object WeakSet]";
+        let wsBadErr = false, wsRegSymErr = false, noNewWs = false;
+        try { ws.add(null); } catch (e) { wsBadErr = e instanceof TypeError; }
+        try { ws.add(symReg); } catch (e) { wsRegSymErr = e instanceof TypeError; }
+        try { WeakSet(); } catch (e) { noNewWs = e instanceof TypeError; }
+
+        // 3. GC churn over 4,000 unreachable ephemeron key<->value cycles must not leak or corrupt live keys
+        for (let i = 0; i < 4000; i++) {
+            const tempKey = { i };
+            const tempVal = { back: tempKey, data: [i, i + 1] };
+            wm.set(tempKey, tempVal);
+            ws.add(tempKey);
+        }
+        const liveAfterGc = wm.get(k2) === "two" && wm.get(symLocal) === "sym" && ws.has(k1) && ws.has(symLocal);
+
+        JSON.stringify([
+            wmBasic, primErr, regSymErr, noNewWm,
+            wsBasic, wsBadErr, wsRegSymErr, noNewWs,
+            liveAfterGc
+        ]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true,true,true,true,true]");
+}
+
+#[test]
+fn es2020_bigint_arithmetic_bitwise_and_comparisons() {
+    let out = eval_one(
+        r#"
+        // 1. Literals (decimal, hex, binary, octal, separators) + typeof + huge precision
+        const a = 123_456_789_012_345_678_901_234_567_890n;
+        const b = 987_654_321_098_765_432_109_876_543_210n;
+        const litOk =
+            typeof a === "bigint" &&
+            0xff_ffn === 65535n &&
+            0b1010_0101n === 165n &&
+            0o77_7n === 511n &&
+            (a + b).toString() === "1111111110111111111011111111100" &&
+            (b - a).toString() === "864197532086419753208641975320" &&
+            (a * b).toString() === "121932631137021795226185032733622923332237463801111263526900" &&
+            (b / a) === 8n &&
+            (b % a).toString() === "9000000000900000000090" &&
+            (-10n / 3n) === -3n &&
+            (-10n % 3n) === -1n &&
+            (2n ** 128n).toString(16) === "100000000000000000000000000000000";
+
+        // 2. Two's complement bitwise ops & shifts (including negative shifts & ++)
+        let cnt = 9n;
+        const post = cnt++;
+        const pre = ++cnt;
+        const bitOk =
+            (~0n) === -1n &&
+            (~(-1n)) === 0n &&
+            ((-5n) & 3n) === 3n &&
+            ((-5n) | 2n) === -5n &&
+            ((-5n) ^ 3n) === -8n &&
+            (1n << 100n) === (2n ** 100n) &&
+            ((1n << 100n) >> 100n) === 1n &&
+            ((-1n) >> 1n) === -1n &&
+            ((-5n) >> 1n) === -3n &&
+            (16n << -2n) === 4n &&
+            (4n >> -2n) === 16n &&
+            post === 9n &&
+            pre === 11n &&
+            cnt === 11n;
+
+        // 3. BigInt.asIntN / asUintN + BigInt() + Number(bigint) + Object(bigint)
+        const apiOk =
+            BigInt.asUintN(8, -1n) === 255n &&
+            BigInt.asIntN(8, 255n) === -1n &&
+            BigInt.asIntN(64, 2n ** 63n) === -(2n ** 63n) &&
+            BigInt.asUintN(0, 123n) === 0n &&
+            BigInt("  0x10 ") === 16n &&
+            BigInt("") === 0n &&
+            BigInt(true) === 1n &&
+            BigInt(false) === 0n &&
+            BigInt(42) === 42n &&
+            Number(9007199254740991n) === 9007199254740991 &&
+            Number(2n ** 1025n) === Infinity &&
+            Object.prototype.toString.call(1n) === "[object BigInt]" &&
+            (255n).toString(16) === "ff" &&
+            Object(10n).valueOf() === 10n &&
+            (Boolean(0n) === false) &&
+            (Boolean(1n) === true);
+
+        // 4. Exact mixed equality & relational comparisons with Number and String
+        const cmpOk =
+            (1n == 1) === true &&
+            (1n === 1) === false &&
+            (0n == -0) === true &&
+            (1n == "1") === true &&
+            (1n == 1.5) === false &&
+            (9007199254740993n == 9007199254740992) === false &&
+            (9007199254740993n > 9007199254740992) === true &&
+            (1n < 1.5) === true &&
+            (1.5 < 2n) === true &&
+            (1n < Infinity) === true &&
+            (1n > -Infinity) === true &&
+            (1n < NaN) === false &&
+            (1n > NaN) === false &&
+            new Set([1n, 1, 1n]).size === 2 &&
+            new Map([[1n, "bi"], [1, "num"]]).get(1n) === "bi";
+
+        // 5. Strict TypeErrors / RangeErrors (mixing, unary +, >>>, div 0n, neg exp, new BigInt, JSON)
+        let mixAdd = false, unaryPos = false, ushrErr = false, divZero = false;
+        let negPow = false, newErr = false, jsonErr = false, floatBi = false;
+        try { 1n + 1; } catch (e) { mixAdd = e instanceof TypeError; }
+        try { +1n; } catch (e) { unaryPos = e instanceof TypeError; }
+        try { 1n >>> 1n; } catch (e) { ushrErr = e instanceof TypeError; }
+        try { 1n / 0n; } catch (e) { divZero = e instanceof RangeError; }
+        try { 2n ** -1n; } catch (e) { negPow = e instanceof RangeError; }
+        try { new BigInt(1); } catch (e) { newErr = e instanceof TypeError; }
+        try { JSON.stringify(1n); } catch (e) { jsonErr = e instanceof TypeError; }
+        try { BigInt(1.5); } catch (e) { floatBi = e instanceof RangeError; }
+        const errsOk = mixAdd && unaryPos && ushrErr && divZero && negPow && newErr && jsonErr && floatBi;
+
+        JSON.stringify([litOk, bitOk, apiOk, cmpOk, errsOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true]");
+}
+
+#[test]
+fn es_date_builtin_clock_calendar_and_parsing() {
+    let out = eval_one(
+        r#"
+        // 1. Date.now() / new Date() backed by OP_CLOCK_NOW UTC wall clock
+        const nowMs = Date.now();
+        const nowDate = new Date();
+        const clockOk =
+            typeof nowMs === "number" &&
+            nowMs > 1_700_000_000_000 &&
+            Math.abs(nowDate.getTime() - nowMs) < 5000 &&
+            typeof Date() === "string" &&
+            nowDate.getTimezoneOffset() === 0 &&
+            Object.prototype.toString.call(nowDate) === "[object Date]";
+
+        // 2. Calendar math, leap years, UTC constructors, getters & setters
+        const d0 = new Date(0);
+        const leap = new Date(Date.UTC(2000, 1, 29, 12, 34, 56, 789));
+        const preEpoch = new Date("1969-12-31T23:59:59.500Z");
+        const calOk =
+            d0.toISOString() === "1970-01-01T00:00:00.000Z" &&
+            d0.toUTCString() === "Thu, 01 Jan 1970 00:00:00 GMT" &&
+            d0.getUTCDay() === 4 &&
+            leap.getUTCFullYear() === 2000 &&
+            leap.getUTCMonth() === 1 &&
+            leap.getUTCDate() === 29 &&
+            leap.getUTCDay() === 2 &&
+            leap.getUTCHours() === 12 &&
+            leap.getUTCMinutes() === 34 &&
+            leap.getUTCSeconds() === 56 &&
+            leap.getUTCMilliseconds() === 789 &&
+            leap.toISOString() === "2000-02-29T12:34:56.789Z" &&
+            preEpoch.getTime() === -500 &&
+            preEpoch.getUTCFullYear() === 1969 &&
+            preEpoch.getUTCMonth() === 11 &&
+            preEpoch.getUTCDate() === 31 &&
+            preEpoch.getUTCMilliseconds() === 500;
+
+        // 3. Setters + rollover + invalid date / TimeClip + toJSON + Symbol.toPrimitive
+        const m = new Date(Date.UTC(2024, 0, 31, 0, 0, 0, 0));
+        m.setUTCMonth(1, 29);
+        m.setUTCHours(25, 30, 15, 250); // rolls over into March 1
+        const inv = new Date(8.64e15 + 1);
+        let isoErr = false;
+        try { inv.toISOString(); } catch (e) { isoErr = e instanceof RangeError; }
+        const mutOk =
+            m.toISOString() === "2024-03-01T01:30:15.250Z" &&
+            Number.isNaN(inv.getTime()) &&
+            inv.toString() === "Invalid Date" &&
+            inv.toJSON() === null &&
+            JSON.stringify(d0) === '"1970-01-01T00:00:00.000Z"' &&
+            isoErr &&
+            (d0 + "") === d0.toString() &&
+            (+d0) === 0 &&
+            (new Date(Date.UTC(2026, 5, 1)) - new Date(Date.UTC(2026, 5, 1))) === 0;
+
+        // 4. Date.parse ISO-8601 (tz offsets, extended years) + RFC 2822 round-trip
+        const parseOk =
+            Date.parse("2026-12-16T14:30:00+02:00") === Date.UTC(2026, 11, 16, 12, 30, 0) &&
+            Date.parse("2026-12-16") === Date.UTC(2026, 11, 16) &&
+            Date.parse(d0.toUTCString()) === 0 &&
+            Date.parse(leap.toString()) === Date.UTC(2000, 1, 29, 12, 34, 56) &&
+            new Date(Date.UTC(99, 0, 1)).getUTCFullYear() === 1999 &&
+            new Date("+010000-01-01T00:00:00.000Z").toISOString() === "+010000-01-01T00:00:00.000Z";
+
+        JSON.stringify([clockOk, calOk, mutOk, parseOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true]");
+}
+
+#[test]
+fn es_arraybuffer_dataview_and_all_typed_arrays() {
+    let out = eval_one(
+        r#"
+        // 1. ArrayBuffer + DataView endianness + all 10 getter/setter pairs
+        const ab = new ArrayBuffer(16);
+        const dv = new DataView(ab, 2, 14);
+        dv.setInt16(0, -1234, false); // big-endian
+        dv.setUint32(2, 0x12345678, true); // little-endian
+        dv.setFloat32(6, 3.5, true);
+        const ab2 = new ArrayBuffer(16);
+        const dv2 = new DataView(ab2);
+        dv2.setFloat64(0, Math.PI, false);
+        dv2.setBigInt64(8, -9007199254740995n, true);
+        const dvOk =
+            ab.byteLength === 16 &&
+            ArrayBuffer.isView(dv) === true &&
+            ArrayBuffer.isView(ab) === false &&
+            dv.buffer === ab &&
+            dv.byteOffset === 2 &&
+            dv.byteLength === 14 &&
+            dv.getInt16(0, false) === -1234 &&
+            dv.getUint8(0) === 0xFB &&
+            dv.getUint32(2, true) === 0x12345678 &&
+            dv.getFloat32(6, true) === 3.5 &&
+            dv2.getFloat64(0, false) === Math.PI &&
+            dv2.getBigInt64(8, true) === -9007199254740995n &&
+            ab.slice(2, 4).byteLength === 2 &&
+            Object.prototype.toString.call(ab) === "[object ArrayBuffer]" &&
+            Object.prototype.toString.call(dv) === "[object DataView]";
+
+        // 2. Shared backing buffer aliasing across TypedArrays + Uint8Clamped ties-to-even
+        const shared = new ArrayBuffer(8);
+        const u8 = new Uint8Array(shared);
+        const u32 = new Uint32Array(shared);
+        u32[0] = 0x04030201;
+        const clamped = new Uint8ClampedArray([-5, 0.5, 1.5, 2.5, 300, NaN]);
+        const aliasOk =
+            ArrayBuffer.isView(u8) &&
+            u8[0] === 1 && u8[1] === 2 && u8[2] === 3 && u8[3] === 4 &&
+            u8.BYTES_PER_ELEMENT === 1 &&
+            Uint32Array.BYTES_PER_ELEMENT === 4 &&
+            clamped[0] === 0 && clamped[1] === 0 && clamped[2] === 2 &&
+            clamped[3] === 2 && clamped[4] === 255 && clamped[5] === 0 &&
+            Object.prototype.toString.call(u8) === "[object Uint8Array]" &&
+            Object.prototype.toString.call(clamped) === "[object Uint8ClampedArray]" &&
+            Object.getPrototypeOf(Uint8Array) === Object.getPrototypeOf(Float64Array);
+
+        // 3. All 11 TypedArray constructors + BigInt64Array / BigUint64Array
+        const i8 = new Int8Array([-128, 127, 128]);
+        const i16 = new Int16Array([-32768, 32767]);
+        const u16 = new Uint16Array([0, 65535]);
+        const i32 = new Int32Array([-2147483648, 2147483647]);
+        const f32 = new Float32Array([1.5, -2.5]);
+        const f64 = new Float64Array([Math.E, -0, NaN]);
+        const bi64 = new BigInt64Array([-1n, 2n ** 62n]);
+        const bu64 = new BigUint64Array([-1n, 42n]);
+        const all11Ok =
+            i8[0] === -128 && i8[2] === -128 &&
+            i16[0] === -32768 && u16[1] === 65535 &&
+            i32[0] === -2147483648 && f32[0] === 1.5 &&
+            f64[0] === Math.E && Number.isNaN(f64[2]) &&
+            bi64[0] === -1n && bi64[1] === (2n ** 62n) &&
+            bu64[0] === ((1n << 64n) - 1n) && bu64[1] === 42n;
+
+        // 4. Prototype methods: set (overlapping!), subarray, slice, fill, copyWithin, sort, map/filter/reduce, iterators
+        const a = Int32Array.of(10, 2, 100, -5, 3);
+        const sorted = a.slice().sort(); // numeric sort: -5, 2, 3, 10, 100!
+        const sub = a.subarray(1, 4);
+        sub[0] = 99; // aliases `a[1]`!
+        const overlap = Uint8Array.from([1, 2, 3, 4, 5]);
+        overlap.set(overlap.subarray(0, 3), 2); // [1, 2, 1, 2, 3]
+        const cw = Uint8Array.from([1, 2, 3, 4, 5]).copyWithin(0, 3); // [4, 5, 3, 4, 5]
+        const mapped = Uint16Array.from([1, 2, 3], x => x * 10);
+        const filtered = mapped.filter(x => x >= 20);
+        const sum = filtered.reduce((acc, x) => acc + x, 0);
+        const spread = [...filtered];
+        const methodsOk =
+            sorted.join(",") === "-5,2,3,10,100" &&
+            a[1] === 99 &&
+            overlap.join(",") === "1,2,1,2,3" &&
+            cw.join(",") === "4,5,3,4,5" &&
+            mapped.join(",") === "10,20,30" &&
+            filtered.join(",") === "20,30" &&
+            sum === 50 &&
+            spread.join(",") === "20,30" &&
+            filtered.at(-1) === 30 &&
+            filtered.includes(20) === true &&
+            filtered.indexOf(30) === 1 &&
+            filtered.reverse().join(",") === "30,20" &&
+            filtered.fill(7).join(",") === "7,7" &&
+            Object.keys(filtered).join(",") === "0,1" &&
+            ("0" in filtered) === true &&
+            ("2" in filtered) === false;
+
+        // 5. Bounds & type errors
+        let dvOob = false, alignErr = false, mixBi = false;
+        try { dv.getInt32(12); } catch (e) { dvOob = e instanceof RangeError; }
+        try { new Int32Array(ab, 3); } catch (e) { alignErr = e instanceof RangeError; }
+        try { new BigInt64Array(new Uint8Array(2)); } catch (e) { mixBi = e instanceof TypeError; }
+        const errsOk = dvOob && alignErr && mixBi;
+
+        JSON.stringify([dvOk, aliasOk, all11Ok, methodsOk, errsOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true,true,true]");
+}
+
+#[test]
+fn es_new_target_tagged_templates_and_direct_eval() {
+    let out = eval_one(
+        r#"
+        // 1. new.target in calls, constructors, derived classes, Reflect.construct, arrows, and SyntaxError
+        function Foo() {
+            this.nt = new.target;
+            this.arrow = () => new.target;
+        }
+        const callNt = (function f() { return new.target; })();
+        const fooInst = new Foo();
+        const escapedArrow = fooInst.arrow;
+        class Base {
+            constructor() {
+                this.seen = new.target;
+                this.fromEval = eval("new.target");
+            }
+        }
+        class Sub extends Base {}
+        const subInst = new Sub();
+        const reflInst = Reflect.construct(Base, [], Sub);
+        let topLevelNtErr = false;
+        try { (0, eval)("new.target"); } catch (e) { topLevelNtErr = e instanceof SyntaxError; }
+        const ntOk =
+            callNt === undefined &&
+            fooInst.nt === Foo &&
+            escapedArrow() === Foo &&
+            subInst.seen === Sub &&
+            subInst.fromEval === Sub &&
+            reflInst.seen === Sub &&
+            topLevelNtErr;
+
+        // 2. Tagged templates: cooked/raw, frozen identity cache, receiver `this`, ES2018 invalid escape, String.raw
+        const seenSites = [];
+        function collect(strings, ...vals) {
+            seenSites.push(strings);
+            return [strings[0], strings.raw[0], vals.join(",")];
+        }
+        const r1 = collect`a\nb${10 + 1}c`;
+        const r2 = (function loop() {
+            const arr = [];
+            for (let i = 0; i < 2; i++) {
+                arr.push((s => s)`cached\t${i}`);
+            }
+            return arr;
+        })();
+        const receiver = {
+            prefix: "R:",
+            tag(s, v) { return this.prefix + s[0] + v + s[1]; }
+        };
+        const methodRes = receiver.tag`x=${42}!`;
+        const badEsc = ((s) => [s[0] === undefined, s.raw[0] === "\\u{xyz}", Object.isFrozen(s), Object.isFrozen(s.raw)])`\u{xyz}`;
+        let untaggedBadEscErr = false;
+        try { (0, eval)("`\\u{xyz}`"); } catch (e) { untaggedBadEscErr = e instanceof SyntaxError; }
+        const rawRes = String.raw`Hi\n${2 + 3}\t!`;
+        const rawObj = String.raw({ raw: ["a", "b", "c"] }, 1, 2);
+        const tagOk =
+            r1[0] === "a\nb" &&
+            r1[1] === "a\\nb" &&
+            r1[2] === "11" &&
+            r2[0] === r2[1] &&
+            Object.isFrozen(seenSites[0]) &&
+            Object.isFrozen(seenSites[0].raw) &&
+            methodRes === "R:x=42!" &&
+            badEsc[0] && badEsc[1] && badEsc[2] && badEsc[3] &&
+            untaggedBadEscErr &&
+            rawRes === "Hi\\n5\\t!" &&
+            rawObj === "a1b2c";
+
+        // 3. Direct eval lexical scoping (sloppy + strict + block var hoisting + shadowing + indirect eval + this)
+        function sloppyScope(a) {
+            let b = 20;
+            const c = 3;
+            {
+                let inner = 7;
+                eval("var hoisted = a + b + c + inner; b = 100;");
+            }
+            return [a, b, hoisted, typeof hoisted];
+        }
+        const sloppyRes = sloppyScope(10);
+        const noGlobalLeak = typeof hoisted === "undefined";
+
+        function strictScope(a) {
+            "use strict";
+            let b = 5;
+            const res = eval("var secret = 99; a + b + secret");
+            return [res, typeof secret];
+        }
+        const strictRes = strictScope(1);
+
+        function evalSelfStrict() {
+            let x = 4;
+            const r = eval("'use strict'; var hidden = 77; x + hidden");
+            return [r, typeof hidden];
+        }
+        const selfStrictRes = evalSelfStrict();
+
+        function shadowedEval() {
+            const eval = (s) => "custom:" + s;
+            return eval("1+1");
+        }
+        globalThis.__indX = "global";
+        function indirectEval() {
+            let __indX = "local";
+            return [(0, eval)("__indX"), eval("__indX")];
+        }
+        const thisObj = { v: 123, run() { return eval("this.v"); } };
+        const evalOk =
+            sloppyRes[0] === 10 && sloppyRes[1] === 100 && sloppyRes[2] === 40 && sloppyRes[3] === "number" &&
+            noGlobalLeak &&
+            strictRes[0] === 105 && strictRes[1] === "undefined" &&
+            selfStrictRes[0] === 81 && selfStrictRes[1] === "undefined" &&
+            shadowedEval() === "custom:1+1" &&
+            indirectEval().join(",") === "global,local" &&
+            thisObj.run() === 123;
+
+        JSON.stringify([ntOk, tagOk, evalOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}
+
+#[test]
+fn es2024_unicode_property_escapes_and_v_flag() {
+    let out = eval_one(
+        r#"
+        // 1. \p{} and \P{} via linked sho_unicode.wasm -> sho_regexp.wasm -> sho_js.wasm
+        const pLetter = /^\p{Letter}+$/u;
+        const pGreek = /^\p{Script=Greek}+$/u;
+        const pScxHani = /^\p{scx=Hani}$/u;
+        const pNonAscii = /^\P{ASCII}+$/u;
+        const pClass = /^[\p{Lu}\p{Nd}]+$/u;
+        const propOk =
+            pLetter.test("HelloΩé") && !pLetter.test("Hello5") &&
+            pGreek.test("αβγΩ") && !pGreek.test("abc") &&
+            pScxHani.test("\u3001") &&
+            pNonAscii.test("éΩ") && !pNonAscii.test("a") &&
+            pClass.test("A7Z0") && !pClass.test("a7");
+
+        // 2. ES2024 `v` flag: unicodeSets getter, flags canonical order, set ops, \q{}, string properties
+        const reSub = /^[[a-z]--[aeiou]]+$/v;
+        const reInt = /^[\p{ASCII}&&\p{Decimal_Number}]+$/v;
+        const reQ = /[\q{a|ab|abc}]/v;
+        const reFlag = /^\p{RGI_Emoji_Flag_Sequence}$/v;
+        const reVFlags = /abc/gvyi;
+        const reNegCi = /^[^\p{Lowercase}]$/iv;
+        const reNegPCiU = /^\P{Lowercase}$/iu;
+        const reNegPCiV = /^\P{Lowercase}$/iv;
+        let uvErr = false, negStrErr = false, badDoubleErr = false;
+        try { new RegExp("a", "uv"); } catch (e) { uvErr = e instanceof SyntaxError; }
+        try { new RegExp("[^\\q{ab}]", "v"); } catch (e) { negStrErr = e instanceof SyntaxError; }
+        try { new RegExp("[a&&b&&]", "v"); } catch (e) { badDoubleErr = e instanceof SyntaxError; }
+
+        const vOk =
+            reSub.unicodeSets === true && reSub.unicode === false &&
+            reVFlags.flags === "givy" &&
+            reSub.test("bcdfg") && !reSub.test("abe") &&
+            reInt.test("0123456789") && !reInt.test("a") &&
+            reQ.exec("abc")[0] === "abc" &&
+            reFlag.test("\u{1F1FA}\u{1F1F8}") && !reFlag.test("US") &&
+            !reNegCi.test("A") && !reNegCi.test("a") && reNegCi.test("1") &&
+            reNegPCiU.test("a") === true &&
+            reNegPCiV.test("a") === false &&
+            uvErr && negStrErr && badDoubleErr;
+
+        JSON.stringify([propOk, vOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true]");
+}
+
+#[test]
+fn host_timers_and_event_loop_over_op_timeout() {
+    let replies = eval_batch(&[
+        r#"
+        const log = [];
+        const t0 = Date.now();
+        let elapsed = 0;
+
+        queueMicrotask(() => log.push("micro1"));
+        Promise.resolve().then(() => log.push("prom1"));
+
+        const cancelled = setTimeout(() => log.push("NEVER"), 5);
+        clearTimeout(cancelled);
+
+        setTimeout((a, b) => {
+            log.push("t1:" + (a + b));
+            queueMicrotask(() => log.push("t1-micro"));
+        }, 15, 20, 22);
+
+        setTimeout(() => {
+            elapsed = Date.now() - t0;
+            log.push("t2");
+        }, 35);
+
+        let count = 0;
+        const iv = setInterval(() => {
+            count++;
+            log.push("iv:" + count);
+            if (count === 3) clearInterval(iv);
+        }, 8);
+
+        let badMicro = false;
+        try { queueMicrotask(123); } catch (e) { badMicro = e instanceof TypeError; }
+
+        log.push("sync");
+        globalThis.__timerSummary = () => JSON.stringify({
+            badMicro,
+            hasSyncFirst: log[0] === "sync",
+            hasMicroBeforeTimers: log[1] === "micro1" && log[2] === "prom1",
+            noCancelled: !log.includes("NEVER"),
+            hasT1Args: log.includes("t1:42"),
+            hasT1MicroImmediatelyAfterT1: log.indexOf("t1-micro") === log.indexOf("t1:42") + 1,
+            hasAll3Intervals: log.includes("iv:1") && log.includes("iv:2") && log.includes("iv:3") && !log.includes("iv:4"),
+            hasT2Last: log[log.length - 1] === "t2",
+            realDelayOk: elapsed >= 25,
+        });
+        "#,
+        "globalThis.__timerSummary()",
+    ]);
+    assert_eq!(
+        replies[1],
+        r#"{"badMicro":true,"hasSyncFirst":true,"hasMicroBeforeTimers":true,"noCancelled":true,"hasT1Args":true,"hasT1MicroImmediatelyAfterT1":true,"hasAll3Intervals":true,"hasT2Last":true,"realDelayOk":true}"#
+    );
+}
+
+#[test]
+fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
+    let replies = eval_batch(&[
+        // Register virtual module graph over IPC control envelope:
+        "\0MOD\n/counter.mjs\nexport let count = 1;\nexport function inc() { count += 10; return count; }\nexport default 99;\n",
+        "\0MOD\n/barrel.mjs\nexport { count as total, inc } from './counter.mjs';\nexport * from './counter.mjs';\nexport * as counterNs from './counter.mjs';\n",
+        // Mutual recursion across cyclic modules (a.mjs <-> b.mjs):
+        "\0MOD\n/cyc_a.mjs\nimport { isOdd } from './cyc_b.mjs';\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\nexport const tagA = 'A:' + isOdd(3);\n",
+        "\0MOD\n/cyc_b.mjs\nimport { isEven } from './cyc_a.mjs';\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\nexport const tagB = 'B:' + isEven(4);\n",
+        "\0MOD\n/bad_link.mjs\nimport { nope } from './counter.mjs';\nexport const x = nope;\n",
+        "\0MOD\n/app/leaf.mjs\nexport const leafVal = 777;\n",
+        "\0MOD\n/app/caller.mjs\n\
+        export function loadLeafLater() {\n\
+            return new Promise((resolve) => {\n\
+                setTimeout(() => import('./leaf.mjs').then(ns => resolve(ns.leafVal)), 1);\n\
+            });\n\
+        }\n\
+        export async function loadLeafAsync() {\n\
+            await 0;\n\
+            const ns = await import('./leaf.mjs');\n\
+            return ns.leafVal;\n\
+        }\n",
+        // Entry module testing live bindings, frozen namespace, immutable import error, import.meta, cycles, direct eval, failed-link retry, and async/timer dynamic import():
+        "\0MOD\n/main.mjs\n\
+        import defVal, { count, inc } from './counter.mjs';\n\
+        import * as barrel from './barrel.mjs';\n\
+        import { tagA, isEven } from './cyc_a.mjs';\n\
+        import { tagB } from './cyc_b.mjs';\n\
+        import { loadLeafLater, loadLeafAsync } from './app/caller.mjs';\n\
+        const modLocal = 5;\n\
+        const before = [defVal, count, barrel.total, barrel.counterNs.count];\n\
+        inc();\n\
+        const after = [count, barrel.total, barrel.counterNs.count];\n\
+        let mutImportErr = false;\n\
+        try { count = 0; } catch (e) { mutImportErr = e instanceof TypeError; }\n\
+        const nsOk =\n\
+            Object.getPrototypeOf(barrel) === null &&\n\
+            barrel[Symbol.toStringTag] === 'Module' &&\n\
+            Object.isFrozen(barrel) &&\n\
+            !('default' in barrel);\n\
+        const metaOk = import.meta.url === '/main.mjs';\n\
+        const cycOk = tagA === 'A:true' && tagB === 'B:true' && isEven(10) === true;\n\
+        const evalOk = eval('modLocal + count + barrel.total') === 27;\n\
+        globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk, evalOk };\n\
+        import('./counter.mjs').then(ns => {\n\
+            globalThis.__modOut.dynOk = ns.default === 99 && ns.count === 11 && ns[Symbol.toStringTag] === 'Module';\n\
+        });\n\
+        import('./does_not_exist.mjs').catch(e => {\n\
+            globalThis.__modOut.dynErr = e instanceof SyntaxError;\n\
+        });\n\
+        import('./bad_link.mjs').catch(e1 => {\n\
+            return import('./bad_link.mjs').catch(e2 => {\n\
+                globalThis.__modOut.badLinkRetryOk = (e1 instanceof SyntaxError) && (e2 instanceof SyntaxError);\n\
+            });\n\
+        });\n\
+        Promise.all([loadLeafLater(), loadLeafAsync()]).then(([v1, v2]) => {\n\
+            globalThis.__modOut.lexDynOk = (v1 === 777 && v2 === 777);\n\
+        });\n",
+        "\0RUN_MOD\n/main.mjs",
+        "JSON.stringify(globalThis.__modOut)",
+    ]);
+    assert_eq!(replies[8], "undefined");
+    assert_eq!(
+        replies[9],
+        r#"{"before":[99,1,1,1],"after":[11,11,11],"mutImportErr":true,"nsOk":true,"metaOk":true,"cycOk":true,"evalOk":true,"dynOk":true,"dynErr":true,"badLinkRetryOk":true,"lexDynOk":true}"#
+    );
+}
+
+#[test]
+fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
+    let replies = eval_batch(&[
+        "\0MOD\n/secret.mjs\nlet secret = 100;\nexport function addSecret(x) { secret += x; return secret; }\nexport const label = 'realm-mod';\nexport const obj = { leak: true };\n",
+        r#"
+        // 1. Isolation: separate globalThis and distinct intrinsics
+        globalThis.outerVar = "parent";
+        const r = new ShadowRealm();
+        r.evaluate("globalThis.outerVar = 'child'; globalThis.onlyInChild = 42;");
+        const isoOk =
+            globalThis.outerVar === "parent" &&
+            typeof globalThis.onlyInChild === "undefined" &&
+            r.evaluate("globalThis.outerVar") === "child" &&
+            r.evaluate("globalThis.onlyInChild") === 42 &&
+            Object.prototype.toString.call(r) === "[object ShadowRealm]";
+
+        // 2. Wrapped functions (bi-directional callbacks!), primitive passthrough, BigInt
+        const childApply = r.evaluate("function apply(cb, x) { return cb(x) + 1; } apply");
+        const biDirRes = childApply(n => n * 10, 4);
+        const biBig = r.evaluate("x => x + 1n")(41n);
+        const wrapOk =
+            typeof childApply === "function" &&
+            childApply.name === "apply" &&
+            childApply.length === 2 &&
+            biDirRes === 41 &&
+            biBig === 42n;
+
+        // 3. Boundary enforcement: non-callable objects & cross-realm throws become caller TypeError; SyntaxError stays SyntaxError
+        let objLeakErr = false, runtimeThrowErr = false, syntaxErr = false, noNewErr = false, nonStrErr = false;
+        try { r.evaluate("({})"); } catch (e) { objLeakErr = e instanceof TypeError; }
+        try { r.evaluate("throw new RangeError('boom')"); } catch (e) { runtimeThrowErr = e instanceof TypeError; }
+        try { r.evaluate("function ("); } catch (e) { syntaxErr = e instanceof SyntaxError; }
+        try { ShadowRealm(); } catch (e) { noNewErr = e instanceof TypeError; }
+        try { r.evaluate(123); } catch (e) { nonStrErr = e instanceof TypeError; }
+        const boundaryOk = objLeakErr && runtimeThrowErr && syntaxErr && noNewErr && nonStrErr;
+
+        // 4. Incremental argument GC rooting across large string transfers + GC reclamation
+        //    of ephemeral ShadowRealms and wrapped closures.
+        const joinLen = r.evaluate("(a, b) => a.length + b.length + (a[0] === 'a' && b[0] === 'b' ? 1 : 0)");
+        const bigArgOk = joinLen("aaaa".repeat(700000), "bbbb".repeat(700000)) === 5600001;
+
+        const sink = r.evaluate("(cb) => cb(1)");
+        let cbSum = 0;
+        for (let i = 0; i < 400; i++) {
+            cbSum += sink((x) => x + 1);
+        }
+        // Surviving wrapped function keeps its ShadowRealm alive after realm ref drops;
+        // ephemeral ShadowRealms without live refs get collected without OOM.
+        let orphanFn;
+        {
+            const tmpR = new ShadowRealm();
+            orphanFn = tmpR.evaluate("() => 987");
+        }
+        for (let i = 0; i < 30; i++) {
+            new ShadowRealm();
+        }
+        const gcRealmOk = cbSum === 800 && orphanFn() === 987;
+
+        // 5. ShadowRealm.prototype.importValue (wrapped function, primitive, and rejected non-callable object)
+        globalThis.__srRes = { isoOk, wrapOk, boundaryOk, bigArgOk, gcRealmOk };
+        Promise.all([
+            r.importValue("/secret.mjs", "addSecret").then(fn => fn(23)),
+            r.importValue("/secret.mjs", "label"),
+            r.importValue("/secret.mjs", "obj").then(() => "leaked", e => e instanceof TypeError),
+            r.importValue("/secret.mjs", "missing").then(() => "found", e => e instanceof TypeError),
+        ]).then(([v1, v2, v3, v4]) => {
+            globalThis.__srRes.impOk = v1 === 123 && v2 === "realm-mod" && v3 === true && v4 === true;
+        });
+        "#,
+        "JSON.stringify(globalThis.__srRes)",
+    ]);
+    assert_eq!(
+        replies[2],
+        r#"{"isoOk":true,"wrapOk":true,"boundaryOk":true,"bigArgOk":true,"gcRealmOk":true,"impOk":true}"#
+    );
+}
+
+#[test]
+fn webassembly_js_api_backed_by_ring_enter() {
+    let replies = eval_batch(&[
+        r#"
+        // Valid WebAssembly binary exporting:
+        //   add(i32, i32) -> i32   = a + b
+        //   mul64(i64, i64) -> i64 = a * b
+        // plus a custom section "meta" containing bytes [1, 2, 3].
+        const wasmBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            // Type section (id=1): 2 types: (i32,i32)->i32 and (i64,i64)->i64
+            0x01, 0x0d, 0x02,
+            0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+            0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e,
+            // Function section (id=3): func 0 -> type 0, func 1 -> type 1
+            0x03, 0x03, 0x02, 0x00, 0x01,
+            // Export section (id=7): "add" -> func 0, "mul64" -> func 1
+            0x07, 0x0f, 0x02,
+            0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+            0x05, 0x6d, 0x75, 0x6c, 0x36, 0x34, 0x00, 0x01,
+            // Code section (id=10):
+            //   body 0: local.get 0, local.get 1, i32.add, end
+            //   body 1: local.get 0, local.get 1, i64.mul, end
+            0x0a, 0x11, 0x02,
+            0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+            0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x7e, 0x0b,
+            // Custom section (id=0): name="meta", payload=[1,2,3]
+            0x00, 0x08, 0x04, 0x6d, 0x65, 0x74, 0x61, 0x01, 0x02, 0x03,
+        ]);
+        const badBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x99, 0x00, 0x00, 0x00]);
+
+        // 1. validate + synchronous Module / Instance + native x64 execution of i32 & i64 exports
+        const valOk = WebAssembly.validate(wasmBytes) === true && WebAssembly.validate(badBytes) === false;
+        const mod = new WebAssembly.Module(wasmBytes);
+        const exps = WebAssembly.Module.exports(mod);
+        const custom = WebAssembly.Module.customSections(mod, "meta");
+        const customBytes = new Uint8Array(custom[0]);
+        const inst = new WebAssembly.Instance(mod);
+        const execOk =
+            inst.exports.add(20, 22) === 42 &&
+            inst.exports.mul64(1000000000n, 3000000000n) === 3000000000000000000n &&
+            exps.length === 2 && exps[0].name === "add" && exps[0].kind === "function" &&
+            exps[1].name === "mul64" &&
+            WebAssembly.Module.imports(mod).length === 0 &&
+            custom.length === 1 && customBytes[0] === 1 && customBytes[2] === 3;
+
+        // 2. CompileError on invalid bytes
+        let compErrOk = false;
+        try { new WebAssembly.Module(badBytes); } catch (e) { compErrOk = e instanceof WebAssembly.CompileError && e instanceof Error; }
+
+        // 3. Memory, Table, Global
+        const mem = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+        const dv0 = new Uint8Array(mem.buffer);
+        dv0[0] = 0xAB;
+        const oldPages = mem.grow(1);
+        const dv1 = new Uint8Array(mem.buffer);
+        let memMaxErr = false;
+        try { mem.grow(1); } catch (e) { memMaxErr = e instanceof RangeError; }
+
+        const tbl = new WebAssembly.Table({ element: "anyfunc", initial: 2, maximum: 4 });
+        tbl.set(1, inst.exports.add);
+        const oldTblLen = tbl.grow(1, null);
+
+        const g = new WebAssembly.Global({ value: "i32", mutable: true }, 10);
+        g.value = 55;
+        const gi64 = new WebAssembly.Global({ value: "i64", mutable: false }, 99n);
+        let immutErr = false;
+        try { gi64.value = 1n; } catch (e) { immutErr = e instanceof TypeError; }
+
+        const objsOk =
+            oldPages === 1 && dv1.byteLength === 131072 && dv1[0] === 0xAB && memMaxErr &&
+            oldTblLen === 2 && tbl.length === 3 && tbl.get(1)(3, 4) === 7 &&
+            g.value === 55 && +g === 55 && gi64.value === 99n && immutErr &&
+            Object.prototype.toString.call(WebAssembly) === "[object WebAssembly]";
+
+        // 4. Table bounds checks + unsupported externref signature throws TypeError (no trap)
+        let tblHugeErr = false;
+        try { new WebAssembly.Table({ initial: 4e9, element: "anyfunc" }); } catch (e) { tblHugeErr = e instanceof RangeError; }
+        let tblNegGrowErr = false;
+        try { tbl.grow(-1); } catch (e) { tblNegGrowErr = e instanceof RangeError; }
+        let tblHugeGrowErr = false;
+        try { tbl.grow(4e9); } catch (e) { tblHugeGrowErr = e instanceof RangeError; }
+
+        // Valid module exporting `idRef(externref) -> externref` (0x6F).
+        const extRefBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x06, 0x01, 0x60, 0x01, 0x6f, 0x01, 0x6f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x09, 0x01, 0x05, 0x69, 0x64, 0x52, 0x65, 0x66, 0x00, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
+        ]);
+        const extInst = new WebAssembly.Instance(new WebAssembly.Module(extRefBytes));
+        let extTypeErr = false;
+        try { extInst.exports.idRef({}); } catch (e) { extTypeErr = e instanceof TypeError; }
+        const boundsOk = tblHugeErr && tblNegGrowErr && tblHugeGrowErr && extInst.exports.idRef.length === 1 && extTypeErr;
+
+        // 5. GC reclamation of unreachable WebAssembly.Module handles via OP_MODULE_UNLOAD
+        //    (DEFAULT_MAX_DYNAMIC_MODULES = 256; allocating 300 ephemeral modules forces GC
+        //    reclamation while keeping `liveAdd` alive via WasmExportFn -> mod_ref tracing).
+        const liveAdd = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes)).exports.add;
+        let gcCount = 0;
+        for (let i = 0; i < 300; i++) {
+            const tmp = new WebAssembly.Module(wasmBytes);
+            if (tmp instanceof WebAssembly.Module) gcCount++;
+        }
+        const validateAfterGc = WebAssembly.validate(wasmBytes) === true;
+        const gcUnloadOk = gcCount === 300 && validateAfterGc && liveAdd(19, 23) === 42 && inst.exports.add(20, 22) === 42;
+
+        // 6. Async compile + instantiate
+        globalThis.__wasmRes = { valOk, execOk, compErrOk, objsOk, boundsOk, gcUnloadOk };
+        WebAssembly.instantiate(wasmBytes).then(({ module, instance }) => {
+            globalThis.__wasmRes.asyncOk =
+                module instanceof WebAssembly.Module &&
+                instance instanceof WebAssembly.Instance &&
+                instance.exports.add(100, 23) === 123;
+        });
+        "#,
+        "JSON.stringify(globalThis.__wasmRes)",
+    ]);
+    assert_eq!(
+        replies[1],
+        r#"{"valOk":true,"execOk":true,"compErrOk":true,"objsOk":true,"boundsOk":true,"gcUnloadOk":true,"asyncOk":true}"#
+    );
+}
+
+#[test]
+fn es_wtf16_keys_bigint_asintn_and_generator_new_target() {
+    let out = eval_one(
+        r#"
+        // 1. Lossless WTF-16 lone-surrogate property keys (no collision with U+FFFD or each other)
+        const o = {};
+        o['\uD800'] = 1;
+        o['\uDC00'] = 2;
+        o['\uFFFD'] = 3;
+        const lit = { '\uD800': 10, '\uDC00': 20 };
+        const ownKeys = Object.keys(o);
+        const ownNames = Object.getOwnPropertyNames(o);
+        const forInKeys = [];
+        for (const k in o) forInKeys.push(k);
+        const jsonRT = JSON.parse(JSON.stringify(lit));
+        const wtf16KeyOk =
+            o['\uD800'] === 1 &&
+            o['\uDC00'] === 2 &&
+            o['\uFFFD'] === 3 &&
+            ownKeys.length === 3 &&
+            ownKeys[0] === '\uD800' &&
+            ownKeys[1] === '\uDC00' &&
+            ownKeys[2] === '\uFFFD' &&
+            ownNames[0] === '\uD800' &&
+            forInKeys[0] === '\uD800' &&
+            lit['\uD800'] === 10 &&
+            lit['\uDC00'] === 20 &&
+            jsonRT['\uD800'] === 10 &&
+            jsonRT['\uDC00'] === 20;
+
+        // 2. BigInt.asIntN / asUintN at and above MAX_BIGINT_BITS (1048576)
+        let uintHugeNegErr = false;
+        try { BigInt.asUintN(2000000, -1n); } catch (e) { uintHugeNegErr = e instanceof RangeError; }
+        const bigIntEdgeOk =
+            BigInt.asIntN(1048576, -1n) === -1n &&
+            BigInt.asIntN(2000000, -1n) === -1n &&
+            BigInt.asIntN(2000000, 42n) === 42n &&
+            BigInt.asUintN(2000000, 42n) === 42n &&
+            BigInt.asIntN(4, -8n) === -8n &&
+            BigInt.asIntN(4, -9n) === 7n &&
+            BigInt.asIntN(4, 8n) === -8n &&
+            uintHugeNegErr;
+
+        // 3. new.target inside a resumed generator / async function must be undefined, not caller's
+        class A {
+            constructor() {
+                const it = (function* () {
+                    yield 1;
+                    const arrowNt = (() => new.target)();
+                    const evalNt = eval('new.target');
+                    return [new.target, arrowNt, evalNt];
+                })();
+                it.next();
+                this.genRes = it.next().value;
+                this.ownNt = new.target === A;
+            }
+        }
+        const a = new A();
+        const genNtOk =
+            a.ownNt &&
+            a.genRes[0] === undefined &&
+            a.genRes[1] === undefined &&
+            a.genRes[2] === undefined;
+
+        JSON.stringify([wtf16KeyOk, bigIntEdgeOk, genNtOk]);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}
+
+#[test]
+fn es_typed_array_large_slice_detach_array_seal_freeze_json_and_timer_errors() {
+    let replies = eval_batch(&[
+        r#"
+        'use strict';
+
+        // 1. ArrayBuffer.prototype.slice throws TypeError (never panics) if valueOf detaches buffer
+        const wm = new WebAssembly.Memory({ initial: 1 });
+        let sliceDetachErr = false;
+        try {
+            wm.buffer.slice({ valueOf() { wm.grow(1); return 0; } });
+        } catch (e) {
+            sliceDetachErr = e instanceof TypeError;
+        }
+
+        // 2. TypedArray.prototype.set and sort succeed cleanly on >16,384 elements (O(1) shadow stack)
+        const srcU8 = new Uint8Array(20000);
+        for (let i = 0; i < 20000; i++) srcU8[i] = i & 0xff;
+        const dstU8 = new Uint8Array(20000);
+        dstU8.set(srcU8);
+        const f64 = new Float64Array(20000);
+        for (let i = 0; i < 20000; i++) f64[i] = 20000 - i;
+        f64.sort();
+        const taLargeOk =
+            dstU8[0] === 0 && dstU8[12345] === (12345 & 0xff) && dstU8[19999] === (19999 & 0xff) &&
+            f64[0] === 1 && f64[19999] === 20000;
+
+        // 3. Object.seal on Array keeps existing elements writable, blocks add/delete/reconfigure
+        const sealed = Object.seal([1, 2, 3]);
+        sealed[0] = 55;
+        let sealDelErr = false, sealPushErr = false, sealPopErr = false;
+        try { delete sealed[0]; } catch (e) { sealDelErr = e instanceof TypeError; }
+        try { sealed.push(4); } catch (e) { sealPushErr = e instanceof TypeError; }
+        try { sealed.pop(); } catch (e) { sealPopErr = e instanceof TypeError; }
+        const sealOk =
+            sealed[0] === 55 &&
+            Object.isSealed(sealed) &&
+            !Object.isFrozen(sealed) &&
+            sealDelErr && sealPushErr && sealPopErr;
+
+        // 4. Frozen arrays and cached tagged-template arrays reject all Array.prototype mutators
+        const frozen = Object.freeze([3, 1, 2]);
+        let fPush = false, fPop = false, fShift = false, fUnshift = false, fRev = false, fSort = false, fSplice = false;
+        try { frozen.push(4); } catch (e) { fPush = e instanceof TypeError; }
+        try { frozen.pop(); } catch (e) { fPop = e instanceof TypeError; }
+        try { frozen.shift(); } catch (e) { fShift = e instanceof TypeError; }
+        try { frozen.unshift(0); } catch (e) { fUnshift = e instanceof TypeError; }
+        try { frozen.reverse(); } catch (e) { fRev = e instanceof TypeError; }
+        try { frozen.sort(); } catch (e) { fSort = e instanceof TypeError; }
+        try { frozen.splice(0, 1); } catch (e) { fSplice = e instanceof TypeError; }
+        function tag(s) {
+            let err = false;
+            try { s.push('x'); } catch (e) { err = e instanceof TypeError; }
+            return err && s.length === 1 && s[0] === 'a';
+        }
+        const freezeOk =
+            fPush && fPop && fShift && fUnshift && fRev && fSort && fSplice &&
+            frozen[0] === 3 && tag`a` && tag`a`;
+
+        // 5. JSON.stringify does not silently truncate huge arrays (throws RangeError over hard cap)
+        const hugeProxyArr = new Proxy([], {
+            get(t, k) { return k === 'length' ? 1e12 : undefined; }
+        });
+        let jsonRangeErr = false;
+        try { JSON.stringify(hugeProxyArr); } catch (e) { jsonRangeErr = e instanceof RangeError; }
+
+        JSON.stringify([sliceDetachErr, taLargeOk, sealOk, freezeOk, jsonRangeErr]);
+        "#,
+        // 6. Uncaught exception inside setTimeout propagates as Error reply instead of silent success
+        "setTimeout(() => { throw new Error('timer-boom'); }, 1); 'scheduled'",
+    ]);
+    assert_eq!(replies[0], "[true,true,true,true,true]");
+    assert!(
+        replies[1].starts_with("Error:") && replies[1].contains("timer-boom"),
+        "expected timer error reply, got: {}",
+        replies[1]
     );
 }

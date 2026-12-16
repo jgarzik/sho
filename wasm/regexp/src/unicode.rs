@@ -115,39 +115,8 @@ pub fn combine_surrogates(hi: u16, lo: u16) -> u32 {
     0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(lo) - 0xDC00)
 }
 
-/// Unicode Simple Case Folding (`CaseFolding.txt` status `C` + `S`) overrides
-/// where the canonical equivalence class representative differs from single-char
-/// `char::to_lowercase()`.
-const SIMPLE_CASE_FOLD_OVERRIDES: &[(u32, u32)] = &[
-    (0x00B5, 0x03BC), // MICRO SIGN -> GREEK SMALL LETTER MU
-    (0x017F, 0x0073), // LATIN SMALL LETTER LONG S -> 's'
-    (0x0345, 0x03B9), // COMBINING GREEK YPOGEGRAMMENI -> GREEK SMALL LETTER IOTA
-    (0x03C2, 0x03C3), // GREEK SMALL LETTER FINAL SIGMA -> SIGMA
-    (0x03D0, 0x03B2), // GREEK BETA SYMBOL -> BETA
-    (0x03D1, 0x03B8), // GREEK THETA SYMBOL -> THETA
-    (0x03D5, 0x03C6), // GREEK PHI SYMBOL -> PHI
-    (0x03D6, 0x03C0), // GREEK PI SYMBOL -> PI
-    (0x03F0, 0x03BA), // GREEK KAPPA SYMBOL -> KAPPA
-    (0x03F1, 0x03C1), // GREEK RHO SYMBOL -> RHO
-    (0x03F5, 0x03B5), // GREEK LUNATE EPSILON SYMBOL -> EPSILON
-    (0x1C80, 0x0432), // CYRILLIC SMALL LETTER ROUNDED VE -> VE
-    (0x1C81, 0x0434), // CYRILLIC SMALL LETTER LONG-LEGGED DE -> DE
-    (0x1C82, 0x043E), // CYRILLIC SMALL LETTER NARROW O -> O
-    (0x1C83, 0x0441), // CYRILLIC SMALL LETTER WIDE ES -> ES
-    (0x1C84, 0x0442), // CYRILLIC SMALL LETTER TALL TE -> TE
-    (0x1C85, 0x0442), // CYRILLIC SMALL LETTER THREE-LEGGED TE -> TE
-    (0x1C86, 0x044A), // CYRILLIC SMALL LETTER TALL HARD SIGN -> HARD SIGN
-    (0x1C87, 0x0463), // CYRILLIC SMALL LETTER TALL YAT -> YAT
-    (0x1C88, 0xA64B), // CYRILLIC SMALL LETTER UNBLENDED UK -> MONOGRAPH UK
-    (0x1E9B, 0x1E61), // LATIN SMALL LETTER LONG S WITH DOT ABOVE -> S WITH DOT ABOVE
-    (0x1FBE, 0x03B9), // GREEK PROSGEGRAMMENI -> GREEK SMALL LETTER IOTA
-    (0x1FD3, 0x0390), // GREEK SMALL LETTER IOTA WITH DIALYTIKA AND OXIA -> TONOS
-    (0x1FE3, 0x03B0), // GREEK SMALL LETTER UPSILON WITH DIALYTIKA AND OXIA -> TONOS
-    (0xFB06, 0xFB05), // LATIN SMALL LIGATURE ST -> LONG S T
-];
-
 /// Supplementary Unicode blocks that contain cased code points (everything above
-/// `0xFFFF` outside these 8 blocks is invariant under Simple Case Folding).
+/// `0xFFFF` outside these blocks is invariant under Simple Case Folding).
 const SUPPLEMENTARY_CASED_BLOCKS: &[(u32, u32)] = &[
     (0x10400, 0x1044F),
     (0x104B0, 0x104FB),
@@ -163,33 +132,8 @@ const SUPPLEMENTARY_CASED_BLOCKS: &[(u32, u32)] = &[
 #[inline]
 pub fn canonicalize(ch: u32, unicode: bool) -> u32 {
     if unicode {
-        // Unicode mode: Simple Case Folding (CaseFolding.txt C + S).
-        if ch < 0x80 {
-            return if (0x41..=0x5A).contains(&ch) {
-                ch + 32
-            } else {
-                ch
-            };
-        }
-        if let Ok(idx) = SIMPLE_CASE_FOLD_OVERRIDES.binary_search_by_key(&ch, |&(k, _)| k) {
-            return SIMPLE_CASE_FOLD_OVERRIDES[idx].1;
-        }
-        let Some(c) = char::from_u32(ch) else {
-            return ch;
-        };
-        let mut iter = c.to_lowercase();
-        let first = iter.next();
-        if let Some(f) = first
-            && iter.next().is_none()
-        {
-            let folded = f as u32;
-            // Apply secondary override if `to_lowercase()` landed on an override key.
-            if let Ok(idx) = SIMPLE_CASE_FOLD_OVERRIDES.binary_search_by_key(&folded, |&(k, _)| k) {
-                return SIMPLE_CASE_FOLD_OVERRIDES[idx].1;
-            }
-            return folded;
-        }
-        ch
+        // Unicode mode: exact Unicode 17.0.0 Simple Case Folding via `sho_unicode.wasm`.
+        crate::unicode_bridge::simple_case_fold(ch)
     } else {
         // Non-Unicode mode: single-code-unit `toUpperCase`, rejecting non-ASCII -> ASCII folds.
         if ch < 0x80 {
@@ -296,6 +240,67 @@ impl CharSet {
             push_canonicalized_range(&mut out, lo, hi, unicode);
         }
         coalesce_ranges(&mut out);
+        Self { ranges: out }
+    }
+
+    /// Returns the set union `self ∪ other` of two normalized range sets.
+    pub fn union(&self, other: &CharSet) -> Self {
+        let mut ranges = Vec::with_capacity(self.ranges.len() + other.ranges.len());
+        ranges.extend_from_slice(&self.ranges);
+        ranges.extend_from_slice(&other.ranges);
+        coalesce_ranges(&mut ranges);
+        Self { ranges }
+    }
+
+    /// Returns the set intersection `self ∩ other` of two normalized range sets.
+    pub fn intersect(&self, other: &CharSet) -> Self {
+        let mut out = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.ranges.len() && j < other.ranges.len() {
+            let (a0, a1) = self.ranges[i];
+            let (b0, b1) = other.ranges[j];
+            let lo = a0.max(b0);
+            let hi = a1.min(b1);
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+            if a1 < b1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        Self { ranges: out }
+    }
+
+    /// Returns the set difference `self \ other` of two normalized range sets.
+    pub fn subtract(&self, other: &CharSet) -> Self {
+        if self.ranges.is_empty() || other.ranges.is_empty() {
+            return self.clone();
+        }
+        let mut out = Vec::new();
+        let mut j = 0usize;
+        for &(mut a0, a1) in &self.ranges {
+            while j < other.ranges.len() && other.ranges[j].1 < a0 {
+                j += 1;
+            }
+            let mut k = j;
+            while k < other.ranges.len() && other.ranges[k].0 <= a1 {
+                let (b0, b1) = other.ranges[k];
+                if b0 > a0 {
+                    out.push((a0, b0 - 1));
+                }
+                if b1 >= a1 {
+                    a0 = a1 + 1;
+                    break;
+                }
+                a0 = b1 + 1;
+                k += 1;
+            }
+            if a0 <= a1 {
+                out.push((a0, a1));
+            }
+        }
         Self { ranges: out }
     }
 }

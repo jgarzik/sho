@@ -1,0 +1,898 @@
+//! ES6+ Module Graph Loader, Live-Binding Linker, Namespace Builder, and Dynamic `import()`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::ast::{ExportDefaultKind, ImportSpecifier, Pattern, Program, Stmt, VarKind};
+use crate::gc::{JsFunction, JsObject, PropertyAttrs};
+use crate::intern::SYM_WK_TO_STRING_TAG;
+use crate::parser::parse_module;
+use crate::runtime::{ModuleExportTarget, ModuleRecord, ModuleStatus, Runtime};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
+
+/// Local module binding slot metadata passed to the compiler.
+#[derive(Clone, Debug)]
+pub struct ModuleLocalBinding {
+    pub name: String,
+    pub slot: u32,
+    pub is_const: bool,
+    pub is_var: bool,
+}
+
+/// Resolved live import binding for the compiler.
+#[derive(Clone, Debug)]
+pub struct ModuleImportBinding {
+    pub local_name: String,
+    pub target_env: GcRef,
+    pub target_slot: u32,
+}
+
+/// Resolved namespace import (`import * as ns from "..."`) for the compiler.
+#[derive(Clone, Debug)]
+pub struct ModuleNsImport {
+    pub local_name: String,
+    pub ns_obj: GcRef,
+}
+
+/// Resolves a module specifier relative to an optional referrer specifier.
+pub fn resolve_specifier(referrer: Option<&str>, spec: &str) -> String {
+    if !spec.starts_with("./") && !spec.starts_with("../") && !spec.starts_with('/') {
+        return spec.to_owned();
+    }
+    let has_leading_slash = spec.starts_with('/') || referrer.is_some_and(|r| r.starts_with('/'));
+    let combined = if spec.starts_with('/') {
+        spec.to_owned()
+    } else if let Some(ref_path) = referrer {
+        let base_dir = match ref_path.rfind('/') {
+            Some(idx) => &ref_path[..idx],
+            None => "",
+        };
+        if base_dir.is_empty() {
+            spec.to_owned()
+        } else {
+            format!("{base_dir}/{spec}")
+        }
+    } else {
+        spec.to_owned()
+    };
+
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !has_leading_slash {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if has_leading_slash {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        format!("./{}", parts.join("/"))
+    }
+}
+
+/// Resolved target of an exported name after chasing indirect re-exports and `export *`.
+#[derive(Clone, Debug)]
+enum ResolvedExport {
+    Cell(GcRef, u32),
+    Namespace(String),
+    Ambiguous,
+}
+
+fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Ident(n) => out.push(n.clone()),
+        Pattern::Default { pat, .. } => collect_pat_names(pat, out),
+        Pattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                collect_pat_names(e, out);
+            }
+            if let Some(r) = rest {
+                collect_pat_names(r, out);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for (_, p) in props {
+                collect_pat_names(p, out);
+            }
+            if let Some(r) = rest {
+                collect_pat_names(r, out);
+            }
+        }
+    }
+}
+
+fn collect_var_names_in_stmt(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::VarDecl {
+            kind: VarKind::Var,
+            decls,
+        } => {
+            for d in decls {
+                collect_pat_names(&d.pat, out);
+            }
+        }
+        Stmt::Block(ss) => {
+            for s in ss {
+                collect_var_names_in_stmt(s, out);
+            }
+        }
+        Stmt::If { cons, alt, .. } => {
+            collect_var_names_in_stmt(cons, out);
+            if let Some(a) = alt {
+                collect_var_names_in_stmt(a, out);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
+            collect_var_names_in_stmt(body, out)
+        }
+        Stmt::For { init, body, .. } => {
+            if let Some(crate::ast::ForInit::Var(VarKind::Var, ds)) = init.as_deref() {
+                for d in ds {
+                    collect_pat_names(&d.pat, out);
+                }
+            }
+            collect_var_names_in_stmt(body, out);
+        }
+        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+            if let crate::ast::ForEachLeft::Var(VarKind::Var, p) = left {
+                collect_pat_names(p, out);
+            }
+            collect_var_names_in_stmt(body, out);
+        }
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                for s in &c.body {
+                    collect_var_names_in_stmt(s, out);
+                }
+            }
+        }
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            for s in body {
+                collect_var_names_in_stmt(s, out);
+            }
+            if let Some((_, cb)) = catch {
+                for s in cb {
+                    collect_var_names_in_stmt(s, out);
+                }
+            }
+            if let Some(fb) = finally {
+                for s in fb {
+                    collect_var_names_in_stmt(s, out);
+                }
+            }
+        }
+        Stmt::ExportNamed { decl: Some(d), .. } => collect_var_names_in_stmt(d, out),
+        _ => {}
+    }
+}
+
+fn collect_module_deps(spec: &str, prog: &Program) -> Vec<String> {
+    let mut deps = Vec::new();
+    let mut seen = HashSet::new();
+    for stmt in &prog.body {
+        let raw_src = match stmt {
+            Stmt::ImportDecl { source, .. }
+            | Stmt::ExportAll { source, .. }
+            | Stmt::ExportNamed {
+                source: Some(source),
+                ..
+            } => Some(source.as_str()),
+            _ => None,
+        };
+        if let Some(raw) = raw_src {
+            let resolved = resolve_specifier(Some(spec), raw);
+            if seen.insert(resolved.clone()) {
+                deps.push(resolved);
+            }
+        }
+    }
+    deps
+}
+
+fn parse_graph(
+    rt: &mut Runtime,
+    spec: &str,
+    parsed: &mut HashMap<String, Program>,
+    order: &mut Vec<String>,
+) -> JsResult<()> {
+    if rt
+        .module_records
+        .get(spec)
+        .is_some_and(|r| r.status != ModuleStatus::Unlinked)
+        || parsed.contains_key(spec)
+    {
+        return Ok(());
+    }
+    let Some(src) = rt.module_sources.get(spec).cloned() else {
+        rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
+        return Err(JsThrow);
+    };
+    let prog = match parse_module(&src) {
+        Ok(p) => p,
+        Err(msg) => {
+            let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+            rt.throw_syntax_error(clean);
+            return Err(JsThrow);
+        }
+    };
+    let deps = collect_module_deps(spec, &prog);
+    parsed.insert(spec.to_owned(), prog);
+    order.push(spec.to_owned());
+    for dep in deps {
+        parse_graph(rt, &dep, parsed, order)?;
+    }
+    Ok(())
+}
+
+fn resolve_export_inner(
+    rt: &Runtime,
+    spec: &str,
+    export_name: &str,
+    visited: &mut HashSet<(String, String)>,
+) -> Option<ResolvedExport> {
+    let key = (spec.to_owned(), export_name.to_owned());
+    if !visited.insert(key) {
+        return None;
+    }
+    let rec = rt.module_records.get(spec)?;
+    let env = rec.env?;
+    for (name, target) in &rec.exports {
+        if name == export_name {
+            return match target {
+                ModuleExportTarget::Local { slot } => Some(ResolvedExport::Cell(env, *slot)),
+                ModuleExportTarget::Namespace { module } => {
+                    Some(ResolvedExport::Namespace(module.clone()))
+                }
+                ModuleExportTarget::Indirect {
+                    module,
+                    export_name: target_name,
+                } => resolve_export_inner(rt, module, target_name, visited),
+            };
+        }
+    }
+    if export_name == "default" {
+        return None;
+    }
+    let mut star_match: Option<ResolvedExport> = None;
+    for dep in &rec.star_exports {
+        if let Some(res) = resolve_export_inner(rt, dep, export_name, visited) {
+            match (&star_match, &res) {
+                (None, _) => star_match = Some(res),
+                (Some(ResolvedExport::Cell(e1, s1)), ResolvedExport::Cell(e2, s2))
+                    if e1 == e2 && s1 == s2 => {}
+                (Some(ResolvedExport::Namespace(m1)), ResolvedExport::Namespace(m2))
+                    if m1 == m2 => {}
+                _ => return Some(ResolvedExport::Ambiguous),
+            }
+        }
+    }
+    star_match
+}
+
+fn collect_exported_names_inner(
+    rt: &Runtime,
+    spec: &str,
+    visited_mods: &mut HashSet<String>,
+    out: &mut BTreeMap<String, ()>,
+) {
+    if !visited_mods.insert(spec.to_owned()) {
+        return;
+    }
+    let Some(rec) = rt.module_records.get(spec) else {
+        return;
+    };
+    for (name, _) in &rec.exports {
+        out.insert(name.clone(), ());
+    }
+    let star_deps = rec.star_exports.clone();
+    for dep in star_deps {
+        let mut sub = BTreeMap::new();
+        collect_exported_names_inner(rt, &dep, visited_mods, &mut sub);
+        for k in sub.keys() {
+            if k != "default" {
+                out.insert(k.clone(), ());
+            }
+        }
+    }
+}
+
+/// Returns (creating & freezing on first access) the Module Namespace Object for `spec`.
+pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
+    if let Some(ns) = rt.module_records.get(spec).and_then(|r| r.namespace_obj) {
+        return Ok(ns);
+    }
+    let mut names_map = BTreeMap::new();
+    let mut visited_mods = HashSet::new();
+    collect_exported_names_inner(rt, spec, &mut visited_mods, &mut names_map);
+
+    let mut entries: Vec<(String, ResolvedExport)> = Vec::new();
+    for name in names_map.keys() {
+        let mut visited = HashSet::new();
+        if let Some(resolved) = resolve_export_inner(rt, spec, name, &mut visited)
+            && !matches!(resolved, ResolvedExport::Ambiguous)
+        {
+            entries.push((name.clone(), resolved));
+        }
+    }
+
+    let ns_ref = rt.alloc_object_with_proto(None);
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(JsValue::from_object(ns_ref)).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let build_res = (|| -> JsResult<()> {
+        for (name, target) in entries {
+            let sym = rt.interner.intern(&name);
+            match target {
+                ResolvedExport::Cell(env, slot) => {
+                    let getter_ref = rt.heap.alloc_object(JsObject::new_function(
+                        Some(rt.intrinsics.function_proto),
+                        JsFunction::ModuleGetter { env, slot },
+                    ));
+                    rt.define_own_accessor_property(
+                        ns_ref,
+                        sym,
+                        JsValue::from_object(getter_ref),
+                        JsValue::UNDEFINED,
+                        PropertyAttrs::accessor(true, false),
+                    );
+                }
+                ResolvedExport::Namespace(target_mod) => {
+                    let target_ns = get_or_build_namespace(rt, &target_mod)?;
+                    rt.define_own_data_property(
+                        ns_ref,
+                        sym,
+                        JsValue::from_object(target_ns),
+                        PropertyAttrs::new(false, true, false),
+                    );
+                }
+                ResolvedExport::Ambiguous => {}
+            }
+        }
+        let tag_str = rt.alloc_string("Module");
+        rt.define_own_data_property(
+            ns_ref,
+            SYM_WK_TO_STRING_TAG,
+            tag_str,
+            PropertyAttrs::new(false, false, false),
+        );
+        rt.heap.get_object_mut(ns_ref).extensible = false;
+        Ok(())
+    })();
+    rt.shadow.pop_to(saved);
+    build_res?;
+
+    if let Some(rec) = rt.module_records.get_mut(spec) {
+        rec.namespace_obj = Some(ns_ref);
+    }
+    Ok(ns_ref)
+}
+
+fn link_new_modules(
+    rt: &mut Runtime,
+    parsed: &HashMap<String, Program>,
+    order: &[String],
+) -> JsResult<()> {
+    let mut inserted_specs: Vec<String> = Vec::new();
+    let res = link_new_modules_inner(rt, parsed, order, &mut inserted_specs);
+    if res.is_err() {
+        // Roll back any partially linked `ModuleRecord`s inserted during this
+        // call so subsequent imports retry linking cleanly instead of hitting
+        // stale `Linking` records without `script_id`.
+        for s in inserted_specs {
+            rt.module_records.remove(&s);
+        }
+    }
+    res
+}
+
+fn link_new_modules_inner(
+    rt: &mut Runtime,
+    parsed: &HashMap<String, Program>,
+    order: &[String],
+    inserted_specs: &mut Vec<String>,
+) -> JsResult<()> {
+    // Pass 1: Allocate `JsEnv`, `import.meta`, and export tables for every new module.
+    let mut local_tables: HashMap<String, Vec<ModuleLocalBinding>> = HashMap::new();
+    let mut import_maps: HashMap<String, HashMap<String, (String, Option<String>)>> =
+        HashMap::new();
+
+    for spec in order {
+        let prog = &parsed[spec];
+        let mut locals: Vec<ModuleLocalBinding> = Vec::new();
+        let mut local_idx: HashMap<String, u32> = HashMap::new();
+        let mut add_local = |name: String, is_const: bool, is_var: bool| -> u32 {
+            if let Some(&slot) = local_idx.get(&name) {
+                return slot;
+            }
+            let slot = locals.len() as u32;
+            local_idx.insert(name.clone(), slot);
+            locals.push(ModuleLocalBinding {
+                name,
+                slot,
+                is_const,
+                is_var,
+            });
+            slot
+        };
+
+        // Track imported local names -> (dep_spec, Some(imported_name) | None for namespace).
+        let mut imp_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+        for stmt in &prog.body {
+            if let Stmt::ImportDecl { specifiers, source } = stmt {
+                let dep = resolve_specifier(Some(spec), source);
+                for sp in specifiers {
+                    match sp {
+                        ImportSpecifier::Default(local) => {
+                            imp_map
+                                .insert(local.clone(), (dep.clone(), Some("default".to_owned())));
+                        }
+                        ImportSpecifier::Named { imported, local } => {
+                            imp_map.insert(local.clone(), (dep.clone(), Some(imported.clone())));
+                        }
+                        ImportSpecifier::Namespace(local) => {
+                            imp_map.insert(local.clone(), (dep.clone(), None));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect all hoisted `var` names across the module first.
+        let mut hoisted_vars = Vec::new();
+        for stmt in &prog.body {
+            collect_var_names_in_stmt(stmt, &mut hoisted_vars);
+        }
+        for vn in hoisted_vars {
+            add_local(vn, false, true);
+        }
+
+        // Collect top-level lexical bindings (`let`, `const`, `function`, `class`, `*default*`).
+        for stmt in &prog.body {
+            let inner = match stmt {
+                Stmt::ExportNamed { decl: Some(d), .. } => d.as_ref(),
+                other => other,
+            };
+            match inner {
+                Stmt::VarDecl { kind, decls } if *kind != VarKind::Var => {
+                    let mut names = Vec::new();
+                    for d in decls {
+                        collect_pat_names(&d.pat, &mut names);
+                    }
+                    for n in names {
+                        add_local(n, *kind == VarKind::Const, false);
+                    }
+                }
+                Stmt::FuncDecl(f) => {
+                    if let Some(n) = &f.name {
+                        add_local(n.clone(), false, true);
+                    }
+                }
+                Stmt::ClassDecl(c) => {
+                    if let Some(n) = &c.name {
+                        add_local(n.clone(), false, false);
+                    }
+                }
+                Stmt::ExportDefault(kind) => match kind.as_ref() {
+                    ExportDefaultKind::Func(f) => {
+                        if let Some(n) = &f.name {
+                            add_local(n.clone(), false, true);
+                        } else {
+                            add_local("*default*".to_owned(), false, false);
+                        }
+                    }
+                    ExportDefaultKind::Class(c) => {
+                        if let Some(n) = &c.name {
+                            add_local(n.clone(), false, false);
+                        } else {
+                            add_local("*default*".to_owned(), false, false);
+                        }
+                    }
+                    ExportDefaultKind::Expr(_) => {
+                        add_local("*default*".to_owned(), false, false);
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Build export table & validate no duplicate exported names.
+        let mut exports: Vec<(String, ModuleExportTarget)> = Vec::new();
+        let mut export_seen: HashSet<String> = HashSet::new();
+        let mut star_exports: Vec<String> = Vec::new();
+
+        for stmt in &prog.body {
+            match stmt {
+                Stmt::ExportNamed { decl: Some(d), .. } => {
+                    let mut names = Vec::new();
+                    match d.as_ref() {
+                        Stmt::VarDecl { decls, .. } => {
+                            for decl in decls {
+                                collect_pat_names(&decl.pat, &mut names);
+                            }
+                        }
+                        Stmt::FuncDecl(f) => {
+                            if let Some(n) = &f.name {
+                                names.push(n.clone());
+                            }
+                        }
+                        Stmt::ClassDecl(c) => {
+                            if let Some(n) = &c.name {
+                                names.push(n.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    for n in names {
+                        if !export_seen.insert(n.clone()) {
+                            rt.throw_syntax_error(&format!("Duplicate export '{n}'"));
+                            return Err(JsThrow);
+                        }
+                        let slot = local_idx[&n];
+                        exports.push((n, ModuleExportTarget::Local { slot }));
+                    }
+                }
+                Stmt::ExportNamed {
+                    decl: None,
+                    specifiers,
+                    source: Some(src),
+                } => {
+                    let dep = resolve_specifier(Some(spec), src);
+                    for sp in specifiers {
+                        if !export_seen.insert(sp.exported.clone()) {
+                            rt.throw_syntax_error(&format!("Duplicate export '{}'", sp.exported));
+                            return Err(JsThrow);
+                        }
+                        exports.push((
+                            sp.exported.clone(),
+                            ModuleExportTarget::Indirect {
+                                module: dep.clone(),
+                                export_name: sp.local.clone(),
+                            },
+                        ));
+                    }
+                }
+                Stmt::ExportNamed {
+                    decl: None,
+                    specifiers,
+                    source: None,
+                } => {
+                    for sp in specifiers {
+                        if !export_seen.insert(sp.exported.clone()) {
+                            rt.throw_syntax_error(&format!("Duplicate export '{}'", sp.exported));
+                            return Err(JsThrow);
+                        }
+                        if let Some(&slot) = local_idx.get(&sp.local) {
+                            exports.push((sp.exported.clone(), ModuleExportTarget::Local { slot }));
+                        } else if let Some((dep, imp_name)) = imp_map.get(&sp.local) {
+                            let target = match imp_name {
+                                Some(name) => ModuleExportTarget::Indirect {
+                                    module: dep.clone(),
+                                    export_name: name.clone(),
+                                },
+                                None => ModuleExportTarget::Namespace {
+                                    module: dep.clone(),
+                                },
+                            };
+                            exports.push((sp.exported.clone(), target));
+                        } else {
+                            rt.throw_syntax_error(&format!(
+                                "Export '{}' is not defined in module '{spec}'",
+                                sp.local
+                            ));
+                            return Err(JsThrow);
+                        }
+                    }
+                }
+                Stmt::ExportDefault(kind) => {
+                    if !export_seen.insert("default".to_owned()) {
+                        rt.throw_syntax_error("Duplicate default export");
+                        return Err(JsThrow);
+                    }
+                    let slot = match kind.as_ref() {
+                        ExportDefaultKind::Func(f) if f.name.is_some() => {
+                            local_idx[f.name.as_ref().unwrap()]
+                        }
+                        ExportDefaultKind::Class(c) if c.name.is_some() => {
+                            local_idx[c.name.as_ref().unwrap()]
+                        }
+                        _ => local_idx["*default*"],
+                    };
+                    exports.push(("default".to_owned(), ModuleExportTarget::Local { slot }));
+                }
+                Stmt::ExportAll {
+                    alias: Some(a),
+                    source,
+                } => {
+                    if !export_seen.insert(a.clone()) {
+                        rt.throw_syntax_error(&format!("Duplicate export '{a}'"));
+                        return Err(JsThrow);
+                    }
+                    let dep = resolve_specifier(Some(spec), source);
+                    exports.push((a.clone(), ModuleExportTarget::Namespace { module: dep }));
+                }
+                Stmt::ExportAll {
+                    alias: None,
+                    source,
+                } => {
+                    let dep = resolve_specifier(Some(spec), source);
+                    star_exports.push(dep);
+                }
+                _ => {}
+            }
+        }
+
+        // Allocate the live module `JsEnv` (var slots = undefined, lex slots = EMPTY for TDZ).
+        // Populate `env.names` so direct `eval(...)` inside module code sees module bindings.
+        let env_names: Vec<(SymId, bool)> = locals
+            .iter()
+            .map(|lb| (rt.interner.intern(&lb.name), lb.is_const))
+            .collect();
+        let env = rt.alloc_env(None, locals.len());
+        {
+            let env_obj = rt.heap.get_env_mut(env);
+            env_obj.names = env_names;
+            env_obj.is_var_env = true;
+            for lb in &locals {
+                if lb.is_var {
+                    env_obj.slots[lb.slot as usize] = JsValue::UNDEFINED;
+                }
+            }
+        }
+        // Root `env` and `meta_ref` across GC-triggering allocations until inserted into
+        // `rt.module_records`.
+        let saved = rt.shadow.sp();
+        if rt.shadow.push(JsValue::from_object(env)).is_none() {
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        // Allocate `import.meta` (`{ url: spec }`).
+        let meta_ref = rt.alloc_object_with_proto(None);
+        if rt.shadow.push(JsValue::from_object(meta_ref)).is_none() {
+            rt.shadow.pop_to(saved);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let url_sym = rt.interner.intern("url");
+        let url_val = rt.alloc_string(spec.clone());
+        rt.define_own_data_property(meta_ref, url_sym, url_val, PropertyAttrs::DATA_DEFAULT);
+
+        let deps = collect_module_deps(spec, prog);
+        rt.module_records.insert(
+            spec.clone(),
+            ModuleRecord {
+                specifier: spec.clone(),
+                status: ModuleStatus::Linking,
+                env: Some(env),
+                exports,
+                star_exports,
+                deps,
+                namespace_obj: None,
+                meta_obj: Some(meta_ref),
+                error: JsValue::UNDEFINED,
+                script_id: None,
+                entry_slot: None,
+            },
+        );
+        rt.shadow.pop_to(saved);
+        inserted_specs.push(spec.clone());
+        local_tables.insert(spec.clone(), locals);
+        import_maps.insert(spec.clone(), imp_map);
+    }
+
+    // Pass 2: Resolve all imports to live `(env, slot)` cells / namespace objects,
+    // compile each module, and run hoisted function declaration initializers.
+    for spec in order {
+        let prog = &parsed[spec];
+        let locals = &local_tables[spec];
+        let mut live_imports: Vec<ModuleImportBinding> = Vec::new();
+        let mut ns_imports: Vec<ModuleNsImport> = Vec::new();
+
+        for stmt in &prog.body {
+            let Stmt::ImportDecl { specifiers, source } = stmt else {
+                continue;
+            };
+            let dep = resolve_specifier(Some(spec), source);
+            for sp in specifiers {
+                match sp {
+                    ImportSpecifier::Default(local) => {
+                        let mut visited = HashSet::new();
+                        match resolve_export_inner(rt, &dep, "default", &mut visited) {
+                            Some(ResolvedExport::Cell(target_env, target_slot)) => {
+                                live_imports.push(ModuleImportBinding {
+                                    local_name: local.clone(),
+                                    target_env,
+                                    target_slot,
+                                });
+                            }
+                            Some(ResolvedExport::Namespace(ns_mod)) => {
+                                let ns_obj = get_or_build_namespace(rt, &ns_mod)?;
+                                ns_imports.push(ModuleNsImport {
+                                    local_name: local.clone(),
+                                    ns_obj,
+                                });
+                            }
+                            _ => {
+                                rt.throw_syntax_error(&format!(
+                                    "Module '{dep}' does not provide a default export"
+                                ));
+                                return Err(JsThrow);
+                            }
+                        }
+                    }
+                    ImportSpecifier::Named { imported, local } => {
+                        let mut visited = HashSet::new();
+                        match resolve_export_inner(rt, &dep, imported, &mut visited) {
+                            Some(ResolvedExport::Cell(target_env, target_slot)) => {
+                                live_imports.push(ModuleImportBinding {
+                                    local_name: local.clone(),
+                                    target_env,
+                                    target_slot,
+                                });
+                            }
+                            Some(ResolvedExport::Namespace(ns_mod)) => {
+                                let ns_obj = get_or_build_namespace(rt, &ns_mod)?;
+                                ns_imports.push(ModuleNsImport {
+                                    local_name: local.clone(),
+                                    ns_obj,
+                                });
+                            }
+                            Some(ResolvedExport::Ambiguous) => {
+                                rt.throw_syntax_error(&format!(
+                                    "Ambiguous star export '{imported}' from module '{dep}'"
+                                ));
+                                return Err(JsThrow);
+                            }
+                            None => {
+                                rt.throw_syntax_error(&format!(
+                                    "Module '{dep}' does not provide an export named '{imported}'"
+                                ));
+                                return Err(JsThrow);
+                            }
+                        }
+                    }
+                    ImportSpecifier::Namespace(local) => {
+                        let ns_obj = get_or_build_namespace(rt, &dep)?;
+                        ns_imports.push(ModuleNsImport {
+                            local_name: local.clone(),
+                            ns_obj,
+                        });
+                    }
+                }
+            }
+        }
+
+        let env = rt.module_records[spec].env.expect("module env");
+        let meta_obj = rt.module_records[spec].meta_obj;
+        let (script_id, init_slot, entry_slot) = crate::compiler::compile_and_instantiate_module(
+            rt,
+            spec,
+            prog,
+            locals,
+            &live_imports,
+            &ns_imports,
+            meta_obj,
+        )?;
+        // Run hoisted function declaration initializers before any module body runs
+        // so cyclic dependencies calling each other's exported functions succeed.
+        rt.invoke_compiled(script_id, init_slot, JsValue::UNDEFINED, &[], Some(env))?;
+
+        let rec = rt.module_records.get_mut(spec).unwrap();
+        rec.script_id = Some(script_id);
+        rec.entry_slot = Some(entry_slot);
+        rec.status = ModuleStatus::Linked;
+    }
+
+    Ok(())
+}
+
+fn evaluate_linked_module(rt: &mut Runtime, spec: &str) -> JsResult<()> {
+    let (deps, script_id, entry_slot, env) = {
+        let Some(rec) = rt.module_records.get(spec) else {
+            rt.throw_type_error(&format!("Cannot find linked module '{spec}'"));
+            return Err(JsThrow);
+        };
+        match rec.status {
+            ModuleStatus::Evaluated | ModuleStatus::Evaluating => return Ok(()),
+            ModuleStatus::Errored => {
+                rt.pending_exception = rec.error;
+                return Err(JsThrow);
+            }
+            ModuleStatus::Linked => {}
+            ModuleStatus::Unlinked | ModuleStatus::Linking => {
+                rt.throw_syntax_error(&format!("Module '{spec}' is not linked"));
+                return Err(JsThrow);
+            }
+        }
+        let (Some(script_id), Some(entry_slot), Some(env)) =
+            (rec.script_id, rec.entry_slot, rec.env)
+        else {
+            rt.throw_syntax_error(&format!("Module '{spec}' is missing compiled link state"));
+            return Err(JsThrow);
+        };
+        (rec.deps.clone(), script_id, entry_slot, env)
+    };
+
+    rt.module_records.get_mut(spec).unwrap().status = ModuleStatus::Evaluating;
+    rt.module_stack.push(spec.to_owned());
+
+    let res = (|| -> JsResult<()> {
+        for dep in &deps {
+            evaluate_linked_module(rt, dep)?;
+        }
+        rt.invoke_compiled(script_id, entry_slot, JsValue::UNDEFINED, &[], Some(env))?;
+        Ok(())
+    })();
+
+    rt.module_stack.pop();
+    match res {
+        Ok(()) => {
+            rt.module_records.get_mut(spec).unwrap().status = ModuleStatus::Evaluated;
+            Ok(())
+        }
+        Err(JsThrow) => {
+            let exc = rt.pending_exception;
+            let rec = rt.module_records.get_mut(spec).unwrap();
+            rec.status = ModuleStatus::Errored;
+            rec.error = exc;
+            Err(JsThrow)
+        }
+    }
+}
+
+/// Parses, links, and evaluates an ES module entry point and returns its frozen
+/// Module Namespace Object.
+pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcRef> {
+    let mut parsed = HashMap::new();
+    let mut order = Vec::new();
+    parse_graph(rt, entry_spec, &mut parsed, &mut order)?;
+    if !order.is_empty() {
+        link_new_modules(rt, &parsed, &order)?;
+    }
+    evaluate_linked_module(rt, entry_spec)?;
+    get_or_build_namespace(rt, entry_spec)
+}
+
+/// Evaluates an ES2020 dynamic `import(specifier)` expression, returning a
+/// `Promise` that fulfills with the frozen Module Namespace Object or rejects
+/// with any resolution/parse/link/evaluation error.
+pub fn dynamic_import(
+    rt: &mut Runtime,
+    lexical_referrer: Option<&str>,
+    raw_specifier: &str,
+) -> JsResult<JsValue> {
+    let referrer = lexical_referrer.or_else(|| rt.module_stack.last().map(String::as_str));
+    let resolved = resolve_specifier(referrer, raw_specifier);
+    let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
+    let promise_val = JsValue::from_object(promise_ref);
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(promise_val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    match evaluate_module_entry(rt, &resolved) {
+        Ok(ns_ref) => {
+            rt.fulfill_promise(promise_ref, JsValue::from_object(ns_ref));
+        }
+        Err(JsThrow) => {
+            let exc = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            rt.reject_promise(promise_ref, exc);
+        }
+    }
+    rt.shadow.pop_to(saved);
+    Ok(promise_val)
+}

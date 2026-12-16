@@ -236,3 +236,92 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
         "got stderr: {stderr}"
     );
 }
+
+#[test]
+fn es_module_mjs_files_and_input_type_module() {
+    let tmp = TempDir::new("esm");
+    let lib_path = tmp.path().join("math.mjs");
+    let main_path = tmp.path().join("main.mjs");
+    fs::write(
+        &lib_path,
+        "export let factor = 2;\nexport function bump() { factor = 7; }\nexport default (x) => x * factor;\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "import mul, { factor, bump } from './math.mjs';\nconst a = mul(6);\nbump();\nconsole.log(a, factor, mul(6));\n",
+    )
+    .unwrap();
+
+    // Auto-detect `.mjs` file and bundle local relative dependencies into sandboxed guest.
+    let out = run_sho(&[main_path.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "12 7 42\n");
+
+    // Explicit `--input-type module -e` evaluates ES module syntax inline.
+    let out = run_sho(
+        &[
+            "--input-type",
+            "module",
+            "-e",
+            "export const v = 99; console.log(import.meta.url, v);",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "/stdin.mjs 99\n");
+
+    // Comments with apostrophes, regex literals with quotes, template-literal dynamic
+    // `import()`, and imports through a symlinked directory must all bundle cleanly.
+    let real_dir = tmp.path().join("real_lib");
+    fs::create_dir(&real_dir).unwrap();
+    fs::write(real_dir.join("sym.mjs"), "export const symVal = 321;\n").unwrap();
+    let link_dir = tmp.path().join("link_lib");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let tricky_path = tmp.path().join("tricky.mjs");
+    fs::write(
+        &tricky_path,
+        concat!(
+            "// it's the entry module\n",
+            "/* don't break on block comments either */\n",
+            "const rx = /['\"]/;\n",
+            "import { symVal } from './link_lib/sym.mjs';\n",
+            "import(`./math.mjs`).then(m => console.log(rx.test(\"'\"), symVal, m.factor));\n",
+        ),
+    )
+    .unwrap();
+    let out = run_sho(&[tricky_path.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "true 321 2\n");
+
+    // Uncaught exception inside `setTimeout` must exit non-zero and surface the error.
+    let out = run_sho(
+        &[
+            "-e",
+            "setTimeout(() => { throw new Error('cli-timer-fail'); }, 1);",
+        ],
+        None,
+    );
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit on timer throw"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cli-timer-fail"),
+        "expected timer error on stderr, got: {stderr}"
+    );
+}

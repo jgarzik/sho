@@ -79,6 +79,378 @@ pub extern "C" fn js_rt_stack_overflow(rt_ptr: u32) {
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_set_meta(
+    rt_ptr: u32,
+    env_ref: u32,
+    script_id: u32,
+    meta_idx: u32,
+    is_var_env: u32,
+) {
+    with_rt(rt_ptr, |rt| {
+        if env_ref == u32::MAX {
+            return;
+        }
+        let names = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .env_metas[meta_idx as usize]
+            .clone();
+        let env = rt.heap.get_env_mut(GcRef(env_ref));
+        env.names = names;
+        env.is_var_env = is_var_env != 0;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_add_var(rt_ptr: u32, env_ref: u32, sym_id: u32) {
+    with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        let mut target_var_env = None;
+        while let Some(er) = cur {
+            let env = rt.heap.get_env(er);
+            if env.is_var_env {
+                target_var_env = Some(er);
+                break;
+            }
+            cur = env.parent;
+        }
+        let Some(target) = target_var_env else {
+            if !rt.has_own_property(rt.global_obj, sym) {
+                rt.define_own_data_property(
+                    rt.global_obj,
+                    sym,
+                    JsValue::UNDEFINED,
+                    PropertyAttrs::new(true, true, true),
+                );
+            }
+            return;
+        };
+        let env = rt.heap.get_env_mut(target);
+        if !env.names.iter().any(|&(s, _)| s == sym) {
+            env.names.push((sym, false));
+            env.slots.push(JsValue::UNDEFINED);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_or_global_typeof(
+    rt_ptr: u32,
+    env_ref: u32,
+    sym_id: u32,
+    dst: u32,
+) -> i32 {
+    let r = with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        while let Some(er) = cur {
+            let env = rt.heap.get_env(er);
+            if let Some(pos) = env.names.iter().position(|&(s, _)| s == sym) {
+                let val = env.slots[pos];
+                if val.is_empty() {
+                    rt.throw_reference_error("Cannot access lexical binding before initialization");
+                    return 1;
+                }
+                let ty = rt.typeof_str(val).to_owned();
+                let s = rt.alloc_string(ty);
+                rt.shadow.set(dst as usize, s);
+                return 0;
+            }
+            cur = env.parent;
+        }
+        -1
+    });
+    if r < 0 {
+        js_rt_global_typeof(rt_ptr, sym_id, dst)
+    } else {
+        r
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_or_global_get(rt_ptr: u32, env_ref: u32, sym_id: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        while let Some(er) = cur {
+            let env = rt.heap.get_env(er);
+            if let Some(pos) = env.names.iter().position(|&(s, _)| s == sym) {
+                let val = env.slots[pos];
+                if val.is_empty() {
+                    rt.throw_reference_error("Cannot access lexical binding before initialization");
+                    return 1;
+                }
+                rt.shadow.set(dst as usize, val);
+                return 0;
+            }
+            cur = env.parent;
+        }
+        match rt.get_global_binding(sym) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_env_or_global_set(
+    rt_ptr: u32,
+    env_ref: u32,
+    sym_id: u32,
+    src: u32,
+    strict: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let sym = SymId(sym_id);
+        let val = rt.shadow.get(src as usize);
+        let mut cur = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        while let Some(er) = cur {
+            let found = {
+                let env = rt.heap.get_env(er);
+                env.names
+                    .iter()
+                    .position(|&(s, _)| s == sym)
+                    .map(|pos| (pos, env.names[pos].1, env.slots[pos].is_empty()))
+            };
+            if let Some((pos, is_const, is_tdz)) = found {
+                if is_tdz {
+                    rt.throw_reference_error("Cannot access lexical binding before initialization");
+                    return 1;
+                }
+                if is_const {
+                    rt.throw_type_error("Assignment to constant variable");
+                    return 1;
+                }
+                rt.heap.get_env_mut(er).slots[pos] = val;
+                return 0;
+            }
+            cur = rt.heap.get_env(er).parent;
+        }
+        match rt.set_global_binding(sym, val, strict != 0) {
+            Ok(()) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_new_target(rt_ptr: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let nt = rt
+            .new_target_stack
+            .last()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED);
+        rt.shadow.set(dst as usize, nt);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_template_obj(rt_ptr: u32, script_id: u32, site_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        if let Some(cached) = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .template_sites[site_idx as usize]
+            .2
+        {
+            rt.shadow.set(dst as usize, JsValue::from_object(cached));
+            return;
+        }
+        let (cooked_refs, raw_refs) = {
+            let site = &rt.scripts[script_id as usize]
+                .as_ref()
+                .expect("script registered")
+                .template_sites[site_idx as usize];
+            (site.0.clone(), site.1.clone())
+        };
+        let cooked_elems: Vec<JsValue> = cooked_refs
+            .into_iter()
+            .map(|o| o.map_or(JsValue::UNDEFINED, JsValue::from_string))
+            .collect();
+        let raw_elems: Vec<JsValue> = raw_refs.into_iter().map(JsValue::from_string).collect();
+        let saved = rt.shadow.sp();
+        let raw_arr = rt.alloc_array(raw_elems);
+        let raw_ref = raw_arr.as_object_ref().unwrap();
+        let _ = rt.shadow.push(raw_arr);
+        let raw_obj = rt.heap.get_object_mut(raw_ref);
+        raw_obj.extensible = false;
+        raw_obj.sealed_elements = true;
+        raw_obj.frozen_elements = true;
+        let cooked_arr = rt.alloc_array(cooked_elems);
+        let cooked_ref = cooked_arr.as_object_ref().unwrap();
+        let sym_raw = rt.interner.intern("raw");
+        rt.define_own_data_property(cooked_ref, sym_raw, raw_arr, PropertyAttrs::CONST_HIDDEN);
+        let cooked_obj = rt.heap.get_object_mut(cooked_ref);
+        cooked_obj.extensible = false;
+        cooked_obj.sealed_elements = true;
+        cooked_obj.frozen_elements = true;
+        rt.shadow.pop_to(saved);
+        if let Some(script) = rt.scripts[script_id as usize].as_mut() {
+            script.template_sites[site_idx as usize].2 = Some(cooked_ref);
+        }
+        rt.shadow.set(dst as usize, cooked_arr);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_direct_eval(
+    rt_ptr: u32,
+    callee_slot: u32,
+    this_slot: u32,
+    args_arr_slot: u32,
+    env_ref: u32,
+    caller_strict: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let callee = rt.shadow.get(callee_slot as usize);
+        let this_val = rt.shadow.get(this_slot as usize);
+        let args_arr = rt.shadow.get(args_arr_slot as usize);
+        let args: Vec<JsValue> = if let Some(r) = args_arr.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+        {
+            elems.clone()
+        } else {
+            Vec::new()
+        };
+        // If `eval` was shadowed or replaced, invoke it as an ordinary function call!
+        if callee.to_bits() != JsValue::from_object(rt.intrinsics.eval_fn).to_bits() {
+            return match rt.call_value(callee, JsValue::UNDEFINED, &args) {
+                Ok(v) => {
+                    rt.shadow.set(dst as usize, v);
+                    0
+                }
+                Err(JsThrow) => 1,
+            };
+        }
+        let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        let Some(s_ref) = arg0.as_string_ref() else {
+            rt.shadow.set(dst as usize, arg0);
+            return 0;
+        };
+        let src = rt.heap.get_string(s_ref).to_rust_string_lossy();
+        let cur_env = if env_ref == u32::MAX {
+            None
+        } else {
+            Some(GcRef(env_ref))
+        };
+        let Some(compiler) = rt.direct_eval_compiler else {
+            rt.throw_type_error("direct eval compiler not initialized");
+            return 1;
+        };
+        match compiler(rt, &src, cur_env, caller_strict != 0, this_val) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_module_import_get(
+    rt_ptr: u32,
+    script_id: u32,
+    import_idx: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let (env_ref, slot) = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("module script registered")
+            .import_cells[import_idx as usize];
+        let val = rt.heap.get_env(env_ref).slots[slot as usize];
+        if val.is_empty() {
+            rt.throw_reference_error("Cannot access imported binding before initialization");
+            return 1;
+        }
+        rt.shadow.set(dst as usize, val);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_module_ns_get(rt_ptr: u32, script_id: u32, ns_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let ns_ref = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("module script registered")
+            .import_namespaces[ns_idx as usize];
+        rt.shadow.set(dst as usize, JsValue::from_object(ns_ref));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_module_meta(rt_ptr: u32, script_id: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let meta = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("module script registered")
+            .module_meta
+            .map_or(JsValue::UNDEFINED, JsValue::from_object);
+        rt.shadow.set(dst as usize, meta);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_dynamic_import(
+    rt_ptr: u32,
+    script_id: u32,
+    spec_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let spec_val = rt.shadow.get(spec_slot as usize);
+        let spec_str = match rt.to_string_rust(spec_val) {
+            Ok(s) => s,
+            Err(JsThrow) => {
+                // Dynamic `import(expr)` rejects its returned Promise on ToString throw!
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let p = rt.alloc_promise(rt.intrinsics.promise_proto);
+                rt.reject_promise(p, exc);
+                rt.shadow.set(dst as usize, JsValue::from_object(p));
+                return 0;
+            }
+        };
+        let referrer = rt
+            .scripts
+            .get(script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.module_specifier.clone());
+        match crate::modules::dynamic_import(rt, referrer.as_deref(), &spec_str) {
+            Ok(prom) => {
+                rt.shadow.set(dst as usize, prom);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_new(rt_ptr: u32, parent_env: u32, n_slots: u32, root_slot: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
         let parent = if parent_env == u32::MAX {
@@ -227,6 +599,17 @@ pub extern "C" fn js_rt_const_str(rt_ptr: u32, script_id: u32, str_idx: u32, dst
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_const_bigint(rt_ptr: u32, script_id: u32, bi_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let r = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .const_bigints[bi_idx as usize];
+        rt.shadow.set(dst as usize, JsValue::from_bigint(r));
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_new_regexp(
     rt_ptr: u32,
     script_id: u32,
@@ -240,8 +623,8 @@ pub extern "C" fn js_rt_new_regexp(
             .expect("script registered");
         let pat_ref = script.const_strings[pat_idx as usize];
         let flags_ref = script.const_strings[flags_idx as usize];
-        let pattern = rt.heap.get_string(pat_ref).to_owned();
-        let flags = rt.heap.get_string(flags_ref).to_owned();
+        let pattern = rt.heap.get_string(pat_ref).to_rust_string_lossy();
+        let flags = rt.heap.get_string(flags_ref).to_rust_string_lossy();
         to_status((|| {
             let re_ref = rt.alloc_regexp(&pattern, &flags, None)?;
             rt.shadow.set(dst as usize, JsValue::from_object(re_ref));
@@ -311,7 +694,7 @@ pub extern "C" fn js_rt_global_typeof(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
         let name = SymId(sym);
         if let Some(&(_, val, _)) = rt.global_lex.iter().find(|(k, _, _)| *k == name) {
             if val.is_empty() {
-                let s = rt.interner.get(name).to_owned();
+                let s = rt.interner.get(name).into_owned();
                 rt.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
                 return 1;
             }
@@ -359,12 +742,24 @@ pub extern "C" fn js_rt_to_bool(rt_ptr: u32, src: u32) -> i32 {
 pub extern "C" fn js_rt_inc_dec(rt_ptr: u32, old_slot: u32, new_slot: u32, delta_sign: i32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(old_slot as usize);
-        match rt.to_number(val) {
-            Ok(n) => {
-                rt.shadow.set(old_slot as usize, JsValue::from_number(n));
-                let delta = if delta_sign >= 0 { 1.0 } else { -1.0 };
-                rt.shadow
-                    .set(new_slot as usize, JsValue::from_number(n + delta));
+        match rt.to_numeric(val) {
+            Ok(num) => {
+                rt.shadow.set(old_slot as usize, num);
+                if let Some(br) = num.as_bigint_ref() {
+                    let one = crate::bigint::JsBigInt::one();
+                    let next = if delta_sign >= 0 {
+                        rt.heap.get_bigint(br).add(&one)
+                    } else {
+                        rt.heap.get_bigint(br).sub(&one)
+                    };
+                    let next_v = rt.alloc_bigint(next);
+                    rt.shadow.set(new_slot as usize, next_v);
+                } else {
+                    let n = num.as_number().unwrap();
+                    let delta = if delta_sign >= 0 { 1.0 } else { -1.0 };
+                    rt.shadow
+                        .set(new_slot as usize, JsValue::from_number(n + delta));
+                }
                 0
             }
             Err(JsThrow) => 1,
@@ -377,16 +772,13 @@ pub extern "C" fn js_rt_concat_str(rt_ptr: u32, lhs: u32, rhs: u32, dst: u32) ->
     with_rt(rt_ptr, |rt| {
         let a = rt.shadow.get(lhs as usize);
         let b = rt.shadow.get(rhs as usize);
-        let Ok(sa) = rt.to_string_rust(a) else {
+        let Ok(sa) = rt.to_js_string(a) else {
             return 1;
         };
-        let Ok(sb) = rt.to_string_rust(b) else {
+        let Ok(sb) = rt.to_js_string(b) else {
             return 1;
         };
-        let mut out = String::with_capacity(sa.len() + sb.len());
-        out.push_str(&sa);
-        out.push_str(&sb);
-        let s = rt.alloc_string(out);
+        let s = rt.alloc_string(sa.concat(&sb));
         rt.shadow.set(dst as usize, s);
         0
     })
@@ -397,7 +789,7 @@ pub extern "C" fn js_rt_unary(rt_ptr: u32, op: u32, src: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         let res: JsResult<JsValue> = match op {
-            UNOP_NEG => rt.to_number(val).map(|n| JsValue::from_number(-n)),
+            UNOP_NEG => rt.op_neg(val),
             UNOP_POS => rt.to_number(val).map(JsValue::from_number),
             UNOP_NOT => Ok(JsValue::from_bool(!rt.to_boolean(val))),
             UNOP_BIT_NOT => rt.op_bit_not(val),
@@ -491,6 +883,8 @@ pub extern "C" fn js_rt_new_object_shape(
             proto: Some(rt.intrinsics.object_proto),
             slots,
             extensible: true,
+            sealed_elements: false,
+            frozen_elements: false,
             kind: ObjectKind::Ordinary,
         });
         rt.shadow.set(dst as usize, JsValue::from_object(r));
@@ -608,7 +1002,9 @@ pub extern "C" fn js_rt_object_spread(rt_ptr: u32, dst_slot: u32, src_slot: u32)
         let Some(src_ref) = src.as_object_ref() else {
             return 0;
         };
-        let keys = rt.own_enumerable_property_keys(src_ref);
+        let Ok(keys) = rt.own_enumerable_property_keys(src_ref) else {
+            return 1;
+        };
         for key in keys {
             let Ok(v) = rt.get_property_sym(src, key) else {
                 return 1;
@@ -831,7 +1227,9 @@ pub extern "C" fn js_rt_get_super_prop(
 pub extern "C" fn js_rt_for_in_keys(rt_ptr: u32, obj_slot: u32, dst_arr: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(obj_slot as usize);
-        let keys = rt.for_in_keys(val);
+        let Ok(keys) = rt.for_in_keys(val) else {
+            return 1;
+        };
         // Root the destination array in `dst_arr` BEFORE allocating key strings.
         let arr = rt.alloc_array(Vec::new());
         let arr_ref = arr.as_object_ref().unwrap();
@@ -1452,7 +1850,9 @@ pub extern "C" fn js_rt_object_rest(
         let out_ref = out_obj.as_object_ref().unwrap();
         rt.shadow.set(dst as usize, out_obj);
         if let Some(src_ref) = src.as_object_ref() {
-            let keys = rt.own_enumerable_property_keys(src_ref);
+            let Ok(keys) = rt.own_enumerable_property_keys(src_ref) else {
+                return 1;
+            };
             for k in keys {
                 if excluded_syms.contains(&k) {
                     continue;
@@ -1712,7 +2112,7 @@ pub extern "C" fn js_rt_throw(rt_ptr: u32, val_slot: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_throw_tdz(rt_ptr: u32, sym: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
-        let name = rt.interner.get(SymId(sym)).to_owned();
+        let name = rt.interner.get(SymId(sym)).into_owned();
         rt.throw_reference_error(&format!("Cannot access '{name}' before initialization"));
         1
     })
@@ -1746,9 +2146,20 @@ pub extern "C" fn js_rt_restore_exception(rt_ptr: u32, src: u32) {
 // Guest IPC Entrypoint (`eval_ipc`)
 // ---------------------------------------------------------------------------
 
-/// Realm eval hook registered on `Runtime::eval_compiler` for `eval(...)` and `Function(...)`.
+/// Realm eval hook registered on `Runtime::eval_compiler` for indirect `eval(...)` and `Function(...)`.
 pub fn runtime_eval_hook(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
     eval_script_source(rt, src, force_strict)
+}
+
+/// Realm direct-eval hook registered on `Runtime::direct_eval_compiler` for lexical-scope `eval(...)`.
+pub fn runtime_direct_eval_hook(
+    rt: &mut Runtime,
+    src: &str,
+    cur_env: Option<GcRef>,
+    caller_strict: bool,
+    this_val: JsValue,
+) -> JsResult<JsValue> {
+    crate::compiler::eval_direct_source(rt, src, cur_env, caller_strict, this_val)
 }
 
 /// Guest WASM entrypoint invoked by `sho` domains (`sho-cli` and integration tests).
@@ -1761,6 +2172,7 @@ pub fn runtime_eval_hook(rt: &mut Runtime, src: &str, force_strict: bool) -> JsR
 pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
     let mut rt = Box::new(Runtime::new());
     rt.eval_compiler = Some(runtime_eval_hook);
+    rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
     let mut buf = vec![0u8; 4096];
 
     loop {
@@ -1777,12 +2189,58 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             }
         };
 
+        // Control envelope: `\0MOD\n<specifier>\n<source>` registers an ES module source,
+        // `\0RUN_MOD\n<specifier>` links and evaluates an ES module entrypoint.
+        if let Some(rest) = script.strip_prefix("\0MOD\n") {
+            let reply = if let Some((spec, src)) = rest.split_once('\n') {
+                rt.module_sources.insert(spec.to_owned(), src.to_owned());
+                "ok".to_owned()
+            } else {
+                "Error: malformed module registration envelope".to_owned()
+            };
+            let _ = host_ipc_send(out_handle, reply.as_bytes());
+            continue;
+        }
+        if let Some(entry_spec) = script.strip_prefix("\0RUN_MOD\n") {
+            let reply = match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim()) {
+                Ok(_ns) => match rt.run_event_loop() {
+                    Ok(()) => "undefined".to_owned(),
+                    Err(JsThrow) => {
+                        let exc = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        format!("Error: {}", rt.format_display(exc))
+                    }
+                },
+                Err(JsThrow) => {
+                    let exc = rt.pending_exception;
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    let saved_sp = rt.shadow.sp();
+                    let pushed = rt.shadow.push(exc).is_some();
+                    let _ = rt.run_event_loop();
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    let s = format!("Error: {}", rt.format_display(exc));
+                    if pushed {
+                        rt.shadow.pop_to(saved_sp);
+                    }
+                    s
+                }
+            };
+            let _ = host_ipc_send(out_handle, reply.as_bytes());
+            continue;
+        }
+
         let reply = match eval_script_source(&mut rt, script, false) {
             Ok(val) => {
                 let saved_sp = rt.shadow.sp();
                 let pushed = rt.shadow.push(val).is_some();
-                rt.drain_microtasks();
-                let s = rt.format_display(val);
+                let s = match rt.run_event_loop() {
+                    Ok(()) => rt.format_display(val),
+                    Err(JsThrow) => {
+                        let exc = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        format!("Error: {}", rt.format_display(exc))
+                    }
+                };
                 if pushed {
                     rt.shadow.pop_to(saved_sp);
                 }
@@ -1793,7 +2251,8 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 rt.pending_exception = JsValue::UNDEFINED;
                 let saved_sp = rt.shadow.sp();
                 let pushed = rt.shadow.push(exc).is_some();
-                rt.drain_microtasks();
+                let _ = rt.run_event_loop();
+                rt.pending_exception = JsValue::UNDEFINED;
                 let s = format!("Error: {}", rt.format_display(exc));
                 if pushed {
                     rt.shadow.pop_to(saved_sp);

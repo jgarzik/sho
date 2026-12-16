@@ -84,14 +84,15 @@ pub const TAG_SYMBOL: u32 = 0xFFF9_0003;
 pub const TAG_INTERNAL_I32: u32 = 0xFFF9_0004;
 /// Contiguous GC-reference tags (`TAG_STRING..=TAG_ACCESSOR`) for single-range checks.
 pub const TAG_STRING: u32 = 0xFFF9_0005;
-pub const TAG_OBJECT: u32 = 0xFFF9_0006;
+pub const TAG_BIGINT: u32 = 0xFFF9_0006;
+pub const TAG_OBJECT: u32 = 0xFFF9_0007;
 /// Internal GC-rooted closure environment reference stored on `ShadowStack`.
-pub const TAG_ENV: u32 = 0xFFF9_0007;
+pub const TAG_ENV: u32 = 0xFFF9_0008;
 /// Internal GC-rooted `(getter, setter)` accessor pair stored inside `JsObject.slots`.
 /// Adjacent to `TAG_EMPTY` so `JsValue::is_special_slot` is a single range check.
-pub const TAG_ACCESSOR: u32 = 0xFFF9_0008;
+pub const TAG_ACCESSOR: u32 = 0xFFF9_0009;
 /// Uninitialized lexical binding / deleted-property / array-hole sentinel (non-GC).
-pub const TAG_EMPTY: u32 = 0xFFF9_0009;
+pub const TAG_EMPTY: u32 = 0xFFF9_000A;
 
 /// Lower bound of 50-bit biased signed integer immediates (`[-2^49, 2^49)`).
 pub const V_INT_LO: u64 = 0xFFFC_0000_0000_0000;
@@ -196,6 +197,11 @@ impl JsValue {
     }
 
     #[inline]
+    pub const fn from_bigint(r: GcRef) -> Self {
+        Self(((TAG_BIGINT as u64) << 32) | (r.0 as u64))
+    }
+
+    #[inline]
     pub const fn from_object(r: GcRef) -> Self {
         Self(((TAG_OBJECT as u64) << 32) | (r.0 as u64))
     }
@@ -253,6 +259,11 @@ impl JsValue {
     #[inline]
     pub const fn is_string(self) -> bool {
         self.hi_tag() == TAG_STRING
+    }
+
+    #[inline]
+    pub const fn is_bigint(self) -> bool {
+        self.hi_tag() == TAG_BIGINT
     }
 
     #[inline]
@@ -319,6 +330,15 @@ impl JsValue {
     #[inline]
     pub const fn as_string_ref(self) -> Option<GcRef> {
         if self.hi_tag() == TAG_STRING {
+            Some(GcRef(self.lo_u32()))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn as_bigint_ref(self) -> Option<GcRef> {
+        if self.hi_tag() == TAG_BIGINT {
             Some(GcRef(self.lo_u32()))
         } else {
             None

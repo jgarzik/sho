@@ -18,11 +18,11 @@ WebAssembly components under `wasm/`.
    |                                                             |
    |  +-------------------------------------------------------+  |
    |  | WASM userspace components (micro isolation: SFI)      |  |
-   |  |   sho_js.wasm | sho_regexp.wasm | guest .wasm modules |  |
+   |  | sho_js | sho_regexp | sho_unicode | guest .wasm mods  |  |
    |  +-------------------------------------------------------+  |
    |                             |                               |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
-   |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*)        |
+   |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*, CLK)   |
    |                             |                               |
    |  +-------------------------------------------------------+  |
    |  | sho kernel (pure-Rust x86-64-v3 Linux 6.1+)           |  |
@@ -168,12 +168,13 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `sho.ring_enter(sq_ptr, sq_len, cq_ptr, cq_cap, min_complete) -> i32`,
   submitting 32-byte `GuestSqe`s and reaping 16-byte `GuestCqe`s (`OP_LOG`,
   `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`,
-  `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`). Pending
-  SQEs persist across calls with kernel-owned transfer buffers (guest memory
-  pointers are never handed to Linux `io_uring`), and unreaped CQEs are
-  bounded (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages
-  queued atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact
-  required byte length in `GuestCqe.aux`.
+  `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
+  `OP_CLOCK_NOW`). Pending SQEs persist across calls with kernel-owned
+  transfer buffers (guest memory pointers are never handed to Linux
+  `io_uring`), and unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`).
+  `OP_IPC_RECV` keeps oversized messages queued atomically, returning
+  `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required byte length in
+  `GuestCqe.aux`.
 - **Capability-gated dynamic WASM loading.** Domains granted
   `Rights::CODE_LOAD` (default-deny) can compile validated `.wasm` binaries
   inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked strictly
@@ -205,24 +206,38 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   remain `pub(crate)`.
 - `sho-cli`: thin Node-compatible CLI (`sho [OPTIONS] [ENTRY] [ARGS]...`)
   depending on `sho` in `[dependencies]` and `[build-dependencies]`,
-  compiling `wasm/js` and `wasm/regexp` into ELF `.text`/`.rodata` at build
-  time with `--no-builtins` / `--no-builtin` / `--builtin` controls, raw
-  `.wasm` auto-detection, stdin execution, and a persistent TTY REPL.
-- `wasm/regexp`: standalone `wasm32-unknown-unknown` pure-Rust ES2022 RegExp
+  compiling `wasm/unicode`, `wasm/regexp`, and `wasm/js` into ELF
+  `.text`/`.rodata` at build time with `--no-builtins` / `--no-builtin` /
+  `--builtin` controls, raw `.wasm` and `.mjs` / `--input-type module`
+  detection, stdin execution, and a persistent TTY REPL.
+- `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
+  pure-Rust Unicode 17.0.0 property and simple case-folding component
+  (`sho_unicode.wasm`) exposing Core 1.0 scalar `u_*` exports covering all
+  ECMA-262 binary code-point properties, General Categories, Scripts,
+  Script_Extensions, ES2024 properties of strings, and Simple Case Folding,
+  linked into `sho_regexp.wasm` via `DomainSpec::linked_modules`.
+- `wasm/regexp`: standalone `wasm32-unknown-unknown` pure-Rust ES2024 RegExp
   bytecode compiler and explicit-stack backtracking VM (`sho_regexp.wasm`)
-  with zero external dependencies, UTF-16 code-unit & Unicode Simple Case
-  Folding support, Annex B non-`u` syntax, and Core 1.0 scalar `rx_*` exports
+  with zero external `wasm32` dependencies, UTF-16 code-unit & Unicode 17.0.0
+  Simple Case Folding, `\p{}`/`\P{}` property escapes, ES2024 `v`
+  (`unicodeSets`) set operations and string disjunctions, O(1)-memory greedy
+  class loops, Annex B non-`u` syntax, and Core 1.0 scalar `rx_*` exports
   linked into `sho_js.wasm` via `DomainSpec::linked_modules` (same `Store`,
   isolated linear memories, shared fuel, GC-swept handle reclamation).
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
   (`sho_js.wasm`) with a 64-bit NaN-boxed `JsValue` ABI (unbiased IEEE-754
-  `f64` plus 50-bit biased `Int50` immediates), compact 8-byte object property
-  slots with GC-boxed accessor pairs, fixed linear-memory shadow root stack,
-  arena tracing mark-sweep GC, hidden-class shapes with bit-tagged Symbol keys,
-  ES6 iterator protocol, compiled WASM state-machine generators
-  (`function*`/`yield`/`yield*`), ES2017+ `async`/`await` (ES2019 1-tick
-  `PromiseResolve` semantics) and ES2018 async iteration (`async function*`,
-  `for await..of`, `AsyncFromSyncIterator`, `Symbol.asyncIterator`), `Promise`
-  FIFO microtask queue, ES2022 `RegExp` and `String.prototype` well-known
-  Symbol hooks backed by `sho_regexp.wasm`, inline x86-64 numeric fast paths,
-  and dynamic compilation over `sho.ring_enter`.
+  `f64`, 50-bit biased `Int50`, WTF-16 `JsString`, and arbitrary-precision
+  `BigInt`), compact 8-byte object property slots with GC-boxed accessor
+  pairs, fixed linear-memory shadow root stack, arena tracing mark-sweep GC
+  with ephemeron `WeakMap`/`WeakSet` collection and byte-budget triggers,
+  hidden-class shapes with bit-tagged Symbol keys, full ES6 `Proxy`/`Reflect`
+  MOP traps and invariants, `Date` over `OP_CLOCK_NOW`, `ArrayBuffer`,
+  `DataView`, and all 11 TypedArrays, `new.target`, ES2018 tagged templates
+  and `String.raw`, direct `eval` lexical scoping, ES6 iterator protocol,
+  compiled WASM state-machine generators (`function*`/`yield`/`yield*`),
+  ES2017+ `async`/`await` and ES2018 async iteration, `Promise` microtasks
+  and `OP_TIMEOUT` timer event loop (`setTimeout`/`setInterval`/
+  `queueMicrotask`), ES modules (`import`/`export`, live bindings, cycles,
+  dynamic `import()`), TC39 `ShadowRealm`, the `WebAssembly` JS API backed
+  by `sho.ring_enter`, ES2024 `RegExp` hooks backed by `sho_regexp.wasm` +
+  `sho_unicode.wasm`, and dynamic compilation over `sho.ring_enter`.

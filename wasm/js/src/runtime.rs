@@ -18,9 +18,10 @@ use crate::intern::{
     SYM_WK_ASYNC_ITERATOR, SYM_WK_HAS_INSTANCE, SYM_WK_ITERATOR, SYM_WK_MATCH, SYM_WK_SPECIES,
     SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
+use crate::js_string::JsString;
 use crate::value::{
-    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_OBJECT,
-    TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
+    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BIGINT, TAG_BOOL, TAG_EMPTY, TAG_NULL,
+    TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
     parse_array_index_str, string_to_number, to_int32, to_uint32,
 };
 
@@ -28,9 +29,14 @@ const MAX_CALL_DEPTH: usize = 128;
 const MAX_MICROTASKS_PER_TURN: usize = 100_000;
 pub const MAX_ITER_ELEMS: usize = 1_000_000;
 
-/// Callback invoked by `eval(...)` and `Function(...)` to compile and execute
-/// JavaScript source dynamically via `sho.ring_enter`.
+/// Callback invoked by indirect `eval(...)` and `Function(...)` to compile and
+/// execute JavaScript source dynamically via `sho.ring_enter`.
 pub type EvalCompilerFn = fn(&mut Runtime, &str, bool) -> JsResult<JsValue>;
+
+/// Callback invoked by direct `eval(...)` with the caller's live lexical `JsEnv`,
+/// strict-mode flag, and `this` binding.
+pub type DirectEvalCompilerFn =
+    fn(&mut Runtime, &str, Option<GcRef>, bool, JsValue) -> JsResult<JsValue>;
 
 /// Per-function metadata emitted alongside a compiled JS-to-WASM script module.
 #[derive(Clone, Debug)]
@@ -45,6 +51,9 @@ pub struct CompiledFuncMeta {
     pub name: String,
 }
 
+/// Per-site tagged template literal pool entry: `(cooked_strings, raw_strings, cached_frozen_obj)`.
+pub type TemplateSiteEntry = (Vec<Option<GcRef>>, Vec<GcRef>, Option<GcRef>);
+
 /// Active dynamically compiled JS-to-WASM script registered in this realm.
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
@@ -52,6 +61,58 @@ pub struct CompiledScript {
     pub funcs: Vec<CompiledFuncMeta>,
     /// Per-script GC-rooted string literal pool (released automatically on unload).
     pub const_strings: Vec<GcRef>,
+    /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
+    pub const_bigints: Vec<GcRef>,
+    /// Per-script GC-rooted tagged template literal sites (cached frozen objects).
+    pub template_sites: Vec<TemplateSiteEntry>,
+    /// Optional `JsEnv` variable-name metadata tables for functions containing direct `eval`.
+    pub env_metas: Vec<Vec<(SymId, bool)>>,
+    /// Live ES module import binding cells `(exporting_env, slot)` (GC-rooted).
+    pub import_cells: Vec<(GcRef, u32)>,
+    /// Local names corresponding 1:1 to `import_cells` (used by direct `eval` inside modules).
+    pub import_names: Vec<String>,
+    /// Cached ES module namespace objects for `import * as ns` (GC-rooted).
+    pub import_namespaces: Vec<GcRef>,
+    /// Local names corresponding 1:1 to `import_namespaces` (used by direct `eval` inside modules).
+    pub import_ns_names: Vec<String>,
+    /// Cached `import.meta` object for this module (GC-rooted).
+    pub module_meta: Option<GcRef>,
+    /// Canonical module specifier for lexical dynamic `import()` resolution.
+    pub module_specifier: Option<String>,
+}
+
+/// Target of an ES module export entry.
+#[derive(Clone, Debug)]
+pub enum ModuleExportTarget {
+    Local { slot: u32 },
+    Indirect { module: String, export_name: String },
+    Namespace { module: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleStatus {
+    Unlinked,
+    Linking,
+    Linked,
+    Evaluating,
+    Evaluated,
+    Errored,
+}
+
+/// Realm-cached ES module record (GC-rooted via `Runtime::module_records`).
+#[derive(Clone, Debug)]
+pub struct ModuleRecord {
+    pub specifier: String,
+    pub status: ModuleStatus,
+    pub env: Option<GcRef>,
+    pub exports: Vec<(String, ModuleExportTarget)>,
+    pub star_exports: Vec<String>,
+    pub deps: Vec<String>,
+    pub namespace_obj: Option<GcRef>,
+    pub meta_obj: Option<GcRef>,
+    pub error: JsValue,
+    pub script_id: Option<u32>,
+    pub entry_slot: Option<u32>,
 }
 
 /// Preferred-type hint for ECMA-262 `ToPrimitive(input, preferredType)`.
@@ -73,7 +134,7 @@ impl ToPrimitiveHint {
     }
 }
 
-/// Queued ECMA-262 Promise Job executed in FIFO order during microtask draining.
+/// Queued ECMA-262 Promise / `queueMicrotask` Job executed in FIFO order during microtask draining.
 #[derive(Clone, Debug)]
 pub enum Microtask {
     Reaction {
@@ -85,6 +146,17 @@ pub enum Microtask {
         thenable: JsValue,
         then_fn: JsValue,
     },
+    Callback(JsValue),
+}
+
+/// Active timer scheduled by `setTimeout` / `setInterval` (GC-rooted).
+#[derive(Clone, Debug)]
+pub struct TimerEntry {
+    pub id: u32,
+    pub callback: JsValue,
+    pub args: Vec<JsValue>,
+    pub due_ms: i64,
+    pub interval_ms: Option<i64>,
 }
 
 /// Pre-allocated intrinsic prototype references owned by a realm.
@@ -95,6 +167,7 @@ pub struct Intrinsics {
     pub array_proto: GcRef,
     pub string_proto: GcRef,
     pub number_proto: GcRef,
+    pub bigint_proto: GcRef,
     pub boolean_proto: GcRef,
     pub symbol_proto: GcRef,
     pub error_proto: GcRef,
@@ -106,6 +179,14 @@ pub struct Intrinsics {
     pub eval_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
+    pub weak_map_proto: GcRef,
+    pub weak_set_proto: GcRef,
+    pub date_proto: GcRef,
+    pub array_buffer_proto: GcRef,
+    pub data_view_proto: GcRef,
+    pub typed_array_proto: GcRef,
+    pub typed_array_protos: [GcRef; 11],
+    pub typed_array_ctors: [GcRef; 11],
     pub iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub string_iterator_proto: GcRef,
@@ -125,16 +206,27 @@ pub struct Intrinsics {
     pub regexp_ctor: GcRef,
     pub regexp_string_iterator_proto: GcRef,
     pub array_proto_values: GcRef,
+    pub eval_fn: GcRef,
+    pub shadow_realm_proto: GcRef,
+    pub wasm_compile_error_proto: GcRef,
+    pub wasm_link_error_proto: GcRef,
+    pub wasm_runtime_error_proto: GcRef,
+    pub wasm_module_proto: GcRef,
+    pub wasm_instance_proto: GcRef,
+    pub wasm_memory_proto: GcRef,
+    pub wasm_table_proto: GcRef,
+    pub wasm_global_proto: GcRef,
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 35] {
-        [
+    fn all_roots(&self) -> Vec<GcRef> {
+        let mut out = vec![
             self.object_proto,
             self.function_proto,
             self.array_proto,
             self.string_proto,
             self.number_proto,
+            self.bigint_proto,
             self.boolean_proto,
             self.symbol_proto,
             self.error_proto,
@@ -146,6 +238,12 @@ impl Intrinsics {
             self.eval_error_proto,
             self.map_proto,
             self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.date_proto,
+            self.array_buffer_proto,
+            self.data_view_proto,
+            self.typed_array_proto,
             self.iterator_proto,
             self.array_iterator_proto,
             self.string_iterator_proto,
@@ -165,7 +263,20 @@ impl Intrinsics {
             self.regexp_ctor,
             self.regexp_string_iterator_proto,
             self.array_proto_values,
-        ]
+            self.eval_fn,
+            self.shadow_realm_proto,
+            self.wasm_compile_error_proto,
+            self.wasm_link_error_proto,
+            self.wasm_runtime_error_proto,
+            self.wasm_module_proto,
+            self.wasm_instance_proto,
+            self.wasm_memory_proto,
+            self.wasm_table_proto,
+            self.wasm_global_proto,
+        ];
+        out.extend_from_slice(&self.typed_array_protos);
+        out.extend_from_slice(&self.typed_array_ctors);
+        out
     }
 }
 
@@ -192,14 +303,40 @@ pub struct Runtime {
     pub global_lex: Vec<(SymId, JsValue, bool)>,
     /// FIFO ECMAScript Promise microtask job queue.
     pub microtasks: VecDeque<Microtask>,
-    /// Hook for dynamic `eval()` / `Function()` compilation.
+    /// Active macrotask timers scheduled by `setTimeout` / `setInterval` (GC-rooted).
+    pub timers: Vec<TimerEntry>,
+    /// Next positive timer handle ID returned by `setTimeout` / `setInterval`.
+    pub next_timer_id: u32,
+    /// Hook for indirect `eval()` / `Function()` compilation.
     pub eval_compiler: Option<EvalCompilerFn>,
+    /// Hook for direct `eval()` compilation with caller lexical scope.
+    pub direct_eval_compiler: Option<DirectEvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
     pub scripts: Vec<Option<CompiledScript>>,
     /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
     pub active_scripts: Vec<u32>,
+    /// Stack of active `new.target` values for non-arrow calls/constructions (GC-rooted).
+    pub new_target_stack: Vec<JsValue>,
     /// True strictly while dispatching a class `super(...)` constructor invocation.
     pub in_super_call: bool,
+    /// Registered ES module source code keyed by canonical specifier.
+    pub module_sources: HashMap<String, String>,
+    /// Linked/evaluated ES module records keyed by canonical specifier (GC-rooted).
+    pub module_records: HashMap<String, ModuleRecord>,
+    /// Stack of currently executing ES module specifiers (for relative `import()`).
+    pub module_stack: Vec<String>,
+    /// Isolated child `ShadowRealm` instances owned by this realm.
+    pub shadow_realms: Vec<Option<Box<Runtime>>>,
+    /// Free-list of reusable `shadow_realms` slot indices after GC collection.
+    pub shadow_realm_free: Vec<u32>,
+    /// Reusable handle table rooting callables exported across a `ShadowRealm` boundary.
+    pub realm_exports: Vec<Option<GcRef>>,
+    /// Free-list of reusable `realm_exports` slot indices.
+    pub realm_export_free: Vec<u32>,
+    /// Parent `realm_exports` slots currently held by `ParentRealmFn`s inside this child realm.
+    pub parent_export_slots: Vec<u32>,
+    /// Active caller realm pointer during a `ShadowRealm` call (0 outside cross-realm calls).
+    pub parent_realm_ptr: usize,
 }
 
 const _: () = {
@@ -233,6 +370,7 @@ impl Runtime {
         let array_proto = heap.alloc_object(JsObject::new_array(Some(object_proto), Vec::new()));
         let string_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let number_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let bigint_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let boolean_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let symbol_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let error_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
@@ -244,6 +382,15 @@ impl Runtime {
         let eval_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let weak_set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let date_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let array_buffer_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let data_view_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let typed_array_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let typed_array_protos = std::array::from_fn(|_| {
+            heap.alloc_object(JsObject::new_ordinary(Some(typed_array_proto)))
+        });
         let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
@@ -264,6 +411,15 @@ impl Runtime {
         let regexp_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let regexp_string_iterator_proto =
             heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let shadow_realm_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_compile_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let wasm_link_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let wasm_runtime_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let wasm_module_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_instance_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_memory_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_table_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let wasm_global_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -272,6 +428,7 @@ impl Runtime {
             array_proto,
             string_proto,
             number_proto,
+            bigint_proto,
             boolean_proto,
             symbol_proto,
             error_proto,
@@ -283,6 +440,14 @@ impl Runtime {
             eval_error_proto,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
+            date_proto,
+            array_buffer_proto,
+            data_view_proto,
+            typed_array_proto,
+            typed_array_protos,
+            typed_array_ctors: [object_proto; 11],
             iterator_proto,
             array_iterator_proto,
             string_iterator_proto,
@@ -303,6 +468,16 @@ impl Runtime {
             regexp_ctor: object_proto,
             regexp_string_iterator_proto,
             array_proto_values: object_proto,
+            eval_fn: object_proto,
+            shadow_realm_proto,
+            wasm_compile_error_proto,
+            wasm_link_error_proto,
+            wasm_runtime_error_proto,
+            wasm_module_proto,
+            wasm_instance_proto,
+            wasm_memory_proto,
+            wasm_table_proto,
+            wasm_global_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
@@ -325,10 +500,23 @@ impl Runtime {
             symbol_registry_rev: HashMap::new(),
             global_lex: Vec::new(),
             microtasks: VecDeque::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
             eval_compiler: None,
+            direct_eval_compiler: None,
             scripts: Vec::new(),
             active_scripts: Vec::new(),
+            new_target_stack: Vec::new(),
             in_super_call: false,
+            module_sources: HashMap::new(),
+            module_records: HashMap::new(),
+            module_stack: Vec::new(),
+            shadow_realms: Vec::new(),
+            shadow_realm_free: Vec::new(),
+            realm_exports: Vec::new(),
+            realm_export_free: Vec::new(),
+            parent_export_slots: Vec::new(),
+            parent_realm_ptr: 0,
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -349,6 +537,36 @@ impl Runtime {
     fn maybe_gc_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRef]) {
         if self.heap.should_collect() {
             self.gc_collect_with_extra(extra_vals, extra_refs);
+        }
+    }
+
+    pub fn alloc_realm_export(&mut self, target: GcRef) -> u32 {
+        if let Some(slot) = self.realm_export_free.pop() {
+            self.realm_exports[slot as usize] = Some(target);
+            slot
+        } else {
+            let slot = self.realm_exports.len() as u32;
+            self.realm_exports.push(Some(target));
+            slot
+        }
+    }
+
+    pub fn free_realm_export(&mut self, slot: u32) {
+        if let Some(entry) = self.realm_exports.get_mut(slot as usize)
+            && entry.take().is_some()
+        {
+            self.realm_export_free.push(slot);
+        }
+    }
+
+    /// Reclaims any parent `realm_exports` slots whose `ParentRealmFn` wrappers
+    /// were swept in child realm `child`.
+    pub fn reclaim_child_parent_exports(&mut self, child: &mut Runtime) {
+        for slot in child.heap.dead_wrapped_parent_fns.drain(..) {
+            if let Some(pos) = child.parent_export_slots.iter().position(|&s| s == slot) {
+                child.parent_export_slots.swap_remove(pos);
+            }
+            self.free_realm_export(slot);
         }
     }
 
@@ -381,6 +599,45 @@ impl Runtime {
         }
         for script in self.scripts.iter().flatten() {
             roots.extend_from_slice(&script.const_strings);
+            roots.extend_from_slice(&script.const_bigints);
+            for (cooked, raw, cached) in &script.template_sites {
+                for r in cooked.iter().flatten() {
+                    roots.push(*r);
+                }
+                roots.extend_from_slice(raw);
+                if let Some(c) = cached {
+                    roots.push(*c);
+                }
+            }
+            for &(env_r, _) in &script.import_cells {
+                roots.push(env_r);
+            }
+            roots.extend_from_slice(&script.import_namespaces);
+            if let Some(m) = script.module_meta {
+                roots.push(m);
+            }
+        }
+        for rec in self.module_records.values() {
+            if let Some(e) = rec.env {
+                roots.push(e);
+            }
+            if let Some(ns) = rec.namespace_obj {
+                roots.push(ns);
+            }
+            if let Some(m) = rec.meta_obj {
+                roots.push(m);
+            }
+            if let Some(err) = rec.error.as_gc_ref() {
+                roots.push(err);
+            }
+        }
+        for &nt in &self.new_target_stack {
+            if let Some(r) = nt.as_gc_ref() {
+                roots.push(r);
+            }
+        }
+        for r in self.realm_exports.iter().flatten() {
+            roots.push(*r);
         }
         for job in &self.microtasks {
             match job {
@@ -411,6 +668,21 @@ impl Runtime {
                         roots.push(r);
                     }
                 }
+                Microtask::Callback(cb) => {
+                    if let Some(r) = cb.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+            }
+        }
+        for t in &self.timers {
+            if let Some(r) = t.callback.as_gc_ref() {
+                roots.push(r);
+            }
+            for &a in &t.args {
+                if let Some(r) = a.as_gc_ref() {
+                    roots.push(r);
+                }
             }
         }
         for &v in extra_vals {
@@ -420,6 +692,39 @@ impl Runtime {
         }
         roots.extend_from_slice(extra_refs);
         let freed = self.heap.collect(&roots);
+        // Release child-realm export slots for swept `WrappedRealmFn` wrappers.
+        let dead_child_fns: Vec<(u32, u32)> = std::mem::take(&mut self.heap.dead_wrapped_child_fns);
+        for (realm_id, export_slot) in dead_child_fns {
+            if let Some(Some(child)) = self.shadow_realms.get_mut(realm_id as usize) {
+                child.free_realm_export(export_slot);
+            }
+        }
+        // Reclaim dead `ParentRealmFn` slots from surviving child realms.
+        let mut parent_slots_to_free = Vec::new();
+        for child in self.shadow_realms.iter_mut().flatten() {
+            for slot in child.heap.dead_wrapped_parent_fns.drain(..) {
+                if let Some(pos) = child.parent_export_slots.iter().position(|&s| s == slot) {
+                    child.parent_export_slots.swap_remove(pos);
+                }
+                parent_slots_to_free.push(slot);
+            }
+        }
+        for slot in parent_slots_to_free {
+            self.free_realm_export(slot);
+        }
+        // Drop unreachable `ShadowRealm` child runtimes and free all parent slots they held.
+        let dead_realms: Vec<u32> = std::mem::take(&mut self.heap.dead_shadow_realms);
+        for realm_id in dead_realms {
+            if let Some(entry) = self.shadow_realms.get_mut(realm_id as usize)
+                && let Some(child) = entry.take()
+            {
+                for &slot in &child.parent_export_slots {
+                    self.free_realm_export(slot);
+                }
+                drop(child);
+                self.shadow_realm_free.push(realm_id);
+            }
+        }
         self.unload_dead_scripts();
         freed
     }
@@ -447,9 +752,14 @@ impl Runtime {
         }
     }
 
-    pub fn alloc_string(&mut self, s: String) -> JsValue {
+    pub fn alloc_string(&mut self, s: impl Into<crate::js_string::JsString>) -> JsValue {
         self.maybe_gc();
         JsValue::from_string(self.heap.alloc_string(s))
+    }
+
+    pub fn alloc_bigint(&mut self, b: crate::bigint::JsBigInt) -> JsValue {
+        self.maybe_gc();
+        JsValue::from_bigint(self.heap.alloc_bigint(b))
     }
 
     pub fn alloc_ordinary_object(&mut self) -> JsValue {
@@ -487,6 +797,8 @@ impl Runtime {
         self.heap.alloc_env(JsEnv {
             parent,
             slots: vec![JsValue::EMPTY; count],
+            names: Vec::new(),
+            is_var_env: false,
         })
     }
 
@@ -765,15 +1077,15 @@ impl Runtime {
         if let Some(sym_id) = key.as_js_symbol() {
             self.symbol_descriptive_string(sym_id)
         } else {
-            self.interner.get(key).to_owned()
+            self.interner.get(key).into_owned()
         }
     }
 
     /// Converts an arbitrary property key `JsValue` into a [`SymId`] per ECMA-262 `ToPropertyKey`.
     pub fn to_property_key(&mut self, key: JsValue) -> JsResult<SymId> {
         if let Some(s_ref) = key.as_string_ref() {
-            let s = self.heap.get_string(s_ref).to_owned();
-            return Ok(self.interner.intern(&s));
+            let s = self.heap.get_string(s_ref).clone();
+            return Ok(self.interner.intern_js_string(&s));
         }
         if let Some(sym_id) = key.as_symbol_id() {
             return Ok(SymId::from_js_symbol(sym_id));
@@ -782,8 +1094,8 @@ impl Runtime {
         if let Some(sym_id) = prim.as_symbol_id() {
             return Ok(SymId::from_js_symbol(sym_id));
         }
-        let s = self.to_string_rust(prim)?;
-        Ok(self.interner.intern(&s))
+        let s = self.to_js_string(prim)?;
+        Ok(self.interner.intern_js_string(&s))
     }
 
     /// Returns the effective prototype chain entry point for any non-nullish value.
@@ -794,6 +1106,7 @@ impl Runtime {
         match val.hi_tag() {
             TAG_OBJECT => val.as_object_ref(),
             TAG_STRING => Some(self.intrinsics.string_proto),
+            TAG_BIGINT => Some(self.intrinsics.bigint_proto),
             TAG_BOOL => Some(self.intrinsics.boolean_proto),
             TAG_SYMBOL => Some(self.intrinsics.symbol_proto),
             _ => None,
@@ -822,31 +1135,28 @@ impl Runtime {
         // String exotic own properties: `length` and integer character indices.
         if let Some(s_ref) = val.as_string_ref() {
             if key == SYM_LENGTH {
-                let s = self.heap.get_string(s_ref);
-                let len = if s.is_ascii() {
-                    s.len()
-                } else {
-                    s.encode_utf16().count()
-                };
+                let len = self.heap.get_string(s_ref).utf16_len();
                 return Ok(JsValue::from_number(len as f64));
             }
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
             {
-                let s = self.heap.get_string(s_ref);
-                let ch = if s.is_ascii() {
-                    s.as_bytes().get(idx).map(|&b| (b as char).to_string())
-                } else {
-                    s.chars().nth(idx).map(|c| c.to_string())
-                };
+                let ch = self
+                    .heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx)
+                    .map(crate::js_string::JsString::from_code_unit);
                 if let Some(ch_s) = ch {
                     return Ok(self.alloc_string(ch_s));
                 }
             }
         }
 
-        // Array exotic own properties: `length` and dense numeric indices.
+        // Array / Proxy / Map / Set exotic own properties.
         if let Some(obj_ref) = val.as_object_ref() {
+            if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+                return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
             let obj = self.heap.get_object(obj_ref);
             match &obj.kind {
                 ObjectKind::Array(elems) => {
@@ -867,6 +1177,15 @@ impl Runtime {
                 ObjectKind::Set(s) if key == SYM_SIZE => {
                     return Ok(JsValue::from_number(s.live_len as f64));
                 }
+                ObjectKind::TypedArray(_) => {
+                    if let Some(key_str) = self.interner.try_get(key)
+                        && let Some(idx) = parse_array_index_str(key_str)
+                    {
+                        return Ok(crate::typed_array::read_typed_array_elem(
+                            self, obj_ref, idx,
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -879,6 +1198,9 @@ impl Runtime {
                 break;
             }
             hops += 1;
+            if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+                return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
             let (shape, proto) = {
                 let o = self.heap.get_object(obj_ref);
                 (o.shape, o.proto)
@@ -926,20 +1248,29 @@ impl Runtime {
         if let Some(n) = key_val.as_number()
             && let Some(idx) = number_to_array_index(n)
         {
-            if let Some(obj_ref) = val.as_object_ref()
-                && let ObjectKind::Array(elems) = &self.heap.get_object(obj_ref).kind
-                && let Some(&v) = elems.get(idx)
-                && !v.is_empty()
-            {
-                return Ok(v);
+            if let Some(obj_ref) = val.as_object_ref() {
+                match &self.heap.get_object(obj_ref).kind {
+                    ObjectKind::Array(elems) => {
+                        if let Some(&v) = elems.get(idx)
+                            && !v.is_empty()
+                        {
+                            return Ok(v);
+                        }
+                    }
+                    ObjectKind::TypedArray(_) => {
+                        return Ok(crate::typed_array::read_typed_array_elem(
+                            self, obj_ref, idx,
+                        ));
+                    }
+                    _ => {}
+                }
             }
             if let Some(s_ref) = val.as_string_ref() {
-                let s = self.heap.get_string(s_ref);
-                let ch = if s.is_ascii() {
-                    s.as_bytes().get(idx).map(|&b| (b as char).to_string())
-                } else {
-                    s.chars().nth(idx).map(|c| c.to_string())
-                };
+                let ch = self
+                    .heap
+                    .get_string(s_ref)
+                    .code_unit_at(idx)
+                    .map(crate::js_string::JsString::from_code_unit);
                 if let Some(ch_s) = ch {
                     return Ok(self.alloc_string(ch_s));
                 }
@@ -950,12 +1281,24 @@ impl Runtime {
     }
 
     /// Sets property `key` on `val` respecting descriptors, inherited setters,
-    /// `writable`, `extensible`, array `length`/indices, and `strict` mode.
+    /// `writable`, `extensible`, array `length`/indices, Proxy traps, and `strict` mode.
     pub fn set_property_sym(
         &mut self,
         val: JsValue,
         key: SymId,
         new_val: JsValue,
+        strict: bool,
+    ) -> JsResult<bool> {
+        self.set_property_sym_with_receiver(val, key, new_val, val, strict)
+    }
+
+    /// Sets property `key` on `val` with explicit `receiver` (ECMA-262 `[[Set]](P, V, Receiver)`).
+    pub fn set_property_sym_with_receiver(
+        &mut self,
+        val: JsValue,
+        key: SymId,
+        new_val: JsValue,
+        receiver: JsValue,
         strict: bool,
     ) -> JsResult<bool> {
         if val.is_nullish() {
@@ -972,8 +1315,22 @@ impl Runtime {
             return Ok(false);
         };
 
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let ok = crate::proxy::proxy_set(self, obj_ref, key, new_val, receiver)?;
+            if !ok && strict {
+                let k = self.format_key(key);
+                self.throw_type_error(&format!(
+                    "'set' on proxy: trap returned falsish for property '{k}'"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(ok);
+        }
+
+        let same_receiver = receiver.to_bits() == val.to_bits();
+
         // Handle `__proto__` mutation cleanly (only when `Object.prototype` is in chain).
-        if key == SYM_PROTO && self.inherits_from_object_proto(obj_ref) {
+        if key == SYM_PROTO && same_receiver && self.inherits_from_object_proto(obj_ref) {
             let new_proto = if new_val.is_null() {
                 None
             } else if let Some(p) = new_val.as_object_ref() {
@@ -991,9 +1348,33 @@ impl Runtime {
             return Ok(true);
         }
 
-        // Array exotic `length` and numeric element writes.
-        if self.heap.get_object(obj_ref).is_array() {
+        // TypedArray integer-indexed exotic writes.
+        if matches!(
+            self.heap.get_object(obj_ref).kind,
+            ObjectKind::TypedArray(_)
+        ) && let Some(key_str) = self.interner.try_get(key)
+            && let Some(idx) = parse_array_index_str(key_str)
+        {
+            crate::typed_array::write_typed_array_elem(self, obj_ref, idx, new_val)?;
+            return Ok(true);
+        }
+
+        // Array exotic `length` and numeric element writes (when receiver is this array).
+        if same_receiver && self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
+                let (frozen_elements, sealed_elements) = {
+                    let o = self.heap.get_object(obj_ref);
+                    (o.frozen_elements, o.sealed_elements)
+                };
+                if frozen_elements {
+                    if strict {
+                        self.throw_type_error(
+                            "Cannot assign to read only property 'length' of Array",
+                        );
+                        return Err(JsThrow);
+                    }
+                    return Ok(false);
+                }
                 let n = self.to_number(new_val)?;
                 let new_len = to_uint32(n);
                 if f64::from(new_len) != n {
@@ -1003,6 +1384,23 @@ impl Runtime {
                 let new_len = new_len as usize;
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
                     if new_len < elems.len() {
+                        if sealed_elements {
+                            // Cannot delete non-configurable elements on a sealed array.
+                            let min_len = elems
+                                .iter()
+                                .rposition(|v| !v.is_empty())
+                                .map_or(0, |last| last + 1);
+                            if new_len < min_len {
+                                elems.truncate(min_len);
+                                if strict {
+                                    self.throw_type_error(
+                                        "Cannot delete non-configurable element of sealed Array",
+                                    );
+                                    return Err(JsThrow);
+                                }
+                                return Ok(false);
+                            }
+                        }
                         elems.truncate(new_len);
                     } else if new_len > elems.len() {
                         let add = new_len - elems.len();
@@ -1010,7 +1408,7 @@ impl Runtime {
                             self.throw_range_error("Invalid array length");
                             return Err(JsThrow);
                         }
-                        elems.resize(new_len, JsValue::UNDEFINED);
+                        elems.resize(new_len, JsValue::EMPTY);
                     }
                 }
                 return Ok(true);
@@ -1037,8 +1435,11 @@ impl Runtime {
                     }
                     return Ok(false);
                 }
-                self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
-                return Ok(true);
+                if same_receiver {
+                    self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
+                    return Ok(true);
+                }
+                return self.ordinary_set_on_receiver(receiver, key, new_val, strict);
             }
             if let Some(acc_ref) = slot.as_accessor_ref() {
                 let (_, setter) = self.heap.get_accessor(acc_ref);
@@ -1052,12 +1453,12 @@ impl Runtime {
                     }
                     return Ok(false);
                 }
-                self.call_value(setter, val, &[new_val])?;
+                self.call_value(setter, receiver, &[new_val])?;
                 return Ok(true);
             }
         }
 
-        // Check prototype chain for inherited setters or non-writable data properties.
+        // Check prototype chain for inherited setters, Proxy traps, or non-writable data properties.
         let mut cur = self.heap.get_object(obj_ref).proto;
         let mut hops = 0usize;
         while let Some(proto_ref) = cur {
@@ -1065,6 +1466,17 @@ impl Runtime {
                 break;
             }
             hops += 1;
+            if matches!(self.heap.get_object(proto_ref).kind, ObjectKind::Proxy(_)) {
+                let ok = crate::proxy::proxy_set(self, proto_ref, key, new_val, receiver)?;
+                if !ok && strict {
+                    let k = self.format_key(key);
+                    self.throw_type_error(&format!(
+                        "'set' on proxy: trap returned falsish for property '{k}'"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(ok);
+            }
             let (shape, next_proto) = {
                 let o = self.heap.get_object(proto_ref);
                 (o.shape, o.proto)
@@ -1096,11 +1508,15 @@ impl Runtime {
                         }
                         return Ok(false);
                     }
-                    self.call_value(setter, val, &[new_val])?;
+                    self.call_value(setter, receiver, &[new_val])?;
                     return Ok(true);
                 }
             }
             cur = next_proto;
+        }
+
+        if !same_receiver {
+            return self.ordinary_set_on_receiver(receiver, key, new_val, strict);
         }
 
         if !self.heap.get_object(obj_ref).extensible {
@@ -1118,6 +1534,84 @@ impl Runtime {
         Ok(true)
     }
 
+    fn ordinary_set_on_receiver(
+        &mut self,
+        receiver: JsValue,
+        key: SymId,
+        new_val: JsValue,
+        strict: bool,
+    ) -> JsResult<bool> {
+        let Some(recv_ref) = receiver.as_object_ref() else {
+            return Ok(false);
+        };
+        if matches!(self.heap.get_object(recv_ref).kind, ObjectKind::Proxy(_)) {
+            let desc = self.alloc_ordinary_object();
+            let desc_ref = desc.as_object_ref().unwrap();
+            let saved = self.shadow.sp();
+            if self.shadow.push(desc).is_none() || self.shadow.push(new_val).is_none() {
+                self.shadow.pop_to(saved);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let existing = crate::proxy::mop_get_own_property_descriptor(self, recv_ref, key)?;
+            self.define_own_data_property(
+                desc_ref,
+                SYM_VALUE,
+                new_val,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            if existing.is_undefined() {
+                self.define_own_data_property(
+                    desc_ref,
+                    SYM_WRITABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    desc_ref,
+                    SYM_ENUMERABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    desc_ref,
+                    SYM_CONFIGURABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+            }
+            let ok = crate::proxy::mop_define_own_property(self, recv_ref, key, desc);
+            self.shadow.pop_to(saved);
+            return ok;
+        }
+        let shape = self.heap.get_object(recv_ref).shape;
+        if let Some(prop) = self.shapes.lookup(shape, key) {
+            let slot = self.heap.get_object(recv_ref).slots[prop.slot as usize];
+            if slot.as_accessor_ref().is_some() || !prop.attrs.writable() {
+                if strict {
+                    let k = self.format_key(key);
+                    self.throw_type_error(&format!("Cannot assign to read only property '{k}'"));
+                    return Err(JsThrow);
+                }
+                return Ok(false);
+            }
+            self.heap.get_object_mut(recv_ref).slots[prop.slot as usize] = new_val;
+            return Ok(true);
+        }
+        if !self.heap.get_object(recv_ref).extensible {
+            if strict {
+                let k = self.format_key(key);
+                self.throw_type_error(&format!(
+                    "Cannot add property '{k}', object is not extensible"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(false);
+        }
+        self.define_own_data_property(recv_ref, key, new_val, PropertyAttrs::DATA_DEFAULT);
+        Ok(true)
+    }
+
     fn set_array_element(
         &mut self,
         obj_ref: GcRef,
@@ -1125,7 +1619,19 @@ impl Runtime {
         new_val: JsValue,
         strict: bool,
     ) -> JsResult<bool> {
-        let extensible = self.heap.get_object(obj_ref).extensible;
+        let (extensible, frozen_elements) = {
+            let o = self.heap.get_object(obj_ref);
+            (o.extensible, o.frozen_elements)
+        };
+        if frozen_elements {
+            if strict {
+                self.throw_type_error(&format!(
+                    "Cannot assign to read only property '{idx}' of Array"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(false);
+        }
         if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
             if idx >= elems.len() {
                 if !extensible {
@@ -1140,7 +1646,13 @@ impl Runtime {
                     self.throw_range_error("Invalid array length");
                     return Err(JsThrow);
                 }
-                elems.resize(idx + 1, JsValue::UNDEFINED);
+                elems.resize(idx + 1, JsValue::EMPTY);
+            } else if elems[idx].is_empty() && !extensible {
+                if strict {
+                    self.throw_type_error("Cannot add element to non-extensible array");
+                    return Err(JsThrow);
+                }
+                return Ok(false);
             }
             elems[idx] = new_val;
         }
@@ -1157,9 +1669,17 @@ impl Runtime {
         if let Some(n) = key_val.as_number()
             && let Some(idx) = number_to_array_index(n)
             && let Some(obj_ref) = val.as_object_ref()
-            && self.heap.get_object(obj_ref).is_array()
         {
-            return self.set_array_element(obj_ref, idx, new_val, strict);
+            if self.heap.get_object(obj_ref).is_array() {
+                return self.set_array_element(obj_ref, idx, new_val, strict);
+            }
+            if matches!(
+                self.heap.get_object(obj_ref).kind,
+                ObjectKind::TypedArray(_)
+            ) {
+                crate::typed_array::write_typed_array_elem(self, obj_ref, idx, new_val)?;
+                return Ok(true);
+            }
         }
         let sym = self.to_property_key(key_val)?;
         self.set_property_sym(val, sym, new_val, strict)
@@ -1178,6 +1698,17 @@ impl Runtime {
         let Some(obj_ref) = val.as_object_ref() else {
             return Ok(true);
         };
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let ok = crate::proxy::proxy_delete(self, obj_ref, key)?;
+            if !ok && strict {
+                let k = self.format_key(key);
+                self.throw_type_error(&format!(
+                    "'deleteProperty' on proxy: trap returned falsish for property '{k}'"
+                ));
+                return Err(JsThrow);
+            }
+            return Ok(ok);
+        }
         if self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
                 if strict {
@@ -1189,9 +1720,23 @@ impl Runtime {
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
             {
+                let non_configurable = {
+                    let o = self.heap.get_object(obj_ref);
+                    o.frozen_elements || o.sealed_elements
+                };
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
                     && idx < elems.len()
+                    && !elems[idx].is_empty()
                 {
+                    if non_configurable {
+                        if strict {
+                            self.throw_type_error(&format!(
+                                "Cannot delete property '{idx}' of Array"
+                            ));
+                            return Err(JsThrow);
+                        }
+                        return Ok(false);
+                    }
                     elems[idx] = JsValue::EMPTY;
                 }
                 return Ok(true);
@@ -1241,6 +1786,13 @@ impl Runtime {
                 return true;
             }
         }
+        if let ObjectKind::TypedArray(ta) = &obj.kind
+            && let Some(key_str) = self.interner.try_get(key)
+            && let Some(idx) = parse_array_index_str(key_str)
+            && idx < ta.length
+        {
+            return true;
+        }
         self.shapes.lookup(obj.shape, key).is_some()
     }
 
@@ -1266,7 +1818,7 @@ impl Runtime {
             return Err(JsThrow);
         };
         let sym = self.to_property_key(key_val)?;
-        Ok(self.has_property_sym(obj_ref, sym))
+        crate::proxy::mop_has_property(self, obj_ref, sym)
     }
 
     /// ECMA-262 `GetMethod(V, P)`.
@@ -1578,16 +2130,103 @@ impl Runtime {
         false
     }
 
-    /// Collects own enumerable string keys (array indices first, then shape order).
-    pub fn own_enumerable_keys(&self, obj_ref: GcRef) -> Vec<String> {
+    /// Collects all own property keys (array indices, string keys, then Symbol
+    /// keys) of an ordinary object in ECMA-262 `OrdinaryOwnPropertyKeys` order.
+    pub fn ordinary_own_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
         let mut keys = Vec::new();
-        let obj = self.heap.get_object(obj_ref);
-        if let ObjectKind::Array(elems) = &obj.kind {
-            for (i, v) in elems.iter().enumerate() {
-                if !v.is_empty() {
-                    keys.push(i.to_string());
+        let mut array_indices: Vec<usize> = Vec::new();
+        let mut is_array = false;
+        match &self.heap.get_object(obj_ref).kind {
+            ObjectKind::Array(elems) => {
+                is_array = true;
+                for (i, v) in elems.iter().enumerate() {
+                    if !v.is_empty() {
+                        array_indices.push(i);
+                    }
                 }
             }
+            ObjectKind::TypedArray(ta) => {
+                for i in 0..ta.length {
+                    array_indices.push(i);
+                }
+            }
+            _ => {}
+        }
+        for i in array_indices {
+            let s = i.to_string();
+            keys.push(self.interner.intern(&s));
+        }
+        let mut idx_props: Vec<(usize, SymId)> = Vec::new();
+        let mut str_props: Vec<SymId> = Vec::new();
+        let mut sym_props: Vec<SymId> = Vec::new();
+        let obj = self.heap.get_object(obj_ref);
+        let shape = self.shapes.get(obj.shape);
+        for p in &shape.props {
+            if obj
+                .slots
+                .get(p.slot as usize)
+                .is_some_and(|v| !v.is_empty())
+            {
+                if p.key.is_symbol() {
+                    sym_props.push(p.key);
+                } else if let Some(s) = self.interner.try_get(p.key)
+                    && let Some(idx) = parse_array_index_str(s)
+                {
+                    idx_props.push((idx, p.key));
+                } else {
+                    str_props.push(p.key);
+                }
+            }
+        }
+        idx_props.sort_by_key(|&(i, _)| i);
+        for (_, sym) in idx_props {
+            if !keys.contains(&sym) {
+                keys.push(sym);
+            }
+        }
+        if is_array && !str_props.contains(&SYM_LENGTH) {
+            keys.push(SYM_LENGTH);
+        }
+        keys.extend(str_props);
+        keys.extend(sym_props);
+        keys
+    }
+
+    /// Collects own enumerable string keys (honoring Proxy `ownKeys` and `getOwnPropertyDescriptor`).
+    pub fn own_enumerable_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<JsString>> {
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
+            let mut out = Vec::new();
+            for sym in all {
+                if sym.is_symbol() {
+                    continue;
+                }
+                let desc = crate::proxy::mop_get_own_property_descriptor(self, obj_ref, sym)?;
+                if !desc.is_undefined() {
+                    let en = self.get_property_sym(desc, SYM_ENUMERABLE)?;
+                    if self.to_boolean(en) {
+                        out.push(self.interner.get_js_string(sym));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        let mut keys = Vec::new();
+        let obj = self.heap.get_object(obj_ref);
+        match &obj.kind {
+            ObjectKind::Array(elems) => {
+                for (i, v) in elems.iter().enumerate() {
+                    if !v.is_empty() {
+                        keys.push(JsString::from(i.to_string()));
+                    }
+                }
+            }
+            ObjectKind::TypedArray(ta) => {
+                for i in 0..ta.length {
+                    keys.push(JsString::from(i.to_string()));
+                }
+            }
+            _ => {}
         }
         let shape = self.shapes.get(obj.shape);
         for p in &shape.props {
@@ -1598,15 +2237,29 @@ impl Runtime {
                     .get(p.slot as usize)
                     .is_some_and(|v| !v.is_empty())
             {
-                keys.push(self.interner.get(p.key).to_owned());
+                keys.push(self.interner.get_js_string(p.key));
             }
         }
-        keys
+        Ok(keys)
     }
 
     /// Collects own enumerable property keys (array indices, string keys, then
-    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order.
-    pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
+    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order, honoring Proxies.
+    pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<SymId>> {
+        if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+            let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
+            let mut out = Vec::new();
+            for sym in all {
+                let desc = crate::proxy::mop_get_own_property_descriptor(self, obj_ref, sym)?;
+                if !desc.is_undefined() {
+                    let en = self.get_property_sym(desc, SYM_ENUMERABLE)?;
+                    if self.to_boolean(en) {
+                        out.push(sym);
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let mut keys = Vec::new();
         let live_indices: Vec<usize> = match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => elems
@@ -1614,6 +2267,7 @@ impl Runtime {
                 .enumerate()
                 .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
                 .collect(),
+            ObjectKind::TypedArray(ta) => (0..ta.length).collect(),
             _ => Vec::new(),
         };
         for i in live_indices {
@@ -1638,7 +2292,7 @@ impl Runtime {
             }
         }
         keys.extend(sym_keys);
-        keys
+        Ok(keys)
     }
 
     /// Collects all own Symbol property keys (enumerable and non-enumerable) in insertion order.
@@ -1659,19 +2313,21 @@ impl Runtime {
         out
     }
 
-    /// Collects all own + inherited enumerable keys for `for..in`.
-    pub fn for_in_keys(&self, val: JsValue) -> Vec<String> {
+    /// Collects all own + inherited enumerable keys for `for..in` (honoring Proxy traps).
+    pub fn for_in_keys(&mut self, val: JsValue) -> JsResult<Vec<JsString>> {
         if val.is_nullish() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<SymId> = std::collections::HashSet::new();
         let mut out = Vec::new();
         if let Some(s_ref) = val.as_string_ref() {
-            let len = self.heap.get_string(s_ref).chars().count();
+            let len = self.heap.get_string(s_ref).utf16_len();
             for i in 0..len {
-                let k = i.to_string();
-                seen.insert(k.clone());
-                out.push(k);
+                let s = i.to_string();
+                let sym = self.interner.intern(&s);
+                if seen.insert(sym) {
+                    out.push(JsString::from(s));
+                }
             }
         }
         let mut cur = self.prototype_for_value(val);
@@ -1681,31 +2337,48 @@ impl Runtime {
                 break;
             }
             hops += 1;
-            for k in self.own_enumerable_keys(r) {
-                if seen.insert(k.clone()) {
+            for k in self.own_enumerable_keys(r)? {
+                let sym = self.interner.intern_js_string(&k);
+                if seen.insert(sym) {
                     out.push(k);
                 }
             }
-            cur = self.heap.get_object(r).proto;
+            cur = crate::proxy::mop_get_prototype_of(self, r)?;
         }
-        out
+        Ok(out)
     }
 
-    /// Implements `Object.defineProperty(obj, key, desc)`.
+    /// Implements `Object.defineProperty(obj, key, desc)` (throws `TypeError` on rejection).
     pub fn define_property_from_desc(
         &mut self,
         obj_ref: GcRef,
         key: SymId,
         desc: JsValue,
     ) -> JsResult<()> {
+        if !crate::proxy::mop_define_own_property(self, obj_ref, key, desc)? {
+            let k = self.format_key(key);
+            self.throw_type_error(&format!("Cannot define property '{k}'"));
+            return Err(JsThrow);
+        }
+        Ok(())
+    }
+
+    /// Ordinary `[[DefineOwnProperty]]` returning `Ok(false)` on descriptor/extensibility
+    /// rejection (throwing only on invalid descriptor objects per `ToPropertyDescriptor`).
+    pub fn ordinary_define_own_property(
+        &mut self,
+        obj_ref: GcRef,
+        key: SymId,
+        desc: JsValue,
+    ) -> JsResult<bool> {
         let Some(desc_ref) = desc.as_object_ref() else {
             self.throw_type_error("Property description must be an object");
             return Err(JsThrow);
         };
-        let has_get = self.has_property_sym(desc_ref, SYM_GET);
-        let has_set = self.has_property_sym(desc_ref, SYM_SET);
-        let has_value = self.has_property_sym(desc_ref, SYM_VALUE);
-        let has_writable = self.has_property_sym(desc_ref, SYM_WRITABLE);
+        let has_get = crate::proxy::mop_has_property(self, desc_ref, SYM_GET)?;
+        let has_set = crate::proxy::mop_has_property(self, desc_ref, SYM_SET)?;
+        let has_value = crate::proxy::mop_has_property(self, desc_ref, SYM_VALUE)?;
+        let has_writable = crate::proxy::mop_has_property(self, desc_ref, SYM_WRITABLE)?;
         if (has_get || has_set) && (has_value || has_writable) {
             self.throw_type_error(
                 "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
@@ -1717,17 +2390,16 @@ impl Runtime {
         let existing = self.shapes.lookup(shape, key);
 
         if existing.is_none() && !self.heap.get_object(obj_ref).extensible {
-            self.throw_type_error("Cannot define property on non-extensible object");
-            return Err(JsThrow);
+            return Ok(false);
         }
 
-        let enumerable = if self.has_property_sym(desc_ref, SYM_ENUMERABLE) {
+        let enumerable = if crate::proxy::mop_has_property(self, desc_ref, SYM_ENUMERABLE)? {
             let v = self.get_property_sym(desc, SYM_ENUMERABLE)?;
             self.to_boolean(v)
         } else {
             existing.is_some_and(|p| p.attrs.enumerable())
         };
-        let configurable = if self.has_property_sym(desc_ref, SYM_CONFIGURABLE) {
+        let configurable = if crate::proxy::mop_has_property(self, desc_ref, SYM_CONFIGURABLE)? {
             let v = self.get_property_sym(desc, SYM_CONFIGURABLE)?;
             self.to_boolean(v)
         } else {
@@ -1738,12 +2410,13 @@ impl Runtime {
             && !ex.attrs.configurable()
         {
             if configurable || enumerable != ex.attrs.enumerable() {
-                self.throw_type_error("Cannot redefine non-configurable property");
-                return Err(JsThrow);
+                return Ok(false);
             }
-            if (has_get || has_set) != ex.attrs.is_accessor() {
-                self.throw_type_error("Cannot redefine non-configurable property");
-                return Err(JsThrow);
+            if (has_get || has_set) && !ex.attrs.is_accessor() {
+                return Ok(false);
+            }
+            if (has_value || has_writable) && ex.attrs.is_accessor() {
+                return Ok(false);
             }
         }
 
@@ -1790,6 +2463,19 @@ impl Runtime {
             } else {
                 JsValue::UNDEFINED
             };
+            if let Some(ex) = existing
+                && !ex.attrs.configurable()
+                && let Some(acc_ref) =
+                    self.heap.get_object(obj_ref).slots[ex.slot as usize].as_accessor_ref()
+            {
+                let (old_g, old_s) = self.heap.get_accessor(acc_ref);
+                if (has_get && !self.same_value(old_g, getter))
+                    || (has_set && !self.same_value(old_s, setter))
+                {
+                    self.shadow.pop_to(saved_sp);
+                    return Ok(false);
+                }
+            }
             self.shadow.pop_to(saved_sp);
             self.define_own_accessor_property(
                 obj_ref,
@@ -1822,13 +2508,11 @@ impl Runtime {
                 && !ex.attrs.writable()
             {
                 if writable {
-                    self.throw_type_error("Cannot redefine non-configurable property");
-                    return Err(JsThrow);
+                    return Ok(false);
                 }
                 let old = self.heap.get_object(obj_ref).slots[ex.slot as usize];
                 if !old.is_special_slot() && !self.same_value(old, value) {
-                    self.throw_type_error("Cannot redefine non-configurable property");
-                    return Err(JsThrow);
+                    return Ok(false);
                 }
             }
             self.define_own_data_property(
@@ -1838,7 +2522,7 @@ impl Runtime {
                 PropertyAttrs::new(writable, enumerable, configurable),
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Implements `Object.getOwnPropertyDescriptor(obj, key)`.
@@ -1846,6 +2530,10 @@ impl Runtime {
         let shape = self.heap.get_object(obj_ref).shape;
         let Some(prop) = self.shapes.lookup(shape, key) else {
             // Array length / numeric index descriptors.
+            let (frozen_elems, sealed_elems) = {
+                let o = self.heap.get_object(obj_ref);
+                (o.frozen_elements, o.sealed_elements)
+            };
             if let ObjectKind::Array(elems) = &self.heap.get_object(obj_ref).kind {
                 if key == SYM_LENGTH {
                     let len = elems.len() as f64;
@@ -1860,7 +2548,7 @@ impl Runtime {
                     self.define_own_data_property(
                         dr,
                         SYM_WRITABLE,
-                        JsValue::TRUE,
+                        JsValue::from_bool(!frozen_elems),
                         PropertyAttrs::DATA_DEFAULT,
                     );
                     self.define_own_data_property(
@@ -1888,7 +2576,7 @@ impl Runtime {
                     self.define_own_data_property(
                         dr,
                         SYM_WRITABLE,
-                        JsValue::TRUE,
+                        JsValue::from_bool(!frozen_elems),
                         PropertyAttrs::DATA_DEFAULT,
                     );
                     self.define_own_data_property(
@@ -1900,16 +2588,74 @@ impl Runtime {
                     self.define_own_data_property(
                         dr,
                         SYM_CONFIGURABLE,
-                        JsValue::TRUE,
+                        JsValue::from_bool(!(frozen_elems || sealed_elems)),
                         PropertyAttrs::DATA_DEFAULT,
                     );
                     return d;
                 }
             }
+            if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
+                && let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+                && idx < ta.length
+            {
+                let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
+                let d = self.alloc_ordinary_object();
+                let dr = d.as_object_ref().unwrap();
+                self.define_own_data_property(dr, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+                self.define_own_data_property(
+                    dr,
+                    SYM_WRITABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_ENUMERABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_CONFIGURABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                return d;
+            }
             return JsValue::UNDEFINED;
         };
         let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
         if slot.is_empty() {
+            if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
+                && let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+                && idx < ta.length
+            {
+                let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
+                let d = self.alloc_ordinary_object();
+                let dr = d.as_object_ref().unwrap();
+                self.define_own_data_property(dr, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+                self.define_own_data_property(
+                    dr,
+                    SYM_WRITABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_ENUMERABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                self.define_own_data_property(
+                    dr,
+                    SYM_CONFIGURABLE,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                return d;
+            }
             return JsValue::UNDEFINED;
         }
         let saved_sp = self.shadow.sp();
@@ -1963,7 +2709,7 @@ impl Runtime {
     pub fn get_global_binding(&mut self, name: SymId) -> JsResult<JsValue> {
         if let Some(&(_, val, _)) = self.global_lex.iter().find(|(k, _, _)| *k == name) {
             if val.is_empty() {
-                let s = self.interner.get(name).to_owned();
+                let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
                 return Err(JsThrow);
             }
@@ -1972,7 +2718,7 @@ impl Runtime {
         if self.has_property_sym(self.global_obj, name) {
             return self.get_property_sym(JsValue::from_object(self.global_obj), name);
         }
-        let s = self.interner.get(name).to_owned();
+        let s = self.interner.get(name).into_owned();
         self.throw_reference_error(&format!("{s} is not defined"));
         Err(JsThrow)
     }
@@ -1980,12 +2726,12 @@ impl Runtime {
     pub fn set_global_binding(&mut self, name: SymId, val: JsValue, strict: bool) -> JsResult<()> {
         if let Some(entry) = self.global_lex.iter_mut().find(|(k, _, _)| *k == name) {
             if entry.1.is_empty() {
-                let s = self.interner.get(name).to_owned();
+                let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
                 return Err(JsThrow);
             }
             if entry.2 {
-                let s = self.interner.get(name).to_owned();
+                let s = self.interner.get(name).into_owned();
                 self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
                 return Err(JsThrow);
             }
@@ -1993,7 +2739,7 @@ impl Runtime {
             return Ok(());
         }
         if strict && !self.has_property_sym(self.global_obj, name) {
-            let s = self.interner.get(name).to_owned();
+            let s = self.interner.get(name).into_owned();
             self.throw_reference_error(&format!("{s} is not defined"));
             return Err(JsThrow);
         }
@@ -2011,6 +2757,35 @@ impl Runtime {
             .is_some_and(|r| self.heap.get_object(r).is_callable())
     }
 
+    /// ECMA-262 ES2023 `CanBeHeldWeakly(v)`: any Object or non-registered Symbol.
+    #[inline]
+    pub fn can_be_held_weakly(&self, val: JsValue) -> Option<crate::gc::WeakKey> {
+        if let Some(r) = val.as_object_ref() {
+            return Some(crate::gc::WeakKey::Object(r));
+        }
+        if let Some(sym_id) = val.as_symbol_id()
+            && !self.symbol_registry_rev.contains_key(&sym_id)
+        {
+            return Some(crate::gc::WeakKey::Symbol(sym_id));
+        }
+        None
+    }
+
+    pub fn is_constructor(&self, val: JsValue) -> bool {
+        let Some(r) = val.as_object_ref() else {
+            return false;
+        };
+        match &self.heap.get_object(r).kind {
+            ObjectKind::Function(JsFunction::Compiled { is_constructor, .. })
+            | ObjectKind::Function(JsFunction::Native { is_constructor, .. }) => *is_constructor,
+            ObjectKind::Function(JsFunction::Bound { target, .. }) => {
+                self.is_constructor(JsValue::from_object(*target))
+            }
+            ObjectKind::Proxy(p) => p.is_constructor,
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn typeof_str(&self, val: JsValue) -> &'static str {
         if val.is_number() {
@@ -2021,6 +2796,7 @@ impl Runtime {
             TAG_NULL => "object",
             TAG_BOOL => "boolean",
             TAG_STRING => "string",
+            TAG_BIGINT => "bigint",
             TAG_SYMBOL => "symbol",
             TAG_OBJECT => {
                 if self.is_callable(val) {
@@ -2046,6 +2822,7 @@ impl Runtime {
             TAG_UNDEFINED | TAG_NULL | TAG_EMPTY => false,
             TAG_BOOL => val.lo_u32() != 0,
             TAG_STRING => !self.heap.get_string(GcRef(val.lo_u32())).is_empty(),
+            TAG_BIGINT => !self.heap.get_bigint(GcRef(val.lo_u32())).is_zero(),
             TAG_OBJECT | TAG_SYMBOL => true,
             _ => false,
         }
@@ -2053,9 +2830,9 @@ impl Runtime {
 
     /// ECMA-262 `ToPrimitive(val, hint)` honoring `Symbol.toPrimitive`.
     pub fn to_primitive_hint(&mut self, val: JsValue, hint: ToPrimitiveHint) -> JsResult<JsValue> {
-        let Some(obj_ref) = val.as_object_ref() else {
+        if !val.is_object() {
             return Ok(val);
-        };
+        }
         let saved_sp = self.shadow.sp();
         if self.shadow.push(val).is_none() {
             self.throw_range_error("Maximum call stack size exceeded");
@@ -2112,10 +2889,6 @@ impl Runtime {
                 }
             }
         }
-        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind {
-            self.shadow.pop_to(saved_sp);
-            return Ok(inner);
-        }
         self.shadow.pop_to(saved_sp);
         self.throw_type_error("Cannot convert object to primitive value");
         Err(JsThrow)
@@ -2129,7 +2902,18 @@ impl Runtime {
             TAG_UNDEFINED => Ok(f64::NAN),
             TAG_NULL => Ok(0.0),
             TAG_BOOL => Ok(if val.lo_u32() != 0 { 1.0 } else { 0.0 }),
-            TAG_STRING => Ok(string_to_number(self.heap.get_string(GcRef(val.lo_u32())))),
+            TAG_STRING => {
+                let s = self.heap.get_string(GcRef(val.lo_u32()));
+                if let Some(ascii) = s.as_ascii_str() {
+                    Ok(string_to_number(ascii))
+                } else {
+                    Ok(string_to_number(&s.to_rust_string_lossy()))
+                }
+            }
+            TAG_BIGINT => {
+                self.throw_type_error("Cannot convert a BigInt value to a number");
+                Err(JsThrow)
+            }
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a number");
                 Err(JsThrow)
@@ -2139,6 +2923,76 @@ impl Runtime {
                 self.to_number(prim)
             }
             _ => Ok(f64::NAN),
+        }
+    }
+
+    /// ECMA-262 `ToNumeric(value)`: returns a Number or BigInt `JsValue`.
+    pub fn to_numeric(&mut self, val: JsValue) -> JsResult<JsValue> {
+        if val.is_number() || val.is_bigint() {
+            return Ok(val);
+        }
+        let prim = self.to_primitive_hint(val, ToPrimitiveHint::Number)?;
+        if prim.is_bigint() {
+            return Ok(prim);
+        }
+        Ok(JsValue::from_number(self.to_number(prim)?))
+    }
+
+    /// ECMA-262 `ToBigInt(argument)`.
+    pub fn to_bigint(&mut self, val: JsValue) -> JsResult<crate::bigint::JsBigInt> {
+        let prim = self.to_primitive_hint(val, ToPrimitiveHint::Number)?;
+        if let Some(br) = prim.as_bigint_ref() {
+            return Ok(self.heap.get_bigint(br).clone());
+        }
+        if let Some(b) = prim.as_bool() {
+            return Ok(if b {
+                crate::bigint::JsBigInt::one()
+            } else {
+                crate::bigint::JsBigInt::zero()
+            });
+        }
+        if let Some(sr) = prim.as_string_ref() {
+            let s = self.heap.get_string(sr).to_rust_string_lossy();
+            if let Some(bi) = crate::bigint::JsBigInt::parse_js_string(&s) {
+                return Ok(bi);
+            }
+            self.throw_syntax_error(&format!("Cannot convert {s} to a BigInt"));
+            return Err(JsThrow);
+        }
+        self.throw_type_error("Cannot convert value to a BigInt");
+        Err(JsThrow)
+    }
+
+    pub fn to_js_string(&mut self, val: JsValue) -> JsResult<crate::js_string::JsString> {
+        if let Some(i) = val.as_int() {
+            return Ok(crate::js_string::JsString::Ascii(i.to_string()));
+        }
+        if val.is_f64() {
+            return Ok(crate::js_string::JsString::Ascii(format_number(
+                f64::from_bits(val.to_bits()),
+            )));
+        }
+        match val.hi_tag() {
+            TAG_UNDEFINED => Ok(crate::js_string::JsString::Ascii("undefined".to_owned())),
+            TAG_NULL => Ok(crate::js_string::JsString::Ascii("null".to_owned())),
+            TAG_BOOL => Ok(crate::js_string::JsString::Ascii(
+                if val.lo_u32() != 0 { "true" } else { "false" }.to_owned(),
+            )),
+            TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).clone()),
+            TAG_BIGINT => Ok(crate::js_string::JsString::Ascii(
+                self.heap
+                    .get_bigint(GcRef(val.lo_u32()))
+                    .to_radix_string(10),
+            )),
+            TAG_SYMBOL => {
+                self.throw_type_error("Cannot convert a Symbol value to a string");
+                Err(JsThrow)
+            }
+            TAG_OBJECT => {
+                let prim = self.to_primitive_hint(val, ToPrimitiveHint::String)?;
+                self.to_js_string(prim)
+            }
+            _ => Ok(crate::js_string::JsString::Ascii("undefined".to_owned())),
         }
     }
 
@@ -2153,7 +3007,14 @@ impl Runtime {
             TAG_UNDEFINED => Ok("undefined".to_owned()),
             TAG_NULL => Ok("null".to_owned()),
             TAG_BOOL => Ok(if val.lo_u32() != 0 { "true" } else { "false" }.to_owned()),
-            TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).to_owned()),
+            TAG_STRING => Ok(self
+                .heap
+                .get_string(GcRef(val.lo_u32()))
+                .to_rust_string_lossy()),
+            TAG_BIGINT => Ok(self
+                .heap
+                .get_bigint(GcRef(val.lo_u32()))
+                .to_radix_string(10)),
             TAG_SYMBOL => {
                 self.throw_type_error("Cannot convert a Symbol value to a string");
                 Err(JsThrow)
@@ -2202,6 +3063,9 @@ impl Runtime {
             TAG_BOOL | TAG_OBJECT | TAG_SYMBOL => a.to_bits() == b.to_bits(),
             TAG_STRING => {
                 self.heap.get_string(GcRef(a.lo_u32())) == self.heap.get_string(GcRef(b.lo_u32()))
+            }
+            TAG_BIGINT => {
+                self.heap.get_bigint(GcRef(a.lo_u32())) == self.heap.get_bigint(GcRef(b.lo_u32()))
             }
             _ => false,
         }
@@ -2264,12 +3128,12 @@ impl Runtime {
             return splitmix64(bits ^ 0x4e55_4d42_4552_0001);
         }
         if let Some(s_ref) = v.as_string_ref() {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for &b in self.heap.get_string(s_ref).as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
+            let h = self.heap.get_string(s_ref).hash_fnv1a();
             return splitmix64(h ^ 0x5354_5249_4e47_0002);
+        }
+        if let Some(b_ref) = v.as_bigint_ref() {
+            let h = self.heap.get_bigint(b_ref).hash_fnv1a();
+            return splitmix64(h ^ 0x4249_4749_4e54_0003);
         }
         splitmix64(v.to_bits())
     }
@@ -2292,6 +3156,22 @@ impl Runtime {
             let na = self.to_number(a)?;
             return Ok(na == b.as_number().unwrap());
         }
+        if let (Some(br), Some(sr)) = (a.as_bigint_ref(), b.as_string_ref()) {
+            let s = self.heap.get_string(sr).to_rust_string_lossy();
+            return Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .is_some_and(|bi| *self.heap.get_bigint(br) == bi));
+        }
+        if let (Some(sr), Some(br)) = (a.as_string_ref(), b.as_bigint_ref()) {
+            let s = self.heap.get_string(sr).to_rust_string_lossy();
+            return Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .is_some_and(|bi| bi == *self.heap.get_bigint(br)));
+        }
+        if let (Some(br), Some(nb)) = (a.as_bigint_ref(), b.as_number()) {
+            return Ok(self.heap.get_bigint(br).cmp_f64(nb) == Some(std::cmp::Ordering::Equal));
+        }
+        if let (Some(na), Some(br)) = (a.as_number(), b.as_bigint_ref()) {
+            return Ok(self.heap.get_bigint(br).cmp_f64(na) == Some(std::cmp::Ordering::Equal));
+        }
         if let Some(ba) = a.as_bool() {
             let na = JsValue::from_i32(i32::from(ba));
             return self.abstract_eq(na, b);
@@ -2300,11 +3180,11 @@ impl Runtime {
             let nb = JsValue::from_i32(i32::from(bb));
             return self.abstract_eq(a, nb);
         }
-        if (a.is_string() || a.is_number() || a.is_symbol()) && b.is_object() {
+        if (a.is_string() || a.is_number() || a.is_bigint() || a.is_symbol()) && b.is_object() {
             let pb = self.to_primitive_hint(b, ToPrimitiveHint::Default)?;
             return self.abstract_eq(a, pb);
         }
-        if a.is_object() && (b.is_string() || b.is_number() || b.is_symbol()) {
+        if a.is_object() && (b.is_string() || b.is_number() || b.is_bigint() || b.is_symbol()) {
             let pa = self.to_primitive_hint(a, ToPrimitiveHint::Default)?;
             return self.abstract_eq(pa, b);
         }
@@ -2321,29 +3201,26 @@ impl Runtime {
         }
         // Fast zero-temporary paths for common String + String / String + Int50 concatenations.
         if let (Some(ls_ref), Some(rs_ref)) = (lhs.as_string_ref(), rhs.as_string_ref()) {
-            let ls = self.heap.get_string(ls_ref);
-            let rs = self.heap.get_string(rs_ref);
-            let mut out = String::with_capacity(ls.len() + rs.len());
-            out.push_str(ls);
-            out.push_str(rs);
+            let out = self
+                .heap
+                .get_string(ls_ref)
+                .concat(self.heap.get_string(rs_ref));
             return Ok(self.alloc_string(out));
         }
         if let (Some(ls_ref), Some(ri)) = (lhs.as_string_ref(), rhs.as_int()) {
             let mut buf = [0u8; 24];
             let num_s = fmt_i64_stack(ri, &mut buf);
-            let ls = self.heap.get_string(ls_ref);
-            let mut out = String::with_capacity(ls.len() + num_s.len());
-            out.push_str(ls);
-            out.push_str(num_s);
+            let out = self
+                .heap
+                .get_string(ls_ref)
+                .concat(&crate::js_string::JsString::Ascii(num_s.to_owned()));
             return Ok(self.alloc_string(out));
         }
         if let (Some(li), Some(rs_ref)) = (lhs.as_int(), rhs.as_string_ref()) {
             let mut buf = [0u8; 24];
             let num_s = fmt_i64_stack(li, &mut buf);
-            let rs = self.heap.get_string(rs_ref);
-            let mut out = String::with_capacity(num_s.len() + rs.len());
-            out.push_str(num_s);
-            out.push_str(rs);
+            let out = crate::js_string::JsString::Ascii(num_s.to_owned())
+                .concat(self.heap.get_string(rs_ref));
             return Ok(self.alloc_string(out));
         }
         let saved_sp = self.shadow.sp();
@@ -2365,49 +3242,138 @@ impl Runtime {
             return Err(JsThrow);
         }
         let res = if lp.is_string() || rp.is_string() {
-            let ls = self.to_string_rust(lp);
-            let rs = ls.and_then(|ls| self.to_string_rust(rp).map(|rs| (ls, rs)));
+            let ls = self.to_js_string(lp);
+            let rs = ls.and_then(|ls| self.to_js_string(rp).map(|rs| (ls, rs)));
             rs.map(|(ls, rs)| {
-                let mut out = String::with_capacity(ls.len() + rs.len());
-                out.push_str(&ls);
-                out.push_str(&rs);
+                let out = ls.concat(&rs);
                 self.alloc_string(out)
             })
         } else {
-            self.to_number(lp)
-                .and_then(|a| self.to_number(rp).map(|b| JsValue::from_number(a + b)))
+            self.to_numeric(lp).and_then(|a| {
+                self.to_numeric(rp).and_then(|b| {
+                    if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+                        let sum = self.heap.get_bigint(la).add(self.heap.get_bigint(rb));
+                        Ok(self.alloc_bigint(sum))
+                    } else if a.is_bigint() || b.is_bigint() {
+                        self.throw_type_error(
+                            "Cannot mix BigInt and other types, use explicit conversions",
+                        );
+                        Err(JsThrow)
+                    } else {
+                        Ok(JsValue::from_number(
+                            a.as_number().unwrap() + b.as_number().unwrap(),
+                        ))
+                    }
+                })
+            })
         };
         self.shadow.pop_to(saved_sp);
         res
     }
 
+    fn pair_numeric(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<(JsValue, JsValue)> {
+        let a = self.to_numeric(lhs)?;
+        let saved = self.shadow.sp();
+        if self.shadow.push(a).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let b = match self.to_numeric(rhs) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved);
+                return Err(JsThrow);
+            }
+        };
+        self.shadow.pop_to(saved);
+        if a.is_bigint() != b.is_bigint() {
+            self.throw_type_error("Cannot mix BigInt and other types, use explicit conversions");
+            return Err(JsThrow);
+        }
+        Ok((a, b))
+    }
+
+    pub fn op_neg(&mut self, val: JsValue) -> JsResult<JsValue> {
+        let n = self.to_numeric(val)?;
+        if let Some(br) = n.as_bigint_ref() {
+            let neg = self.heap.get_bigint(br).negate();
+            return Ok(self.alloc_bigint(neg));
+        }
+        Ok(JsValue::from_number(-n.as_number().unwrap()))
+    }
+
     pub fn op_sub(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a - b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).sub(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() - b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_mul(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a * b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).mul(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() * b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_div(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a / b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).div_rem(self.heap.get_bigint(rb)) {
+                Ok((q, _)) => Ok(self.alloc_bigint(q)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() / b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_mod(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
-        Ok(JsValue::from_number(a % b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).div_rem(self.heap.get_bigint(rb)) {
+                Ok((_, r)) => Ok(self.alloc_bigint(r)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        Ok(JsValue::from_number(
+            a.as_number().unwrap() % b.as_number().unwrap(),
+        ))
     }
 
     pub fn op_pow(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = self.to_number(lhs)?;
-        let b = self.to_number(rhs)?;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).pow(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        let a = a.as_number().unwrap();
+        let b = b.as_number().unwrap();
         if b.is_nan() {
             return Ok(JsValue::from_number(f64::NAN));
         }
@@ -2421,43 +3387,88 @@ impl Runtime {
     }
 
     pub fn op_bit_and(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_int32(self.to_number(rhs)?);
-        Ok(JsValue::from_i32(a & b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).bit_and(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_i32(
+            to_int32(a.as_number().unwrap()) & to_int32(b.as_number().unwrap()),
+        ))
     }
 
     pub fn op_bit_or(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_int32(self.to_number(rhs)?);
-        Ok(JsValue::from_i32(a | b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).bit_or(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_i32(
+            to_int32(a.as_number().unwrap()) | to_int32(b.as_number().unwrap()),
+        ))
     }
 
     pub fn op_bit_xor(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_int32(self.to_number(rhs)?);
-        Ok(JsValue::from_i32(a ^ b))
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            let out = self.heap.get_bigint(la).bit_xor(self.heap.get_bigint(rb));
+            return Ok(self.alloc_bigint(out));
+        }
+        Ok(JsValue::from_i32(
+            to_int32(a.as_number().unwrap()) ^ to_int32(b.as_number().unwrap()),
+        ))
     }
 
     pub fn op_shl(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_uint32(self.to_number(rhs)?) & 0x1f;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).shl(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        let a = to_int32(a.as_number().unwrap());
+        let b = to_uint32(b.as_number().unwrap()) & 0x1f;
         Ok(JsValue::from_i32(a.wrapping_shl(b)))
     }
 
     pub fn op_shr(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(lhs)?);
-        let b = to_uint32(self.to_number(rhs)?) & 0x1f;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if let (Some(la), Some(rb)) = (a.as_bigint_ref(), b.as_bigint_ref()) {
+            return match self.heap.get_bigint(la).shr(self.heap.get_bigint(rb)) {
+                Ok(out) => Ok(self.alloc_bigint(out)),
+                Err(msg) => {
+                    self.throw_range_error(msg);
+                    Err(JsThrow)
+                }
+            };
+        }
+        let a = to_int32(a.as_number().unwrap());
+        let b = to_uint32(b.as_number().unwrap()) & 0x1f;
         Ok(JsValue::from_i32(a.wrapping_shr(b)))
     }
 
     pub fn op_ushr(&mut self, lhs: JsValue, rhs: JsValue) -> JsResult<JsValue> {
-        let a = to_uint32(self.to_number(lhs)?);
-        let b = to_uint32(self.to_number(rhs)?) & 0x1f;
+        let (a, b) = self.pair_numeric(lhs, rhs)?;
+        if a.is_bigint() || b.is_bigint() {
+            self.throw_type_error("BigInts have no unsigned right shift, use >> instead");
+            return Err(JsThrow);
+        }
+        let a = to_uint32(a.as_number().unwrap());
+        let b = to_uint32(b.as_number().unwrap()) & 0x1f;
         Ok(JsValue::from_number(f64::from(a.wrapping_shr(b))))
     }
 
     pub fn op_bit_not(&mut self, val: JsValue) -> JsResult<JsValue> {
-        let a = to_int32(self.to_number(val)?);
+        let n = self.to_numeric(val)?;
+        if let Some(br) = n.as_bigint_ref() {
+            let out = self.heap.get_bigint(br).bit_not();
+            return Ok(self.alloc_bigint(out));
+        }
+        let a = to_int32(n.as_number().unwrap());
         Ok(JsValue::from_i32(!a))
     }
 
@@ -2502,16 +3513,42 @@ impl Runtime {
         let res = if let (Some(sx), Some(sy)) = (px.as_string_ref(), py.as_string_ref()) {
             let a = self.heap.get_string(sx);
             let b = self.heap.get_string(sy);
-            Ok(Some(a.encode_utf16().lt(b.encode_utf16())))
+            Ok(Some(a < b))
+        } else if let (Some(bx), Some(sy)) = (px.as_bigint_ref(), py.as_string_ref()) {
+            let s = self.heap.get_string(sy).to_rust_string_lossy();
+            Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .map(|by| *self.heap.get_bigint(bx) < by))
+        } else if let (Some(sx), Some(by)) = (px.as_string_ref(), py.as_bigint_ref()) {
+            let s = self.heap.get_string(sx).to_rust_string_lossy();
+            Ok(crate::bigint::JsBigInt::parse_js_string(&s)
+                .map(|bx| bx < *self.heap.get_bigint(by)))
         } else {
-            self.to_number(px).and_then(|nx| {
-                self.to_number(py).map(|ny| {
-                    if nx.is_nan() || ny.is_nan() {
-                        None
-                    } else {
-                        Some(nx < ny)
-                    }
-                })
+            self.to_numeric(px).and_then(|nx| {
+                self.to_numeric(py)
+                    .map(|ny| match (nx.as_bigint_ref(), ny.as_bigint_ref()) {
+                        (Some(bx), Some(by)) => {
+                            Some(self.heap.get_bigint(bx) < self.heap.get_bigint(by))
+                        }
+                        (Some(bx), None) => self
+                            .heap
+                            .get_bigint(bx)
+                            .cmp_f64(ny.as_number().unwrap())
+                            .map(|ord| ord == std::cmp::Ordering::Less),
+                        (None, Some(by)) => self
+                            .heap
+                            .get_bigint(by)
+                            .cmp_f64(nx.as_number().unwrap())
+                            .map(|ord| ord == std::cmp::Ordering::Greater),
+                        (None, None) => {
+                            let fx = nx.as_number().unwrap();
+                            let fy = ny.as_number().unwrap();
+                            if fx.is_nan() || fy.is_nan() {
+                                None
+                            } else {
+                                Some(fx < fy)
+                            }
+                        }
+                    })
             })
         };
         self.shadow.pop_to(saved_sp);
@@ -2548,6 +3585,20 @@ impl Runtime {
             self.throw_type_error("Value is not a function");
             return Err(JsThrow);
         };
+        if let ObjectKind::Proxy(p) = &self.heap.get_object(fn_ref).kind {
+            if !p.is_callable {
+                self.throw_type_error("Proxy target is not callable");
+                return Err(JsThrow);
+            }
+            if self.call_depth >= MAX_CALL_DEPTH {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.call_depth += 1;
+            let res = crate::proxy::proxy_call(self, fn_ref, this_arg, args);
+            self.call_depth -= 1;
+            return res;
+        }
         let func = match &self.heap.get_object(fn_ref).kind {
             ObjectKind::Function(f) => f.clone(),
             _ => {
@@ -2596,6 +3647,7 @@ impl Runtime {
                 script_id,
                 table_slot,
                 env,
+                is_arrow,
                 is_strict,
                 is_generator,
                 is_async,
@@ -2606,7 +3658,11 @@ impl Runtime {
                 } else {
                     this_arg
                 };
-                if is_async && !is_generator {
+                let pushed_nt = !is_arrow && !self.in_super_call;
+                if pushed_nt {
+                    self.new_target_stack.push(JsValue::UNDEFINED);
+                }
+                let call_res = if is_async && !is_generator {
                     self.start_async_function(script_id, table_slot, env, effective_this, args)
                 } else if is_async && is_generator {
                     let env_rooted = env
@@ -2740,7 +3796,11 @@ impl Runtime {
                         args.len() as u32,
                         env,
                     )
+                };
+                if pushed_nt {
+                    self.new_target_stack.pop();
                 }
+                call_res
             }
             JsFunction::PromiseResolve {
                 promise,
@@ -2913,6 +3973,40 @@ impl Runtime {
                 self.pending_exception = err;
                 Err(JsThrow)
             }
+            JsFunction::ProxyRevoke { proxy } => {
+                if let ObjectKind::Proxy(p) = &mut self.heap.get_object_mut(proxy).kind {
+                    p.target = None;
+                    p.handler = None;
+                }
+                Ok(JsValue::UNDEFINED)
+            }
+            JsFunction::ModuleGetter { env, slot } => {
+                let val = self.heap.get_env(env).slots[slot as usize];
+                if val.is_empty() {
+                    self.throw_reference_error(
+                        "Cannot access uninitialized module binding before initialization",
+                    );
+                    return Err(JsThrow);
+                }
+                Ok(val)
+            }
+            JsFunction::WrappedRealmFn {
+                realm_obj,
+                realm_id,
+                export_slot,
+            } => crate::shadow_realm::call_wrapped_child_fn(
+                self,
+                realm_obj,
+                realm_id,
+                export_slot,
+                args,
+            ),
+            JsFunction::ParentRealmFn { export_slot } => {
+                crate::shadow_realm::call_wrapped_parent_fn(self, export_slot, args)
+            }
+            JsFunction::WasmExportFn {
+                table_slot, sig, ..
+            } => crate::wasm_api::call_wasm_export_fn(self, table_slot, &sig, args),
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
@@ -2920,10 +4014,33 @@ impl Runtime {
     }
 
     pub fn construct_value(&mut self, callee: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+        self.construct_value_with_new_target(callee, args, callee)
+    }
+
+    pub fn construct_value_with_new_target(
+        &mut self,
+        callee: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> JsResult<JsValue> {
         let Some(fn_ref) = callee.as_object_ref() else {
             self.throw_type_error("Value is not a constructor");
             return Err(JsThrow);
         };
+        if let ObjectKind::Proxy(p) = &self.heap.get_object(fn_ref).kind {
+            if !p.is_constructor {
+                self.throw_type_error("Proxy target is not a constructor");
+                return Err(JsThrow);
+            }
+            if self.call_depth >= MAX_CALL_DEPTH {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.call_depth += 1;
+            let res = crate::proxy::proxy_construct(self, fn_ref, args, new_target);
+            self.call_depth -= 1;
+            return res;
+        }
         let func = match &self.heap.get_object(fn_ref).kind {
             ObjectKind::Function(f) => f.clone(),
             _ => {
@@ -2936,7 +4053,8 @@ impl Runtime {
             return Err(JsThrow);
         }
         let ctor_saved_sp = self.shadow.sp();
-        let mut root_ok = self.shadow.push(callee).is_some();
+        let mut root_ok =
+            self.shadow.push(callee).is_some() && self.shadow.push(new_target).is_some();
         for &a in args {
             root_ok = root_ok && self.shadow.push(a).is_some();
         }
@@ -2956,7 +4074,17 @@ impl Runtime {
                     self.throw_type_error("Function is not a constructor");
                     Err(JsThrow)
                 } else {
-                    builtins::call_native(self, func, JsValue::UNDEFINED, args, true)
+                    let res = builtins::call_native(self, func, JsValue::UNDEFINED, args, true);
+                    // Honor custom `newTarget.prototype` when `newTarget !== callee` (e.g., `Reflect.construct`).
+                    if let Ok(v) = res
+                        && new_target.to_bits() != callee.to_bits()
+                        && let Some(obj_ref) = v.as_object_ref()
+                        && let Ok(nt_proto) = self.get_property_sym(new_target, SYM_PROTOTYPE)
+                        && let Some(p_ref) = nt_proto.as_object_ref()
+                    {
+                        self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                    }
+                    res
                 }
             }
             JsFunction::Bound {
@@ -2965,7 +4093,13 @@ impl Runtime {
                 let mut combined = Vec::with_capacity(bound_args.len() + args.len());
                 combined.extend_from_slice(&bound_args);
                 combined.extend_from_slice(args);
-                self.construct_value(JsValue::from_object(target), &combined)
+                let target_val = JsValue::from_object(target);
+                let next_nt = if new_target.to_bits() == callee.to_bits() {
+                    target_val
+                } else {
+                    new_target
+                };
+                self.construct_value_with_new_target(target_val, &combined, next_nt)
             }
             JsFunction::Compiled {
                 script_id,
@@ -2973,7 +4107,14 @@ impl Runtime {
                 env,
                 is_constructor,
                 ..
-            } => self.construct_compiled(callee, script_id, table_slot, env, is_constructor, args),
+            } => self.construct_compiled(
+                new_target,
+                script_id,
+                table_slot,
+                env,
+                is_constructor,
+                args,
+            ),
             JsFunction::PromiseResolve { .. }
             | JsFunction::PromiseAllElement { .. }
             | JsFunction::PromiseFinallyThunk { .. }
@@ -2983,7 +4124,12 @@ impl Runtime {
             | JsFunction::AsyncGenAwaitResume { .. }
             | JsFunction::AsyncGenAwaitReturnResume { .. }
             | JsFunction::AsyncFromSyncContinuation { .. }
-            | JsFunction::AsyncFromSyncCloseOnReject { .. } => {
+            | JsFunction::AsyncFromSyncCloseOnReject { .. }
+            | JsFunction::ProxyRevoke { .. }
+            | JsFunction::ModuleGetter { .. }
+            | JsFunction::WrappedRealmFn { .. }
+            | JsFunction::ParentRealmFn { .. }
+            | JsFunction::WasmExportFn { .. } => {
                 self.throw_type_error("Function is not a constructor");
                 Err(JsThrow)
             }
@@ -3031,7 +4177,9 @@ impl Runtime {
             self.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
+        self.new_target_stack.push(callee);
         let ret = self.invoke_compiled(script_id, table_slot, instance, args, env);
+        self.new_target_stack.pop();
         self.shadow.pop_to(saved_sp);
         match ret {
             Ok(v) if v.is_object() => Ok(v),
@@ -3271,7 +4419,9 @@ impl Runtime {
             g.yield_val = JsValue::UNDEFINED;
         }
 
+        self.new_target_stack.push(JsValue::UNDEFINED);
         let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &init_args, outer_env);
+        self.new_target_stack.pop();
         match call_res {
             Err(JsThrow) => {
                 if let ObjectKind::Generator(g) = &mut self.heap.get_object_mut(gen_ref).kind {
@@ -3447,8 +4597,10 @@ impl Runtime {
                     _ => break,
                 };
 
+            self.new_target_stack.push(JsValue::UNDEFINED);
             let call_res =
                 self.invoke_compiled(script_id, table_slot, frame_val, init_args, outer_env);
+            self.new_target_stack.pop();
             init_args = &[];
             match call_res {
                 Err(JsThrow) => {
@@ -3861,7 +5013,9 @@ impl Runtime {
                 _ => break false,
             };
 
+            self.new_target_stack.push(JsValue::UNDEFINED);
             let call_res = self.invoke_compiled(script_id, table_slot, gen_val, &[], outer_env);
+            self.new_target_stack.pop();
             match call_res {
                 Err(JsThrow) => {
                     let exc = self.pending_exception;
@@ -4282,7 +5436,7 @@ impl Runtime {
     }
 
     // -----------------------------------------------------------------------
-    // ES2022 RegExp allocation & classification (backed by sho_regexp.wasm)
+    // ES2024 RegExp allocation & classification (backed by sho_regexp.wasm)
     // -----------------------------------------------------------------------
 
     /// Compiles `pattern` + `flags` via `sho_regexp.wasm` and allocates a new
@@ -4778,10 +5932,102 @@ impl Runtime {
                         let _ = self.call_value(reaction.resolve, JsValue::UNDEFINED, &[out_val]);
                     }
                 }
+                Microtask::Callback(cb) => {
+                    if self.shadow.push(cb).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    let _ = self.call_value(cb, JsValue::UNDEFINED, &[]);
+                    self.pending_exception = JsValue::UNDEFINED;
+                }
             }
             self.shadow.pop_to(saved_sp);
             self.pending_exception = saved_exc;
         }
+    }
+
+    /// Runs the guest event loop until all queued microtasks and active
+    /// `setTimeout`/`setInterval` timers have completed, parking via kernel
+    /// `OP_TIMEOUT` (`io_uring` `IORING_OP_TIMEOUT`) between timer expirations.
+    pub fn run_event_loop(&mut self) -> JsResult<()> {
+        const MAX_TIMER_TICKS: usize = 100_000;
+        self.drain_microtasks();
+        let mut ticks = 0usize;
+        while !self.timers.is_empty() && ticks < MAX_TIMER_TICKS {
+            ticks += 1;
+            // Pick earliest due timer (FIFO tie-break by timer `id`).
+            let mut best_idx = 0usize;
+            for i in 1..self.timers.len() {
+                let a = &self.timers[i];
+                let b = &self.timers[best_idx];
+                if a.due_ms < b.due_ms || (a.due_ms == b.due_ms && a.id < b.id) {
+                    best_idx = i;
+                }
+            }
+            let due_ms = self.timers[best_idx].due_ms;
+            let mut now = crate::host::host_clock_now_ms();
+            if due_ms > now {
+                let wait_ms = (due_ms - now) as u64;
+                let _ = crate::host::host_timeout_ns(wait_ms.saturating_mul(1_000_000));
+                now = crate::host::host_clock_now_ms().max(due_ms);
+            }
+            let entry = self.timers.remove(best_idx);
+            // Reschedule interval BEFORE invoking callback so `clearInterval(id)`
+            // inside the callback cancels future firings cleanly.
+            if let Some(iv) = entry.interval_ms {
+                self.timers.push(TimerEntry {
+                    id: entry.id,
+                    callback: entry.callback,
+                    args: entry.args.clone(),
+                    due_ms: now.saturating_add(iv),
+                    interval_ms: Some(iv),
+                });
+            }
+            let saved_sp = self.shadow.sp();
+            let saved_exc = self.pending_exception;
+            let mut root_ok =
+                self.shadow.push(saved_exc).is_some() && self.shadow.push(entry.callback).is_some();
+            if root_ok {
+                for &a in &entry.args {
+                    if self.shadow.push(a).is_none() {
+                        root_ok = false;
+                        break;
+                    }
+                }
+            }
+            let mut cb_res: JsResult<()> = Ok(());
+            if root_ok {
+                self.pending_exception = JsValue::UNDEFINED;
+                if self.is_callable(entry.callback) {
+                    let global_this = JsValue::from_object(self.global_obj);
+                    if self
+                        .call_value(entry.callback, global_this, &entry.args)
+                        .is_err()
+                    {
+                        cb_res = Err(JsThrow);
+                    }
+                } else if let Some(eval_fn) = self.eval_compiler {
+                    match self.to_string_rust(entry.callback) {
+                        Ok(src) => {
+                            if eval_fn(self, &src, false).is_err() {
+                                cb_res = Err(JsThrow);
+                            }
+                        }
+                        Err(JsThrow) => cb_res = Err(JsThrow),
+                    }
+                }
+            }
+            self.shadow.pop_to(saved_sp);
+            if cb_res.is_err() {
+                // Propagate uncaught timer callback exception to host/CLI.
+                self.timers.clear();
+                return Err(JsThrow);
+            }
+            self.pending_exception = saved_exc;
+            self.drain_microtasks();
+        }
+        Ok(())
     }
 }
 
@@ -5097,5 +6343,76 @@ mod tests {
         assert!(json::stringify(&mut rt, cyc).is_err());
         let exc = rt.take_exception();
         assert!(rt.format_display(exc).contains("TypeError"));
+    }
+
+    #[test]
+    fn ephemeron_weakmap_collects_key_value_cycles_and_preserves_chains() {
+        let mut rt = Runtime::new();
+        let wm_sym = rt.interner.intern("WeakMap");
+        let wm_ctor = rt.get_global_binding(wm_sym).unwrap();
+        let wm = rt.construct_value(wm_ctor, &[]).unwrap();
+        let wm_ref = wm.as_object_ref().unwrap();
+        let ws_sym = rt.interner.intern("WeakSet");
+        let ws_ctor = rt.get_global_binding(ws_sym).unwrap();
+        let ws = rt.construct_value(ws_ctor, &[]).unwrap();
+        let ws_ref = ws.as_object_ref().unwrap();
+
+        // Root `wm` and `ws` on shadow stack.
+        let saved = rt.shadow.sp();
+        rt.shadow.push(wm).unwrap();
+        rt.shadow.push(ws).unwrap();
+
+        // 1. Ephemeron cycle: unreachable key `k` whose value points back to `k`!
+        let set_sym = rt.interner.intern("set");
+        let add_sym = rt.interner.intern("add");
+        let back_sym = rt.interner.intern("back");
+        let wm_set = rt.get_property_sym(wm, set_sym).unwrap();
+        let ws_add = rt.get_property_sym(ws, add_sym).unwrap();
+        for _ in 0..64 {
+            let k = rt.alloc_ordinary_object();
+            let v = rt.alloc_ordinary_object();
+            rt.set_property_sym(v, back_sym, k, true).unwrap();
+            rt.call_value(wm_set, wm, &[k, v]).unwrap();
+            rt.call_value(ws_add, ws, &[k]).unwrap();
+        }
+        // 2. Chained ephemeron: live `k1` -> `k2` -> `payload` (only reachable via chain!).
+        let k1 = rt.alloc_ordinary_object();
+        rt.shadow.push(k1).unwrap();
+        let k2 = rt.alloc_ordinary_object();
+        let payload = rt.alloc_string("chained-alive".to_owned());
+        rt.call_value(wm_set, wm, &[k1, k2]).unwrap();
+        rt.call_value(wm_set, wm, &[k2, payload]).unwrap();
+
+        let freed = rt.gc_collect();
+        assert!(
+            freed >= 128,
+            "ephemeron GC must collect all 64 unreachable key<->value cycles, freed={freed}"
+        );
+        // Live WeakMap should now contain ONLY k1 and k2 (2 entries); WeakSet should be empty (0)!
+        if let ObjectKind::WeakMap(m) = &rt.heap.get_object(wm_ref).kind {
+            assert_eq!(m.len(), 2, "only chained live entries remain");
+        } else {
+            panic!("expected WeakMap");
+        }
+        if let ObjectKind::WeakSet(s) = &rt.heap.get_object(ws_ref).kind {
+            assert_eq!(s.len(), 0, "all unreachable WeakSet keys pruned");
+        } else {
+            panic!("expected WeakSet");
+        }
+        // Verify chained payload survived intact!
+        let get_sym = rt.interner.intern("get");
+        let wm_get = rt.get_property_sym(wm, get_sym).unwrap();
+        let got_k2 = rt.call_value(wm_get, wm, &[k1]).unwrap();
+        let got_payload = rt.call_value(wm_get, wm, &[got_k2]).unwrap();
+        assert_eq!(rt.to_string_rust(got_payload).unwrap(), "chained-alive");
+
+        // Drop `k1` from roots -> entire chain (`k1`, `k2`, `payload`) must now be collected!
+        rt.shadow.pop_to(saved + 2);
+        let freed2 = rt.gc_collect();
+        assert!(freed2 >= 3, "dropping k1 must collect k1, k2, and payload");
+        if let ObjectKind::WeakMap(m) = &rt.heap.get_object(wm_ref).kind {
+            assert_eq!(m.len(), 0);
+        }
+        rt.shadow.pop_to(saved);
     }
 }

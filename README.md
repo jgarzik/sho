@@ -30,12 +30,14 @@ and kernel primitives directly:
 - Default-deny capability handles, an embedder-facing `io_uring`-backed
   `CompletionRing` (`as_raw_fd()` for external event loops), and one
   persistent guest kernel ABI (`sho.ring_enter`) covering logging, bounded
-  IPC, monotonic timers, cancellation, and capability-gated dynamic
-  WebAssembly compilation/linking/unloading (`OP_MODULE_COMPILE`,
-  `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`).
+  IPC, monotonic timers, UTC wall-clock time (`OP_CLOCK_NOW`), cancellation,
+  and capability-gated dynamic WebAssembly compilation/linking/unloading
+  (`OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`).
 - WebAssembly Core 3.0 wire grammar and execution verified against the
-  official Core 3.0 `.wast` specification suite, and ES6+ JavaScript execution
-  verified against hash-locked upstream TC39 Test262 subsets.
+  official Core 3.0 `.wast` specification suite, and ES6–ES2024 JavaScript
+  execution (including `wasm/unicode`, ES2024 RegExp, ES modules,
+  `ShadowRealm`, and the `WebAssembly` JS API) verified against hash-locked
+  upstream TC39 Test262 suites.
 
 ## Goals
 
@@ -64,22 +66,26 @@ rustup target add wasm32-unknown-unknown
 cargo test --workspace --release --locked
 ```
 
-Build the release binary and run JavaScript (like `node`, backed by the
-compiled-in `wasm/js` module), execute a raw `.wasm` module, or launch the
-interactive REPL:
+Build the release binary and run JavaScript scripts or ES modules (like `node`,
+backed by the compiled-in `wasm/js`, `wasm/regexp`, and `wasm/unicode`
+modules), execute a raw `.wasm` module, or launch the interactive REPL:
 
 ```bash
 cargo build --workspace --release --locked
 target/release/sho -p 'const sq = x => x * x; console.log("hi"); sq(7)'
+target/release/sho app.mjs
 target/release/sho --no-builtins module.wasm
 ```
 
 Run formatting, lints, and debug + release test suites (see
-[CONTRIBUTING.md](CONTRIBUTING.md) for the full `wasm/js` commands):
+[CONTRIBUTING.md](CONTRIBUTING.md) for the full `wasm/{unicode,regexp,js}`
+commands):
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --release --locked --all-targets -- -D warnings
+cargo test --manifest-path wasm/unicode/Cargo.toml --locked
+cargo test --manifest-path wasm/regexp/Cargo.toml --locked
 cargo test --manifest-path wasm/js/Cargo.toml --locked
 cargo test --workspace --locked
 cargo test --workspace --release --locked

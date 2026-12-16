@@ -1,3 +1,4 @@
 /target
 /wasm/js/target
 /wasm/regexp/target
+/wasm/unicode/target

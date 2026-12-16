@@ -21,35 +21,18 @@ const UNSUPPORTED_FLAGS: &[&str] = &[
 /// Test262 feature tags that require proposals/built-ins not yet implemented.
 const UNSUPPORTED_FEATURES: &[&str] = &[
     "Atomics",
-    "ArrayBuffer",
-    "BigInt",
-    "DataView",
     "FinalizationRegistry",
     "Float16Array",
-    "Float32Array",
-    "Float64Array",
-    "Int8Array",
-    "Int16Array",
-    "Int32Array",
     "Intl",
     "IsHTMLDDA",
     "Promise.allSettled",
     "Promise.any",
     "Promise.try",
     "Promise.withResolvers",
-    "Proxy",
-    "Reflect",
     "RegExp.escape",
     "SharedArrayBuffer",
     "Temporal",
-    "TypedArray",
-    "Uint8Array",
-    "Uint8ClampedArray",
-    "Uint16Array",
-    "Uint32Array",
-    "WeakMap",
     "WeakRef",
-    "WeakSet",
     "class-fields-private",
     "class-fields-public",
     "class-methods-private",
@@ -65,15 +48,11 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "import-attributes",
     "iterator-helpers",
     "json-parse-with-source",
-    "new.target",
     "regexp-buffer-boundaries",
     "regexp-duplicate-named-groups",
     "regexp-modifiers",
-    "regexp-unicode-property-escapes",
-    "regexp-v-flag",
     "resizable-arraybuffer",
     "set-methods",
-    "shadowrealm",
     "tail-call-optimization",
     "top-level-await",
     "u180e",
@@ -160,10 +139,27 @@ const CURATED_SUBDIRS: &[&str] = &[
     "test/built-ins/AsyncGeneratorPrototype",
     "test/built-ins/AsyncIteratorPrototype",
     "test/built-ins/AsyncFromSyncIteratorPrototype",
+    "test/built-ins/Proxy",
+    "test/built-ins/Reflect",
+    "test/built-ins/WeakMap",
+    "test/built-ins/WeakSet",
+    "test/built-ins/BigInt",
+    "test/built-ins/Date",
+    "test/built-ins/ArrayBuffer",
+    "test/built-ins/DataView",
+    "test/built-ins/TypedArray",
+    "test/built-ins/TypedArrayConstructors",
+    "test/built-ins/String/fromCodePoint",
+    "test/built-ins/String/raw",
+    "test/built-ins/String/prototype/codePointAt",
+    "test/language/expressions/new.target",
+    "test/language/expressions/tagged-template",
+    "test/built-ins/ShadowRealm",
 ];
 
 /// Zero-failure gated directories: any failure in these directories fails CI immediately.
 const ZERO_FAILURE_SUBDIRS: &[&str] = &[
+    "test/language/expressions/addition",
     "test/language/expressions/subtraction",
     "test/language/expressions/multiplication",
     "test/language/expressions/division",
@@ -172,8 +168,10 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/language/expressions/strict-does-not-equals",
     "test/language/expressions/logical-and",
     "test/language/expressions/logical-or",
+    "test/language/expressions/logical-not",
     "test/language/expressions/coalesce",
     "test/language/expressions/conditional",
+    "test/language/expressions/typeof",
     "test/language/expressions/void",
     "test/language/expressions/await",
     "test/language/expressions/bitwise-and",
@@ -182,8 +180,11 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/language/expressions/left-shift",
     "test/language/expressions/right-shift",
     "test/language/expressions/unsigned-right-shift",
+    "test/language/expressions/new.target",
+    "test/language/expressions/tagged-template",
     "test/language/statements/return",
     "test/language/statements/throw",
+    "test/built-ins/Array/isArray",
     "test/built-ins/Array/prototype/entries",
     "test/built-ins/Array/prototype/keys",
     "test/built-ins/Array/prototype/values",
@@ -191,6 +192,8 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/AsyncFunction",
     "test/built-ins/AsyncGeneratorFunction",
     "test/built-ins/AsyncGeneratorPrototype",
+    "test/built-ins/AsyncIteratorPrototype",
+    "test/built-ins/BigInt",
     "test/built-ins/GeneratorPrototype",
     "test/built-ins/Math/abs",
     "test/built-ins/Math/ceil",
@@ -208,10 +211,20 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/RegExp/prototype/Symbol.search",
     "test/built-ins/RegExp/prototype/test",
     "test/built-ins/RegExp/prototype/toString",
+    "test/built-ins/String/fromCodePoint",
+    "test/built-ins/String/raw",
+    "test/built-ins/String/prototype/codePointAt",
+    "test/built-ins/String/prototype/match",
+    "test/built-ins/String/prototype/matchAll",
+    "test/built-ins/String/prototype/replace",
+    "test/built-ins/String/prototype/replaceAll",
+    "test/built-ins/String/prototype/search",
+    "test/built-ins/String/prototype/split",
+    "test/built-ins/WeakSet",
 ];
 
 /// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 7_400;
+const MIN_PASS_FLOOR: usize = 11_400;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
@@ -272,6 +285,38 @@ fn regexp_wasm_module() -> Arc<Module> {
         Engine::new()
             .compile(&bytes)
             .expect("compile sho_regexp.wasm")
+    }))
+}
+
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/unicode");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("build wasm/unicode");
+        assert!(
+            output.status.success(),
+            "building wasm/unicode failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_unicode.wasm");
+        let bytes = fs::read(&wasm_path).expect("read sho_unicode.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile sho_unicode.wasm")
     }))
 }
 
@@ -430,11 +475,17 @@ fn run_single_test(
     let h_out = caps.insert(out_tx).unwrap();
 
     let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
         .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    let needs_large_unicode_budget = fm.includes.iter().any(|inc| inc == "regExpUtils.js");
     spec.config = InstanceConfig {
-        fuel_budget: 20_000_000,
+        fuel_budget: if needs_large_unicode_budget {
+            250_000_000
+        } else {
+            20_000_000
+        },
         fuel_slice: 500_000,
         max_memory_pages: 512,
         ..InstanceConfig::default()

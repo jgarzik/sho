@@ -1,10 +1,33 @@
 //! Abstract syntax tree for the ES6+ JavaScript subset compiled directly to
 //! WebAssembly by `wasm/js`.
 
+use crate::js_string::JsString;
+
 #[derive(Clone, Debug)]
 pub struct Program {
     pub strict: bool,
+    pub is_module: bool,
     pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ImportSpecifier {
+    Default(String),
+    Namespace(String),
+    Named { imported: String, local: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportNamedSpec {
+    pub local: String,
+    pub exported: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExportDefaultKind {
+    Func(FuncNode),
+    Class(ClassNode),
+    Expr(Expr),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +46,7 @@ pub struct VarDeclarator {
 #[derive(Clone, Debug)]
 pub enum PropKey {
     Ident(String),
-    Str(String),
+    Str(JsString),
     Num(f64),
     Computed(Box<Expr>),
 }
@@ -157,6 +180,20 @@ pub enum Stmt {
     },
     FuncDecl(FuncNode),
     ClassDecl(ClassNode),
+    ImportDecl {
+        specifiers: Vec<ImportSpecifier>,
+        source: String,
+    },
+    ExportNamed {
+        decl: Option<Box<Stmt>>,
+        specifiers: Vec<ExportNamedSpec>,
+        source: Option<String>,
+    },
+    ExportDefault(Box<ExportDefaultKind>),
+    ExportAll {
+        alias: Option<String>,
+        source: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,17 +308,27 @@ pub enum Expr {
     Null,
     Bool(bool),
     Number(f64),
-    Str(String),
+    BigInt(String),
+    Str(JsString),
     RegExp {
         pattern: String,
         flags: String,
     },
     This,
+    NewTarget,
+    ImportMeta,
+    DynamicImport(Box<Expr>),
     Ident(String),
     Array(Vec<ArrayElem>),
     Object(Vec<ObjProp>),
     Template {
-        quasis: Vec<String>,
+        quasis: Vec<JsString>,
+        exprs: Vec<Expr>,
+    },
+    TaggedTemplate {
+        tag: Box<Expr>,
+        cooked: Vec<Option<JsString>>,
+        raw: Vec<JsString>,
         exprs: Vec<Expr>,
     },
     Function(FuncNode),

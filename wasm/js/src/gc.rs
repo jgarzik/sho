@@ -4,8 +4,10 @@
 //! Collects cyclic object, array, prototype, closure-environment, `Map`, and
 //! `Set` graphs deterministically with zero `Rc`/`RefCell` leaks.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::bigint::JsBigInt;
+use crate::js_string::JsString;
 use crate::value::{GcRef, JsValue, ShapeId, SymId};
 
 /// Fixed capacity of the 8-byte-aligned linear-memory shadow root stack
@@ -239,6 +241,38 @@ pub enum NativeFn {
     ConsoleLog,
     IpcSend,
     IpcRecv,
+    SetTimeout,
+    ClearTimeout,
+    SetInterval,
+    ClearInterval,
+    QueueMicrotask,
+    // ShadowRealm
+    ShadowRealmCtor,
+    ShadowRealmProtoEvaluate,
+    ShadowRealmProtoImportValue,
+    // WebAssembly JS API
+    WasmValidate,
+    WasmCompile,
+    WasmInstantiate,
+    WasmCompileErrorCtor,
+    WasmLinkErrorCtor,
+    WasmRuntimeErrorCtor,
+    WasmModuleCtor,
+    WasmModuleExports,
+    WasmModuleImports,
+    WasmModuleCustomSections,
+    WasmInstanceCtor,
+    WasmMemoryCtor,
+    WasmMemoryProtoGetBuffer,
+    WasmMemoryProtoGrow,
+    WasmTableCtor,
+    WasmTableProtoGetLength,
+    WasmTableProtoGet,
+    WasmTableProtoSet,
+    WasmTableProtoGrow,
+    WasmGlobalCtor,
+    WasmGlobalProtoGetValue,
+    WasmGlobalProtoSetValue,
     // Object constructor & prototype
     ObjectCtor,
     ObjectCreate,
@@ -306,8 +340,12 @@ pub enum NativeFn {
     // String constructor & prototype
     StringCtor,
     StringFromCharCode,
+    StringFromCodePoint,
+    StringRaw,
     StringProtoCharAt,
     StringProtoCharCodeAt,
+    StringProtoCodePointAt,
+    StringProtoConcat,
     StringProtoSlice,
     StringProtoSubstring,
     StringProtoIndexOf,
@@ -437,6 +475,7 @@ pub enum NativeFn {
     RegExpProtoMultiline,
     RegExpProtoDotAll,
     RegExpProtoUnicode,
+    RegExpProtoUnicodeSets,
     RegExpProtoSticky,
     RegExpProtoMatch,
     RegExpProtoMatchAll,
@@ -454,6 +493,132 @@ pub enum NativeFn {
     AsyncFromSyncIteratorProtoNext,
     AsyncFromSyncIteratorProtoReturn,
     AsyncFromSyncIteratorProtoThrow,
+    // Proxy & Reflect
+    ProxyCtor,
+    ProxyRevocable,
+    ReflectApply,
+    ReflectConstruct,
+    ReflectDefineProperty,
+    ReflectDeleteProperty,
+    ReflectGet,
+    ReflectGetOwnPropertyDescriptor,
+    ReflectGetPrototypeOf,
+    ReflectHas,
+    ReflectIsExtensible,
+    ReflectOwnKeys,
+    ReflectPreventExtensions,
+    ReflectSet,
+    ReflectSetPrototypeOf,
+    // WeakMap & WeakSet
+    WeakMapCtor,
+    WeakMapProtoGet,
+    WeakMapProtoSet,
+    WeakMapProtoHas,
+    WeakMapProtoDelete,
+    WeakSetCtor,
+    WeakSetProtoAdd,
+    WeakSetProtoHas,
+    WeakSetProtoDelete,
+    // BigInt
+    BigIntCtor,
+    BigIntAsIntN,
+    BigIntAsUintN,
+    BigIntProtoToString,
+    BigIntProtoValueOf,
+    // Date
+    DateCtor,
+    DateNow,
+    DateParse,
+    DateUTC,
+    DateProtoGetTime,
+    DateProtoGetTimezoneOffset,
+    DateProtoGetFullYear,
+    DateProtoGetYear,
+    DateProtoGetMonth,
+    DateProtoGetDate,
+    DateProtoGetDay,
+    DateProtoGetHours,
+    DateProtoGetMinutes,
+    DateProtoGetSeconds,
+    DateProtoGetMilliseconds,
+    DateProtoSetTime,
+    DateProtoSetFullYear,
+    DateProtoSetMonth,
+    DateProtoSetDate,
+    DateProtoSetHours,
+    DateProtoSetMinutes,
+    DateProtoSetSeconds,
+    DateProtoSetMilliseconds,
+    DateProtoToISOString,
+    DateProtoToUTCString,
+    DateProtoToString,
+    DateProtoToDateString,
+    DateProtoToTimeString,
+    DateProtoToJSON,
+    DateProtoToPrimitive,
+    // ArrayBuffer, DataView, TypedArray
+    ArrayBufferCtor,
+    ArrayBufferIsView,
+    ArrayBufferSpecies,
+    ArrayBufferProtoByteLength,
+    ArrayBufferProtoSlice,
+    DataViewCtor,
+    DataViewProtoBuffer,
+    DataViewProtoByteLength,
+    DataViewProtoByteOffset,
+    DataViewGetInt8,
+    DataViewGetUint8,
+    DataViewGetInt16,
+    DataViewGetUint16,
+    DataViewGetInt32,
+    DataViewGetUint32,
+    DataViewGetFloat32,
+    DataViewGetFloat64,
+    DataViewGetBigInt64,
+    DataViewGetBigUint64,
+    DataViewSetInt8,
+    DataViewSetUint8,
+    DataViewSetInt16,
+    DataViewSetUint16,
+    DataViewSetInt32,
+    DataViewSetUint32,
+    DataViewSetFloat32,
+    DataViewSetFloat64,
+    DataViewSetBigInt64,
+    DataViewSetBigUint64,
+    TypedArrayBaseCtor,
+    TypedArrayCtor(TypedArrayKind),
+    TypedArrayFrom,
+    TypedArrayOf,
+    TypedArrayProtoBuffer,
+    TypedArrayProtoByteLength,
+    TypedArrayProtoByteOffset,
+    TypedArrayProtoLength,
+    TypedArrayProtoToStringTag,
+    TypedArrayProtoSet,
+    TypedArrayProtoSubarray,
+    TypedArrayProtoSlice,
+    TypedArrayProtoFill,
+    TypedArrayProtoCopyWithin,
+    TypedArrayProtoMap,
+    TypedArrayProtoFilter,
+    TypedArrayProtoForEach,
+    TypedArrayProtoReduce,
+    TypedArrayProtoReduceRight,
+    TypedArrayProtoFind,
+    TypedArrayProtoFindIndex,
+    TypedArrayProtoEvery,
+    TypedArrayProtoSome,
+    TypedArrayProtoIncludes,
+    TypedArrayProtoIndexOf,
+    TypedArrayProtoLastIndexOf,
+    TypedArrayProtoJoin,
+    TypedArrayProtoReverse,
+    TypedArrayProtoSort,
+    TypedArrayProtoAt,
+    TypedArrayProtoKeys,
+    TypedArrayProtoValues,
+    TypedArrayProtoEntries,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -519,6 +684,25 @@ pub enum JsFunction {
     AsyncFromSyncContinuation { done: bool },
     /// Internal reaction closing the wrapped sync iterator on awaited value rejection (ES2022).
     AsyncFromSyncCloseOnReject { sync_iter: JsValue },
+    /// Revocation function returned by `Proxy.revocable(target, handler)`.
+    ProxyRevoke { proxy: GcRef },
+    /// Live getter for a Module Namespace Object export cell.
+    ModuleGetter { env: GcRef, slot: u32 },
+    /// Wrapped callable exported across a `ShadowRealm` boundary (parent -> child).
+    /// Traces `realm_obj` so the owning `ShadowRealm` stays alive while this wrapper lives.
+    WrappedRealmFn {
+        realm_obj: GcRef,
+        realm_id: u32,
+        export_slot: u32,
+    },
+    /// Reverse-wrapped callable passed into a `ShadowRealm` (child -> parent).
+    ParentRealmFn { export_slot: u32 },
+    /// Exported WebAssembly function backed by `__indirect_function_table` slot.
+    WasmExportFn {
+        mod_ref: GcRef,
+        table_slot: u32,
+        sig: Box<crate::wasm_api::WasmFuncSig>,
+    },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -533,6 +717,9 @@ pub enum IterKind {
     MapEntries,
     SetValues,
     SetEntries,
+    TypedArrayKeys,
+    TypedArrayValues,
+    TypedArrayEntries,
 }
 
 /// Internal state of a built-in ES6 iterator (`Array`, `String`, `Map`, `Set`).
@@ -747,6 +934,114 @@ pub struct RegExpStringIterData {
     pub done: bool,
 }
 
+/// Internal slots of an ES6 `Proxy` exotic object (ECMA-262 10.5).
+#[derive(Clone, Copy, Debug)]
+pub struct ProxyData {
+    pub target: Option<GcRef>,
+    pub handler: Option<GcRef>,
+    pub is_callable: bool,
+    pub is_constructor: bool,
+}
+
+/// Key held weakly in ES6 `WeakMap` / `WeakSet` (ECMA-262 ES2023 `CanBeHeldWeakly`:
+/// any Object or non-registered Symbol).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeakKey {
+    Object(GcRef),
+    Symbol(u32),
+}
+
+/// Element type for the 11 ECMAScript TypedArray constructors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    #[inline]
+    pub const fn elem_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    #[inline]
+    pub const fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
+
+    #[inline]
+    pub const fn intrinsic_index(self) -> usize {
+        match self {
+            Self::Int8 => 0,
+            Self::Uint8 => 1,
+            Self::Uint8Clamped => 2,
+            Self::Int16 => 3,
+            Self::Uint16 => 4,
+            Self::Int32 => 5,
+            Self::Uint32 => 6,
+            Self::Float32 => 7,
+            Self::Float64 => 8,
+            Self::BigInt64 => 9,
+            Self::BigUint64 => 10,
+        }
+    }
+}
+
+/// Backing byte buffer for ES6 `ArrayBuffer`.
+#[derive(Clone, Debug)]
+pub struct ArrayBufferData {
+    pub data: Vec<u8>,
+    pub detached: bool,
+}
+
+/// Internal slots of ES6 `DataView`.
+#[derive(Clone, Copy, Debug)]
+pub struct DataViewData {
+    pub buffer: GcRef,
+    pub byte_offset: usize,
+    pub byte_length: usize,
+}
+
+/// Internal slots of an ES6 integer-indexed `%TypedArray%` view.
+#[derive(Clone, Copy, Debug)]
+pub struct TypedArrayData {
+    pub buffer: GcRef,
+    pub kind: TypedArrayKind,
+    pub byte_offset: usize,
+    pub length: usize,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -759,6 +1054,8 @@ pub enum ObjectKind {
     BoxedPrimitive(JsValue),
     Map(MapData),
     Set(SetData),
+    WeakMap(HashMap<WeakKey, JsValue>),
+    WeakSet(HashSet<WeakKey>),
     BuiltinIterator(BuiltinIterator),
     RegExp(Box<RegExpData>),
     RegExpStringIterator(RegExpStringIterData),
@@ -767,6 +1064,19 @@ pub enum ObjectKind {
     AsyncGenerator(Box<AsyncGeneratorData>),
     AsyncFromSyncIterator(AsyncFromSyncIterData),
     Promise(PromiseData),
+    Proxy(Box<ProxyData>),
+    Date(f64),
+    ArrayBuffer(ArrayBufferData),
+    DataView(DataViewData),
+    TypedArray(TypedArrayData),
+    /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
+    ShadowRealm(u32),
+    WasmModule(Box<crate::wasm_api::WasmModuleData>),
+    /// Keeps the backing `WebAssembly.Module` alive for as long as the instance lives.
+    WasmInstance(GcRef),
+    WasmMemory(crate::wasm_api::WasmMemoryData),
+    WasmTable(crate::wasm_api::WasmTableData),
+    WasmGlobal(crate::wasm_api::WasmGlobalData),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
@@ -783,6 +1093,8 @@ pub struct JsObject {
     pub proto: Option<GcRef>,
     pub slots: Vec<JsValue>,
     pub extensible: bool,
+    pub sealed_elements: bool,
+    pub frozen_elements: bool,
     pub kind: ObjectKind,
 }
 
@@ -793,6 +1105,8 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            sealed_elements: false,
+            frozen_elements: false,
             kind: ObjectKind::Ordinary,
         }
     }
@@ -803,6 +1117,8 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            sealed_elements: false,
+            frozen_elements: false,
             kind: ObjectKind::Array(elems),
         }
     }
@@ -813,13 +1129,19 @@ impl JsObject {
             proto,
             slots: Vec::new(),
             extensible: true,
+            sealed_elements: false,
+            frozen_elements: false,
             kind: ObjectKind::Function(func),
         }
     }
 
     #[inline]
     pub fn is_callable(&self) -> bool {
-        matches!(self.kind, ObjectKind::Function(_))
+        match &self.kind {
+            ObjectKind::Function(_) => true,
+            ObjectKind::Proxy(p) => p.is_callable,
+            _ => false,
+        }
     }
 
     #[inline]
@@ -829,16 +1151,20 @@ impl JsObject {
 }
 
 /// GC-managed closure capture environment holding indexed lexical cells.
+/// `names` is populated only for scopes containing direct `eval(...)`.
 #[derive(Clone, Debug)]
 pub struct JsEnv {
     pub parent: Option<GcRef>,
     pub slots: Vec<JsValue>,
+    pub names: Vec<(SymId, bool)>,
+    pub is_var_env: bool,
 }
 
 /// Tagged heap allocation stored in [`Heap`].
 #[derive(Clone, Debug)]
 pub enum HeapObj {
-    String(String),
+    String(JsString),
+    BigInt(JsBigInt),
     Object(JsObject),
     Env(JsEnv),
     Accessor { getter: JsValue, setter: JsValue },
@@ -954,14 +1280,25 @@ impl ShadowStack {
     }
 }
 
+/// Byte-allocation trigger threshold for GC so large string/buffer loops reclaim
+/// dead allocations promptly even when object count stays low.
+const GC_BYTES_THRESHOLD: usize = 4 * 1024 * 1024;
+
 /// Arena-based tracing mark-sweep garbage collector.
 pub struct Heap {
     slots: Vec<Option<HeapSlot>>,
     free: Vec<u32>,
     live_count: usize,
     gc_threshold: usize,
+    bytes_since_gc: usize,
     pub collections: u64,
     pub total_allocated: u64,
+    /// `ShadowRealm` IDs swept during GC, awaiting drop of their child `Runtime`.
+    pub dead_shadow_realms: Vec<u32>,
+    /// `(realm_id, export_slot)` pairs for swept `WrappedRealmFn` wrappers.
+    pub dead_wrapped_child_fns: Vec<(u32, u32)>,
+    /// `export_slot`s in the parent realm for swept `ParentRealmFn` wrappers.
+    pub dead_wrapped_parent_fns: Vec<u32>,
 }
 
 impl Default for Heap {
@@ -977,8 +1314,12 @@ impl Heap {
             free: Vec::new(),
             live_count: 0,
             gc_threshold: INITIAL_GC_THRESHOLD,
+            bytes_since_gc: 0,
             collections: 0,
             total_allocated: 0,
+            dead_shadow_realms: Vec::new(),
+            dead_wrapped_child_fns: Vec::new(),
+            dead_wrapped_parent_fns: Vec::new(),
         }
     }
 
@@ -989,10 +1330,36 @@ impl Heap {
 
     #[inline]
     pub fn should_collect(&self) -> bool {
-        self.live_count >= self.gc_threshold
+        self.live_count >= self.gc_threshold || self.bytes_since_gc >= GC_BYTES_THRESHOLD
     }
 
     pub fn alloc(&mut self, obj: HeapObj) -> GcRef {
+        match &obj {
+            HeapObj::String(s) => {
+                let bytes = s
+                    .utf16_len()
+                    .saturating_mul(if s.is_ascii() { 1 } else { 2 });
+                self.bytes_since_gc = self.bytes_since_gc.saturating_add(bytes);
+            }
+            HeapObj::Object(o) => match &o.kind {
+                ObjectKind::Array(elems) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(elems.len() * 8);
+                }
+                ObjectKind::ArrayBuffer(ab) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(ab.data.len());
+                }
+                ObjectKind::WasmTable(t) => {
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(t.elements.len() * 8);
+                }
+                ObjectKind::ShadowRealm(_) => {
+                    // Account for the owned child `Box<Runtime>` native footprint so
+                    // loops creating ephemeral `ShadowRealm`s trigger GC promptly.
+                    self.bytes_since_gc = self.bytes_since_gc.saturating_add(512 * 1024);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
         self.live_count += 1;
         self.total_allocated += 1;
         let entry = HeapSlot { marked: false, obj };
@@ -1007,8 +1374,12 @@ impl Heap {
     }
 
     #[inline]
-    pub fn alloc_string(&mut self, s: String) -> GcRef {
-        self.alloc(HeapObj::String(s))
+    pub fn alloc_string(&mut self, s: impl Into<JsString>) -> GcRef {
+        self.alloc(HeapObj::String(s.into()))
+    }
+
+    pub fn alloc_bigint(&mut self, b: JsBigInt) -> GcRef {
+        self.alloc(HeapObj::BigInt(b))
     }
 
     #[inline]
@@ -1048,10 +1419,18 @@ impl Heap {
     }
 
     #[inline]
-    pub fn get_string(&self, r: GcRef) -> &str {
+    pub fn get_string(&self, r: GcRef) -> &JsString {
         match self.get(r) {
-            HeapObj::String(s) => s.as_str(),
+            HeapObj::String(s) => s,
             _ => panic!("expected HeapObj::String"),
+        }
+    }
+
+    #[inline]
+    pub fn get_bigint(&self, r: GcRef) -> &JsBigInt {
+        match self.get(r) {
+            HeapObj::BigInt(b) => b,
+            _ => panic!("expected HeapObj::BigInt"),
         }
     }
 
@@ -1112,6 +1491,8 @@ impl Heap {
     pub fn collect(&mut self, roots: &[GcRef]) -> usize {
         let mut worklist: Vec<GcRef> = Vec::with_capacity(roots.len() * 2);
         let mut pinned_collections: Vec<u32> = Vec::new();
+        let mut live_weak_maps: Vec<GcRef> = Vec::new();
+        let mut live_weak_sets: Vec<GcRef> = Vec::new();
         for &r in roots {
             if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
                 && !slot.marked
@@ -1121,238 +1502,421 @@ impl Heap {
             }
         }
 
-        while let Some(r) = worklist.pop() {
-            // Collect child references without holding a mutable borrow across mark pushes.
-            let mut children: Vec<GcRef> = Vec::new();
-            if let Some(Some(slot)) = self.slots.get(r.0 as usize) {
-                match &slot.obj {
-                    HeapObj::String(_) => {}
-                    HeapObj::Accessor { getter, setter } => {
-                        if let Some(c) = getter.as_gc_ref() {
-                            children.push(c);
-                        }
-                        if let Some(c) = setter.as_gc_ref() {
-                            children.push(c);
-                        }
-                    }
-                    HeapObj::Env(env) => {
-                        if let Some(p) = env.parent {
-                            children.push(p);
-                        }
-                        for &v in &env.slots {
-                            if let Some(c) = v.as_gc_ref() {
+        // Ephemeron-aware mark phase: drain strong references, then iterate over
+        // live WeakMaps to mark values whose keys are marked until fixpoint.
+        loop {
+            while let Some(r) = worklist.pop() {
+                // Collect child references without holding a mutable borrow across mark pushes.
+                let mut children: Vec<GcRef> = Vec::new();
+                if let Some(Some(slot)) = self.slots.get(r.0 as usize) {
+                    match &slot.obj {
+                        HeapObj::String(_) | HeapObj::BigInt(_) => {}
+                        HeapObj::Accessor { getter, setter } => {
+                            if let Some(c) = getter.as_gc_ref() {
+                                children.push(c);
+                            }
+                            if let Some(c) = setter.as_gc_ref() {
                                 children.push(c);
                             }
                         }
-                    }
-                    HeapObj::Object(obj) => {
-                        if let Some(p) = obj.proto {
-                            children.push(p);
-                        }
-                        for &v in &obj.slots {
-                            if let Some(c) = v.as_gc_ref() {
-                                children.push(c);
+                        HeapObj::Env(env) => {
+                            if let Some(p) = env.parent {
+                                children.push(p);
                             }
-                        }
-                        match &obj.kind {
-                            ObjectKind::Ordinary | ObjectKind::Error { .. } => {}
-                            ObjectKind::Array(elems) => {
-                                for &v in elems {
-                                    if let Some(c) = v.as_gc_ref() {
-                                        children.push(c);
-                                    }
-                                }
-                            }
-                            ObjectKind::Function(JsFunction::Compiled { env: Some(e), .. }) => {
-                                children.push(*e);
-                            }
-                            ObjectKind::Function(JsFunction::Compiled { env: None, .. })
-                            | ObjectKind::Function(JsFunction::Native { .. }) => {}
-                            ObjectKind::Function(JsFunction::Bound {
-                                target,
-                                bound_this,
-                                bound_args,
-                            }) => {
-                                children.push(*target);
-                                if let Some(c) = bound_this.as_gc_ref() {
-                                    children.push(c);
-                                }
-                                for &v in bound_args {
-                                    if let Some(c) = v.as_gc_ref() {
-                                        children.push(c);
-                                    }
-                                }
-                            }
-                            ObjectKind::Function(JsFunction::PromiseResolve {
-                                promise,
-                                cell,
-                                ..
-                            }) => {
-                                children.push(*promise);
-                                children.push(*cell);
-                            }
-                            ObjectKind::Function(JsFunction::PromiseAllElement {
-                                values,
-                                remaining_cell,
-                                resolve,
-                                already_called,
-                                ..
-                            }) => {
-                                children.push(*values);
-                                children.push(*remaining_cell);
-                                children.push(*already_called);
-                                if let Some(c) = resolve.as_gc_ref() {
-                                    children.push(c);
-                                }
-                            }
-                            ObjectKind::Function(JsFunction::PromiseFinallyThunk {
-                                on_finally,
-                                ctor,
-                                ..
-                            }) => {
-                                if let Some(c) = on_finally.as_gc_ref() {
-                                    children.push(c);
-                                }
-                                if let Some(c) = ctor.as_gc_ref() {
-                                    children.push(c);
-                                }
-                            }
-                            ObjectKind::Function(JsFunction::PromiseValueThunk {
-                                value, ..
-                            }) => {
-                                if let Some(c) = value.as_gc_ref() {
-                                    children.push(c);
-                                }
-                            }
-                            ObjectKind::Function(JsFunction::PromiseCapabilityExecutor {
-                                cap_arr,
-                            }) => {
-                                children.push(*cap_arr);
-                            }
-                            ObjectKind::Function(JsFunction::AsyncResume { frame, .. }) => {
-                                children.push(*frame);
-                            }
-                            ObjectKind::Function(
-                                JsFunction::AsyncGenAwaitResume { gen_ref, .. }
-                                | JsFunction::AsyncGenAwaitReturnResume { gen_ref, .. },
-                            ) => {
-                                children.push(*gen_ref);
-                            }
-                            ObjectKind::Function(JsFunction::AsyncFromSyncContinuation {
-                                ..
-                            }) => {}
-                            ObjectKind::Function(JsFunction::AsyncFromSyncCloseOnReject {
-                                sync_iter,
-                            }) => {
-                                if let Some(c) = sync_iter.as_gc_ref() {
-                                    children.push(c);
-                                }
-                            }
-                            ObjectKind::BoxedPrimitive(v) => {
+                            for &v in &env.slots {
                                 if let Some(c) = v.as_gc_ref() {
                                     children.push(c);
                                 }
                             }
-                            ObjectKind::Map(m) => {
-                                for &(k, v) in m.entries.iter().flatten() {
-                                    if let Some(c) = k.as_gc_ref() {
+                        }
+                        HeapObj::Object(obj) => {
+                            if let Some(p) = obj.proto {
+                                children.push(p);
+                            }
+                            for &v in &obj.slots {
+                                if let Some(c) = v.as_gc_ref() {
+                                    children.push(c);
+                                }
+                            }
+                            match &obj.kind {
+                                ObjectKind::Ordinary | ObjectKind::Error { .. } => {}
+                                ObjectKind::Array(elems) => {
+                                    for &v in elems {
+                                        if let Some(c) = v.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                }
+                                ObjectKind::Function(JsFunction::Compiled {
+                                    env: Some(e), ..
+                                }) => {
+                                    children.push(*e);
+                                }
+                                ObjectKind::Function(JsFunction::Compiled {
+                                    env: None, ..
+                                })
+                                | ObjectKind::Function(JsFunction::Native { .. }) => {}
+                                ObjectKind::Function(JsFunction::Bound {
+                                    target,
+                                    bound_this,
+                                    bound_args,
+                                }) => {
+                                    children.push(*target);
+                                    if let Some(c) = bound_this.as_gc_ref() {
                                         children.push(c);
                                     }
+                                    for &v in bound_args {
+                                        if let Some(c) = v.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                }
+                                ObjectKind::Function(JsFunction::PromiseResolve {
+                                    promise,
+                                    cell,
+                                    ..
+                                }) => {
+                                    children.push(*promise);
+                                    children.push(*cell);
+                                }
+                                ObjectKind::Function(JsFunction::PromiseAllElement {
+                                    values,
+                                    remaining_cell,
+                                    resolve,
+                                    already_called,
+                                    ..
+                                }) => {
+                                    children.push(*values);
+                                    children.push(*remaining_cell);
+                                    children.push(*already_called);
+                                    if let Some(c) = resolve.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                ObjectKind::Function(JsFunction::PromiseFinallyThunk {
+                                    on_finally,
+                                    ctor,
+                                    ..
+                                }) => {
+                                    if let Some(c) = on_finally.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = ctor.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                ObjectKind::Function(JsFunction::PromiseValueThunk {
+                                    value,
+                                    ..
+                                }) => {
+                                    if let Some(c) = value.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                ObjectKind::Function(JsFunction::PromiseCapabilityExecutor {
+                                    cap_arr,
+                                }) => {
+                                    children.push(*cap_arr);
+                                }
+                                ObjectKind::Function(JsFunction::AsyncResume { frame, .. }) => {
+                                    children.push(*frame);
+                                }
+                                ObjectKind::Function(
+                                    JsFunction::AsyncGenAwaitResume { gen_ref, .. }
+                                    | JsFunction::AsyncGenAwaitReturnResume { gen_ref, .. },
+                                ) => {
+                                    children.push(*gen_ref);
+                                }
+                                ObjectKind::Function(JsFunction::AsyncFromSyncContinuation {
+                                    ..
+                                }) => {}
+                                ObjectKind::Function(JsFunction::AsyncFromSyncCloseOnReject {
+                                    sync_iter,
+                                }) => {
+                                    if let Some(c) = sync_iter.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                ObjectKind::Function(JsFunction::ProxyRevoke { proxy }) => {
+                                    children.push(*proxy);
+                                }
+                                ObjectKind::Function(JsFunction::ModuleGetter { env, .. }) => {
+                                    children.push(*env);
+                                }
+                                ObjectKind::Function(JsFunction::WrappedRealmFn {
+                                    realm_obj,
+                                    ..
+                                }) => {
+                                    children.push(*realm_obj);
+                                }
+                                ObjectKind::Function(JsFunction::ParentRealmFn { .. }) => {}
+                                ObjectKind::Function(JsFunction::WasmExportFn {
+                                    mod_ref, ..
+                                }) => {
+                                    children.push(*mod_ref);
+                                }
+                                ObjectKind::Proxy(p) => {
+                                    if let Some(t) = p.target {
+                                        children.push(t);
+                                    }
+                                    if let Some(h) = p.handler {
+                                        children.push(h);
+                                    }
+                                }
+                                ObjectKind::BoxedPrimitive(v) => {
                                     if let Some(c) = v.as_gc_ref() {
                                         children.push(c);
                                     }
                                 }
-                            }
-                            ObjectKind::Set(s) => {
-                                for &v in s.entries.iter().flatten() {
-                                    if let Some(c) = v.as_gc_ref() {
+                                ObjectKind::Map(m) => {
+                                    for &(k, v) in m.entries.iter().flatten() {
+                                        if let Some(c) = k.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                        if let Some(c) = v.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                }
+                                ObjectKind::Set(s) => {
+                                    for &v in s.entries.iter().flatten() {
+                                        if let Some(c) = v.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                }
+                                ObjectKind::WeakMap(_) => {
+                                    live_weak_maps.push(r);
+                                }
+                                ObjectKind::WeakSet(_) => {
+                                    live_weak_sets.push(r);
+                                }
+                                ObjectKind::BuiltinIterator(it) => {
+                                    if let Some(t) = it.target {
+                                        children.push(t);
+                                        if matches!(
+                                            it.kind,
+                                            IterKind::MapKeys
+                                                | IterKind::MapValues
+                                                | IterKind::MapEntries
+                                                | IterKind::SetValues
+                                                | IterKind::SetEntries
+                                        ) {
+                                            pinned_collections.push(t.0);
+                                        }
+                                    }
+                                }
+                                ObjectKind::Generator(g) => {
+                                    trace_generator_data(g, &mut children);
+                                }
+                                ObjectKind::AsyncFrame(f) => {
+                                    trace_generator_data(&f.frame, &mut children);
+                                    if let Some(c) = f.resolve.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = f.reject.as_gc_ref() {
                                         children.push(c);
                                     }
                                 }
-                            }
-                            ObjectKind::BuiltinIterator(it) => {
-                                if let Some(t) = it.target {
-                                    children.push(t);
-                                    if matches!(
-                                        it.kind,
-                                        IterKind::MapKeys
-                                            | IterKind::MapValues
-                                            | IterKind::MapEntries
-                                            | IterKind::SetValues
-                                            | IterKind::SetEntries
-                                    ) {
-                                        pinned_collections.push(t.0);
+                                ObjectKind::AsyncGenerator(ag) => {
+                                    trace_generator_data(&ag.frame, &mut children);
+                                    for req in &ag.queue {
+                                        if let Some(c) = req.value.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                        if let Some(c) = req.resolve.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                        if let Some(c) = req.reject.as_gc_ref() {
+                                            children.push(c);
+                                        }
                                     }
                                 }
-                            }
-                            ObjectKind::Generator(g) => {
-                                trace_generator_data(g, &mut children);
-                            }
-                            ObjectKind::AsyncFrame(f) => {
-                                trace_generator_data(&f.frame, &mut children);
-                                if let Some(c) = f.resolve.as_gc_ref() {
-                                    children.push(c);
-                                }
-                                if let Some(c) = f.reject.as_gc_ref() {
-                                    children.push(c);
-                                }
-                            }
-                            ObjectKind::AsyncGenerator(ag) => {
-                                trace_generator_data(&ag.frame, &mut children);
-                                for req in &ag.queue {
-                                    if let Some(c) = req.value.as_gc_ref() {
+                                ObjectKind::AsyncFromSyncIterator(it) => {
+                                    if let Some(c) = it.sync_iter.as_gc_ref() {
                                         children.push(c);
                                     }
-                                    if let Some(c) = req.resolve.as_gc_ref() {
-                                        children.push(c);
-                                    }
-                                    if let Some(c) = req.reject.as_gc_ref() {
+                                    if let Some(c) = it.sync_next.as_gc_ref() {
                                         children.push(c);
                                     }
                                 }
-                            }
-                            ObjectKind::AsyncFromSyncIterator(it) => {
-                                if let Some(c) = it.sync_iter.as_gc_ref() {
-                                    children.push(c);
-                                }
-                                if let Some(c) = it.sync_next.as_gc_ref() {
-                                    children.push(c);
-                                }
-                            }
-                            ObjectKind::Promise(p) => {
-                                if let Some(c) = p.result.as_gc_ref() {
-                                    children.push(c);
-                                }
-                                for rx in
-                                    p.fulfill_reactions.iter().chain(p.reject_reactions.iter())
-                                {
-                                    if let Some(c) = rx.resolve.as_gc_ref() {
+                                ObjectKind::Promise(p) => {
+                                    if let Some(c) = p.result.as_gc_ref() {
                                         children.push(c);
                                     }
-                                    if let Some(c) = rx.reject.as_gc_ref() {
-                                        children.push(c);
+                                    for rx in
+                                        p.fulfill_reactions.iter().chain(p.reject_reactions.iter())
+                                    {
+                                        if let Some(c) = rx.resolve.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                        if let Some(c) = rx.reject.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                        if let Some(c) = rx.handler.as_gc_ref() {
+                                            children.push(c);
+                                        }
                                     }
-                                    if let Some(c) = rx.handler.as_gc_ref() {
+                                }
+                                ObjectKind::RegExp(_) => {}
+                                ObjectKind::RegExpStringIterator(it) => {
+                                    children.push(it.regexp);
+                                    children.push(it.string);
+                                }
+                                ObjectKind::BoolCell(_)
+                                | ObjectKind::PromiseAllCounter(_)
+                                | ObjectKind::Date(_)
+                                | ObjectKind::ArrayBuffer(_)
+                                | ObjectKind::ShadowRealm(_)
+                                | ObjectKind::WasmModule(_) => {}
+                                ObjectKind::WasmInstance(mod_ref) => {
+                                    children.push(*mod_ref);
+                                }
+                                ObjectKind::WasmMemory(m) => {
+                                    children.push(m.buffer);
+                                }
+                                ObjectKind::WasmTable(t) => {
+                                    for &v in &t.elements {
+                                        if let Some(c) = v.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                }
+                                ObjectKind::WasmGlobal(g) => {
+                                    if let Some(c) = g.value.as_gc_ref() {
                                         children.push(c);
                                     }
                                 }
+                                ObjectKind::DataView(dv) => {
+                                    children.push(dv.buffer);
+                                }
+                                ObjectKind::TypedArray(ta) => {
+                                    children.push(ta.buffer);
+                                }
                             }
-                            ObjectKind::RegExp(_) => {}
-                            ObjectKind::RegExpStringIterator(it) => {
-                                children.push(it.regexp);
-                                children.push(it.string);
-                            }
-                            ObjectKind::BoolCell(_) | ObjectKind::PromiseAllCounter(_) => {}
+                        }
+                    }
+                }
+                for child in children {
+                    if let Some(Some(slot)) = self.slots.get_mut(child.0 as usize)
+                        && !slot.marked
+                    {
+                        slot.marked = true;
+                        worklist.push(child);
+                    }
+                }
+            }
+
+            // Ephemeron fixpoint step: mark values in live WeakMaps whose keys are marked.
+            let mut newly_marked: Vec<GcRef> = Vec::new();
+            for &wm_ref in &live_weak_maps {
+                if let Some(Some(slot)) = self.slots.get(wm_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &slot.obj
+                    && let ObjectKind::WeakMap(entries) = &obj.kind
+                {
+                    for (&k, &v) in entries {
+                        let key_alive = match k {
+                            WeakKey::Object(kr) => self
+                                .slots
+                                .get(kr.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| s.marked),
+                            WeakKey::Symbol(_) => true,
+                        };
+                        if key_alive
+                            && let Some(vr) = v.as_gc_ref()
+                            && self
+                                .slots
+                                .get(vr.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| !s.marked)
+                        {
+                            newly_marked.push(vr);
                         }
                     }
                 }
             }
-            for child in children {
-                if let Some(Some(slot)) = self.slots.get_mut(child.0 as usize)
+            if newly_marked.is_empty() {
+                break;
+            }
+            for vr in newly_marked {
+                if let Some(Some(slot)) = self.slots.get_mut(vr.0 as usize)
                     && !slot.marked
                 {
                     slot.marked = true;
-                    worklist.push(child);
+                    worklist.push(vr);
+                }
+            }
+        }
+
+        // Prune dead weak keys from live WeakMaps & WeakSets BEFORE sweep clears mark bits!
+        if !live_weak_maps.is_empty() {
+            let mut dead_wm: Vec<(GcRef, Vec<WeakKey>)> = Vec::new();
+            for &wm_ref in &live_weak_maps {
+                let mut dead_keys = Vec::new();
+                if let Some(Some(slot)) = self.slots.get(wm_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &slot.obj
+                    && let ObjectKind::WeakMap(entries) = &obj.kind
+                {
+                    for &k in entries.keys() {
+                        if let WeakKey::Object(kr) = k
+                            && !self
+                                .slots
+                                .get(kr.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| s.marked)
+                        {
+                            dead_keys.push(k);
+                        }
+                    }
+                }
+                if !dead_keys.is_empty() {
+                    dead_wm.push((wm_ref, dead_keys));
+                }
+            }
+            for (wm_ref, dead_keys) in dead_wm {
+                if let Some(Some(slot)) = self.slots.get_mut(wm_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &mut slot.obj
+                    && let ObjectKind::WeakMap(entries) = &mut obj.kind
+                {
+                    for k in dead_keys {
+                        entries.remove(&k);
+                    }
+                }
+            }
+        }
+        if !live_weak_sets.is_empty() {
+            let mut dead_ws: Vec<(GcRef, Vec<WeakKey>)> = Vec::new();
+            for &ws_ref in &live_weak_sets {
+                let mut dead_keys = Vec::new();
+                if let Some(Some(slot)) = self.slots.get(ws_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &slot.obj
+                    && let ObjectKind::WeakSet(entries) = &obj.kind
+                {
+                    for &k in entries {
+                        if let WeakKey::Object(kr) = k
+                            && !self
+                                .slots
+                                .get(kr.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| s.marked)
+                        {
+                            dead_keys.push(k);
+                        }
+                    }
+                }
+                if !dead_keys.is_empty() {
+                    dead_ws.push((ws_ref, dead_keys));
+                }
+            }
+            for (ws_ref, dead_keys) in dead_ws {
+                if let Some(Some(slot)) = self.slots.get_mut(ws_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &mut slot.obj
+                    && let ObjectKind::WeakSet(entries) = &mut obj.kind
+                {
+                    for k in dead_keys {
+                        entries.remove(&k);
+                    }
                 }
             }
         }
@@ -1391,10 +1955,27 @@ impl Heap {
                         }
                     }
                 } else {
-                    if let HeapObj::Object(obj) = &s.obj
-                        && let ObjectKind::RegExp(re) = &obj.kind
-                    {
-                        crate::regexp_bridge::free(re.handle);
+                    if let HeapObj::Object(obj) = &s.obj {
+                        match &obj.kind {
+                            ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
+                            ObjectKind::WasmModule(wm) => {
+                                let _ = crate::host::host_module_unload(wm.mod_id);
+                            }
+                            ObjectKind::ShadowRealm(id) => {
+                                self.dead_shadow_realms.push(*id);
+                            }
+                            ObjectKind::Function(JsFunction::WrappedRealmFn {
+                                realm_id,
+                                export_slot,
+                                ..
+                            }) => {
+                                self.dead_wrapped_child_fns.push((*realm_id, *export_slot));
+                            }
+                            ObjectKind::Function(JsFunction::ParentRealmFn { export_slot }) => {
+                                self.dead_wrapped_parent_fns.push(*export_slot);
+                            }
+                            _ => {}
+                        }
                     }
                     *slot = None;
                     self.free.push(idx as u32);
@@ -1404,6 +1985,7 @@ impl Heap {
             }
         }
         self.collections += 1;
+        self.bytes_since_gc = 0;
         self.gc_threshold = (self.live_count.saturating_mul(2)).max(INITIAL_GC_THRESHOLD);
         freed
     }
@@ -1464,10 +2046,14 @@ fn trace_generator_data(g: &GeneratorData, children: &mut Vec<GcRef>) {
 impl Drop for Heap {
     fn drop(&mut self) {
         for slot in self.slots.iter().flatten() {
-            if let HeapObj::Object(obj) = &slot.obj
-                && let ObjectKind::RegExp(re) = &obj.kind
-            {
-                crate::regexp_bridge::free(re.handle);
+            if let HeapObj::Object(obj) = &slot.obj {
+                match &obj.kind {
+                    ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
+                    ObjectKind::WasmModule(wm) => {
+                        let _ = crate::host::host_module_unload(wm.mod_id);
+                    }
+                    _ => {}
+                }
             }
         }
     }

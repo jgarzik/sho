@@ -9,18 +9,26 @@
 
 pub mod abi;
 pub mod ast;
+pub mod bigint;
 pub mod builtins;
 pub mod compiler;
+pub mod date;
 pub mod gc;
 pub mod host;
 pub mod intern;
+pub mod js_string;
 pub mod json;
 pub mod lexer;
+pub mod modules;
 pub mod parser;
+pub mod proxy;
 pub mod regexp_bridge;
 pub mod regexp_builtins;
 pub mod runtime;
+pub mod shadow_realm;
+pub mod typed_array;
 pub mod value;
+pub mod wasm_api;
 pub mod wasm_emit;
 
 #[cfg(test)]

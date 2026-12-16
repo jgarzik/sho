@@ -78,8 +78,43 @@ fn regexp_wasm_module() -> Arc<Module> {
     }))
 }
 
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/unicode");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("invoke cargo to build wasm/unicode component");
+        assert!(
+            output.status.success(),
+            "building wasm/unicode failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path =
+            root.join("wasm/unicode/target/wasm32-unknown-unknown/release/sho_unicode.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read compiled sho_unicode.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("decode, validate, and x64-JIT compile sho_unicode.wasm")
+    }))
+}
+
 fn js_domain_spec(compiled: Arc<Module>) -> DomainSpec {
-    DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module())
+    DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module())
 }
 
 fn eval_js_scripts(

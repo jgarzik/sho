@@ -2,17 +2,36 @@
 //! Semicolon Insertion (ASI), and early syntax validation.
 
 use crate::ast::{
-    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElem, ClassElemKind, ClassNode, Expr,
-    ForEachLeft, ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt,
-    SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
+    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElem, ClassElemKind, ClassNode,
+    ExportDefaultKind, ExportNamedSpec, Expr, ForEachLeft, ForInit, FuncNode, ImportSpecifier,
+    LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase, UnaryOp, UpdateOp,
+    VarDeclarator, VarKind,
 };
+use crate::js_string::JsString;
 use crate::lexer::{Token, TokenKind, tokenize};
 
 const MAX_PARSE_DEPTH: usize = 128;
 
 pub fn parse_program(src: &str, force_strict: bool) -> Result<Program, String> {
+    parse_eval_program(src, force_strict, false)
+}
+
+pub fn parse_eval_program(
+    src: &str,
+    force_strict: bool,
+    allow_new_target: bool,
+) -> Result<Program, String> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens, force_strict);
+    let mut parser = Parser::new(tokens, force_strict, false);
+    if allow_new_target {
+        parser.in_function = 1;
+    }
+    parser.parse_program()
+}
+
+pub fn parse_module(src: &str) -> Result<Program, String> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser::new(tokens, true, true);
     parser.parse_program()
 }
 
@@ -34,11 +53,12 @@ struct Parser {
     switch_depth: usize,
     labels: Vec<(String, bool)>, // (label, is_loop)
     strict: bool,
+    is_module: bool,
     allow_in: bool,
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>, strict: bool) -> Self {
+    fn new(tokens: Vec<Token>, strict: bool, is_module: bool) -> Self {
         Self {
             tokens,
             pos: 0,
@@ -54,6 +74,7 @@ impl Parser {
             switch_depth: 0,
             labels: Vec::new(),
             strict,
+            is_module,
             allow_in: true,
         }
     }
@@ -169,11 +190,227 @@ impl Parser {
             } else {
                 in_prologue = false;
             }
+            if self.is_module {
+                match self.cur_kind() {
+                    TokenKind::Import
+                        if !matches!(self.peek_kind(1), TokenKind::LParen | TokenKind::Dot) =>
+                    {
+                        in_prologue = false;
+                        body.push(self.parse_import_decl()?);
+                        continue;
+                    }
+                    TokenKind::Export => {
+                        in_prologue = false;
+                        body.push(self.parse_export_decl()?);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             body.push(self.parse_stmt()?);
         }
         Ok(Program {
             strict: saw_strict,
+            is_module: self.is_module,
             body,
+        })
+    }
+
+    fn parse_binding_ident(&mut self) -> Result<String, String> {
+        match self.cur_kind().clone() {
+            TokenKind::Ident(s) => {
+                if self.strict && (s == "eval" || s == "arguments") {
+                    return Err(format!(
+                        "SyntaxError: Unexpected `{s}` binding in strict mode"
+                    ));
+                }
+                self.bump();
+                Ok(s)
+            }
+            other => Err(format!("SyntaxError: expected identifier, found {other:?}")),
+        }
+    }
+
+    fn parse_module_export_name(&mut self) -> Result<String, String> {
+        if let TokenKind::Str(s) = self.cur_kind().clone() {
+            self.bump();
+            return Ok(s.to_rust_string_lossy());
+        }
+        self.parse_prop_name_ident()
+    }
+
+    fn expect_string_literal(&mut self) -> Result<String, String> {
+        match self.cur_kind().clone() {
+            TokenKind::Str(s) => {
+                self.bump();
+                Ok(s.to_rust_string_lossy())
+            }
+            other => Err(format!(
+                "SyntaxError: expected module specifier string, found {other:?}"
+            )),
+        }
+    }
+
+    fn parse_import_decl(&mut self) -> Result<Stmt, String> {
+        self.bump(); // consume `import`
+        // Side-effect import: `import "mod";`
+        if matches!(self.cur_kind(), TokenKind::Str(_)) {
+            let source = self.expect_string_literal()?;
+            self.eat_semi()?;
+            return Ok(Stmt::ImportDecl {
+                specifiers: Vec::new(),
+                source,
+            });
+        }
+
+        let mut specifiers = Vec::new();
+        // Optional default binding: `import def ...`
+        if matches!(self.cur_kind(), TokenKind::Ident(_)) {
+            let local = self.parse_binding_ident()?;
+            specifiers.push(ImportSpecifier::Default(local));
+            if self.eat(&TokenKind::Comma) {
+                self.parse_import_clause_tail(&mut specifiers)?;
+            }
+        } else {
+            self.parse_import_clause_tail(&mut specifiers)?;
+        }
+
+        if !self.is_contextual("from") {
+            return Err(format!(
+                "SyntaxError: expected `from` in import declaration, found {:?}",
+                self.cur_kind()
+            ));
+        }
+        self.bump(); // consume `from`
+        let source = self.expect_string_literal()?;
+        self.eat_semi()?;
+        Ok(Stmt::ImportDecl { specifiers, source })
+    }
+
+    fn parse_import_clause_tail(
+        &mut self,
+        specifiers: &mut Vec<ImportSpecifier>,
+    ) -> Result<(), String> {
+        if self.eat(&TokenKind::Star) {
+            if !self.is_contextual("as") {
+                return Err("SyntaxError: expected `as` after `*` in import".to_owned());
+            }
+            self.bump();
+            let local = self.parse_binding_ident()?;
+            specifiers.push(ImportSpecifier::Namespace(local));
+            Ok(())
+        } else if self.eat(&TokenKind::LBrace) {
+            while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                let imported = self.parse_module_export_name()?;
+                let local = if self.is_contextual("as") {
+                    self.bump();
+                    self.parse_binding_ident()?
+                } else {
+                    imported.clone()
+                };
+                specifiers.push(ImportSpecifier::Named { imported, local });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            Ok(())
+        } else {
+            Err(format!(
+                "SyntaxError: unexpected token in import clause: {:?}",
+                self.cur_kind()
+            ))
+        }
+    }
+
+    fn parse_export_decl(&mut self) -> Result<Stmt, String> {
+        self.bump(); // consume `export`
+        // `export * [as ns] from "mod";`
+        if self.eat(&TokenKind::Star) {
+            let alias = if self.is_contextual("as") {
+                self.bump();
+                Some(self.parse_module_export_name()?)
+            } else {
+                None
+            };
+            if !self.is_contextual("from") {
+                return Err("SyntaxError: expected `from` in `export *` declaration".to_owned());
+            }
+            self.bump();
+            let source = self.expect_string_literal()?;
+            self.eat_semi()?;
+            return Ok(Stmt::ExportAll { alias, source });
+        }
+
+        // `export default ...`
+        if self.eat(&TokenKind::Default) {
+            let kind = if matches!(self.cur_kind(), TokenKind::Function) {
+                ExportDefaultKind::Func(self.parse_function(false, false, false)?)
+            } else if self.is_async_function_ahead() {
+                self.bump();
+                ExportDefaultKind::Func(self.parse_function(false, false, true)?)
+            } else if matches!(self.cur_kind(), TokenKind::Class) {
+                ExportDefaultKind::Class(self.parse_class(false)?)
+            } else {
+                let expr = self.parse_assign_expr()?;
+                self.eat_semi()?;
+                ExportDefaultKind::Expr(expr)
+            };
+            return Ok(Stmt::ExportDefault(Box::new(kind)));
+        }
+
+        // `export { ... } [from "mod"];`
+        if self.eat(&TokenKind::LBrace) {
+            let mut specifiers = Vec::new();
+            while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                let local = self.parse_module_export_name()?;
+                let exported = if self.is_contextual("as") {
+                    self.bump();
+                    self.parse_module_export_name()?
+                } else {
+                    local.clone()
+                };
+                specifiers.push(ExportNamedSpec { local, exported });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            let source = if self.is_contextual("from") {
+                self.bump();
+                Some(self.expect_string_literal()?)
+            } else {
+                None
+            };
+            self.eat_semi()?;
+            return Ok(Stmt::ExportNamed {
+                decl: None,
+                specifiers,
+                source,
+            });
+        }
+
+        // `export var / let / const / function / async function / class ...`
+        let decl = match self.cur_kind() {
+            TokenKind::Var => self.parse_var_stmt(VarKind::Var)?,
+            TokenKind::Let => self.parse_var_stmt(VarKind::Let)?,
+            TokenKind::Const => self.parse_var_stmt(VarKind::Const)?,
+            TokenKind::Function => Stmt::FuncDecl(self.parse_function(true, false, false)?),
+            TokenKind::Ident(_) if self.is_async_function_ahead() => {
+                self.bump();
+                Stmt::FuncDecl(self.parse_function(true, false, true)?)
+            }
+            TokenKind::Class => Stmt::ClassDecl(self.parse_class(true)?),
+            other => {
+                return Err(format!(
+                    "SyntaxError: unexpected token after `export`: {other:?}"
+                ));
+            }
+        };
+        Ok(Stmt::ExportNamed {
+            decl: Some(Box::new(decl)),
+            specifiers: Vec::new(),
+            source: None,
         })
     }
 
@@ -576,6 +813,12 @@ impl Parser {
                 self.bump();
                 Ok(PropKey::Num(n))
             }
+            TokenKind::BigInt(raw) => {
+                self.bump();
+                let bi = crate::bigint::JsBigInt::parse_literal(&raw)
+                    .ok_or_else(|| format!("SyntaxError: invalid BigInt literal `{raw}n`"))?;
+                Ok(PropKey::Str(JsString::from(bi.to_radix_string(10))))
+            }
             _ => {
                 let name = self.parse_prop_name_ident()?;
                 Ok(PropKey::Ident(name))
@@ -620,6 +863,8 @@ impl Parser {
             TokenKind::False => "false".to_owned(),
             TokenKind::Null => "null".to_owned(),
             TokenKind::Debugger => "debugger".to_owned(),
+            TokenKind::Import => "import".to_owned(),
+            TokenKind::Export => "export".to_owned(),
             other => {
                 return Err(format!(
                     "SyntaxError: expected property name, found {other:?}"
@@ -1086,7 +1331,11 @@ impl Parser {
             };
             let is_ctor = !is_static
                 && kind == ClassElemKind::Method
-                && matches!(&key, PropKey::Ident(s) | PropKey::Str(s) if s == "constructor");
+                && match &key {
+                    PropKey::Ident(s) => s == "constructor",
+                    PropKey::Str(s) => s.as_ascii_str() == Some("constructor"),
+                    _ => false,
+                };
             let saved_method = self.in_method;
             let saved_derived = self.in_derived_ctor;
             self.in_method = true;
@@ -1116,7 +1365,8 @@ impl Parser {
                 }
             };
             let fn_name = match &key {
-                PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                PropKey::Ident(s) => Some(s.clone()),
+                PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                 _ => None,
             };
             let func = FuncNode {
@@ -1210,8 +1460,8 @@ impl Parser {
                         | TokenKind::RBracket
                         | TokenKind::Comma
                         | TokenKind::Colon
-                        | TokenKind::TemplateMiddle(_)
-                        | TokenKind::TemplateTail(_)
+                        | TokenKind::TemplateMiddle(..)
+                        | TokenKind::TemplateTail(..)
                         | TokenKind::Eof
                 )
             {
@@ -1603,10 +1853,45 @@ impl Parser {
 
     fn parse_left_hand_side_expr(&mut self) -> Result<Expr, String> {
         let mut expr = if self.eat(&TokenKind::New) {
-            self.parse_new_expr()?
+            if self.eat(&TokenKind::Dot) {
+                let escaped = self.cur().escaped_ident;
+                let name = self.parse_prop_name_ident()?;
+                if escaped || name != "target" {
+                    return Err(format!(
+                        "SyntaxError: unexpected meta property `new.{name}`"
+                    ));
+                }
+                if self.in_function == 0 {
+                    return Err("SyntaxError: new.target expression is not allowed here".to_owned());
+                }
+                Expr::NewTarget
+            } else {
+                self.parse_new_expr()?
+            }
+        } else if self.eat(&TokenKind::Import) {
+            if self.eat(&TokenKind::Dot) {
+                let name = self.parse_prop_name_ident()?;
+                if name != "meta" {
+                    return Err(format!(
+                        "SyntaxError: unexpected meta property `import.{name}`"
+                    ));
+                }
+                if !self.is_module {
+                    return Err("SyntaxError: Cannot use 'import.meta' outside a module".to_owned());
+                }
+                Expr::ImportMeta
+            } else if self.eat(&TokenKind::LParen) {
+                let spec = self.parse_assign_expr()?;
+                let _ = self.eat(&TokenKind::Comma);
+                self.expect(&TokenKind::RParen)?;
+                Expr::DynamicImport(Box::new(spec))
+            } else {
+                return Err("SyntaxError: Cannot use import statement outside a module".to_owned());
+            }
         } else {
             self.parse_primary_expr()?
         };
+        let mut saw_optional = false;
         loop {
             match self.cur_kind() {
                 TokenKind::Dot => {
@@ -1636,7 +1921,17 @@ impl Parser {
                         optional: false,
                     };
                 }
+                TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _) => {
+                    if saw_optional {
+                        return Err(
+                            "SyntaxError: tagged template cannot be used with optional chain"
+                                .to_owned(),
+                        );
+                    }
+                    expr = self.parse_tagged_template(expr)?;
+                }
                 TokenKind::QuestionDot => {
+                    saw_optional = true;
                     self.bump();
                     if matches!(self.cur_kind(), TokenKind::LParen) {
                         let args = self.parse_call_args()?;
@@ -1653,6 +1948,14 @@ impl Parser {
                             prop: MemberProp::Computed(Box::new(idx)),
                             optional: true,
                         };
+                    } else if matches!(
+                        self.cur_kind(),
+                        TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _)
+                    ) {
+                        return Err(
+                            "SyntaxError: tagged template cannot be used with optional chain"
+                                .to_owned(),
+                        );
                     } else {
                         let name = self.parse_prop_name_ident()?;
                         expr = Expr::Member {
@@ -1668,9 +1971,67 @@ impl Parser {
         Ok(expr)
     }
 
+    fn parse_tagged_template(&mut self, tag: Expr) -> Result<Expr, String> {
+        match self.bump().kind {
+            TokenKind::TemplateNoSub(c, r) => Ok(Expr::TaggedTemplate {
+                tag: Box::new(tag),
+                cooked: vec![c],
+                raw: vec![r],
+                exprs: Vec::new(),
+            }),
+            TokenKind::TemplateHead(c, r) => {
+                let mut cooked = vec![c];
+                let mut raw = vec![r];
+                let mut exprs = Vec::new();
+                loop {
+                    exprs.push(self.parse_expr()?);
+                    match self.bump().kind {
+                        TokenKind::TemplateMiddle(mc, mr) => {
+                            cooked.push(mc);
+                            raw.push(mr);
+                        }
+                        TokenKind::TemplateTail(tc, tr) => {
+                            cooked.push(tc);
+                            raw.push(tr);
+                            break;
+                        }
+                        other => {
+                            return Err(format!(
+                                "SyntaxError: expected template continuation, found {other:?}"
+                            ));
+                        }
+                    }
+                }
+                Ok(Expr::TaggedTemplate {
+                    tag: Box::new(tag),
+                    cooked,
+                    raw,
+                    exprs,
+                })
+            }
+            other => Err(format!(
+                "SyntaxError: expected template literal, found {other:?}"
+            )),
+        }
+    }
+
     fn parse_new_expr(&mut self) -> Result<Expr, String> {
         let mut callee = if self.eat(&TokenKind::New) {
-            self.parse_new_expr()?
+            if self.eat(&TokenKind::Dot) {
+                let escaped = self.cur().escaped_ident;
+                let name = self.parse_prop_name_ident()?;
+                if escaped || name != "target" {
+                    return Err(format!(
+                        "SyntaxError: unexpected meta property `new.{name}`"
+                    ));
+                }
+                if self.in_function == 0 {
+                    return Err("SyntaxError: new.target expression is not allowed here".to_owned());
+                }
+                Expr::NewTarget
+            } else {
+                self.parse_new_expr()?
+            }
         } else {
             self.parse_primary_expr()?
         };
@@ -1694,6 +2055,9 @@ impl Parser {
                         prop: MemberProp::Computed(Box::new(idx)),
                         optional: false,
                     };
+                }
+                TokenKind::TemplateNoSub(_, _) | TokenKind::TemplateHead(_, _) => {
+                    callee = self.parse_tagged_template(callee)?;
                 }
                 _ => break,
             }
@@ -1751,6 +2115,10 @@ impl Parser {
                 self.bump();
                 Ok(Expr::Number(n))
             }
+            TokenKind::BigInt(raw) => {
+                self.bump();
+                Ok(Expr::BigInt(raw))
+            }
             TokenKind::Str(s) => {
                 self.bump();
                 Ok(Expr::Str(s))
@@ -1760,19 +2128,31 @@ impl Parser {
                 crate::regexp_bridge::validate(&pattern, &flags)?;
                 Ok(Expr::RegExp { pattern, flags })
             }
-            TokenKind::TemplateNoSub(s) => {
+            TokenKind::TemplateNoSub(cooked, _) => {
                 self.bump();
+                let s = cooked
+                    .ok_or_else(|| "SyntaxError: invalid escape sequence in template".to_owned())?;
                 Ok(Expr::Str(s))
             }
-            TokenKind::TemplateHead(head) => {
+            TokenKind::TemplateHead(head_c, _) => {
                 self.bump();
+                let head = head_c
+                    .ok_or_else(|| "SyntaxError: invalid escape sequence in template".to_owned())?;
                 let mut quasis = vec![head];
                 let mut exprs = Vec::new();
                 loop {
                     exprs.push(self.parse_expr()?);
                     match self.bump().kind {
-                        TokenKind::TemplateMiddle(mid) => quasis.push(mid),
-                        TokenKind::TemplateTail(tail) => {
+                        TokenKind::TemplateMiddle(mid_c, _) => {
+                            let mid = mid_c.ok_or_else(|| {
+                                "SyntaxError: invalid escape sequence in template".to_owned()
+                            })?;
+                            quasis.push(mid);
+                        }
+                        TokenKind::TemplateTail(tail_c, _) => {
+                            let tail = tail_c.ok_or_else(|| {
+                                "SyntaxError: invalid escape sequence in template".to_owned()
+                            })?;
                             quasis.push(tail);
                             break;
                         }
@@ -1828,6 +2208,11 @@ impl Parser {
                 Ok(Expr::Function(self.parse_function(false, false, true)?))
             }
             TokenKind::Ident(name) => {
+                if self.cur().escaped_ident && is_reserved_word(&name) {
+                    return Err(format!(
+                        "SyntaxError: keyword `{name}` cannot contain escaped characters"
+                    ));
+                }
                 if (self.in_async || self.in_async_params) && name == "await" {
                     return Err(
                         "SyntaxError: `await` is not allowed as an identifier in an async function"
@@ -1949,7 +2334,8 @@ impl Parser {
                     let (params, rest, body, is_strict) =
                         self.parse_object_method_body(true, is_generator)?;
                     let fn_name = match &key {
-                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        PropKey::Ident(s) => Some(s.clone()),
+                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                         _ => None,
                     };
                     props.push(ObjProp::Method(
@@ -1977,7 +2363,8 @@ impl Parser {
                     let (params, rest, body, is_strict) =
                         self.parse_object_method_body(false, true)?;
                     let fn_name = match &key {
-                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        PropKey::Ident(s) => Some(s.clone()),
+                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                         _ => None,
                     };
                     props.push(ObjProp::Method(
@@ -2044,7 +2431,8 @@ impl Parser {
                     let (params, rest, body, is_strict) =
                         self.parse_object_method_body(false, false)?;
                     let fn_name = match &key {
-                        PropKey::Ident(s) | PropKey::Str(s) => Some(s.clone()),
+                        PropKey::Ident(s) => Some(s.clone()),
+                        PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                         _ => None,
                     };
                     props.push(ObjProp::Method(
@@ -2194,6 +2582,48 @@ fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
         }
         _ => Err("SyntaxError: invalid destructuring assignment target".to_owned()),
     }
+}
+
+fn is_reserved_word(s: &str) -> bool {
+    matches!(
+        s,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
 }
 
 fn collect_bound_names_pat(pat: &Pattern, out: &mut Vec<String>) {
