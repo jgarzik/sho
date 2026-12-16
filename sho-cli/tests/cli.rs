@@ -236,3 +236,46 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
         "got stderr: {stderr}"
     );
 }
+
+#[test]
+fn es_module_mjs_files_and_input_type_module() {
+    let tmp = TempDir::new("esm");
+    let lib_path = tmp.path().join("math.mjs");
+    let main_path = tmp.path().join("main.mjs");
+    fs::write(
+        &lib_path,
+        "export let factor = 2;\nexport function bump() { factor = 7; }\nexport default (x) => x * factor;\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "import mul, { factor, bump } from './math.mjs';\nconst a = mul(6);\nbump();\nconsole.log(a, factor, mul(6));\n",
+    )
+    .unwrap();
+
+    // Auto-detect `.mjs` file and bundle local relative dependencies into sandboxed guest.
+    let out = run_sho(&[main_path.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "12 7 42\n");
+
+    // Explicit `--input-type module -e` evaluates ES module syntax inline.
+    let out = run_sho(
+        &[
+            "--input-type",
+            "module",
+            "-e",
+            "export const v = 99; console.log(import.meta.url, v);",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "/stdin.mjs 99\n");
+}

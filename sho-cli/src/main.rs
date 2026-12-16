@@ -21,6 +21,7 @@ const WASM_MAGIC: &[u8; 4] = b"\0asm";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum InputType {
     Js,
+    Module,
     Wasm,
 }
 
@@ -213,11 +214,14 @@ fn detect_input_type(explicit: Option<InputType>, path: Option<&Path>, bytes: &[
         return ty;
     }
     if let Some(p) = path
-        && p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+        && let Some(ext) = p.extension().and_then(|e| e.to_str())
     {
-        return InputType::Wasm;
+        if ext.eq_ignore_ascii_case("wasm") {
+            return InputType::Wasm;
+        }
+        if ext.eq_ignore_ascii_case("mjs") {
+            return InputType::Module;
+        }
     }
     if bytes.starts_with(WASM_MAGIC) {
         return InputType::Wasm;
@@ -250,6 +254,17 @@ fn run(cli: Cli) -> Result<(), String> {
         let js_mod = builtins.resolve("js")?;
         let unicode_mod = builtins.resolve("unicode")?;
         let regexp_mod = builtins.resolve("regexp")?;
+        if cli.input_type == Some(InputType::Module) {
+            return run_js_module(
+                js_mod,
+                unicode_mod,
+                regexp_mod,
+                None,
+                code,
+                fuel,
+                cli.workers,
+            );
+        }
         return run_js_script(
             js_mod,
             unicode_mod,
@@ -345,6 +360,14 @@ fn run_bytes(
                 workers,
             )
         }
+        InputType::Module => {
+            let script = std::str::from_utf8(bytes)
+                .map_err(|e| format!("module is not valid UTF-8: {e}"))?;
+            let js_mod = builtins.resolve("js")?;
+            let unicode_mod = builtins.resolve("unicode")?;
+            let regexp_mod = builtins.resolve("regexp")?;
+            run_js_module(js_mod, unicode_mod, regexp_mod, path, script, fuel, workers)
+        }
     }
 }
 
@@ -418,6 +441,153 @@ fn run_js_script(
                 }
                 if print_result {
                     println!("{s}");
+                }
+            }
+            Ok(())
+        }
+        Err(trap) => Err(format!("error: {trap}")),
+    }
+}
+
+/// Scans `src` for quoted relative module specifiers (`./...` or `../...`) used
+/// by `import`/`export ... from` or `import(...)` so the host CLI can pre-bundle
+/// only explicitly referenced files into the sandboxed guest domain over IPC.
+fn extract_relative_specifiers(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() {
+                let lit = &src[start..i];
+                if lit.starts_with("./") || lit.starts_with("../") {
+                    out.push(lit.to_owned());
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn collect_disk_module_graph(
+    entry_path: &Path,
+    entry_source: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let canon_entry = fs::canonicalize(entry_path).unwrap_or_else(|_| entry_path.to_path_buf());
+    let entry_spec = canon_entry.to_string_lossy().into_owned();
+    let mut visited = HashSet::new();
+    let mut bundle = Vec::new();
+    let mut queue = vec![(
+        canon_entry,
+        entry_spec.clone(),
+        Some(entry_source.to_owned()),
+    )];
+
+    while let Some((disk_path, spec, preloaded)) = queue.pop() {
+        if !visited.insert(spec.clone()) {
+            continue;
+        }
+        let src = match preloaded {
+            Some(s) => s,
+            None => fs::read_to_string(&disk_path)
+                .map_err(|e| format!("failed to read module `{}`: {e}", disk_path.display()))?,
+        };
+        if let Some(parent) = disk_path.parent() {
+            for rel in extract_relative_specifiers(&src) {
+                let candidate = parent.join(&rel);
+                if candidate.is_file() {
+                    let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
+                    let dep_spec = canon.to_string_lossy().into_owned();
+                    if !visited.contains(&dep_spec) {
+                        queue.push((canon, dep_spec, None));
+                    }
+                }
+            }
+        }
+        bundle.push((spec, src));
+    }
+    Ok((entry_spec, bundle))
+}
+
+fn run_js_module(
+    compiled: Arc<Module>,
+    unicode_mod: Arc<Module>,
+    regexp_mod: Arc<Module>,
+    entry_path: Option<&Path>,
+    entry_source: &str,
+    fuel: u64,
+    workers: usize,
+) -> Result<(), String> {
+    let (entry_spec, bundle) = if let Some(path) = entry_path {
+        collect_disk_module_graph(path, entry_source)?
+    } else {
+        (
+            "/stdin.mjs".to_owned(),
+            vec![("/stdin.mjs".to_owned(), entry_source.to_owned())],
+        )
+    };
+
+    let max_msg = bundle
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 16)
+        .max()
+        .unwrap_or(128 * 1024)
+        .max(128 * 1024);
+    let kernel = Kernel::new(workers);
+    let (in_tx, in_rx) = kernel.create_channel(bundle.len() + 4, max_msg);
+    let (out_tx, out_rx) = kernel.create_channel(bundle.len() + 4, 4 * 1024 * 1024);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_log(true);
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).map_err(|e| e.to_string())?;
+    let h_out = caps.insert(out_tx).map_err(|e| e.to_string())?;
+
+    let mut spec = DomainSpec::new(compiled, "eval_ipc")
+        .with_linked_module("unicode", unicode_mod)
+        .with_linked_module("regexp", regexp_mod);
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.log_sink = Some(Arc::new(|line: &str| println!("{line}")));
+    spec.config = InstanceConfig {
+        fuel_budget: fuel,
+        ..InstanceConfig::default()
+    };
+
+    let handle = kernel.spawn(spec).map_err(|e| e.to_string())?;
+    for (mod_spec, mod_src) in &bundle {
+        let msg = format!("\0MOD\n{mod_spec}\n{mod_src}");
+        in_tx
+            .send_blocking(msg.into_bytes())
+            .map_err(|e| format!("failed to send module `{mod_spec}`: {e:?}"))?;
+        let _ = out_rx.recv_blocking();
+    }
+    let run_msg = format!("\0RUN_MOD\n{entry_spec}");
+    in_tx
+        .send_blocking(run_msg.into_bytes())
+        .map_err(|e| format!("failed to send module entry: {e:?}"))?;
+    drop(in_tx);
+
+    let outcome = handle.join();
+    match outcome.result {
+        Ok(_) => {
+            if let Ok(reply) = out_rx.recv_host() {
+                let s = String::from_utf8_lossy(&reply);
+                if s.starts_with("Error: ") {
+                    return Err(s.into_owned());
                 }
             }
             Ok(())

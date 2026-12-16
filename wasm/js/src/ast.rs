@@ -6,7 +6,28 @@ use crate::js_string::JsString;
 #[derive(Clone, Debug)]
 pub struct Program {
     pub strict: bool,
+    pub is_module: bool,
     pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ImportSpecifier {
+    Default(String),
+    Namespace(String),
+    Named { imported: String, local: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportNamedSpec {
+    pub local: String,
+    pub exported: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExportDefaultKind {
+    Func(FuncNode),
+    Class(ClassNode),
+    Expr(Expr),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +180,20 @@ pub enum Stmt {
     },
     FuncDecl(FuncNode),
     ClassDecl(ClassNode),
+    ImportDecl {
+        specifiers: Vec<ImportSpecifier>,
+        source: String,
+    },
+    ExportNamed {
+        decl: Option<Box<Stmt>>,
+        specifiers: Vec<ExportNamedSpec>,
+        source: Option<String>,
+    },
+    ExportDefault(Box<ExportDefaultKind>),
+    ExportAll {
+        alias: Option<String>,
+        source: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +316,8 @@ pub enum Expr {
     },
     This,
     NewTarget,
+    ImportMeta,
+    DynamicImport(Box<Expr>),
     Ident(String),
     Array(Vec<ArrayElem>),
     Object(Vec<ObjProp>),

@@ -364,6 +364,77 @@ pub extern "C" fn js_rt_direct_eval(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_module_import_get(
+    rt_ptr: u32,
+    script_id: u32,
+    import_idx: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let (env_ref, slot) = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("module script registered")
+            .import_cells[import_idx as usize];
+        let val = rt.heap.get_env(env_ref).slots[slot as usize];
+        if val.is_empty() {
+            rt.throw_reference_error("Cannot access imported binding before initialization");
+            return 1;
+        }
+        rt.shadow.set(dst as usize, val);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_module_ns_get(rt_ptr: u32, script_id: u32, ns_idx: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let ns_ref = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("module script registered")
+            .import_namespaces[ns_idx as usize];
+        rt.shadow.set(dst as usize, JsValue::from_object(ns_ref));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_module_meta(rt_ptr: u32, script_id: u32, dst: u32) {
+    with_rt(rt_ptr, |rt| {
+        let meta = rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("module script registered")
+            .module_meta
+            .map_or(JsValue::UNDEFINED, JsValue::from_object);
+        rt.shadow.set(dst as usize, meta);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_dynamic_import(rt_ptr: u32, spec_slot: u32, dst: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let spec_val = rt.shadow.get(spec_slot as usize);
+        let spec_str = match rt.to_string_rust(spec_val) {
+            Ok(s) => s,
+            Err(JsThrow) => {
+                // Dynamic `import(expr)` rejects its returned Promise on ToString throw!
+                let exc = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let p = rt.alloc_promise(rt.intrinsics.promise_proto);
+                rt.reject_promise(p, exc);
+                rt.shadow.set(dst as usize, JsValue::from_object(p));
+                return 0;
+            }
+        };
+        match crate::modules::dynamic_import(rt, &spec_str) {
+            Ok(prom) => {
+                rt.shadow.set(dst as usize, prom);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_new(rt_ptr: u32, parent_env: u32, n_slots: u32, root_slot: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
         let parent = if parent_env == u32::MAX {
@@ -2099,6 +2170,41 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 continue;
             }
         };
+
+        // Control envelope: `\0MOD\n<specifier>\n<source>` registers an ES module source,
+        // `\0RUN_MOD\n<specifier>` links and evaluates an ES module entrypoint.
+        if let Some(rest) = script.strip_prefix("\0MOD\n") {
+            let reply = if let Some((spec, src)) = rest.split_once('\n') {
+                rt.module_sources.insert(spec.to_owned(), src.to_owned());
+                "ok".to_owned()
+            } else {
+                "Error: malformed module registration envelope".to_owned()
+            };
+            let _ = host_ipc_send(out_handle, reply.as_bytes());
+            continue;
+        }
+        if let Some(entry_spec) = script.strip_prefix("\0RUN_MOD\n") {
+            let reply = match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim()) {
+                Ok(_ns) => {
+                    rt.run_event_loop();
+                    "undefined".to_owned()
+                }
+                Err(JsThrow) => {
+                    let exc = rt.pending_exception;
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    let saved_sp = rt.shadow.sp();
+                    let pushed = rt.shadow.push(exc).is_some();
+                    rt.run_event_loop();
+                    let s = format!("Error: {}", rt.format_display(exc));
+                    if pushed {
+                        rt.shadow.pop_to(saved_sp);
+                    }
+                    s
+                }
+            };
+            let _ = host_ipc_send(out_handle, reply.as_bytes());
+            continue;
+        }
 
         let reply = match eval_script_source(&mut rt, script, false) {
             Ok(val) => {

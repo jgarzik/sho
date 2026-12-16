@@ -2863,3 +2863,47 @@ fn host_timers_and_event_loop_over_op_timeout() {
         r#"{"badMicro":true,"hasSyncFirst":true,"hasMicroBeforeTimers":true,"noCancelled":true,"hasT1Args":true,"hasT1MicroImmediatelyAfterT1":true,"hasAll3Intervals":true,"hasT2Last":true,"realDelayOk":true}"#
     );
 }
+
+#[test]
+fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
+    let replies = eval_batch(&[
+        // Register virtual module graph over IPC control envelope:
+        "\0MOD\n/counter.mjs\nexport let count = 1;\nexport function inc() { count += 10; return count; }\nexport default 99;\n",
+        "\0MOD\n/barrel.mjs\nexport { count as total, inc } from './counter.mjs';\nexport * from './counter.mjs';\nexport * as counterNs from './counter.mjs';\n",
+        // Mutual recursion across cyclic modules (a.mjs <-> b.mjs):
+        "\0MOD\n/cyc_a.mjs\nimport { isOdd } from './cyc_b.mjs';\nexport function isEven(n) { return n === 0 ? true : isOdd(n - 1); }\nexport const tagA = 'A:' + isOdd(3);\n",
+        "\0MOD\n/cyc_b.mjs\nimport { isEven } from './cyc_a.mjs';\nexport function isOdd(n) { return n === 0 ? false : isEven(n - 1); }\nexport const tagB = 'B:' + isEven(4);\n",
+        // Entry module testing live bindings, frozen namespace, immutable import error, import.meta, cycles, and dynamic import():
+        "\0MOD\n/main.mjs\n\
+        import defVal, { count, inc } from './counter.mjs';\n\
+        import * as barrel from './barrel.mjs';\n\
+        import { tagA, isEven } from './cyc_a.mjs';\n\
+        import { tagB } from './cyc_b.mjs';\n\
+        const before = [defVal, count, barrel.total, barrel.counterNs.count];\n\
+        inc();\n\
+        const after = [count, barrel.total, barrel.counterNs.count];\n\
+        let mutImportErr = false;\n\
+        try { count = 0; } catch (e) { mutImportErr = e instanceof TypeError; }\n\
+        const nsOk =\n\
+            Object.getPrototypeOf(barrel) === null &&\n\
+            barrel[Symbol.toStringTag] === 'Module' &&\n\
+            Object.isFrozen(barrel) &&\n\
+            !('default' in barrel);\n\
+        const metaOk = import.meta.url === '/main.mjs';\n\
+        const cycOk = tagA === 'A:true' && tagB === 'B:true' && isEven(10) === true;\n\
+        globalThis.__modOut = { before, after, mutImportErr, nsOk, metaOk, cycOk };\n\
+        import('./counter.mjs').then(ns => {\n\
+            globalThis.__modOut.dynOk = ns.default === 99 && ns.count === 11 && ns[Symbol.toStringTag] === 'Module';\n\
+        });\n\
+        import('./does_not_exist.mjs').catch(e => {\n\
+            globalThis.__modOut.dynErr = e instanceof SyntaxError;\n\
+        });\n",
+        "\0RUN_MOD\n/main.mjs",
+        "JSON.stringify(globalThis.__modOut)",
+    ]);
+    assert_eq!(replies[5], "undefined");
+    assert_eq!(
+        replies[6],
+        r#"{"before":[99,1,1,1],"after":[11,11,11],"mutImportErr":true,"nsOk":true,"metaOk":true,"cycOk":true,"dynOk":true,"dynErr":true}"#
+    );
+}

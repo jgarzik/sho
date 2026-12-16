@@ -20,9 +20,9 @@ use crate::abi::{
     UNOP_NEG, UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
 };
 use crate::ast::{
-    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElemKind, ClassNode, Expr, ForEachLeft,
-    ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, SwitchCase,
-    UnaryOp, UpdateOp, VarDeclarator, VarKind,
+    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ClassElemKind, ClassNode, ExportDefaultKind,
+    Expr, ForEachLeft, ForInit, FuncNode, LogicOp, MemberProp, ObjProp, Pattern, Program, PropKey,
+    Stmt, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
 use crate::gc::{PropertyAttrs, ShapeTable, SuspendKind};
 use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
@@ -163,6 +163,9 @@ fn instantiate_and_run_compiled(
         const_bigints,
         template_sites,
         env_metas,
+        import_cells: Vec::new(),
+        import_namespaces: Vec::new(),
+        module_meta: None,
     });
 
     let res = rt.invoke_compiled(script_id, entry_slot, this_val, &[], env);
@@ -256,6 +259,127 @@ pub fn eval_direct_source(
     instantiate_and_run_compiled(rt, script_id, compiled, this_val, cur_env)
 }
 
+/// Compiles and instantiates an ES module into two table slots `(init_funcs_slot, entry_slot)`.
+pub fn compile_and_instantiate_module(
+    rt: &mut Runtime,
+    prog: &Program,
+    locals: &[crate::modules::ModuleLocalBinding],
+    live_imports: &[crate::modules::ModuleImportBinding],
+    ns_imports: &[crate::modules::ModuleNsImport],
+    meta_obj: Option<GcRef>,
+) -> JsResult<(u32, u32, u32)> {
+    let script_id = reserve_script_id(rt);
+    let import_names: Vec<String> = live_imports.iter().map(|i| i.local_name.clone()).collect();
+    let ns_names: Vec<String> = ns_imports.iter().map(|i| i.local_name.clone()).collect();
+    let outer_envs = vec![
+        locals
+            .iter()
+            .map(|lb| EnvVarInfo {
+                name: lb.name.clone(),
+                slot: lb.slot,
+                is_const: lb.is_const,
+            })
+            .collect::<Vec<_>>(),
+    ];
+
+    let compiled = {
+        let mut mc = ModuleCompiler::new(rt, script_id);
+        mc.module_imports = import_names;
+        mc.module_ns_imports = ns_names;
+        match mc.compile_module(prog, &outer_envs) {
+            Ok(()) => mc.finish(),
+            Err(msg) => {
+                let clean = msg.strip_prefix("SyntaxError: ").unwrap_or(&msg);
+                rt.throw_syntax_error(clean);
+                return Err(JsThrow);
+            }
+        }
+    };
+
+    let mod_id = match host_module_compile(&compiled.wasm) {
+        Ok(id) => id,
+        Err(rc) => {
+            rt.throw_range_error(&format!(
+                "Failed to compile generated WebAssembly module (status {rc})"
+            ));
+            return Err(JsThrow);
+        }
+    };
+    let mut table_slots = vec![0u32; compiled.funcs.len()];
+    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error(&format!(
+            "Failed to instantiate generated WebAssembly module (status {rc})"
+        ));
+        return Err(JsThrow);
+    }
+
+    let funcs: Vec<CompiledFuncMeta> = compiled
+        .funcs
+        .into_iter()
+        .zip(table_slots.iter().copied())
+        .map(|(m, table_slot)| CompiledFuncMeta {
+            table_slot,
+            arity: m.arity,
+            is_arrow: m.is_arrow,
+            is_constructor: m.is_constructor,
+            is_strict: m.is_strict,
+            is_generator: m.is_generator,
+            is_async: m.is_async,
+            name: m.name,
+        })
+        .collect();
+    let const_strings: Vec<GcRef> = compiled
+        .const_strings
+        .into_iter()
+        .map(|s| rt.heap.alloc_string(s))
+        .collect();
+    let const_bigints: Vec<GcRef> = compiled
+        .const_bigints
+        .into_iter()
+        .map(|b| rt.heap.alloc_bigint(b))
+        .collect();
+    let template_sites: Vec<TemplateSiteEntry> = compiled
+        .template_sites
+        .into_iter()
+        .map(|(cooked, raw)| {
+            let c = cooked
+                .into_iter()
+                .map(|o| o.map(|s| rt.heap.alloc_string(s)))
+                .collect();
+            let r = raw.into_iter().map(|s| rt.heap.alloc_string(s)).collect();
+            (c, r, None)
+        })
+        .collect();
+    let env_metas: Vec<Vec<(SymId, bool)>> = compiled
+        .env_metas
+        .into_iter()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|(name, is_const)| (rt.interner.intern(&name), is_const))
+                .collect()
+        })
+        .collect();
+    let init_slot = funcs[0].table_slot;
+    let entry_slot = funcs[1].table_slot;
+    rt.scripts[script_id as usize] = Some(CompiledScript {
+        mod_id,
+        funcs,
+        const_strings,
+        const_bigints,
+        template_sites,
+        env_metas,
+        import_cells: live_imports
+            .iter()
+            .map(|i| (i.target_env, i.target_slot))
+            .collect(),
+        import_namespaces: ns_imports.iter().map(|i| i.ns_obj).collect(),
+        module_meta: meta_obj,
+    });
+    Ok((script_id, init_slot, entry_slot))
+}
+
 /// Compiles a parsed [`Program`] directly into a validated WebAssembly binary
 /// module without invoking host loader opcodes (testable on host & wasm32).
 pub fn compile_program_to_wasm(
@@ -282,6 +406,8 @@ struct ModuleCompiler<'a> {
     const_bigints: Vec<crate::bigint::JsBigInt>,
     template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     env_metas: Vec<Vec<(String, bool)>>,
+    module_imports: Vec<String>,
+    module_ns_imports: Vec<String>,
 }
 
 impl<'a> ModuleCompiler<'a> {
@@ -301,6 +427,8 @@ impl<'a> ModuleCompiler<'a> {
             const_bigints: Vec::new(),
             template_sites: Vec::new(),
             env_metas: Vec::new(),
+            module_imports: Vec::new(),
+            module_ns_imports: Vec::new(),
         }
     }
 
@@ -435,6 +563,169 @@ impl<'a> ModuleCompiler<'a> {
         )?;
         self.wasm.set_defined_func_body(slot_idx, body);
         Ok(())
+    }
+
+    fn compile_module(
+        &mut self,
+        prog: &Program,
+        outer_envs: &[Vec<EnvVarInfo>],
+    ) -> Result<(), String> {
+        // f0: Hoisted function declaration initializer (runs at link time before any module body).
+        let init_idx = self.reserve_func(PendingFuncMeta {
+            arity: 0,
+            is_arrow: false,
+            is_constructor: false,
+            is_strict: true,
+            is_generator: false,
+            is_async: false,
+            name: String::new(),
+        });
+        let init_slot_idx = self
+            .wasm
+            .reserve_defined_func(format!("f{init_idx}"), self.js_fn_type);
+
+        // f1: Module body evaluator (runs at evaluation time with `this = undefined`, `P_ENV = module.env`).
+        let entry_idx = self.reserve_func(PendingFuncMeta {
+            arity: 0,
+            is_arrow: false,
+            is_constructor: false,
+            is_strict: true,
+            is_generator: false,
+            is_async: false,
+            name: String::new(),
+        });
+        let entry_slot_idx = self
+            .wasm
+            .reserve_defined_func(format!("f{entry_idx}"), self.js_fn_type);
+
+        let init_body = self.compile_module_init_funcs(init_idx, &prog.body, outer_envs)?;
+        self.wasm.set_defined_func_body(init_slot_idx, init_body);
+
+        let entry_body = self.compile_module_entry(entry_idx, &prog.body, outer_envs)?;
+        self.wasm.set_defined_func_body(entry_slot_idx, entry_body);
+        Ok(())
+    }
+
+    fn compile_module_init_funcs(
+        &mut self,
+        fn_idx: u32,
+        stmts: &[Stmt],
+        outer_envs: &[Vec<EnvVarInfo>],
+    ) -> Result<FuncBody, String> {
+        let mut fc = FuncCompiler::new(
+            self,
+            fn_idx,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            HashSet::new(),
+            outer_envs.to_vec(),
+        );
+        fc.ret_tmp_slot = fc.alloc_slot();
+        fc.body.local_get(P_ENV);
+        fc.body.local_set(fc.l_cur_env);
+        fc.body.i32_const(ABRUPT_NORMAL);
+        fc.body.local_set(fc.l_abrupt);
+        fc.body.block_void();
+        fc.wasm_depth += 1;
+        fc.targets.push(CtrlTarget::FuncExit {
+            wasm_depth: fc.wasm_depth,
+        });
+
+        let env_snap = fc.all_envs_snapshot();
+        for stmt in stmts {
+            let func_opt = match stmt {
+                Stmt::FuncDecl(f) => Some(f),
+                Stmt::ExportNamed { decl: Some(d), .. } => match d.as_ref() {
+                    Stmt::FuncDecl(f) => Some(f),
+                    _ => None,
+                },
+                Stmt::ExportDefault(kind) => match kind.as_ref() {
+                    ExportDefaultKind::Func(f) if f.name.is_some() => Some(f),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(f) = func_opt
+                && let Some(fname) = &f.name
+            {
+                let child = fc.mc.compile_nested_function(f, &env_snap, true, false)?;
+                let tmp = fc.alloc_slot();
+                let f_mk = fc.mc.import_fn("js_rt_make_closure", 5, false);
+                fc.body.local_get(P_RT);
+                fc.body.i32_const(fc.mc.script_id as i32);
+                fc.body.i32_const(child as i32);
+                fc.body.local_get(fc.l_cur_env);
+                fc.emit_abs_slot(tmp);
+                fc.body.call(f_mk);
+                fc.emit_var_init(fname, tmp)?;
+            }
+        }
+
+        fc.body.end();
+        fc.wasm_depth -= 1;
+        fc.targets.pop();
+        fc.body.local_get(P_RT);
+        fc.body.local_get(fc.l_frame_base);
+        fc.body.i32_store(2, 0);
+        fc.body.local_get(fc.l_abrupt);
+        fc.body.i32_const(ABRUPT_THROW);
+        fc.body.i32_eq();
+        fc.finish()
+    }
+
+    fn compile_module_entry(
+        &mut self,
+        fn_idx: u32,
+        stmts: &[Stmt],
+        outer_envs: &[Vec<EnvVarInfo>],
+    ) -> Result<FuncBody, String> {
+        let mut captured_names = HashSet::new();
+        let mut arrow_uses_this = false;
+        for s in stmts {
+            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
+        }
+        let has_direct_eval = stmts_have_direct_eval(stmts);
+        let mut fc = FuncCompiler::new(
+            self,
+            fn_idx,
+            true,
+            false,
+            false,
+            has_direct_eval,
+            false,
+            false,
+            false,
+            captured_names,
+            outer_envs.to_vec(),
+        );
+        fc.ret_tmp_slot = fc.alloc_slot();
+        fc.body.local_get(P_ENV);
+        fc.body.local_set(fc.l_cur_env);
+        fc.body.i32_const(ABRUPT_NORMAL);
+        fc.body.local_set(fc.l_abrupt);
+        fc.body.block_void();
+        fc.wasm_depth += 1;
+        fc.targets.push(CtrlTarget::FuncExit {
+            wasm_depth: fc.wasm_depth,
+        });
+        for s in stmts {
+            fc.compile_stmt(s)?;
+        }
+        fc.body.end();
+        fc.wasm_depth -= 1;
+        fc.targets.pop();
+        fc.body.local_get(P_RT);
+        fc.body.local_get(fc.l_frame_base);
+        fc.body.i32_store(2, 0);
+        fc.body.local_get(fc.l_abrupt);
+        fc.body.i32_const(ABRUPT_THROW);
+        fc.body.i32_eq();
+        fc.finish()
     }
 
     fn reserve_func(&mut self, meta: PendingFuncMeta) -> u32 {
@@ -678,6 +969,17 @@ fn collect_captures_in_stmt(
         }
         Stmt::FuncDecl(f) => collect_captures_in_func(f, out, arrow_this),
         Stmt::ClassDecl(c) => collect_captures_in_class(c, in_nested, out, arrow_this),
+        Stmt::ImportDecl { .. } | Stmt::ExportAll { .. } => {}
+        Stmt::ExportNamed { decl, .. } => {
+            if let Some(d) = decl {
+                collect_captures_in_stmt(d, in_nested, out, arrow_this);
+            }
+        }
+        Stmt::ExportDefault(kind) => match kind.as_ref() {
+            ExportDefaultKind::Func(f) => collect_captures_in_func(f, out, arrow_this),
+            ExportDefaultKind::Class(c) => collect_captures_in_class(c, in_nested, out, arrow_this),
+            ExportDefaultKind::Expr(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
+        },
     }
 }
 
@@ -827,7 +1129,9 @@ fn collect_captures_in_expr(
         | Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::Str(_)
-        | Expr::RegExp { .. } => {}
+        | Expr::RegExp { .. }
+        | Expr::ImportMeta => {}
+        Expr::DynamicImport(e) => collect_captures_in_expr(e, in_nested, out, arrow_this),
         Expr::This => {
             if in_nested {
                 *arrow_this = true;
@@ -1031,6 +1335,18 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
             .super_class
             .as_ref()
             .is_some_and(|e| expr_references_ident(e, target)),
+        Stmt::ImportDecl { .. } | Stmt::ExportAll { .. } => false,
+        Stmt::ExportNamed { decl, .. } => decl
+            .as_deref()
+            .is_some_and(|d| stmt_references_ident(d, target)),
+        Stmt::ExportDefault(kind) => match kind.as_ref() {
+            ExportDefaultKind::Func(_) => false,
+            ExportDefaultKind::Class(c) => c
+                .super_class
+                .as_ref()
+                .is_some_and(|e| expr_references_ident(e, target)),
+            ExportDefaultKind::Expr(e) => expr_references_ident(e, target),
+        },
     }
 }
 
@@ -1044,7 +1360,9 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
         | Expr::Str(_)
         | Expr::RegExp { .. }
         | Expr::This
-        | Expr::NewTarget => false,
+        | Expr::NewTarget
+        | Expr::ImportMeta => false,
+        Expr::DynamicImport(e) => expr_references_ident(e, target),
         Expr::Function(_) => false,
         Expr::Arrow(f) => stmts_reference_ident(&f.body, target),
         Expr::Class(c) => c
@@ -1234,6 +1552,13 @@ fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
         }
         Stmt::FuncDecl(f) => func_has_direct_eval(f),
         Stmt::ClassDecl(c) => class_has_direct_eval(c),
+        Stmt::ImportDecl { .. } | Stmt::ExportAll { .. } => false,
+        Stmt::ExportNamed { decl, .. } => decl.as_deref().is_some_and(stmt_has_direct_eval),
+        Stmt::ExportDefault(kind) => match kind.as_ref() {
+            ExportDefaultKind::Func(f) => func_has_direct_eval(f),
+            ExportDefaultKind::Class(c) => class_has_direct_eval(c),
+            ExportDefaultKind::Expr(e) => expr_has_direct_eval(e),
+        },
     }
 }
 
@@ -1247,7 +1572,9 @@ fn expr_has_direct_eval(expr: &Expr) -> bool {
         | Expr::RegExp { .. }
         | Expr::This
         | Expr::NewTarget
+        | Expr::ImportMeta
         | Expr::Ident(_) => false,
+        Expr::DynamicImport(e) => expr_has_direct_eval(e),
         Expr::Function(f) | Expr::Arrow(f) => func_has_direct_eval(f),
         Expr::Class(c) => class_has_direct_eval(c),
         Expr::Array(es) => es.iter().any(|el| match el {
@@ -1515,6 +1842,10 @@ enum VarStorage {
     GlobalLex { sym: u32, is_const: bool },
     /// Top-level script `var` / hoisted function on `globalThis`.
     GlobalVar { sym: u32 },
+    /// Live ES module import binding (`CompiledScript::import_cells[idx]`).
+    ModuleImport { idx: u32 },
+    /// ES module namespace import (`CompiledScript::import_namespaces[idx]`).
+    ModuleNamespace { idx: u32 },
 }
 
 struct ScopeFrame {
@@ -2242,6 +2573,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 });
             }
         }
+        if let Some(pos) = self.mc.module_imports.iter().position(|n| n == name) {
+            return Some(VarStorage::ModuleImport { idx: pos as u32 });
+        }
+        if let Some(pos) = self.mc.module_ns_imports.iter().position(|n| n == name) {
+            return Some(VarStorage::ModuleNamespace { idx: pos as u32 });
+        }
         None
     }
 
@@ -2314,6 +2651,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.call(f);
                 self.emit_check_throw();
             }
+            VarStorage::ModuleImport { .. } | VarStorage::ModuleNamespace { .. } => {
+                let f = self.mc.import_fn("js_rt_throw_const", 1, true);
+                self.body.local_get(P_RT);
+                self.body.call(f);
+                self.emit_check_throw();
+            }
         }
         Ok(())
     }
@@ -2358,6 +2701,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_abs_slot(dst_rel);
                     self.body.call(f);
                     self.emit_check_throw();
+                }
+                VarStorage::ModuleImport { idx } => {
+                    let f = self.mc.import_fn("js_rt_module_import_get", 4, true);
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(self.mc.script_id as i32);
+                    self.body.i32_const(idx as i32);
+                    self.emit_abs_slot(dst_rel);
+                    self.body.call(f);
+                    self.emit_check_throw();
+                }
+                VarStorage::ModuleNamespace { idx } => {
+                    let f = self.mc.import_fn("js_rt_module_ns_get", 4, false);
+                    self.body.local_get(P_RT);
+                    self.body.i32_const(self.mc.script_id as i32);
+                    self.body.i32_const(idx as i32);
+                    self.emit_abs_slot(dst_rel);
+                    self.body.call(f);
                 }
             }
         } else {
@@ -2437,6 +2797,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.i32_const(sym as i32);
                     self.emit_abs_slot(src_rel);
                     self.body.i32_const(i32::from(self.is_strict));
+                    self.body.call(f);
+                    self.emit_check_throw();
+                }
+                VarStorage::ModuleImport { .. } | VarStorage::ModuleNamespace { .. } => {
+                    let f = self.mc.import_fn("js_rt_throw_const", 1, true);
+                    self.body.local_get(P_RT);
                     self.body.call(f);
                     self.emit_check_throw();
                 }
@@ -3196,6 +3562,44 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 Ok(())
             }
+            Stmt::ImportDecl { .. } | Stmt::ExportAll { .. } => Ok(()),
+            Stmt::ExportNamed { decl, .. } => {
+                if let Some(d) = decl {
+                    self.compile_stmt(d)?;
+                }
+                Ok(())
+            }
+            Stmt::ExportDefault(kind) => match kind.as_ref() {
+                ExportDefaultKind::Func(f) => {
+                    if f.name.is_some() {
+                        // Already hoisted in `compile_module_init_funcs`!
+                        Ok(())
+                    } else {
+                        let tmp = self.alloc_slot();
+                        let env_snap = self.all_envs_snapshot();
+                        let child = self.mc.compile_nested_function(f, &env_snap, true, false)?;
+                        let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
+                        self.body.local_get(P_RT);
+                        self.body.i32_const(self.mc.script_id as i32);
+                        self.body.i32_const(child as i32);
+                        self.body.local_get(self.l_cur_env);
+                        self.emit_abs_slot(tmp);
+                        self.body.call(f_mk);
+                        self.emit_var_init("*default*", tmp)
+                    }
+                }
+                ExportDefaultKind::Class(c) => {
+                    let tmp = self.alloc_slot();
+                    self.compile_class(c, tmp)?;
+                    let target = c.name.as_deref().unwrap_or("*default*");
+                    self.emit_var_init(target, tmp)
+                }
+                ExportDefaultKind::Expr(e) => {
+                    let tmp = self.alloc_slot();
+                    self.compile_expr(e, tmp)?;
+                    self.emit_var_init("*default*", tmp)
+                }
+            },
         }
     }
 
@@ -4155,7 +4559,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn compile_gen_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), String> {
         match stmt {
-            Stmt::Empty | Stmt::FuncDecl(_) => Ok(()),
+            Stmt::Empty
+            | Stmt::FuncDecl(_)
+            | Stmt::ImportDecl { .. }
+            | Stmt::ExportNamed { .. }
+            | Stmt::ExportDefault(_)
+            | Stmt::ExportAll { .. } => Ok(()),
             Stmt::Expr(expr) => {
                 let dst = self.alloc_slot();
                 self.compile_expr(expr, dst)
@@ -5821,6 +6230,25 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.call(f);
                     Ok(())
                 }
+            }
+            Expr::ImportMeta => {
+                let f = self.mc.import_fn("js_rt_module_meta", 3, false);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                Ok(())
+            }
+            Expr::DynamicImport(spec_expr) => {
+                let spec_slot = self.alloc_slot();
+                self.compile_expr(spec_expr, spec_slot)?;
+                let f = self.mc.import_fn("js_rt_dynamic_import", 3, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(spec_slot);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
             }
             Expr::Ident(name) => self.emit_var_get(name, dst),
             Expr::Array(elems) => {

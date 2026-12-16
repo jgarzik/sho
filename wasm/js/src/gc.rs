@@ -658,6 +658,8 @@ pub enum JsFunction {
     AsyncFromSyncCloseOnReject { sync_iter: JsValue },
     /// Revocation function returned by `Proxy.revocable(target, handler)`.
     ProxyRevoke { proxy: GcRef },
+    /// Live getter for a Module Namespace Object export cell.
+    ModuleGetter { env: GcRef, slot: u32 },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -1537,6 +1539,9 @@ impl Heap {
                                 }
                                 ObjectKind::Function(JsFunction::ProxyRevoke { proxy }) => {
                                     children.push(*proxy);
+                                }
+                                ObjectKind::Function(JsFunction::ModuleGetter { env, .. }) => {
+                                    children.push(*env);
                                 }
                                 ObjectKind::Proxy(p) => {
                                     if let Some(t) = p.target {

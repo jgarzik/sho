@@ -54,6 +54,8 @@ pub enum TokenKind {
     False,
     Null,
     Debugger,
+    Import,
+    Export,
 
     // Punctuators
     LParen,
@@ -954,6 +956,8 @@ impl<'a> Lexer<'a> {
             "false" => TokenKind::False,
             "null" => TokenKind::Null,
             "debugger" => TokenKind::Debugger,
+            "import" => TokenKind::Import,
+            "export" => TokenKind::Export,
             _ => TokenKind::Ident(word),
         };
         Ok((kind, false))

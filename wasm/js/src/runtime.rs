@@ -66,6 +66,46 @@ pub struct CompiledScript {
     pub template_sites: Vec<TemplateSiteEntry>,
     /// Optional `JsEnv` variable-name metadata tables for functions containing direct `eval`.
     pub env_metas: Vec<Vec<(SymId, bool)>>,
+    /// Live ES module import binding cells `(exporting_env, slot)` (GC-rooted).
+    pub import_cells: Vec<(GcRef, u32)>,
+    /// Cached ES module namespace objects for `import * as ns` (GC-rooted).
+    pub import_namespaces: Vec<GcRef>,
+    /// Cached `import.meta` object for this module (GC-rooted).
+    pub module_meta: Option<GcRef>,
+}
+
+/// Target of an ES module export entry.
+#[derive(Clone, Debug)]
+pub enum ModuleExportTarget {
+    Local { slot: u32 },
+    Indirect { module: String, export_name: String },
+    Namespace { module: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleStatus {
+    Unlinked,
+    Linking,
+    Linked,
+    Evaluating,
+    Evaluated,
+    Errored,
+}
+
+/// Realm-cached ES module record (GC-rooted via `Runtime::module_records`).
+#[derive(Clone, Debug)]
+pub struct ModuleRecord {
+    pub specifier: String,
+    pub status: ModuleStatus,
+    pub env: Option<GcRef>,
+    pub exports: Vec<(String, ModuleExportTarget)>,
+    pub star_exports: Vec<String>,
+    pub deps: Vec<String>,
+    pub namespace_obj: Option<GcRef>,
+    pub meta_obj: Option<GcRef>,
+    pub error: JsValue,
+    pub script_id: Option<u32>,
+    pub entry_slot: Option<u32>,
 }
 
 /// Preferred-type hint for ECMA-262 `ToPrimitive(input, preferredType)`.
@@ -254,6 +294,12 @@ pub struct Runtime {
     pub new_target_stack: Vec<JsValue>,
     /// True strictly while dispatching a class `super(...)` constructor invocation.
     pub in_super_call: bool,
+    /// Registered ES module source code keyed by canonical specifier.
+    pub module_sources: HashMap<String, String>,
+    /// Linked/evaluated ES module records keyed by canonical specifier (GC-rooted).
+    pub module_records: HashMap<String, ModuleRecord>,
+    /// Stack of currently executing ES module specifiers (for relative `import()`).
+    pub module_stack: Vec<String>,
 }
 
 const _: () = {
@@ -407,6 +453,9 @@ impl Runtime {
             active_scripts: Vec::new(),
             new_target_stack: Vec::new(),
             in_super_call: false,
+            module_sources: HashMap::new(),
+            module_records: HashMap::new(),
+            module_stack: Vec::new(),
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -468,6 +517,27 @@ impl Runtime {
                 if let Some(c) = cached {
                     roots.push(*c);
                 }
+            }
+            for &(env_r, _) in &script.import_cells {
+                roots.push(env_r);
+            }
+            roots.extend_from_slice(&script.import_namespaces);
+            if let Some(m) = script.module_meta {
+                roots.push(m);
+            }
+        }
+        for rec in self.module_records.values() {
+            if let Some(e) = rec.env {
+                roots.push(e);
+            }
+            if let Some(ns) = rec.namespace_obj {
+                roots.push(ns);
+            }
+            if let Some(m) = rec.meta_obj {
+                roots.push(m);
+            }
+            if let Some(err) = rec.error.as_gc_ref() {
+                roots.push(err);
             }
         }
         for &nt in &self.new_target_stack {
@@ -3718,6 +3788,16 @@ impl Runtime {
                 }
                 Ok(JsValue::UNDEFINED)
             }
+            JsFunction::ModuleGetter { env, slot } => {
+                let val = self.heap.get_env(env).slots[slot as usize];
+                if val.is_empty() {
+                    self.throw_reference_error(
+                        "Cannot access uninitialized module binding before initialization",
+                    );
+                    return Err(JsThrow);
+                }
+                Ok(val)
+            }
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
@@ -3836,7 +3916,8 @@ impl Runtime {
             | JsFunction::AsyncGenAwaitReturnResume { .. }
             | JsFunction::AsyncFromSyncContinuation { .. }
             | JsFunction::AsyncFromSyncCloseOnReject { .. }
-            | JsFunction::ProxyRevoke { .. } => {
+            | JsFunction::ProxyRevoke { .. }
+            | JsFunction::ModuleGetter { .. } => {
                 self.throw_type_error("Function is not a constructor");
                 Err(JsThrow)
             }
