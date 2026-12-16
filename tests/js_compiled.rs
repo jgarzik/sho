@@ -2907,3 +2907,58 @@ fn es_modules_live_bindings_cycles_reexports_and_dynamic_import() {
         r#"{"before":[99,1,1,1],"after":[11,11,11],"mutImportErr":true,"nsOk":true,"metaOk":true,"cycOk":true,"dynOk":true,"dynErr":true}"#
     );
 }
+
+#[test]
+fn tc39_shadow_realm_isolation_wrapped_functions_and_import_value() {
+    let replies = eval_batch(&[
+        "\0MOD\n/secret.mjs\nlet secret = 100;\nexport function addSecret(x) { secret += x; return secret; }\nexport const label = 'realm-mod';\nexport const obj = { leak: true };\n",
+        r#"
+        // 1. Isolation: separate globalThis and distinct intrinsics
+        globalThis.outerVar = "parent";
+        const r = new ShadowRealm();
+        r.evaluate("globalThis.outerVar = 'child'; globalThis.onlyInChild = 42;");
+        const isoOk =
+            globalThis.outerVar === "parent" &&
+            typeof globalThis.onlyInChild === "undefined" &&
+            r.evaluate("globalThis.outerVar") === "child" &&
+            r.evaluate("globalThis.onlyInChild") === 42 &&
+            Object.prototype.toString.call(r) === "[object ShadowRealm]";
+
+        // 2. Wrapped functions (bi-directional callbacks!), primitive passthrough, BigInt
+        const childApply = r.evaluate("function apply(cb, x) { return cb(x) + 1; } apply");
+        const biDirRes = childApply(n => n * 10, 4);
+        const biBig = r.evaluate("x => x + 1n")(41n);
+        const wrapOk =
+            typeof childApply === "function" &&
+            childApply.name === "apply" &&
+            childApply.length === 2 &&
+            biDirRes === 41 &&
+            biBig === 42n;
+
+        // 3. Boundary enforcement: non-callable objects & cross-realm throws become caller TypeError; SyntaxError stays SyntaxError
+        let objLeakErr = false, runtimeThrowErr = false, syntaxErr = false, noNewErr = false, nonStrErr = false;
+        try { r.evaluate("({})"); } catch (e) { objLeakErr = e instanceof TypeError; }
+        try { r.evaluate("throw new RangeError('boom')"); } catch (e) { runtimeThrowErr = e instanceof TypeError; }
+        try { r.evaluate("function ("); } catch (e) { syntaxErr = e instanceof SyntaxError; }
+        try { ShadowRealm(); } catch (e) { noNewErr = e instanceof TypeError; }
+        try { r.evaluate(123); } catch (e) { nonStrErr = e instanceof TypeError; }
+        const boundaryOk = objLeakErr && runtimeThrowErr && syntaxErr && noNewErr && nonStrErr;
+
+        // 4. ShadowRealm.prototype.importValue (wrapped function, primitive, and rejected non-callable object)
+        globalThis.__srRes = { isoOk, wrapOk, boundaryOk };
+        Promise.all([
+            r.importValue("/secret.mjs", "addSecret").then(fn => fn(23)),
+            r.importValue("/secret.mjs", "label"),
+            r.importValue("/secret.mjs", "obj").then(() => "leaked", e => e instanceof TypeError),
+            r.importValue("/secret.mjs", "missing").then(() => "found", e => e instanceof TypeError),
+        ]).then(([v1, v2, v3, v4]) => {
+            globalThis.__srRes.impOk = v1 === 123 && v2 === "realm-mod" && v3 === true && v4 === true;
+        });
+        "#,
+        "JSON.stringify(globalThis.__srRes)",
+    ]);
+    assert_eq!(
+        replies[2],
+        r#"{"isoOk":true,"wrapOk":true,"boundaryOk":true,"impOk":true}"#
+    );
+}

@@ -1,0 +1,559 @@
+//! TC39 `ShadowRealm` isolated realm implementation with wrapped callable boundary.
+
+use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
+use crate::intern::{SYM_LENGTH, SYM_NAME, SYM_WK_TO_STRING_TAG};
+use crate::runtime::Runtime;
+use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+
+/// Installs `ShadowRealm` and `ShadowRealm.prototype` on the realm's global object.
+pub fn install_shadow_realm(rt: &mut Runtime) {
+    let global = rt.global_obj;
+    let proto = rt.intrinsics.shadow_realm_proto;
+    let ctor = rt.alloc_native_fn("ShadowRealm", NativeFn::ShadowRealmCtor, 0, true);
+
+    let sym_proto = rt.interner.intern("prototype");
+    let sym_ctor = rt.interner.intern("constructor");
+    rt.define_own_data_property(
+        ctor,
+        sym_proto,
+        JsValue::from_object(proto),
+        PropertyAttrs::new(false, false, false),
+    );
+    rt.define_own_data_property(
+        proto,
+        sym_ctor,
+        JsValue::from_object(ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    let eval_fn = rt.alloc_native_fn("evaluate", NativeFn::ShadowRealmProtoEvaluate, 1, false);
+    let sym_eval = rt.interner.intern("evaluate");
+    rt.define_own_data_property(
+        proto,
+        sym_eval,
+        JsValue::from_object(eval_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    let imp_fn = rt.alloc_native_fn(
+        "importValue",
+        NativeFn::ShadowRealmProtoImportValue,
+        2,
+        false,
+    );
+    let sym_imp = rt.interner.intern("importValue");
+    rt.define_own_data_property(
+        proto,
+        sym_imp,
+        JsValue::from_object(imp_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    let tag = rt.alloc_string("ShadowRealm");
+    rt.define_own_data_property(
+        proto,
+        SYM_WK_TO_STRING_TAG,
+        tag,
+        PropertyAttrs::new(false, false, true),
+    );
+
+    let sym_sr = rt.interner.intern("ShadowRealm");
+    rt.define_own_data_property(
+        global,
+        sym_sr,
+        JsValue::from_object(ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+}
+
+/// Transfers a primitive value from `src_rt` into `dst_rt`. Returns `None` if `val` is an object.
+fn transfer_primitive(
+    src_rt: &Runtime,
+    dst_rt: &mut Runtime,
+    val: JsValue,
+) -> JsResult<Option<JsValue>> {
+    if val.is_undefined() || val.is_null() || val.is_bool() || val.is_number() {
+        return Ok(Some(val));
+    }
+    if let Some(sref) = val.as_string_ref() {
+        let js_str = src_rt.heap.get_string(sref).clone();
+        return Ok(Some(dst_rt.alloc_string(js_str)));
+    }
+    if let Some(bref) = val.as_bigint_ref() {
+        let bi = src_rt.heap.get_bigint(bref).clone();
+        return Ok(Some(dst_rt.alloc_bigint(bi)));
+    }
+    if let Some(sym_id) = val.as_symbol_id() {
+        // Registered symbols map through the global symbol registry key; well-known
+        // symbols share identical IDs across all realms; unique symbols keep description.
+        if let Some(key) = src_rt.symbol_registry_rev.get(&sym_id) {
+            if let Some(&existing) = dst_rt.symbol_registry.get(key) {
+                return Ok(Some(JsValue::from_symbol(existing)));
+            }
+            let new_id = dst_rt.alloc_symbol(Some(key.clone()))?;
+            dst_rt.symbol_registry.insert(key.clone(), new_id);
+            dst_rt.symbol_registry_rev.insert(new_id, key.clone());
+            return Ok(Some(JsValue::from_symbol(new_id)));
+        }
+        if sym_id < crate::intern::FIRST_USER_SYMBOL_ID {
+            return Ok(Some(JsValue::from_symbol(sym_id)));
+        }
+        let desc = src_rt
+            .symbol_descriptions
+            .get(sym_id as usize)
+            .cloned()
+            .flatten();
+        let new_id = dst_rt.alloc_symbol(desc)?;
+        return Ok(Some(JsValue::from_symbol(new_id)));
+    }
+    Ok(None)
+}
+
+fn wrapped_fn_meta(rt: &mut Runtime, target: GcRef) -> (f64, String) {
+    let target_val = JsValue::from_object(target);
+    let len = rt
+        .get_property_sym(target_val, SYM_LENGTH)
+        .ok()
+        .and_then(|v| v.as_number())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map_or(0.0, f64::trunc);
+    let name = rt
+        .get_property_sym(target_val, SYM_NAME)
+        .ok()
+        .and_then(|v| v.as_string_ref())
+        .map(|sr| rt.heap.get_string(sr).to_rust_string_lossy())
+        .unwrap_or_default();
+    rt.pending_exception = JsValue::UNDEFINED;
+    (len, name)
+}
+
+fn alloc_wrapped_fn(rt: &mut Runtime, func: JsFunction, len: f64, name: &str) -> JsValue {
+    let fref = rt.heap.alloc_object(JsObject::new_function(
+        Some(rt.intrinsics.function_proto),
+        func,
+    ));
+    let saved = rt.shadow.sp();
+    let _ = rt.shadow.push(JsValue::from_object(fref));
+    let name_val = rt.alloc_string(name.to_owned());
+    rt.define_own_data_property(
+        fref,
+        SYM_LENGTH,
+        JsValue::from_number(len),
+        PropertyAttrs::new(false, false, true),
+    );
+    rt.define_own_data_property(
+        fref,
+        SYM_NAME,
+        name_val,
+        PropertyAttrs::new(false, false, true),
+    );
+    rt.shadow.pop_to(saved);
+    JsValue::from_object(fref)
+}
+
+/// Wraps a value from child realm `realm_id` (`child_rt`) for return into `parent_rt`.
+fn wrap_from_child(
+    parent_rt: &mut Runtime,
+    child_rt: &mut Runtime,
+    realm_id: u32,
+    val: JsValue,
+) -> JsResult<JsValue> {
+    if let Some(prim) = transfer_primitive(child_rt, parent_rt, val)? {
+        return Ok(prim);
+    }
+    if child_rt.is_callable(val)
+        && let Some(target_ref) = val.as_object_ref()
+    {
+        child_rt.pinned_roots.push(target_ref);
+        let (len, name) = wrapped_fn_meta(child_rt, target_ref);
+        return Ok(alloc_wrapped_fn(
+            parent_rt,
+            JsFunction::WrappedRealmFn {
+                realm_id,
+                target: target_ref,
+            },
+            len,
+            &name,
+        ));
+    }
+    parent_rt.throw_type_error("ShadowRealm cannot transfer non-callable object across boundary");
+    Err(JsThrow)
+}
+
+/// Wraps a value from `parent_rt` for passing into child realm (`child_rt`).
+fn wrap_from_parent(
+    parent_rt: &mut Runtime,
+    child_rt: &mut Runtime,
+    val: JsValue,
+) -> JsResult<JsValue> {
+    if let Some(prim) = transfer_primitive(parent_rt, child_rt, val)? {
+        return Ok(prim);
+    }
+    if parent_rt.is_callable(val)
+        && let Some(target_ref) = val.as_object_ref()
+    {
+        parent_rt.pinned_roots.push(target_ref);
+        let (len, name) = wrapped_fn_meta(parent_rt, target_ref);
+        return Ok(alloc_wrapped_fn(
+            child_rt,
+            JsFunction::ParentRealmFn { target: target_ref },
+            len,
+            &name,
+        ));
+    }
+    parent_rt.throw_type_error("WrappedFunction cannot accept non-callable object across boundary");
+    Err(JsThrow)
+}
+
+fn is_syntax_error_val(rt: &Runtime, exc: JsValue) -> bool {
+    let Some(r) = exc.as_object_ref() else {
+        return false;
+    };
+    let mut cur = Some(r);
+    while let Some(obj_ref) = cur {
+        if obj_ref == rt.intrinsics.syntax_error_proto {
+            return true;
+        }
+        cur = rt.heap.get_object(obj_ref).proto;
+    }
+    false
+}
+
+/// `new ShadowRealm()` constructor.
+pub fn shadow_realm_ctor(rt: &mut Runtime, is_construct: bool) -> JsResult<JsValue> {
+    if !is_construct {
+        rt.throw_type_error("Constructor ShadowRealm requires 'new'");
+        return Err(JsThrow);
+    }
+    let mut child = Box::new(Runtime::new());
+    child.eval_compiler = rt.eval_compiler;
+    child.direct_eval_compiler = rt.direct_eval_compiler;
+    child.module_sources = rt.module_sources.clone();
+    let realm_id = rt.shadow_realms.len() as u32;
+    rt.shadow_realms.push(Some(child));
+
+    let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.shadow_realm_proto));
+    obj.kind = ObjectKind::ShadowRealm(realm_id);
+    let r = rt.heap.alloc_object(obj);
+    Ok(JsValue::from_object(r))
+}
+
+fn get_realm_id(rt: &mut Runtime, this_arg: JsValue, method: &str) -> JsResult<u32> {
+    if let Some(r) = this_arg.as_object_ref()
+        && let ObjectKind::ShadowRealm(id) = rt.heap.get_object(r).kind
+    {
+        return Ok(id);
+    }
+    rt.throw_type_error(&format!(
+        "ShadowRealm.prototype.{method} called on incompatible receiver"
+    ));
+    Err(JsThrow)
+}
+
+/// `ShadowRealm.prototype.evaluate(sourceText)`.
+pub fn shadow_realm_evaluate(
+    rt: &mut Runtime,
+    this_arg: JsValue,
+    source_val: JsValue,
+) -> JsResult<JsValue> {
+    let realm_id = get_realm_id(rt, this_arg, "evaluate")?;
+    let Some(sref) = source_val.as_string_ref() else {
+        rt.throw_type_error("ShadowRealm.prototype.evaluate requires a string sourceText");
+        return Err(JsThrow);
+    };
+    let src = rt.heap.get_string(sref).to_rust_string_lossy();
+    let parent_ptr = (rt as *mut Runtime) as usize;
+
+    let Some(child_ptr) = rt
+        .shadow_realms
+        .get_mut(realm_id as usize)
+        .and_then(|o| o.as_deref_mut())
+        .map(|r| r as *mut Runtime)
+    else {
+        rt.throw_type_error("ShadowRealm is unavailable");
+        return Err(JsThrow);
+    };
+
+    // SAFETY: `child_ptr` points to a distinct heap-allocated `Box<Runtime>` owned by
+    // `rt.shadow_realms[realm_id]`; `parent_ptr` is not dereferenced while `child` runs
+    // except at quiescent `ParentRealmFn` callback boundaries.
+    let (eval_res, was_syntax_err, err_msg) = unsafe {
+        let child = &mut *child_ptr;
+        let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
+        let res = match child.eval_compiler {
+            Some(eval_fn) => eval_fn(child, &src, false),
+            None => {
+                child.throw_type_error("ShadowRealm eval compiler not initialized");
+                Err(JsThrow)
+            }
+        };
+        child.drain_microtasks();
+        child.parent_realm_ptr = prev_parent;
+        match res {
+            Ok(v) => (Ok(v), false, String::new()),
+            Err(JsThrow) => {
+                let exc = child.pending_exception;
+                child.pending_exception = JsValue::UNDEFINED;
+                let syn = is_syntax_error_val(child, exc);
+                let msg = child.format_display(exc);
+                (Err(JsThrow), syn, msg)
+            }
+        }
+    };
+
+    match eval_res {
+        Ok(val) => {
+            // SAFETY: `child_ptr` is disjoint from `rt` (`parent`).
+            let child = unsafe { &mut *child_ptr };
+            wrap_from_child(rt, child, realm_id, val)
+        }
+        Err(JsThrow) => {
+            if was_syntax_err {
+                rt.throw_syntax_error(&err_msg);
+            } else {
+                rt.throw_type_error(&format!("ShadowRealm evaluation failed: {err_msg}"));
+            }
+            Err(JsThrow)
+        }
+    }
+}
+
+/// `ShadowRealm.prototype.importValue(specifier, exportName)`.
+pub fn shadow_realm_import_value(
+    rt: &mut Runtime,
+    this_arg: JsValue,
+    spec_val: JsValue,
+    export_val: JsValue,
+) -> JsResult<JsValue> {
+    let realm_id = get_realm_id(rt, this_arg, "importValue")?;
+    let spec_str = rt.to_string_rust(spec_val)?;
+    let Some(eref) = export_val.as_string_ref() else {
+        rt.throw_type_error("ShadowRealm.prototype.importValue exportName must be a string");
+        return Err(JsThrow);
+    };
+    let export_name = rt.heap.get_string(eref).to_rust_string_lossy();
+    let parent_ptr = (rt as *mut Runtime) as usize;
+
+    // Sync any newly registered module sources from parent into child realm.
+    let parent_sources = rt.module_sources.clone();
+
+    let prom_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
+    let prom_val = JsValue::from_object(prom_ref);
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(prom_val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+
+    let Some(child_ptr) = rt
+        .shadow_realms
+        .get_mut(realm_id as usize)
+        .and_then(|o| o.as_deref_mut())
+        .map(|r| r as *mut Runtime)
+    else {
+        rt.throw_type_error("ShadowRealm is unavailable");
+        let exc = rt.pending_exception;
+        rt.pending_exception = JsValue::UNDEFINED;
+        rt.reject_promise(prom_ref, exc);
+        rt.shadow.pop_to(saved);
+        return Ok(prom_val);
+    };
+
+    let child_val_res: Result<JsValue, String> = unsafe {
+        let child = &mut *child_ptr;
+        for (k, v) in parent_sources {
+            child.module_sources.entry(k).or_insert(v);
+        }
+        let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
+        let res = (|| -> Result<JsValue, String> {
+            let resolved = crate::modules::resolve_specifier(None, &spec_str);
+            let ns_ref = match crate::modules::evaluate_module_entry(child, &resolved) {
+                Ok(ns) => ns,
+                Err(JsThrow) => {
+                    let exc = child.pending_exception;
+                    child.pending_exception = JsValue::UNDEFINED;
+                    return Err(child.format_display(exc));
+                }
+            };
+            let sym = child.interner.intern(&export_name);
+            if !child.has_own_property(ns_ref, sym) {
+                return Err(format!(
+                    "Module '{resolved}' does not export '{export_name}'"
+                ));
+            }
+            match child.get_property_sym(JsValue::from_object(ns_ref), sym) {
+                Ok(v) => Ok(v),
+                Err(JsThrow) => {
+                    let exc = child.pending_exception;
+                    child.pending_exception = JsValue::UNDEFINED;
+                    Err(child.format_display(exc))
+                }
+            }
+        })();
+        child.drain_microtasks();
+        child.parent_realm_ptr = prev_parent;
+        res
+    };
+
+    match child_val_res {
+        Ok(val) => {
+            let child = unsafe { &mut *child_ptr };
+            match wrap_from_child(rt, child, realm_id, val) {
+                Ok(wrapped) => rt.fulfill_promise(prom_ref, wrapped),
+                Err(JsThrow) => {
+                    let exc = rt.pending_exception;
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    rt.reject_promise(prom_ref, exc);
+                }
+            }
+        }
+        Err(msg) => {
+            rt.throw_type_error(&format!("ShadowRealm.importValue failed: {msg}"));
+            let exc = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            rt.reject_promise(prom_ref, exc);
+        }
+    }
+
+    rt.shadow.pop_to(saved);
+    Ok(prom_val)
+}
+
+/// Invokes a `WrappedFunction` created in `parent_rt` targeting `target` in `shadow_realms[realm_id]`.
+pub fn call_wrapped_child_fn(
+    parent_rt: &mut Runtime,
+    realm_id: u32,
+    target: GcRef,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let parent_ptr = (parent_rt as *mut Runtime) as usize;
+    let Some(child_ptr) = parent_rt
+        .shadow_realms
+        .get_mut(realm_id as usize)
+        .and_then(|o| o.as_deref_mut())
+        .map(|r| r as *mut Runtime)
+    else {
+        parent_rt.throw_type_error("ShadowRealm is unavailable");
+        return Err(JsThrow);
+    };
+
+    // Wrap arguments from parent -> child.
+    let mut wrapped_args = Vec::with_capacity(args.len());
+    for &a in args {
+        let child = unsafe { &mut *child_ptr };
+        wrapped_args.push(wrap_from_parent(parent_rt, child, a)?);
+    }
+
+    // Invoke target in child realm with `this = undefined`.
+    let call_res: Result<JsValue, String> = unsafe {
+        let child = &mut *child_ptr;
+        let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
+        let saved_sp = child.shadow.sp();
+        for &wa in &wrapped_args {
+            let _ = child.shadow.push(wa);
+        }
+        let res = match child.call_value(
+            JsValue::from_object(target),
+            JsValue::UNDEFINED,
+            &wrapped_args,
+        ) {
+            Ok(v) => Ok(v),
+            Err(JsThrow) => {
+                let exc = child.pending_exception;
+                child.pending_exception = JsValue::UNDEFINED;
+                Err(child.format_display(exc))
+            }
+        };
+        child.shadow.pop_to(saved_sp);
+        child.drain_microtasks();
+        child.parent_realm_ptr = prev_parent;
+        res
+    };
+
+    match call_res {
+        Ok(val) => {
+            let child = unsafe { &mut *child_ptr };
+            wrap_from_child(parent_rt, child, realm_id, val)
+        }
+        Err(msg) => {
+            parent_rt.throw_type_error(&format!("WrappedFunction call threw: {msg}"));
+            Err(JsThrow)
+        }
+    }
+}
+
+/// Invokes a reverse-wrapped parent callback from inside a `ShadowRealm` child runtime.
+pub fn call_wrapped_parent_fn(
+    child_rt: &mut Runtime,
+    target_in_parent: GcRef,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    if child_rt.parent_realm_ptr == 0 {
+        child_rt.throw_type_error("Parent realm is not active");
+        return Err(JsThrow);
+    }
+    let parent_ptr = child_rt.parent_realm_ptr as *mut Runtime;
+    let mut wrapped_args = Vec::with_capacity(args.len());
+    for &a in args {
+        let parent = unsafe { &mut *parent_ptr };
+        if let Some(prim) = transfer_primitive(child_rt, parent, a)? {
+            wrapped_args.push(prim);
+        } else {
+            child_rt.throw_type_error(
+                "WrappedFunction cannot transfer non-callable object to parent realm",
+            );
+            return Err(JsThrow);
+        }
+    }
+
+    let call_res: Result<JsValue, String> = unsafe {
+        let parent = &mut *parent_ptr;
+        let saved_sp = parent.shadow.sp();
+        for &wa in &wrapped_args {
+            let _ = parent.shadow.push(wa);
+        }
+        let res = match parent.call_value(
+            JsValue::from_object(target_in_parent),
+            JsValue::UNDEFINED,
+            &wrapped_args,
+        ) {
+            Ok(v) => Ok(v),
+            Err(JsThrow) => {
+                let exc = parent.pending_exception;
+                parent.pending_exception = JsValue::UNDEFINED;
+                Err(parent.format_display(exc))
+            }
+        };
+        parent.shadow.pop_to(saved_sp);
+        res
+    };
+
+    match call_res {
+        Ok(val) => {
+            let parent = unsafe { &mut *parent_ptr };
+            if let Some(prim) = transfer_primitive(parent, child_rt, val)? {
+                Ok(prim)
+            } else if parent.is_callable(val)
+                && let Some(tref) = val.as_object_ref()
+            {
+                parent.pinned_roots.push(tref);
+                let (len, name) = wrapped_fn_meta(parent, tref);
+                Ok(alloc_wrapped_fn(
+                    child_rt,
+                    JsFunction::ParentRealmFn { target: tref },
+                    len,
+                    &name,
+                ))
+            } else {
+                child_rt.throw_type_error(
+                    "WrappedFunction cannot return non-callable object across boundary",
+                );
+                Err(JsThrow)
+            }
+        }
+        Err(msg) => {
+            child_rt.throw_type_error(&format!("WrappedFunction callback threw: {msg}"));
+            Err(JsThrow)
+        }
+    }
+}

@@ -200,6 +200,7 @@ pub struct Intrinsics {
     pub regexp_string_iterator_proto: GcRef,
     pub array_proto_values: GcRef,
     pub eval_fn: GcRef,
+    pub shadow_realm_proto: GcRef,
 }
 
 impl Intrinsics {
@@ -248,6 +249,7 @@ impl Intrinsics {
             self.regexp_string_iterator_proto,
             self.array_proto_values,
             self.eval_fn,
+            self.shadow_realm_proto,
         ];
         out.extend_from_slice(&self.typed_array_protos);
         out.extend_from_slice(&self.typed_array_ctors);
@@ -300,6 +302,12 @@ pub struct Runtime {
     pub module_records: HashMap<String, ModuleRecord>,
     /// Stack of currently executing ES module specifiers (for relative `import()`).
     pub module_stack: Vec<String>,
+    /// Isolated child `ShadowRealm` instances owned by this realm.
+    pub shadow_realms: Vec<Option<Box<Runtime>>>,
+    /// Cross-realm pinned GC roots (e.g. callables exported through a `ShadowRealm` boundary).
+    pub pinned_roots: Vec<GcRef>,
+    /// Active caller realm pointer during a `ShadowRealm` call (0 outside cross-realm calls).
+    pub parent_realm_ptr: usize,
 }
 
 const _: () = {
@@ -374,6 +382,7 @@ impl Runtime {
         let regexp_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let regexp_string_iterator_proto =
             heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let shadow_realm_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -423,6 +432,7 @@ impl Runtime {
             regexp_string_iterator_proto,
             array_proto_values: object_proto,
             eval_fn: object_proto,
+            shadow_realm_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
@@ -456,6 +466,9 @@ impl Runtime {
             module_sources: HashMap::new(),
             module_records: HashMap::new(),
             module_stack: Vec::new(),
+            shadow_realms: Vec::new(),
+            pinned_roots: Vec::new(),
+            parent_realm_ptr: 0,
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -545,6 +558,7 @@ impl Runtime {
                 roots.push(r);
             }
         }
+        roots.extend_from_slice(&self.pinned_roots);
         for job in &self.microtasks {
             match job {
                 Microtask::Reaction { reaction, argument } => {
@@ -3798,6 +3812,12 @@ impl Runtime {
                 }
                 Ok(val)
             }
+            JsFunction::WrappedRealmFn { realm_id, target } => {
+                crate::shadow_realm::call_wrapped_child_fn(self, realm_id, target, args)
+            }
+            JsFunction::ParentRealmFn { target } => {
+                crate::shadow_realm::call_wrapped_parent_fn(self, target, args)
+            }
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
@@ -3917,7 +3937,9 @@ impl Runtime {
             | JsFunction::AsyncFromSyncContinuation { .. }
             | JsFunction::AsyncFromSyncCloseOnReject { .. }
             | JsFunction::ProxyRevoke { .. }
-            | JsFunction::ModuleGetter { .. } => {
+            | JsFunction::ModuleGetter { .. }
+            | JsFunction::WrappedRealmFn { .. }
+            | JsFunction::ParentRealmFn { .. } => {
                 self.throw_type_error("Function is not a constructor");
                 Err(JsThrow)
             }

@@ -246,6 +246,10 @@ pub enum NativeFn {
     SetInterval,
     ClearInterval,
     QueueMicrotask,
+    // ShadowRealm
+    ShadowRealmCtor,
+    ShadowRealmProtoEvaluate,
+    ShadowRealmProtoImportValue,
     // Object constructor & prototype
     ObjectCtor,
     ObjectCreate,
@@ -660,6 +664,10 @@ pub enum JsFunction {
     ProxyRevoke { proxy: GcRef },
     /// Live getter for a Module Namespace Object export cell.
     ModuleGetter { env: GcRef, slot: u32 },
+    /// Wrapped callable exported across a `ShadowRealm` boundary (parent -> child).
+    WrappedRealmFn { realm_id: u32, target: GcRef },
+    /// Reverse-wrapped callable passed into a `ShadowRealm` (child -> parent).
+    ParentRealmFn { target: GcRef },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -1026,6 +1034,8 @@ pub enum ObjectKind {
     ArrayBuffer(ArrayBufferData),
     DataView(DataViewData),
     TypedArray(TypedArrayData),
+    /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
+    ShadowRealm(u32),
     /// Shared single-use boolean guard cell (e.g. Promise resolving functions).
     BoolCell(bool),
     /// Shared remaining counter for `Promise.all`.
@@ -1543,6 +1553,10 @@ impl Heap {
                                 ObjectKind::Function(JsFunction::ModuleGetter { env, .. }) => {
                                     children.push(*env);
                                 }
+                                ObjectKind::Function(
+                                    JsFunction::WrappedRealmFn { .. }
+                                    | JsFunction::ParentRealmFn { .. },
+                                ) => {}
                                 ObjectKind::Proxy(p) => {
                                     if let Some(t) = p.target {
                                         children.push(t);
@@ -1654,7 +1668,8 @@ impl Heap {
                                 ObjectKind::BoolCell(_)
                                 | ObjectKind::PromiseAllCounter(_)
                                 | ObjectKind::Date(_)
-                                | ObjectKind::ArrayBuffer(_) => {}
+                                | ObjectKind::ArrayBuffer(_)
+                                | ObjectKind::ShadowRealm(_) => {}
                                 ObjectKind::DataView(dv) => {
                                     children.push(dv.buffer);
                                 }

@@ -1018,6 +1018,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     crate::proxy::install_proxy_and_reflect(rt, global);
     crate::date::install_date_builtins(rt, global);
     crate::typed_array::install_typed_array_builtins(rt, global);
+    crate::shadow_realm::install_shadow_realm(rt);
 }
 
 pub(crate) fn define_to_string_tag(rt: &mut Runtime, obj: GcRef, tag: &str) {
@@ -1222,6 +1223,13 @@ pub fn call_native(
             rt.microtasks
                 .push_back(crate::runtime::Microtask::Callback(cb));
             Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::ShadowRealmCtor => crate::shadow_realm::shadow_realm_ctor(rt, is_construct),
+        NativeFn::ShadowRealmProtoEvaluate => {
+            crate::shadow_realm::shadow_realm_evaluate(rt, this_arg, arg(0))
+        }
+        NativeFn::ShadowRealmProtoImportValue => {
+            crate::shadow_realm::shadow_realm_import_value(rt, this_arg, arg(0), arg(1))
         }
 
         // ---- Object ----
