@@ -21,7 +21,8 @@ pub use crate::compile::{CatchKind, CompiledCatchClause, TrySpan, TryTableEntry}
 use crate::compile::{CompileConfig, CompileError, compile_to_pic};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
-    MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx, eval_const_expr_slot,
+    FuncTableEntry, MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView,
+    VmCtx, eval_const_expr_slot,
 };
 use crate::validate::validate_module_with_config;
 
@@ -55,6 +56,16 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(StoreRuntime, fuel_remaining) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, stack_limit) as u64);
     h = fnv_mix(h, offset_of!(StoreRuntime, indirect_target) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, funcs_ptr) as u64);
+    h = fnv_mix(h, offset_of!(StoreRuntime, funcs_len) as u64);
+    h = fnv_mix(h, size_of::<TableView>() as u64);
+    h = fnv_mix(h, offset_of!(TableView, ptr) as u64);
+    h = fnv_mix(h, offset_of!(TableView, len) as u64);
+    h = fnv_mix(h, size_of::<FuncTableEntry>() as u64);
+    h = fnv_mix(h, offset_of!(FuncTableEntry, entry_ptr) as u64);
+    h = fnv_mix(h, offset_of!(FuncTableEntry, vmctx) as u64);
+    h = fnv_mix(h, offset_of!(FuncTableEntry, mem0_base) as u64);
+    h = fnv_mix(h, offset_of!(FuncTableEntry, store_type_id) as u64);
     h = fnv_mix(h, size_of::<VmCtx>() as u64);
     h = fnv_mix(h, offset_of!(VmCtx, store_rt) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, helpers) as u64);
@@ -63,6 +74,8 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(VmCtx, func_addrs) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, import_targets) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, mem0_base) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, tables) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, type_ids) as u64);
     h = fnv_mix(h, size_of::<RuntimeHelpers>() as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, trap) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, fuel_check) as u64);

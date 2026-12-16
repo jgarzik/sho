@@ -463,6 +463,13 @@ impl Asm {
         self.modrm_sib(dst.lo(), base, index, 4, 0);
     }
 
+    /// `mov dst, qword ptr [base + index*8]` (for table element lookup).
+    pub fn load64_scaled8(&mut self, dst: Reg, base: Reg, index: Reg) {
+        self.rex(true, dst.hi(), index.hi(), base.hi());
+        self.u8(0x8b);
+        self.modrm_sib(dst.lo(), base, index, 8, 0);
+    }
+
     // Indexed linear-memory loads/stores `[base + index]`
 
     pub fn load64_idx(&mut self, dst: Reg, base: Reg, index: Reg) {
@@ -771,6 +778,13 @@ impl Asm {
     }
     pub fn ror_cl64(&mut self, dst: Reg) {
         self.shift_cl(true, 1, dst);
+    }
+
+    pub fn shl_ri64(&mut self, dst: Reg, imm: u8) {
+        self.rex(true, 0, 0, dst.hi());
+        self.u8(0xc1);
+        self.modrm_rr(4, dst.lo());
+        self.u8(imm);
     }
 
     pub fn setcc(&mut self, cc: Cc, dst: Reg) {
