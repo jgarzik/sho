@@ -1687,8 +1687,21 @@ fn es2022_regexp_wasm_library_linking_full_compliance() {
         const sub = new MyRx('hi', 'i');
         const subOk = sub instanceof MyRx && sub instanceof RegExp && sub.test('HI');
 
-        JSON.stringify([propsOk, execOk, advOk, strMethodsOk, distinct, subOk]);
+        // 7. >16,384 global replace matches must not exhaust ShadowStack + deleted array holes
+        const bigReplaced = 'a'.repeat(20000).replace(/a/g, 'b');
+        const arr = [10, 20, 30];
+        delete arr[1];
+        const holeOk =
+            bigReplaced.length === 20000 &&
+            bigReplaced[0] === 'b' &&
+            bigReplaced[19999] === 'b' &&
+            Object.keys(arr).join(',') === '0,2' &&
+            arr.propertyIsEnumerable(1) === false &&
+            JSON.stringify(arr) === '[10,null,30]' &&
+            ((a, b, c) => b === undefined).apply(null, arr);
+
+        JSON.stringify([propsOk, execOk, advOk, strMethodsOk, distinct, subOk, holeOk]);
         "#,
     );
-    assert_eq!(out, r#"[true,true,true,true,true,true]"#);
+    assert_eq!(out, r#"[true,true,true,true,true,true,true]"#);
 }

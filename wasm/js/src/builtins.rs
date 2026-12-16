@@ -1407,7 +1407,7 @@ pub fn call_native(
                     }
                     if let Some(ks) = rt.interner.try_get(sym)
                         && let Some(idx) = crate::value::parse_array_index_str(ks)
-                        && idx < elems.len()
+                        && elems.get(idx).is_some_and(|v| !v.is_empty())
                     {
                         return Ok(JsValue::TRUE);
                     }
@@ -1501,7 +1501,10 @@ pub fn call_native(
             if !arg_arr.is_nullish() {
                 if let Some(arr_ref) = arg_arr.as_object_ref() {
                     if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
-                        let cloned = elems.clone();
+                        let cloned: Vec<JsValue> = elems
+                            .iter()
+                            .map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v })
+                            .collect();
                         if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(args_ref).kind {
                             *dst = cloned;
                         }
@@ -1764,7 +1767,12 @@ pub fn call_native(
                 if elems.is_empty() {
                     return Ok(JsValue::UNDEFINED);
                 }
-                return Ok(elems.remove(0));
+                let first = elems.remove(0);
+                return Ok(if first.is_empty() {
+                    JsValue::UNDEFINED
+                } else {
+                    first
+                });
             }
             Ok(JsValue::UNDEFINED)
         }

@@ -801,18 +801,21 @@ pub fn regexp_proto_replace(
             false
         };
 
-        let mut results: Vec<JsValue> = Vec::new();
+        // Root collected matches in a single GC-traced array (1 shadow slot) so
+        // strings with >16,384 matches never exhaust SHADOW_STACK_CAPACITY.
+        let (_, _results_val, results_ref) = alloc_rooted_empty_array(rt)?;
+        let mut results_count = 0usize;
         loop {
             let result = regexp_exec(rt, this_arg, s_val)?;
             if result.is_null() {
                 break;
             }
-            if results.len() >= MAX_ITER_ELEMS {
+            if results_count >= MAX_ITER_ELEMS {
                 rt.throw_range_error("RegExp replace exceeded maximum match count");
                 return Err(JsThrow);
             }
-            root_push(rt, result)?;
-            results.push(result);
+            push_array_elem(rt, results_ref, result);
+            results_count += 1;
             if !global {
                 break;
             }
@@ -833,7 +836,11 @@ pub fn regexp_proto_replace(
 
         let mut accumulated = String::new();
         let mut next_source_pos = 0usize;
-        for result in results {
+        for r_idx in 0..results_count {
+            let result = match &rt.heap.get_object(results_ref).kind {
+                ObjectKind::Array(elems) => elems[r_idx],
+                _ => JsValue::UNDEFINED,
+            };
             let iter_sp = rt.shadow.sp();
             let step_res = (|| -> JsResult<()> {
                 let len_val = rt.get_property_sym(result, SYM_LENGTH)?;

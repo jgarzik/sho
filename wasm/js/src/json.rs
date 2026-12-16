@@ -104,7 +104,11 @@ fn stringify_value_rooted(
                 out.push(',');
             }
             let elem = match &rt.heap.get_object(obj_ref).kind {
-                ObjectKind::Array(elems) => elems.get(i).copied().unwrap_or(JsValue::UNDEFINED),
+                ObjectKind::Array(elems) => elems
+                    .get(i)
+                    .copied()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(JsValue::UNDEFINED),
                 _ => JsValue::UNDEFINED,
             };
             match stringify_inner(rt, elem, stack)? {

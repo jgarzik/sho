@@ -1547,8 +1547,10 @@ impl Runtime {
         let mut keys = Vec::new();
         let obj = self.heap.get_object(obj_ref);
         if let ObjectKind::Array(elems) = &obj.kind {
-            for i in 0..elems.len() {
-                keys.push(i.to_string());
+            for (i, v) in elems.iter().enumerate() {
+                if !v.is_empty() {
+                    keys.push(i.to_string());
+                }
             }
         }
         let shape = self.shapes.get(obj.shape);
@@ -1570,11 +1572,15 @@ impl Runtime {
     /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order.
     pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
         let mut keys = Vec::new();
-        let arr_len = match &self.heap.get_object(obj_ref).kind {
-            ObjectKind::Array(elems) => elems.len(),
-            _ => 0,
+        let live_indices: Vec<usize> = match &self.heap.get_object(obj_ref).kind {
+            ObjectKind::Array(elems) => elems
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
+                .collect(),
+            _ => Vec::new(),
         };
-        for i in 0..arr_len {
+        for i in live_indices {
             let s = i.to_string();
             keys.push(self.interner.intern(&s));
         }
