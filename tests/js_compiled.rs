@@ -638,3 +638,163 @@ fn es_symbols_well_known_hooks_and_property_keys() {
         r#"[true,"alpha",true,"Symbol(alpha)","Symbol(alpha)",true,true,true,"shared.key",true,"str1","iter",3,3,true,3,10,true,10,true,1,10,true,10,["number","string","default"],7,"hi",10,true,"[object Widget]","[object Map]","[object Math]","[object Symbol]",true,false,[1,[2,3],4,5],true,true,true]"#
     );
 }
+
+#[test]
+fn es_iterator_protocol_closing_and_builtin_iterators() {
+    let out = eval_one(
+        r#"
+        // 1. Custom infinite iterable with `.return()` tracking
+        let closedCount = 0;
+        function makeCounter(limit) {
+            return {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            if (limit !== null && i >= limit) return { value: undefined, done: true };
+                            return { value: ++i, done: false };
+                        },
+                        return() {
+                            closedCount++;
+                            return { value: undefined, done: true };
+                        }
+                    };
+                }
+            };
+        }
+
+        // `for..of` normal completion does NOT call return()
+        const fin = [];
+        for (const x of makeCounter(3)) fin.push(x);
+        const closedAfterNormal = closedCount;
+
+        // `for..of` break DOES call return() on infinite iterator
+        const brk = [];
+        for (const x of makeCounter(null)) {
+            brk.push(x);
+            if (x === 3) break;
+        }
+        const closedAfterBreak = closedCount;
+
+        // `for..of` return DOES call return()
+        function earlyRet() {
+            for (const x of makeCounter(null)) {
+                if (x === 2) return x * 10;
+            }
+        }
+        const retVal = earlyRet();
+        const closedAfterReturn = closedCount;
+
+        // Array destructuring of infinite iterator + elision closes iterator
+        const [d0, , d2] = makeCounter(null);
+        const closedAfterDestruct = closedCount;
+
+        // Destructuring with `...rest` drains finite iterator without calling return()
+        const [r0, ...rRest] = makeCounter(4);
+        const closedAfterRest = closedCount;
+
+        // Body throw calls return() AND preserves original error even if return() throws
+        let closeCalledOnThrow = false;
+        let caughtMsg = "";
+        try {
+            for (const x of {
+                [Symbol.iterator]() {
+                    return {
+                        next() { return { value: 1, done: false }; },
+                        return() { closeCalledOnThrow = true; throw new Error("close-err"); }
+                    };
+                }
+            }) {
+                throw new Error("body-err");
+            }
+        } catch (e) {
+            caughtMsg = e.message;
+        }
+
+        // next() throwing must NOT call return()
+        let closeCalledOnNextThrow = false;
+        let nextErr = "";
+        try {
+            for (const x of {
+                [Symbol.iterator]() {
+                    return {
+                        next() { throw new Error("next-err"); },
+                        return() { closeCalledOnNextThrow = true; return { done: true }; }
+                    };
+                }
+            }) {}
+        } catch (e) {
+            nextErr = e.message;
+        }
+
+        // Custom iterable in spread, call spread, Array.from, Map, Set
+        const spreadArr = [...makeCounter(3)];
+        function sum3(a, b, c) { return a + b + c; }
+        const callSpread = sum3(...makeCounter(3));
+        const fromMapped = Array.from(makeCounter(3), (v, i) => v * 10 + i);
+        const mapFromIter = new Map({
+            [Symbol.iterator]() {
+                let i = 0;
+                const data = [["k1", 10], ["k2", 20]];
+                return { next() { return i < data.length ? { value: data[i++], done: false } : { done: true }; } };
+            }
+        });
+        const setFromIter = new Set(makeCounter(3));
+
+        // Built-in iterators & %IteratorPrototype%
+        const arrKeys = [...["a", "b"].keys()];
+        const arrVals = [...["a", "b"].values()];
+        const arrEnts = [...["a", "b"].entries()];
+        const strChars = [..."a😀b"];
+        const mapKeys = [...mapFromIter.keys()];
+        const mapVals = [...mapFromIter.values()];
+        const mapEnts = [...mapFromIter.entries()];
+        const setEnts = [...setFromIter.entries()];
+        const setKeys = [...setFromIter.keys()];
+        function collectArgs() { return [...arguments]; }
+        const argsSpread = collectArgs(7, 8, 9);
+        const itProto = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+        const itSelf = [1].values();
+
+        JSON.stringify([
+            fin,
+            closedAfterNormal,
+            brk,
+            closedAfterBreak,
+            retVal,
+            closedAfterReturn,
+            [d0, d2],
+            closedAfterDestruct,
+            [r0, rRest],
+            closedAfterRest,
+            closeCalledOnThrow,
+            caughtMsg,
+            closeCalledOnNextThrow,
+            nextErr,
+            spreadArr,
+            callSpread,
+            fromMapped,
+            arrKeys,
+            arrVals,
+            arrEnts,
+            strChars,
+            mapKeys,
+            mapVals,
+            mapEnts,
+            setEnts,
+            setKeys,
+            argsSpread,
+            itSelf[Symbol.iterator]() === itSelf,
+            typeof itProto[Symbol.iterator] === "function",
+            Object.prototype.toString.call(itSelf),
+            Object.prototype.toString.call("x"[Symbol.iterator]()),
+            Object.prototype.toString.call(mapFromIter.keys()),
+            Object.prototype.toString.call(setFromIter.values())
+        ]);
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[[1,2,3],0,[1,2,3],1,20,2,[1,3],3,[1,[2,3,4]],3,true,"body-err",false,"next-err",[1,2,3],6,[10,21,32],[0,1],["a","b"],[[0,"a"],[1,"b"]],["a","😀","b"],["k1","k2"],[10,20],[["k1",10],["k2",20]],[[1,1],[2,2],[3,3]],[1,2,3],[7,8,9],true,true,"[object Array Iterator]","[object String Iterator]","[object Map Iterator]","[object Set Iterator]"]"#
+    );
+}

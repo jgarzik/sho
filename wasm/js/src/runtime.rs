@@ -10,10 +10,10 @@ use crate::gc::{
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
-    FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_ENUMERABLE, SYM_GET,
-    SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_PROTO, SYM_PROTOTYPE, SYM_SET, SYM_SIZE, SYM_TO_STRING,
-    SYM_VALUE, SYM_VALUE_OF, SYM_WK_HAS_INSTANCE, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE,
-    WELL_KNOWN_SYMBOLS,
+    FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_DONE, SYM_ENUMERABLE,
+    SYM_GET, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE, SYM_RETURN,
+    SYM_SET, SYM_SIZE, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF, SYM_WK_HAS_INSTANCE,
+    SYM_WK_ITERATOR, SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_NUMBER,
@@ -85,10 +85,16 @@ pub struct Intrinsics {
     pub eval_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
+    pub iterator_proto: GcRef,
+    pub array_iterator_proto: GcRef,
+    pub string_iterator_proto: GcRef,
+    pub map_iterator_proto: GcRef,
+    pub set_iterator_proto: GcRef,
+    pub array_proto_values: GcRef,
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> [GcRef; 16] {
+    fn all_roots(&self) -> [GcRef; 22] {
         [
             self.object_proto,
             self.function_proto,
@@ -106,6 +112,12 @@ impl Intrinsics {
             self.eval_error_proto,
             self.map_proto,
             self.set_proto,
+            self.iterator_proto,
+            self.array_iterator_proto,
+            self.string_iterator_proto,
+            self.map_iterator_proto,
+            self.set_iterator_proto,
+            self.array_proto_values,
         ]
     }
 }
@@ -174,6 +186,11 @@ impl Runtime {
         let eval_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let map_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let set_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let global_obj = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
 
         let intrinsics = Intrinsics {
@@ -193,6 +210,13 @@ impl Runtime {
             eval_error_proto,
             map_proto,
             set_proto,
+            iterator_proto,
+            array_iterator_proto,
+            string_iterator_proto,
+            map_iterator_proto,
+            set_iterator_proto,
+            // Replaced with the real `Array.prototype.values` function during `install_realm_builtins`.
+            array_proto_values: object_proto,
         };
 
         let mut symbol_descriptions = vec![None; FIRST_USER_SYMBOL_ID as usize];
@@ -1074,6 +1098,183 @@ impl Runtime {
             return Err(JsThrow);
         }
         Ok(Some(func))
+    }
+
+    /// Allocates an ECMA-262 iterator result object `{ value, done }`.
+    pub fn alloc_iter_result(&mut self, value: JsValue, done: bool) -> JsResult<JsValue> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(value).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = self.alloc_ordinary_object();
+        let res_ref = res.as_object_ref().unwrap();
+        self.define_own_data_property(res_ref, SYM_VALUE, value, PropertyAttrs::DATA_DEFAULT);
+        self.define_own_data_property(
+            res_ref,
+            SYM_DONE,
+            JsValue::from_bool(done),
+            PropertyAttrs::DATA_DEFAULT,
+        );
+        self.shadow.pop_to(saved_sp);
+        Ok(res)
+    }
+
+    /// ECMA-262 `GetIterator(obj)` returning `(iterator, nextMethod)`.
+    pub fn get_iterator(&mut self, iterable: JsValue) -> JsResult<(JsValue, JsValue)> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(iterable).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let method = match self.get_method(iterable, SYM_WK_ITERATOR) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                self.shadow.pop_to(saved_sp);
+                self.throw_type_error("Value is not iterable");
+                return Err(JsThrow);
+            }
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let iter = match self.call_value(method, iterable, &[]) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if !iter.is_object() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_type_error("Result of the Symbol.iterator method is not an object");
+            return Err(JsThrow);
+        }
+        if self.shadow.push(iter).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let next_method = match self.get_property_sym(iter, SYM_NEXT) {
+            Ok(m) => m,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        self.shadow.pop_to(saved_sp);
+        Ok((iter, next_method))
+    }
+
+    /// ECMA-262 `IteratorStep` + `IteratorValue`: returns `Ok(None)` when done,
+    /// `Ok(Some(val))` for each yielded value, or `Err(JsThrow)` on error.
+    pub fn iterator_step(
+        &mut self,
+        iter: JsValue,
+        next_method: JsValue,
+    ) -> JsResult<Option<JsValue>> {
+        let saved_sp = self.shadow.sp();
+        if self.shadow.push(iter).is_none() || self.shadow.push(next_method).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let result = match self.call_value(next_method, iter, &[]) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if !result.is_object() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_type_error("Iterator result is not an object");
+            return Err(JsThrow);
+        }
+        if self.shadow.push(result).is_none() {
+            self.shadow.pop_to(saved_sp);
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let done_val = match self.get_property_sym(result, SYM_DONE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        if self.to_boolean(done_val) {
+            self.shadow.pop_to(saved_sp);
+            return Ok(None);
+        }
+        let value = match self.get_property_sym(result, SYM_VALUE) {
+            Ok(v) => v,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        self.shadow.pop_to(saved_sp);
+        Ok(Some(value))
+    }
+
+    /// ECMA-262 `IteratorClose(iterator, completion)`.
+    ///
+    /// When `is_abrupt_throw` is true, any exception thrown by `iterator.return()`
+    /// is suppressed and the original `pending_exception` is preserved.
+    pub fn iterator_close(&mut self, iter: JsValue, is_abrupt_throw: bool) -> JsResult<()> {
+        let saved_sp = self.shadow.sp();
+        let saved_exc = self.pending_exception;
+        if self.shadow.push(iter).is_none() || self.shadow.push(saved_exc).is_none() {
+            self.shadow.pop_to(saved_sp);
+            if is_abrupt_throw {
+                self.pending_exception = saved_exc;
+                return Err(JsThrow);
+            }
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        if is_abrupt_throw {
+            self.pending_exception = JsValue::UNDEFINED;
+        }
+        let ret_method = match self.get_method(iter, SYM_RETURN) {
+            Ok(m) => m,
+            Err(JsThrow) => {
+                self.shadow.pop_to(saved_sp);
+                if is_abrupt_throw {
+                    self.pending_exception = saved_exc;
+                }
+                return Err(JsThrow);
+            }
+        };
+        if let Some(method) = ret_method {
+            let inner = self.call_value(method, iter, &[]);
+            if is_abrupt_throw {
+                self.pending_exception = saved_exc;
+                self.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+            let inner_val = match inner {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            if !inner_val.is_object() {
+                self.shadow.pop_to(saved_sp);
+                self.throw_type_error("Iterator result is not an object");
+                return Err(JsThrow);
+            }
+        }
+        self.shadow.pop_to(saved_sp);
+        if is_abrupt_throw {
+            self.pending_exception = saved_exc;
+            Err(JsThrow)
+        } else {
+            Ok(())
+        }
     }
 
     /// ECMA-262 `OrdinaryHasInstance(C, O)`.

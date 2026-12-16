@@ -1,11 +1,13 @@
 //! ECMAScript standard built-in constructors, prototypes, and global functions.
 
-use crate::gc::{JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
+use crate::gc::{
+    BuiltinIterator, IterKind, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs,
+};
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
     SYM_CONSTRUCTOR, SYM_DESCRIPTION, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE,
-    SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_TO_PRIMITIVE, SYM_WK_TO_STRING_TAG,
-    WELL_KNOWN_SYMBOLS,
+    SYM_WK_HAS_INSTANCE, SYM_WK_IS_CONCAT_SPREADABLE, SYM_WK_ITERATOR, SYM_WK_TO_PRIMITIVE,
+    SYM_WK_TO_STRING_TAG, WELL_KNOWN_SYMBOLS,
 };
 use crate::json;
 use crate::runtime::Runtime;
@@ -208,10 +210,27 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("some", NativeFn::ArrayProtoSome, 1),
         ("every", NativeFn::ArrayProtoEvery, 1),
         ("flat", NativeFn::ArrayProtoFlat, 0),
+        ("keys", NativeFn::ArrayProtoKeys, 0),
+        ("entries", NativeFn::ArrayProtoEntries, 0),
         ("toString", NativeFn::ArrayProtoToString, 0),
     ] {
         define_method(rt, arr_proto, name, func, arity);
     }
+    let arr_values_fn = rt.alloc_native_fn("values", NativeFn::ArrayProtoValues, 0, false);
+    rt.intrinsics.array_proto_values = arr_values_fn;
+    define_data(
+        rt,
+        arr_proto,
+        "values",
+        JsValue::from_object(arr_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.define_own_data_property(
+        arr_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(arr_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_data(
         rt,
         global,
@@ -257,6 +276,14 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     ] {
         define_method(rt, str_proto, name, func, arity);
     }
+    let str_iter_fn =
+        rt.alloc_native_fn("[Symbol.iterator]", NativeFn::StringProtoIterator, 0, false);
+    rt.define_own_data_property(
+        str_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(str_iter_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_data(
         rt,
         global,
@@ -491,9 +518,25 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("delete", NativeFn::MapProtoDelete, 1),
         ("clear", NativeFn::MapProtoClear, 0),
         ("forEach", NativeFn::MapProtoForEach, 1),
+        ("keys", NativeFn::MapProtoKeys, 0),
+        ("values", NativeFn::MapProtoValues, 0),
     ] {
         define_method(rt, map_proto, name, func, arity);
     }
+    let map_entries_fn = rt.alloc_native_fn("entries", NativeFn::MapProtoEntries, 0, false);
+    define_data(
+        rt,
+        map_proto,
+        "entries",
+        JsValue::from_object(map_entries_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.define_own_data_property(
+        map_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(map_entries_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_to_string_tag(rt, map_proto, "Map");
     define_data(
         rt,
@@ -512,9 +555,31 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("delete", NativeFn::SetProtoDelete, 1),
         ("clear", NativeFn::SetProtoClear, 0),
         ("forEach", NativeFn::SetProtoForEach, 1),
+        ("entries", NativeFn::SetProtoEntries, 0),
     ] {
         define_method(rt, set_proto, name, func, arity);
     }
+    let set_values_fn = rt.alloc_native_fn("values", NativeFn::SetProtoValues, 0, false);
+    define_data(
+        rt,
+        set_proto,
+        "values",
+        JsValue::from_object(set_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    define_data(
+        rt,
+        set_proto,
+        "keys",
+        JsValue::from_object(set_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.define_own_data_property(
+        set_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(set_values_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_to_string_tag(rt, set_proto, "Set");
     define_data(
         rt,
@@ -523,6 +588,46 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(set_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
+
+    // `%IteratorPrototype%` and built-in iterator prototypes
+    let iter_proto = rt.intrinsics.iterator_proto;
+    let iter_self_fn = rt.alloc_native_fn(
+        "[Symbol.iterator]",
+        NativeFn::IteratorProtoIterator,
+        0,
+        false,
+    );
+    rt.define_own_data_property(
+        iter_proto,
+        SYM_WK_ITERATOR,
+        JsValue::from_object(iter_self_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    for (proto, next_fn, tag) in [
+        (
+            rt.intrinsics.array_iterator_proto,
+            NativeFn::ArrayIterProtoNext,
+            "Array Iterator",
+        ),
+        (
+            rt.intrinsics.string_iterator_proto,
+            NativeFn::StringIterProtoNext,
+            "String Iterator",
+        ),
+        (
+            rt.intrinsics.map_iterator_proto,
+            NativeFn::MapIterProtoNext,
+            "Map Iterator",
+        ),
+        (
+            rt.intrinsics.set_iterator_proto,
+            NativeFn::SetIterProtoNext,
+            "Set Iterator",
+        ),
+    ] {
+        define_method(rt, proto, "next", next_fn, 0);
+        define_to_string_tag(rt, proto, tag);
+    }
 
     // `Symbol` & `Symbol.prototype`
     let sym_proto = rt.intrinsics.symbol_proto;
@@ -1201,94 +1306,118 @@ pub fn call_native(
         NativeFn::ArrayOf => Ok(rt.alloc_array(args.to_vec())),
         NativeFn::ArrayFrom => {
             let src = arg(0);
-            let (saved_sp, src_val, src_ref) = alloc_rooted_empty_array(rt)?;
-            if let Some(s_ref) = src.as_string_ref() {
-                let chars: Vec<String> = rt
-                    .heap
-                    .get_string(s_ref)
-                    .chars()
-                    .map(|c| c.to_string())
-                    .collect();
-                for ch in chars {
-                    let sv = rt.alloc_string(ch);
-                    push_array_elem(rt, src_ref, sv);
-                }
-            } else if let Some(obj_ref) = src.as_object_ref() {
-                if let ObjectKind::Array(v) = &rt.heap.get_object(obj_ref).kind {
-                    let cloned = v.clone();
-                    if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(src_ref).kind {
-                        *dst = cloned;
-                    }
-                } else if let ObjectKind::Set(v) = &rt.heap.get_object(obj_ref).kind {
-                    let cloned = v.clone();
-                    if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(src_ref).kind {
-                        *dst = cloned;
-                    }
-                } else {
-                    let len_v = match rt.get_property_sym(src, crate::intern::SYM_LENGTH) {
-                        Ok(v) => v,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    let len_f = match rt.to_number(len_v) {
-                        Ok(n) => n,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    let len = match bounded_alloc_len(rt, len_f) {
-                        Ok(n) => n,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
-                    };
-                    for i in 0..len {
-                        let item = match rt.get_property_val(src, JsValue::from_number(i as f64)) {
-                            Ok(v) => v,
-                            Err(JsThrow) => {
-                                rt.shadow.pop_to(saved_sp);
-                                return Err(JsThrow);
-                            }
-                        };
-                        push_array_elem(rt, src_ref, item);
-                    }
-                }
-            }
             let map_fn = arg(1);
-            if !map_fn.is_undefined() {
-                let (map_sp, out_val, out_ref) = match alloc_rooted_empty_array(rt) {
-                    Ok(x) => x,
+            let map_this = arg(2);
+            if src.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            let has_map = !map_fn.is_undefined();
+            if has_map && !rt.is_callable(map_fn) {
+                rt.throw_type_error("Array.from mapFn is not a function");
+                return Err(JsThrow);
+            }
+            let (saved_sp, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
+            let iter_method = match rt.get_method(src, SYM_WK_ITERATOR) {
+                Ok(m) => m,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            if iter_method.is_some() {
+                let (iter, next_fn) = match rt.get_iterator(src) {
+                    Ok(pair) => pair,
                     Err(JsThrow) => {
                         rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                 };
-                let _ = map_sp;
-                let count = array_len(rt, src_ref);
-                for i in 0..count {
-                    let item = array_get(rt, src_ref, i);
-                    let mapped = match rt.call_value(
-                        map_fn,
-                        arg(2),
-                        &[item, JsValue::from_number(i as f64)],
-                    ) {
-                        Ok(v) => v,
+                if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+                    rt.shadow.pop_to(saved_sp);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let mut k = 0usize;
+                loop {
+                    let step = match rt.iterator_step(iter, next_fn) {
+                        Ok(s) => s,
                         Err(JsThrow) => {
                             rt.shadow.pop_to(saved_sp);
                             return Err(JsThrow);
                         }
                     };
-                    push_array_elem(rt, out_ref, mapped);
+                    let Some(item) = step else {
+                        break;
+                    };
+                    let final_item = if has_map {
+                        match rt.call_value(
+                            map_fn,
+                            map_this,
+                            &[item, JsValue::from_number(k as f64)],
+                        ) {
+                            Ok(v) => v,
+                            Err(JsThrow) => {
+                                let _ = rt.iterator_close(iter, true);
+                                rt.shadow.pop_to(saved_sp);
+                                return Err(JsThrow);
+                            }
+                        }
+                    } else {
+                        item
+                    };
+                    push_array_elem(rt, out_ref, final_item);
+                    k += 1;
                 }
                 rt.shadow.pop_to(saved_sp);
                 return Ok(out_val);
             }
+
+            // Array-like fallback
+            let len_v = match rt.get_property_sym(src, SYM_LENGTH) {
+                Ok(v) => v,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            let len_f = match rt.to_number(len_v) {
+                Ok(n) => n,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            let len = match bounded_alloc_len(rt, len_f) {
+                Ok(n) => n,
+                Err(JsThrow) => {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
+            };
+            for i in 0..len {
+                let item = match rt.get_property_val(src, JsValue::from_number(i as f64)) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                let final_item = if has_map {
+                    match rt.call_value(map_fn, map_this, &[item, JsValue::from_number(i as f64)]) {
+                        Ok(v) => v,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    }
+                } else {
+                    item
+                };
+                push_array_elem(rt, out_ref, final_item);
+            }
             rt.shadow.pop_to(saved_sp);
-            Ok(src_val)
+            Ok(out_val)
         }
         NativeFn::ArrayProtoPush => {
             let Some(r) = this_arg.as_object_ref() else {
@@ -1843,6 +1972,10 @@ pub fn call_native(
             Ok(rt.alloc_array(out))
         }
 
+        NativeFn::ArrayProtoKeys => create_array_iterator(rt, this_arg, IterKind::ArrayKeys),
+        NativeFn::ArrayProtoValues => create_array_iterator(rt, this_arg, IterKind::ArrayValues),
+        NativeFn::ArrayProtoEntries => create_array_iterator(rt, this_arg, IterKind::ArrayEntries),
+
         // ---- String ----
         NativeFn::StringCtor => {
             let s = if args.is_empty() {
@@ -2122,6 +2255,22 @@ pub fn call_native(
             rt.throw_type_error("String.prototype.toString requires a String");
             Err(JsThrow)
         }
+        NativeFn::StringProtoIterator => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("Cannot convert undefined or null to object");
+                return Err(JsThrow);
+            }
+            let s = rt.to_string_rust(this_arg)?;
+            let sv = rt.alloc_string(s);
+            let s_ref = sv.as_string_ref().unwrap();
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.string_iterator_proto));
+            obj.kind = ObjectKind::BuiltinIterator(BuiltinIterator {
+                target: Some(s_ref),
+                index: 0,
+                kind: IterKind::StringChars,
+            });
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
 
         // ---- Number ----
         NativeFn::NumberCtor => {
@@ -2356,41 +2505,89 @@ pub fn call_native(
                 rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            if let Some(init_ref) = arg(0).as_object_ref()
-                && matches!(rt.heap.get_object(init_ref).kind, ObjectKind::Array(_))
-            {
-                let (_, snap_ref) = match root_array_snapshot(rt, arg(0)) {
-                    Ok(x) => x,
+            let init = arg(0);
+            if !init.is_nullish() {
+                let set_sym = crate::intern::SYM_SET;
+                let adder = match rt.get_property_sym(map_val, set_sym) {
+                    Ok(v) => v,
                     Err(JsThrow) => {
                         rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                 };
-                let count = array_len(rt, snap_ref);
-                for i in 0..count {
-                    let pair = array_get(rt, snap_ref, i);
-                    let k = match rt.get_property_val(pair, JsValue::from_number(0.0)) {
-                        Ok(x) => x,
+                if !rt.is_callable(adder) {
+                    rt.shadow.pop_to(saved_sp);
+                    rt.throw_type_error("Map.prototype.set is not callable");
+                    return Err(JsThrow);
+                }
+                let (iter, next_fn) = match rt.get_iterator(init) {
+                    Ok(pair) => pair,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                if rt.shadow.push(adder).is_none()
+                    || rt.shadow.push(iter).is_none()
+                    || rt.shadow.push(next_fn).is_none()
+                {
+                    rt.shadow.pop_to(saved_sp);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                loop {
+                    let step = match rt.iterator_step(iter, next_fn) {
+                        Ok(s) => s,
                         Err(JsThrow) => {
                             rt.shadow.pop_to(saved_sp);
                             return Err(JsThrow);
                         }
                     };
-                    let k_sp = rt.shadow.sp();
-                    if rt.shadow.push(k).is_none() {
+                    let Some(pair) = step else {
+                        break;
+                    };
+                    if !pair.is_object() {
+                        rt.throw_type_error("Iterator value is not an entry object");
+                        let _ = rt.iterator_close(iter, true);
                         rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                    let pair_sp = rt.shadow.sp();
+                    if rt.shadow.push(pair).is_none() {
                         rt.throw_range_error("Maximum call stack size exceeded");
+                        let _ = rt.iterator_close(iter, true);
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                    let k = match rt.get_property_val(pair, JsValue::from_number(0.0)) {
+                        Ok(x) => x,
+                        Err(JsThrow) => {
+                            let _ = rt.iterator_close(iter, true);
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    if rt.shadow.push(k).is_none() {
+                        rt.throw_range_error("Maximum call stack size exceeded");
+                        let _ = rt.iterator_close(iter, true);
+                        rt.shadow.pop_to(saved_sp);
                         return Err(JsThrow);
                     }
                     let v = match rt.get_property_val(pair, JsValue::from_number(1.0)) {
                         Ok(x) => x,
                         Err(JsThrow) => {
+                            let _ = rt.iterator_close(iter, true);
                             rt.shadow.pop_to(saved_sp);
                             return Err(JsThrow);
                         }
                     };
-                    rt.shadow.pop_to(k_sp);
-                    map_set(rt, r, k, v);
+                    let res = rt.call_value(adder, map_val, &[k, v]);
+                    rt.shadow.pop_to(pair_sp);
+                    if res.is_err() {
+                        let _ = rt.iterator_close(iter, true);
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
                 }
             }
             rt.shadow.pop_to(saved_sp);
@@ -2514,22 +2711,73 @@ pub fn call_native(
             rt.shadow.pop_to(saved_sp);
             Ok(JsValue::UNDEFINED)
         }
+        NativeFn::MapProtoKeys => create_map_iterator(rt, this_arg, IterKind::MapKeys),
+        NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
+        NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
         NativeFn::SetCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Set requires 'new'");
                 return Err(JsThrow);
             }
+            let saved_sp = rt.shadow.sp();
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
             obj.kind = ObjectKind::Set(Vec::new());
             let r = rt.heap.alloc_object(obj);
-            if let Some(init_ref) = arg(0).as_object_ref()
-                && let ObjectKind::Array(items) = rt.heap.get_object(init_ref).kind.clone()
-            {
-                for item in items {
-                    set_add(rt, r, item);
+            let set_val = JsValue::from_object(r);
+            if rt.shadow.push(set_val).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let init = arg(0);
+            if !init.is_nullish() {
+                let add_sym = rt.interner.intern("add");
+                let adder = match rt.get_property_sym(set_val, add_sym) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                if !rt.is_callable(adder) {
+                    rt.shadow.pop_to(saved_sp);
+                    rt.throw_type_error("Set.prototype.add is not callable");
+                    return Err(JsThrow);
+                }
+                let (iter, next_fn) = match rt.get_iterator(init) {
+                    Ok(pair) => pair,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
+                };
+                if rt.shadow.push(adder).is_none()
+                    || rt.shadow.push(iter).is_none()
+                    || rt.shadow.push(next_fn).is_none()
+                {
+                    rt.shadow.pop_to(saved_sp);
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                loop {
+                    let step = match rt.iterator_step(iter, next_fn) {
+                        Ok(s) => s,
+                        Err(JsThrow) => {
+                            rt.shadow.pop_to(saved_sp);
+                            return Err(JsThrow);
+                        }
+                    };
+                    let Some(item) = step else {
+                        break;
+                    };
+                    if rt.call_value(adder, set_val, &[item]).is_err() {
+                        let _ = rt.iterator_close(iter, true);
+                        rt.shadow.pop_to(saved_sp);
+                        return Err(JsThrow);
+                    }
                 }
             }
-            Ok(JsValue::from_object(r))
+            rt.shadow.pop_to(saved_sp);
+            Ok(set_val)
         }
         NativeFn::SetProtoAdd => {
             let Some(r) = this_arg.as_object_ref() else {
@@ -2623,6 +2871,13 @@ pub fn call_native(
             rt.shadow.pop_to(saved_sp);
             Ok(JsValue::UNDEFINED)
         }
+        NativeFn::SetProtoValues => create_set_iterator(rt, this_arg, IterKind::SetValues),
+        NativeFn::SetProtoEntries => create_set_iterator(rt, this_arg, IterKind::SetEntries),
+        NativeFn::IteratorProtoIterator => Ok(this_arg),
+        NativeFn::ArrayIterProtoNext => array_iterator_next(rt, this_arg),
+        NativeFn::StringIterProtoNext => string_iterator_next(rt, this_arg),
+        NativeFn::MapIterProtoNext => map_iterator_next(rt, this_arg),
+        NativeFn::SetIterProtoNext => set_iterator_next(rt, this_arg),
         NativeFn::SymbolCtor => {
             let desc = if arg(0).is_undefined() {
                 None
@@ -2896,4 +3151,273 @@ fn format_int_radix(n: i64, radix: u32) -> String {
         buf.push('-');
     }
     buf.into_iter().rev().collect()
+}
+
+fn create_array_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) -> JsResult<JsValue> {
+    if this_arg.is_nullish() {
+        rt.throw_type_error("Cannot convert undefined or null to object");
+        return Err(JsThrow);
+    }
+    let target = if let Some(r) = this_arg.as_object_ref() {
+        r
+    } else {
+        let proto = match this_arg.tag {
+            crate::value::TAG_STRING => rt.intrinsics.string_proto,
+            crate::value::TAG_NUMBER => rt.intrinsics.number_proto,
+            crate::value::TAG_BOOL => rt.intrinsics.boolean_proto,
+            crate::value::TAG_SYMBOL => rt.intrinsics.symbol_proto,
+            _ => rt.intrinsics.object_proto,
+        };
+        let mut boxed = JsObject::new_ordinary(Some(proto));
+        boxed.kind = ObjectKind::BoxedPrimitive(this_arg);
+        rt.heap.alloc_object(boxed)
+    };
+    let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_iterator_proto));
+    obj.kind = ObjectKind::BuiltinIterator(BuiltinIterator {
+        target: Some(target),
+        index: 0,
+        kind,
+    });
+    Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+}
+
+fn create_map_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) -> JsResult<JsValue> {
+    let Some(r) = this_arg.as_object_ref() else {
+        rt.throw_type_error("Map.prototype iterator method requires a Map");
+        return Err(JsThrow);
+    };
+    if !matches!(rt.heap.get_object(r).kind, ObjectKind::Map(_)) {
+        rt.throw_type_error("Map.prototype iterator method requires a Map");
+        return Err(JsThrow);
+    }
+    let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_iterator_proto));
+    obj.kind = ObjectKind::BuiltinIterator(BuiltinIterator {
+        target: Some(r),
+        index: 0,
+        kind,
+    });
+    Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+}
+
+fn create_set_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) -> JsResult<JsValue> {
+    let Some(r) = this_arg.as_object_ref() else {
+        rt.throw_type_error("Set.prototype iterator method requires a Set");
+        return Err(JsThrow);
+    };
+    if !matches!(rt.heap.get_object(r).kind, ObjectKind::Set(_)) {
+        rt.throw_type_error("Set.prototype iterator method requires a Set");
+        return Err(JsThrow);
+    }
+    let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_iterator_proto));
+    obj.kind = ObjectKind::BuiltinIterator(BuiltinIterator {
+        target: Some(r),
+        index: 0,
+        kind,
+    });
+    Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+}
+
+fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
+    let Some(iter_ref) = this_arg.as_object_ref() else {
+        rt.throw_type_error("Array Iterator.prototype.next requires an Array Iterator");
+        return Err(JsThrow);
+    };
+    let (target_opt, idx, kind) = match rt.heap.get_object(iter_ref).kind {
+        ObjectKind::BuiltinIterator(it)
+            if matches!(
+                it.kind,
+                IterKind::ArrayKeys | IterKind::ArrayValues | IterKind::ArrayEntries
+            ) =>
+        {
+            (it.target, it.index, it.kind)
+        }
+        _ => {
+            rt.throw_type_error("Array Iterator.prototype.next requires an Array Iterator");
+            return Err(JsThrow);
+        }
+    };
+    let Some(target_ref) = target_opt else {
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    };
+    let target_val = JsValue::from_object(target_ref);
+    let len = match &rt.heap.get_object(target_ref).kind {
+        ObjectKind::Array(elems) => elems.len(),
+        _ => {
+            let lv = rt.get_property_sym(target_val, SYM_LENGTH)?;
+            let lf = rt.to_number(lv)?;
+            if lf.is_nan() || lf <= 0.0 {
+                0
+            } else {
+                (to_integer_or_infinity(lf) as usize).min(1_000_000)
+            }
+        }
+    };
+    if idx >= len {
+        if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+            it.target = None;
+        }
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    }
+    if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+        it.index = idx + 1;
+    }
+    if kind == IterKind::ArrayKeys {
+        return rt.alloc_iter_result(JsValue::from_number(idx as f64), false);
+    }
+    let elem = match &rt.heap.get_object(target_ref).kind {
+        ObjectKind::Array(elems) => {
+            let v = elems[idx];
+            if v.is_empty() { JsValue::UNDEFINED } else { v }
+        }
+        _ => rt.get_property_val(target_val, JsValue::from_number(idx as f64))?,
+    };
+    if kind == IterKind::ArrayValues {
+        return rt.alloc_iter_result(elem, false);
+    }
+    let saved_sp = rt.shadow.sp();
+    if rt.shadow.push(elem).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let pair = rt.alloc_array(vec![JsValue::from_number(idx as f64), elem]);
+    let res = rt.alloc_iter_result(pair, false);
+    rt.shadow.pop_to(saved_sp);
+    res
+}
+
+fn string_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
+    let Some(iter_ref) = this_arg.as_object_ref() else {
+        rt.throw_type_error("String Iterator.prototype.next requires a String Iterator");
+        return Err(JsThrow);
+    };
+    let (target_opt, byte_idx) = match rt.heap.get_object(iter_ref).kind {
+        ObjectKind::BuiltinIterator(it) if it.kind == IterKind::StringChars => {
+            (it.target, it.index)
+        }
+        _ => {
+            rt.throw_type_error("String Iterator.prototype.next requires a String Iterator");
+            return Err(JsThrow);
+        }
+    };
+    let Some(s_ref) = target_opt else {
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    };
+    let next_ch = {
+        let s = rt.heap.get_string(s_ref);
+        s.get(byte_idx..).and_then(|tail| tail.chars().next())
+    };
+    let Some(ch) = next_ch else {
+        if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+            it.target = None;
+        }
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    };
+    if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+        it.index = byte_idx + ch.len_utf8();
+    }
+    let ch_val = rt.alloc_string(ch.to_string());
+    rt.alloc_iter_result(ch_val, false)
+}
+
+fn map_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
+    let Some(iter_ref) = this_arg.as_object_ref() else {
+        rt.throw_type_error("Map Iterator.prototype.next requires a Map Iterator");
+        return Err(JsThrow);
+    };
+    let (target_opt, idx, kind) = match rt.heap.get_object(iter_ref).kind {
+        ObjectKind::BuiltinIterator(it)
+            if matches!(
+                it.kind,
+                IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries
+            ) =>
+        {
+            (it.target, it.index, it.kind)
+        }
+        _ => {
+            rt.throw_type_error("Map Iterator.prototype.next requires a Map Iterator");
+            return Err(JsThrow);
+        }
+    };
+    let Some(map_ref) = target_opt else {
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    };
+    let entry = match &rt.heap.get_object(map_ref).kind {
+        ObjectKind::Map(entries) => entries.get(idx).copied(),
+        _ => None,
+    };
+    let Some((k, v)) = entry else {
+        if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+            it.target = None;
+        }
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    };
+    if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+        it.index = idx + 1;
+    }
+    match kind {
+        IterKind::MapKeys => rt.alloc_iter_result(k, false),
+        IterKind::MapValues => rt.alloc_iter_result(v, false),
+        IterKind::MapEntries => {
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(k).is_none() || rt.shadow.push(v).is_none() {
+                rt.shadow.pop_to(saved_sp);
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let pair = rt.alloc_array(vec![k, v]);
+            let res = rt.alloc_iter_result(pair, false);
+            rt.shadow.pop_to(saved_sp);
+            res
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn set_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue> {
+    let Some(iter_ref) = this_arg.as_object_ref() else {
+        rt.throw_type_error("Set Iterator.prototype.next requires a Set Iterator");
+        return Err(JsThrow);
+    };
+    let (target_opt, idx, kind) = match rt.heap.get_object(iter_ref).kind {
+        ObjectKind::BuiltinIterator(it)
+            if matches!(it.kind, IterKind::SetValues | IterKind::SetEntries) =>
+        {
+            (it.target, it.index, it.kind)
+        }
+        _ => {
+            rt.throw_type_error("Set Iterator.prototype.next requires a Set Iterator");
+            return Err(JsThrow);
+        }
+    };
+    let Some(set_ref) = target_opt else {
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    };
+    let entry = match &rt.heap.get_object(set_ref).kind {
+        ObjectKind::Set(entries) => entries.get(idx).copied(),
+        _ => None,
+    };
+    let Some(v) = entry else {
+        if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+            it.target = None;
+        }
+        return rt.alloc_iter_result(JsValue::UNDEFINED, true);
+    };
+    if let ObjectKind::BuiltinIterator(it) = &mut rt.heap.get_object_mut(iter_ref).kind {
+        it.index = idx + 1;
+    }
+    match kind {
+        IterKind::SetValues => rt.alloc_iter_result(v, false),
+        IterKind::SetEntries => {
+            let saved_sp = rt.shadow.sp();
+            if rt.shadow.push(v).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let pair = rt.alloc_array(vec![v, v]);
+            let res = rt.alloc_iter_result(pair, false);
+            rt.shadow.pop_to(saved_sp);
+            res
+        }
+        _ => unreachable!(),
+    }
 }

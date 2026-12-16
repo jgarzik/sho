@@ -2196,8 +2196,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 update,
                 body,
             } => self.compile_for(init.as_deref(), test.as_deref(), update.as_deref(), body),
-            Stmt::ForIn { left, right, body } => self.compile_for_each(left, right, body, false),
-            Stmt::ForOf { left, right, body } => self.compile_for_each(left, right, body, true),
+            Stmt::ForIn { left, right, body } => self.compile_for_in(left, right, body),
+            Stmt::ForOf { left, right, body } => self.compile_for_of(left, right, body),
             Stmt::Switch { disc, cases } => self.compile_switch(disc, cases),
             Stmt::Labeled { label, body } => {
                 if matches!(
@@ -2477,12 +2477,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    fn compile_for_each(
+    fn compile_for_in(
         &mut self,
         left: &ForEachLeft,
         right: &Expr,
         body: &Stmt,
-        is_of: bool,
     ) -> Result<(), String> {
         let label = self.pending_label.take();
         let break_id = self.fresh_jump_id();
@@ -2493,12 +2492,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let item_slot = self.alloc_slot();
         self.compile_expr(right, rhs_slot)?;
 
-        let helper = if is_of {
-            "js_rt_to_iterable_array"
-        } else {
-            "js_rt_for_in_keys"
-        };
-        let f_iter = self.mc.import_fn(helper, 3, true);
+        let f_iter = self.mc.import_fn("js_rt_for_in_keys", 3, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(rhs_slot);
         self.emit_abs_slot(arr_slot);
@@ -2612,6 +2606,257 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(saved_outer_env);
         self.body.local_set(self.l_cur_env);
         Ok(())
+    }
+
+    fn compile_for_of(
+        &mut self,
+        left: &ForEachLeft,
+        right: &Expr,
+        body: &Stmt,
+    ) -> Result<(), String> {
+        let label = self.pending_label.take();
+        let break_id = self.fresh_jump_id();
+        let continue_id = self.fresh_jump_id();
+
+        let rhs_slot = self.alloc_slot();
+        let iter_slot = self.alloc_slot();
+        let next_slot = self.alloc_slot();
+        let item_slot = self.alloc_slot();
+        self.compile_expr(right, rhs_slot)?;
+
+        let f_open = self.mc.import_fn("js_rt_iter_open", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(rhs_slot);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.body.call(f_open);
+        self.emit_check_throw();
+
+        let l_iter_open = self.add_i32_local();
+        let l_step_status = self.add_i32_local();
+        self.body.i32_const(1);
+        self.body.local_set(l_iter_open);
+
+        let saved_outer_env = self.add_i32_local();
+        self.body.local_get(self.l_cur_env);
+        self.body.local_set(saved_outer_env);
+
+        // Outer unwind block intercepts any return, throw, or outer-label jump so `IteratorClose` runs.
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let unwind_depth = self.wasm_depth;
+        self.targets.push(CtrlTarget::TryBody {
+            wasm_depth: unwind_depth,
+        });
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let break_depth = self.wasm_depth;
+
+        self.body.loop_void();
+        self.wasm_depth += 1;
+        let loop_depth = self.wasm_depth;
+
+        // Step iterator: 0 = value, 1 = done, 2 = next() threw (do NOT close iterator).
+        let f_step = self.mc.import_fn("js_rt_iter_step", 4, true);
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.emit_abs_slot(next_slot);
+        self.emit_abs_slot(item_slot);
+        self.body.call(f_step);
+        self.body.local_set(l_step_status);
+
+        // status != 0 => iterator is no longer open
+        self.body.local_get(l_step_status);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(0);
+        self.body.local_set(l_iter_open);
+        // status == 2 => throw without closing
+        self.body.local_get(l_step_status);
+        self.body.i32_const(2);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.local_set(self.l_abrupt);
+        self.body.br(self.wasm_depth - unwind_depth);
+        self.body.end();
+        self.wasm_depth -= 1;
+        // status == 1 => normal completion
+        self.body.br(self.wasm_depth - break_depth);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // Fresh lexical scope per iteration for `for (let/const x of ...)`.
+        let has_lex = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _));
+        if let ForEachLeft::Var(kind @ (VarKind::Let | VarKind::Const), pat) = left {
+            let mut names = Vec::new();
+            collect_pattern_names(pat, &mut names);
+            let mut env_vars = Vec::new();
+            for n in &names {
+                if self.captured_names.contains(n) {
+                    env_vars.push((n.clone(), *kind == VarKind::Const));
+                }
+            }
+            self.push_scope(env_vars);
+            for n in names {
+                if !self.scopes.last().unwrap().vars.contains_key(&n) {
+                    let slot = self.alloc_slot();
+                    self.emit_store_empty(slot);
+                    self.declare_in_current_scope(
+                        n,
+                        VarStorage::Local {
+                            slot,
+                            is_const: *kind == VarKind::Const,
+                            tdz: true,
+                        },
+                    );
+                }
+            }
+            self.compile_pattern_bind(pat, item_slot, true)?;
+        } else if let ForEachLeft::Var(VarKind::Var, pat) = left {
+            self.compile_pattern_bind(pat, item_slot, false)?;
+        } else if let ForEachLeft::Target(target) = left {
+            self.compile_assign_target_store(target, item_slot)?;
+        }
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+        let continue_depth = self.wasm_depth;
+        self.targets.push(CtrlTarget::Loop {
+            label,
+            break_depth,
+            continue_depth,
+            break_id,
+            continue_id,
+        });
+
+        self.compile_stmt(body)?;
+
+        self.targets.pop();
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        if has_lex {
+            self.pop_scope();
+        }
+        self.body.local_get(saved_outer_env);
+        self.body.local_set(self.l_cur_env);
+        self.body.br(self.wasm_depth - loop_depth);
+
+        self.body.end(); // end loop
+        self.wasm_depth -= 1;
+        self.body.end(); // end break_block
+        self.wasm_depth -= 1;
+
+        self.targets.pop(); // pop TryBody
+        self.body.end(); // end unwind_depth
+        self.wasm_depth -= 1;
+
+        self.body.local_get(saved_outer_env);
+        self.body.local_set(self.l_cur_env);
+
+        self.emit_iter_close_if_open(iter_slot, l_iter_open);
+        self.emit_propagate_abrupt();
+        Ok(())
+    }
+
+    fn emit_iter_close_if_open(&mut self, iter_slot: u32, l_iter_open: u32) {
+        let l_is_throw = self.add_i32_local();
+        let l_close_status = self.add_i32_local();
+        let f_close = self.mc.import_fn("js_rt_iter_close", 3, true);
+
+        self.body.local_get(l_iter_open);
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        self.body.local_get(self.l_abrupt);
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.i32_eq();
+        self.body.local_set(l_is_throw);
+
+        self.body.local_get(P_RT);
+        self.emit_abs_slot(iter_slot);
+        self.body.local_get(l_is_throw);
+        self.body.call(f_close);
+        self.body.local_set(l_close_status);
+
+        // If iterator.return() threw during a non-throw exit (e.g. break/return),
+        // convert abrupt completion to ABRUPT_THROW.
+        self.body.local_get(l_is_throw);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(l_close_status);
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.local_set(self.l_abrupt);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    fn emit_propagate_abrupt(&mut self) {
+        self.body.local_get(self.l_abrupt);
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        let mut outer_unwind = 0u32;
+        let mut direct_jumps: Vec<(i32, u32)> = Vec::new();
+        for t in self.targets.iter().rev() {
+            match *t {
+                CtrlTarget::TryBody { wasm_depth }
+                | CtrlTarget::CatchBody { wasm_depth }
+                | CtrlTarget::FinallyBody { wasm_depth }
+                | CtrlTarget::FuncExit { wasm_depth } => {
+                    outer_unwind = wasm_depth;
+                    break;
+                }
+                CtrlTarget::Loop {
+                    break_depth,
+                    continue_depth,
+                    break_id,
+                    continue_id,
+                    ..
+                } => {
+                    direct_jumps.push((break_id, break_depth));
+                    direct_jumps.push((continue_id, continue_depth));
+                }
+                CtrlTarget::Switch {
+                    break_depth,
+                    break_id,
+                    ..
+                }
+                | CtrlTarget::LabeledBlock {
+                    break_depth,
+                    break_id,
+                    ..
+                } => {
+                    direct_jumps.push((break_id, break_depth));
+                }
+            }
+        }
+        for (jid, jdepth) in direct_jumps {
+            self.body.local_get(self.l_abrupt);
+            self.body.i32_const(jid);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.body.i32_const(ABRUPT_NORMAL);
+            self.body.local_set(self.l_abrupt);
+            self.body.br(self.wasm_depth - jdepth);
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+        self.body.br(self.wasm_depth - outer_unwind);
+        self.body.end();
+        self.wasm_depth -= 1;
     }
 
     fn compile_switch(&mut self, disc: &Expr, cases: &[SwitchCase]) -> Result<(), String> {
@@ -2976,61 +3221,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         // 4. Propagate any pending abrupt completion outward!
-        self.body.local_get(self.l_abrupt);
-        self.body.if_void();
-        self.wasm_depth += 1;
-
-        // First check if `$abrupt` matches any enclosing Loop/Switch/LabeledBlock before the next Try/FuncExit!
-        let mut outer_unwind = 0u32;
-        let mut direct_jumps: Vec<(i32, u32)> = Vec::new();
-        for t in self.targets.iter().rev() {
-            match *t {
-                CtrlTarget::TryBody { wasm_depth }
-                | CtrlTarget::CatchBody { wasm_depth }
-                | CtrlTarget::FinallyBody { wasm_depth }
-                | CtrlTarget::FuncExit { wasm_depth } => {
-                    outer_unwind = wasm_depth;
-                    break;
-                }
-                CtrlTarget::Loop {
-                    break_depth,
-                    continue_depth,
-                    break_id,
-                    continue_id,
-                    ..
-                } => {
-                    direct_jumps.push((break_id, break_depth));
-                    direct_jumps.push((continue_id, continue_depth));
-                }
-                CtrlTarget::Switch {
-                    break_depth,
-                    break_id,
-                    ..
-                }
-                | CtrlTarget::LabeledBlock {
-                    break_depth,
-                    break_id,
-                    ..
-                } => {
-                    direct_jumps.push((break_id, break_depth));
-                }
-            }
-        }
-        for (jid, jdepth) in direct_jumps {
-            self.body.local_get(self.l_abrupt);
-            self.body.i32_const(jid);
-            self.body.i32_eq();
-            self.body.if_void();
-            self.wasm_depth += 1;
-            self.body.i32_const(ABRUPT_NORMAL);
-            self.body.local_set(self.l_abrupt);
-            self.body.br(self.wasm_depth - jdepth);
-            self.body.end();
-            self.wasm_depth -= 1;
-        }
-        self.body.br(self.wasm_depth - outer_unwind);
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.emit_propagate_abrupt();
         Ok(())
     }
 
@@ -3067,35 +3258,96 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.compile_pattern_bind(pat, effective, is_init)
             }
             Pattern::Array { elems, rest } => {
-                let arr_slot = self.alloc_slot();
-                let f_iter = self.mc.import_fn("js_rt_to_iterable_array", 3, true);
+                let iter_slot = self.alloc_slot();
+                let next_slot = self.alloc_slot();
+                let elem_slot = self.alloc_slot();
+
+                let f_open = self.mc.import_fn("js_rt_iter_open", 4, true);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(val_slot);
-                self.emit_abs_slot(arr_slot);
-                self.body.call(f_iter);
+                self.emit_abs_slot(iter_slot);
+                self.emit_abs_slot(next_slot);
+                self.body.call(f_open);
                 self.emit_check_throw();
 
-                let elem_slot = self.alloc_slot();
-                let f_get = self.mc.import_fn("js_rt_array_get_unchecked", 4, false);
-                for (i, opt_pat) in elems.iter().enumerate() {
+                let l_iter_open = self.add_i32_local();
+                let l_step_status = self.add_i32_local();
+                self.body.i32_const(1);
+                self.body.local_set(l_iter_open);
+
+                self.body.block_void();
+                self.wasm_depth += 1;
+                let unwind_depth = self.wasm_depth;
+                self.targets.push(CtrlTarget::TryBody {
+                    wasm_depth: unwind_depth,
+                });
+
+                let f_step = self.mc.import_fn("js_rt_iter_step", 4, true);
+                for opt_pat in elems {
+                    self.emit_store_undefined(elem_slot);
+                    self.body.local_get(l_iter_open);
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(iter_slot);
+                    self.emit_abs_slot(next_slot);
+                    self.emit_abs_slot(elem_slot);
+                    self.body.call(f_step);
+                    self.body.local_set(l_step_status);
+                    self.body.local_get(l_step_status);
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.i32_const(0);
+                    self.body.local_set(l_iter_open);
+                    self.body.local_get(l_step_status);
+                    self.body.i32_const(2);
+                    self.body.i32_eq();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.i32_const(ABRUPT_THROW);
+                    self.body.local_set(self.l_abrupt);
+                    self.body.br(self.wasm_depth - unwind_depth);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    self.emit_store_undefined(elem_slot);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    self.body.end();
+                    self.wasm_depth -= 1;
+
                     if let Some(sub) = opt_pat {
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(arr_slot);
-                        self.body.i32_const(i as i32);
-                        self.emit_abs_slot(elem_slot);
-                        self.body.call(f_get);
                         self.compile_pattern_bind(sub, elem_slot, is_init)?;
                     }
                 }
                 if let Some(rest_pat) = rest {
-                    let f_rest = self.mc.import_fn("js_rt_array_rest", 4, false);
+                    let f_new_arr = self.mc.import_fn("js_rt_new_array", 2, false);
+                    let f_drain = self.mc.import_fn("js_rt_iter_drain", 4, true);
+                    self.body.local_get(l_iter_open);
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.i32_const(0);
+                    self.body.local_set(l_iter_open);
                     self.body.local_get(P_RT);
-                    self.emit_abs_slot(arr_slot);
-                    self.body.i32_const(elems.len() as i32);
+                    self.emit_abs_slot(iter_slot);
+                    self.emit_abs_slot(next_slot);
                     self.emit_abs_slot(elem_slot);
-                    self.body.call(f_rest);
+                    self.body.call(f_drain);
+                    self.emit_check_throw();
+                    self.body.else_op();
+                    self.body.local_get(P_RT);
+                    self.emit_abs_slot(elem_slot);
+                    self.body.call(f_new_arr);
+                    self.body.end();
+                    self.wasm_depth -= 1;
                     self.compile_pattern_bind(rest_pat, elem_slot, is_init)?;
                 }
+
+                self.targets.pop();
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                self.emit_iter_close_if_open(iter_slot, l_iter_open);
+                self.emit_propagate_abrupt();
                 Ok(())
             }
             Pattern::Object { props, rest } => {

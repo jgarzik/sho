@@ -4,7 +4,7 @@
 use crate::compiler::eval_script_source;
 use crate::gc::{JsEnv, ObjectKind, PropertyAttrs, PropertySlot};
 use crate::host::{host_ipc_recv, host_ipc_send};
-use crate::intern::{SYM_LENGTH, SYM_PROTOTYPE};
+use crate::intern::{SYM_LENGTH, SYM_PROTOTYPE, SYM_WK_ITERATOR};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
@@ -485,65 +485,36 @@ pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
 }
 
 /// Appends all elements of `iter_val` directly into the GC-rooted destination
-/// array `dst_arr_ref` so intermediate allocations stay rooted across `maybe_gc()`.
+/// array `dst_arr_ref` via the real ES6 iterator protocol (`Symbol.iterator`).
 fn append_iterable_into_rooted_array(
     rt: &mut Runtime,
     iter_val: JsValue,
     dst_arr_ref: GcRef,
 ) -> JsResult<()> {
-    if let Some(r) = iter_val.as_object_ref() {
-        match &rt.heap.get_object(r).kind {
-            ObjectKind::Array(elems) | ObjectKind::Set(elems) => {
-                let items = elems.clone();
-                if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(dst_arr_ref).kind {
-                    dst.extend(items);
-                }
-                return Ok(());
-            }
-            ObjectKind::Map(entries) => {
-                let pairs = entries.clone();
-                for (k, v) in pairs {
-                    let pair = rt.alloc_array(vec![k, v]);
-                    if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(dst_arr_ref).kind {
-                        dst.push(pair);
-                    }
-                }
-                return Ok(());
-            }
-            _ => {}
-        }
-        // Fallback: array-like with numeric `length` (e.g. `arguments`).
-        let len_val = rt.get_property_sym(iter_val, SYM_LENGTH)?;
-        if let Some(len_f) = len_val.as_number()
-            && len_f.is_finite()
-            && len_f >= 0.0
-        {
-            let len = (len_f as usize).min(1_000_000);
-            for i in 0..len {
-                let v = rt.get_property_val(iter_val, JsValue::from_number(i as f64))?;
-                if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(dst_arr_ref).kind {
-                    dst.push(v);
-                }
-            }
-            return Ok(());
-        }
-    } else if let Some(sr) = iter_val.as_string_ref() {
-        let chars: Vec<String> = rt
-            .heap
-            .get_string(sr)
-            .chars()
-            .map(|c| c.to_string())
-            .collect();
-        for ch in chars {
-            let s = rt.alloc_string(ch);
-            if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(dst_arr_ref).kind {
-                dst.push(s);
-            }
-        }
-        return Ok(());
+    let saved_sp = rt.shadow.sp();
+    let (iter, next_fn) = rt.get_iterator(iter_val)?;
+    if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+        rt.shadow.pop_to(saved_sp);
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
     }
-    rt.throw_type_error("Value is not iterable");
-    Err(JsThrow)
+    loop {
+        let step = match rt.iterator_step(iter, next_fn) {
+            Ok(s) => s,
+            Err(JsThrow) => {
+                rt.shadow.pop_to(saved_sp);
+                return Err(JsThrow);
+            }
+        };
+        let Some(val) = step else {
+            break;
+        };
+        if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(dst_arr_ref).kind {
+            dst.push(val);
+        }
+    }
+    rt.shadow.pop_to(saved_sp);
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -814,13 +785,83 @@ pub extern "C" fn js_rt_for_in_keys(rt_ptr: u32, obj_slot: u32, dst_arr: u32) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_to_iterable_array(rt_ptr: u32, val_slot: u32, dst_arr: u32) -> i32 {
+pub extern "C" fn js_rt_iter_open(
+    rt_ptr: u32,
+    iterable_slot: u32,
+    iter_slot: u32,
+    next_slot: u32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
-        let val = rt.shadow.get(val_slot as usize);
+        let iterable = rt.shadow.get(iterable_slot as usize);
+        match rt.get_iterator(iterable) {
+            Ok((iter, next_fn)) => {
+                rt.shadow.set(iter_slot as usize, iter);
+                rt.shadow.set(next_slot as usize, next_fn);
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+/// Steps an open ES6 iterator:
+/// - `0`: yielded value stored in `val_slot`
+/// - `1`: iterator completed (`done: true`)
+/// - `2`: threw an exception (stored in `pending_exception`)
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_iter_step(
+    rt_ptr: u32,
+    iter_slot: u32,
+    next_slot: u32,
+    val_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let iter = rt.shadow.get(iter_slot as usize);
+        let next_fn = rt.shadow.get(next_slot as usize);
+        match rt.iterator_step(iter, next_fn) {
+            Ok(Some(v)) => {
+                rt.shadow.set(val_slot as usize, v);
+                0
+            }
+            Ok(None) => 1,
+            Err(JsThrow) => 2,
+        }
+    })
+}
+
+/// Drains all remaining elements from an open iterator into a fresh array in `dst_slot`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_iter_drain(
+    rt_ptr: u32,
+    iter_slot: u32,
+    next_slot: u32,
+    dst_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
         let arr = rt.alloc_array(Vec::new());
         let arr_ref = arr.as_object_ref().unwrap();
-        rt.shadow.set(dst_arr as usize, arr);
-        to_status(append_iterable_into_rooted_array(rt, val, arr_ref))
+        rt.shadow.set(dst_slot as usize, arr);
+        loop {
+            let iter = rt.shadow.get(iter_slot as usize);
+            let next_fn = rt.shadow.get(next_slot as usize);
+            match rt.iterator_step(iter, next_fn) {
+                Ok(Some(v)) => {
+                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+                        elems.push(v);
+                    }
+                }
+                Ok(None) => return 0,
+                Err(JsThrow) => return 1,
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_iter_close(rt_ptr: u32, iter_slot: u32, is_throw: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let iter = rt.shadow.get(iter_slot as usize);
+        to_status(rt.iterator_close(iter, is_throw != 0))
     })
 }
 
@@ -852,25 +893,6 @@ pub extern "C" fn js_rt_array_get_unchecked(rt_ptr: u32, arr_slot: u32, idx: u32
             JsValue::UNDEFINED
         };
         rt.shadow.set(dst as usize, val);
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn js_rt_array_rest(rt_ptr: u32, arr_slot: u32, start_idx: u32, dst: u32) {
-    with_rt(rt_ptr, |rt| {
-        let arr = rt.shadow.get(arr_slot as usize);
-        let slice = if let Some(r) = arr.as_object_ref()
-            && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
-        {
-            elems
-                .get(start_idx as usize..)
-                .map(<[JsValue]>::to_vec)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let rest = rt.alloc_array(slice);
-        rt.shadow.set(dst as usize, rest);
     });
 }
 
@@ -1055,6 +1077,12 @@ pub extern "C" fn js_rt_make_arguments(rt_ptr: u32, args_base: u32, argc: u32, d
             obj_ref,
             SYM_LENGTH,
             JsValue::from_number(f64::from(argc)),
+            PropertyAttrs::METHOD_DEFAULT,
+        );
+        rt.define_own_data_property(
+            obj_ref,
+            SYM_WK_ITERATOR,
+            JsValue::from_object(rt.intrinsics.array_proto_values),
             PropertyAttrs::METHOD_DEFAULT,
         );
     });

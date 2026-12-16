@@ -298,6 +298,9 @@ pub enum NativeFn {
     ArrayProtoSome,
     ArrayProtoEvery,
     ArrayProtoFlat,
+    ArrayProtoKeys,
+    ArrayProtoValues,
+    ArrayProtoEntries,
     ArrayProtoToString,
     // String constructor & prototype
     StringCtor,
@@ -323,6 +326,7 @@ pub enum NativeFn {
     StringProtoPadStart,
     StringProtoPadEnd,
     StringProtoToString,
+    StringProtoIterator,
     // Number constructor & prototype
     NumberCtor,
     NumberIsNaN,
@@ -375,12 +379,23 @@ pub enum NativeFn {
     MapProtoDelete,
     MapProtoClear,
     MapProtoForEach,
+    MapProtoKeys,
+    MapProtoValues,
+    MapProtoEntries,
     SetCtor,
     SetProtoAdd,
     SetProtoHas,
     SetProtoDelete,
     SetProtoClear,
     SetProtoForEach,
+    SetProtoValues,
+    SetProtoEntries,
+    // Iterators
+    IteratorProtoIterator,
+    ArrayIterProtoNext,
+    StringIterProtoNext,
+    MapIterProtoNext,
+    SetIterProtoNext,
     // Symbol
     SymbolCtor,
     SymbolFor,
@@ -420,6 +435,30 @@ pub enum JsFunction {
     },
 }
 
+/// Iteration kind for built-in ES6 collection iterators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterKind {
+    ArrayKeys,
+    ArrayValues,
+    ArrayEntries,
+    StringChars,
+    MapKeys,
+    MapValues,
+    MapEntries,
+    SetValues,
+    SetEntries,
+}
+
+/// Internal state of a built-in ES6 iterator (`Array`, `String`, `Map`, `Set`).
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinIterator {
+    /// Target object/string being iterated, or `None` once exhausted.
+    pub target: Option<GcRef>,
+    /// Current element index (or UTF-8 byte offset for `StringChars`).
+    pub index: usize,
+    pub kind: IterKind,
+}
+
 /// Specialized internal representation attached to a [`JsObject`].
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -430,6 +469,7 @@ pub enum ObjectKind {
     BoxedPrimitive(JsValue),
     Map(Vec<(JsValue, JsValue)>),
     Set(Vec<JsValue>),
+    BuiltinIterator(BuiltinIterator),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -851,6 +891,11 @@ impl Heap {
                                     if let Some(c) = v.as_gc_ref() {
                                         children.push(c);
                                     }
+                                }
+                            }
+                            ObjectKind::BuiltinIterator(it) => {
+                                if let Some(t) = it.target {
+                                    children.push(t);
                                 }
                             }
                         }
