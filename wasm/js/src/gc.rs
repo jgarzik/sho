@@ -509,7 +509,7 @@ pub enum NativeFn {
     ReflectPreventExtensions,
     ReflectSet,
     ReflectSetPrototypeOf,
-    // WeakMap & WeakSet
+    // WeakMap, WeakSet, WeakRef & FinalizationRegistry
     WeakMapCtor,
     WeakMapProtoGet,
     WeakMapProtoSet,
@@ -519,6 +519,11 @@ pub enum NativeFn {
     WeakSetProtoAdd,
     WeakSetProtoHas,
     WeakSetProtoDelete,
+    WeakRefCtor,
+    WeakRefProtoDeref,
+    FinalizationRegistryCtor,
+    FinalizationRegistryProtoRegister,
+    FinalizationRegistryProtoUnregister,
     // BigInt
     BigIntCtor,
     BigIntAsIntN,
@@ -1042,6 +1047,24 @@ pub struct TypedArrayData {
     pub length: usize,
 }
 
+/// Registration cell inside an ES2021 `FinalizationRegistry`.
+#[derive(Clone, Debug)]
+pub struct FinalizationCell {
+    /// Weak target; set to `None` by GC when the target is reclaimed.
+    pub target: Option<WeakKey>,
+    /// Strongly held value passed to `cleanup_callback` once `target` is reclaimed.
+    pub held_value: JsValue,
+    /// Optional weak unregister token.
+    pub unregister_token: Option<WeakKey>,
+}
+
+/// Internal slots of an ES2021 `FinalizationRegistry`.
+#[derive(Clone, Debug)]
+pub struct FinalizationRegistryData {
+    pub cleanup_callback: JsValue,
+    pub cells: Vec<FinalizationCell>,
+}
+
 /// Internal kind of an ES2022 class private element (`#field`, `#method`, or `get/set #prop`).
 #[derive(Clone, Debug)]
 pub enum PrivateKind {
@@ -1086,6 +1109,8 @@ pub enum ObjectKind {
     Set(SetData),
     WeakMap(HashMap<WeakKey, JsValue>),
     WeakSet(HashSet<WeakKey>),
+    WeakRef(Option<WeakKey>),
+    FinalizationRegistry(FinalizationRegistryData),
     BuiltinIterator(BuiltinIterator),
     RegExp(Box<RegExpData>),
     RegExpStringIterator(RegExpStringIterData),
@@ -1335,6 +1360,8 @@ pub struct Heap {
     pub dead_wrapped_child_fns: Vec<(u32, u32)>,
     /// `export_slot`s in the parent realm for swept `ParentRealmFn` wrappers.
     pub dead_wrapped_parent_fns: Vec<u32>,
+    /// Live `FinalizationRegistry` objects that had one or more cells cleared during GC.
+    pub pending_finalization_registries: Vec<GcRef>,
 }
 
 impl Default for Heap {
@@ -1356,6 +1383,7 @@ impl Heap {
             dead_shadow_realms: Vec::new(),
             dead_wrapped_child_fns: Vec::new(),
             dead_wrapped_parent_fns: Vec::new(),
+            pending_finalization_registries: Vec::new(),
         }
     }
 
@@ -1529,6 +1557,8 @@ impl Heap {
         let mut pinned_collections: Vec<u32> = Vec::new();
         let mut live_weak_maps: Vec<GcRef> = Vec::new();
         let mut live_weak_sets: Vec<GcRef> = Vec::new();
+        let mut live_weak_refs: Vec<GcRef> = Vec::new();
+        let mut live_fin_regs: Vec<GcRef> = Vec::new();
         for &r in roots {
             if let Some(Some(slot)) = self.slots.get_mut(r.0 as usize)
                 && !slot.marked
@@ -1734,6 +1764,20 @@ impl Heap {
                                 }
                                 ObjectKind::WeakSet(_) => {
                                     live_weak_sets.push(r);
+                                }
+                                ObjectKind::WeakRef(_) => {
+                                    live_weak_refs.push(r);
+                                }
+                                ObjectKind::FinalizationRegistry(fr) => {
+                                    if let Some(c) = fr.cleanup_callback.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    for cell in &fr.cells {
+                                        if let Some(c) = cell.held_value.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                    live_fin_regs.push(r);
                                 }
                                 ObjectKind::BuiltinIterator(it) => {
                                     if let Some(t) = it.target {
@@ -1982,6 +2026,86 @@ impl Heap {
                     for k in dead_keys {
                         entries.remove(&k);
                     }
+                }
+            }
+        }
+
+        // Clear dead targets in live WeakRefs BEFORE sweep clears mark bits.
+        if !live_weak_refs.is_empty() {
+            let mut dead_wrs: Vec<GcRef> = Vec::new();
+            for &wr_ref in &live_weak_refs {
+                if let Some(Some(slot)) = self.slots.get(wr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &slot.obj
+                    && let ObjectKind::WeakRef(Some(WeakKey::Object(tr))) = obj.kind
+                    && !self
+                        .slots
+                        .get(tr.0 as usize)
+                        .and_then(|s| s.as_ref())
+                        .is_some_and(|s| s.marked)
+                {
+                    dead_wrs.push(wr_ref);
+                }
+            }
+            for wr_ref in dead_wrs {
+                if let Some(Some(slot)) = self.slots.get_mut(wr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &mut slot.obj
+                    && let ObjectKind::WeakRef(target) = &mut obj.kind
+                {
+                    *target = None;
+                }
+            }
+        }
+
+        // Clear dead targets & dead unregister tokens in live FinalizationRegistries BEFORE sweep.
+        if !live_fin_regs.is_empty() {
+            let mut updates: Vec<(GcRef, Vec<usize>, Vec<usize>)> = Vec::new();
+            for &fr_ref in &live_fin_regs {
+                let mut dead_targets = Vec::new();
+                let mut dead_tokens = Vec::new();
+                if let Some(Some(slot)) = self.slots.get(fr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &slot.obj
+                    && let ObjectKind::FinalizationRegistry(fr) = &obj.kind
+                {
+                    for (idx, cell) in fr.cells.iter().enumerate() {
+                        if let Some(WeakKey::Object(tr)) = cell.target
+                            && !self
+                                .slots
+                                .get(tr.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| s.marked)
+                        {
+                            dead_targets.push(idx);
+                        }
+                        if let Some(WeakKey::Object(ur)) = cell.unregister_token
+                            && !self
+                                .slots
+                                .get(ur.0 as usize)
+                                .and_then(|s| s.as_ref())
+                                .is_some_and(|s| s.marked)
+                        {
+                            dead_tokens.push(idx);
+                        }
+                    }
+                }
+                if !dead_targets.is_empty() || !dead_tokens.is_empty() {
+                    updates.push((fr_ref, dead_targets, dead_tokens));
+                }
+            }
+            for (fr_ref, dead_targets, dead_tokens) in updates {
+                let has_dead_target = !dead_targets.is_empty();
+                if let Some(Some(slot)) = self.slots.get_mut(fr_ref.0 as usize)
+                    && let HeapObj::Object(obj) = &mut slot.obj
+                    && let ObjectKind::FinalizationRegistry(fr) = &mut obj.kind
+                {
+                    for idx in dead_targets {
+                        fr.cells[idx].target = None;
+                    }
+                    for idx in dead_tokens {
+                        fr.cells[idx].unregister_token = None;
+                    }
+                }
+                if has_dead_target && !self.pending_finalization_registries.contains(&fr_ref) {
+                    self.pending_finalization_registries.push(fr_ref);
                 }
             }
         }

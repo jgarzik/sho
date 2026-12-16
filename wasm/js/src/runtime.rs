@@ -8,7 +8,7 @@ use crate::gc::{
     AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData,
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
     ObjectKind, PrivateKind, PrivateNameData, PrivateStorage, PromiseData, PromiseReaction,
-    PromiseState, PropertyAttrs, RegExpData, ShadowStack, ShapeTable, SuspendKind,
+    PromiseState, PropertyAttrs, RegExpData, ShadowStack, ShapeTable, SuspendKind, WeakKey,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
@@ -147,6 +147,8 @@ pub enum Microtask {
         then_fn: JsValue,
     },
     Callback(JsValue),
+    /// ES2021 `FinalizationRegistry` cleanup job for a registry with cleared target cells.
+    FinalizationCleanup(GcRef),
 }
 
 /// Active timer scheduled by `setTimeout` / `setInterval` (GC-rooted).
@@ -181,6 +183,8 @@ pub struct Intrinsics {
     pub set_proto: GcRef,
     pub weak_map_proto: GcRef,
     pub weak_set_proto: GcRef,
+    pub weak_ref_proto: GcRef,
+    pub finalization_registry_proto: GcRef,
     pub date_proto: GcRef,
     pub array_buffer_proto: GcRef,
     pub data_view_proto: GcRef,
@@ -240,6 +244,8 @@ impl Intrinsics {
             self.set_proto,
             self.weak_map_proto,
             self.weak_set_proto,
+            self.weak_ref_proto,
+            self.finalization_registry_proto,
             self.date_proto,
             self.array_buffer_proto,
             self.data_view_proto,
@@ -339,6 +345,8 @@ pub struct Runtime {
     pub parent_realm_ptr: usize,
     /// Monotonic counter allocating unique ES2022 class private brand IDs.
     pub next_private_brand: u32,
+    /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
+    pub kept_objects: Vec<WeakKey>,
 }
 
 const _: () = {
@@ -386,6 +394,9 @@ impl Runtime {
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let weak_ref_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let finalization_registry_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let date_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let array_buffer_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let data_view_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
@@ -444,6 +455,8 @@ impl Runtime {
             set_proto,
             weak_map_proto,
             weak_set_proto,
+            weak_ref_proto,
+            finalization_registry_proto,
             date_proto,
             array_buffer_proto,
             data_view_proto,
@@ -520,6 +533,7 @@ impl Runtime {
             parent_export_slots: Vec::new(),
             parent_realm_ptr: 0,
             next_private_brand: 1,
+            kept_objects: Vec::new(),
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -676,6 +690,14 @@ impl Runtime {
                         roots.push(r);
                     }
                 }
+                Microtask::FinalizationCleanup(fr) => {
+                    roots.push(*fr);
+                }
+            }
+        }
+        for &wk in &self.kept_objects {
+            if let WeakKey::Object(r) = wk {
+                roots.push(r);
             }
         }
         for t in &self.timers {
@@ -695,6 +717,18 @@ impl Runtime {
         }
         roots.extend_from_slice(extra_refs);
         let freed = self.heap.collect(&roots);
+        let pending_frs: Vec<GcRef> =
+            std::mem::take(&mut self.heap.pending_finalization_registries);
+        for fr_ref in pending_frs {
+            let already_queued = self
+                .microtasks
+                .iter()
+                .any(|m| matches!(m, Microtask::FinalizationCleanup(r) if *r == fr_ref));
+            if !already_queued {
+                self.microtasks
+                    .push_back(Microtask::FinalizationCleanup(fr_ref));
+            }
+        }
         // Release child-realm export slots for swept `WrappedRealmFn` wrappers.
         let dead_child_fns: Vec<(u32, u32)> = std::mem::take(&mut self.heap.dead_wrapped_child_fns);
         for (realm_id, export_slot) in dead_child_fns {
@@ -6286,9 +6320,53 @@ impl Runtime {
                     let _ = self.call_value(cb, JsValue::UNDEFINED, &[]);
                     self.pending_exception = JsValue::UNDEFINED;
                 }
+                Microtask::FinalizationCleanup(fr_ref) => {
+                    if self.shadow.push(JsValue::from_object(fr_ref)).is_none() {
+                        self.shadow.pop_to(saved_sp);
+                        self.pending_exception = saved_exc;
+                        break;
+                    }
+                    loop {
+                        let next_item = if let ObjectKind::FinalizationRegistry(fr) =
+                            &mut self.heap.get_object_mut(fr_ref).kind
+                        {
+                            if let Some(pos) = fr.cells.iter().position(|c| c.target.is_none()) {
+                                let cell = fr.cells.remove(pos);
+                                Some((fr.cleanup_callback, cell.held_value))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let Some((cb, held_val)) = next_item else {
+                            break;
+                        };
+                        let cell_sp = self.shadow.sp();
+                        if self.shadow.push(cb).is_none() || self.shadow.push(held_val).is_none() {
+                            self.shadow.pop_to(cell_sp);
+                            break;
+                        }
+                        let res = self.call_value(cb, JsValue::UNDEFINED, &[held_val]);
+                        self.shadow.pop_to(cell_sp);
+                        if res.is_err() {
+                            self.pending_exception = JsValue::UNDEFINED;
+                            break;
+                        }
+                    }
+                }
             }
             self.shadow.pop_to(saved_sp);
             self.pending_exception = saved_exc;
+        }
+        // ECMA-262 ClearKeptObjects at end of execution turn / job drain.
+        self.kept_objects.clear();
+    }
+
+    #[inline]
+    pub fn add_to_kept_objects(&mut self, key: WeakKey) {
+        if !self.kept_objects.contains(&key) {
+            self.kept_objects.push(key);
         }
     }
 

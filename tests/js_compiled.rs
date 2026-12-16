@@ -3472,3 +3472,74 @@ fn es2022_class_fields_private_members_and_static_blocks() {
         "##]);
     assert_eq!(replies[0], "[true,true,true,true,true,true,true]");
 }
+
+#[test]
+fn es2021_weakref_and_finalization_registry() {
+    let replies = eval_batch(&[
+        // Turn 1: validation, KeepDuringJob within same turn, WeakRef & FinalizationRegistry registration
+        r#"
+        let nonNewWr = false, primWr = false, regSymWr = false;
+        try { WeakRef({}); } catch (e) { nonNewWr = e instanceof TypeError; }
+        try { new WeakRef(42); } catch (e) { primWr = e instanceof TypeError; }
+        try { new WeakRef(Symbol.for("global")); } catch (e) { regSymWr = e instanceof TypeError; }
+
+        let nonNewFr = false, nonCallFr = false, sameHeldFr = false, regSymFr = false;
+        try { FinalizationRegistry(() => {}); } catch (e) { nonNewFr = e instanceof TypeError; }
+        try { new FinalizationRegistry(123); } catch (e) { nonCallFr = e instanceof TypeError; }
+        const frCheck = new FinalizationRegistry(() => {});
+        const sameObj = {};
+        try { frCheck.register(sameObj, sameObj); } catch (e) { sameHeldFr = e instanceof TypeError; }
+        try { frCheck.register(Symbol.for("global"), "h"); } catch (e) { regSymFr = e instanceof TypeError; }
+
+        // Non-registered symbols are valid weak targets (ES2023 CanBeHeldWeakly)
+        const localSym = Symbol("weak-sym");
+        const symWr = new WeakRef(localSym);
+        const symOk = symWr.deref() === localSym;
+
+        // KeepDuringJob: target created & deref'd in Turn 1 MUST survive GC within Turn 1
+        var wr1;
+        var heldLog = [];
+        var unregToken = {};
+        var reg = new FinalizationRegistry(v => heldLog.push(v));
+        (function() {
+            let ephemeral = { tag: "ephemeral" };
+            let cancelled = { tag: "cancelled" };
+            wr1 = new WeakRef(ephemeral);
+            reg.register(ephemeral, "cleaned-ephemeral");
+            reg.register(cancelled, "should-not-run", unregToken);
+            // Force allocations inside Turn 1 to trigger GC cycles while kept_objects pins ephemeral
+            for (let i = 0; i < 4000; i++) { ({ a: i, b: [i] }); }
+        })();
+        const keptInSameTurn = wr1.deref() && wr1.deref().tag === "ephemeral";
+        const unregTrue = reg.unregister(unregToken) === true;
+        const unregFalse = reg.unregister(unregToken) === false;
+
+        const tagsOk =
+            WeakRef.prototype[Symbol.toStringTag] === "WeakRef" &&
+            FinalizationRegistry.prototype[Symbol.toStringTag] === "FinalizationRegistry" &&
+            WeakRef.length === 1 &&
+            FinalizationRegistry.length === 1 &&
+            FinalizationRegistry.prototype.register.length === 2 &&
+            FinalizationRegistry.prototype.unregister.length === 1;
+
+        JSON.stringify([
+            nonNewWr && primWr && regSymWr,
+            nonNewFr && nonCallFr && sameHeldFr && regSymFr,
+            symOk && keptInSameTurn && unregTrue && unregFalse && tagsOk,
+        ]);
+        "#,
+        // Turn 2: kept_objects was cleared at end of Turn 1; allocate to trigger GC so ephemeral is collected
+        // and FinalizationRegistry schedules its cleanup microtask for the end of Turn 2.
+        r#"
+        for (let i = 0; i < 6000; i++) { ({ x: i, y: [i, i + 1] }); }
+        JSON.stringify([wr1.deref() === undefined, heldLog.length]);
+        "#,
+        // Turn 3: after Turn 2's microtask drain, the FinalizationRegistry cleanup callback has run!
+        r#"
+        JSON.stringify(heldLog);
+        "#,
+    ]);
+    assert_eq!(replies[0], "[true,true,true]");
+    assert_eq!(replies[1], "[true,0]");
+    assert_eq!(replies[2], r#"["cleaned-ephemeral"]"#);
+}

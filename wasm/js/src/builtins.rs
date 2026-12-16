@@ -1,8 +1,9 @@
 //! ECMAScript standard built-in constructors, prototypes, and global functions.
 
 use crate::gc::{
-    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, GenResumeKind, IterKind,
-    JsFunction, JsObject, MapData, NativeFn, ObjectKind, PropertyAttrs, SetData,
+    BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, FinalizationCell,
+    FinalizationRegistryData, GenResumeKind, IterKind, JsFunction, JsObject, MapData, NativeFn,
+    ObjectKind, PropertyAttrs, SetData, WeakKey,
 };
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
@@ -737,6 +738,52 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         global,
         "WeakSet",
         JsValue::from_object(ws_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `WeakRef` & `WeakRef.prototype`
+    let wr_proto = rt.intrinsics.weak_ref_proto;
+    let wr_ctor = rt.alloc_native_fn("WeakRef", NativeFn::WeakRefCtor, 1, true);
+    link_ctor_proto(rt, wr_ctor, wr_proto);
+    define_method(rt, wr_proto, "deref", NativeFn::WeakRefProtoDeref, 0);
+    define_to_string_tag(rt, wr_proto, "WeakRef");
+    define_data(
+        rt,
+        global,
+        "WeakRef",
+        JsValue::from_object(wr_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+
+    // `FinalizationRegistry` & `FinalizationRegistry.prototype`
+    let fr_proto = rt.intrinsics.finalization_registry_proto;
+    let fr_ctor = rt.alloc_native_fn(
+        "FinalizationRegistry",
+        NativeFn::FinalizationRegistryCtor,
+        1,
+        true,
+    );
+    link_ctor_proto(rt, fr_ctor, fr_proto);
+    define_method(
+        rt,
+        fr_proto,
+        "register",
+        NativeFn::FinalizationRegistryProtoRegister,
+        2,
+    );
+    define_method(
+        rt,
+        fr_proto,
+        "unregister",
+        NativeFn::FinalizationRegistryProtoUnregister,
+        1,
+    );
+    define_to_string_tag(rt, fr_proto, "FinalizationRegistry");
+    define_data(
+        rt,
+        global,
+        "FinalizationRegistry",
+        JsValue::from_object(fr_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
 
@@ -4209,6 +4256,141 @@ pub fn call_native(
                 return Ok(JsValue::from_bool(entries.remove(&key)));
             }
             Ok(JsValue::FALSE)
+        }
+        NativeFn::WeakRefCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor WeakRef requires 'new'");
+                return Err(JsThrow);
+            }
+            let target = arg(0);
+            let Some(key) = rt.can_be_held_weakly(target) else {
+                rt.throw_type_error("WeakRef: target must be an object or non-registered symbol");
+                return Err(JsThrow);
+            };
+            rt.add_to_kept_objects(key);
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_ref_proto));
+            obj.kind = ObjectKind::WeakRef(Some(key));
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        NativeFn::WeakRefProtoDeref => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error("WeakRef.prototype.deref called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            let ObjectKind::WeakRef(target) = rt.heap.get_object(r).kind else {
+                rt.throw_type_error("WeakRef.prototype.deref called on incompatible receiver");
+                return Err(JsThrow);
+            };
+            match target {
+                Some(key) => {
+                    rt.add_to_kept_objects(key);
+                    Ok(match key {
+                        WeakKey::Object(tr) => JsValue::from_object(tr),
+                        WeakKey::Symbol(sid) => JsValue::from_symbol(sid),
+                    })
+                }
+                None => Ok(JsValue::UNDEFINED),
+            }
+        }
+        NativeFn::FinalizationRegistryCtor => {
+            if !is_construct {
+                rt.throw_type_error("Constructor FinalizationRegistry requires 'new'");
+                return Err(JsThrow);
+            }
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("FinalizationRegistry: cleanup callback must be callable");
+                return Err(JsThrow);
+            }
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.finalization_registry_proto));
+            obj.kind = ObjectKind::FinalizationRegistry(FinalizationRegistryData {
+                cleanup_callback: cb,
+                cells: Vec::new(),
+            });
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        NativeFn::FinalizationRegistryProtoRegister => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            };
+            if !matches!(
+                rt.heap.get_object(r).kind,
+                ObjectKind::FinalizationRegistry(_)
+            ) {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            }
+            let target = arg(0);
+            let held_value = arg(1);
+            let unregister_arg = arg(2);
+            let Some(target_key) = rt.can_be_held_weakly(target) else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register: target must be an object or non-registered symbol",
+                );
+                return Err(JsThrow);
+            };
+            if target.to_bits() == held_value.to_bits() {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.register: target and heldValue cannot be the same",
+                );
+                return Err(JsThrow);
+            }
+            let unregister_token = if unregister_arg.is_undefined() {
+                None
+            } else {
+                let Some(tok) = rt.can_be_held_weakly(unregister_arg) else {
+                    rt.throw_type_error(
+                        "FinalizationRegistry.prototype.register: unregisterToken must be an object, non-registered symbol, or undefined",
+                    );
+                    return Err(JsThrow);
+                };
+                Some(tok)
+            };
+            if let ObjectKind::FinalizationRegistry(fr) = &mut rt.heap.get_object_mut(r).kind {
+                fr.cells.push(FinalizationCell {
+                    target: Some(target_key),
+                    held_value,
+                    unregister_token,
+                });
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::FinalizationRegistryProtoUnregister => {
+            let Some(r) = this_arg.as_object_ref() else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.unregister called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            };
+            if !matches!(
+                rt.heap.get_object(r).kind,
+                ObjectKind::FinalizationRegistry(_)
+            ) {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.unregister called on incompatible receiver",
+                );
+                return Err(JsThrow);
+            }
+            let token_arg = arg(0);
+            let Some(token_key) = rt.can_be_held_weakly(token_arg) else {
+                rt.throw_type_error(
+                    "FinalizationRegistry.prototype.unregister: unregisterToken must be an object or non-registered symbol",
+                );
+                return Err(JsThrow);
+            };
+            let mut removed = false;
+            if let ObjectKind::FinalizationRegistry(fr) = &mut rt.heap.get_object_mut(r).kind {
+                let before = fr.cells.len();
+                fr.cells
+                    .retain(|cell| cell.unregister_token != Some(token_key));
+                removed = fr.cells.len() < before;
+            }
+            Ok(JsValue::from_bool(removed))
         }
         NativeFn::BigIntCtor => {
             if is_construct {
