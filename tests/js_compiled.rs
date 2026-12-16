@@ -38,6 +38,38 @@ fn js_wasm_module() -> Arc<Module> {
     }))
 }
 
+fn regexp_wasm_module() -> Arc<Module> {
+    static REGEXP_MOD: OnceLock<Arc<Module>> = OnceLock::new();
+    Arc::clone(REGEXP_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/regexp");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .output()
+            .expect("build wasm/regexp");
+        assert!(
+            output.status.success(),
+            "building wasm/regexp failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_regexp.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read sho_regexp.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile sho_regexp.wasm")
+    }))
+}
+
 fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let kernel = Kernel::new(1);
     let compiled = js_wasm_module();
@@ -50,7 +82,8 @@ fn eval_batch(scripts: &[&str]) -> Vec<String> {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc");
+    let mut spec =
+        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
     spec.config = InstanceConfig {
@@ -403,7 +436,8 @@ fn es_recursion_limit_and_default_deny_code_load() {
     let h_in = caps.insert(in_rx).unwrap();
     let h_out = caps.insert(out_tx).unwrap();
 
-    let mut spec = DomainSpec::new(compiled, "eval_ipc");
+    let mut spec =
+        DomainSpec::new(compiled, "eval_ipc").with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
 

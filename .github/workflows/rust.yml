@@ -27,10 +27,14 @@ jobs:
           cargo tree -p sho --edges normal,build --locked --prefix none > "$RUNNER_TEMP/sho-deps"
           if grep -Ev '^(sho |libc )' "$RUNNER_TEMP/sho-deps"; then exit 1; fi
       - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path wasm/regexp/Cargo.toml --check
       - run: cargo fmt --manifest-path wasm/js/Cargo.toml --check
       - run: cargo clippy --workspace --release --locked --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
       - run: cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+      - run: cargo test --manifest-path wasm/regexp/Cargo.toml --locked
       - run: cargo test --manifest-path wasm/js/Cargo.toml --locked
       - run: cargo test --workspace --release --locked
       - name: Test with overflow checks

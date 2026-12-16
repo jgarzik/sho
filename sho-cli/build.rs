@@ -19,16 +19,21 @@ fn emit_rerun_for_dir(dir: &Path) {
     }
 }
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let wasm_js_dir = manifest_dir
-        .join("../wasm/js")
+fn build_and_emit_builtin(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    cargo: &str,
+    rel_dir: &str,
+    wasm_filename: &str,
+    builtin_name: &str,
+) {
+    let wasm_dir = manifest_dir
+        .join(rel_dir)
         .canonicalize()
-        .expect("canonicalize wasm/js directory");
-    let wasm_manifest = wasm_js_dir.join("Cargo.toml");
-    let wasm_lock = wasm_js_dir.join("Cargo.lock");
-    let wasm_cargo_config = wasm_js_dir.join(".cargo/config.toml");
+        .unwrap_or_else(|e| panic!("canonicalize {rel_dir} directory: {e}"));
+    let wasm_manifest = wasm_dir.join("Cargo.toml");
+    let wasm_lock = wasm_dir.join("Cargo.lock");
+    let wasm_cargo_config = wasm_dir.join(".cargo/config.toml");
 
     println!("cargo:rerun-if-changed={}", wasm_manifest.display());
     if wasm_lock.exists() {
@@ -37,15 +42,14 @@ fn main() {
     if wasm_cargo_config.exists() {
         println!("cargo:rerun-if-changed={}", wasm_cargo_config.display());
     }
-    emit_rerun_for_dir(&wasm_js_dir.join("src"));
+    emit_rerun_for_dir(&wasm_dir.join("src"));
 
-    // Build `wasm/js` into an isolated target directory inside `OUT_DIR` so
-    // nested `cargo` never deadlocks on the outer workspace target lock and
+    // Build into an isolated target directory inside `OUT_DIR` so nested
+    // `cargo` never deadlocks on the outer workspace target lock and
     // host-specific RUSTFLAGS never bleed into the `wasm32-unknown-unknown` target.
-    let wasm_target_dir = out_dir.join("wasm_js_target");
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let mut cmd = Command::new(&cargo);
-    cmd.current_dir(&wasm_js_dir)
+    let wasm_target_dir = out_dir.join(format!("wasm_{builtin_name}_target"));
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(&wasm_dir)
         .args([
             "build",
             "--manifest-path",
@@ -61,13 +65,38 @@ fn main() {
 
     let status = cmd
         .status()
-        .expect("failed to invoke cargo to build wasm/js");
+        .unwrap_or_else(|e| panic!("failed to invoke cargo to build {rel_dir}: {e}"));
     assert!(
         status.success(),
-        "building wasm/js for wasm32-unknown-unknown failed with status {status}"
+        "building {rel_dir} for wasm32-unknown-unknown failed with status {status}"
     );
 
-    let wasm_path = wasm_target_dir.join("wasm32-unknown-unknown/release/sho_js.wasm");
-    sho::aot::emit_builtin("js", &wasm_path, &out_dir)
-        .expect("failed to AOT-compile sho_js.wasm into builtin module");
+    let wasm_path = wasm_target_dir
+        .join("wasm32-unknown-unknown/release")
+        .join(wasm_filename);
+    sho::aot::emit_builtin(builtin_name, &wasm_path, out_dir)
+        .unwrap_or_else(|e| panic!("failed to AOT-compile {wasm_filename} into builtin: {e}"));
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
+        "../wasm/regexp",
+        "sho_regexp.wasm",
+        "regexp",
+    );
+    build_and_emit_builtin(
+        &manifest_dir,
+        &out_dir,
+        &cargo,
+        "../wasm/js",
+        "sho_js.wasm",
+        "js",
+    );
 }
