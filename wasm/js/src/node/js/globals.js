@@ -637,9 +637,10 @@
   };
   proc.uptime = function uptime() { return b.perfNow() / 1000; };
   proc.memoryUsage = function memoryUsage() {
-    return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 };
+    const rss = getOsInfo().rss || 0;
+    return { rss, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 };
   };
-  proc.memoryUsage.rss = function rss() { return 0; };
+  proc.memoryUsage.rss = function rss() { return getOsInfo().rss || 0; };
   proc.hrtime = function hrtime(prev) {
     const ns = b.hrtimeNs();
     let sec = Number(ns / 1000000000n);
@@ -2048,11 +2049,18 @@
     return null;
   }
 
+  function isWithinDir(dir, cand) {
+    const nd = posixNormalize(dir);
+    const nc = posixNormalize(cand);
+    if (nd === '/') return nc.startsWith('/');
+    return nc === nd || nc.startsWith(nd + '/');
+  }
+
   function matchPkgExports(exportsField, subpath, conds) {
     if (typeof exportsField === 'string') return subpath === '.' ? exportsField : null;
     if (!exportsField || typeof exportsField !== 'object') return null;
     const keys = Object.keys(exportsField);
-    const hasSubpaths = keys.some((k) => k.startsWith('.'));
+    const hasSubpaths = keys.some((k) => k.startsWith('.') || k.startsWith('#'));
     if (hasSubpaths) {
       if (Object.prototype.hasOwnProperty.call(exportsField, subpath)) {
         return matchCondition(exportsField[subpath], conds);
@@ -2159,17 +2167,28 @@
       const pkg = readJsonFile(pkgDir + '/package.json');
       if (pkg && pkg.exports !== undefined) {
         const target = matchPkgExports(pkg.exports, subpath, conds);
-        if (target) {
-          const hit = tryFile(pkgDir + '/' + target.replace(/^\.\//, ''));
-          if (hit) return hit;
+        if (!target) {
+          const err = new Error(`Package subpath '${subpath}' is not defined by "exports" in ${pkgDir}/package.json`);
+          err.code = 'ERR_PACKAGE_PATH_NOT_EXPORTED';
+          throw err;
         }
+        const cand = pkgDir + '/' + target.replace(/^\.\//, '');
+        if (!isWithinDir(pkgDir, cand)) {
+          const err = new Error(`Invalid package target '${target}'`);
+          err.code = 'ERR_INVALID_PACKAGE_TARGET';
+          throw err;
+        }
+        const hit = tryFile(cand);
+        if (hit) return hit;
       } else if (subpath === '.') {
         const hit = tryFile(pkgDir) || tryDirectory(pkgDir, conds);
         if (hit) return hit;
       } else {
         const target = pkgDir + '/' + subpath.slice(2);
-        const hit = tryFile(target) || tryDirectory(target, conds);
-        if (hit) return hit;
+        if (isWithinDir(pkgDir, target)) {
+          const hit = tryFile(target) || tryDirectory(target, conds);
+          if (hit) return hit;
+        }
       }
       if (cur === '/' || cur === '.') break;
       cur = posixDirname(cur);

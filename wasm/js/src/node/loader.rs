@@ -169,6 +169,23 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
+fn is_within_dir(dir: &str, candidate: &str) -> bool {
+    let norm_dir = normalize_posix_path(dir);
+    let norm_cand = normalize_posix_path(candidate);
+    if norm_dir == "/" {
+        return norm_cand.starts_with('/');
+    }
+    norm_cand == norm_dir
+        || (norm_cand.starts_with(&norm_dir)
+            && norm_cand.as_bytes().get(norm_dir.len()) == Some(&b'/'))
+}
+
+enum PkgTarget {
+    Resolved(String),
+    NotExported,
+    NoExportsField,
+}
+
 /// Resolves a package `exports` / `main` entry using JS `JSON.parse` when needed.
 fn resolve_package_entry(
     rt: &mut Runtime,
@@ -196,19 +213,32 @@ fn resolve_package_entry(
             c.push("default".to_owned());
             c
         };
-        if let Some(target) = resolve_pkg_json_target(rt, &text, subpath, &conds) {
-            let rel = target.strip_prefix("./").unwrap_or(&target);
-            let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
-            if let Some(found) = resolve_file_candidate(rt, &joined) {
-                return Some(found);
+        match resolve_pkg_json_target(rt, &text, subpath, &conds) {
+            PkgTarget::Resolved(target) => {
+                let rel = target.strip_prefix("./").unwrap_or(&target);
+                let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
+                if !is_within_dir(pkg_dir, &joined) {
+                    return None;
+                }
+                return resolve_file_candidate(rt, &joined);
             }
+            PkgTarget::NotExported => {
+                // Enforce `package.json` `"exports"` encapsulation: do NOT fall
+                // through to arbitrary files inside the package.
+                return None;
+            }
+            PkgTarget::NoExportsField => {}
         }
     }
     if subpath == "." {
         resolve_file_candidate(rt, pkg_dir)
     } else {
         let rel = subpath.strip_prefix("./").unwrap_or(subpath);
-        resolve_file_candidate(rt, &format!("{pkg_dir}/{rel}"))
+        let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
+        if !is_within_dir(pkg_dir, &joined) {
+            return None;
+        }
+        resolve_file_candidate(rt, &joined)
     }
 }
 
@@ -217,27 +247,39 @@ fn resolve_pkg_json_target(
     json_text: &str,
     subpath: &str,
     conditions: &[String],
-) -> Option<String> {
-    let parsed = crate::json::parse(rt, json_text).ok()?;
+) -> PkgTarget {
+    let parsed = match crate::json::parse(rt, json_text) {
+        Ok(v) => v,
+        Err(_) => {
+            rt.pending_exception = JsValue::UNDEFINED;
+            return PkgTarget::NoExportsField;
+        }
+    };
     let saved = rt.shadow.sp();
     let _ = rt.shadow.push(parsed);
-    let result = (|| -> Option<String> {
+    let result = (|| -> PkgTarget {
         let sym_exports = rt.interner.intern("exports");
-        let exports_v = rt.get_property_sym(parsed, sym_exports).ok()?;
+        let Ok(exports_v) = rt.get_property_sym(parsed, sym_exports) else {
+            rt.pending_exception = JsValue::UNDEFINED;
+            return PkgTarget::NoExportsField;
+        };
         if !exports_v.is_undefined() && !exports_v.is_null() {
-            if let Some(hit) = match_exports_field(rt, exports_v, subpath, conditions) {
-                return Some(hit);
-            }
-            return None;
+            return match match_exports_field(rt, exports_v, subpath, conditions) {
+                Some(hit) => PkgTarget::Resolved(hit),
+                None => PkgTarget::NotExported,
+            };
         }
         if subpath == "." {
             let sym_main = rt.interner.intern("main");
-            let main_v = rt.get_property_sym(parsed, sym_main).ok()?;
-            if main_v.is_string() {
-                return rt.to_string_rust(main_v).ok();
+            if let Ok(main_v) = rt.get_property_sym(parsed, sym_main)
+                && main_v.is_string()
+                && let Ok(s) = rt.to_string_rust(main_v)
+            {
+                return PkgTarget::Resolved(s);
             }
+            rt.pending_exception = JsValue::UNDEFINED;
         }
-        None
+        PkgTarget::NoExportsField
     })();
     rt.shadow.pop_to(saved);
     result
@@ -514,8 +556,9 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
         let arg = rt.alloc_string(bare.to_owned());
         let saved = rt.shadow.sp();
         let _ = rt.shadow.push(arg);
-        let exports_val = rt.call_value(loader_fn, JsValue::UNDEFINED, &[arg])?;
+        let res = rt.call_value(loader_fn, JsValue::UNDEFINED, &[arg]);
         rt.shadow.pop_to(saved);
+        let exports_val = res?;
         synthesize_evaluated_module_record(rt, spec, exports_val, true)?;
         return Ok(true);
     }
@@ -549,20 +592,23 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
         let wasm_bytes_val = crate::node::bindings::alloc_uint8_array(rt, bytes)?;
         let saved = rt.shadow.sp();
         let _ = rt.shadow.push(wasm_bytes_val);
-        let sym_wa = rt.interner.intern("WebAssembly");
-        let global_val = JsValue::from_object(rt.global_obj);
-        let wa_obj = rt.get_property_sym(global_val, sym_wa)?;
-        let sym_mod = rt.interner.intern("Module");
-        let sym_inst = rt.interner.intern("Instance");
-        let mod_ctor = rt.get_property_sym(wa_obj, sym_mod)?;
-        let inst_ctor = rt.get_property_sym(wa_obj, sym_inst)?;
-        let wasm_mod = rt.construct_value(mod_ctor, &[wasm_bytes_val])?;
-        let _ = rt.shadow.push(wasm_mod);
-        let wasm_inst = rt.construct_value(inst_ctor, &[wasm_mod])?;
-        let _ = rt.shadow.push(wasm_inst);
-        let sym_exports = rt.interner.intern("exports");
-        let wasm_exports = rt.get_property_sym(wasm_inst, sym_exports)?;
+        let wasm_exports_res = (|| -> JsResult<JsValue> {
+            let sym_wa = rt.interner.intern("WebAssembly");
+            let global_val = JsValue::from_object(rt.global_obj);
+            let wa_obj = rt.get_property_sym(global_val, sym_wa)?;
+            let sym_mod = rt.interner.intern("Module");
+            let sym_inst = rt.interner.intern("Instance");
+            let mod_ctor = rt.get_property_sym(wa_obj, sym_mod)?;
+            let inst_ctor = rt.get_property_sym(wa_obj, sym_inst)?;
+            let wasm_mod = rt.construct_value(mod_ctor, &[wasm_bytes_val])?;
+            let _ = rt.shadow.push(wasm_mod);
+            let wasm_inst = rt.construct_value(inst_ctor, &[wasm_mod])?;
+            let _ = rt.shadow.push(wasm_inst);
+            let sym_exports = rt.interner.intern("exports");
+            rt.get_property_sym(wasm_inst, sym_exports)
+        })();
         rt.shadow.pop_to(saved);
+        let wasm_exports = wasm_exports_res?;
         synthesize_evaluated_module_record(rt, spec, wasm_exports, true)?;
         return Ok(true);
     }
@@ -580,8 +626,9 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
             let arg = rt.alloc_string(spec.to_owned());
             let saved = rt.shadow.sp();
             let _ = rt.shadow.push(arg);
-            let exports_val = rt.call_value(req_fn, JsValue::UNDEFINED, &[arg])?;
+            let res = rt.call_value(req_fn, JsValue::UNDEFINED, &[arg]);
             rt.shadow.pop_to(saved);
+            let exports_val = res?;
             synthesize_evaluated_module_record(rt, spec, exports_val, true)?;
             return Ok(true);
         }

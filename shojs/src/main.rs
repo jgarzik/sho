@@ -411,19 +411,14 @@ fn parse_env_file(raw: &str) -> Vec<(String, String)> {
 }
 
 fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy, String> {
-    let mut pol = NetPolicy {
-        allow_tcp_connect: true,
-        allow_tcp_listen: true,
-        allow_udp: true,
-        allow_unix: false,
-        allow_dns: true,
-        allowed_connect_addrs: Vec::new(),
-        allowed_bind_ports: Vec::new(),
-        allowed_unix_prefixes: Vec::new(),
-    };
+    let mut pol = NetPolicy::deny_all();
     for raw in rules {
         let s = raw.trim();
         if s.eq_ignore_ascii_case("loopback") || s.eq_ignore_ascii_case("localhost") {
+            pol.allow_tcp_connect = true;
+            pol.allow_tcp_listen = true;
+            pol.allow_udp = true;
+            pol.allow_dns = true;
             pol.allowed_connect_addrs.push(NetAddrRule::cidr(
                 IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0)),
                 8,
@@ -447,6 +442,10 @@ fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy, String> {
             let prefix: u8 = prefix_str
                 .parse()
                 .map_err(|_| format!("invalid --allow-net prefix `{s}`"))?;
+            pol.allow_tcp_connect = true;
+            pol.allow_tcp_listen = true;
+            pol.allow_udp = true;
+            pol.allow_dns = true;
             pol.allowed_connect_addrs
                 .push(NetAddrRule::cidr(ip, prefix, None));
             continue;
@@ -455,14 +454,25 @@ fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy, String> {
             && let Ok(port) = port_str.parse::<u16>()
             && let Ok(ip) = ip_part.trim_matches(['[', ']']).parse::<IpAddr>()
         {
+            pol.allow_tcp_connect = true;
+            pol.allow_tcp_listen = true;
+            pol.allow_udp = true;
+            pol.allow_dns = true;
             pol.allowed_connect_addrs
                 .push(NetAddrRule::exact(ip, Some(port)));
+            if !pol.allowed_bind_ports.contains(&port) {
+                pol.allowed_bind_ports.push(port);
+            }
             continue;
         }
         let ip: IpAddr = s
             .trim_matches(['[', ']'])
             .parse()
             .map_err(|_| format!("invalid --allow-net rule `{s}` (use IP, CIDR, IP:PORT, `loopback`, or `/unix/prefix`)"))?;
+        pol.allow_tcp_connect = true;
+        pol.allow_tcp_listen = true;
+        pol.allow_udp = true;
+        pol.allow_dns = true;
         pol.allowed_connect_addrs.push(NetAddrRule::exact(ip, None));
     }
     Ok(pol)
@@ -520,8 +530,18 @@ fn nearest_package_is_esm(path: &Path) -> bool {
     while let Some(dir) = cur {
         let pkg = dir.join("package.json");
         if pkg.is_file() {
-            if let Ok(raw) = fs::read_to_string(&pkg) {
-                return raw.contains("\"type\"") && raw.contains("\"module\"");
+            if let Ok(raw) = fs::read_to_string(&pkg)
+                && let Some(pos) = raw.find("\"type\"")
+            {
+                let after = raw[pos + "\"type\"".len()..].trim_start();
+                if let Some(after) = after.strip_prefix(':') {
+                    let val = after.trim_start();
+                    if let Some(rest) = val.strip_prefix('"')
+                        && let Some(end) = rest.find('"')
+                    {
+                        return &rest[..end] == "module";
+                    }
+                }
             }
             return false;
         }
@@ -569,6 +589,10 @@ fn build_node_argv(entry_label: &str, script_args: &[String]) -> Vec<String> {
     argv
 }
 
+fn sanitize_boot_line_value(raw: &str) -> String {
+    raw.replace('\r', "\\u000d").replace('\n', "\\u000a")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_node_boot_envelope(
     svc_req: u32,
@@ -593,19 +617,24 @@ fn format_node_boot_envelope(
     s.push_str(&format!("parent_tx={parent_tx}\n"));
     s.push_str(&format!("worker_id={worker_id}\n"));
     if let Some(wd) = worker_data {
-        s.push_str(&format!("worker_data={wd}\n"));
+        let safe = sanitize_boot_line_value(wd);
+        s.push_str(&format!("worker_data={safe}\n"));
     }
     for (h, path) in dirs {
-        s.push_str(&format!("dir={h}:{path}\n"));
+        let safe = sanitize_boot_line_value(path);
+        s.push_str(&format!("dir={h}:{safe}\n"));
     }
     for c in conditions {
-        s.push_str(&format!("cond={c}\n"));
+        let safe = sanitize_boot_line_value(c);
+        s.push_str(&format!("cond={safe}\n"));
     }
     for r in preloads {
-        s.push_str(&format!("require={r}\n"));
+        let safe = sanitize_boot_line_value(r);
+        s.push_str(&format!("require={safe}\n"));
     }
     if let Some(ep) = entry_path {
-        s.push_str(&format!("entry={ep}\n"));
+        let safe = sanitize_boot_line_value(ep);
+        s.push_str(&format!("entry={safe}\n"));
     }
     s.push_str(&format!("mode={mode}\n"));
     s.push_str(&format!("print={}\n", u8::from(print_result)));
@@ -622,6 +651,32 @@ pub fn spawn_worker_domain(
     from_parent_rx: ChannelEndpoint,
     from_worker_tx: ChannelEndpoint,
 ) -> Result<DomainHandle, String> {
+    // Validate & read file-backed worker entrypoints BEFORE spawning any
+    // domain or service thread, strictly honoring `ctx.policy` FS confinement.
+    let (script_body, entry_path) = if is_eval {
+        (code_or_path.clone(), None)
+    } else {
+        if ctx.policy.deny_fs {
+            return Err("EACCES: filesystem access denied by sandbox policy".to_owned());
+        }
+        let lex = normalize_lexical_path(Path::new(&code_or_path));
+        if !ctx.policy.allow_read.is_empty()
+            && !ctx.policy.allow_read.iter().any(|r| lex.starts_with(r))
+        {
+            return Err("EACCES: worker script outside allowed read roots".to_owned());
+        }
+        let canon = fs::canonicalize(&lex)
+            .map_err(|e| format!("failed to resolve worker script `{code_or_path}`: {e}"))?;
+        if !ctx.policy.allow_read.is_empty()
+            && !ctx.policy.allow_read.iter().any(|r| canon.starts_with(r))
+        {
+            return Err("EACCES: worker script outside allowed read roots".to_owned());
+        }
+        let body = fs::read_to_string(&canon)
+            .map_err(|e| format!("failed to read worker script `{code_or_path}`: {e}"))?;
+        (body, Some(canon.to_string_lossy().into_owned()))
+    };
+
     let (in_tx, in_rx) = ctx.kernel.create_channel(8, 4 * 1024 * 1024);
     let (out_tx, out_rx) = ctx.kernel.create_channel(8, 4 * 1024 * 1024);
     let (svc_req_tx, svc_req_rx) = ctx.kernel.create_channel(16, 16 * 1024 * 1024);
@@ -675,15 +730,6 @@ pub fn spawn_worker_domain(
     };
 
     let domain_handle = ctx.kernel.spawn(spec).map_err(|e| e.to_string())?;
-    let entry_path = if is_eval {
-        None
-    } else {
-        Some(
-            normalize_lexical_path(Path::new(&code_or_path))
-                .to_string_lossy()
-                .into_owned(),
-        )
-    };
     let boot = format_node_boot_envelope(
         h_svc_req.raw(),
         h_svc_rep.raw(),
@@ -696,16 +742,13 @@ pub fn spawn_worker_domain(
         &ctx.conditions,
         &[],
         entry_path.as_deref(),
-        "script",
+        if entry_path.is_some() {
+            "commonjs"
+        } else {
+            "script"
+        },
         false,
     );
-
-    let script_body = if is_eval {
-        code_or_path
-    } else {
-        fs::read_to_string(&code_or_path)
-            .map_err(|e| format!("failed to read worker script `{code_or_path}`: {e}"))?
-    };
 
     // Drive worker boot & exit notification on a tiny monitor thread so parent returns immediately.
     std::thread::Builder::new()
@@ -1024,6 +1067,7 @@ fn run_js_script(
         policy: policy.clone(),
         fuel,
         conditions: conditions.to_vec(),
+        active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let broker = HostServiceBroker::new(
         Instant::now(),
@@ -1094,7 +1138,7 @@ fn run_js_script(
 
 /// Lexically normalizes a filesystem path (resolving `.` and `..` without
 /// dereferencing symlinks) so entry module specifiers match guest lexical paths.
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -1168,6 +1212,7 @@ fn run_js_module(
         policy: policy.clone(),
         fuel,
         conditions: conditions.to_vec(),
+        active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let broker = HostServiceBroker::new(
         Instant::now(),

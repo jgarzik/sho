@@ -1328,6 +1328,10 @@ impl Runtime {
             .retain(|_, &mut r| self.heap.is_live(r));
         self.wasm_host_globals
             .retain(|_, &mut r| self.heap.is_live(r));
+        if let Some(node) = self.node.as_mut() {
+            node.vm_lex_envs
+                .retain(|&sandbox_ref, _| self.heap.is_live(sandbox_ref));
+        }
         self.unload_dead_scripts();
         freed
     }

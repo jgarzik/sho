@@ -1445,14 +1445,35 @@ fn b_random_bytes(
     alloc_uint8_array(rt, out)
 }
 
+fn target_js_byte_len(rt: &Runtime, target: JsValue) -> Option<usize> {
+    let r = target.as_object_ref()?;
+    match &rt.heap.get_object(r).kind {
+        ObjectKind::TypedArray(ta) => {
+            let ta = *ta;
+            Some(typed_array_live_len(&rt.heap, ta).unwrap_or(0) * ta.kind.elem_size())
+        }
+        ObjectKind::ArrayBuffer(ab) if !ab.detached => Some(ab.data.len()),
+        ObjectKind::SharedArrayBuffer(sab) => Some(sab.data.len()),
+        _ => None,
+    }
+}
+
 fn b_random_fill(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(cap) = target_js_byte_len(rt, target) else {
+        rt.throw_type_error("Expected Uint8Array, Buffer, or ArrayBuffer");
+        return Err(JsThrow);
+    };
     let offset = arg_u32(rt, args, 1, 0)? as usize;
-    let len = arg_u32(rt, args, 2, 0)? as usize;
-    let mut tmp = vec![0u8; len];
+    let req_len = arg_u32(rt, args, 2, 0)? as usize;
+    if offset > cap || req_len > cap - offset || req_len > 16 * 1024 * 1024 {
+        rt.throw_range_error("Invalid randomFill offset or length");
+        return Err(JsThrow);
+    }
+    let mut tmp = vec![0u8; req_len];
     let mut off = 0usize;
-    while off < len {
-        let chunk = (len - off).min(MAX_RANDOM_BYTES);
+    while off < req_len {
+        let chunk = (req_len - off).min(MAX_RANDOM_BYTES);
         if let Err(code) = host_random_bytes(&mut tmp[off..off + chunk]) {
             return Err(throw_sys_error(rt, code, "randomFill", None));
         }
@@ -1728,11 +1749,16 @@ fn b_fs_fstat_sync(
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
     let mut out = [0u8; FS_STAT_RECORD_SIZE];
+    let mut desc = [0u8; 16];
+    desc[0..4].copy_from_slice(&0u32.to_le_bytes());
+    desc[4..8].copy_from_slice(&0u32.to_le_bytes());
+    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_FS_STAT,
         handle: fd,
-        ptr: out.as_mut_ptr() as u32,
-        len: out.len() as u32,
+        ptr: desc.as_ptr() as u32,
+        len: 16,
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
@@ -2078,6 +2104,10 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
     let port = arg_u32(rt, args, 2, 0)? as u16;
     let backlog = u64::from(arg_u32(rt, args, 3, 511)?);
 
+    // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
+    let addr_wire =
+        encode_sockaddr_wire(family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+
     let sock_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_SOCKET,
         flags: family | NET_SOCK_STREAM,
@@ -2102,8 +2132,6 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
         });
     }
 
-    let addr_wire =
-        encode_sockaddr_wire(family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
     let bind_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_BIND,
         handle: fd,
@@ -2156,7 +2184,7 @@ fn b_net_addr(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> Js
     if cqe.status < 0 {
         return Ok(JsValue::NULL);
     }
-    let n = (cqe.status as usize).min(buf.len());
+    let n = (cqe.aux as usize).min(buf.len());
     let Some((addr, port, fam, _)) = decode_sockaddr_wire_one(&buf[..n]) else {
         return Ok(JsValue::NULL);
     };
@@ -2217,6 +2245,10 @@ fn b_net_connect(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) ->
     let port = arg_u32(rt, args, 2, 0)? as u16;
     let cb = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
 
+    // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
+    let addr_wire =
+        encode_sockaddr_wire(family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
+
     let sock_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_SOCKET,
         flags: family | NET_SOCK_STREAM,
@@ -2226,8 +2258,6 @@ fn b_net_connect(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) ->
         return Err(throw_sys_error(rt, sock_cqe.status, "socket", None));
     }
     let fd = sock_cqe.aux;
-    let addr_wire =
-        encode_sockaddr_wire(family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
     let buf = addr_wire.into_boxed_slice();
     let ptr = buf.as_ptr() as u32;
     let len = buf.len() as u32;
@@ -2394,8 +2424,17 @@ fn b_io_cancel(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     if ud == 0 {
         return Ok(JsValue::UNDEFINED);
     }
-    if let Some(node) = rt.node.as_mut() {
-        node.async_ops.remove(&ud);
+    // Disarm the JS callback and unref the op WITHOUT dropping `op.buf` yet so
+    // any in-flight kernel `io_uring` completion cannot write into freed linear
+    // memory; `dispatch_async_cqe` reclaims `op` once the terminal CQE arrives.
+    if let Some(node) = rt.node.as_mut()
+        && let Some(op) = node.async_ops.get_mut(&ud)
+    {
+        op.refed = false;
+        op.multishot = false;
+        op.js_cb = JsValue::UNDEFINED;
+        op.js_aux = JsValue::UNDEFINED;
+        op.js_extra = JsValue::UNDEFINED;
     }
     let _ = host_ring_submit_one(GuestSqe {
         opcode: OP_CANCEL,
@@ -2836,13 +2875,16 @@ fn b_crypto_keygen(
     let r = obj.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
     let _ = rt.shadow.push(obj);
-    let pub_u8 = alloc_uint8_array(rt, pub_bytes)?;
-    let _ = rt.shadow.push(pub_u8);
-    let priv_u8 = alloc_uint8_array(rt, priv_bytes)?;
-    set_prop(rt, r, "publicKey", pub_u8);
-    set_prop(rt, r, "privateKey", priv_u8);
+    let res = (|| -> JsResult<JsValue> {
+        let pub_u8 = alloc_uint8_array(rt, pub_bytes)?;
+        let _ = rt.shadow.push(pub_u8);
+        let priv_u8 = alloc_uint8_array(rt, priv_bytes)?;
+        set_prop(rt, r, "publicKey", pub_u8);
+        set_prop(rt, r, "privateKey", priv_u8);
+        Ok(obj)
+    })();
     rt.shadow.pop_to(saved);
-    Ok(obj)
+    res
 }
 
 fn b_crypto_sign(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
@@ -2984,15 +3026,18 @@ fn b_tls_feed(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> Js
     let r = obj.as_object_ref().unwrap();
     let saved = rt.shadow.sp();
     let _ = rt.shadow.push(obj);
-    let net_u8 = alloc_uint8_array(rt, net_out)?;
-    let _ = rt.shadow.push(net_u8);
-    let app_u8 = alloc_uint8_array(rt, app_out)?;
-    set_prop(rt, r, "handshakeDone", JsValue::from_bool(handshake_done));
-    set_prop(rt, r, "eof", JsValue::from_bool(peer_eof));
-    set_prop(rt, r, "netOut", net_u8);
-    set_prop(rt, r, "appOut", app_u8);
+    let res = (|| -> JsResult<JsValue> {
+        let net_u8 = alloc_uint8_array(rt, net_out)?;
+        let _ = rt.shadow.push(net_u8);
+        let app_u8 = alloc_uint8_array(rt, app_out)?;
+        set_prop(rt, r, "handshakeDone", JsValue::from_bool(handshake_done));
+        set_prop(rt, r, "eof", JsValue::from_bool(peer_eof));
+        set_prop(rt, r, "netOut", net_u8);
+        set_prop(rt, r, "appOut", app_u8);
+        Ok(obj)
+    })();
     rt.shadow.pop_to(saved);
-    Ok(obj)
+    res
 }
 
 fn b_tls_close(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
@@ -3213,12 +3258,20 @@ fn b_vm_run_in_context(
     let saved_lex = std::mem::take(&mut rt.global_lex);
     let saved_sp = rt.shadow.sp();
     let _ = rt.shadow.push(sandbox_val);
+    // Root `saved_global` and every value inside `saved_lex` across GC while
+    // `rt.global_obj` / `rt.global_lex` are temporarily swapped.
+    let _ = rt.shadow.push(JsValue::from_object(saved_global));
+    for &(_, v, _) in &saved_lex {
+        if v.as_gc_ref().is_some() {
+            let _ = rt.shadow.push(v);
+        }
+    }
 
     // Load per-context persistent lexical bindings stored in `rt.node.vm_lex_envs`.
     let ctx_lex = rt
         .node
         .as_mut()
-        .and_then(|n| n.vm_lex_envs.remove(&sandbox_ref.0))
+        .and_then(|n| n.vm_lex_envs.remove(&sandbox_ref))
         .unwrap_or_default();
 
     // Temporarily link `sandbox_ref`'s prototype chain through standard globals
@@ -3304,31 +3357,10 @@ fn b_vm_run_in_context(
     rt.global_obj = saved_global;
     rt.heap.get_object_mut(sandbox_ref).proto = orig_proto;
     if let Some(node) = rt.node.as_mut() {
-        node.vm_lex_envs.insert(sandbox_ref.0, updated_lex);
+        node.vm_lex_envs.insert(sandbox_ref, updated_lex);
     }
     rt.shadow.pop_to(saved_sp);
     res
-}
-
-fn b_eval_js_module_source(
-    rt: &mut Runtime,
-    _this: JsValue,
-    args: &[JsValue],
-    _: bool,
-) -> JsResult<JsValue> {
-    let spec = arg_str(rt, args, 0)?;
-    let ns_ref = crate::modules::evaluate_module_entry(rt, &spec)?;
-    Ok(JsValue::from_object(ns_ref))
-}
-
-fn b_eval_script_with_binding(
-    rt: &mut Runtime,
-    _this: JsValue,
-    args: &[JsValue],
-    _: bool,
-) -> JsResult<JsValue> {
-    let src = arg_str(rt, args, 0)?;
-    crate::compiler::eval_script_source(rt, &src, false)
 }
 
 fn b_ensure_tier_loaded(
@@ -3470,8 +3502,6 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "setNodeHook", b_set_node_hooks, 2);
     register_binding_fn(rt, r, "vmRunInThisContext", b_vm_run_in_this_context, 2);
     register_binding_fn(rt, r, "vmRunInContext", b_vm_run_in_context, 3);
-    register_binding_fn(rt, r, "evalModuleEntry", b_eval_js_module_source, 1);
-    register_binding_fn(rt, r, "evalScript", b_eval_script_with_binding, 1);
     register_binding_fn(rt, r, "ensureTierLoaded", b_ensure_tier_loaded, 1);
 
     rt.shadow.pop_to(saved);

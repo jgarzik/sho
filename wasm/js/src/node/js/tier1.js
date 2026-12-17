@@ -1345,15 +1345,31 @@
       return undefined;
     }
     const abs = pathPosix.resolve(target);
-    const parts = abs.split('/').filter(Boolean);
-    let cur = '';
-    let firstCreated;
-    for (const part of parts) {
-      cur += '/' + part;
-      if (!existsSync(cur)) {
-        b.fsMkdirSync(cur, mode);
-        if (!firstCreated) firstCreated = cur;
+    // Walk up from `abs` until we hit an existing directory (or reach an
+    // unpermitted/root ancestor) so `--allow-write <subdir>` never attempts
+    // `mkdir` on ancestors outside the sandbox root.
+    const toCreate = [];
+    let cur = abs;
+    while (true) {
+      let exists = false;
+      try {
+        b.fsStatSync(cur, false);
+        exists = true;
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+          break;
+        }
       }
+      if (exists) break;
+      toCreate.push(cur);
+      const parent = pathPosix.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    let firstCreated;
+    for (let i = toCreate.length - 1; i >= 0; i--) {
+      b.fsMkdirSync(toCreate[i], mode);
+      if (!firstCreated) firstCreated = toCreate[i];
     }
     return firstCreated;
   }
@@ -1523,15 +1539,24 @@
           try { fd = b.fsOpenSync(stream.path, flags, mode); stream.emit('open', fd); }
           catch (err) { cb(err); return; }
         }
-        b.fsWriteAsync(fd, chunk, null, (status) => {
-          if (status < 0) {
-            const err = new Error(`EIO: write error (${status})`);
-            err.code = 'EIO';
-            cb(err);
-          } else {
-            cb();
-          }
-        });
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        let off = 0;
+        const writeNext = () => {
+          if (off >= buf.length) { cb(); return; }
+          const slice = off === 0 ? buf : buf.subarray(off);
+          b.fsWriteAsync(fd, slice, null, (status) => {
+            if (status < 0) {
+              const err = new Error(`EIO: write error (${status})`);
+              err.code = 'EIO';
+              cb(err);
+              return;
+            }
+            if (status === 0) { cb(); return; }
+            off += status;
+            writeNext();
+          });
+        };
+        writeNext();
       },
       final(cb) {
         if (fd !== null) {

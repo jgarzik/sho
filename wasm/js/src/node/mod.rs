@@ -16,7 +16,8 @@ use crate::host::{
     FS_OPEN_READ, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES,
     OP_CANCEL, OP_FS_OPENAT, OP_FS_READ, OP_FS_STAT, OP_IO_CLOSE, OP_IPC_RECV, OP_PROC_INFO,
     OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
-    RING_EBUFFER_TOO_SMALL, RING_EIO, RING_MORE, RING_OK, host_clock_now_ms,
+    RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO,
+    RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, host_clock_now_ms,
     host_drain_stashed_cqes, host_ipc_recv, host_ipc_send, host_ring_enter, host_ring_submit_one,
     host_stash_cqes,
 };
@@ -227,20 +228,8 @@ pub struct NodeState {
     pub async_ops: HashMap<u64, PendingAsyncOp>,
     /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
     pub armed_timer_ud: Option<u64>,
-    /// Cached built-in `node:*` module export objects (GC-rooted).
-    pub builtin_cache: HashMap<String, JsValue>,
-    /// Cached CommonJS `require.cache` module objects (GC-rooted).
-    pub cjs_cache: HashMap<String, JsValue>,
-    /// Cached JS references (`process`, `Buffer` ctor/proto, `EventEmitter`, `URL`, etc.).
+    /// Cached JS references (`binding`, `internal`, hooks, `workerEventHandler`).
     pub roots: HashMap<String, JsValue>,
-    /// Console timers (`console.time` / `console.timeEnd`) in ms.
-    pub console_timers: HashMap<String, f64>,
-    /// Console counters (`console.count` / `console.countReset`).
-    pub console_counts: HashMap<String, u64>,
-    /// Worker objects indexed by `worker_id` (for `evt_rx` message dispatch).
-    pub worker_objs: HashMap<u32, JsValue>,
-    /// `parentPort` JS object in worker domains (for `parent_rx` dispatch).
-    pub parent_port_obj: JsValue,
     /// `evt_rx` async recv `user_data` if currently armed.
     pub evt_rx_ud: Option<u64>,
     /// `parent_rx` async recv `user_data` if currently armed.
@@ -251,8 +240,8 @@ pub struct NodeState {
     pub active_refed_workers: u32,
     /// Whether `parentPort` keeps this worker's event loop alive.
     pub parent_port_refed: bool,
-    /// Per-context lexical bindings for `node:vm` (`sandbox_gc_id -> global_lex`).
-    pub vm_lex_envs: HashMap<u32, Vec<(crate::value::SymId, JsValue, bool)>>,
+    /// Per-context lexical bindings for `node:vm` keyed by live sandbox `GcRef`.
+    pub vm_lex_envs: HashMap<GcRef, Vec<(crate::value::SymId, JsValue, bool)>>,
     /// Set once the entry CommonJS file has been executed (so REPL/subsequent calls run normally).
     pub entry_ran: bool,
     /// Lazy stdlib tier registration flags.
@@ -288,13 +277,7 @@ impl NodeState {
             next_async_ud: 1,
             async_ops: HashMap::new(),
             armed_timer_ud: None,
-            builtin_cache: HashMap::new(),
-            cjs_cache: HashMap::new(),
             roots: HashMap::new(),
-            console_timers: HashMap::new(),
-            console_counts: HashMap::new(),
-            worker_objs: HashMap::new(),
-            parent_port_obj: JsValue::UNDEFINED,
             evt_rx_ud: None,
             parent_rx_ud: None,
             boot_ms: host_clock_now_ms() as f64,
@@ -345,28 +328,10 @@ impl NodeState {
                 out.push(r);
             }
         }
-        for &v in self.builtin_cache.values() {
-            if let Some(r) = v.as_gc_ref() {
-                out.push(r);
-            }
-        }
-        for &v in self.cjs_cache.values() {
-            if let Some(r) = v.as_gc_ref() {
-                out.push(r);
-            }
-        }
         for &v in self.roots.values() {
             if let Some(r) = v.as_gc_ref() {
                 out.push(r);
             }
-        }
-        for &v in self.worker_objs.values() {
-            if let Some(r) = v.as_gc_ref() {
-                out.push(r);
-            }
-        }
-        if let Some(r) = self.parent_port_obj.as_gc_ref() {
-            out.push(r);
         }
         for bindings in self.vm_lex_envs.values() {
             for &(_, val, _) in bindings {
@@ -596,55 +561,23 @@ pub fn normalize_posix_path(path: &str) -> String {
 
 /// Maps a `GuestCqe` failure status into a positive Linux `errno`.
 pub fn cqe_to_errno(cqe: GuestCqe) -> i32 {
-    if cqe.aux > 0 && matches!(cqe.status, RING_EIO | -2 | -6 | -1 | -7 | -8) {
+    if cqe.aux > 0
+        && matches!(
+            cqe.status,
+            RING_EIO | RING_EPERM | RING_ECLOSED | RING_EINVAL | RING_ECANCELED | RING_ENOENT
+        )
+    {
         return cqe.aux as i32;
     }
     match cqe.status {
-        -1 => 22,  // EINVAL
-        -2 => 1,   // EPERM
-        -3 => 14,  // EFAULT
-        -4 => 9,   // EBADF
-        -6 => 2,   // ENOENT
-        -7 => 125, // ECANCELED
-        -8 => 24,  // EMFILE
-        _ => 5,    // EIO
-    }
-}
-
-/// Maps a Linux `errno` to standard Node.js error code string (`ENOENT`, `EACCES`, ...).
-pub fn errno_name(errno: i32) -> &'static str {
-    match errno {
-        1 => "EPERM",
-        2 => "ENOENT",
-        4 => "EINTR",
-        5 => "EIO",
-        9 => "EBADF",
-        11 => "EAGAIN",
-        12 => "ENOMEM",
-        13 => "EACCES",
-        14 => "EFAULT",
-        16 => "EBUSY",
-        17 => "EEXIST",
-        18 => "EXDEV",
-        20 => "ENOTDIR",
-        21 => "EISDIR",
-        22 => "EINVAL",
-        24 => "EMFILE",
-        28 => "ENOSPC",
-        30 => "EROFS",
-        32 => "EPIPE",
-        36 => "ENAMETOOLONG",
-        39 => "ENOTEMPTY",
-        40 => "ELOOP",
-        98 => "EADDRINUSE",
-        99 => "EADDRNOTAVAIL",
-        104 => "ECONNRESET",
-        107 => "ENOTCONN",
-        110 => "ETIMEDOUT",
-        111 => "ECONNREFUSED",
-        113 => "EHOSTUNREACH",
-        125 => "ECANCELED",
-        _ => "EIO",
+        RING_EPERM => 1,       // EPERM
+        RING_ECLOSED => 9,     // EBADF
+        RING_EFAULT => 14,     // EFAULT
+        RING_ELIMIT => 24,     // EMFILE
+        RING_EINVAL => 22,     // EINVAL
+        RING_ECANCELED => 125, // ECANCELED
+        RING_ENOENT => 2,      // ENOENT
+        _ => 5,                // EIO
     }
 }
 
@@ -814,12 +747,16 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     bootstrap_res
 }
 
-/// Evaluates an entry script in CommonJS file mode when `boot.mode == "cjs"`
-/// and `boot.entry_path` is set; returns `Ok(Some(val))` if handled as a CJS
-/// file or `Ok(None)` to fall through to standard script evaluation (`-e`/`-p`/REPL).
+/// Evaluates an entry script in CommonJS file mode when `boot.mode` is
+/// `"commonjs"` (or `"cjs"`) and `boot.entry_path` is set; returns
+/// `Ok(Some(val))` if handled as a CJS file or `Ok(None)` to fall through to
+/// standard script evaluation (`-e`/`-p`/REPL).
 pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue>> {
     let entry_opt = rt.node.as_mut().and_then(|n| {
-        if !n.entry_ran && n.boot.mode == "cjs" && n.boot.entry_path.is_some() {
+        if !n.entry_ran
+            && matches!(n.boot.mode.as_str(), "commonjs" | "cjs")
+            && n.boot.entry_path.is_some()
+        {
             n.entry_ran = true;
             n.boot.entry_path.clone()
         } else {
@@ -976,14 +913,14 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             }
         }
 
-        // 3. Fire one batch of `setImmediate` callbacks.
-        let immediates: Vec<ImmediateEntry> = rt
-            .node
-            .as_mut()
-            .map(|n| n.immediate_queue.drain(..).collect())
-            .unwrap_or_default();
-        if !immediates.is_empty() {
-            for imm in immediates {
+        // 3. Fire one batch of `setImmediate` callbacks, popping one entry at a
+        //    time so remaining queued entries stay GC-rooted in `immediate_queue`.
+        let imm_batch = rt.node.as_ref().map_or(0, |n| n.immediate_queue.len());
+        if imm_batch > 0 {
+            for _ in 0..imm_batch {
+                let Some(imm) = rt.node.as_mut().and_then(|n| n.immediate_queue.pop_front()) else {
+                    break;
+                };
                 let saved_sp = rt.shadow.sp();
                 let mut ok = rt.shadow.push(imm.callback).is_some();
                 if ok {
@@ -1202,7 +1139,15 @@ fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
     };
     let keep = op.multishot && is_more;
     let cb = op.on_complete;
+    // Root all JS references owned by `op` across allocations inside `cb` so
+    // GC triggered by `cb` cannot sweep `js_cb`/`js_aux`/`js_extra` before
+    // invocation or multishot re-insertion.
+    let saved_sp = rt.shadow.sp();
+    let _ = rt.shadow.push(op.js_cb);
+    let _ = rt.shadow.push(op.js_aux);
+    let _ = rt.shadow.push(op.js_extra);
     let res = cb(rt, cqe.user_data, cqe, &mut op);
+    rt.shadow.pop_to(saved_sp);
     if keep && let Some(node) = rt.node.as_mut() {
         node.async_ops.insert(cqe.user_data, op);
     }

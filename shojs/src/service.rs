@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher};
@@ -40,11 +41,20 @@ use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
 use crate::SandboxPolicy;
 
-/// Maximum uncompressed payload produced by a single `zlib` operation (64 MiB).
-const MAX_ZLIB_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum uncompressed payload produced by a single `zlib` operation (15 MiB,
+/// strictly within the 16 MiB `svc_rep` IPC channel frame limit).
+const MAX_ZLIB_OUTPUT_BYTES: usize = 15 * 1024 * 1024;
+/// Maximum response frame size sent on `svc_rep` (16 MiB).
+const MAX_SVC_REPLY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum PBKDF2 iteration count permitted per host service call.
+const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
+/// Maximum derived key length for KDF operations.
+const MAX_KDF_KEYLEN: usize = 1024;
+/// Maximum scrypt work memory (`128 * N * r * p <= 64 MiB`).
+const MAX_SCRYPT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum concurrent TLS sessions per domain.
 const MAX_TLS_SESSIONS: usize = 512;
-/// Maximum concurrent worker threads per domain.
+/// Maximum concurrent worker threads across the entire process tree.
 const MAX_WORKERS: usize = 32;
 
 // Service request opcodes (u16 LE header).
@@ -202,6 +212,7 @@ impl TlsSession {
 struct SpawnedWorker {
     to_worker_tx: ChannelEndpoint,
     handle: Option<DomainHandle>,
+    finished: Arc<AtomicBool>,
 }
 
 /// Shared launch context allowing a running domain to spawn `node:worker_threads`
@@ -215,6 +226,8 @@ pub struct WorkerSpawnCtx {
     pub policy: SandboxPolicy,
     pub fuel: u64,
     pub conditions: Vec<String>,
+    /// Process-wide active worker counter shared across the entire worker tree.
+    pub active_workers: Arc<AtomicUsize>,
 }
 
 /// Per-domain host service state running on a lightweight broker thread until
@@ -255,7 +268,10 @@ impl HostServiceBroker {
     /// until the guest closes `req_rx`.
     pub fn run_loop(mut self, req_rx: ChannelEndpoint, rep_tx: ChannelEndpoint) {
         while let Ok(req) = req_rx.recv_blocking() {
-            let resp = self.dispatch(&req);
+            let mut resp = self.dispatch(&req);
+            if resp.len() > MAX_SVC_REPLY_BYTES {
+                resp = err_frame("host service response exceeds maximum IPC frame size");
+            }
             if rep_tx.send_blocking(resp).is_err() {
                 break;
             }
@@ -320,8 +336,8 @@ impl HostServiceBroker {
 
         let mut config = if reject_unauth {
             let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             if !ca_pem.is_empty() {
+                // Pin strictly to the caller-supplied CA bundle (matching Node.js).
                 let mut cursor = Cursor::new(ca_pem);
                 for cert in rustls_pemfile::certs(&mut cursor) {
                     let cert = cert.map_err(|e| format!("invalid CA PEM: {e}"))?;
@@ -329,6 +345,8 @@ impl HostServiceBroker {
                         .add(cert)
                         .map_err(|e| format!("failed to add CA cert: {e}"))?;
                 }
+            } else {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             }
             ClientConfig::builder_with_provider(Arc::clone(&self.provider))
                 .with_safe_default_protocol_versions()
@@ -477,13 +495,44 @@ impl HostServiceBroker {
         Ok(cipher_out)
     }
 
-    fn handle_worker_spawn(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-        if self.workers.len() >= MAX_WORKERS {
-            return Err("maximum concurrent worker_threads limit exceeded".to_owned());
+    fn reap_finished_workers(&mut self) {
+        let done_ids: Vec<u32> = self
+            .workers
+            .iter()
+            .filter_map(|(&id, w)| w.finished.load(Ordering::Acquire).then_some(id))
+            .collect();
+        for id in done_ids {
+            if let Some(mut w) = self.workers.remove(&id) {
+                drop(w.to_worker_tx);
+                if let Some(h) = w.handle.take() {
+                    let _ = h.join_timeout(Duration::from_millis(50));
+                }
+            }
         }
+    }
+
+    fn handle_worker_spawn(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        self.reap_finished_workers();
         let Some(ctx) = self.spawn_ctx.clone() else {
             return Err("worker_threads not enabled in this domain".to_owned());
         };
+        let prev = ctx.active_workers.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_WORKERS || self.workers.len() >= MAX_WORKERS {
+            ctx.active_workers.fetch_sub(1, Ordering::AcqRel);
+            return Err("maximum concurrent worker_threads limit exceeded".to_owned());
+        }
+        let res = self.handle_worker_spawn_inner(ctx.clone(), body);
+        if res.is_err() {
+            ctx.active_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+        res
+    }
+
+    fn handle_worker_spawn_inner(
+        &mut self,
+        ctx: WorkerSpawnCtx,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let Some(parent_evt) = self.parent_evt_tx.as_ref().and_then(|ep| ep.try_clone()) else {
             return Err("parent worker event channel unavailable".to_owned());
         };
@@ -502,6 +551,7 @@ impl HostServiceBroker {
         let (to_worker_tx, from_parent_rx) = ctx.kernel.create_channel(64, 4 * 1024 * 1024);
         let (from_worker_tx, from_worker_rx) = ctx.kernel.create_channel(64, 4 * 1024 * 1024);
 
+        let active_counter = Arc::clone(&ctx.active_workers);
         let domain_handle = crate::spawn_worker_domain(
             ctx,
             worker_id,
@@ -514,16 +564,22 @@ impl HostServiceBroker {
 
         // Forward worker->parent messages into the parent's unified event channel
         // so the parent's `sho.ring_enter` wakes immediately with zero polling.
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
         let parent_evt_msg = parent_evt.try_clone();
         std::thread::Builder::new()
             .name(format!("shojs-worker-fwd-{worker_id}"))
             .spawn(move || {
                 while let Ok(msg) = from_worker_rx.recv_blocking() {
-                    let mut frame = Vec::with_capacity(5 + msg.len());
+                    let mut frame = Vec::with_capacity(9 + msg.len());
                     if let Some(rest) = msg.strip_prefix(b"\0WEXIT\n") {
+                        let code: i32 = std::str::from_utf8(rest)
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(1);
                         frame.push(EVT_WORKER_EXIT);
                         frame.extend_from_slice(&worker_id.to_le_bytes());
-                        frame.extend_from_slice(rest);
+                        frame.extend_from_slice(&code.to_le_bytes());
                     } else if let Some(rest) = msg.strip_prefix(b"\0WERR\n") {
                         frame.push(EVT_WORKER_ERR);
                         frame.extend_from_slice(&worker_id.to_le_bytes());
@@ -539,6 +595,8 @@ impl HostServiceBroker {
                         break;
                     }
                 }
+                finished_bg.store(true, Ordering::Release);
+                active_counter.fetch_sub(1, Ordering::AcqRel);
             })
             .map_err(|e| format!("failed to spawn worker forwarder: {e}"))?;
 
@@ -547,12 +605,14 @@ impl HostServiceBroker {
             SpawnedWorker {
                 to_worker_tx,
                 handle: Some(domain_handle),
+                finished,
             },
         );
         Ok(worker_id.to_le_bytes().to_vec())
     }
 
     fn handle_worker_post(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        self.reap_finished_workers();
         let mut r = SliceReader::new(body);
         let worker_id = r.read_u32()?;
         let msg = r.read_rest();
@@ -560,8 +620,9 @@ impl HostServiceBroker {
             .workers
             .get(&worker_id)
             .ok_or_else(|| format!("unknown worker id {worker_id}"))?;
+        // Non-blocking send so a stalled worker can never deadlock the parent broker.
         w.to_worker_tx
-            .send_blocking(msg.to_vec())
+            .send_host(msg.to_vec())
             .map_err(|e| format!("worker postMessage failed: {e:?}"))?;
         Ok(Vec::new())
     }
@@ -584,8 +645,14 @@ impl HostServiceBroker {
         // SAFETY: `getppid`, `getuid`, `getgid` are trivial read-only Linux syscalls.
         let (ppid, uid, gid) = unsafe { (libc::getppid() as u32, libc::getuid(), libc::getgid()) };
         let hostname = read_hostname();
-        let homedir = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
-        let tmpdir = std::env::temp_dir().to_string_lossy().into_owned();
+        let (homedir, tmpdir) = if self.policy.deny_env {
+            (String::new(), "/tmp".to_owned())
+        } else {
+            (
+                std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned()),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+            )
+        };
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1);
@@ -593,21 +660,13 @@ impl HostServiceBroker {
         let rss_bytes = read_proc_rss_bytes();
         let hrtime_ns = self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-        let mut out = Vec::with_capacity(128);
-        out.extend_from_slice(&pid.to_le_bytes());
-        out.extend_from_slice(&ppid.to_le_bytes());
-        out.extend_from_slice(&uid.to_le_bytes());
-        out.extend_from_slice(&gid.to_le_bytes());
-        out.extend_from_slice(&cpus.to_le_bytes());
-        out.extend_from_slice(&totalmem.to_le_bytes());
-        out.extend_from_slice(&freemem.to_le_bytes());
-        out.extend_from_slice(&sys_uptime_sec.to_le_bytes());
-        out.extend_from_slice(&rss_bytes.to_le_bytes());
-        out.extend_from_slice(&hrtime_ns.to_le_bytes());
-        write_len16_str(&mut out, &hostname);
-        write_len16_str(&mut out, &homedir);
-        write_len16_str(&mut out, &tmpdir);
-        out
+        format!(
+            "{{\"pid\":{pid},\"ppid\":{ppid},\"uid\":{uid},\"gid\":{gid},\"cpus\":{cpus},\"totalmem\":{totalmem},\"freemem\":{freemem},\"uptime\":{sys_uptime_sec},\"rss\":{rss_bytes},\"hrtimeNs\":{hrtime_ns},\"hostname\":{},\"homedir\":{},\"tmpdir\":{}}}",
+            json_escape_str(&hostname),
+            json_escape_str(&homedir),
+            json_escape_str(&tmpdir),
+        )
+        .into_bytes()
     }
 
     fn handle_chdir(&self, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -616,6 +675,19 @@ impl HostServiceBroker {
         }
         let target = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 chdir path")?;
         let p = std::path::Path::new(target);
+        // Check lexical confinement BEFORE hitting the host filesystem so
+        // `chdir` cannot act as an existence oracle outside `--allow-read`.
+        if !self.policy.allow_read.is_empty() {
+            let lex = crate::normalize_lexical_path(p);
+            if !self
+                .policy
+                .allow_read
+                .iter()
+                .any(|root| lex.starts_with(root))
+            {
+                return Err("EPERM: directory outside allowed read roots".to_owned());
+            }
+        }
         let canon = std::fs::canonicalize(p).map_err(|e| format!("ENOENT: chdir failed: {e}"))?;
         if !canon.is_dir() {
             return Err("ENOTDIR: not a directory".to_owned());
@@ -647,11 +719,22 @@ fn err_frame(msg: &str) -> Vec<u8> {
     out
 }
 
-fn write_len16_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let len = b.len().min(u16::MAX as usize);
-    out.extend_from_slice(&(len as u16).to_le_bytes());
-    out.extend_from_slice(&b[..len]);
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 struct SliceReader<'a> {
@@ -838,7 +921,7 @@ fn handle_crypto_pbkdf2(body: &[u8]) -> Result<Vec<u8>, String> {
     let alg = normalize_hash_alg(r.read_len8_str()?);
     let iterations = r.read_u32()?;
     let keylen = r.read_u32()? as usize;
-    if iterations == 0 || keylen > 65_536 {
+    if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS || keylen > MAX_KDF_KEYLEN {
         return Err("invalid pbkdf2 parameters".to_owned());
     }
     let password = r.read_len32_bytes()?;
@@ -890,8 +973,16 @@ fn handle_crypto_scrypt(body: &[u8]) -> Result<Vec<u8>, String> {
     let n = r.read_u32()?;
     let block_size = r.read_u32()?;
     let parallel = r.read_u32()?;
-    if keylen > 65_536 || !n.is_power_of_two() || n < 2 {
+    if keylen > MAX_KDF_KEYLEN || !n.is_power_of_two() || n < 2 || block_size == 0 || parallel == 0
+    {
         return Err("invalid scrypt parameters".to_owned());
+    }
+    let work_mem = 128u64
+        .saturating_mul(u64::from(n))
+        .saturating_mul(u64::from(block_size))
+        .saturating_mul(u64::from(parallel));
+    if work_mem > MAX_SCRYPT_MEMORY_BYTES {
+        return Err("scrypt memory limit exceeded (max 64 MiB)".to_owned());
     }
     let log_n = n.trailing_zeros() as u8;
     let password = r.read_len32_bytes()?;

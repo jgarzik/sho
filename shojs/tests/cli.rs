@@ -995,3 +995,112 @@ describe('math suite', () => {
     );
     assert_eq!(String::from_utf8(deny_run.stdout).unwrap(), "EACCES\n");
 }
+
+#[test]
+fn fresh_eyes_security_and_parity_regressions() {
+    let tmp = TempDir::new("regressions");
+
+    // 1. CJS entry runs inside CommonJS wrapper (top-level `return`, `this === exports`, `require.main.id === '.'`).
+    let cjs_file = tmp.path().join("entry.cjs");
+    fs::write(
+        &cjs_file,
+        r#"
+const fs = require('node:fs');
+const os = require('node:os');
+const fd = fs.openSync(__filename, 'r');
+const fst = fs.fstatSync(fd);
+fs.closeSync(fd);
+console.log(JSON.stringify({
+  thisIsExports: this === exports,
+  mainId: require.main.id,
+  fstatSizeOk: fst.size > 0 && fst.isFile(),
+  realPid: process.pid > 1,
+  realTotalMem: os.totalmem() > 0,
+}));
+return;
+console.log('UNREACHABLE');
+"#,
+    )
+    .unwrap();
+    let out = run_shojs(&[cjs_file.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        r#"{"thisIsExports":true,"mainId":".","fstatSizeOk":true,"realPid":true,"realTotalMem":true}"#
+    );
+
+    // 2. Worker non-zero exit code + `--deny-fs` blocks file-backed Worker probe.
+    let worker_exit = run_shojs(
+        &[
+            "-e",
+            "const { Worker } = require('node:worker_threads'); const w = new Worker('process.exit(7);', { eval: true }); w.on('exit', (c) => console.log('code=' + c));",
+        ],
+        None,
+    );
+    assert!(
+        worker_exit.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&worker_exit.stderr)
+    );
+    assert_eq!(String::from_utf8(worker_exit.stdout).unwrap(), "code=7\n");
+
+    let worker_denied = run_shojs(
+        &[
+            "--deny-all",
+            "-e",
+            "const { Worker } = require('node:worker_threads'); try { new Worker('/etc/hostname'); console.log('LEAK'); } catch (e) { console.log(e.message.includes('EACCES')); }",
+        ],
+        None,
+    );
+    assert!(
+        worker_denied.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&worker_denied.stderr)
+    );
+    assert_eq!(String::from_utf8(worker_denied.stdout).unwrap(), "true\n");
+
+    // 3. `--deny-all --allow-net /tmp/...` permits Unix only and denies TCP.
+    let unix_only = run_shojs(
+        &[
+            "--deny-all",
+            "--allow-net",
+            tmp.path().to_str().unwrap(),
+            "-e",
+            "const net = require('node:net'); const s = net.createServer(); s.on('error', (e) => console.log(e.code)); s.listen(0, '127.0.0.1');",
+        ],
+        None,
+    );
+    assert!(
+        unix_only.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&unix_only.stderr)
+    );
+    assert_eq!(String::from_utf8(unix_only.stdout).unwrap(), "EACCES\n");
+
+    // 4. `fs.mkdirSync(..., { recursive: true })` succeeds inside `--deny-all --allow-write <subdir>`.
+    let nested_dir = tmp.path().join("a").join("b").join("c");
+    let mkdir_sandbox = run_shojs(
+        &[
+            "--deny-all",
+            "--allow-write",
+            tmp.path().to_str().unwrap(),
+            "-e",
+            &format!(
+                "const fs = require('node:fs'); fs.mkdirSync({:?}, {{ recursive: true }}); console.log(fs.existsSync({:?}));",
+                nested_dir.to_str().unwrap(),
+                nested_dir.to_str().unwrap()
+            ),
+        ],
+        None,
+    );
+    assert!(
+        mkdir_sandbox.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&mkdir_sandbox.stderr)
+    );
+    assert_eq!(String::from_utf8(mkdir_sandbox.stdout).unwrap(), "true\n");
+}
