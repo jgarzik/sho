@@ -1,0 +1,14 @@
+width=50%
+margin-top=1px
+margin-bottom=3px
+margin-left=2px
+padding-right=10px
+min-width=42px
+display=grid
+grid-template-columns=20px 1fr
+opacity=0.75
+height=60px
+position=relative
+background-color=rgb(255, 0, 0)
+color=rgb(17, 34, 51)
+font-size=20px
