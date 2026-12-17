@@ -10,7 +10,9 @@
 pub mod bindings;
 pub mod loader;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+
+use crate::fxhash::FxHashMap;
 
 use crate::host::{
     FS_OPEN_READ, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES,
@@ -236,11 +238,11 @@ pub struct NodeState {
     pub immediate_queue: VecDeque<ImmediateEntry>,
     pub next_immediate_id: u32,
     pub next_async_ud: u64,
-    pub async_ops: HashMap<u64, PendingAsyncOp>,
+    pub async_ops: FxHashMap<u64, PendingAsyncOp>,
     /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
     pub armed_timer_ud: Option<u64>,
     /// Cached JS references (`binding`, `internal`, hooks, `workerEventHandler`).
-    pub roots: HashMap<String, JsValue>,
+    pub roots: FxHashMap<String, JsValue>,
     /// `evt_rx` async recv `user_data` if currently armed.
     pub evt_rx_ud: Option<u64>,
     /// `parent_rx` async recv `user_data` if currently armed.
@@ -252,7 +254,7 @@ pub struct NodeState {
     /// Whether `parentPort` keeps this worker's event loop alive.
     pub parent_port_refed: bool,
     /// Per-context lexical bindings for `node:vm` keyed by live sandbox `GcRef`.
-    pub vm_lex_envs: HashMap<GcRef, Vec<(crate::value::SymId, JsValue, bool)>>,
+    pub vm_lex_envs: FxHashMap<GcRef, Vec<(crate::value::SymId, JsValue, bool)>>,
     /// Set once the entry CommonJS file has been executed (so REPL/subsequent calls run normally).
     pub entry_ran: bool,
     /// Bitmask of lazily loaded JS runtime bundles (bit `1 << bundle_id`).
@@ -291,15 +293,15 @@ impl NodeState {
             immediate_queue: VecDeque::new(),
             next_immediate_id: 1,
             next_async_ud: 1,
-            async_ops: HashMap::new(),
+            async_ops: FxHashMap::default(),
             armed_timer_ud: None,
-            roots: HashMap::new(),
+            roots: FxHashMap::default(),
             evt_rx_ud: None,
             parent_rx_ud: None,
             boot_ms: host_clock_now_ms() as f64,
             active_refed_workers: 0,
             parent_port_refed: false,
-            vm_lex_envs: HashMap::new(),
+            vm_lex_envs: FxHashMap::default(),
             entry_ran: false,
             loaded_bundles: 0,
             uncaught_error: None,

@@ -5,8 +5,8 @@
 //! `valueOf`, `message`, `name`) avoid string hashing and comparisons.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
+use crate::fxhash::FxHashMap;
 use crate::js_string::JsString;
 use crate::value::SymId;
 
@@ -150,7 +150,7 @@ const WELL_KNOWN: &[&str] = &[
 /// preserving lone UTF-16 surrogates losslessly) to dense [`SymId`]s.
 pub struct Interner {
     entries: Vec<Vec<u8>>,
-    map: HashMap<Vec<u8>, SymId>,
+    map: FxHashMap<Vec<u8>, SymId>,
 }
 
 impl Default for Interner {
@@ -162,8 +162,8 @@ impl Default for Interner {
 impl Interner {
     pub fn new() -> Self {
         let mut this = Self {
-            entries: Vec::with_capacity(64),
-            map: HashMap::with_capacity(64),
+            entries: Vec::with_capacity(256),
+            map: FxHashMap::with_capacity_and_hasher(256, Default::default()),
         };
         for &s in WELL_KNOWN {
             this.intern(s);
@@ -246,6 +246,13 @@ impl Interner {
                 .get(id.0 as usize)
                 .map(|b| JsString::from_wtf8_bytes(b))
         }
+    }
+
+    /// Returns the raw WTF-8 bytes for non-symbol `id`.
+    #[inline]
+    pub fn raw_bytes(&self, id: SymId) -> &[u8] {
+        debug_assert!(!id.is_symbol());
+        &self.entries[id.0 as usize]
     }
 
     /// Resolves string `id` to a Rust UTF-8 string (borrowing when valid UTF-8,

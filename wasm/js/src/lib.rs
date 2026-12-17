@@ -15,6 +15,7 @@ pub mod compiler;
 pub mod date;
 pub mod es_modern;
 pub mod ext;
+pub mod fxhash;
 pub mod gc;
 pub mod host;
 pub mod intern;

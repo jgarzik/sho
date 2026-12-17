@@ -11,7 +11,7 @@
 //! - Dynamic module compilation, linking, and automatic unloading over
 //!   `sho.ring_enter`.
 
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::abi::{
     BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
@@ -683,7 +683,7 @@ impl<'a> ModuleCompiler<'a> {
             false,
             false,
             false,
-            HashSet::new(),
+            HashSet::default(),
             outer_envs.to_vec(),
         );
         fc.ret_tmp_slot = fc.alloc_slot();
@@ -745,7 +745,7 @@ impl<'a> ModuleCompiler<'a> {
         stmts: &[Stmt],
         outer_envs: &[Vec<EnvVarInfo>],
     ) -> Result<FuncBody, String> {
-        let mut captured_names = HashSet::new();
+        let mut captured_names = HashSet::default();
         let mut arrow_uses_this = false;
         for s in stmts {
             collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
@@ -878,7 +878,7 @@ impl<'a> ModuleCompiler<'a> {
             .wasm
             .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
 
-        let mut captured_names = HashSet::new();
+        let mut captured_names = HashSet::default();
         let mut arrow_uses_this = false;
         for &(_, _, init, _) in instance_fields {
             if let Some(expr) = init {
@@ -1049,7 +1049,7 @@ impl<'a> ModuleCompiler<'a> {
     ) -> Result<FuncBody, String> {
         // Analyze names referenced inside nested functions to decide which
         // bindings must be heap-allocated in a `JsEnv` vs shadow-stack locals.
-        let mut captured_names = HashSet::new();
+        let mut captured_names = HashSet::default();
         let mut arrow_uses_this = false;
         for p in params {
             collect_captures_in_pattern(p, false, &mut captured_names, &mut arrow_uses_this);
@@ -2834,7 +2834,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     ) -> Option<(usize, u32)> {
         if env_vars.is_empty() && !force_env {
             self.scopes.push(ScopeFrame {
-                vars: HashMap::new(),
+                vars: HashMap::default(),
                 env_idx: None,
                 saved_env_local: None,
                 saved_env_slot: None,
@@ -2876,7 +2876,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         let env_idx = self.outer_envs.len() + self.local_envs.len();
         let mut infos = Vec::with_capacity(env_vars.len());
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for (i, (name, is_const)) in env_vars.into_iter().enumerate() {
             infos.push(EnvVarInfo {
                 name: name.clone(),
@@ -3265,7 +3265,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         // Deduplicate while preserving order.
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         var_names.retain(|n| seen.insert(n.clone()));
 
         // Top-level script lexical declarations (`let`/`const`/`class`) live in `global_lex`
@@ -3374,7 +3374,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Allocate remaining non-captured function bindings.
         let has_param_defaults = params.iter().any(pattern_has_default);
-        let mut param_names_set = HashSet::new();
+        let mut param_names_set = HashSet::default();
         if has_param_defaults {
             let mut pnames = Vec::new();
             for p in params {
@@ -3440,7 +3440,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         // Allocate top-level lexical bindings (`let`/`const`/`class`) in TDZ.
-        let mut lex_seen = HashSet::new();
+        let mut lex_seen = HashSet::default();
         for (n, is_const, is_fn) in &top_lex {
             if *is_fn {
                 continue;
@@ -4036,7 +4036,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn compile_block_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
         let lex = collect_block_lex_names(stmts);
-        let mut lex_seen = HashSet::new();
+        let mut lex_seen = HashSet::default();
         let mut env_vars = Vec::new();
         for (n, is_const, _) in &lex {
             if !lex_seen.insert(n.clone()) {
@@ -4644,7 +4644,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         for c in cases {
             lex.extend(collect_block_lex_names(&c.body));
         }
-        let mut lex_seen = HashSet::new();
+        let mut lex_seen = HashSet::default();
         let mut env_vars = Vec::new();
         for (n, is_const, _) in &lex {
             if !lex_seen.insert(n.clone()) {
@@ -5934,7 +5934,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             lex_decls.extend(collect_block_lex_names(&c.body));
         }
-        let mut lex_seen = HashSet::new();
+        let mut lex_seen = HashSet::default();
         let mut env_vars: Vec<(String, bool)> = Vec::new();
         for (n, is_const, _) in &lex_decls {
             if !lex_seen.insert(n.clone()) {
@@ -6906,7 +6906,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     Some(Vec::with_capacity(props.len()))
                 };
                 if let Some(keys) = &mut static_keys {
-                    let mut seen: HashSet<SymId> = HashSet::with_capacity(props.len());
+                    let mut seen: HashSet<SymId> =
+                        HashSet::with_capacity_and_hasher(props.len(), Default::default());
                     for p in props {
                         match p {
                             ObjProp::Prop(PropKey::Ident(k), _) if k != "__proto__" => {

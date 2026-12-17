@@ -8406,6 +8406,28 @@ mod tests {
         let out = json::stringify(&mut rt, parsed).unwrap().unwrap();
         assert_eq!(out, r#"{"a":1,"b":[true,null,"hi\nA😀"],"c":-35}"#);
 
+        // Negative zero, >15-digit integer precision, escapes, omitted undefineds,
+        // and canonical array-index key ordering on ordinary objects.
+        let neg_zero = json::parse(&mut rt, "-0").unwrap();
+        let nz = neg_zero.as_number().unwrap();
+        assert!(nz == 0.0 && nz.is_sign_negative());
+        assert_eq!(json::stringify(&mut rt, neg_zero).unwrap().unwrap(), "0");
+
+        let big_int = json::parse(&mut rt, "9007199254740991").unwrap();
+        assert_eq!(big_int.as_number(), Some(9_007_199_254_740_991.0));
+
+        let ordered = json::parse(&mut rt, r#"{"b":"x\"y\\z","10":10,"2":2,"0":0}"#).unwrap();
+        let sym_skip1 = rt.interner.intern("skip1");
+        let sym_skip2 = rt.interner.intern("skip2");
+        rt.set_property_sym(ordered, sym_skip1, JsValue::UNDEFINED, true)
+            .unwrap();
+        rt.set_property_sym(ordered, sym_skip2, JsValue::UNDEFINED, true)
+            .unwrap();
+        assert_eq!(
+            json::stringify(&mut rt, ordered).unwrap().unwrap(),
+            r#"{"0":0,"2":2,"10":10,"b":"x\"y\\z"}"#
+        );
+
         // Cycle throws TypeError.
         let cyc = rt.alloc_ordinary_object();
         let sym_self = rt.interner.intern("self");
