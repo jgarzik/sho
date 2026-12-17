@@ -17,6 +17,7 @@ use pkcs8::{AssociatedOid, DecodePrivateKey as Pkcs8DecodePrivateKey};
 use rand_core::{OsRng, RngCore};
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey};
 use rsa::pkcs8::DecodePrivateKey as RsaDecodePrivateKey;
+use rsa::traits::PublicKeyParts;
 use rustls::crypto::cipher::{
     self, AeadKey, BorrowedPayload, InboundOpaqueMessage, InboundPlainMessage, Iv, KeyBlockShape,
     MessageDecrypter, MessageEncrypter, NONCE_LEN, OutboundOpaqueMessage, OutboundPlainMessage,
@@ -38,7 +39,7 @@ use rustls_pki_types::{
 };
 use sec1::EcPrivateKey;
 use signature::hazmat::PrehashVerifier;
-use signature::{RandomizedSigner, SignatureEncoding, Signer as SigSigner, Verifier};
+use signature::{RandomizedSigner, SignatureEncoding, Signer as SigSigner};
 
 /// Builds the pure-Rust `rustls` crypto provider used by `shojs`.
 pub(crate) fn provider() -> CryptoProvider {
@@ -752,7 +753,7 @@ impl ActiveKeyExchange for X25519KeyExchange {
 }
 
 macro_rules! impl_nist_kx {
-    ($group_ty:ident, $kx_ty:ident, $named:expr, $secret:ty, $pubkey:ty) => {
+    ($group_ty:ident, $kx_ty:ident, $named:expr, $secret:ty, $pubkey:ty, $uncompressed_len:expr) => {
         #[derive(Debug)]
         struct $group_ty;
 
@@ -778,6 +779,10 @@ macro_rules! impl_nist_kx {
 
         impl ActiveKeyExchange for $kx_ty {
             fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
+                // RFC 8446 §4.2.8.2 / RFC 8422 §5.4.1 mandate uncompressed SEC1 points (`0x04 || X || Y`).
+                if peer.len() != $uncompressed_len || peer.first() != Some(&0x04) {
+                    return Err(PeerMisbehaved::InvalidKeyShare.into());
+                }
                 let their_pub = <$pubkey>::from_sec1_bytes(peer)
                     .map_err(|_| rustls::Error::from(PeerMisbehaved::InvalidKeyShare))?;
                 let shared = self.priv_key.diffie_hellman(&their_pub);
@@ -800,14 +805,16 @@ impl_nist_kx!(
     SecP256R1KeyExchange,
     NamedGroup::secp256r1,
     p256::ecdh::EphemeralSecret,
-    p256::PublicKey
+    p256::PublicKey,
+    65
 );
 impl_nist_kx!(
     SecP384R1,
     SecP384R1KeyExchange,
     NamedGroup::secp384r1,
     p384::ecdh::EphemeralSecret,
-    p384::PublicKey
+    p384::PublicKey,
+    97
 );
 
 const ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[&X25519, &SecP256R1, &SecP384R1];
@@ -907,7 +914,7 @@ impl SignatureVerificationAlgorithm for Ed25519Verify {
         let sig = ed25519_dalek::Signature::from_slice(signature).map_err(|_| InvalidSignature)?;
         ed25519_dalek::VerifyingKey::from_bytes(pk_bytes)
             .map_err(|_| InvalidSignature)?
-            .verify(message, &sig)
+            .verify_strict(message, &sig)
             .map_err(|_| InvalidSignature)
     }
 }
@@ -936,6 +943,10 @@ macro_rules! impl_rsa_verifier {
             ) -> Result<(), InvalidSignature> {
                 let pk =
                     rsa::PublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
+                // Enforce WebPKI >= 2048-bit RSA modulus floor (matching ring/aws-lc-rs).
+                if pk.n().bit_width() < 2048 {
+                    return Err(InvalidSignature);
+                }
                 pk.$method::<$hash>(message, signature)
                     .map_err(|_| InvalidSignature)
             }
@@ -1338,6 +1349,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
     use pkcs8::EncodePrivateKey as Pkcs8EncodePrivateKey;
     use rsa::Generate;
     use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
@@ -1586,6 +1598,57 @@ Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU\n\
         // Low-order all-zero X25519 peer public key must fail cleanly.
         let kx = X25519.start().unwrap();
         assert!(kx.complete(&[0u8; 32]).is_err());
+
+        // Compressed SEC1 ECDHE key shares (0x02/0x03) must be rejected per RFC 8446 §4.2.8.2.
+        let p256_sk = p256::ecdh::EphemeralSecret::random(&mut OsRng);
+        let p256_compressed = p256::PublicKey::from(&p256_sk).to_encoded_point(true);
+        assert_eq!(p256_compressed.as_bytes().len(), 33);
+        assert!(
+            SecP256R1
+                .start()
+                .unwrap()
+                .complete(p256_compressed.as_bytes())
+                .is_err()
+        );
+
+        let p384_sk = p384::ecdh::EphemeralSecret::random(&mut OsRng);
+        let p384_compressed = p384::PublicKey::from(&p384_sk).to_encoded_point(true);
+        assert_eq!(p384_compressed.as_bytes().len(), 49);
+        assert!(
+            SecP384R1
+                .start()
+                .unwrap()
+                .complete(p384_compressed.as_bytes())
+                .is_err()
+        );
+
+        // 1024-bit RSA keys must be rejected by the WebPKI >= 2048-bit floor.
+        struct TestOsRng;
+        impl rsa::rand_core::TryRng for TestOsRng {
+            type Error = core::convert::Infallible;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                Ok(OsRng.next_u32())
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                Ok(OsRng.next_u64())
+            }
+            fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+                OsRng.fill_bytes(dst);
+                Ok(())
+            }
+        }
+        impl rsa::rand_core::TryCryptoRng for TestOsRng {}
+        let weak_rsa =
+            rsa::PrivateKey::new(&mut TestOsRng, 1024).expect("1024-bit RSA test keygen");
+        let weak_pub_der = weak_rsa.to_public_key().to_pkcs1_der().unwrap();
+        let weak_sig = weak_rsa
+            .pkcs1v15_sign::<rsa::sha2::Sha256>(b"weak-key-msg")
+            .unwrap();
+        assert!(
+            RSA_PKCS1_SHA256
+                .verify_signature(weak_pub_der.as_bytes(), b"weak-key-msg", &weak_sig)
+                .is_err()
+        );
 
         // Short TLS 1.2 ChaCha20 record (< 16-byte tag) must return DecryptError, never panic.
         let mut dec = Tls12ChaCha20Poly1305.decrypter(AeadKey::from([0u8; 32]), &[0u8; 12]);

@@ -21,7 +21,7 @@ use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use cbc::{Decryptor as CbcDecryptor, Encryptor as CbcEncryptor};
 use chacha20poly1305::ChaCha20Poly1305;
 use ctr::Ctr128BE;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use flate2::Compression;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
@@ -477,7 +477,10 @@ struct SpawnedWorker {
 }
 
 impl SpawnedWorker {
-    fn shutdown(&mut self, cancel: bool, domain_timeout: Duration) {
+    /// Cancels/joins the guest domain and its outbound `tx_thread` without
+    /// blocking on `driver_thread` (which may be waiting for the parent domain
+    /// to drain `evt_rx`).
+    fn stop_domain_and_tx(&mut self, cancel: bool, domain_timeout: Duration) {
         self.to_worker_queue.take();
         if let Some(domain) = self.domain.take() {
             if cancel {
@@ -488,6 +491,10 @@ impl SpawnedWorker {
         if let Some(th) = self.tx_thread.take() {
             let _ = th.join();
         }
+    }
+
+    fn shutdown(&mut self, cancel: bool, domain_timeout: Duration) {
+        self.stop_domain_and_tx(cancel, domain_timeout);
         if let Some(th) = self.driver_thread.take() {
             let _ = th.join();
         }
@@ -522,6 +529,12 @@ pub(crate) struct HostServiceBroker {
     tls_sessions: SessionTable<TlsSession>,
     zlib_sessions: SessionTable<ZlibStreamSession>,
     workers: HashMap<u32, SpawnedWorker>,
+    /// Workers whose guest domains have been stopped via `terminate()` while
+    /// their `driver_thread` is still draining buffered events onto `evt_tx`.
+    /// Reaped once `finished` flips true or unconditionally on broker shutdown
+    /// (after the parent domain closes `evt_rx`), avoiding AB-BA deadlocks when
+    /// `evt_tx` is full during `worker.terminate()`.
+    draining_workers: Vec<SpawnedWorker>,
     next_worker_id: u32,
     spawn_ctx: Option<WorkerSpawnCtx>,
     parent_evt_tx: Option<ChannelEndpoint>,
@@ -541,6 +554,7 @@ impl HostServiceBroker {
             tls_sessions: SessionTable::new(MAX_TLS_SESSIONS, "too many concurrent TLS sessions"),
             zlib_sessions: SessionTable::new(MAX_ZLIB_SESSIONS, "too many concurrent zlib streams"),
             workers: HashMap::new(),
+            draining_workers: Vec::new(),
             next_worker_id: 1,
             spawn_ctx,
             parent_evt_tx,
@@ -560,9 +574,11 @@ impl HostServiceBroker {
                 break;
             }
         }
-        // Dropping `self.workers` triggers RAII `SpawnedWorker::drop` on every
-        // remaining worker, cancelling and joining all child domains & threads.
+        // Dropping `self.workers` and `self.draining_workers` triggers RAII
+        // `SpawnedWorker::drop` on every remaining worker after the parent
+        // domain has closed `svc_req` and `evt_rx`.
         self.workers.clear();
+        self.draining_workers.clear();
     }
 
     fn dispatch(&mut self, req: &[u8]) -> Vec<u8> {
@@ -769,6 +785,16 @@ impl HostServiceBroker {
     }
 
     fn reap_finished_workers(&mut self) {
+        let mut still_draining = Vec::new();
+        for mut w in self.draining_workers.drain(..) {
+            if w.finished.load(Ordering::Acquire) {
+                w.shutdown(false, Duration::from_millis(50));
+            } else {
+                still_draining.push(w);
+            }
+        }
+        self.draining_workers = still_draining;
+
         let done_ids: Vec<u32> = self
             .workers
             .iter()
@@ -943,10 +969,16 @@ impl HostServiceBroker {
     }
 
     fn handle_worker_terminate(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
+        self.reap_finished_workers();
         let mut r = SliceReader::new(body);
         let worker_id = r.read_u32()?;
         if let Some(mut w) = self.workers.remove(&worker_id) {
-            w.shutdown(true, Duration::from_secs(2));
+            w.stop_domain_and_tx(true, Duration::from_secs(2));
+            if w.finished.load(Ordering::Acquire) {
+                w.shutdown(false, Duration::from_millis(50));
+            } else {
+                self.draining_workers.push(w);
+            }
         }
         Ok(Vec::new())
     }
@@ -993,7 +1025,7 @@ impl HostServiceBroker {
         let p = std::path::Path::new(target);
         // Check lexical confinement BEFORE hitting the host filesystem so
         // `chdir` cannot act as an existence oracle outside `--allow-read`.
-        if !self.policy.allows_read(&normalize_lexical_path(p)) {
+        if !self.policy.allows_read_lexical(&normalize_lexical_path(p)) {
             return Err(ServiceError::new(
                 "EPERM: directory outside allowed read roots",
             ));
@@ -1020,7 +1052,7 @@ impl HostServiceBroker {
         let target = std::str::from_utf8(body)
             .map_err(|_| ServiceError::new("invalid UTF-8 realpath target"))?;
         let p = std::path::Path::new(target);
-        if !self.policy.allows_read(&normalize_lexical_path(p)) {
+        if !self.policy.allows_read_lexical(&normalize_lexical_path(p)) {
             return Err(ServiceError::new("EACCES: path outside allowed read roots"));
         }
         let canon = std::fs::canonicalize(p)
@@ -1519,7 +1551,7 @@ fn handle_crypto_verify(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let vk = VerifyingKey::from_bytes(&pk_arr)
         .map_err(|_| ServiceError::new("invalid Ed25519 public key"))?;
     let sig = Signature::from_bytes(&sig_arr);
-    Ok(vec![u8::from(vk.verify(data, &sig).is_ok())])
+    Ok(vec![u8::from(vk.verify_strict(data, &sig).is_ok())])
 }
 
 fn handle_crypto_dh(body: &[u8]) -> Result<Vec<u8>, ServiceError> {

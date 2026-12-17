@@ -1408,10 +1408,18 @@ impl Runtime {
             }
         }
         // Release child-realm export slots for swept `WrappedRealmFn` wrappers.
+        // If a live child realm is temporarily `.take()`n out on the Rust call
+        // stack, retain the slot and free it on the next GC once restored.
         let dead_child_fns: Vec<(u32, u32)> = std::mem::take(&mut self.heap.dead_wrapped_child_fns);
         for (realm_id, export_slot) in dead_child_fns {
             if let Some(Some(child)) = self.shadow_realms.get_mut(realm_id as usize) {
                 child.free_realm_export(export_slot);
+            } else if (realm_id as usize) < self.shadow_realms.len()
+                && !self.shadow_realm_free.contains(&realm_id)
+            {
+                self.heap
+                    .dead_wrapped_child_fns
+                    .push((realm_id, export_slot));
             }
         }
         // Reclaim dead `ParentRealmFn` slots from surviving child realms.

@@ -16,6 +16,9 @@ pub(crate) struct SandboxPolicy {
     pub(crate) deny_run: bool,
     pub(crate) deny_env: bool,
     pub(crate) allow_read: Vec<PathBuf>,
+    /// Original `(lexical, canonical)` root aliases when `--allow-read` or
+    /// `--allow-write` traverses a host symlink (e.g. `/var/run` -> `/run`).
+    pub(crate) allow_read_aliases: Vec<(PathBuf, PathBuf)>,
     pub(crate) allow_write: Vec<PathBuf>,
     pub(crate) allow_net: Vec<String>,
     pub(crate) allow_run: Vec<PathBuf>,
@@ -25,19 +28,30 @@ pub(crate) struct SandboxPolicy {
 
 impl SandboxPolicy {
     pub(crate) fn from_cli(cli: &Cli) -> Self {
-        let mut allow_read: Vec<PathBuf> = cli
-            .allow_read
-            .iter()
-            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| normalize_lexical_path(p)))
-            .collect();
-        let allow_write: Vec<PathBuf> = cli
-            .allow_write
-            .iter()
-            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| normalize_lexical_path(p)))
-            .collect();
-        for w in &allow_write {
-            if !allow_read.contains(w) {
-                allow_read.push(w.clone());
+        let mut allow_read = Vec::new();
+        let mut allow_read_aliases = Vec::new();
+        let mut allow_write = Vec::new();
+        for p in &cli.allow_read {
+            let lex = normalize_lexical_path(p);
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| lex.clone());
+            if !allow_read.contains(&canon) {
+                allow_read.push(canon.clone());
+            }
+            if lex != canon && !allow_read_aliases.iter().any(|(l, _)| l == &lex) {
+                allow_read_aliases.push((lex, canon));
+            }
+        }
+        for p in &cli.allow_write {
+            let lex = normalize_lexical_path(p);
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| lex.clone());
+            if !allow_write.contains(&canon) {
+                allow_write.push(canon.clone());
+            }
+            if !allow_read.contains(&canon) {
+                allow_read.push(canon.clone());
+            }
+            if lex != canon && !allow_read_aliases.iter().any(|(l, _)| l == &lex) {
+                allow_read_aliases.push((lex, canon));
             }
         }
         Self {
@@ -48,6 +62,7 @@ impl SandboxPolicy {
             deny_run: (cli.deny_all || cli.deny_run) && cli.allow_run.is_empty(),
             deny_env: (cli.deny_all || cli.deny_env) && cli.allow_env.is_empty(),
             allow_read,
+            allow_read_aliases,
             allow_write,
             allow_net: cli.allow_net.clone(),
             allow_run: cli.allow_run.clone(),
@@ -64,7 +79,25 @@ impl SandboxPolicy {
         self.allow_env.is_empty() || self.allow_env.iter().any(|allowed| allowed == key)
     }
 
-    /// Returns `true` if reading `path` (lexical or canonical) is permitted.
+    /// Returns `true` if a lexical path (prior to `fs::canonicalize`) falls
+    /// inside an allowed canonical or lexical root.
+    pub(crate) fn allows_read_lexical(&self, lex_path: &Path) -> bool {
+        if self.deny_fs {
+            return false;
+        }
+        if self.allow_read.is_empty() {
+            return true;
+        }
+        self.allow_read
+            .iter()
+            .any(|root| lex_path.starts_with(root))
+            || self
+                .allow_read_aliases
+                .iter()
+                .any(|(lex_root, _)| lex_path.starts_with(lex_root))
+    }
+
+    /// Returns `true` if a canonicalized path falls inside an allowed read root.
     pub(crate) fn allows_read(&self, path: &Path) -> bool {
         if self.deny_fs {
             return false;
@@ -128,6 +161,15 @@ impl SandboxPolicy {
                         .map_err(|e| format!("failed to preopen `{}`: {e}", dir.display()))?
                         .map_err(|e| e.to_string())?;
                     preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned(), true));
+                    for (lex, canon) in &self.allow_read_aliases {
+                        if canon == dir {
+                            preopened_dirs.push((
+                                h.raw(),
+                                lex.to_string_lossy().into_owned(),
+                                true,
+                            ));
+                        }
+                    }
                 }
                 for dir in &self.allow_read {
                     if self.allow_write.contains(dir) {
@@ -138,6 +180,15 @@ impl SandboxPolicy {
                         .map_err(|e| format!("failed to preopen `{}`: {e}", dir.display()))?
                         .map_err(|e| e.to_string())?;
                     preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned(), false));
+                    for (lex, canon) in &self.allow_read_aliases {
+                        if canon == dir {
+                            preopened_dirs.push((
+                                h.raw(),
+                                lex.to_string_lossy().into_owned(),
+                                false,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -216,7 +267,13 @@ pub(crate) fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy,
     let mut pol = NetPolicy::deny_all();
     for raw in rules {
         let s = raw.trim();
-        if s.is_empty() || s.eq_ignore_ascii_case("all") || s == "*" {
+        if s.is_empty() {
+            return Err(
+                "empty --allow-net rule (omit value or pass `--allow-net=all` for unrestricted network access)"
+                    .to_owned(),
+            );
+        }
+        if s.eq_ignore_ascii_case("all") || s == "*" {
             return Ok(NetPolicy::allow_all());
         }
         if s.eq_ignore_ascii_case("dns") {

@@ -315,7 +315,9 @@ mod tests {
         assert!(v6_pol.allows_ip_connect(true, "2001:db8::3".parse().unwrap(), 443));
         assert!(!v6_pol.allows_ip_connect(true, "2001:db8::3".parse().unwrap(), 80));
 
-        // Out-of-range CIDR prefix lengths must be rejected explicitly.
+        // Out-of-range CIDR prefix lengths and empty `--allow-net` rules must be rejected explicitly.
+        assert!(build_net_policy_from_rules(&["".to_owned()]).is_err());
+        assert!(build_net_policy_from_rules(&["   ".to_owned()]).is_err());
         assert!(build_net_policy_from_rules(&["10.0.0.0/33".to_owned()]).is_err());
         assert!(build_net_policy_from_rules(&["2001:db8::/129".to_owned()]).is_err());
         assert!(build_net_policy_from_rules(&["10.0.0.0/32".to_owned()]).is_ok());

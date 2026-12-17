@@ -449,7 +449,7 @@ pub(crate) fn spawn_worker_domain(
             raw_path.to_path_buf()
         };
         let lex = normalize_lexical_path(&joined);
-        if !ctx.policy.allows_read(&lex) {
+        if !ctx.policy.allows_read_lexical(&lex) {
             return Err("EACCES: worker script outside allowed read roots".to_owned());
         }
         let canon = fs::canonicalize(&lex)
@@ -465,6 +465,12 @@ pub(crate) fn spawn_worker_domain(
         );
         (body, Some(canon.to_string_lossy().into_owned()), esm)
     };
+
+    // Clone parent event channel BEFORE spawning the domain so failure here
+    // cannot leak a running domain or service thread.
+    let parent_evt_fwd = parent_evt_tx
+        .try_clone()
+        .ok_or_else(|| "parent worker event channel closed".to_owned())?;
 
     let argv = build_node_argv(
         if is_eval {
@@ -513,9 +519,6 @@ pub(crate) fn spawn_worker_domain(
     let (in_tx, out_rx, domain_handle, svc_thread) = node_domain.into_parts();
 
     // Forward worker->parent user messages unconditionally as `EVT_WORKER_MSG`.
-    let parent_evt_fwd = parent_evt_tx
-        .try_clone()
-        .ok_or_else(|| "parent worker event channel closed".to_owned())?;
     let fwd_thread = match std::thread::Builder::new()
         .name(format!("shojs-worker-fwd-{worker_id}"))
         .spawn(move || {
@@ -542,6 +545,10 @@ pub(crate) fn spawn_worker_domain(
     let finished = Arc::new(AtomicBool::new(false));
     let finished_bg = Arc::clone(&finished);
     let worker_entry_spec = entry_path;
+    // Keep `svc_thread` and `fwd_thread` recoverable if spawning `driver_thread`
+    // itself fails so no OS thread is ever detached on error.
+    let helper_threads = Arc::new(Mutex::new(Some((svc_thread, fwd_thread))));
+    let helper_threads_bg = Arc::clone(&helper_threads);
 
     let driver_thread = match std::thread::Builder::new()
         .name(format!("shojs-worker-run-{worker_id}"))
@@ -588,8 +595,12 @@ pub(crate) fn spawn_worker_domain(
             // Wait for the guest's `from_worker_tx` and `svc_req_tx` to close
             // as the domain exits, ensuring every queued `EVT_WORKER_MSG` is
             // delivered to `parent_evt_tx` strictly before `EVT_WORKER_ERR`/`EXIT`.
-            let _ = svc_thread.join();
-            let _ = fwd_thread.join();
+            if let Ok(mut slot) = helper_threads_bg.lock()
+                && let Some((svc_th, fwd_th)) = slot.take()
+            {
+                let _ = svc_th.join();
+                let _ = fwd_th.join();
+            }
             if let Some(err_msg) = err_opt {
                 send_worker_err(&parent_evt_tx, worker_id, &err_msg);
             }
@@ -599,6 +610,12 @@ pub(crate) fn spawn_worker_domain(
         Err(e) => {
             domain_handle.cancel();
             let _ = domain_handle.join_timeout(Duration::from_secs(2));
+            if let Ok(mut slot) = helper_threads.lock()
+                && let Some((svc_th, fwd_th)) = slot.take()
+            {
+                let _ = svc_th.join();
+                let _ = fwd_th.join();
+            }
             return Err(format!("failed to spawn worker driver: {e}"));
         }
     };

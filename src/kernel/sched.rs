@@ -888,7 +888,7 @@ impl Drop for BlockWaiterGuard {
         if self.armed {
             ACTIVE_FIBER.with(|cell| {
                 if let Some(ctx) = cell.borrow().as_ref() {
-                    *ctx.slot.state.lock().unwrap() = SchedState::Running;
+                    *lock_unpoisoned(&ctx.slot.state) = SchedState::Running;
                 }
             });
         }
@@ -912,7 +912,7 @@ pub(super) fn prepare_block_waiter() -> BlockPrep {
         let Some(ctx) = borrow.as_ref() else {
             return BlockPrep::NoActiveFiber;
         };
-        let mut st = ctx.slot.state.lock().unwrap();
+        let mut st = lock_unpoisoned(&ctx.slot.state);
         if ctx.slot.cancelled.load(Ordering::SeqCst) {
             return BlockPrep::Cancelled;
         }

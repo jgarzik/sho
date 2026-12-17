@@ -1244,4 +1244,120 @@ w.on('exit', (code) => {
         !epipe_stderr.contains("panicked at"),
         "stdout EPIPE caused a Rust panic: {epipe_stderr}"
     );
+
+    // 6. Worker flooding >64 messages before `worker.terminate()` must not AB-BA deadlock.
+    let flood_terminate = tmp.path().join("worker_flood_terminate.cjs");
+    fs::write(
+        &flood_terminate,
+        r#"
+const { Worker } = require('node:worker_threads');
+const w = new Worker(`
+  const { parentPort } = require('node:worker_threads');
+  for (let i = 0; i < 128; i++) parentPort.postMessage('msg-' + i);
+  setInterval(() => {}, 1000);
+`, { eval: true });
+setTimeout(async () => {
+  await w.terminate();
+  console.log('TERMINATE_FLOOD_OK');
+  process.exit(0);
+}, 50);
+"#,
+    )
+    .unwrap();
+    let flood_out = run_shojs(&[flood_terminate.to_str().unwrap()], None);
+    assert!(
+        flood_out.status.success(),
+        "worker flood+terminate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&flood_out.stdout),
+        String::from_utf8_lossy(&flood_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(flood_out.stdout).unwrap(),
+        "TERMINATE_FLOOD_OK\n"
+    );
+
+    // 7. Cyclic package.json `#imports` must throw cleanly without stack overflow.
+    let cyc_dir = tmp.path().join("cyclic_pkg");
+    fs::create_dir_all(&cyc_dir).unwrap();
+    fs::write(
+        cyc_dir.join("package.json"),
+        r##"{"name":"cyc","imports":{"#a":"#b","#b":"#a"}}"##,
+    )
+    .unwrap();
+    let cyc_entry = cyc_dir.join("index.cjs");
+    fs::write(
+        &cyc_entry,
+        r#"
+try {
+  require('#a');
+  process.exit(2);
+} catch (e) {
+  if (e.code === 'ERR_PACKAGE_IMPORT_NOT_DEFINED') {
+    console.log('CYCLIC_IMPORTS_CAUGHT');
+  } else {
+    console.error('unexpected error:', e);
+    process.exit(3);
+  }
+}
+"#,
+    )
+    .unwrap();
+    let cyc_out = run_shojs(&[cyc_entry.to_str().unwrap()], None);
+    assert!(
+        cyc_out.status.success(),
+        "cyclic #imports test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cyc_out.stdout),
+        String::from_utf8_lossy(&cyc_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(cyc_out.stdout).unwrap(),
+        "CYCLIC_IMPORTS_CAUGHT\n"
+    );
+
+    // 8. Symlinked `--allow-read` root must work with `fs.realpathSync` and `process.chdir`.
+    let real_root = tmp.path().join("real_root");
+    let link_root = tmp.path().join("link_root");
+    fs::create_dir_all(&real_root).unwrap();
+    fs::write(real_root.join("hello.txt"), "hi").unwrap();
+    std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+    let sym_script = real_root.join("sym_check.cjs");
+    fs::write(
+        &sym_script,
+        format!(
+            r#"
+const fs = require('node:fs');
+const assert = require('node:assert');
+process.chdir({link:?});
+const rp = fs.realpathSync({link_file:?});
+assert.strictEqual(rp, {real_file:?});
+console.log('SYMLINK_ALLOW_READ_OK');
+"#,
+            link = link_root.to_str().unwrap(),
+            link_file = link_root.join("hello.txt").to_str().unwrap(),
+            real_file = fs::canonicalize(real_root.join("hello.txt"))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+    let sym_out = run_shojs(
+        &[
+            "--deny-all",
+            "--allow-read",
+            link_root.to_str().unwrap(),
+            sym_script.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        sym_out.status.success(),
+        "symlink --allow-read test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sym_out.stdout),
+        String::from_utf8_lossy(&sym_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(sym_out.stdout).unwrap(),
+        "SYMLINK_ALLOW_READ_OK\n"
+    );
 }

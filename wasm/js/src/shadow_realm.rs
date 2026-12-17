@@ -587,61 +587,73 @@ pub fn call_wrapped_parent_fn(
         return Err(JsThrow);
     };
 
-    // Push each transferred argument onto `parent.shadow` immediately as it is
-    // allocated so GC triggered by a later argument cannot sweep an earlier one.
-    let saved_sp = parent.shadow.sp();
-    let mut wrapped_args = Vec::with_capacity(args.len());
-    for &a in args {
-        let prim = match transfer_primitive(child_rt, parent, a) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                parent.shadow.pop_to(saved_sp);
-                child_rt.throw_type_error(
-                    "WrappedFunction cannot transfer non-callable object to parent realm",
-                );
-                return Err(JsThrow);
-            }
-            Err(JsThrow) => {
-                parent.shadow.pop_to(saved_sp);
-                return Err(JsThrow);
-            }
-        };
-        if parent.shadow.push(prim).is_none() {
-            parent.shadow.pop_to(saved_sp);
-            child_rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
-        wrapped_args.push(prim);
-    }
-
-    let call_res: Result<JsValue, String> = match parent.call_value(
-        JsValue::from_object(target_in_parent),
-        JsValue::UNDEFINED,
-        &wrapped_args,
-    ) {
-        Ok(v) => Ok(v),
-        Err(JsThrow) => {
-            let exc = parent.pending_exception;
-            parent.pending_exception = JsValue::UNDEFINED;
-            Err(parent.format_display(exc))
-        }
-    };
-    parent.shadow.pop_to(saved_sp);
-
-    match call_res {
-        Ok(val) => {
-            if parent.shadow.push(val).is_none() {
+    // Push each transferred argument onto `parent.shadow` via an RAII scope
+    // so GC triggered by a later argument cannot sweep an earlier one and any
+    // early error return automatically restores `parent.shadow`.
+    let call_res: Result<JsValue, String> = {
+        let mut parent_scope = parent.shadow_scope();
+        let mut wrapped_args = Vec::with_capacity(args.len());
+        for &a in args {
+            let prim = match transfer_primitive(child_rt, &mut parent_scope, a) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    child_rt.throw_type_error(
+                        "WrappedFunction cannot transfer non-callable object to parent realm",
+                    );
+                    return Err(JsThrow);
+                }
+                Err(JsThrow) => {
+                    let exc = parent_scope.pending_exception;
+                    parent_scope.pending_exception = JsValue::UNDEFINED;
+                    let msg = parent_scope.format_display(exc);
+                    if msg.starts_with("RangeError") {
+                        child_rt.throw_range_error(&msg);
+                    } else {
+                        child_rt.throw_type_error(&format!(
+                            "WrappedFunction argument transfer failed: {msg}"
+                        ));
+                    }
+                    return Err(JsThrow);
+                }
+            };
+            if parent_scope.root(prim).is_err() {
+                parent_scope.pending_exception = JsValue::UNDEFINED;
                 child_rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            let out = if let Some(prim) = transfer_primitive(parent, child_rt, val)? {
+            wrapped_args.push(prim);
+        }
+
+        match parent_scope.call_value(
+            JsValue::from_object(target_in_parent),
+            JsValue::UNDEFINED,
+            &wrapped_args,
+        ) {
+            Ok(v) => Ok(v),
+            Err(JsThrow) => {
+                let exc = parent_scope.pending_exception;
+                parent_scope.pending_exception = JsValue::UNDEFINED;
+                Err(parent_scope.format_display(exc))
+            }
+        }
+    };
+
+    match call_res {
+        Ok(val) => {
+            let mut parent_scope = parent.shadow_scope();
+            if parent_scope.root(val).is_err() {
+                parent_scope.pending_exception = JsValue::UNDEFINED;
+                child_rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            if let Some(prim) = transfer_primitive(&parent_scope, child_rt, val)? {
                 Ok(prim)
-            } else if parent.is_callable(val)
+            } else if parent_scope.is_callable(val)
                 && let Some(tref) = val.as_object_ref()
             {
-                let slot = parent.alloc_realm_export(tref);
+                let slot = parent_scope.alloc_realm_export(tref);
                 child_rt.parent_export_slots.push(slot);
-                let (len, name) = wrapped_fn_meta(parent, tref);
+                let (len, name) = wrapped_fn_meta(&mut parent_scope, tref);
                 Ok(alloc_wrapped_fn(
                     child_rt,
                     JsFunction::ParentRealmFn { export_slot: slot },
@@ -653,9 +665,7 @@ pub fn call_wrapped_parent_fn(
                     "WrappedFunction cannot return non-callable object across boundary",
                 );
                 Err(JsThrow)
-            };
-            parent.shadow.pop_to(saved_sp);
-            out
+            }
         }
         Err(msg) => {
             child_rt.throw_type_error(&format!("WrappedFunction callback threw: {msg}"));

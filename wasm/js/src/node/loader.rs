@@ -598,6 +598,9 @@ fn split_package_specifier(spec: &str) -> (&str, String) {
     }
 }
 
+/// Maximum recursive specifier resolution depth for cyclic `package.json` `"imports"`.
+const MAX_RESOLVE_DEPTH: usize = 32;
+
 /// Unified Node.js CJS & ESM module specifier resolver handling built-ins,
 /// package `#imports`, relative/absolute paths, and `node_modules` packages
 /// with strict `package.json` `"exports"` encapsulation.
@@ -607,6 +610,22 @@ pub fn resolve_module(
     parent_dir: &str,
     is_esm: bool,
 ) -> Result<String, ResolveError> {
+    resolve_module_inner(rt, request, parent_dir, is_esm, 0)
+}
+
+fn resolve_module_inner(
+    rt: &mut Runtime,
+    request: &str,
+    parent_dir: &str,
+    is_esm: bool,
+    depth: usize,
+) -> Result<String, ResolveError> {
+    if depth >= MAX_RESOLVE_DEPTH {
+        return Err(ResolveError {
+            code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            message: format!("Package import recursion limit exceeded for '{request}'"),
+        });
+    }
     if request.starts_with("node:") {
         return Ok(request.to_owned());
     }
@@ -652,7 +671,7 @@ pub fn resolve_module(
                         }
                     } else {
                         // Package `#imports` can remap to a bare dependency or built-in.
-                        return resolve_module(rt, &target, &cur, is_esm);
+                        return resolve_module_inner(rt, &target, &cur, is_esm, depth + 1);
                     }
                 }
                 break;
