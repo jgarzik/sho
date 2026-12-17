@@ -1,8 +1,8 @@
-//! WebAssembly runtime state (`VmCtx`, `Instance`, host imports, and helpers).
+//! WebAssembly runtime state (`Store`, `VmCtx`, `Instance`, host imports, and helpers).
 //!
-//! Each [`Instance`] owns isolated linear memories, globals, tables, and
-//! passive data/element segments while sharing immutable compiled machine code
-//! via `Arc<CompiledModule>`.
+//! Each [`Store`] owns isolated linear memories, globals, tables, WasmGC heap,
+//! and passive data/element segments for its [`InstanceId`]s while sharing
+//! immutable compiled machine code via `Arc<CompiledModule>`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -182,7 +182,7 @@ impl Val {
     }
 
     #[inline]
-    pub fn to_raw(self) -> RawVal {
+    pub(crate) fn to_raw(self) -> RawVal {
         RawVal(match self {
             Self::I32(v) => u64::from(v as u32),
             Self::I64(v) => v as u64,
@@ -636,93 +636,15 @@ impl<'a> HostCaller<'a> {
             imports.add_instance("env", self.store, caller_inst);
         }
 
-        // Locate the caller's exported `funcref` table if the dynamic module exports functions.
-        let num_exported_funcs = compiled.exported_func_count();
-        let target_table_addr = if num_exported_funcs > 0 {
-            let addr = find_caller_funcref_table(self.store, caller_inst)
-                .ok_or_else(|| LinkError::ExportNotFound("__indirect_function_table".to_owned()))?;
-            Some(addr)
-        } else {
-            None
-        };
-
-        // Instantiate inside the caller's Store and execute `start` (if any).
-        let new_inst = self.store.instantiate_unstarted(compiled, &imports)?;
-        if let Err(trap) = self.store.run_start(new_inst) {
-            return Err(LinkError::Trap(trap));
-        }
-
-        // Collect all exported `FuncHandle`s of the new instance in export order.
-        let exported_funcs: Vec<u32> = self
-            .store
-            .exports(new_inst)
-            .into_iter()
-            .filter_map(|(_, ev)| match ev {
-                ExternVal::Func(h) => Some(h.id),
-                _ => None,
-            })
-            .collect();
-
-        // Re-validate table capacity & limits AFTER `instantiate_unstarted` and
-        // `run_start` (closing TOCTOU windows) and reserve upfront so slot
-        // registration is atomic and infallible.
-        let mut slots = Vec::with_capacity(exported_funcs.len());
-        if let Some(table_addr) = target_table_addr {
-            let reusable = free_slots.iter().filter(|&&(t, _)| t == table_addr).count();
-            let growth_needed = exported_funcs.len().saturating_sub(reusable);
-            if growth_needed > 0 {
-                let tab = &mut self.store.tables[table_addr as usize];
-                let new_len = (tab.elems.len() as u64)
-                    .checked_add(growth_needed as u64)
-                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                // Wire ABI reports slot indices as `u32`, so enforce `u32::MAX` even on Table64.
-                if new_len > u64::from(u32::MAX) {
-                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
-                }
-                if let Some(max) = tab.max
-                    && new_len > max
-                {
-                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
-                }
-                let growth_u32 = u32::try_from(growth_needed)
-                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-                let new_total = self
-                    .store
-                    .total_table_elements
-                    .checked_add(growth_u32)
-                    .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-                if new_total > self.store.max_table_elements {
-                    return Err(LinkError::Memory(MemoryError::LimitExceeded));
-                }
-                tab.elems
-                    .try_reserve(growth_needed)
-                    .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
-            }
-            let tab = &mut self.store.tables[table_addr as usize];
-            for func_addr in exported_funcs {
-                let slot_idx =
-                    if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
-                        let (_, slot_idx) = free_slots.swap_remove(pos);
-                        tab.elems[slot_idx as usize] = RawVal(u64::from(func_addr));
-                        slot_idx
-                    } else {
-                        let slot_idx = tab.elems.len() as u32;
-                        tab.elems.push(RawVal(u64::from(func_addr)));
-                        self.store.total_table_elements += 1;
-                        slot_idx
-                    };
-                funcref_slot_cache
-                    .entry((table_addr, func_addr))
-                    .or_insert(slot_idx);
-                slots.push(slot_idx);
-            }
-            tab.sync_view();
-        }
-
-        self.store.sync_runtime_pointers();
+        let res = self.instantiate_with_explicit_imports(
+            compiled,
+            &imports,
+            free_slots,
+            funcref_slot_cache,
+        )?;
         Ok(DynamicInstResult {
-            table_addr: target_table_addr,
-            slots,
+            table_addr: res.table_addr,
+            slots: res.func_slots,
         })
     }
 
@@ -3555,11 +3477,212 @@ impl Store {
             }));
         }
 
-        // Phase 3 (infallible): Commit imports, memories, functions, globals,
-        // tables, and `VmCtx`. No `?` may appear below until `self.instances.push`.
-        let instance_id = self.instances.len() as u32;
+        // Phase 2b (fallible): Pre-evaluate all dynamic constant expressions
+        // (globals, tables, elem segments, active elem/data offsets) BEFORE
+        // mutating `self.funcs`/`self.memories`/`self.globals`/`self.tables`
+        // or allocating `VmCtx`, so `GcQuotaExceeded` leaves `Store` untouched
+        // with zero dangling `vmctx_ptr`s.
         let num_imported_funcs = pending_funcs.len();
         let total_module_funcs = compiled.func_ptrs().len();
+        let mut predicted_func_addrs: Vec<u32> = Vec::with_capacity(total_module_funcs);
+        {
+            let mut next_func_addr = self.funcs.len() as u32;
+            for pending in &pending_funcs {
+                match pending {
+                    PendingFuncImport::Existing(addr) => predicted_func_addrs.push(*addr),
+                    PendingFuncImport::NewHost(..) => {
+                        predicted_func_addrs.push(next_func_addr);
+                        next_func_addr += 1;
+                    }
+                }
+            }
+            for _ in num_imported_funcs..total_module_funcs {
+                predicted_func_addrs.push(next_func_addr);
+                next_func_addr += 1;
+            }
+        }
+
+        struct PreparedDynamicInits {
+            global_vals: Vec<ValSlot>,
+            table_inits: Vec<RawVal>,
+            elem_segments: Vec<Option<Cow<'static, [RawVal]>>>,
+            active_elems: Vec<(usize, u64, Vec<RawVal>)>,
+            data_segments: Vec<Option<Cow<'static, [u8]>>>,
+            active_data: Vec<(usize, u64, Cow<'static, [u8]>)>,
+        }
+
+        let temp_root_base = self.active_temp_roots.len();
+        let prepared_dynamic: Option<PreparedDynamicInits> = match compiled.backing() {
+            CompiledBacking::Dynamic(d) => {
+                let module = d.validated.module();
+                let mut init_global_vals: Vec<ValSlot> =
+                    Vec::with_capacity(imported_globals.len() + module.globals.len());
+                for &addr in &imported_globals {
+                    init_global_vals.push(self.globals[addr as usize].val);
+                }
+
+                let mut predicted_table_ids: Vec<u32> =
+                    Vec::with_capacity(imported_tables.len() + local_table_count);
+                predicted_table_ids.extend_from_slice(&imported_tables);
+                let base_table_addr = self.tables.len() as u32;
+                for i in 0..local_table_count {
+                    predicted_table_ids.push(base_table_addr + i as u32);
+                }
+
+                let mut predicted_memory_ids: Vec<u32> =
+                    Vec::with_capacity(imported_mems.len() + new_memories.len());
+                predicted_memory_ids.extend_from_slice(&imported_mems);
+                let base_mem_addr = self.memories.len() as u32;
+                for i in 0..new_memories.len() {
+                    predicted_memory_ids.push(base_mem_addr + i as u32);
+                }
+
+                let eval_res = (|| -> Result<PreparedDynamicInits, LinkError> {
+                    let mut global_vals = Vec::with_capacity(module.globals.len());
+                    for g in &module.globals {
+                        let val = self.eval_const_expr_with_gc_retry(
+                            &g.init,
+                            &init_global_vals,
+                            &predicted_func_addrs,
+                            &store_type_ids,
+                        )?;
+                        self.active_temp_roots.push(val.as_raw());
+                        init_global_vals.push(val);
+                        global_vals.push(val);
+                    }
+
+                    let mut table_inits = Vec::with_capacity(module.tables.len());
+                    for td in &module.tables {
+                        let init_val = match &td.init {
+                            Some(expr) => {
+                                let raw = self
+                                    .eval_const_expr_with_gc_retry(
+                                        expr,
+                                        &init_global_vals[..imported_globals.len()],
+                                        &predicted_func_addrs,
+                                        &store_type_ids,
+                                    )?
+                                    .as_raw();
+                                self.active_temp_roots.push(raw);
+                                raw
+                            }
+                            None => RawVal::NULL_REF,
+                        };
+                        table_inits.push(init_val);
+                    }
+
+                    let mut elem_segments = Vec::with_capacity(module.elements.len());
+                    let mut active_elems = Vec::new();
+                    for seg in &module.elements {
+                        let values: Vec<RawVal> = match &seg.items {
+                            ElemItems::FuncIndices(idxs) => idxs
+                                .iter()
+                                .map(|&i| RawVal(u64::from(predicted_func_addrs[i as usize])))
+                                .collect(),
+                            ElemItems::Exprs(exprs) => {
+                                let mut vals = Vec::with_capacity(exprs.len());
+                                for e in exprs {
+                                    let raw = self
+                                        .eval_const_expr_with_gc_retry(
+                                            e,
+                                            &init_global_vals,
+                                            &predicted_func_addrs,
+                                            &store_type_ids,
+                                        )?
+                                        .as_raw();
+                                    self.active_temp_roots.push(raw);
+                                    vals.push(raw);
+                                }
+                                vals
+                            }
+                        };
+                        match &seg.mode {
+                            ElemMode::Active { table_idx, offset } => {
+                                let t_idx = *table_idx as usize;
+                                let t_addr = predicted_table_ids[t_idx] as usize;
+                                let raw_off = self
+                                    .eval_const_expr_with_gc_retry(
+                                        offset,
+                                        &init_global_vals,
+                                        &predicted_func_addrs,
+                                        &store_type_ids,
+                                    )?
+                                    .as_u64();
+                                let is_64 = if t_idx < imported_tables.len() {
+                                    self.tables[t_addr].is_64
+                                } else {
+                                    module.tables[t_idx - imported_tables.len()].ty.limits.is_64
+                                };
+                                let off = if is_64 {
+                                    raw_off
+                                } else {
+                                    u64::from(raw_off as u32)
+                                };
+                                active_elems.push((t_addr, off, values));
+                                elem_segments.push(None);
+                            }
+                            ElemMode::Passive => elem_segments.push(Some(Cow::Owned(values))),
+                            ElemMode::Declarative => elem_segments.push(None),
+                        }
+                    }
+
+                    let mut data_segments = Vec::with_capacity(module.data.len());
+                    let mut active_data = Vec::new();
+                    for seg in &module.data {
+                        match &seg.mode {
+                            DataMode::Active { mem_idx, offset } => {
+                                let m_idx = *mem_idx as usize;
+                                let m_addr = predicted_memory_ids[m_idx] as usize;
+                                let raw_off = self
+                                    .eval_const_expr_with_gc_retry(
+                                        offset,
+                                        &init_global_vals,
+                                        &predicted_func_addrs,
+                                        &store_type_ids,
+                                    )?
+                                    .as_u64();
+                                let is_64 = if m_idx < imported_mems.len() {
+                                    self.memories[m_addr].is_64
+                                } else {
+                                    new_memories[m_idx - imported_mems.len()].is_64
+                                };
+                                let off = if is_64 {
+                                    raw_off
+                                } else {
+                                    u64::from(raw_off as u32)
+                                };
+                                active_data.push((m_addr, off, Cow::Owned(seg.data.clone())));
+                                data_segments.push(None);
+                            }
+                            DataMode::Passive => {
+                                data_segments.push(Some(Cow::Owned(seg.data.clone())));
+                            }
+                        }
+                    }
+
+                    Ok(PreparedDynamicInits {
+                        global_vals,
+                        table_inits,
+                        elem_segments,
+                        active_elems,
+                        data_segments,
+                        active_data,
+                    })
+                })();
+                match eval_res {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        self.active_temp_roots.truncate(temp_root_base);
+                        return Err(e);
+                    }
+                }
+            }
+            CompiledBacking::Static(_) => None,
+        };
+
+        // Phase 3 (infallible): Commit imports, memories, functions, globals,
+        // tables, and `VmCtx`. Zero `?` may appear below until `self.instances.push`.
+        let instance_id = self.instances.len() as u32;
         let mut func_addrs: Vec<u32> = Vec::with_capacity(total_module_funcs);
         let mut import_targets: Vec<ResolvedFunc> = Vec::with_capacity(num_imported_funcs);
 
@@ -3675,13 +3798,10 @@ impl Store {
             self.code_ranges.push(code_range);
         }
 
-        // Evaluate globals, allocate local tables, and prepare segments.
-        let mut init_global_vals: Vec<ValSlot> = Vec::with_capacity(imported_globals.len() + 8);
-        let mut global_ids: Vec<u32> = Vec::new();
-        for &addr in &imported_globals {
-            init_global_vals.push(self.globals[addr as usize].val);
-            global_ids.push(addr);
-        }
+        // Commit pre-evaluated globals, allocate local tables, and attach segments.
+        debug_assert_eq!(func_addrs, predicted_func_addrs);
+        let mut global_ids: Vec<u32> = Vec::with_capacity(imported_globals.len() + 8);
+        global_ids.extend_from_slice(&imported_globals);
 
         let mut table_ids: Vec<u32> = Vec::with_capacity(imported_tables.len() + local_table_count);
         table_ids.extend_from_slice(&imported_tables);
@@ -3699,21 +3819,13 @@ impl Store {
         match compiled.backing() {
             CompiledBacking::Dynamic(d) => {
                 let module = d.validated.module();
+                let prepared = prepared_dynamic.expect("prepared dynamic inits");
 
-                for g in &module.globals {
-                    let val = eval_const_expr_gc(
-                        &g.init,
-                        &init_global_vals,
-                        &func_addrs,
-                        &store_type_ids,
-                        &self.types,
-                        &mut self.gc,
-                    )?;
+                for (g, val) in module.globals.iter().zip(prepared.global_vals) {
                     let canon_val_type = self
                         .types
                         .resolve_val_type(g.ty.val_type, &store_type_ids)
                         .expect("validated global val type");
-                    init_global_vals.push(val);
                     let addr = self.globals.len() as u32;
                     self.globals.push(Box::new(GlobalEntity {
                         val,
@@ -3759,19 +3871,7 @@ impl Store {
                     tag_ids.push(addr);
                 }
 
-                for td in &module.tables {
-                    let init_val = match &td.init {
-                        Some(expr) => eval_const_expr_gc(
-                            expr,
-                            &init_global_vals[..imported_globals.len()],
-                            &func_addrs,
-                            &store_type_ids,
-                            &self.types,
-                            &mut self.gc,
-                        )?
-                        .as_raw(),
-                        None => RawVal::NULL_REF,
-                    };
+                for (td, init_val) in module.tables.iter().zip(prepared.table_inits) {
                     let canon_elem_type = self
                         .types
                         .resolve_ref_type(td.ty.elem_type, &store_type_ids)
@@ -3793,83 +3893,12 @@ impl Store {
                 }
                 self.total_table_elements = new_total_tab_elems;
 
-                let mut segs = Vec::with_capacity(module.elements.len());
-                for seg in &module.elements {
-                    let values: Vec<RawVal> = match &seg.items {
-                        ElemItems::FuncIndices(idxs) => idxs
-                            .iter()
-                            .map(|&i| RawVal(u64::from(func_addrs[i as usize])))
-                            .collect(),
-                        ElemItems::Exprs(exprs) => {
-                            let mut vals = Vec::with_capacity(exprs.len());
-                            for e in exprs {
-                                vals.push(
-                                    eval_const_expr_gc(
-                                        e,
-                                        &init_global_vals,
-                                        &func_addrs,
-                                        &store_type_ids,
-                                        &self.types,
-                                        &mut self.gc,
-                                    )?
-                                    .as_raw(),
-                                );
-                            }
-                            vals
-                        }
-                    };
-                    match &seg.mode {
-                        ElemMode::Active { table_idx, offset } => {
-                            let t_addr = table_ids[*table_idx as usize] as usize;
-                            let raw_off = eval_const_expr_gc(
-                                offset,
-                                &init_global_vals,
-                                &func_addrs,
-                                &store_type_ids,
-                                &self.types,
-                                &mut self.gc,
-                            )?
-                            .as_u64();
-                            let off = if self.tables[t_addr].is_64 {
-                                raw_off
-                            } else {
-                                u64::from(raw_off as u32)
-                            };
-                            active_elems_to_apply.push((t_addr, off, values));
-                            segs.push(None);
-                        }
-                        ElemMode::Passive => segs.push(Some(Cow::Owned(values))),
-                        ElemMode::Declarative => segs.push(None),
-                    }
-                }
-                elem_segments = segs;
-
-                let mut dsegs = Vec::with_capacity(module.data.len());
-                for seg in &module.data {
-                    match &seg.mode {
-                        DataMode::Active { mem_idx, offset } => {
-                            let m_addr = memory_ids[*mem_idx as usize] as usize;
-                            let raw_off = eval_const_expr_gc(
-                                offset,
-                                &init_global_vals,
-                                &func_addrs,
-                                &store_type_ids,
-                                &self.types,
-                                &mut self.gc,
-                            )?
-                            .as_u64();
-                            let off = if self.memories[m_addr].is_64 {
-                                raw_off
-                            } else {
-                                u64::from(raw_off as u32)
-                            };
-                            active_data_to_apply.push((m_addr, off, Cow::Owned(seg.data.clone())));
-                            dsegs.push(None);
-                        }
-                        DataMode::Passive => dsegs.push(Some(Cow::Owned(seg.data.clone()))),
-                    }
-                }
-                data_segments = dsegs;
+                active_elems_to_apply = prepared.active_elems;
+                elem_segments = prepared.elem_segments;
+                active_data_to_apply = prepared.active_data;
+                data_segments = prepared.data_segments;
+                // All pre-evaluated GC objects are now rooted in globals/tables/elem_segments.
+                self.active_temp_roots.truncate(temp_root_base);
 
                 let max_struct_fields = module
                     .types
@@ -4445,13 +4474,11 @@ impl Store {
         }
         match outcome {
             Ok(Ok(())) => {
-                let result_canons: Vec<CanonValType> =
-                    self.funcs[func_addr as usize].canon_ty.results.to_vec();
-                let result_vts: Vec<ValType> = self.funcs[func_addr as usize].ty.results.clone();
+                let func = &self.funcs[func_addr as usize];
                 for (i, ((&val, &canon_ty), &vt)) in results
                     .iter()
-                    .zip(result_canons.iter())
-                    .zip(result_vts.iter())
+                    .zip(func.canon_ty.results.iter())
+                    .zip(func.ty.results.iter())
                     .enumerate()
                 {
                     if let Err(err) = self.validate_val_canon(i, val, canon_ty, vt) {
@@ -4619,12 +4646,46 @@ impl Store {
             return Err(tc.into_trap(err));
         }
 
-        let result_tys: Vec<CanonValType> =
-            self.funcs[func_addr as usize].canon_ty.results.to_vec();
-        for (i, (slot, &ty)) in results.iter_mut().zip(result_tys.iter()).enumerate() {
+        let func = &self.funcs[func_addr as usize];
+        for (i, (slot, &ty)) in results
+            .iter_mut()
+            .zip(func.canon_ty.results.iter())
+            .enumerate()
+        {
             *slot = self.slot_to_val(ty, self.call_rets[i]);
         }
         Ok(())
+    }
+
+    fn eval_const_expr_with_gc_retry(
+        &mut self,
+        instrs: &[Instr],
+        globals: &[ValSlot],
+        func_addrs: &[u32],
+        store_type_ids: &[CanonicalTypeId],
+    ) -> Result<ValSlot, LinkError> {
+        match eval_const_expr_gc(
+            instrs,
+            globals,
+            func_addrs,
+            store_type_ids,
+            &self.types,
+            &mut self.gc,
+        ) {
+            Ok(v) => Ok(v),
+            Err(LinkError::GcQuotaExceeded) => {
+                self.collect_gc();
+                eval_const_expr_gc(
+                    instrs,
+                    globals,
+                    func_addrs,
+                    store_type_ids,
+                    &self.types,
+                    &mut self.gc,
+                )
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -4967,16 +5028,21 @@ fn default_slot_for_storage(storage: CanonStorageType) -> ValSlot {
     }
 }
 
-/// Evaluates a validated Core 3.0 constant expression (including WasmGC
-/// `ref.i31`, `struct.new*`, `array.new*`, `any.convert_extern`,
-/// `extern.convert_any`) into a 16-byte [`ValSlot`].
-fn eval_const_expr_gc(
+#[inline]
+fn pop_u32(stack: &mut Vec<ValSlot>) -> u32 {
+    stack.pop().expect("validated const expr stack").lo as u32
+}
+
+#[inline]
+fn pop_u64(stack: &mut Vec<ValSlot>) -> u64 {
+    stack.pop().expect("validated const expr stack").lo
+}
+
+fn eval_const_expr_inner(
     instrs: &[Instr],
     globals: &[ValSlot],
     func_addrs: &[u32],
-    store_type_ids: &[CanonicalTypeId],
-    types: &TypeRegistry,
-    gc: &mut GcHeap,
+    mut gc_ctx: Option<(&[CanonicalTypeId], &TypeRegistry, &mut GcHeap)>,
 ) -> Result<ValSlot, LinkError> {
     let mut stack: Vec<ValSlot> = Vec::new();
     for instr in instrs {
@@ -4990,40 +5056,42 @@ fn eval_const_expr_gc(
             Instr::RefFunc(idx) => stack.push(ValSlot::new(u64::from(func_addrs[idx as usize]), 0)),
             Instr::GlobalGet(idx) => stack.push(globals[idx as usize]),
             Instr::I32Add => {
-                let b = stack.pop().unwrap().lo as u32;
-                let a = stack.pop().unwrap().lo as u32;
+                let b = pop_u32(&mut stack);
+                let a = pop_u32(&mut stack);
                 stack.push(ValSlot::new(u64::from(a.wrapping_add(b)), 0));
             }
             Instr::I32Sub => {
-                let b = stack.pop().unwrap().lo as u32;
-                let a = stack.pop().unwrap().lo as u32;
+                let b = pop_u32(&mut stack);
+                let a = pop_u32(&mut stack);
                 stack.push(ValSlot::new(u64::from(a.wrapping_sub(b)), 0));
             }
             Instr::I32Mul => {
-                let b = stack.pop().unwrap().lo as u32;
-                let a = stack.pop().unwrap().lo as u32;
+                let b = pop_u32(&mut stack);
+                let a = pop_u32(&mut stack);
                 stack.push(ValSlot::new(u64::from(a.wrapping_mul(b)), 0));
             }
             Instr::I64Add => {
-                let b = stack.pop().unwrap().lo;
-                let a = stack.pop().unwrap().lo;
+                let b = pop_u64(&mut stack);
+                let a = pop_u64(&mut stack);
                 stack.push(ValSlot::new(a.wrapping_add(b), 0));
             }
             Instr::I64Sub => {
-                let b = stack.pop().unwrap().lo;
-                let a = stack.pop().unwrap().lo;
+                let b = pop_u64(&mut stack);
+                let a = pop_u64(&mut stack);
                 stack.push(ValSlot::new(a.wrapping_sub(b), 0));
             }
             Instr::I64Mul => {
-                let b = stack.pop().unwrap().lo;
-                let a = stack.pop().unwrap().lo;
+                let b = pop_u64(&mut stack);
+                let a = pop_u64(&mut stack);
                 stack.push(ValSlot::new(a.wrapping_mul(b), 0));
             }
             Instr::Gc(GcInstr::RefI31) => {
-                let v = stack.pop().unwrap().lo as i32;
+                let v = pop_u32(&mut stack) as i32;
                 stack.push(ValSlot::from_raw(encode_i31(v)));
             }
             Instr::Gc(GcInstr::StructNew(type_idx)) => {
+                let (store_type_ids, types, gc) =
+                    gc_ctx.as_mut().expect("GC const expr requires GC heap");
                 let cid = store_type_ids[type_idx as usize];
                 let st = types
                     .get(cid)
@@ -5040,6 +5108,8 @@ fn eval_const_expr_gc(
                 stack.push(ValSlot::from_raw(raw));
             }
             Instr::Gc(GcInstr::StructNewDefault(type_idx)) => {
+                let (store_type_ids, types, gc) =
+                    gc_ctx.as_mut().expect("GC const expr requires GC heap");
                 let cid = store_type_ids[type_idx as usize];
                 let st = types
                     .get(cid)
@@ -5058,13 +5128,15 @@ fn eval_const_expr_gc(
                 stack.push(ValSlot::from_raw(raw));
             }
             Instr::Gc(GcInstr::ArrayNew(type_idx)) => {
+                let (store_type_ids, types, gc) =
+                    gc_ctx.as_mut().expect("GC const expr requires GC heap");
                 let cid = store_type_ids[type_idx as usize];
                 let at = types
                     .get(cid)
                     .and_then(|e| e.as_array())
                     .expect("validated array type");
-                let len = stack.pop().unwrap().lo as u32 as usize;
-                let init = stack.pop().unwrap();
+                let len = pop_u32(&mut stack) as usize;
+                let init = stack.pop().expect("validated const expr stack");
                 gc.check_quota(GcHeap::array_bytes(at.element.storage, len))
                     .map_err(|_| LinkError::GcQuotaExceeded)?;
                 let trace_refs = storage_may_hold_gc_ref(types, at.element.storage);
@@ -5076,12 +5148,14 @@ fn eval_const_expr_gc(
                 stack.push(ValSlot::from_raw(raw));
             }
             Instr::Gc(GcInstr::ArrayNewDefault(type_idx)) => {
+                let (store_type_ids, types, gc) =
+                    gc_ctx.as_mut().expect("GC const expr requires GC heap");
                 let cid = store_type_ids[type_idx as usize];
                 let at = types
                     .get(cid)
                     .and_then(|e| e.as_array())
                     .expect("validated array type");
-                let len = stack.pop().unwrap().lo as u32 as usize;
+                let len = pop_u32(&mut stack) as usize;
                 gc.check_quota(GcHeap::array_bytes(at.element.storage, len))
                     .map_err(|_| LinkError::GcQuotaExceeded)?;
                 let init = default_slot_for_storage(at.element.storage);
@@ -5094,6 +5168,8 @@ fn eval_const_expr_gc(
                 stack.push(ValSlot::from_raw(raw));
             }
             Instr::Gc(GcInstr::ArrayNewFixed { type_idx, len }) => {
+                let (store_type_ids, types, gc) =
+                    gc_ctx.as_mut().expect("GC const expr requires GC heap");
                 let cid = store_type_ids[type_idx as usize];
                 let at = types
                     .get(cid)
@@ -5125,6 +5201,25 @@ fn eval_const_expr_gc(
     Ok(stack.pop().unwrap_or(ValSlot::ZERO))
 }
 
+/// Evaluates a validated Core 3.0 constant expression (including WasmGC
+/// `ref.i31`, `struct.new*`, `array.new*`, `any.convert_extern`,
+/// `extern.convert_any`) into a 16-byte [`ValSlot`].
+fn eval_const_expr_gc(
+    instrs: &[Instr],
+    globals: &[ValSlot],
+    func_addrs: &[u32],
+    store_type_ids: &[CanonicalTypeId],
+    types: &TypeRegistry,
+    gc: &mut GcHeap,
+) -> Result<ValSlot, LinkError> {
+    eval_const_expr_inner(
+        instrs,
+        globals,
+        func_addrs,
+        Some((store_type_ids, types, gc)),
+    )
+}
+
 /// Evaluates a compile-time constant expression without GC heap allocation
 /// (used by build-time AOT folding in [`crate::aot`]).
 pub(crate) fn eval_const_expr_slot(
@@ -5132,57 +5227,8 @@ pub(crate) fn eval_const_expr_slot(
     globals: &[ValSlot],
     func_addrs: &[u32],
 ) -> ValSlot {
-    let mut stack: Vec<ValSlot> = Vec::new();
-    for instr in instrs {
-        match *instr {
-            Instr::I32Const(v) => stack.push(ValSlot::new(u64::from(v as u32), 0)),
-            Instr::I64Const(v) => stack.push(ValSlot::new(v as u64, 0)),
-            Instr::F32Const(v) => stack.push(ValSlot::new(u64::from(v.to_bits()), 0)),
-            Instr::F64Const(v) => stack.push(ValSlot::new(v.to_bits(), 0)),
-            Instr::Simd(SimdInstr::V128Const(v)) => stack.push(ValSlot::from_u128(v)),
-            Instr::RefNull(_) => stack.push(ValSlot::from_raw(RawVal::NULL_REF)),
-            Instr::RefFunc(idx) => stack.push(ValSlot::new(u64::from(func_addrs[idx as usize]), 0)),
-            Instr::GlobalGet(idx) => stack.push(globals[idx as usize]),
-            Instr::I32Add => {
-                let b = stack.pop().unwrap().lo as u32;
-                let a = stack.pop().unwrap().lo as u32;
-                stack.push(ValSlot::new(u64::from(a.wrapping_add(b)), 0));
-            }
-            Instr::I32Sub => {
-                let b = stack.pop().unwrap().lo as u32;
-                let a = stack.pop().unwrap().lo as u32;
-                stack.push(ValSlot::new(u64::from(a.wrapping_sub(b)), 0));
-            }
-            Instr::I32Mul => {
-                let b = stack.pop().unwrap().lo as u32;
-                let a = stack.pop().unwrap().lo as u32;
-                stack.push(ValSlot::new(u64::from(a.wrapping_mul(b)), 0));
-            }
-            Instr::I64Add => {
-                let b = stack.pop().unwrap().lo;
-                let a = stack.pop().unwrap().lo;
-                stack.push(ValSlot::new(a.wrapping_add(b), 0));
-            }
-            Instr::I64Sub => {
-                let b = stack.pop().unwrap().lo;
-                let a = stack.pop().unwrap().lo;
-                stack.push(ValSlot::new(a.wrapping_sub(b), 0));
-            }
-            Instr::I64Mul => {
-                let b = stack.pop().unwrap().lo;
-                let a = stack.pop().unwrap().lo;
-                stack.push(ValSlot::new(a.wrapping_mul(b), 0));
-            }
-            Instr::Gc(GcInstr::RefI31) => {
-                let v = stack.pop().unwrap().lo as i32;
-                stack.push(ValSlot::from_raw(encode_i31(v)));
-            }
-            Instr::Gc(GcInstr::AnyConvertExtern | GcInstr::ExternConvertAny) => {}
-            Instr::End => break,
-            _ => unreachable!("validated const expr"),
-        }
-    }
-    stack.pop().unwrap_or(ValSlot::ZERO)
+    eval_const_expr_inner(instrs, globals, func_addrs, None)
+        .expect("non-GC const expr cannot fail quota")
 }
 
 // ---------------------------------------------------------------------------
@@ -5302,8 +5348,8 @@ pub(crate) unsafe extern "C" fn rt_fuel_check(ctx: *mut VmCtx) -> u64 {
     }
 }
 
-/// Dispatches an imported or indirectly called host function with zero heap
-/// allocations and zero `Arc` clones on the common (`<= 8` args / `<= 8` results) path.
+/// Dispatches an imported or indirectly called host function using stack-backed
+/// argument and result buffers on the common (`<= 8` args / `<= 8` results) path.
 ///
 /// Arguments are already placed in `store_rt.call_args[0..num_params]`.
 /// Writes results to `store_rt.call_rets[0..num_results]` and returns `call_rets[0]`.
@@ -5393,7 +5439,10 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                 }
             }
             for i in 0..num_params {
-                store.active_temp_roots.push(store.call_args[i].as_raw());
+                let param_ty = store.funcs[func_addr as usize].canon_ty.params[i];
+                if storage_may_hold_gc_ref(&store.types, CanonStorageType::Val(param_ty)) {
+                    store.active_temp_roots.push(store.call_args[i].as_raw());
+                }
             }
 
             let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5415,20 +5464,19 @@ pub(crate) unsafe extern "C" fn rt_call_host(
             } else {
                 match call_outcome {
                     Ok(Ok(())) => {
-                        let result_canons: Vec<CanonValType> =
-                            store.funcs[func_addr as usize].canon_ty.results.to_vec();
-                        let result_vts: Vec<ValType> =
-                            store.funcs[func_addr as usize].ty.results.clone();
                         let mut valid_err = None;
-                        for (i, ((&val, &canon_ty), &vt)) in rets
-                            .iter()
-                            .zip(result_canons.iter())
-                            .zip(result_vts.iter())
-                            .enumerate()
                         {
-                            if let Err(err) = store.validate_val_canon(i, val, canon_ty, vt) {
-                                valid_err = Some(err);
-                                break;
+                            let func = &store.funcs[func_addr as usize];
+                            for (i, ((&val, &canon_ty), &vt)) in rets
+                                .iter()
+                                .zip(func.canon_ty.results.iter())
+                                .zip(func.ty.results.iter())
+                                .enumerate()
+                            {
+                                if let Err(err) = store.validate_val_canon(i, val, canon_ty, vt) {
+                                    valid_err = Some(err);
+                                    break;
+                                }
                             }
                         }
                         if let Some(err) = valid_err {
@@ -5612,7 +5660,9 @@ unsafe fn unwind_exception(
     let store_ptr: *mut Store = unsafe { (*(*ctx).store_rt).store };
     let (exn_tag_addr, payload_len) = {
         let store = unsafe { &*store_ptr };
-        let e = store.exns.get(exn.id).expect("live thrown exception");
+        let Some(e) = store.exns.get(exn.id) else {
+            unsafe { trap_now(ctx, TrapCode::NullExnReference) };
+        };
         (e.tag_addr, e.fields.len())
     };
 
@@ -5660,12 +5710,10 @@ unsafe fn unwind_exception(
             let mut slot_off = clause.dst_base_off as i64;
             if clause.kind.pushes_payload() {
                 let store = unsafe { &*store_ptr };
-                let fields = &store
-                    .exns
-                    .get(exn.id)
-                    .expect("live thrown exception")
-                    .fields;
-                for &slot in fields.iter().take(payload_len) {
+                let Some(exn_entry) = store.exns.get(exn.id) else {
+                    unsafe { trap_now(ctx, TrapCode::NullExnReference) };
+                };
+                for &slot in exn_entry.fields.iter().take(payload_len) {
                     let dst = (cur_rbp as i64 + slot_off) as *mut u64;
                     if stride == 16 {
                         unsafe {
@@ -5726,56 +5774,60 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
     unsafe {
         run_or_trap(ctx, || {
             let caller_inst_id = (*ctx).instance_id;
-            let store_rt = &mut *(*ctx).store_rt;
-            let store = &*store_rt.store;
-            let caller_inst = &store.instances[caller_inst_id as usize];
-            let t_addr = caller_inst.table_ids[table_idx as usize] as usize;
-            let tab = &store.tables[t_addr];
-            let slot = usize::try_from(elem_idx)
-                .ok()
-                .and_then(|i| tab.elems.get(i).copied());
-            match slot {
-                None => Err(TrapCode::UndefinedElement),
-                Some(raw) if raw.is_null_ref() => Err(TrapCode::UninitializedElement),
-                Some(raw_addr) => {
-                    let func_addr = raw_addr.as_u64() as usize;
-                    let Some(callee) = store.funcs.get(func_addr) else {
-                        return Err(TrapCode::UndefinedElement);
-                    };
-                    let expected_cid =
-                        CanonicalTypeId(caller_inst.store_type_ids[expected_type_idx as usize]);
-                    let type_ok = store
-                        .types
-                        .is_subtype_id(callee.canon_type_id, expected_cid)
-                        || (callee.is_standalone_host
-                            && store
-                                .types
-                                .is_standalone_structural_match(&callee.canon_ty, expected_cid));
-                    if !type_ok {
-                        return Err(TrapCode::IndirectCallTypeMismatch);
+            let store_rt_ptr = (*ctx).store_rt;
+            let resolved = {
+                let store = &*(*store_rt_ptr).store;
+                let caller_inst = &store.instances[caller_inst_id as usize];
+                let t_addr = caller_inst.table_ids[table_idx as usize] as usize;
+                let tab = &store.tables[t_addr];
+                let slot = usize::try_from(elem_idx)
+                    .ok()
+                    .and_then(|i| tab.elems.get(i).copied());
+                match slot {
+                    None => return Err(TrapCode::UndefinedElement),
+                    Some(raw) if raw.is_null_ref() => return Err(TrapCode::UninitializedElement),
+                    Some(raw_addr) => {
+                        let func_addr = raw_addr.as_u64() as usize;
+                        let Some(callee) = store.funcs.get(func_addr) else {
+                            return Err(TrapCode::UndefinedElement);
+                        };
+                        let expected_cid =
+                            CanonicalTypeId(caller_inst.store_type_ids[expected_type_idx as usize]);
+                        let type_ok = store
+                            .types
+                            .is_subtype_id(callee.canon_type_id, expected_cid)
+                            || (callee.is_standalone_host
+                                && store.types.is_standalone_structural_match(
+                                    &callee.canon_ty,
+                                    expected_cid,
+                                ));
+                        if !type_ok {
+                            return Err(TrapCode::IndirectCallTypeMismatch);
+                        }
+                        match callee.kind {
+                            FuncKind::Wasm {
+                                entry_ptr,
+                                vmctx,
+                                mem0_base,
+                                ..
+                            } => ResolvedFunc {
+                                entry_ptr,
+                                vmctx,
+                                mem0_base,
+                                func_addr: func_addr as u64,
+                            },
+                            FuncKind::Host { .. } => ResolvedFunc {
+                                entry_ptr: ptr::null(),
+                                vmctx: ptr::null_mut(),
+                                mem0_base: ptr::null_mut(),
+                                func_addr: func_addr as u64,
+                            },
+                        }
                     }
-                    store_rt.indirect_target = match callee.kind {
-                        FuncKind::Wasm {
-                            entry_ptr,
-                            vmctx,
-                            mem0_base,
-                            ..
-                        } => ResolvedFunc {
-                            entry_ptr,
-                            vmctx,
-                            mem0_base,
-                            func_addr: func_addr as u64,
-                        },
-                        FuncKind::Host { .. } => ResolvedFunc {
-                            entry_ptr: ptr::null(),
-                            vmctx: ptr::null_mut(),
-                            mem0_base: ptr::null_mut(),
-                            func_addr: func_addr as u64,
-                        },
-                    };
-                    Ok(())
                 }
-            }
+            };
+            (*store_rt_ptr).indirect_target = resolved;
+            Ok(())
         });
     }
 }
@@ -6563,25 +6615,27 @@ pub(crate) const fn encode_heap_type_imm(ht: HeapType) -> u32 {
 }
 
 #[inline]
-fn decode_heap_type_imm(imm: u32, store_type_ids: &[u32]) -> CanonHeapType {
+fn decode_heap_type_imm(imm: u32, store_type_ids: &[u32]) -> Option<CanonHeapType> {
     if (imm & HT_IMM_ABSTRACT_BIT) != 0 {
         match imm & !HT_IMM_ABSTRACT_BIT {
-            0 => CanonHeapType::Func,
-            1 => CanonHeapType::Extern,
-            2 => CanonHeapType::Exn,
-            3 => CanonHeapType::Any,
-            4 => CanonHeapType::Eq,
-            5 => CanonHeapType::I31,
-            6 => CanonHeapType::Struct,
-            7 => CanonHeapType::Array,
-            8 => CanonHeapType::NoFunc,
-            9 => CanonHeapType::NoExtern,
-            10 => CanonHeapType::NoExn,
-            11 => CanonHeapType::None,
-            _ => unreachable!("valid abstract heap type imm"),
+            0 => Some(CanonHeapType::Func),
+            1 => Some(CanonHeapType::Extern),
+            2 => Some(CanonHeapType::Exn),
+            3 => Some(CanonHeapType::Any),
+            4 => Some(CanonHeapType::Eq),
+            5 => Some(CanonHeapType::I31),
+            6 => Some(CanonHeapType::Struct),
+            7 => Some(CanonHeapType::Array),
+            8 => Some(CanonHeapType::NoFunc),
+            9 => Some(CanonHeapType::NoExtern),
+            10 => Some(CanonHeapType::NoExn),
+            11 => Some(CanonHeapType::None),
+            _ => None,
         }
     } else {
-        CanonHeapType::Canonical(CanonicalTypeId(store_type_ids[imm as usize]))
+        store_type_ids
+            .get(imm as usize)
+            .map(|&id| CanonHeapType::Canonical(CanonicalTypeId(id)))
     }
 }
 
@@ -6605,30 +6659,33 @@ pub(crate) unsafe extern "C" fn rt_resolve_call_ref(ctx: *mut VmCtx, raw_ref: u6
             if raw_ref == NULL_REF {
                 return Err(TrapCode::NullFuncReference);
             }
-            let store_rt = &mut *(*ctx).store_rt;
-            let store = &*store_rt.store;
-            let func_addr = raw_ref as usize;
-            let Some(callee) = store.funcs.get(func_addr) else {
-                return Err(TrapCode::NullFuncReference);
+            let store_rt_ptr = (*ctx).store_rt;
+            let resolved = {
+                let store = &*(*store_rt_ptr).store;
+                let func_addr = raw_ref as usize;
+                let Some(callee) = store.funcs.get(func_addr) else {
+                    return Err(TrapCode::NullFuncReference);
+                };
+                match callee.kind {
+                    FuncKind::Wasm {
+                        entry_ptr,
+                        vmctx,
+                        mem0_base,
+                    } => ResolvedFunc {
+                        entry_ptr,
+                        vmctx,
+                        mem0_base,
+                        func_addr: func_addr as u64,
+                    },
+                    FuncKind::Host { .. } => ResolvedFunc {
+                        entry_ptr: ptr::null(),
+                        vmctx: ptr::null_mut(),
+                        mem0_base: ptr::null_mut(),
+                        func_addr: func_addr as u64,
+                    },
+                }
             };
-            store_rt.indirect_target = match callee.kind {
-                FuncKind::Wasm {
-                    entry_ptr,
-                    vmctx,
-                    mem0_base,
-                } => ResolvedFunc {
-                    entry_ptr,
-                    vmctx,
-                    mem0_base,
-                    func_addr: func_addr as u64,
-                },
-                FuncKind::Host { .. } => ResolvedFunc {
-                    entry_ptr: ptr::null(),
-                    vmctx: ptr::null_mut(),
-                    mem0_base: ptr::null_mut(),
-                    func_addr: func_addr as u64,
-                },
-            };
+            (*store_rt_ptr).indirect_target = resolved;
             Ok(())
         });
     }
@@ -6643,14 +6700,11 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32)
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let num_fields = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_struct())
-                    .expect("validated struct type")
-                    .fields
-                    .len();
-                (cid, num_fields)
+                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::Unreachable);
+                };
+                (cid, st.fields.len())
             };
             let fuel_cost = 1u64.saturating_add((num_fields as u64).div_ceil(8));
             if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
@@ -6661,11 +6715,10 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new(ctx: *mut VmCtx, type_idx: u32)
             let incoming = GcHeap::struct_bytes(num_fields);
             if store.gc.should_collect(incoming) {
                 let base = store.active_temp_roots.len();
-                let st = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_struct())
-                    .expect("validated struct type");
+                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
+                    clear_safepoint(store);
+                    return Err(TrapCode::Unreachable);
+                };
                 for (i, f) in st.fields.iter().enumerate() {
                     if storage_may_hold_gc_ref(&store.types, f.storage) {
                         store.active_temp_roots.push(store.call_args[i].as_raw());
@@ -6703,14 +6756,11 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new_default(ctx: *mut VmCtx, type_i
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let num_fields = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_struct())
-                    .expect("validated struct type")
-                    .fields
-                    .len();
-                (cid, num_fields)
+                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::Unreachable);
+                };
+                (cid, st.fields.len())
             };
             let fuel_cost = 1u64.saturating_add((num_fields as u64).div_ceil(8));
             if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
@@ -6732,11 +6782,10 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_new_default(ctx: *mut VmCtx, type_i
                 return Err(gc_err_to_trap(store, GcAllocError::Oom));
             }
             {
-                let st = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_struct())
-                    .expect("validated struct type");
+                let Some(st) = store.types.get(cid).and_then(|e| e.as_struct()) else {
+                    clear_safepoint(store);
+                    return Err(TrapCode::Unreachable);
+                };
                 for f in st.fields.iter() {
                     fields.push(default_slot_for_storage(f.storage));
                 }
@@ -6797,8 +6846,8 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_get_s(
                 .types
                 .get(cid)
                 .and_then(|e| e.as_struct())
-                .expect("validated struct type")
-                .fields[field_idx as usize]
+                .and_then(|st| st.fields.get(field_idx as usize))
+                .ok_or(TrapCode::Unreachable)?
                 .storage;
             let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
                 return Err(TrapCode::NullStructReference);
@@ -6836,8 +6885,8 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_get_u(
                 .types
                 .get(cid)
                 .and_then(|e| e.as_struct())
-                .expect("validated struct type")
-                .fields[field_idx as usize]
+                .and_then(|st| st.fields.get(field_idx as usize))
+                .ok_or(TrapCode::Unreachable)?
                 .storage;
             let Some(obj) = store.gc.get(RawVal(raw_ref)) else {
                 return Err(TrapCode::NullStructReference);
@@ -6876,8 +6925,8 @@ pub(crate) unsafe extern "C" fn rt_gc_struct_set(
                 .types
                 .get(cid)
                 .and_then(|e| e.as_struct())
-                .expect("validated struct type")
-                .fields[field_idx as usize]
+                .and_then(|st| st.fields.get(field_idx as usize))
+                .ok_or(TrapCode::Unreachable)?
                 .storage;
             let slot = if storage == CanonStorageType::Val(CanonValType::V128) {
                 store.call_args[0]
@@ -6902,20 +6951,26 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, 
         run_or_trap(ctx, || {
             let inst_id = (*ctx).instance_id as usize;
             let len_usize = len as usize;
-            let (cid, storage, trace_refs) = {
+            let (cid, storage, trace_refs, incoming, max_bytes) = {
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let storage = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_array())
-                    .expect("validated array type")
-                    .element
-                    .storage;
+                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::Unreachable);
+                };
+                let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
-                (cid, storage, trace_refs)
+                let incoming = GcHeap::array_bytes(storage, len_usize);
+                (cid, storage, trace_refs, incoming, store.gc.max_bytes())
             };
+            // Reject impossible allocations exceeding the entire GC heap cap BEFORE
+            // charging element-proportional fuel.
+            if incoming > max_bytes {
+                let store = VmCtx::store_mut(ctx);
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, GcAllocError::QuotaExceeded));
+            }
             let fuel_cost =
                 1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
             if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
@@ -6924,7 +6979,6 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new(ctx: *mut VmCtx, type_idx: u32, 
             }
             let store = VmCtx::store_mut(ctx);
             let init = store.call_args[0];
-            let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 let base = store.active_temp_roots.len();
                 if trace_refs {
@@ -6956,20 +7010,24 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_default(
         run_or_trap(ctx, || {
             let inst_id = (*ctx).instance_id as usize;
             let len_usize = len as usize;
-            let (cid, storage, trace_refs) = {
+            let (cid, storage, trace_refs, incoming, max_bytes) = {
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let storage = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_array())
-                    .expect("validated array type")
-                    .element
-                    .storage;
+                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::Unreachable);
+                };
+                let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
-                (cid, storage, trace_refs)
+                let incoming = GcHeap::array_bytes(storage, len_usize);
+                (cid, storage, trace_refs, incoming, store.gc.max_bytes())
             };
+            if incoming > max_bytes {
+                let store = VmCtx::store_mut(ctx);
+                clear_safepoint(store);
+                return Err(gc_err_to_trap(store, GcAllocError::QuotaExceeded));
+            }
             let fuel_cost =
                 1u64.saturating_add((len_usize as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64));
             if let Err(code) = consume_fuel_units(ctx, fuel_cost) {
@@ -6977,7 +7035,6 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_default(
                 return Err(code);
             }
             let store = VmCtx::store_mut(ctx);
-            let incoming = GcHeap::array_bytes(storage, len_usize);
             if store.gc.should_collect(incoming) {
                 store.collect_gc();
             }
@@ -7009,13 +7066,11 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_fixed(
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let storage = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_array())
-                    .expect("validated array type")
-                    .element
-                    .storage;
+                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::Unreachable);
+                };
+                let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
                 (cid, storage, trace_refs)
             };
@@ -7072,13 +7127,11 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let storage = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_array())
-                    .expect("validated array type")
-                    .element
-                    .storage;
+                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::Unreachable);
+                };
+                let storage = arr_ty.element.storage;
                 let width = match storage {
                     CanonStorageType::Packed(PackedType::I8) => 1usize,
                     CanonStorageType::Packed(PackedType::I16) => 2,
@@ -7086,7 +7139,8 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_data(
                     CanonStorageType::Val(CanonValType::I64 | CanonValType::F64) => 8,
                     CanonStorageType::Val(CanonValType::V128) => 16,
                     CanonStorageType::Val(CanonValType::Ref(_)) => {
-                        unreachable!("validated numeric array")
+                        clear_safepoint(VmCtx::store_mut(ctx));
+                        return Err(TrapCode::Unreachable);
                     }
                 };
                 let seg_len = store.instances[inst_id].data_segments[data_idx as usize]
@@ -7165,13 +7219,11 @@ pub(crate) unsafe extern "C" fn rt_gc_array_new_elem(
                 let store = VmCtx::store(ctx);
                 let cid =
                     CanonicalTypeId(store.instances[inst_id].store_type_ids[type_idx as usize]);
-                let storage = store
-                    .types
-                    .get(cid)
-                    .and_then(|e| e.as_array())
-                    .expect("validated array type")
-                    .element
-                    .storage;
+                let Some(arr_ty) = store.types.get(cid).and_then(|e| e.as_array()) else {
+                    clear_safepoint(VmCtx::store_mut(ctx));
+                    return Err(TrapCode::Unreachable);
+                };
+                let storage = arr_ty.element.storage;
                 let trace_refs = storage_may_hold_gc_ref(&store.types, storage);
                 let seg_len = store.instances[inst_id].elem_segments[elem_idx as usize]
                     .as_deref()
@@ -7327,7 +7379,7 @@ pub(crate) unsafe extern "C" fn rt_gc_array_set(
                 .types
                 .get(cid)
                 .and_then(|e| e.as_array())
-                .expect("validated array type")
+                .ok_or(TrapCode::Unreachable)?
                 .element
                 .storage;
             let slot = if storage == CanonStorageType::Val(CanonValType::V128) {
@@ -7448,31 +7500,42 @@ pub(crate) unsafe extern "C" fn rt_gc_array_copy(
             if count == 0 {
                 return Ok(());
             }
-            let fuel_cost = (count as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64);
-            consume_fuel_units(ctx, fuel_cost)?;
-            let store = VmCtx::store_mut(ctx);
-            if dst_ref == src_ref {
-                let Some(GcObjKind::Array(arr)) =
-                    store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
-                else {
-                    return Err(TrapCode::NullArrayReference);
-                };
-                arr.copy_within_checked(d_start, s_start, count)
-                    .ok_or(TrapCode::ArrayOutOfBounds)?;
-            } else {
-                let Some((dst_obj, src_obj)) =
-                    store.gc.get_two_mut(RawVal(dst_ref), RawVal(src_ref))
-                else {
-                    return Err(TrapCode::NullArrayReference);
-                };
-                let (GcObjKind::Array(d_arr), GcObjKind::Array(s_arr)) =
-                    (&mut dst_obj.kind, &src_obj.kind)
-                else {
-                    return Err(TrapCode::NullArrayReference);
-                };
-                d_arr
-                    .copy_from_other(d_start, s_arr, s_start, count)
-                    .ok_or(TrapCode::ArrayOutOfBounds)?;
+            let copy_backward =
+                dst_ref == src_ref && d_start > s_start && d_start < s_start + count;
+            let mut done = 0usize;
+            while done < count {
+                let remaining = count - done;
+                let chunk = take_bulk_chunk(ctx, remaining, FUEL_ELEMS_PER_UNIT)?;
+                let store = VmCtx::store_mut(ctx);
+                if dst_ref == src_ref {
+                    let off = if copy_backward {
+                        remaining - chunk
+                    } else {
+                        done
+                    };
+                    let Some(GcObjKind::Array(arr)) =
+                        store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
+                    else {
+                        return Err(TrapCode::NullArrayReference);
+                    };
+                    arr.copy_within_checked(d_start + off, s_start + off, chunk)
+                        .ok_or(TrapCode::ArrayOutOfBounds)?;
+                } else {
+                    let Some((dst_obj, src_obj)) =
+                        store.gc.get_two_mut(RawVal(dst_ref), RawVal(src_ref))
+                    else {
+                        return Err(TrapCode::NullArrayReference);
+                    };
+                    let (GcObjKind::Array(d_arr), GcObjKind::Array(s_arr)) =
+                        (&mut dst_obj.kind, &src_obj.kind)
+                    else {
+                        return Err(TrapCode::NullArrayReference);
+                    };
+                    d_arr
+                        .copy_from_other(d_start + done, s_arr, s_start + done, chunk)
+                        .ok_or(TrapCode::ArrayOutOfBounds)?;
+                }
+                done += chunk;
             }
             Ok(())
         });
@@ -7522,20 +7585,26 @@ pub(crate) unsafe extern "C" fn rt_gc_array_init_data(
             if count == 0 {
                 return Ok(());
             }
-            let fuel_cost = ((count * elem_width) as u64).div_ceil(FUEL_BYTES_PER_UNIT as u64);
-            consume_fuel_units(ctx, fuel_cost)?;
-            let store = VmCtx::store_mut(ctx);
-            let seg: &[u8] = store.instances[inst_id].data_segments[data_idx as usize]
-                .as_deref()
-                .unwrap_or(&[]);
-            let byte_len = count * elem_width;
-            let Some(GcObjKind::Array(arr)) =
-                store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
-            else {
-                return Err(TrapCode::NullArrayReference);
-            };
-            arr.init_from_bytes(d_start, count, &seg[s_start..s_start + byte_len])
-                .ok_or(TrapCode::ArrayOutOfBounds)
+            let elems_per_unit = (FUEL_BYTES_PER_UNIT / elem_width).max(1);
+            let mut done = 0usize;
+            while done < count {
+                let chunk = take_bulk_chunk(ctx, count - done, elems_per_unit)?;
+                let store = VmCtx::store_mut(ctx);
+                let seg: &[u8] = store.instances[inst_id].data_segments[data_idx as usize]
+                    .as_deref()
+                    .unwrap_or(&[]);
+                let byte_off = s_start + done * elem_width;
+                let byte_len = chunk * elem_width;
+                let Some(GcObjKind::Array(arr)) =
+                    store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                arr.init_from_bytes(d_start + done, chunk, &seg[byte_off..byte_off + byte_len])
+                    .ok_or(TrapCode::ArrayOutOfBounds)?;
+                done += chunk;
+            }
+            Ok(())
         });
     }
 }
@@ -7577,18 +7646,22 @@ pub(crate) unsafe extern "C" fn rt_gc_array_init_elem(
             if count == 0 {
                 return Ok(());
             }
-            let fuel_cost = (count as u64).div_ceil(FUEL_ELEMS_PER_UNIT as u64);
-            consume_fuel_units(ctx, fuel_cost)?;
-            let store = VmCtx::store_mut(ctx);
-            let seg: &[RawVal] = store.instances[inst_id].elem_segments[elem_idx as usize]
-                .as_deref()
-                .unwrap_or(&[]);
-            let Some(GcObjKind::Array(GcArrayData::Ref { elems, .. })) =
-                store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
-            else {
-                return Err(TrapCode::NullArrayReference);
-            };
-            elems[d_start..d_start + count].copy_from_slice(&seg[s_start..s_start + count]);
+            let mut done = 0usize;
+            while done < count {
+                let chunk = take_bulk_chunk(ctx, count - done, FUEL_ELEMS_PER_UNIT)?;
+                let store = VmCtx::store_mut(ctx);
+                let seg: &[RawVal] = store.instances[inst_id].elem_segments[elem_idx as usize]
+                    .as_deref()
+                    .unwrap_or(&[]);
+                let Some(GcObjKind::Array(GcArrayData::Ref { elems, .. })) =
+                    store.gc.get_mut(RawVal(dst_ref)).map(|o| &mut o.kind)
+                else {
+                    return Err(TrapCode::NullArrayReference);
+                };
+                elems[d_start + done..d_start + done + chunk]
+                    .copy_from_slice(&seg[s_start + done..s_start + done + chunk]);
+                done += chunk;
+            }
             Ok(())
         });
     }
@@ -7607,7 +7680,10 @@ pub(crate) unsafe extern "C" fn rt_gc_ref_test(
     let store = unsafe { VmCtx::store(ctx) };
     let is_nullable = nullable != 0;
     let raw = RawVal(raw_ref);
-    let target = decode_heap_type_imm(encoded_ht, &store.instances[inst_id].store_type_ids);
+    let Some(target) = decode_heap_type_imm(encoded_ht, &store.instances[inst_id].store_type_ids)
+    else {
+        return 0;
+    };
     let matched = if raw.is_null_ref() {
         is_nullable
     } else {
@@ -10470,7 +10546,123 @@ mod tests {
             ),
         ] {
             let imm = encode_heap_type_imm(ht);
-            assert_eq!(decode_heap_type_imm(imm, &sample_ids), expected);
+            assert_eq!(decode_heap_type_imm(imm, &sample_ids), Some(expected));
         }
+        assert_eq!(
+            decode_heap_type_imm(HT_IMM_ABSTRACT_BIT | 99, &sample_ids),
+            None
+        );
+    }
+
+    #[test]
+    fn instantiate_gc_quota_exceeded_is_transactional_and_array_ops_bounded() {
+        let wat_bytes = |src: &str| -> Vec<u8> {
+            let buf = wast::parser::ParseBuffer::new(src).expect("lex wat");
+            let mut wat = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse wat");
+            wat.encode().expect("encode wat")
+        };
+        // 1. Transactional instantiation: failing const-expr GC allocation leaves
+        //    Store untouched (no leaked funcs/globals/memories, no dangling VmCtx).
+        let ok_mod = CompiledModule::from_bytes(&wat_bytes(
+            r#"(module (func (export "ping") (result i32) (i32.const 7)))"#,
+        ))
+        .unwrap();
+        let oom_mod = CompiledModule::from_bytes(&wat_bytes(
+            r#"(module
+                (type $arr (array (mut i32)))
+                (global (ref $arr) (array.new_default $arr (i32.const 2048)))
+                (func (export "boom") (result i32) (i32.const 1))
+            )"#,
+        ))
+        .unwrap();
+
+        let cfg = InstanceConfig {
+            max_gc_bytes: 512,
+            ..InstanceConfig::default()
+        };
+        let mut store = Store::new(cfg);
+        let id1 = store
+            .instantiate_unstarted(ok_mod, &Imports::new())
+            .unwrap();
+        let pre_funcs = store.funcs.len();
+        let pre_globals = store.globals.len();
+        let pre_instances = store.instances.len();
+        assert!(matches!(
+            store.instantiate_unstarted(oom_mod, &Imports::new()),
+            Err(LinkError::GcQuotaExceeded)
+        ));
+        assert_eq!(store.funcs.len(), pre_funcs);
+        assert_eq!(store.globals.len(), pre_globals);
+        assert_eq!(store.instances.len(), pre_instances);
+        assert_eq!(store.call(id1, "ping", &[]).unwrap(), vec![Val::I32(7)]);
+
+        // 2. `array.new_default` exceeding `max_gc_bytes` traps with HostError
+        //    BEFORE charging huge element-proportional fuel.
+        let big_arr_mod = CompiledModule::from_bytes(&wat_bytes(
+            r#"(module
+                (type $arr (array (mut i32)))
+                (func (export "alloc")
+                    (drop (array.new_default $arr (i32.const 1000000)))
+                )
+            )"#,
+        ))
+        .unwrap();
+        let mut inst = Instance::instantiate(
+            big_arr_mod,
+            &Imports::new(),
+            InstanceConfig {
+                fuel_budget: 50,
+                max_gc_bytes: 4096,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        match inst.call("alloc", &[]) {
+            Err(LinkError::Trap(Trap::HostError(msg))) => {
+                assert!(msg.contains("WasmGC"), "unexpected msg: {msg}");
+            }
+            other => panic!("expected WasmGC quota HostError before OutOfFuel, got {other:?}"),
+        }
+
+        // 3. Chunked `array.copy` with tiny fuel slice handles both overlapping
+        //    backward and overlapping forward self-copies identically to memmove.
+        let copy_mod = CompiledModule::from_bytes(&wat_bytes(
+            r#"(module
+                (type $arr (array (mut i32)))
+                (func (export "test_overlap") (result i32)
+                    (local $a (ref $arr))
+                    (local $i i32)
+                    (local $sum i32)
+                    (local.set $a (array.new_default $arr (i32.const 64)))
+                    (loop $init
+                        (array.set $arr (local.get $a) (local.get $i) (local.get $i))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if $init (i32.lt_u (local.get $i) (i32.const 64)))
+                    )
+                    ;; Backward overlap: copy [0..40) -> [10..50)
+                    (array.copy $arr $arr (local.get $a) (i32.const 10) (local.get $a) (i32.const 0) (i32.const 40))
+                    ;; Verify a[10] == 0, a[49] == 39, a[50] == 50
+                    (if (i32.ne (array.get $arr (local.get $a) (i32.const 10)) (i32.const 0)) (then (return (i32.const -1))))
+                    (if (i32.ne (array.get $arr (local.get $a) (i32.const 49)) (i32.const 39)) (then (return (i32.const -2))))
+                    (if (i32.ne (array.get $arr (local.get $a) (i32.const 50)) (i32.const 50)) (then (return (i32.const -3))))
+                    ;; Forward overlap: copy [10..50) -> [0..40)
+                    (array.copy $arr $arr (local.get $a) (i32.const 0) (local.get $a) (i32.const 10) (i32.const 40))
+                    (if (i32.ne (array.get $arr (local.get $a) (i32.const 0)) (i32.const 0)) (then (return (i32.const -4))))
+                    (if (i32.ne (array.get $arr (local.get $a) (i32.const 39)) (i32.const 39)) (then (return (i32.const -5))))
+                    (i32.const 1)
+                )
+            )"#,
+        ))
+        .unwrap();
+        let mut copy_inst = Instance::instantiate(
+            copy_mod,
+            &Imports::new(),
+            InstanceConfig {
+                fuel_slice: 2,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(copy_inst.call("test_overlap", &[]), Ok(vec![Val::I32(1)]));
     }
 }

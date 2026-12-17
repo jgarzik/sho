@@ -453,6 +453,10 @@ pub fn validate_module_with_config(
             if ft.results.len() > config.max_results {
                 return Err(ValidateError::LimitExceeded("function results"));
             }
+        } else if let Some(struct_ty) = st.as_struct()
+            && struct_ty.fields.len() > config.max_struct_fields
+        {
+            return Err(ValidateError::LimitExceeded("struct fields"));
         }
     }
 
@@ -1178,13 +1182,7 @@ impl<'a> CtrlFrame<'a> {
 
 #[inline]
 fn may_hold_gc_ref(registry: &TypeRegistry, ty: CanonValType) -> bool {
-    match ty {
-        CanonValType::Ref(rt) => matches!(
-            registry.top_heap_type(rt.heap),
-            Some(CanonHeapType::Any | CanonHeapType::Extern)
-        ),
-        _ => false,
-    }
+    crate::gc::storage_may_hold_gc_ref(registry, crate::types::CanonStorageType::Val(ty))
 }
 
 struct FuncValidator<'a> {

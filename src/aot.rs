@@ -18,13 +18,15 @@ use crate::binary::{
     ValType, decode_module_with_config,
 };
 pub use crate::compile::{CatchKind, CompiledCatchClause, StackMapEntry, TrySpan, TryTableEntry};
-use crate::compile::{CompileConfig, CompileError, compile_to_pic};
+use crate::compile::{CompileConfig, CompileError, PicCompilation, compile_to_pic};
+use crate::gc::{TAG_GC_OBJ, TAG_HOST_EXTERN, TAG_I31, TAG_MASK};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
     FuncTableEntry, MemoryView, RawVal, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView,
     VmCtx, eval_const_expr_slot,
 };
-use crate::validate::validate_module_with_config;
+use crate::trap::TrapCode;
+use crate::validate::{ValidatedModule, validate_module_with_config};
 
 /// Compile-time ABI fingerprint verified when constructing a [`crate::compile::CompiledModule`]
 /// from [`StaticModuleData`], ensuring build-time PIC codegen matches the exact
@@ -38,7 +40,7 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 9); // format version
+    h = fnv_mix(h, 10); // format version
     h = fnv_mix(h, size_of::<ValSlot>() as u64);
     h = fnv_mix(h, size_of::<TryTableEntry>() as u64);
     h = fnv_mix(h, size_of::<TrySpan>() as u64);
@@ -77,8 +79,39 @@ const fn compute_abi_version() -> u64 {
     h = fnv_mix(h, offset_of!(VmCtx, func_addrs) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, import_targets) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, mem0_base) as u64);
+    h = fnv_mix(h, offset_of!(VmCtx, instance_id) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, tables) as u64);
     h = fnv_mix(h, offset_of!(VmCtx, type_ids) as u64);
+    h = fnv_mix(h, RawVal::NULL_REF.as_u64());
+    h = fnv_mix(h, TAG_MASK);
+    h = fnv_mix(h, TAG_I31);
+    h = fnv_mix(h, TAG_GC_OBJ);
+    h = fnv_mix(h, TAG_HOST_EXTERN);
+    h = fnv_mix(h, CatchKind::Catch as u64);
+    h = fnv_mix(h, CatchKind::CatchRef as u64);
+    h = fnv_mix(h, CatchKind::CatchAll as u64);
+    h = fnv_mix(h, CatchKind::CatchAllRef as u64);
+    h = fnv_mix(h, TrapCode::Unreachable as u64);
+    h = fnv_mix(h, TrapCode::MemoryOutOfBounds as u64);
+    h = fnv_mix(h, TrapCode::IntegerDivideByZero as u64);
+    h = fnv_mix(h, TrapCode::IntegerOverflow as u64);
+    h = fnv_mix(h, TrapCode::InvalidConversionToInteger as u64);
+    h = fnv_mix(h, TrapCode::UndefinedElement as u64);
+    h = fnv_mix(h, TrapCode::UninitializedElement as u64);
+    h = fnv_mix(h, TrapCode::IndirectCallTypeMismatch as u64);
+    h = fnv_mix(h, TrapCode::CallStackExhausted as u64);
+    h = fnv_mix(h, TrapCode::OutOfFuel as u64);
+    h = fnv_mix(h, TrapCode::Cancelled as u64);
+    h = fnv_mix(h, TrapCode::NullExnReference as u64);
+    h = fnv_mix(h, TrapCode::NullReference as u64);
+    h = fnv_mix(h, TrapCode::NullFuncReference as u64);
+    h = fnv_mix(h, TrapCode::NullStructReference as u64);
+    h = fnv_mix(h, TrapCode::NullArrayReference as u64);
+    h = fnv_mix(h, TrapCode::NullI31Reference as u64);
+    h = fnv_mix(h, TrapCode::CastFailure as u64);
+    h = fnv_mix(h, TrapCode::ArrayOutOfBounds as u64);
+    h = fnv_mix(h, TrapCode::UncaughtException as u64);
+    h = fnv_mix(h, TrapCode::HostError as u64);
     h = fnv_mix(h, size_of::<RuntimeHelpers>() as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, trap) as u64);
     h = fnv_mix(h, offset_of!(RuntimeHelpers, fuel_check) as u64);
@@ -271,7 +304,6 @@ pub struct StaticModuleData {
     pub func_count: usize,
     pub types: &'static [StaticFuncType],
     pub func_types: &'static [u32],
-    pub func_canon_types: &'static [u32],
     pub imports: &'static [StaticImport],
     /// Strictly sorted by `name` at compile time for zero-alloc binary search.
     pub exports: &'static [StaticExport],
@@ -378,27 +410,29 @@ pub fn emit_builtin_from_bytes(
     emit_builtin_from_bytes_with_config(name, wasm_bytes, out_dir, CompileConfig::default())
 }
 
-/// Same as [`emit_builtin_from_bytes`] with explicit [`CompileConfig`] budgets.
-pub fn emit_builtin_from_bytes_with_config(
-    name: &str,
-    wasm_bytes: &[u8],
-    out_dir: impl AsRef<Path>,
-    config: CompileConfig,
-) -> Result<PathBuf, AotError> {
-    validate_name(name)?;
-    let decoded =
-        decode_module_with_config(wasm_bytes, config.decode).map_err(CompileError::Decode)?;
-    let validated = validate_module_with_config(decoded, DecodeConfig { ..config.decode })
-        .map_err(CompileError::Validate)?;
-    check_aot_support(&validated)?;
-    let pic = compile_to_pic(&validated, config)?;
-    let module = validated.module();
+/// Constant-folded static metadata prepared for AOT Rust/assembly emission.
+struct FoldedAotModule<'a> {
+    static_imports: Vec<(&'a str, &'a str, u32)>,
+    folded_globals: Vec<ValSlot>,
+    folded_tables: Vec<RawVal>,
+    sorted_exports: Vec<(&'a str, ExportKind, u32)>,
+    active_elems: Vec<(u32, u64, Vec<RawVal>)>,
+    passive_elems: Vec<Option<Vec<RawVal>>>,
+    data_blob: Vec<u8>,
+    active_data: Vec<(u32, u64, usize, usize)>,
+    passive_data: Vec<Option<(usize, usize)>>,
+    max_params: usize,
+    max_results: usize,
+}
 
-    // Ensure all imports are function imports (matching `Instance::instantiate`).
+fn fold_aot_module(validated: &ValidatedModule) -> Result<FoldedAotModule<'_>, AotError> {
+    let module = validated.module();
     let mut static_imports = Vec::with_capacity(module.imports.len());
     for imp in &module.imports {
         match imp.desc {
-            ImportDesc::Func(ty_idx) => static_imports.push((&imp.module, &imp.name, ty_idx)),
+            ImportDesc::Func(ty_idx) => {
+                static_imports.push((imp.module.as_str(), imp.name.as_str(), ty_idx));
+            }
             _ => {
                 return Err(AotError::UnsupportedImportKind {
                     module: imp.module.clone(),
@@ -408,7 +442,6 @@ pub fn emit_builtin_from_bytes_with_config(
         }
     }
 
-    // Constant-fold all global initializers at compile time!
     let identity_funcs: Vec<u32> = (0..validated.func_types().len() as u32).collect();
     let mut folded_globals: Vec<ValSlot> = Vec::with_capacity(module.globals.len());
     for g in &module.globals {
@@ -416,7 +449,6 @@ pub fn emit_builtin_from_bytes_with_config(
         folded_globals.push(init);
     }
 
-    // Constant-fold table initializers (Core 3.0 `0x40 0x00` table init exprs).
     let folded_tables: Vec<RawVal> = module
         .tables
         .iter()
@@ -426,7 +458,6 @@ pub fn emit_builtin_from_bytes_with_config(
         })
         .collect();
 
-    // Sort exports by name at compile time for zero-alloc binary search in `.rodata`.
     let mut sorted_exports: Vec<(&str, ExportKind, u32)> = module
         .exports
         .iter()
@@ -434,7 +465,6 @@ pub fn emit_builtin_from_bytes_with_config(
         .collect();
     sorted_exports.sort_unstable_by_key(|(n, _, _)| *n);
 
-    // Pre-fold element segments (active offsets/values + passive value arrays).
     let mut active_elems: Vec<(u32, u64, Vec<RawVal>)> = Vec::new();
     let mut passive_elems: Vec<Option<Vec<RawVal>>> = Vec::with_capacity(module.elements.len());
     for seg in &module.elements {
@@ -462,7 +492,6 @@ pub fn emit_builtin_from_bytes_with_config(
         }
     }
 
-    // Pack all active + passive data segments into one contiguous binary `.rodata` blob.
     let mut data_blob: Vec<u8> = Vec::new();
     let mut active_data: Vec<(u32, u64, usize, usize)> = Vec::new();
     let mut passive_data: Vec<Option<(usize, usize)>> = Vec::with_capacity(module.data.len());
@@ -501,43 +530,28 @@ pub fn emit_builtin_from_bytes_with_config(
         .unwrap_or(0)
         .max(4);
 
-    let out_dir = out_dir.as_ref();
-    fs::create_dir_all(out_dir)?;
-    let code_bin_path = out_dir.join(format!("shoken_builtin_{name}_code.bin"));
-    let data_bin_path = out_dir.join(format!("shoken_builtin_{name}_data.bin"));
-    let rs_path = out_dir.join(format!("shoken_builtin_{name}.rs"));
+    Ok(FoldedAotModule {
+        static_imports,
+        folded_globals,
+        folded_tables,
+        sorted_exports,
+        active_elems,
+        passive_elems,
+        data_blob,
+        active_data,
+        passive_data,
+        max_params,
+        max_results,
+    })
+}
 
-    fs::write(&code_bin_path, &pic.code)?;
-    fs::write(&data_bin_path, &data_blob)?;
-
-    let code_bin_str = code_bin_path.to_str().ok_or_else(|| {
-        AotError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "non-UTF-8 out_dir path",
-        ))
-    })?;
-    let data_bin_str = data_bin_path.to_str().ok_or_else(|| {
-        AotError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "non-UTF-8 out_dir path",
-        ))
-    })?;
-
-    let mut src = String::with_capacity(8192);
-    writeln!(
-        src,
-        "// Auto-generated by shoken::aot::emit_builtin — do not edit."
-    )
-    .unwrap();
-    let code_hash = pic.code.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &b| {
-        fnv_mix(acc, u64::from(b))
-    });
-    writeln!(src, "#[allow(dead_code)]").unwrap();
-    writeln!(src, "const _AOT_NAME: &str = {name:?};").unwrap();
-    writeln!(src, "#[allow(dead_code)]").unwrap();
-    writeln!(src, "const _AOT_CODE_HASH: u64 = {code_hash:#018x}u64;").unwrap();
-
-    // 1. Emit ELF `.text` machine code + `.data.rel.ro` linker-resolved function pointers.
+fn emit_asm_sections(
+    src: &mut String,
+    name: &str,
+    pic: &PicCompilation,
+    code_bin_str: &str,
+    data_bin_str: &str,
+) -> (String, String) {
     let code_sym = format!("__shoken_builtin_{name}_code");
     let ptrs_sym = format!("__shoken_builtin_{name}_func_ptrs");
     let code_bin_escaped = escape_asm_string(code_bin_str);
@@ -588,15 +602,21 @@ pub fn emit_builtin_from_bytes_with_config(
         .unwrap();
     }
     writeln!(src, "}}").unwrap();
-
-    // 2. Emit `.rodata` data blob.
     writeln!(
         src,
         "static DATA_BLOB: &[u8] = include_bytes!({data_bin_str:?});"
     )
     .unwrap();
+    (code_sym, ptrs_sym)
+}
 
-    // 3. Emit `const`/`static` tables.
+fn emit_metadata_tables(
+    src: &mut String,
+    validated: &ValidatedModule,
+    pic: &PicCompilation,
+    folded: &FoldedAotModule<'_>,
+) {
+    let module = validated.module();
     writeln!(src, "static TYPES: &[::shoken::aot::StaticFuncType] = &[").unwrap();
     for st in &module.types {
         if let Some(ft) = st.as_func() {
@@ -625,14 +645,8 @@ pub fn emit_builtin_from_bytes_with_config(
     }
     writeln!(src, "];").unwrap();
 
-    writeln!(src, "static FUNC_CANON_TYPES: &[u32] = &[").unwrap();
-    for &ci in &pic.func_canon_types {
-        write!(src, "{ci}, ").unwrap();
-    }
-    writeln!(src, "];").unwrap();
-
     writeln!(src, "static IMPORTS: &[::shoken::aot::StaticImport] = &[").unwrap();
-    for (m, n, ty_idx) in &static_imports {
+    for (m, n, ty_idx) in &folded.static_imports {
         writeln!(
             src,
             "    ::shoken::aot::StaticImport {{ module: {m:?}, name: {n:?}, type_idx: {ty_idx} }},"
@@ -642,7 +656,7 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "];").unwrap();
 
     writeln!(src, "static EXPORTS: &[::shoken::aot::StaticExport] = &[").unwrap();
-    for (n, kind, idx) in &sorted_exports {
+    for (n, kind, idx) in &folded.sorted_exports {
         writeln!(
             src,
             "    ::shoken::aot::StaticExport {{ name: {n:?}, kind: {}, index: {idx} }},",
@@ -664,7 +678,7 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "];").unwrap();
 
     writeln!(src, "static TABLES: &[::shoken::aot::StaticTable] = &[").unwrap();
-    for (td, init) in module.tables.iter().zip(folded_tables.iter()) {
+    for (td, init) in module.tables.iter().zip(folded.folded_tables.iter()) {
         writeln!(
             src,
             "    ::shoken::aot::StaticTable {{ ty: ::shoken::binary::TableType {{ elem_type: {}, limits: ::shoken::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }}, init: ::shoken::RawVal({:#x}u64) }},",
@@ -756,7 +770,7 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "];").unwrap();
 
     writeln!(src, "static GLOBALS: &[::shoken::aot::StaticGlobal] = &[").unwrap();
-    for (g, init) in module.globals.iter().zip(folded_globals.iter()) {
+    for (g, init) in module.globals.iter().zip(folded.folded_globals.iter()) {
         writeln!(
             src,
             "    ::shoken::aot::StaticGlobal {{ val_type: {}, mutable: {}, init: ::shoken::aot::ValSlot::new({:#x}u64, {:#x}u64) }},",
@@ -774,7 +788,7 @@ pub fn emit_builtin_from_bytes_with_config(
         "static ACTIVE_ELEMS: &[::shoken::aot::StaticActiveElem] = &["
     )
     .unwrap();
-    for (tidx, off, vals) in &active_elems {
+    for (tidx, off, vals) in &folded.active_elems {
         write!(
             src,
             "    ::shoken::aot::StaticActiveElem {{ table_idx: {tidx}, offset: {off}, values: &["
@@ -792,7 +806,7 @@ pub fn emit_builtin_from_bytes_with_config(
         "static PASSIVE_ELEMS: &[Option<&'static [::shoken::RawVal]>] = &["
     )
     .unwrap();
-    for opt in &passive_elems {
+    for opt in &folded.passive_elems {
         match opt {
             None => writeln!(src, "    None,").unwrap(),
             Some(vals) => {
@@ -811,7 +825,7 @@ pub fn emit_builtin_from_bytes_with_config(
         "static ACTIVE_DATA: &[::shoken::aot::StaticActiveData] = &["
     )
     .unwrap();
-    for (midx, off, start, len) in &active_data {
+    for (midx, off, start, len) in &folded.active_data {
         writeln!(
             src,
             "    ::shoken::aot::StaticActiveData {{ mem_idx: {midx}, offset: {off}, range: ::shoken::aot::StaticDataRange {{ start: {start}, len: {len} }} }},"
@@ -825,7 +839,7 @@ pub fn emit_builtin_from_bytes_with_config(
         "static PASSIVE_DATA: &[Option<::shoken::aot::StaticDataRange>] = &["
     )
     .unwrap();
-    for opt in &passive_data {
+    for opt in &folded.passive_data {
         match opt {
             None => writeln!(src, "    None,").unwrap(),
             Some((start, len)) => writeln!(
@@ -836,7 +850,17 @@ pub fn emit_builtin_from_bytes_with_config(
         }
     }
     writeln!(src, "];").unwrap();
+}
 
+fn emit_static_module_descriptor(
+    src: &mut String,
+    code_sym: &str,
+    ptrs_sym: &str,
+    pic: &PicCompilation,
+    start: Option<u32>,
+    max_params: usize,
+    max_results: usize,
+) {
     let func_ptrs_expr = if pic.func_offsets.is_empty() {
         "::core::ptr::null()".to_owned()
     } else {
@@ -854,7 +878,6 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "    func_count: {},", pic.func_offsets.len()).unwrap();
     writeln!(src, "    types: TYPES,").unwrap();
     writeln!(src, "    func_types: FUNC_TYPES,").unwrap();
-    writeln!(src, "    func_canon_types: FUNC_CANON_TYPES,").unwrap();
     writeln!(src, "    imports: IMPORTS,").unwrap();
     writeln!(src, "    exports: EXPORTS,").unwrap();
     writeln!(src, "    memories: MEMORIES,").unwrap();
@@ -871,7 +894,7 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "    data_blob: DATA_BLOB,").unwrap();
     writeln!(src, "    active_data: ACTIVE_DATA,").unwrap();
     writeln!(src, "    passive_data: PASSIVE_DATA,").unwrap();
-    writeln!(src, "    start: {:?},", module.start).unwrap();
+    writeln!(src, "    start: {start:?},").unwrap();
     writeln!(src, "    max_params: {max_params},").unwrap();
     writeln!(src, "    max_results: {max_results},").unwrap();
     writeln!(src, "}};").unwrap();
@@ -909,6 +932,71 @@ pub fn emit_builtin_from_bytes_with_config(
     .unwrap();
     writeln!(src, "    }}))").unwrap();
     writeln!(src, "}}").unwrap();
+}
+
+/// Same as [`emit_builtin_from_bytes`] with explicit [`CompileConfig`] budgets.
+pub fn emit_builtin_from_bytes_with_config(
+    name: &str,
+    wasm_bytes: &[u8],
+    out_dir: impl AsRef<Path>,
+    config: CompileConfig,
+) -> Result<PathBuf, AotError> {
+    validate_name(name)?;
+    let decoded =
+        decode_module_with_config(wasm_bytes, config.decode).map_err(CompileError::Decode)?;
+    let validated = validate_module_with_config(decoded, DecodeConfig { ..config.decode })
+        .map_err(CompileError::Validate)?;
+    check_aot_support(&validated)?;
+    let pic = compile_to_pic(&validated, config)?;
+    let folded = fold_aot_module(&validated)?;
+
+    let out_dir = out_dir.as_ref();
+    fs::create_dir_all(out_dir)?;
+    let code_bin_path = out_dir.join(format!("shoken_builtin_{name}_code.bin"));
+    let data_bin_path = out_dir.join(format!("shoken_builtin_{name}_data.bin"));
+    let rs_path = out_dir.join(format!("shoken_builtin_{name}.rs"));
+
+    fs::write(&code_bin_path, &pic.code)?;
+    fs::write(&data_bin_path, &folded.data_blob)?;
+
+    let code_bin_str = code_bin_path.to_str().ok_or_else(|| {
+        AotError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-UTF-8 out_dir path",
+        ))
+    })?;
+    let data_bin_str = data_bin_path.to_str().ok_or_else(|| {
+        AotError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-UTF-8 out_dir path",
+        ))
+    })?;
+
+    let mut src = String::with_capacity(8192);
+    writeln!(
+        src,
+        "// Auto-generated by shoken::aot::emit_builtin — do not edit."
+    )
+    .unwrap();
+    let code_hash = pic.code.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &b| {
+        fnv_mix(acc, u64::from(b))
+    });
+    writeln!(src, "#[allow(dead_code)]").unwrap();
+    writeln!(src, "const _AOT_NAME: &str = {name:?};").unwrap();
+    writeln!(src, "#[allow(dead_code)]").unwrap();
+    writeln!(src, "const _AOT_CODE_HASH: u64 = {code_hash:#018x}u64;").unwrap();
+
+    let (code_sym, ptrs_sym) = emit_asm_sections(&mut src, name, &pic, code_bin_str, data_bin_str);
+    emit_metadata_tables(&mut src, &validated, &pic, &folded);
+    emit_static_module_descriptor(
+        &mut src,
+        &code_sym,
+        &ptrs_sym,
+        &pic,
+        validated.module().start,
+        folded.max_params,
+        folded.max_results,
+    );
 
     fs::write(&rs_path, src)?;
     Ok(rs_path)
@@ -1155,7 +1243,6 @@ mod tests {
             results: &[ValType::I32],
         }];
         static FUNC_TYPES: &[u32] = &[0];
-        static FUNC_CANON: &[u32] = &[0];
         static EXPORTS: &[StaticExport] = &[StaticExport {
             name: "add",
             kind: ExportKind::Func,
@@ -1170,7 +1257,6 @@ mod tests {
             func_count: ptrs.len(),
             types: TYPES,
             func_types: FUNC_TYPES,
-            func_canon_types: FUNC_CANON,
             imports: &[],
             exports: EXPORTS,
             memories: &[],
@@ -1211,7 +1297,6 @@ mod tests {
             func_count: ptrs.len(),
             types: TYPES,
             func_types: FUNC_TYPES,
-            func_canon_types: FUNC_CANON,
             imports: &[],
             exports: EXPORTS,
             memories: &[],

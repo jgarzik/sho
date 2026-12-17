@@ -411,11 +411,29 @@ impl TypeRegistry {
         self.entries.get(id.0 as usize)
     }
 
-    /// Registers a module's recursive type groups and returns the flat
-    /// `module_type_idx -> CanonicalTypeId` mapping.
+    /// Registers a module's recursive type groups transactionally and returns the
+    /// flat `module_type_idx -> CanonicalTypeId` mapping. On any error in any
+    /// group, rolls back all entries and group keys inserted during this call.
     pub fn register_rec_groups(
         &mut self,
         rec_groups: &[RecGroup],
+    ) -> Result<Vec<CanonicalTypeId>, TypeRegistryError> {
+        let orig_entries_len = self.entries.len();
+        let mut inserted_keys: Vec<CanonRecGroup> = Vec::new();
+        let result = self.register_rec_groups_inner(rec_groups, &mut inserted_keys);
+        if result.is_err() {
+            self.entries.truncate(orig_entries_len);
+            for key in inserted_keys {
+                self.groups.remove(&key);
+            }
+        }
+        result
+    }
+
+    fn register_rec_groups_inner(
+        &mut self,
+        rec_groups: &[RecGroup],
+        inserted_keys: &mut Vec<CanonRecGroup>,
     ) -> Result<Vec<CanonicalTypeId>, TypeRegistryError> {
         let total: usize = rec_groups.iter().map(|g| g.types.len()).sum();
         let mut module_ids = Vec::with_capacity(total);
@@ -489,8 +507,6 @@ impl TypeRegistry {
                     let sup_entry = &self.entries[sup_id.0 as usize];
                     let next_depth = (sup_entry.depth as usize) + 1;
                     if next_depth > MAX_SUBTYPE_DEPTH {
-                        // Roll back partial entries from this group.
-                        self.entries.truncate(new_base_u32 as usize);
                         return Err(TypeRegistryError::SubtypeDepthExceeded);
                     }
                     let mut chain = Vec::with_capacity(next_depth + 1);
@@ -513,6 +529,7 @@ impl TypeRegistry {
                 });
             }
 
+            inserted_keys.push(key.clone());
             self.groups.insert(key, new_base);
             for rel in 0..group.types.len() as u32 {
                 module_ids.push(CanonicalTypeId(new_base_u32 + rel));
@@ -1212,5 +1229,52 @@ mod tests {
             reg.register_rec_groups(&deep_groups),
             Err(TypeRegistryError::SubtypeDepthExceeded)
         );
+    }
+
+    #[test]
+    fn register_rec_groups_is_transactional_across_groups() {
+        let mut reg = TypeRegistry::with_max_types(2);
+        let first = vec![RecGroup {
+            types: vec![empty_func_sub(false, Vec::new())],
+        }];
+        let ids = reg.register_rec_groups(&first).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(reg.entries.len(), 1);
+        assert_eq!(reg.groups.len(), 1);
+
+        // Two brand-new rec groups in one registration call: group 1 fits (entries=2),
+        // group 2 exceeds max_types=2 -> BOTH must be rolled back!
+        let failing = vec![
+            RecGroup {
+                types: vec![SubType {
+                    is_final: true,
+                    supers: Vec::new(),
+                    composite: CompositeType::Struct(StructType {
+                        fields: vec![FieldType {
+                            storage: StorageType::Val(ValType::I32),
+                            mutable: false,
+                        }],
+                    }),
+                }],
+            },
+            RecGroup {
+                types: vec![SubType {
+                    is_final: true,
+                    supers: Vec::new(),
+                    composite: CompositeType::Struct(StructType {
+                        fields: vec![FieldType {
+                            storage: StorageType::Val(ValType::I64),
+                            mutable: false,
+                        }],
+                    }),
+                }],
+            },
+        ];
+        assert_eq!(
+            reg.register_rec_groups(&failing),
+            Err(TypeRegistryError::RegistryLimitExceeded)
+        );
+        assert_eq!(reg.entries.len(), 1);
+        assert_eq!(reg.groups.len(), 1);
     }
 }
