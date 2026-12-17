@@ -292,15 +292,6 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
             name: crate::intern::SYM_EMPTY,
         },
     ));
-    let empty_s = rt.alloc_string(String::new());
-    rt.define_own_data_property(
-        throw_te,
-        SYM_LENGTH,
-        JsValue::from_number(0.0),
-        PropertyAttrs::CONST_HIDDEN,
-    );
-    rt.define_own_data_property(throw_te, SYM_NAME, empty_s, PropertyAttrs::CONST_HIDDEN);
-    rt.heap.get_object_mut(throw_te).extensible = false;
     let throw_te_val = JsValue::from_object(throw_te);
     for prop in ["caller", "arguments"] {
         let sym = rt.interner.intern(prop);
@@ -312,6 +303,15 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
             PropertyAttrs::accessor(false, true),
         );
     }
+    let empty_s = rt.alloc_string(String::new());
+    rt.define_own_data_property(
+        throw_te,
+        SYM_LENGTH,
+        JsValue::from_number(0.0),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    rt.define_own_data_property(throw_te, SYM_NAME, empty_s, PropertyAttrs::CONST_HIDDEN);
+    rt.heap.get_object_mut(throw_te).extensible = false;
     let has_inst_fn = rt.alloc_native_fn(
         "[Symbol.hasInstance]",
         NativeFn::FunctionProtoHasInstance,
@@ -733,13 +733,13 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     link_ctor_proto(rt, err_ctor, err_proto);
     define_method(rt, err_ctor, "isError", NativeFn::ErrorIsError, 1);
     let err_name_val = rt.alloc_string("Error".to_owned());
-    let err_empty_val = rt.alloc_string(String::new());
     rt.define_own_data_property(
         err_proto,
         SYM_NAME,
         err_name_val,
         PropertyAttrs::METHOD_DEFAULT,
     );
+    let err_empty_val = rt.alloc_string(String::new());
     rt.define_own_data_property(
         err_proto,
         SYM_MESSAGE,
@@ -1054,6 +1054,8 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         0,
         false,
     );
+    let saved_iter_acc = rt.shadow.sp();
+    let _ = rt.shadow.push(JsValue::from_object(iter_ctor_get));
     let iter_ctor_set = rt.alloc_native_fn(
         "set constructor",
         NativeFn::IteratorProtoConstructorSet,
@@ -1067,12 +1069,14 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(iter_ctor_set),
         PropertyAttrs::accessor(false, true),
     );
+    rt.shadow.pop_to(saved_iter_acc);
     let iter_tag_get = rt.alloc_native_fn(
         "get [Symbol.toStringTag]",
         NativeFn::IteratorProtoToStringTagGet,
         0,
         false,
     );
+    let _ = rt.shadow.push(JsValue::from_object(iter_tag_get));
     let iter_tag_set = rt.alloc_native_fn(
         "set [Symbol.toStringTag]",
         NativeFn::IteratorProtoToStringTagSet,
@@ -1086,6 +1090,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(iter_tag_set),
         PropertyAttrs::accessor(false, true),
     );
+    rt.shadow.pop_to(saved_iter_acc);
     let iter_self_fn = rt.alloc_native_fn(
         "[Symbol.iterator]",
         NativeFn::IteratorProtoIterator,
@@ -5747,71 +5752,91 @@ pub fn call_native(
         NativeFn::FunctionProtoNoop => Ok(JsValue::UNDEFINED),
         NativeFn::ObjectProtoToLocaleString => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let sym_to_str = rt.interner.intern("toString");
-            let fn_val = rt.get_property_sym(obj, sym_to_str)?;
-            rt.call_value(fn_val, obj, &[])
+            let saved = root_value(rt, obj)?;
+            let res = (|| -> JsResult<JsValue> {
+                let sym_to_str = rt.interner.intern("toString");
+                let fn_val = rt.get_property_sym(obj, sym_to_str)?;
+                rt.call_value(fn_val, obj, &[])
+            })();
+            rt.shadow.pop_to(saved);
+            res
         }
         NativeFn::ObjectProtoDefineGetter | NativeFn::ObjectProtoDefineSetter => {
             let is_getter = func == NativeFn::ObjectProtoDefineGetter;
             let obj = to_object_for_array_method(rt, this_arg)?;
             let obj_ref = obj.as_object_ref().unwrap();
-            let cb = arg(1);
-            if !rt.is_callable(cb) {
-                rt.throw_type_error("Accessor must be a function");
-                return Err(JsThrow);
-            }
-            let sym = rt.to_property_key(arg(0))?;
-            let desc = rt.alloc_ordinary_object();
-            let desc_ref = desc.as_object_ref().unwrap();
-            let saved = rt.shadow.sp();
-            if rt.shadow.push(obj).is_none() || rt.shadow.push(desc).is_none() {
-                rt.shadow.pop_to(saved);
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
-            let sym_enum = rt.interner.intern("enumerable");
-            let sym_conf = rt.interner.intern("configurable");
-            rt.define_own_data_property(desc_ref, sym_acc, cb, PropertyAttrs::DATA_DEFAULT);
-            rt.define_own_data_property(
-                desc_ref,
-                sym_enum,
-                JsValue::TRUE,
-                PropertyAttrs::DATA_DEFAULT,
-            );
-            rt.define_own_data_property(
-                desc_ref,
-                sym_conf,
-                JsValue::TRUE,
-                PropertyAttrs::DATA_DEFAULT,
-            );
-            let res = crate::proxy::mop_define_own_property(rt, obj_ref, sym, desc);
+            let saved = root_value(rt, obj)?;
+            let res = (|| -> JsResult<JsValue> {
+                let cb = arg(1);
+                if !rt.is_callable(cb) {
+                    rt.throw_type_error("Accessor must be a function");
+                    return Err(JsThrow);
+                }
+                let sym = rt.to_property_key(arg(0))?;
+                let desc = rt.alloc_ordinary_object();
+                let desc_ref = desc.as_object_ref().unwrap();
+                if rt.shadow.push(desc).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
+                let sym_enum = rt.interner.intern("enumerable");
+                let sym_conf = rt.interner.intern("configurable");
+                rt.define_own_data_property(desc_ref, sym_acc, cb, PropertyAttrs::DATA_DEFAULT);
+                rt.define_own_data_property(
+                    desc_ref,
+                    sym_enum,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                rt.define_own_data_property(
+                    desc_ref,
+                    sym_conf,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                if !crate::proxy::mop_define_own_property(rt, obj_ref, sym, desc)? {
+                    rt.throw_type_error("Cannot define property");
+                    return Err(JsThrow);
+                }
+                Ok(JsValue::UNDEFINED)
+            })();
             rt.shadow.pop_to(saved);
-            if !res? {
-                rt.throw_type_error("Cannot define property");
-                return Err(JsThrow);
-            }
-            Ok(JsValue::UNDEFINED)
+            res
         }
         NativeFn::ObjectProtoLookupGetter | NativeFn::ObjectProtoLookupSetter => {
             let is_getter = func == NativeFn::ObjectProtoLookupGetter;
             let obj = to_object_for_array_method(rt, this_arg)?;
-            let sym = rt.to_property_key(arg(0))?;
-            let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
-            let mut cur = obj.as_object_ref();
-            let mut hops = 0usize;
-            while let Some(r) = cur {
-                if hops > 512 {
-                    break;
+            let saved = root_value(rt, obj)?;
+            let res = (|| -> JsResult<JsValue> {
+                let sym = rt.to_property_key(arg(0))?;
+                let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
+                let cur_slot = rt.shadow.sp();
+                if rt.shadow.push(obj).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
                 }
-                hops += 1;
-                let desc = crate::proxy::mop_get_own_property_descriptor(rt, r, sym)?;
-                if !desc.is_undefined() {
-                    return rt.get_property_sym(desc, sym_acc);
+                let mut cur = obj.as_object_ref();
+                let mut hops = 0usize;
+                while let Some(r) = cur {
+                    if hops > 512 {
+                        break;
+                    }
+                    hops += 1;
+                    rt.shadow.set(cur_slot, JsValue::from_object(r));
+                    let desc = crate::proxy::mop_get_own_property_descriptor(rt, r, sym)?;
+                    if !desc.is_undefined() {
+                        let d_sp = root_value(rt, desc)?;
+                        let got = rt.get_property_sym(desc, sym_acc);
+                        rt.shadow.pop_to(d_sp);
+                        return got;
+                    }
+                    cur = crate::proxy::mop_get_prototype_of(rt, r)?;
                 }
-                cur = crate::proxy::mop_get_prototype_of(rt, r)?;
-            }
-            Ok(JsValue::UNDEFINED)
+                Ok(JsValue::UNDEFINED)
+            })();
+            rt.shadow.pop_to(saved);
+            res
         }
         NativeFn::MapProtoGetSize => {
             if let Some(r) = this_arg.as_object_ref()
@@ -5844,9 +5869,14 @@ pub fn call_native(
                     }
                     let elem = array_like_get_index(rt, obj, i)?;
                     if !elem.is_nullish() {
-                        let fn_val = rt.get_property_sym(elem, sym_tls)?;
-                        let s_val = rt.call_value(fn_val, elem, &[])?;
-                        out.push_str(&rt.to_string_rust(s_val)?);
+                        let e_sp = root_value(rt, elem)?;
+                        let step_res = (|| -> JsResult<String> {
+                            let fn_val = rt.get_property_sym(elem, sym_tls)?;
+                            let s_val = rt.call_value(fn_val, elem, &[])?;
+                            rt.to_string_rust(s_val)
+                        })();
+                        rt.shadow.pop_to(e_sp);
+                        out.push_str(&step_res?);
                     }
                 }
                 Ok(rt.alloc_string(out))

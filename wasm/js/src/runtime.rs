@@ -415,6 +415,12 @@ pub struct Runtime {
     pub wasm_externref_free: Vec<u32>,
     /// Deduplication map from `JsValue::to_bits()` to 1-based `externref` handle.
     pub wasm_externref_index: HashMap<u64, u64>,
+    /// Temporarily pinned in-flight `externref` handles being marshaled across a
+    /// host call boundary (protected from `WASM_CTL_EXTERNREF_LIVE_IDS` sweep).
+    pub wasm_externref_pins: Vec<u64>,
+    /// True when a re-entrant JS import threw (distinguishing `throw undefined;`
+    /// from synthetic host/Wasm traps).
+    pub wasm_import_threw: bool,
     /// Weak map from `__indirect_function_table` slot to exported JS `WasmExportFn` object.
     pub wasm_funcref_wrappers: HashMap<u32, GcRef>,
     /// Rooted JS functions bound as `WebAssembly.Instance` function imports (`cb_id -> (fn, sig)`).
@@ -711,6 +717,8 @@ impl Runtime {
             wasm_externrefs: Vec::new(),
             wasm_externref_free: Vec::new(),
             wasm_externref_index: HashMap::new(),
+            wasm_externref_pins: Vec::new(),
+            wasm_import_threw: false,
             wasm_funcref_wrappers: HashMap::new(),
             wasm_import_callbacks: Vec::new(),
             wasm_host_memories: HashMap::new(),
@@ -778,7 +786,16 @@ impl Runtime {
             return Ok(id);
         }
         if self.wasm_externrefs.len() >= MAX_WASM_EXTERNREFS {
+            let saved = self.shadow.sp();
+            if self.shadow.push(val).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             self.gc_collect();
+            self.shadow.pop_to(saved);
+            if let Some(&id) = self.wasm_externref_index.get(&bits) {
+                return Ok(id);
+            }
             if let Some(free_idx) = self.wasm_externref_free.pop() {
                 let id = u64::from(free_idx) + 1;
                 self.wasm_externrefs[free_idx as usize] = Some(val);
@@ -1095,7 +1112,8 @@ impl Runtime {
         }
         if !self.wasm_externrefs.is_empty() {
             if let Ok(live_ids) = crate::host::host_wasm_externref_live_ids() {
-                let live_set: std::collections::HashSet<u64> = live_ids.into_iter().collect();
+                let mut live_set: std::collections::HashSet<u64> = live_ids.into_iter().collect();
+                live_set.extend(self.wasm_externref_pins.iter().copied());
                 for (idx, slot) in self.wasm_externrefs.iter_mut().enumerate() {
                     if let Some(v) = *slot {
                         let id = (idx as u64) + 1;

@@ -17,7 +17,7 @@ use sho::{
 const UNSUPPORTED_FLAGS: &[&str] = &["CanBlockIsFalse", "CanBlockIsTrue", "non-deterministic"];
 
 /// Test262 feature tags for Stage <4 proposals, Annex B / host-specific, or
-/// explicitly deferred capabilities (`cross-realm` deferred to Stage 3/7).
+/// explicitly deferred capabilities (`cross-realm` deferred to Stage 2/6).
 const UNSUPPORTED_FEATURES: &[&str] = &[
     "Array.fromAsync",
     "Atomics.pause",
@@ -611,7 +611,17 @@ fn run_test_on_worker(
         Err(err) => {
             if err.starts_with("ipc ") {
                 let broken = worker.take().unwrap();
-                broken.shutdown()?;
+                let shut = broken.shutdown();
+                // If a reused worker exhausted cumulative batch fuel, respawn
+                // a clean worker and retry this test once to avoid flakes.
+                if do_reset && matches!(&shut, Err(s) if s.contains("fuel")) {
+                    *worker = Some(WorkerDomain::spawn(kernel, js_mod, false)?);
+                    let fresh = worker.as_mut().unwrap();
+                    fresh.runs = 1;
+                    fresh.needs_reset = true;
+                    return execute_test_messages(fresh, t, false);
+                }
+                shut?;
                 return Err(err);
             }
             // If a reused worker hit a cumulative dynamic-code quota (`status -4`),

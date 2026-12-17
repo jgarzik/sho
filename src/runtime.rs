@@ -502,7 +502,7 @@ impl<'a> HostCaller<'a> {
         Some(self.store.memories[addr].mem.as_mut_slice())
     }
 
-    /// Reads a UTF-8 slice from linear memory `0`.
+    /// Reads `len` raw bytes from linear memory `0` starting at `ptr`.
     pub(crate) fn read_bytes(&self, ptr: u32, len: usize) -> Result<Vec<u8>, GuestMemoryError> {
         let mem = self.memory(0).ok_or(GuestMemoryError::OutOfBounds)?;
         let start = ptr as usize;
@@ -514,6 +514,7 @@ impl<'a> HostCaller<'a> {
             .ok_or(GuestMemoryError::OutOfBounds)
     }
 
+    /// Reads a UTF-8 slice from linear memory `0`.
     pub fn read_str(&self, ptr: u32, len: u32) -> Result<&str, GuestMemoryError> {
         let mem = self.memory(0).ok_or(GuestMemoryError::MissingMemory)?;
         let start = ptr as usize;
@@ -5340,8 +5341,16 @@ pub(crate) unsafe extern "C" fn rt_call_host(
                             }
                         }
                         None => {
-                            store.last_host_error = Some(err.into_string());
-                            Err(TrapCode::HostError)
+                            if let Some(fatal @ (TrapCode::OutOfFuel | TrapCode::Cancelled)) =
+                                store.pending_trap
+                            {
+                                Err(fatal)
+                            } else if store.store_rt.is_cancelled() {
+                                Err(TrapCode::Cancelled)
+                            } else {
+                                store.last_host_error = Some(err.into_string());
+                                Err(TrapCode::HostError)
+                            }
                         }
                     },
                     Err(payload) => {

@@ -821,9 +821,9 @@ fn marshal_js_val_for_wasm(
             if val.is_null() {
                 Ok(HostModuleVal::ExternRef(None))
             } else {
-                Ok(HostModuleVal::ExternRef(Some(
-                    rt.intern_wasm_externref(val)?,
-                )))
+                let id = rt.intern_wasm_externref(val)?;
+                rt.wasm_externref_pins.push(id);
+                Ok(HostModuleVal::ExternRef(Some(id)))
             }
         }
         WasmValType::FuncRef => {
@@ -846,6 +846,30 @@ fn marshal_js_val_for_wasm(
             Err(JsThrow)
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn host_alloc_or_fallback(
+    rt: &mut Runtime,
+    res: Result<u32, i32>,
+    err_msg: &str,
+) -> JsResult<Option<u32>> {
+    match res {
+        Ok(id) => Ok(Some(id)),
+        Err(_) => {
+            rt.throw_range_error(err_msg);
+            Err(JsThrow)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_alloc_or_fallback(
+    _rt: &mut Runtime,
+    res: Result<u32, i32>,
+    _err_msg: &str,
+) -> JsResult<Option<u32>> {
+    Ok(res.ok())
 }
 
 fn sync_single_memory_to_host(rt: &Runtime, mem_ref: GcRef) {
@@ -1036,8 +1060,9 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
     let ret_val = match call_res {
         Ok(v) => v,
         Err(JsThrow) => {
-            // Preserve `rt.pending_exception` so the outer `OP_MODULE_CALL` or
-            // `WASM_CTL_INSTANTIATE` surfaces the exact thrown JS exception.
+            // Preserve `rt.pending_exception` (including `throw undefined;`) so
+            // the outer `OP_MODULE_CALL` or `WASM_CTL_INSTANTIATE` surfaces it.
+            rt.wasm_import_threw = true;
             rt.shadow.pop_to(saved);
             return -1;
         }
@@ -1047,6 +1072,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
         return -1;
     }
 
+    let saved_pins = rt.wasm_externref_pins.len();
     let encoded_rets: JsResult<Vec<HostModuleVal>> = match sig.results.len() {
         0 => Ok(Vec::new()),
         1 => marshal_js_val_for_wasm(rt, sig.results[0], ret_val).map(|v| vec![v]),
@@ -1054,22 +1080,42 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
             let (iter, next_fn) = match rt.get_iterator(ret_val) {
                 Ok(pair) => pair,
                 Err(JsThrow) => {
+                    rt.wasm_import_threw = true;
+                    rt.wasm_externref_pins.truncate(saved_pins);
                     rt.shadow.pop_to(saved);
                     return -1;
                 }
             };
+            if rt.shadow.push(iter).is_none() || rt.shadow.push(next_fn).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                rt.wasm_import_threw = true;
+                rt.wasm_externref_pins.truncate(saved_pins);
+                rt.shadow.pop_to(saved);
+                return -1;
+            }
             let mut vals = Vec::with_capacity(n);
             let mut res = Ok(());
             for &rty in &sig.results {
                 match rt.iterator_step(iter, next_fn) {
-                    Ok(Some(item)) => match marshal_js_val_for_wasm(rt, rty, item) {
-                        Ok(hv) => vals.push(hv),
-                        Err(JsThrow) => {
+                    Ok(Some(item)) => {
+                        let item_sp = rt.shadow.sp();
+                        if rt.shadow.push(item).is_none() {
+                            rt.throw_range_error("Maximum call stack size exceeded");
                             let _ = rt.iterator_close(iter, true);
                             res = Err(JsThrow);
                             break;
                         }
-                    },
+                        let mres = marshal_js_val_for_wasm(rt, rty, item);
+                        rt.shadow.pop_to(item_sp);
+                        match mres {
+                            Ok(hv) => vals.push(hv),
+                            Err(JsThrow) => {
+                                let _ = rt.iterator_close(iter, true);
+                                res = Err(JsThrow);
+                                break;
+                            }
+                        }
+                    }
                     Ok(None) => {
                         rt.throw_type_error(
                             "WebAssembly multi-value JS import returned too few values",
@@ -1089,8 +1135,13 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
     rt.shadow.pop_to(saved);
 
     let Ok(host_rets) = encoded_rets else {
+        rt.wasm_import_threw = true;
+        rt.wasm_externref_pins.truncate(saved_pins);
         return -1;
     };
+    // Note: in-flight returned `externref` pins remain pinned until the outer
+    // `call_wasm_export_fn` / `instantiate_wasm_module_obj` truncates
+    // `wasm_externref_pins` once the host returns control.
     // SAFETY: `buf_ptr..buf_ptr+buf_len` is our allocated scratch buffer.
     let wire_out =
         unsafe { std::slice::from_raw_parts_mut(buf_ptr as usize as *mut u8, buf_len as usize) };
@@ -1132,180 +1183,167 @@ fn instantiate_wasm_module_obj(
         return Err(JsThrow);
     }
 
+    let saved_cb_len = rt.wasm_import_callbacks.len();
+    let saved_pins = rt.wasm_externref_pins.len();
     let mut host_imports = Vec::with_capacity(imports_meta.len());
-    for imp in &imports_meta {
-        let mod_sym = rt.interner.intern(&imp.module);
-        let mod_ns = match rt.get_property_sym(import_obj, mod_sym) {
-            Ok(v) => v,
-            Err(JsThrow) => {
-                rt.shadow.pop_to(saved);
-                return Err(JsThrow);
-            }
-        };
-        if !mod_ns.is_object() {
-            rt.shadow.pop_to(saved);
-            return Err(throw_wasm_error(
-                rt,
-                rt.intrinsics.wasm_link_error_proto,
-                "LinkError",
-                &format!("Missing import module '{}'", imp.module),
-            ));
-        }
-        let name_sym = rt.interner.intern(&imp.name);
-        let val = match rt.get_property_sym(mod_ns, name_sym) {
-            Ok(v) => v,
-            Err(JsThrow) => {
-                rt.shadow.pop_to(saved);
-                return Err(JsThrow);
-            }
-        };
-        let kind = match imp.kind {
-            "function" => {
-                if let Some(r) = val.as_object_ref()
-                    && let ObjectKind::Function(JsFunction::WasmExportFn { table_slot, .. }) =
-                        &rt.heap.get_object(r).kind
-                {
-                    HostWasmImportKind::FuncSlot(*table_slot)
-                } else if rt.is_callable(val) {
-                    let sig = imp.sig.clone().unwrap_or(WasmFuncSig {
-                        params: Vec::new(),
-                        results: Vec::new(),
-                    });
-                    let cb_id = rt.wasm_import_callbacks.len() as u32;
-                    rt.wasm_import_callbacks.push((val, sig));
-                    HostWasmImportKind::JsCallback(cb_id)
-                } else {
-                    rt.shadow.pop_to(saved);
-                    return Err(throw_wasm_error(
-                        rt,
-                        rt.intrinsics.wasm_link_error_proto,
-                        "LinkError",
-                        &format!("Import '{}.{}' must be a function", imp.module, imp.name),
-                    ));
-                }
-            }
-            "memory" => {
-                let Some(hid) = val.as_object_ref().and_then(|r| {
-                    if let ObjectKind::WasmMemory(m) = &rt.heap.get_object(r).kind {
-                        m.host_id
-                    } else {
-                        None
-                    }
-                }) else {
-                    rt.shadow.pop_to(saved);
-                    return Err(throw_wasm_error(
-                        rt,
-                        rt.intrinsics.wasm_link_error_proto,
-                        "LinkError",
-                        &format!(
-                            "Import '{}.{}' must be a WebAssembly.Memory",
-                            imp.module, imp.name
-                        ),
-                    ));
-                };
-                HostWasmImportKind::Memory(hid)
-            }
-            "table" => {
-                let Some(hid) = val.as_object_ref().and_then(|r| {
-                    if let ObjectKind::WasmTable(t) = &rt.heap.get_object(r).kind {
-                        t.host_id
-                    } else {
-                        None
-                    }
-                }) else {
-                    rt.shadow.pop_to(saved);
-                    return Err(throw_wasm_error(
-                        rt,
-                        rt.intrinsics.wasm_link_error_proto,
-                        "LinkError",
-                        &format!(
-                            "Import '{}.{}' must be a WebAssembly.Table",
-                            imp.module, imp.name
-                        ),
-                    ));
-                };
-                HostWasmImportKind::Table(hid)
-            }
-            "global" => {
-                if let Some(hid) = val.as_object_ref().and_then(|r| {
-                    if let ObjectKind::WasmGlobal(g) = &rt.heap.get_object(r).kind {
-                        g.host_id
-                    } else {
-                        None
-                    }
-                }) {
-                    HostWasmImportKind::Global(hid)
-                } else if let Some(vt) = imp.val_type {
-                    // Per Wasm JS API spec: primitive JS numbers/BigInts can be
-                    // auto-boxed as immutable globals of matching value type.
-                    let hv = match marshal_js_val_for_wasm(rt, vt, val) {
-                        Ok(hv) => hv,
-                        Err(JsThrow) => {
-                            rt.shadow.pop_to(saved);
-                            return Err(JsThrow);
-                        }
-                    };
-                    let Some(tag) = val_type_to_wire_tag(vt) else {
-                        rt.shadow.pop_to(saved);
-                        return Err(throw_wasm_error(
-                            rt,
-                            rt.intrinsics.wasm_link_error_proto,
-                            "LinkError",
-                            "Unsupported global import type",
-                        ));
-                    };
-                    let Ok(hid) = host_wasm_global_new(tag, false, hv) else {
-                        rt.shadow.pop_to(saved);
-                        return Err(throw_wasm_error(
-                            rt,
-                            rt.intrinsics.wasm_link_error_proto,
-                            "LinkError",
-                            "Failed to allocate imported WebAssembly.Global",
-                        ));
-                    };
-                    HostWasmImportKind::Global(hid)
-                } else {
-                    rt.shadow.pop_to(saved);
-                    return Err(throw_wasm_error(
-                        rt,
-                        rt.intrinsics.wasm_link_error_proto,
-                        "LinkError",
-                        &format!(
-                            "Import '{}.{}' must be a WebAssembly.Global",
-                            imp.module, imp.name
-                        ),
-                    ));
-                }
-            }
-            _ => {
-                rt.shadow.pop_to(saved);
+    let link_res: JsResult<()> = (|| {
+        for imp in &imports_meta {
+            let mod_sym = rt.interner.intern(&imp.module);
+            let mod_ns = rt.get_property_sym(import_obj, mod_sym)?;
+            if !mod_ns.is_object() {
                 return Err(throw_wasm_error(
                     rt,
                     rt.intrinsics.wasm_link_error_proto,
                     "LinkError",
-                    "Unsupported WebAssembly import kind",
+                    &format!("Missing import module '{}'", imp.module),
                 ));
             }
-        };
-        host_imports.push(HostWasmImport {
-            module: imp.module.clone(),
-            name: imp.name.clone(),
-            kind,
-        });
+            let name_sym = rt.interner.intern(&imp.name);
+            let val = rt.get_property_sym(mod_ns, name_sym)?;
+            let kind = match imp.kind {
+                "function" => {
+                    if let Some(r) = val.as_object_ref()
+                        && let ObjectKind::Function(JsFunction::WasmExportFn { table_slot, .. }) =
+                            &rt.heap.get_object(r).kind
+                    {
+                        HostWasmImportKind::FuncSlot(*table_slot)
+                    } else if rt.is_callable(val) {
+                        let sig = imp.sig.clone().unwrap_or(WasmFuncSig {
+                            params: Vec::new(),
+                            results: Vec::new(),
+                        });
+                        let cb_id = rt.wasm_import_callbacks.len() as u32;
+                        rt.wasm_import_callbacks.push((val, sig));
+                        HostWasmImportKind::JsCallback(cb_id)
+                    } else {
+                        return Err(throw_wasm_error(
+                            rt,
+                            rt.intrinsics.wasm_link_error_proto,
+                            "LinkError",
+                            &format!("Import '{}.{}' must be a function", imp.module, imp.name),
+                        ));
+                    }
+                }
+                "memory" => {
+                    let Some(hid) = val.as_object_ref().and_then(|r| {
+                        if let ObjectKind::WasmMemory(m) = &rt.heap.get_object(r).kind {
+                            m.host_id
+                        } else {
+                            None
+                        }
+                    }) else {
+                        return Err(throw_wasm_error(
+                            rt,
+                            rt.intrinsics.wasm_link_error_proto,
+                            "LinkError",
+                            &format!(
+                                "Import '{}.{}' must be a WebAssembly.Memory",
+                                imp.module, imp.name
+                            ),
+                        ));
+                    };
+                    HostWasmImportKind::Memory(hid)
+                }
+                "table" => {
+                    let Some(hid) = val.as_object_ref().and_then(|r| {
+                        if let ObjectKind::WasmTable(t) = &rt.heap.get_object(r).kind {
+                            t.host_id
+                        } else {
+                            None
+                        }
+                    }) else {
+                        return Err(throw_wasm_error(
+                            rt,
+                            rt.intrinsics.wasm_link_error_proto,
+                            "LinkError",
+                            &format!(
+                                "Import '{}.{}' must be a WebAssembly.Table",
+                                imp.module, imp.name
+                            ),
+                        ));
+                    };
+                    HostWasmImportKind::Table(hid)
+                }
+                "global" => {
+                    if let Some(hid) = val.as_object_ref().and_then(|r| {
+                        if let ObjectKind::WasmGlobal(g) = &rt.heap.get_object(r).kind {
+                            g.host_id
+                        } else {
+                            None
+                        }
+                    }) {
+                        HostWasmImportKind::Global(hid)
+                    } else if let Some(vt) = imp.val_type {
+                        let hv = marshal_js_val_for_wasm(rt, vt, val)?;
+                        let Some(tag) = val_type_to_wire_tag(vt) else {
+                            return Err(throw_wasm_error(
+                                rt,
+                                rt.intrinsics.wasm_link_error_proto,
+                                "LinkError",
+                                "Unsupported global import type",
+                            ));
+                        };
+                        let Ok(hid) = host_wasm_global_new(tag, false, hv) else {
+                            return Err(throw_wasm_error(
+                                rt,
+                                rt.intrinsics.wasm_link_error_proto,
+                                "LinkError",
+                                "Failed to allocate imported WebAssembly.Global",
+                            ));
+                        };
+                        HostWasmImportKind::Global(hid)
+                    } else {
+                        return Err(throw_wasm_error(
+                            rt,
+                            rt.intrinsics.wasm_link_error_proto,
+                            "LinkError",
+                            &format!(
+                                "Import '{}.{}' must be a WebAssembly.Global",
+                                imp.module, imp.name
+                            ),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(throw_wasm_error(
+                        rt,
+                        rt.intrinsics.wasm_link_error_proto,
+                        "LinkError",
+                        "Unsupported WebAssembly import kind",
+                    ));
+                }
+            };
+            host_imports.push(HostWasmImport {
+                module: imp.module.clone(),
+                name: imp.name.clone(),
+                kind,
+            });
+        }
+        Ok(())
+    })();
+    if let Err(e) = link_res {
+        rt.wasm_import_callbacks.truncate(saved_cb_len);
+        rt.wasm_externref_pins.truncate(saved_pins);
+        rt.shadow.pop_to(saved);
+        return Err(e);
     }
 
     sync_all_wasm_memories_to_host(rt);
+    let prev_threw = std::mem::replace(&mut rt.wasm_import_threw, false);
     let inst_res = {
         let _guard = ActiveWasmRtGuard::enter(rt);
         host_wasm_instantiate(mod_id, &host_imports, exports_meta.len())
     };
+    let import_threw = std::mem::replace(&mut rt.wasm_import_threw, prev_threw);
+    rt.wasm_externref_pins.truncate(saved_pins);
     sync_all_wasm_memories_from_host(rt);
 
     let host_exports = match inst_res {
         Ok(exps) => exps,
         Err(HostModuleCallError::Trap(code)) => {
+            rt.wasm_import_callbacks.truncate(saved_cb_len);
             rt.shadow.pop_to(saved);
-            if !rt.pending_exception.is_undefined() {
+            if import_threw {
                 return Err(JsThrow);
             }
             return Err(throw_wasm_error(
@@ -1316,6 +1354,7 @@ fn instantiate_wasm_module_obj(
             ));
         }
         Err(HostModuleCallError::Ring(rc)) => {
+            rt.wasm_import_callbacks.truncate(saved_cb_len);
             rt.shadow.pop_to(saved);
             return Err(throw_wasm_error(
                 rt,
@@ -1698,7 +1737,11 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         rt.throw_range_error("WebAssembly.Memory exceeds maximum allocation limit");
         return Err(JsThrow);
     }
-    let host_id = host_wasm_mem_new(pages, maximum).ok();
+    let host_id = host_alloc_or_fallback(
+        rt,
+        host_wasm_mem_new(pages, maximum),
+        "Failed to allocate WebAssembly.Memory",
+    )?;
     let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     ab.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
         data: vec![0u8; byte_len],
@@ -1895,9 +1938,31 @@ pub fn wasm_table_ctor(
         return Err(JsThrow);
     }
     let fill = coerce_wasm_ref_val(rt, element, init_elem)?;
-    let host_init = marshal_js_val_for_wasm(rt, element, fill)?;
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(fill).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let saved_pins = rt.wasm_externref_pins.len();
+    let host_init = match marshal_js_val_for_wasm(rt, element, fill) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.wasm_externref_pins.truncate(saved_pins);
+            rt.shadow.pop_to(saved);
+            return Err(e);
+        }
+    };
     let elem_tag = val_type_to_wire_tag(element).unwrap_or(5);
-    let host_id = host_wasm_table_new(elem_tag, init, maximum, host_init).ok();
+    let host_id_res = host_wasm_table_new(elem_tag, init, maximum, host_init);
+    rt.wasm_externref_pins.truncate(saved_pins);
+    let host_id =
+        match host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Table") {
+            Ok(id) => id,
+            Err(e) => {
+                rt.shadow.pop_to(saved);
+                return Err(e);
+            }
+        };
     let mut tbl = JsObject::new_ordinary(Some(rt.intrinsics.wasm_table_proto));
     tbl.kind = ObjectKind::WasmTable(WasmTableData {
         host_id,
@@ -1910,6 +1975,7 @@ pub fn wasm_table_ctor(
         maximum,
     });
     let tbl_ref = rt.heap.alloc_object(tbl);
+    rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
         rt.wasm_host_tables.insert(hid, tbl_ref);
     }
@@ -1977,8 +2043,17 @@ pub fn wasm_table_set(
     let idx = to_wasm_table_u32(rt, idx_val, "WebAssembly.Table.set index out of bounds")?;
     let coerced = coerce_wasm_ref_val(rt, elem_ty, val)?;
     if let Some(hid) = host_id {
-        let hv = marshal_js_val_for_wasm(rt, elem_ty, coerced)?;
-        if host_wasm_table_set(hid, idx, hv).is_err() {
+        let saved_pins = rt.wasm_externref_pins.len();
+        let hv = match marshal_js_val_for_wasm(rt, elem_ty, coerced) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.wasm_externref_pins.truncate(saved_pins);
+                return Err(e);
+            }
+        };
+        let set_res = host_wasm_table_set(hid, idx, hv);
+        rt.wasm_externref_pins.truncate(saved_pins);
+        if set_res.is_err() {
             rt.throw_range_error("WebAssembly.Table.set index out of bounds");
             return Err(JsThrow);
         }
@@ -2015,8 +2090,17 @@ pub fn wasm_table_grow(
     let delta = to_wasm_table_u32(rt, delta_val, "Invalid WebAssembly.Table.grow delta")?;
     let fill = coerce_wasm_ref_val(rt, elem_ty, init_val)?;
     if let Some(hid) = host_id {
-        let hv = marshal_js_val_for_wasm(rt, elem_ty, fill)?;
-        return match host_wasm_table_grow(hid, delta, hv) {
+        let saved_pins = rt.wasm_externref_pins.len();
+        let hv = match marshal_js_val_for_wasm(rt, elem_ty, fill) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.wasm_externref_pins.truncate(saved_pins);
+                return Err(e);
+            }
+        };
+        let grow_res = host_wasm_table_grow(hid, delta, hv);
+        rt.wasm_externref_pins.truncate(saved_pins);
+        return match grow_res {
             Ok(old_len) => Ok(JsValue::from_number(f64::from(old_len))),
             Err(_) => {
                 rt.throw_range_error("WebAssembly.Table.grow exceeds maximum");
@@ -2120,9 +2204,31 @@ pub fn wasm_global_ctor(
     let mut_v = rt.get_property_sym(desc, sym_mut)?;
     let mutable = rt.to_boolean(mut_v);
     let coerced = coerce_wasm_global_val(rt, val_type, init_val.filter(|v| !v.is_undefined()))?;
-    let host_init = marshal_js_val_for_wasm(rt, val_type, coerced)?;
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(coerced).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let saved_pins = rt.wasm_externref_pins.len();
+    let host_init = match marshal_js_val_for_wasm(rt, val_type, coerced) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.wasm_externref_pins.truncate(saved_pins);
+            rt.shadow.pop_to(saved);
+            return Err(e);
+        }
+    };
     let val_tag = val_type_to_wire_tag(val_type).unwrap_or(0);
-    let host_id = host_wasm_global_new(val_tag, mutable, host_init).ok();
+    let host_id_res = host_wasm_global_new(val_tag, mutable, host_init);
+    rt.wasm_externref_pins.truncate(saved_pins);
+    let host_id =
+        match host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Global") {
+            Ok(id) => id,
+            Err(e) => {
+                rt.shadow.pop_to(saved);
+                return Err(e);
+            }
+        };
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
     obj.kind = ObjectKind::WasmGlobal(WasmGlobalData {
         host_id,
@@ -2131,6 +2237,7 @@ pub fn wasm_global_ctor(
         value: coerced,
     });
     let g_ref = rt.heap.alloc_object(obj);
+    rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
         rt.wasm_host_globals.insert(hid, g_ref);
     }
@@ -2175,9 +2282,25 @@ pub fn wasm_global_set_value(
         return Err(JsThrow);
     }
     let coerced = coerce_wasm_global_val(rt, vt, Some(val))?;
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(coerced).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
     if let Some(hid) = host_id {
-        let hv = marshal_js_val_for_wasm(rt, vt, coerced)?;
-        if host_wasm_global_set(hid, hv).is_err() {
+        let saved_pins = rt.wasm_externref_pins.len();
+        let hv = match marshal_js_val_for_wasm(rt, vt, coerced) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.wasm_externref_pins.truncate(saved_pins);
+                rt.shadow.pop_to(saved);
+                return Err(e);
+            }
+        };
+        let set_res = host_wasm_global_set(hid, hv);
+        rt.wasm_externref_pins.truncate(saved_pins);
+        if set_res.is_err() {
+            rt.shadow.pop_to(saved);
             rt.throw_type_error("Failed to update WebAssembly.Global value");
             return Err(JsThrow);
         }
@@ -2185,6 +2308,7 @@ pub fn wasm_global_set_value(
     if let ObjectKind::WasmGlobal(g) = &mut rt.heap.get_object_mut(r).kind {
         g.value = coerced;
     }
+    rt.shadow.pop_to(saved);
     Ok(JsValue::UNDEFINED)
 }
 
@@ -2263,23 +2387,33 @@ pub fn call_wasm_export_fn(
         rt.throw_type_error("WebAssembly exported function uses unsupported value type");
         return Err(JsThrow);
     }
+    let saved_pins = rt.wasm_externref_pins.len();
     let mut wasm_args = Vec::with_capacity(sig.params.len());
     for (i, &pt) in sig.params.iter().enumerate() {
         let a = args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
-        wasm_args.push(marshal_js_val_for_wasm(rt, pt, a)?);
+        match marshal_js_val_for_wasm(rt, pt, a) {
+            Ok(hv) => wasm_args.push(hv),
+            Err(e) => {
+                rt.wasm_externref_pins.truncate(saved_pins);
+                return Err(e);
+            }
+        }
     }
 
     sync_all_wasm_memories_to_host(rt);
+    let prev_threw = std::mem::replace(&mut rt.wasm_import_threw, false);
     let call_res = {
         let _guard = ActiveWasmRtGuard::enter(rt);
         host_module_call(table_slot, &wasm_args, sig.results.len())
     };
+    let import_threw = std::mem::replace(&mut rt.wasm_import_threw, prev_threw);
+    rt.wasm_externref_pins.truncate(saved_pins);
     sync_all_wasm_memories_from_host(rt);
 
     let results = match call_res {
         Ok(r) => r,
         Err(HostModuleCallError::Trap(code)) => {
-            if !rt.pending_exception.is_undefined() {
+            if import_threw {
                 return Err(JsThrow);
             }
             return Err(throw_wasm_error(

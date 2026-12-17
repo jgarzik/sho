@@ -4991,27 +4991,45 @@ fn webassembly_import_object_shared_resources_and_gc_refs() {
         // 1. JS function imports, multi-value, re-entrancy, and exact exception propagation
         const thrownErr = new RangeError("exact-js-error-identity");
         let cbInst;
+        let throwUndef = false;
         cbInst = new WebAssembly.Instance(new WebAssembly.Module({cb_mod}), {{
             js: {{
                 addScaled(a, b, c) {{ return BigInt(a) + b + BigInt(Math.trunc(c)); }},
                 tagObj(obj, n) {{ obj.seen = n; return [obj, n + 1]; }},
                 reenter(x) {{ return cbInst.exports.doubleIt(x) + 5; }},
-                boom() {{ throw thrownErr; }},
+                boom() {{ if (throwUndef) throw undefined; throw thrownErr; }},
             }},
         }});
         const marker = {{ name: "m" }};
         const tagOut = cbInst.exports.runTag(marker, 9);
+        // In-flight externref pinning: triggering GC during argument 2's valueOf()
+        // must not sweep or alias argument 1's newly interned externref handle.
+        const gcPinTarget = {{ pinned: "alive" }};
+        const gcPinOut = cbInst.exports.runTag(gcPinTarget, {{
+            valueOf() {{
+                for (let i = 0; i < 4000; i++) ({{ g: i }});
+                return 17;
+            }},
+        }});
         let caughtExact = false;
         try {{
             cbInst.exports.callBoom();
         }} catch (e) {{
             caughtExact = (e === thrownErr);
         }}
+        let caughtUndef = false;
+        throwUndef = true;
+        try {{
+            cbInst.exports.callBoom();
+        }} catch (e) {{
+            caughtUndef = (e === undefined);
+        }}
         const jsImportOk = [
             cbInst.exports.runScalar(10, 20n, 3.9) === 33n,
             Array.isArray(tagOut) && tagOut[0] === marker && tagOut[1] === 10 && marker.seen === 9,
+            Array.isArray(gcPinOut) && gcPinOut[0] === gcPinTarget && gcPinOut[1] === 18 && gcPinTarget.seen === 17,
             cbInst.exports.runReenter(21) === 147,
-            caughtExact,
+            caughtExact && caughtUndef,
         ].every(Boolean);
 
         // 2. Shared Memory, Table, Global, Wasm-to-Wasm func import, and synthesized internal funcref

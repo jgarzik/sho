@@ -677,8 +677,20 @@ fn get_set_record(rt: &mut Runtime, obj: JsValue) -> JsResult<SetRecord> {
         rt.throw_type_error("Set-like object has is not callable");
         return Err(JsThrow);
     }
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(has).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
     let sym_keys = rt.interner.intern("keys");
-    let keys = rt.get_property_sym(obj, sym_keys)?;
+    let keys = match rt.get_property_sym(obj, sym_keys) {
+        Ok(k) => k,
+        Err(e) => {
+            rt.shadow.pop_to(saved);
+            return Err(e);
+        }
+    };
+    rt.shadow.pop_to(saved);
     if !rt.is_callable(keys) {
         rt.throw_type_error("Set-like object keys is not callable");
         return Err(JsThrow);
@@ -697,8 +709,14 @@ fn get_keys_iterator(rt: &mut Runtime, rec: &SetRecord) -> JsResult<(JsValue, Js
         rt.throw_type_error("Set-like keys() did not return an object");
         return Err(JsThrow);
     }
-    let next_fn = rt.get_property_sym(iter, SYM_NEXT)?;
-    Ok((iter, next_fn))
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(iter).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let next_fn = rt.get_property_sym(iter, SYM_NEXT);
+    rt.shadow.pop_to(saved);
+    Ok((iter, next_fn?))
 }
 
 fn alloc_empty_set(rt: &mut Runtime) -> GcRef {
@@ -1268,7 +1286,14 @@ fn get_iterator_flattenable(
         rt.throw_type_error("Iterator must be an object");
         return Err(JsThrow);
     }
-    get_iterator_direct(rt, iter)
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(iter).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let res = get_iterator_direct(rt, iter);
+    rt.shadow.pop_to(saved);
+    res
 }
 
 fn is_instance_of_iterator(rt: &mut Runtime, obj: JsValue) -> JsResult<bool> {
@@ -2040,9 +2065,15 @@ pub fn iterator_proto_reduce(
             };
             (first, 1u64)
         };
+        let acc_slot = rt.shadow.sp();
+        if rt.shadow.push(acc).is_none() {
+            let _ = rt.iterator_close(iter, true);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
         while let Some(v) = rt.iterator_step(iter, next_fn)? {
             let step_sp = rt.shadow.sp();
-            if rt.shadow.push(acc).is_none() || rt.shadow.push(v).is_none() {
+            if rt.shadow.push(v).is_none() {
                 rt.shadow.pop_to(step_sp);
                 let _ = rt.iterator_close(iter, true);
                 rt.throw_range_error("Maximum call stack size exceeded");
@@ -2055,7 +2086,10 @@ pub fn iterator_proto_reduce(
             );
             rt.shadow.pop_to(step_sp);
             match next_acc {
-                Ok(a) => acc = a,
+                Ok(a) => {
+                    acc = a;
+                    rt.shadow.set(acc_slot, acc);
+                }
                 Err(JsThrow) => {
                     let _ = rt.iterator_close(iter, true);
                     return Err(JsThrow);

@@ -2013,7 +2013,8 @@ fn val_type_to_wire_tag(vt: crate::binary::ValType) -> u8 {
 }
 
 fn wire_tag_to_val_type(tag: u32) -> Option<crate::binary::ValType> {
-    match tag as u8 {
+    let tag_b = u8::try_from(tag).ok()?;
+    match tag_b {
         MODULE_CALL_TAG_I32 => Some(crate::binary::ValType::I32),
         MODULE_CALL_TAG_I64 => Some(crate::binary::ValType::I64),
         MODULE_CALL_TAG_F32 => Some(crate::binary::ValType::F32),
@@ -2078,7 +2079,7 @@ fn handle_guest_wasm_ctl(
             } else {
                 None
             };
-            caller.consume_fuel(16)?;
+            caller.consume_fuel(16u64.saturating_add(u64::from(initial)))?;
             let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
                 Ok(id) => id,
                 Err(st) => return err(st, 0),
@@ -2103,7 +2104,7 @@ fn handle_guest_wasm_ctl(
             let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
-            caller.consume_fuel(16)?;
+            caller.consume_fuel(16u64.saturating_add(u64::from(delta)))?;
             match caller.grow_dynamic_memory(mh, delta) {
                 Ok(old_pages) => ok(old_pages),
                 Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
@@ -2156,6 +2157,7 @@ fn handle_guest_wasm_ctl(
             ok(len as u32)
         }
         WASM_CTL_MEM_SIZE => {
+            caller.consume_fuel(1)?;
             let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2171,7 +2173,10 @@ fn handle_guest_wasm_ctl(
             let buf = caller
                 .read_bytes(sqe.ptr, 32)
                 .map_err(|_| Trap::MemoryOutOfBounds)?;
-            let elem_tag = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as u8;
+            let elem_tag_u32 = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let Ok(elem_tag) = u8::try_from(elem_tag_u32) else {
+                return err(RING_EINVAL, 0);
+            };
             let initial = u32::from_le_bytes(buf[4..8].try_into().unwrap());
             let has_max = u32::from_le_bytes(buf[8..12].try_into().unwrap()) != 0;
             let max = if has_max {
@@ -2188,7 +2193,7 @@ fn handle_guest_wasm_ctl(
                 Ok(v) => v,
                 Err(st) => return err(st, 0),
             };
-            caller.consume_fuel(16)?;
+            caller.consume_fuel(16u64.saturating_add(u64::from(initial).div_ceil(64)))?;
             let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
                 Ok(id) => id,
                 Err(st) => return err(st, 0),
@@ -2206,10 +2211,14 @@ fn handle_guest_wasm_ctl(
             if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
                 return err(RING_EINVAL, 0);
             }
+            let Ok(idx) = u32::try_from(sqe.arg) else {
+                return err(RING_EINVAL, 0);
+            };
+            caller.consume_fuel(1)?;
             let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
-            let val = match caller.dynamic_table_get(th, sqe.arg as u32) {
+            let val = match caller.dynamic_table_get(th, idx) {
                 Ok(v) => v,
                 Err(LinkError::Trap(Trap::UndefinedElement)) => {
                     return err(RING_ETRAP, TrapCode::UndefinedElement as u32);
@@ -2229,6 +2238,10 @@ fn handle_guest_wasm_ctl(
             if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
                 return err(RING_EINVAL, 0);
             }
+            let Ok(idx) = u32::try_from(sqe.arg) else {
+                return err(RING_EINVAL, 0);
+            };
+            caller.consume_fuel(1)?;
             let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2239,7 +2252,7 @@ fn handle_guest_wasm_ctl(
                 Ok(v) => v,
                 Err(st) => return err(st, 0),
             };
-            match caller.dynamic_table_set(th, sqe.arg as u32, val) {
+            match caller.dynamic_table_set(th, idx, val) {
                 Ok(()) => ok(0),
                 Err(LinkError::Trap(Trap::UndefinedElement)) => {
                     err(RING_ETRAP, TrapCode::UndefinedElement as u32)
@@ -2251,6 +2264,10 @@ fn handle_guest_wasm_ctl(
             if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
                 return err(RING_EINVAL, 0);
             }
+            let Ok(delta) = u32::try_from(sqe.arg) else {
+                return err(RING_EINVAL, 0);
+            };
+            caller.consume_fuel(16u64.saturating_add(u64::from(delta).div_ceil(64)))?;
             let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2261,13 +2278,14 @@ fn handle_guest_wasm_ctl(
                 Ok(v) => v,
                 Err(st) => return err(st, 0),
             };
-            match caller.dynamic_table_grow(th, sqe.arg as u32, init_val) {
+            match caller.dynamic_table_grow(th, delta, init_val) {
                 Ok(old) => ok(old),
                 Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
                 Err(_) => err(RING_EINVAL, 0),
             }
         }
         WASM_CTL_TABLE_SIZE => {
+            caller.consume_fuel(1)?;
             let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2280,6 +2298,7 @@ fn handle_guest_wasm_ctl(
             if sqe.len < 24 || !validate_guest_range(caller, sqe.ptr, 24) {
                 return err(RING_EINVAL, 0);
             }
+            caller.consume_fuel(4)?;
             let buf = caller
                 .read_bytes(sqe.ptr, 24)
                 .map_err(|_| Trap::MemoryOutOfBounds)?;
@@ -2310,6 +2329,7 @@ fn handle_guest_wasm_ctl(
             if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
                 return err(RING_EINVAL, 0);
             }
+            caller.consume_fuel(1)?;
             let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2329,6 +2349,7 @@ fn handle_guest_wasm_ctl(
             if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
                 return err(RING_EINVAL, 0);
             }
+            caller.consume_fuel(1)?;
             let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2345,6 +2366,7 @@ fn handle_guest_wasm_ctl(
             }
         }
         WASM_CTL_FUNC_SIG => {
+            caller.consume_fuel(1)?;
             let Some((params, results)) = caller.table_func_sig(sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2420,20 +2442,13 @@ fn handle_guest_wasm_ctl_instantiate(
     }
 
     let (compiled, num_exports, footprint_bytes) = {
-        let mut dc = dynamic_code.lock().unwrap();
+        let dc = dynamic_code.lock().unwrap();
         let Some(entry) = dc.modules.get(&mod_id) else {
             return err(RING_ENOENT, 0);
         };
         let compiled = Arc::clone(&entry.compiled);
         let footprint = compiled.instantiation_footprint_bytes();
         let n_exp = compiled.validated().map_or(0, |v| v.module().exports.len());
-        if dc.total_instances >= dc.max_instances
-            || dc.total_instance_bytes.saturating_add(footprint) > dc.max_instance_bytes
-        {
-            return err(RING_ELIMIT, 0);
-        }
-        dc.total_instances += 1;
-        dc.total_instance_bytes = dc.total_instance_bytes.saturating_add(footprint);
         (compiled, n_exp, footprint)
     };
 
@@ -2550,11 +2565,27 @@ fn handle_guest_wasm_ctl_instantiate(
                 let dc_arc = Arc::clone(dynamic_code);
                 let result_count = func_ty.results.len();
                 let cb: crate::runtime::HostCallback = Arc::new(move |inner_caller, args, rets| {
+                    let propagate_fatal = |ic: &mut HostCaller<'_>, e: &LinkError| match e {
+                        LinkError::Trap(Trap::OutOfFuel) => {
+                            ic.set_pending_trap(TrapCode::OutOfFuel);
+                        }
+                        LinkError::Trap(Trap::Cancelled) => {
+                            ic.mark_cancelled();
+                            ic.set_pending_trap(TrapCode::Cancelled);
+                        }
+                        _ => {}
+                    };
                     let slot_cap = args.len().max(result_count);
                     let wire_len = 8 + slot_cap * 16;
-                    let alloc_res = inner_caller
+                    let alloc_res = match inner_caller
                         .call_func_by_addr(alloc_addr, &[Val::I32(wire_len as i32)])
-                        .map_err(|_| HostError::new("js import alloc failed"))?;
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            propagate_fatal(inner_caller, &e);
+                            return Err(HostError::new("js import alloc failed"));
+                        }
+                    };
                     let buf_ptr = match alloc_res.first() {
                         Some(Val::I32(p)) if *p != 0 => *p as u32,
                         _ => return Err(HostError::new("js import alloc returned null")),
@@ -2568,10 +2599,12 @@ fn handle_guest_wasm_ctl_instantiate(
                         wire[8 + i * 16..8 + (i + 1) * 16].copy_from_slice(&enc);
                     }
                     if !inner_caller.write_instance_memory0(js_inst_id, buf_ptr, &wire) {
-                        let _ = inner_caller.call_func_by_addr(
+                        if let Err(e) = inner_caller.call_func_by_addr(
                             free_addr,
                             &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
-                        );
+                        ) {
+                            propagate_fatal(inner_caller, &e);
+                        }
                         return Err(HostError::new("js import memory write fault"));
                     }
                     let call_res = inner_caller.call_func_by_addr(
@@ -2587,28 +2620,38 @@ fn handle_guest_wasm_ctl_instantiate(
                             Some(Val::I32(s)) => *s,
                             _ => -1,
                         },
-                        Err(_) => {
-                            let _ = inner_caller.call_func_by_addr(
-                                free_addr,
-                                &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
-                            );
+                        Err(e) => {
+                            propagate_fatal(inner_caller, &e);
+                            if !matches!(e, LinkError::Trap(Trap::OutOfFuel | Trap::Cancelled))
+                                && let Err(fe) = inner_caller.call_func_by_addr(
+                                    free_addr,
+                                    &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
+                                )
+                            {
+                                propagate_fatal(inner_caller, &fe);
+                            }
                             return Err(HostError::new("js import trampoline trapped"));
                         }
                     };
                     if status != 0 {
-                        let _ = inner_caller.call_func_by_addr(
+                        if let Err(fe) = inner_caller.call_func_by_addr(
                             free_addr,
                             &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
-                        );
+                        ) {
+                            propagate_fatal(inner_caller, &fe);
+                        }
                         return Err(HostError::new("js exception"));
                     }
                     let out_bytes = inner_caller
                         .read_instance_memory0(js_inst_id, buf_ptr, wire_len)
                         .ok_or_else(|| HostError::new("js import memory read fault"))?;
-                    let _ = inner_caller.call_func_by_addr(
+                    if let Err(fe) = inner_caller.call_func_by_addr(
                         free_addr,
                         &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
-                    );
+                    ) {
+                        propagate_fatal(inner_caller, &fe);
+                        return Err(HostError::new("js import free trapped"));
+                    }
                     for (i, ret_slot) in rets.iter_mut().enumerate() {
                         *ret_slot = decode_wire_val(
                             inner_caller,
@@ -2652,8 +2695,17 @@ fn handle_guest_wasm_ctl_instantiate(
         .saturating_add(footprint_bytes.div_ceil(FUEL_BYTES_PER_UNIT) as u64);
     caller.consume_fuel(inst_fuel)?;
 
+    // Reserve dynamic instantiation quota only after buffer sizing and import
+    // validation succeed, and roll back if instantiation fails.
     let (mut free_slots, mut funcref_cache) = {
         let mut dc = dynamic_code.lock().unwrap();
+        if dc.total_instances >= dc.max_instances
+            || dc.total_instance_bytes.saturating_add(footprint_bytes) > dc.max_instance_bytes
+        {
+            return err(RING_ELIMIT, 0);
+        }
+        dc.total_instances += 1;
+        dc.total_instance_bytes = dc.total_instance_bytes.saturating_add(footprint_bytes);
         (
             std::mem::take(&mut dc.free_table_slots),
             std::mem::take(&mut dc.funcref_slot_cache),
@@ -2671,6 +2723,9 @@ fn handle_guest_wasm_ctl_instantiate(
         dc.funcref_slot_cache.extend(funcref_cache);
         if inst_res.is_ok() {
             dc.instantiate_count = dc.instantiate_count.saturating_add(1);
+        } else {
+            dc.total_instances = dc.total_instances.saturating_sub(1);
+            dc.total_instance_bytes = dc.total_instance_bytes.saturating_sub(footprint_bytes);
         }
     }
 
@@ -2689,17 +2744,30 @@ fn handle_guest_wasm_ctl_instantiate(
         Err(_) => return err(RING_EINVAL, 0),
     };
 
+    // If `start` re-entrantly unloaded its own `mod_id`, clear and recycle the
+    // newly registered table slots so they never leak.
+    if let Some(table_addr) = inst.table_addr {
+        let mut dc = dynamic_code.lock().unwrap();
+        if let Some(entry) = dc.modules.get_mut(&mod_id) {
+            for &s in &inst.func_slots {
+                entry.allocated_slots.push((table_addr, s));
+            }
+        } else {
+            let pairs: Vec<(u32, u32)> = inst.func_slots.iter().map(|&s| (table_addr, s)).collect();
+            let mut cache = std::mem::take(&mut dc.funcref_slot_cache);
+            drop(dc);
+            caller.clear_dynamic_table_slots(&pairs, &mut cache);
+            let mut dc = dynamic_code.lock().unwrap();
+            dc.funcref_slot_cache.extend(cache);
+            dc.free_table_slots.extend(pairs);
+            return err(RING_ENOENT, 0);
+        }
+    }
+
     let mut out = Vec::with_capacity(4 + inst.exports.len() * 8);
     out.extend_from_slice(&(inst.exports.len() as u32).to_le_bytes());
     {
         let mut dc = dynamic_code.lock().unwrap();
-        if let Some(table_addr) = inst.table_addr
-            && let Some(entry) = dc.modules.get_mut(&mod_id)
-        {
-            for &s in &inst.func_slots {
-                entry.allocated_slots.push((table_addr, s));
-            }
-        }
         for item in inst.exports {
             match item {
                 crate::runtime::DynamicExportItem::FuncSlot(slot) => {
@@ -2707,44 +2775,57 @@ fn handle_guest_wasm_ctl_instantiate(
                     out.extend_from_slice(&slot.to_le_bytes());
                 }
                 crate::runtime::DynamicExportItem::Memory(mh) => {
-                    let id = dc
+                    let id = if let Some(existing) = dc
                         .memories
                         .iter()
                         .find_map(|(&k, &v)| (v == mh).then_some(k))
-                        .unwrap_or_else(|| {
-                            let new_id = dc.next_res_id;
-                            dc.next_res_id = dc.next_res_id.saturating_add(1);
-                            dc.memories.insert(new_id, mh);
-                            new_id
-                        });
+                    {
+                        existing
+                    } else {
+                        match alloc_res_id(&mut dc) {
+                            Ok(new_id) => {
+                                dc.memories.insert(new_id, mh);
+                                new_id
+                            }
+                            Err(st) => return err(st, 0),
+                        }
+                    };
                     out.extend_from_slice(&[1u8, 0, 0, 0]);
                     out.extend_from_slice(&id.to_le_bytes());
                 }
                 crate::runtime::DynamicExportItem::Table(th) => {
-                    let id = dc
-                        .tables
-                        .iter()
-                        .find_map(|(&k, &v)| (v == th).then_some(k))
-                        .unwrap_or_else(|| {
-                            let new_id = dc.next_res_id;
-                            dc.next_res_id = dc.next_res_id.saturating_add(1);
-                            dc.tables.insert(new_id, th);
-                            new_id
-                        });
+                    let id = if let Some(existing) =
+                        dc.tables.iter().find_map(|(&k, &v)| (v == th).then_some(k))
+                    {
+                        existing
+                    } else {
+                        match alloc_res_id(&mut dc) {
+                            Ok(new_id) => {
+                                dc.tables.insert(new_id, th);
+                                new_id
+                            }
+                            Err(st) => return err(st, 0),
+                        }
+                    };
                     out.extend_from_slice(&[2u8, 0, 0, 0]);
                     out.extend_from_slice(&id.to_le_bytes());
                 }
                 crate::runtime::DynamicExportItem::Global(gh) => {
-                    let id = dc
+                    let id = if let Some(existing) = dc
                         .globals
                         .iter()
                         .find_map(|(&k, &v)| (v == gh).then_some(k))
-                        .unwrap_or_else(|| {
-                            let new_id = dc.next_res_id;
-                            dc.next_res_id = dc.next_res_id.saturating_add(1);
-                            dc.globals.insert(new_id, gh);
-                            new_id
-                        });
+                    {
+                        existing
+                    } else {
+                        match alloc_res_id(&mut dc) {
+                            Ok(new_id) => {
+                                dc.globals.insert(new_id, gh);
+                                new_id
+                            }
+                            Err(st) => return err(st, 0),
+                        }
+                    };
                     out.extend_from_slice(&[3u8, 0, 0, 0]);
                     out.extend_from_slice(&id.to_le_bytes());
                 }
@@ -7626,6 +7707,16 @@ mod tests {
                 (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -8))))
                 (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 2)) (then (return (i32.const -9))))
 
+                ;; Reject non-zero upper tag bytes in WASM_CTL_TABLE_NEW -> RING_EINVAL
+                (i32.store (i32.const 0x400) (i32.const 0x00010004))
+                (i32.store (i32.const 0x404) (i32.const 1))
+                (i32.store (i32.const 0x408) (i32.const 0))
+                (i32.store (i32.const 0x40c) (i32.const 0))
+                (i64.store (i32.const 0x410) (i64.const {MODULE_CALL_TAG_EXTERNREF}))
+                (i64.store (i32.const 0x418) (i64.const 0))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_NEW}) (i32.const 0) (i32.const 0x400) (i32.const 32) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EINVAL})) (then (return (i32.const -20))))
+
                 ;; Table(externref, initial=1, max=3, init=null), set externref(77), get, grow(2)
                 (i32.store (i32.const 0x400) (i32.const {MODULE_CALL_TAG_EXTERNREF}))
                 (i32.store (i32.const 0x404) (i32.const 1))
@@ -7636,6 +7727,10 @@ mod tests {
                 (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_NEW}) (i32.const 0) (i32.const 0x400) (i32.const 32) (i64.const 0)))
                 (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -10))))
                 (local.set $tbl (i32.load (i32.const 0x20c)))
+
+                ;; Reject sqe.arg >= 2^32 in WASM_CTL_TABLE_GET -> RING_EINVAL
+                (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_GET}) (local.get $tbl) (i32.const 0x430) (i32.const 16) (i64.const 0x100000000)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EINVAL})) (then (return (i32.const -21))))
 
                 (i64.store (i32.const 0x420) (i64.const 0x0104)) ;; tag=4 (externref), flags=1 (non-null)
                 (i64.store (i32.const 0x428) (i64.const 77))
