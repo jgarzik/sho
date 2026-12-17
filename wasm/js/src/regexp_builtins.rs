@@ -373,17 +373,32 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
             return Ok(JsValue::NULL);
         }
 
-        let Some(groups) = crate::regexp_bridge::exec_js_string(
+        let groups = match rt.heap.regexp.exec_js_string(
             handle,
             usize::from(capture_count) + 1,
             rt.heap.get_string(s_ref),
             last_index as usize,
             sticky,
-        ) else {
-            if global || sticky {
-                rt.set_property_sym(rx_val, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
+        ) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                if global || sticky {
+                    rt.set_property_sym(rx_val, SYM_LAST_INDEX, JsValue::from_i32(0), true)?;
+                }
+                return Ok(JsValue::NULL);
             }
-            return Ok(JsValue::NULL);
+            Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(msg)) => {
+                rt.throw_range_error(&msg);
+                return Err(JsThrow);
+            }
+            Err(crate::regexp_bridge::RegExpBridgeError::InvalidHandle) => {
+                rt.throw_range_error("Invalid or stale RegExp handle");
+                return Err(JsThrow);
+            }
+            Err(crate::regexp_bridge::RegExpBridgeError::Syntax(msg)) => {
+                rt.throw_syntax_error(&msg);
+                return Err(JsThrow);
+            }
         };
 
         let match_start = groups[0].0 as usize;

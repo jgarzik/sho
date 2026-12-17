@@ -1,15 +1,22 @@
 //! `shomado-unicode`: standalone zero-dependency pure-Rust Unicode 17.0.0 property
 //! and simple case-folding component compiled to `shomado_unicode.wasm` and linked
-//! into `shomado_regexp.wasm` via `shoken`'s same-`Store` library linking.
+//! into peer `shomado` modules via `shoken`'s same-`Store` library linking.
 //!
-//! All exported `u_*` functions use Core 1.0 WebAssembly scalar (`i32`/`i64`)
-//! signatures over isolated linear memory with zero ambient imports.
+//! Native `rlib` callers invoke the pure Rust query functions directly with zero
+//! `thread_local!` state or staging overhead. The Core 1.0 WebAssembly scalar
+//! ABI (`u_*` exports) is compiled exclusively under `#[cfg(target_arch = "wasm32")]`.
 
+#[cfg(target_arch = "wasm32")]
+mod abi;
 mod tables;
 
-use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+pub use abi::*;
 
-const MAX_NAME_BYTES: usize = 256;
+use std::sync::OnceLock;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) const MAX_NAME_BYTES: usize = 256;
 
 /// Result of looking up an ECMAScript `\p{...}` / `\P{...}` Unicode property expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +70,9 @@ pub fn lookup_property(expr: &str, unicode_sets: bool) -> Option<PropertyId> {
             && let Some(idx) = tables::STR_PROP_DESCS
                 .iter()
                 .position(|(name, ..)| *name == expr)
+            && let Ok(sid) = u16::try_from(idx)
         {
-            return Some(PropertyId::Strings(idx as u16));
+            return Some(PropertyId::Strings(sid));
         }
         None
     }
@@ -138,155 +146,119 @@ pub fn ranges_contain(ranges: &[(u32, u32)], cp: u32) -> bool {
         .is_ok()
 }
 
+/// Returns `true` if `cp` has the Unicode `ID_Start` binary property.
+#[inline]
+pub fn is_id_start(cp: u32) -> bool {
+    static ID_START_RANGES: OnceLock<&'static [(u32, u32)]> = OnceLock::new();
+    let ranges = *ID_START_RANGES
+        .get_or_init(|| binary_lookup(tables::BIN_PROPS, "ID_Start").map_or(&[], prop_ranges));
+    ranges_contain(ranges, cp)
+}
+
+/// Returns `true` if `cp` has the Unicode `ID_Continue` binary property.
+#[inline]
+pub fn is_id_continue(cp: u32) -> bool {
+    static ID_CONTINUE_RANGES: OnceLock<&'static [(u32, u32)]> = OnceLock::new();
+    let ranges = *ID_CONTINUE_RANGES
+        .get_or_init(|| binary_lookup(tables::BIN_PROPS, "ID_Continue").map_or(&[], prop_ranges));
+    ranges_contain(ranges, cp)
+}
+
 // ---------------------------------------------------------------------------
-// Core 1.0 WebAssembly scalar ABI (`u_*` exports)
+// Checked ABI boundary adapters (validated narrowing conversions)
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    static NAME_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn u_name_reset(cap_bytes: i32) {
-    NAME_BUF.with(|b| {
-        let mut buf = b.borrow_mut();
-        buf.clear();
-        let cap = (cap_bytes.max(0) as usize).min(MAX_NAME_BYTES);
-        if buf.capacity() < cap {
-            buf.reserve(cap);
-        }
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn u_name_write_u64(word: u64, count_bytes: i32) {
-    let count = count_bytes.clamp(0, 8) as usize;
-    NAME_BUF.with(|b| {
-        let mut buf = b.borrow_mut();
-        if buf.len().saturating_add(count) > MAX_NAME_BYTES {
-            return;
-        }
-        for i in 0..count {
-            buf.push(((word >> (i * 8)) & 0xFF) as u8);
-        }
-    });
-}
-
-/// Resolves the staged property name.
-///
-/// Returns:
-/// - `>= 0`: code-point property ID
-/// - `<= -2`: ES2024 string property ID encoded as `-(sid + 2)`
-/// - `-1`: invalid / unknown property expression
-#[unsafe(no_mangle)]
-pub extern "C" fn u_lookup_staged(v_mode: i32) -> i32 {
-    NAME_BUF.with(|b| {
-        let buf = b.borrow();
-        let Ok(expr) = std::str::from_utf8(&buf) else {
-            return -1;
-        };
-        match lookup_property(expr, v_mode != 0) {
-            Some(PropertyId::CodePoint(id)) => i32::from(id),
-            Some(PropertyId::Strings(sid)) => -(i32::from(sid) + 2),
-            None => -1,
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn u_prop_range_count(id: i32) -> i32 {
-    if id < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn prop_range_count_checked(id: i32) -> i32 {
+    let Ok(id) = u16::try_from(id) else {
         return 0;
-    }
-    prop_ranges(id as u16).len() as i32
+    };
+    i32::try_from(prop_ranges(id).len()).unwrap_or(0)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn u_prop_range_packed(id: i32, idx: i32) -> i64 {
-    if id < 0 || idx < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn prop_range_packed_checked(id: i32, idx: i32) -> i64 {
+    let (Ok(id), Ok(idx)) = (u16::try_from(id), usize::try_from(idx)) else {
         return -1;
-    }
-    let Some(&(lo, hi)) = prop_ranges(id as u16).get(idx as usize) else {
+    };
+    let Some(&(lo, hi)) = prop_ranges(id).get(idx) else {
         return -1;
     };
     (u64::from(lo) | (u64::from(hi) << 32)) as i64
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn u_str_prop_cp_range_count(sid: i32) -> i32 {
-    if sid < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn str_prop_cp_range_count_checked(sid: i32) -> i32 {
+    let Ok(sid) = u16::try_from(sid) else {
         return 0;
-    }
-    str_prop_cp_ranges(sid as u16).len() as i32
+    };
+    i32::try_from(str_prop_cp_ranges(sid).len()).unwrap_or(0)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn u_str_prop_cp_range_packed(sid: i32, idx: i32) -> i64 {
-    if sid < 0 || idx < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn str_prop_cp_range_packed_checked(sid: i32, idx: i32) -> i64 {
+    let (Ok(sid), Ok(idx)) = (u16::try_from(sid), usize::try_from(idx)) else {
         return -1;
-    }
-    let Some(&(lo, hi)) = str_prop_cp_ranges(sid as u16).get(idx as usize) else {
+    };
+    let Some(&(lo, hi)) = str_prop_cp_ranges(sid).get(idx) else {
         return -1;
     };
     (u64::from(lo) | (u64::from(hi) << 32)) as i64
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn u_str_prop_seq_count(sid: i32) -> i32 {
-    if sid < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn str_prop_seq_count_checked(sid: i32) -> i32 {
+    let Ok(sid) = u16::try_from(sid) else {
         return 0;
-    }
-    str_prop_seq_count(sid as u16) as i32
+    };
+    i32::try_from(str_prop_seq_count(sid)).unwrap_or(0)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn u_str_prop_seq_len(sid: i32, idx: i32) -> i32 {
-    if sid < 0 || idx < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn str_prop_seq_len_checked(sid: i32, idx: i32) -> i32 {
+    let (Ok(sid), Ok(idx)) = (u16::try_from(sid), usize::try_from(idx)) else {
         return 0;
-    }
-    str_prop_seq(sid as u16, idx as usize).len() as i32
+    };
+    i32::try_from(str_prop_seq(sid, idx).len()).unwrap_or(0)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn u_str_prop_seq_cp(sid: i32, idx: i32, pos: i32) -> i32 {
-    if sid < 0 || idx < 0 || pos < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn str_prop_seq_cp_checked(sid: i32, idx: i32, pos: i32) -> i32 {
+    let (Ok(sid), Ok(idx), Ok(pos)) = (
+        u16::try_from(sid),
+        usize::try_from(idx),
+        usize::try_from(pos),
+    ) else {
         return -1;
-    }
-    str_prop_seq(sid as u16, idx as usize)
-        .get(pos as usize)
-        .map_or(-1, |&cp| cp as i32)
+    };
+    str_prop_seq(sid, idx)
+        .get(pos)
+        .and_then(|&cp| i32::try_from(cp).ok())
+        .unwrap_or(-1)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn u_simple_case_fold(cp: i32) -> i32 {
-    if cp < 0 {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn simple_case_fold_checked(cp: i32) -> i32 {
+    let Ok(cp_u32) = u32::try_from(cp) else {
         return cp;
-    }
-    simple_case_fold(cp as u32) as i32
+    };
+    i32::try_from(simple_case_fold(cp_u32)).unwrap_or(cp)
 }
 
-/// Returns `1` if `cp` has the Unicode `ID_Start` binary property, else `0`.
-#[unsafe(no_mangle)]
-pub extern "C" fn u_is_id_start(cp: i32) -> i32 {
-    if cp < 0 {
-        return 0;
-    }
-    let Some(id) = binary_lookup(tables::BIN_PROPS, "ID_Start") else {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn is_id_start_checked(cp: i32) -> i32 {
+    let Ok(cp_u32) = u32::try_from(cp) else {
         return 0;
     };
-    i32::from(ranges_contain(prop_ranges(id), cp as u32))
+    i32::from(is_id_start(cp_u32))
 }
 
-/// Returns `1` if `cp` has the Unicode `ID_Continue` binary property, else `0`.
-#[unsafe(no_mangle)]
-pub extern "C" fn u_is_id_continue(cp: i32) -> i32 {
-    if cp < 0 {
-        return 0;
-    }
-    let Some(id) = binary_lookup(tables::BIN_PROPS, "ID_Continue") else {
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn is_id_continue_checked(cp: i32) -> i32 {
+    let Ok(cp_u32) = u32::try_from(cp) else {
         return 0;
     };
-    i32::from(ranges_contain(prop_ranges(id), cp as u32))
+    i32::from(is_id_continue(cp_u32))
 }
 
 #[cfg(test)]
@@ -361,11 +333,53 @@ mod tests {
         assert_eq!(simple_case_fold(0x017F), 's' as u32);
         assert_eq!(simple_case_fold('Ω' as u32), 'ω' as u32);
 
-        // Unicode ID_Start / ID_Continue exports (ECMA-262 identifier lexing)
-        assert_eq!(u_is_id_start('π' as i32), 1);
-        assert_eq!(u_is_id_start(0x0AFD), 0); // Gujarati sign (combining mark -> ID_Continue only)
-        assert_eq!(u_is_id_continue(0x0AFD), 1);
-        assert_eq!(u_is_id_start(-1), 0);
-        assert_eq!(u_is_id_continue(-1), 0);
+        // Native ID_Start / ID_Continue helpers (ECMA-262 identifier lexing)
+        assert!(is_id_start('π' as u32));
+        assert!(!is_id_start(0x0AFD)); // Gujarati sign (combining mark -> ID_Continue only)
+        assert!(is_id_continue(0x0AFD));
+        assert!(!is_id_start(0x11_0000));
+        assert!(!is_id_continue(0x11_0000));
+    }
+
+    #[test]
+    fn checked_abi_rejects_narrowing_truncation_and_negative_ids() {
+        // ID 0 is a valid property; `0x1_0000` (65536) must NOT wrap to 0!
+        let valid_id = match lookup_property("ASCII", false) {
+            Some(PropertyId::CodePoint(id)) => i32::from(id),
+            other => panic!("expected ASCII, got {other:?}"),
+        };
+        assert!(prop_range_count_checked(valid_id) > 0);
+        assert_eq!(prop_range_count_checked(valid_id + 0x1_0000), 0);
+        assert_eq!(prop_range_packed_checked(valid_id + 0x1_0000, 0), -1);
+        assert_eq!(prop_range_count_checked(-1), 0);
+        assert_eq!(prop_range_packed_checked(valid_id, -1), -1);
+        assert_eq!(prop_range_count_checked(i32::MAX), 0);
+        assert_eq!(prop_range_count_checked(i32::MIN), 0);
+
+        // Same for string property IDs (`0` is valid, `0x1_0000` must NOT wrap to `0`).
+        let valid_sid = match lookup_property("Basic_Emoji", true) {
+            Some(PropertyId::Strings(sid)) => i32::from(sid),
+            other => panic!("expected Basic_Emoji, got {other:?}"),
+        };
+        assert!(
+            str_prop_cp_range_count_checked(valid_sid) > 0
+                || str_prop_seq_count_checked(valid_sid) > 0
+        );
+        assert_eq!(str_prop_cp_range_count_checked(valid_sid + 0x1_0000), 0);
+        assert_eq!(
+            str_prop_cp_range_packed_checked(valid_sid + 0x1_0000, 0),
+            -1
+        );
+        assert_eq!(str_prop_seq_count_checked(valid_sid + 0x1_0000), 0);
+        assert_eq!(str_prop_seq_len_checked(valid_sid + 0x1_0000, 0), 0);
+        assert_eq!(str_prop_seq_cp_checked(valid_sid + 0x1_0000, 0, 0), -1);
+        assert_eq!(str_prop_seq_cp_checked(valid_sid, -1, 0), -1);
+        assert_eq!(str_prop_seq_cp_checked(valid_sid, 0, -1), -1);
+
+        // Negative code points rejected cleanly.
+        assert_eq!(is_id_start_checked('π' as i32), 1);
+        assert_eq!(is_id_start_checked(-1), 0);
+        assert_eq!(is_id_continue_checked(-1), 0);
+        assert_eq!(simple_case_fold_checked(-5), -5);
     }
 }

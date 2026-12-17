@@ -64,20 +64,37 @@ stays compatible with both JIT and build-time `shoken::aot`:
   bounded module-local staging buffers using `*_stage_reset`, `*_push_u64`,
   `*_pull_u64`, and `*_read_len` (optionally alongside single-byte `*_stage`
   and `*_byte` helpers). Never dereference raw pointers across linear memories.
-- **Generational opaque handles with reclamation:** Represent trees, parsers,
-  stylesheets, and compiled objects as non-zero generational `i64` (or arena
-  `u32`) handles backed by a free-list, exposing explicit `*_free(h)` and
-  `*_live_count()` exports.
-- **Never panic on untrusted input:** Enforce explicit byte, node-count,
-  recursion-depth, cache-size, and work-step budgets. Return negative error
-  codes (`-1` stale, `-2` hierarchy, `-3` limit, `-4` missing, `-5` invalid)
-  and expose `*_last_error_len()` / `*_last_error_byte(idx)` for structured
-  diagnostics without trapping the domain.
-- **Zero `thread_local!` in native `rlib` APIs:** Gate guest C-ABI
-  `thread_local!` state behind `#[cfg(target_arch = "wasm32")]` (or keep it
-  isolated in `abi.rs`), and parameterize core algorithms on split read/write
-  traits (such as `shomado_dom::peer::{DomRead, DomMut}`) so native tests,
-  fuzzers, and multi-core host callers pass `&T` / `&mut T` directly.
+- **Generational `i64` handles with reclamation:** Represent every dynamically
+  allocated cross-module resource (DOM nodes, compiled RegExps, stylesheets,
+  parsers) as a strictly positive `i64` generational handle packing a 31-bit
+  non-zero generation above a 32-bit dense slot index:
+  `(generation << 32) | slot_index`, with `generation in 1..=0x7fff_ffff`.
+  Reserve `0` for null/absent and negative `i64`/`i32` values for ABI error
+  codes (`ERR_INVALID_HANDLE = -1`, `ERR_LIMIT = -2`, etc.). Enforce an
+  explicit `MAX_HANDLES` cap on both live handles and backing slot capacity,
+  validate generation and slot on every lookup and free, and **never wrap
+  generations** (permanently retire slots that reach `0x7fff_ffff` instead of
+  recycling them). Expose explicit `*_free(h: i64)` and `*_live_count()`
+  exports, and use typed Rust newtypes (`RegExpHandle`, `NodeId`) internally.
+  Static read-only table indices (such as Unicode property IDs) may stay
+  compact `u16`/`i32` values, provided every ABI narrowing conversion uses
+  fallible `u16::try_from` / `usize::try_from` rather than truncating `as`.
+  See `wasm/regexp/src/arena.rs` (`GenArena<T>`) for the zero-dependency
+  reference implementation reusable by new `shomado` components without
+  breaking module memory isolation.
+- **Never panic on untrusted input:** Enforce explicit byte, handle-count,
+  node-count, recursion-depth, quantifier, cache-size, and work-step budgets.
+  Return negative error codes distinct from normal non-match/empty results,
+  and expose `*_error_len()` / `*_error_u64(off)` (or `*_last_error_*`) for
+  structured diagnostics without trapping the domain.
+- **Zero `thread_local!` in native `rlib` APIs:** Place guest `thread_local!`
+  instances, staging buffers, and `#[unsafe(no_mangle)] pub extern "C"` exports
+  exclusively in `#[cfg(target_arch = "wasm32")] mod abi;` (matching
+  `wasm/dom`, `wasm/css`, `wasm/unicode`, and `wasm/regexp`). Native `rlib`
+  consumers must use idiomatic Rust APIs with explicitly owned state
+  (`Dom`, `RegExpStore`) or direct pure queries (`shomado_unicode::*`) and
+  split read/write traits (`DomRead`, `DomMut`), with zero TLS or emulated
+  WASM marshalling.
 
 ## Check-in checklist
 

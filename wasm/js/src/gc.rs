@@ -1119,7 +1119,7 @@ pub struct SetData {
 /// [`Heap`] is dropped.
 #[derive(Clone, Debug)]
 pub struct RegExpData {
-    pub handle: i32,
+    pub handle: i64,
     pub source: String,
     pub flags: u8,
     pub capture_count: u16,
@@ -1604,6 +1604,8 @@ pub struct Heap {
     pub dead_host_objects: Vec<crate::ext::HostObjectData>,
     /// `cb_id`s for JS import callbacks owned by swept `WebAssembly.Instance`s.
     pub dead_wasm_import_callbacks: Vec<u32>,
+    /// Per-heap RegExp handle store (ZST on `wasm32`, isolated `RegExpStore` on native).
+    pub regexp: crate::regexp_bridge::RegExpEngine,
 }
 
 impl Default for Heap {
@@ -1628,6 +1630,7 @@ impl Heap {
             pending_finalization_registries: Vec::new(),
             dead_host_objects: Vec::new(),
             dead_wasm_import_callbacks: Vec::new(),
+            regexp: crate::regexp_bridge::RegExpEngine::new(),
         }
     }
 
@@ -2497,7 +2500,7 @@ impl Heap {
                 } else {
                     if let HeapObj::Object(obj) = &s.obj {
                         match &obj.kind {
-                            ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
+                            ObjectKind::RegExp(re) => self.regexp.free(re.handle),
                             ObjectKind::WasmModule(wm) => {
                                 let _ = crate::host::host_module_unload(wm.mod_id);
                             }
@@ -2610,7 +2613,7 @@ impl Drop for Heap {
         for slot in self.slots.iter().flatten() {
             if let HeapObj::Object(obj) = &slot.obj {
                 match &obj.kind {
-                    ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
+                    ObjectKind::RegExp(re) => self.regexp.free(re.handle),
                     ObjectKind::WasmModule(wm) => {
                         let _ = crate::host::host_module_unload(wm.mod_id);
                     }

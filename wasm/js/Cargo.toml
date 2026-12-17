@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 # same `shomado-regexp` crate directly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 shomado-regexp = { path = "../regexp" }
+shomado-unicode = { path = "../unicode" }
 
 [profile.release]
 opt-level = 3

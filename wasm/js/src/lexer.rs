@@ -1213,7 +1213,7 @@ fn is_ident_start_char(ch: char) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        ch.is_alphabetic() || matches!(ch, '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}')
+        shomado_unicode::is_id_start(ch as u32)
     }
 }
 
@@ -1251,11 +1251,6 @@ fn is_ident_continue_char(ch: char) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        is_ident_start_char(ch)
-            || ch.is_alphanumeric()
-            || matches!(
-                ch,
-                '\u{00B7}' | '\u{0387}' | '\u{0300}'..='\u{036F}' | '\u{1369}'..='\u{1371}' | '\u{19DA}'
-            )
+        shomado_unicode::is_id_continue(ch as u32)
     }
 }

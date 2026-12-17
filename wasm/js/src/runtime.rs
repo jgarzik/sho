@@ -7314,10 +7314,33 @@ impl Runtime {
     ) -> JsResult<GcRef> {
         let proto_ref = proto.unwrap_or(self.intrinsics.regexp_proto);
         self.maybe_gc_with_extra(&[], &[proto_ref]);
-        let compiled = match crate::regexp_bridge::compile(pattern, flags) {
+        let compiled = match self.heap.regexp.compile(pattern, flags) {
             Ok(c) => c,
-            Err(msg) => {
+            Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(_)) => {
+                // Reclaim unreachable JS RegExp objects before failing on the handle cap.
+                self.gc_collect_with_extra(&[], &[proto_ref]);
+                match self.heap.regexp.compile(pattern, flags) {
+                    Ok(c) => c,
+                    Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(msg)) => {
+                        self.throw_range_error(&msg);
+                        return Err(JsThrow);
+                    }
+                    Err(crate::regexp_bridge::RegExpBridgeError::Syntax(msg)) => {
+                        self.throw_syntax_error(&msg);
+                        return Err(JsThrow);
+                    }
+                    Err(crate::regexp_bridge::RegExpBridgeError::InvalidHandle) => {
+                        self.throw_range_error("Invalid RegExp handle");
+                        return Err(JsThrow);
+                    }
+                }
+            }
+            Err(crate::regexp_bridge::RegExpBridgeError::Syntax(msg)) => {
                 self.throw_syntax_error(&msg);
+                return Err(JsThrow);
+            }
+            Err(crate::regexp_bridge::RegExpBridgeError::InvalidHandle) => {
+                self.throw_range_error("Invalid RegExp handle");
                 return Err(JsThrow);
             }
         };

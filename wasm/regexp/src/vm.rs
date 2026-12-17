@@ -15,6 +15,21 @@ use crate::unicode::{
 /// backtracking patterns; normal execution is also bounded by `shoken`'s shared fuel).
 const MAX_BACKTRACK_STACK: usize = 2_000_000;
 
+/// Maximum non-fast-path quantifiers in a single compiled pattern (`u16::MAX`).
+pub const MAX_QUANTIFIERS: usize = u16::MAX as usize;
+
+/// Maximum bytecode instructions in a single compiled pattern.
+const MAX_BYTECODE_INSTS: usize = 1_000_000;
+
+/// Runtime resource-limit errors returned by [`CompiledRegExp::exec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecError {
+    /// Backtrack stack exceeded [`MAX_BACKTRACK_STACK`].
+    BacktrackLimit,
+    /// Input length exceeded `i32::MAX` UTF-16 code units.
+    InputTooLarge,
+}
+
 /// Pre-compiled character class referenced by `Inst::Class`.
 #[derive(Clone, Debug)]
 pub struct CompiledClass {
@@ -163,39 +178,64 @@ impl Compiler {
         }
     }
 
-    fn emit(&mut self, inst: Inst) -> u32 {
-        let pc = self.code.len() as u32;
+    fn emit(&mut self, inst: Inst) -> Result<u32, String> {
+        if self.code.len() >= MAX_BYTECODE_INSTS {
+            return Err("Regular expression bytecode limit exceeded".to_owned());
+        }
+        let pc = u32::try_from(self.code.len())
+            .map_err(|_| "Regular expression bytecode limit exceeded".to_owned())?;
         self.code.push(inst);
-        pc
+        Ok(pc)
     }
 
-    fn here(&self) -> u32 {
-        self.code.len() as u32
+    fn here(&self) -> Result<u32, String> {
+        u32::try_from(self.code.len())
+            .map_err(|_| "Regular expression bytecode limit exceeded".to_owned())
     }
 
-    fn compile_node(&mut self, node: &Node, dir: Dir) {
+    fn push_class(&mut self, cls: CompiledClass) -> Result<u32, String> {
+        let idx = u32::try_from(self.classes.len())
+            .map_err(|_| "Too many character classes in regular expression".to_owned())?;
+        self.classes.push(cls);
+        Ok(idx)
+    }
+
+    fn alloc_quant_slots(&mut self) -> Result<(u16, u16), String> {
+        let cslot = self.num_counters;
+        let next_counters = cslot
+            .checked_add(1)
+            .ok_or_else(|| "Too many quantifiers in regular expression".to_owned())?;
+        let eslot = self.num_empty_slots;
+        let next_empty = eslot
+            .checked_add(1)
+            .ok_or_else(|| "Too many quantifiers in regular expression".to_owned())?;
+        self.num_counters = next_counters;
+        self.num_empty_slots = next_empty;
+        Ok((cslot, eslot))
+    }
+
+    fn compile_node(&mut self, node: &Node, dir: Dir) -> Result<(), String> {
         let backward = dir == Dir::Backward;
         match node {
             Node::Empty => {}
             Node::Seq(items) => match dir {
                 Dir::Forward => {
                     for item in items {
-                        self.compile_node(item, Dir::Forward);
+                        self.compile_node(item, Dir::Forward)?;
                     }
                 }
                 Dir::Backward => {
                     for item in items.iter().rev() {
-                        self.compile_node(item, Dir::Backward);
+                        self.compile_node(item, Dir::Backward)?;
                     }
                 }
             },
             Node::Alt(alts) => {
                 if alts.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 if alts.len() == 1 {
-                    self.compile_node(&alts[0], dir);
-                    return;
+                    return self.compile_node(&alts[0], dir);
                 }
                 // Compile left-to-right ordered choice `a | b | c`.
                 let mut jump_ends = Vec::with_capacity(alts.len() - 1);
@@ -204,21 +244,21 @@ impl Compiler {
                         let split_pc = self.emit(Inst::Split {
                             first: 0,
                             second: 0,
-                        });
-                        let first_pc = self.here();
-                        self.compile_node(alt, dir);
-                        let jmp_pc = self.emit(Inst::Jump(0));
+                        })?;
+                        let first_pc = self.here()?;
+                        self.compile_node(alt, dir)?;
+                        let jmp_pc = self.emit(Inst::Jump(0))?;
                         jump_ends.push(jmp_pc);
-                        let second_pc = self.here();
+                        let second_pc = self.here()?;
                         self.code[split_pc as usize] = Inst::Split {
                             first: first_pc,
                             second: second_pc,
                         };
                     } else {
-                        self.compile_node(alt, dir);
+                        self.compile_node(alt, dir)?;
                     }
                 }
-                let end_pc = self.here();
+                let end_pc = self.here()?;
                 for jmp_pc in jump_ends {
                     self.code[jmp_pc as usize] = Inst::Jump(end_pc);
                 }
@@ -226,16 +266,16 @@ impl Compiler {
             Node::Char(ch) => {
                 if self.flags.ignore_case() {
                     let canon = canonicalize(*ch, self.flags.unicode_aware());
-                    self.emit(Inst::CharCI { canon, backward });
+                    self.emit(Inst::CharCI { canon, backward })?;
                 } else {
-                    self.emit(Inst::Char { ch: *ch, backward });
+                    self.emit(Inst::Char { ch: *ch, backward })?;
                 }
             }
             Node::Any => {
                 self.emit(Inst::Any {
                     dot_all: self.flags.dot_all(),
                     backward,
-                });
+                })?;
             }
             Node::Class { set, negated } => {
                 let ignore_case = self.flags.ignore_case();
@@ -244,51 +284,49 @@ impl Compiler {
                 } else {
                     set.clone()
                 };
-                let idx = self.classes.len() as u32;
-                self.classes.push(CompiledClass {
+                let idx = self.push_class(CompiledClass {
                     set: compiled_set,
                     negated: *negated,
                     ignore_case,
-                });
-                self.emit(Inst::Class { idx, backward });
+                })?;
+                self.emit(Inst::Class { idx, backward })?;
             }
             Node::CanonicalClass(set) => {
-                let idx = self.classes.len() as u32;
-                self.classes.push(CompiledClass {
+                let idx = self.push_class(CompiledClass {
                     set: set.clone(),
                     negated: false,
                     ignore_case: true,
-                });
-                self.emit(Inst::Class { idx, backward });
+                })?;
+                self.emit(Inst::Class { idx, backward })?;
             }
             Node::AssertStart => {
                 self.emit(Inst::AssertStart {
                     multiline: self.flags.multiline(),
-                });
+                })?;
             }
             Node::AssertEnd => {
                 self.emit(Inst::AssertEnd {
                     multiline: self.flags.multiline(),
-                });
+                })?;
             }
             Node::AssertWordBoundary { negated } => {
                 self.emit(Inst::AssertWordBoundary {
                     negated: *negated,
                     ignore_case: self.flags.ignore_case(),
-                });
+                })?;
             }
             Node::Capture { index, body } => match dir {
                 Dir::Forward => {
-                    self.emit(Inst::SaveStart(*index));
-                    self.compile_node(body, Dir::Forward);
-                    self.emit(Inst::SaveEnd(*index));
+                    self.emit(Inst::SaveStart(*index))?;
+                    self.compile_node(body, Dir::Forward)?;
+                    self.emit(Inst::SaveEnd(*index))?;
                 }
                 Dir::Backward => {
                     // Backward capture: we encounter the right edge first, then left edge,
                     // preserving `start <= end`!
-                    self.emit(Inst::SaveEnd(*index));
-                    self.compile_node(body, Dir::Backward);
-                    self.emit(Inst::SaveStart(*index));
+                    self.emit(Inst::SaveEnd(*index))?;
+                    self.compile_node(body, Dir::Backward)?;
+                    self.emit(Inst::SaveStart(*index))?;
                 }
             },
             Node::Lookaround {
@@ -300,11 +338,11 @@ impl Compiler {
                 let begin_pc = self.emit(Inst::LookaroundBegin {
                     positive: *positive,
                     after_pc: 0,
-                });
+                })?;
                 let sub_dir = if *behind { Dir::Backward } else { Dir::Forward };
-                self.compile_node(body, sub_dir);
-                self.emit(Inst::LookaroundEnd);
-                let after_pc = self.here();
+                self.compile_node(body, sub_dir)?;
+                self.emit(Inst::LookaroundEnd)?;
+                let after_pc = self.here()?;
                 self.code[begin_pc as usize] = Inst::LookaroundBegin {
                     positive: *positive,
                     after_pc,
@@ -315,26 +353,28 @@ impl Compiler {
                     group: *group,
                     ignore_case: self.flags.ignore_case(),
                     backward,
-                });
+                })?;
             }
             Node::BackRefMulti(groups) => {
-                let list_idx = self.backref_groups.len() as u32;
+                let list_idx = u32::try_from(self.backref_groups.len())
+                    .map_err(|_| "Too many backreference lists in regular expression".to_owned())?;
                 self.backref_groups.push(groups.clone());
                 self.emit(Inst::BackRefMulti {
                     list_idx,
                     ignore_case: self.flags.ignore_case(),
                     backward,
-                });
+                })?;
             }
             Node::Modifiers { flags, body } => {
                 let outer = self.flags;
                 self.flags = *flags;
-                self.compile_node(body, dir);
+                let res = self.compile_node(body, dir);
                 self.flags = outer;
+                res?;
             }
             Node::NamedBackRef(_) => {
                 // Resolved before compilation.
-                self.emit(Inst::Fail);
+                self.emit(Inst::Fail)?;
             }
             Node::Quant {
                 body,
@@ -345,7 +385,7 @@ impl Compiler {
                 cap_end,
             } => {
                 if *max == Some(0) {
-                    return;
+                    return Ok(());
                 }
                 // Fast O(1)-memory path for greedy single-class repetitions (`\p{...}+`, `[...]*`, etc.).
                 if *greedy && *cap_start == *cap_end {
@@ -357,23 +397,17 @@ impl Compiler {
                             } else {
                                 set.clone()
                             };
-                            let idx = self.classes.len() as u32;
-                            self.classes.push(CompiledClass {
+                            Some(self.push_class(CompiledClass {
                                 set: compiled_set,
                                 negated: *negated,
                                 ignore_case,
-                            });
-                            Some(idx)
+                            })?)
                         }
-                        Node::CanonicalClass(set) => {
-                            let idx = self.classes.len() as u32;
-                            self.classes.push(CompiledClass {
-                                set: set.clone(),
-                                negated: false,
-                                ignore_case: true,
-                            });
-                            Some(idx)
-                        }
+                        Node::CanonicalClass(set) => Some(self.push_class(CompiledClass {
+                            set: set.clone(),
+                            negated: false,
+                            ignore_case: true,
+                        })?),
                         _ => None,
                     };
                     if let Some(idx) = class_idx {
@@ -382,16 +416,13 @@ impl Compiler {
                             min: *min,
                             max: *max,
                             backward,
-                        });
-                        return;
+                        })?;
+                        return Ok(());
                     }
                 }
-                let cslot = self.num_counters;
-                self.num_counters += 1;
-                let eslot = self.num_empty_slots;
-                self.num_empty_slots += 1;
+                let (cslot, eslot) = self.alloc_quant_slots()?;
 
-                self.emit(Inst::CounterInit(cslot));
+                self.emit(Inst::CounterInit(cslot))?;
                 let loop_head = self.emit(Inst::CounterLoop {
                     cslot,
                     min: *min,
@@ -399,24 +430,24 @@ impl Compiler {
                     greedy: *greedy,
                     body_pc: 0,
                     after_pc: 0,
-                });
-                let body_pc = self.here();
+                })?;
+                let body_pc = self.here()?;
                 if *cap_start < *cap_end {
                     self.emit(Inst::ClearCaptures {
                         start: *cap_start,
                         end: *cap_end,
-                    });
+                    })?;
                 }
-                self.emit(Inst::EmptyBegin(eslot));
-                self.compile_node(body, dir);
+                self.emit(Inst::EmptyBegin(eslot))?;
+                self.compile_node(body, dir)?;
                 self.emit(Inst::CounterStep {
                     cslot,
                     eslot,
                     min: *min,
                     bounded: max.is_some(),
                     loop_head,
-                });
-                let after_pc = self.here();
+                })?;
+                let after_pc = self.here()?;
                 self.code[loop_head as usize] = Inst::CounterLoop {
                     cslot,
                     min: *min,
@@ -427,17 +458,18 @@ impl Compiler {
                 };
             }
         }
+        Ok(())
     }
 }
 
 /// Compiles a parsed ES2024 RegExp AST into flat bytecode.
-pub fn compile_pattern(parsed: &ParsedPattern) -> CompiledRegExp {
+pub fn compile_pattern(parsed: &ParsedPattern) -> Result<CompiledRegExp, String> {
     let mut compiler = Compiler::new(parsed.flags);
-    compiler.emit(Inst::SaveStart(0));
-    compiler.compile_node(&parsed.root, Dir::Forward);
-    compiler.emit(Inst::SaveEnd(0));
-    compiler.emit(Inst::Match);
-    CompiledRegExp {
+    compiler.emit(Inst::SaveStart(0))?;
+    compiler.compile_node(&parsed.root, Dir::Forward)?;
+    compiler.emit(Inst::SaveEnd(0))?;
+    compiler.emit(Inst::Match)?;
+    Ok(CompiledRegExp {
         flags: parsed.flags,
         capture_count: parsed.capture_count,
         named_groups: parsed.named_groups.clone(),
@@ -446,7 +478,7 @@ pub fn compile_pattern(parsed: &ParsedPattern) -> CompiledRegExp {
         backref_groups: compiler.backref_groups,
         num_counters: compiler.num_counters,
         num_empty_slots: compiler.num_empty_slots,
-    }
+    })
 }
 
 /// Undo trail entry for restoring mutated captures/counters/loop positions on backtrack.
@@ -497,9 +529,12 @@ impl CompiledRegExp {
         input: &[u16],
         start_pos: usize,
         sticky_override: bool,
-    ) -> Option<MatchResult> {
+    ) -> Result<Option<MatchResult>, ExecError> {
+        if i32::try_from(input.len()).is_err() {
+            return Err(ExecError::InputTooLarge);
+        }
         if start_pos > input.len() {
-            return None;
+            return Ok(None);
         }
         let sticky = sticky_override || self.flags.sticky();
         let unicode = self.flags.unicode_aware();
@@ -537,16 +572,16 @@ impl CompiledRegExp {
                 &mut trail,
                 &mut bt_stack,
                 &mut look_stack,
-            ) {
+            )? {
                 let groups = cap_start
                     .iter()
                     .zip(cap_end.iter())
                     .map(|(&s, &e)| (s, e))
                     .collect();
-                return Some(MatchResult { groups });
+                return Ok(Some(MatchResult { groups }));
             }
             if sticky || attempt >= input.len() {
-                return None;
+                return Ok(None);
             }
             attempt = advance_string_index(input, attempt, unicode);
         }
@@ -564,7 +599,7 @@ impl CompiledRegExp {
         trail: &mut Vec<TrailEntry>,
         bt_stack: &mut Vec<BtEntry>,
         look_stack: &mut Vec<LookFrame>,
-    ) -> bool {
+    ) -> Result<bool, ExecError> {
         cap_start.fill(-1);
         cap_end.fill(-1);
         counters.fill(0);
@@ -580,7 +615,7 @@ impl CompiledRegExp {
         'main: loop {
             let inst = self.code[pc as usize];
             match inst {
-                Inst::Match => return true,
+                Inst::Match => return Ok(true),
                 Inst::Fail => {}
                 Inst::Jump(target) => {
                     pc = target;
@@ -588,7 +623,7 @@ impl CompiledRegExp {
                 }
                 Inst::Split { first, second } => {
                     if bt_stack.len() >= MAX_BACKTRACK_STACK {
-                        return false;
+                        return Err(ExecError::BacktrackLimit);
                     }
                     bt_stack.push(BtEntry::Branch {
                         pc: second,
@@ -668,7 +703,7 @@ impl CompiledRegExp {
                         }
                         if pos != min_pos {
                             if bt_stack.len() >= MAX_BACKTRACK_STACK {
-                                return false;
+                                return Err(ExecError::BacktrackLimit);
                             }
                             bt_stack.push(BtEntry::ClassStep {
                                 pc: pc + 1,
@@ -825,7 +860,7 @@ impl CompiledRegExp {
                         continue;
                     }
                     if bt_stack.len() >= MAX_BACKTRACK_STACK {
-                        return false;
+                        return Err(ExecError::BacktrackLimit);
                     }
                     if greedy {
                         bt_stack.push(BtEntry::Branch {
@@ -889,7 +924,9 @@ impl CompiledRegExp {
                     continue;
                 }
                 Inst::LookaroundEnd => {
-                    let frame = look_stack.pop().expect("balanced lookaround frame");
+                    let Some(frame) = look_stack.pop() else {
+                        return Ok(false);
+                    };
                     bt_stack.truncate(frame.saved_bt_len);
                     pos = frame.saved_pos;
                     if frame.positive {
@@ -936,7 +973,7 @@ impl CompiledRegExp {
                 }
 
                 let Some(entry) = bt_stack.pop() else {
-                    return false;
+                    return Ok(false);
                 };
                 match entry {
                     BtEntry::Branch {
@@ -990,8 +1027,10 @@ fn undo_trail(
     counters: &mut [u32],
     loop_pos: &mut [usize],
 ) {
-    while trail.len() > target_len {
-        match trail.pop().unwrap() {
+    while trail.len() > target_len
+        && let Some(entry) = trail.pop()
+    {
+        match entry {
             TrailEntry::CapStart(g, old) => cap_start[usize::from(g)] = old,
             TrailEntry::CapEnd(g, old) => cap_end[usize::from(g)] = old,
             TrailEntry::Counter(c, old) => counters[usize::from(c)] = old,

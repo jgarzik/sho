@@ -2,27 +2,117 @@
 //! `shomado_regexp.wasm` and linked into `shomado_js.wasm` via `shoken`'s same-`Store`
 //! library linking.
 //!
-//! All exported `rx_*` functions use Core 1.0 WebAssembly scalar (`i32`/`i64`)
-//! signatures over isolated linear memory with zero ambient imports.
+//! Native `rlib` consumers use [`RegExpStore`] with explicitly owned state and
+//! positive `i64` generational handles ([`RegExpHandle`]), with zero `thread_local!`
+//! state or staging buffers. The Core 1.0 WebAssembly scalar ABI (`rx_*` exports)
+//! is compiled exclusively under `#[cfg(target_arch = "wasm32")]`.
 
+#[cfg(target_arch = "wasm32")]
+mod abi;
+pub mod arena;
 pub mod parser;
 pub mod unicode;
 pub mod unicode_bridge;
 pub mod vm;
 
-use std::cell::RefCell;
-
+#[cfg(target_arch = "wasm32")]
+pub use abi::*;
+pub use arena::{GenArena, MAX_GENERATION};
 pub use parser::{Flags, parse_pattern};
-pub use vm::{CompiledRegExp, MatchResult, compile_pattern};
+pub use vm::{CompiledRegExp, ExecError, MAX_QUANTIFIERS, MatchResult, compile_pattern};
 
-/// Maximum UTF-16 staging buffer size accepted per call (16M code units = 32 MiB).
-const MAX_STAGING_U16: usize = 16 * 1024 * 1024;
+/// Default maximum live handles and backing slot capacity for [`RegExpStore`].
+pub const MAX_HANDLES: usize = 4096;
+
+/// ABI status code: handle is zero, negative, out-of-range, freed, or stale.
+pub const ERR_INVALID_HANDLE: i32 = -1;
+/// ABI status code: handle table, staging buffer, input size, or backtrack limit exceeded.
+pub const ERR_LIMIT: i32 = -2;
+/// ABI status code: invalid regular expression syntax, flags, or compile limit exceeded.
+pub const ERR_SYNTAX: i32 = -3;
+/// ABI status code: invalid non-handle argument (e.g., negative offset or buffer selector).
+pub const ERR_INVALID_ARG: i32 = -4;
+
+/// Positive `i64` generational handle (`(generation << 32) | slot_index`) into a
+/// [`RegExpStore`]. `0` is reserved for [`RegExpHandle::NULL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RegExpHandle(i64);
+
+impl RegExpHandle {
+    /// Sentinel null/absent handle (`0`).
+    pub const NULL: Self = Self(0);
+
+    /// Wraps a raw `i64` handle if strictly positive with a non-zero generation.
+    #[inline]
+    pub const fn from_raw(raw: i64) -> Option<Self> {
+        if GenArena::<()>::unpack(raw).is_some() {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the raw positive `i64` encoding (`(generation << 32) | slot_index`).
+    #[inline]
+    pub const fn raw(self) -> i64 {
+        self.0
+    }
+
+    /// Returns the 32-bit generation component (`1..=MAX_GENERATION`).
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        ((self.0 as u64) >> 32) as u32
+    }
+
+    /// Returns the 32-bit dense slot index component.
+    #[inline]
+    pub const fn slot_index(self) -> u32 {
+        (self.0 as u64 & 0xFFFF_FFFF) as u32
+    }
+}
+
+/// Errors returned by [`RegExpStore`] operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegExpError {
+    /// Handle was invalid, freed, or stale (generation mismatch).
+    InvalidHandle,
+    /// Resource cap exceeded (handle table, staging buffer, input size, or backtrack stack).
+    LimitExceeded(&'static str),
+    /// Invalid pattern syntax, flags, or compile-time structural limit.
+    Syntax(String),
+    /// Invalid argument passed to an operation.
+    InvalidArgument(&'static str),
+}
+
+impl RegExpError {
+    /// Negative ABI status code corresponding to this error.
+    #[inline]
+    pub const fn code(&self) -> i32 {
+        match self {
+            Self::InvalidHandle => ERR_INVALID_HANDLE,
+            Self::LimitExceeded(_) => ERR_LIMIT,
+            Self::Syntax(_) => ERR_SYNTAX,
+            Self::InvalidArgument(_) => ERR_INVALID_ARG,
+        }
+    }
+
+    /// Human-readable error message.
+    #[inline]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidHandle => "invalid or stale RegExp handle",
+            Self::LimitExceeded(msg) => msg,
+            Self::Syntax(msg) => msg.as_str(),
+            Self::InvalidArgument(msg) => msg,
+        }
+    }
+}
 
 /// Compiles a UTF-16 pattern and UTF-16 flags string into bytecode.
 pub fn compile_utf16(pattern: &[u16], flags_units: &[u16]) -> Result<CompiledRegExp, String> {
     let flags = Flags::parse(flags_units)?;
     let parsed = parse_pattern(pattern, flags)?;
-    Ok(compile_pattern(&parsed))
+    compile_pattern(&parsed)
 }
 
 /// Compiles a Rust `&str` pattern and flags into bytecode (convenience helper).
@@ -32,16 +122,10 @@ pub fn compile_str(pattern: &str, flags: &str) -> Result<CompiledRegExp, String>
     compile_utf16(&pat_u16, &flg_u16)
 }
 
-/// Stateful handle table and staging buffers backing the Core 1.0 WASM `rx_*` ABI.
+/// Explicitly owned handle store managing compiled regular expressions in a
+/// bounded generational arena.
 pub struct RegExpStore {
-    pat_buf: Vec<u16>,
-    flags_buf: Vec<u16>,
-    input_buf: Vec<u16>,
-    slots: Vec<Option<CompiledRegExp>>,
-    free_list: Vec<usize>,
-    live_count: usize,
-    last_match: Vec<(i32, i32)>,
-    last_error: String,
+    arena: GenArena<CompiledRegExp>,
 }
 
 impl Default for RegExpStore {
@@ -51,294 +135,93 @@ impl Default for RegExpStore {
 }
 
 impl RegExpStore {
+    /// Creates an empty store capped at [`MAX_HANDLES`] (`4096`) handles.
     pub fn new() -> Self {
+        Self::with_max_handles(MAX_HANDLES)
+    }
+
+    /// Creates an empty store with a custom `max_handles` capacity bound.
+    pub fn with_max_handles(max_handles: usize) -> Self {
         Self {
-            pat_buf: Vec::new(),
-            flags_buf: Vec::new(),
-            input_buf: Vec::new(),
-            slots: Vec::new(),
-            free_list: Vec::new(),
-            live_count: 0,
-            last_match: Vec::new(),
-            last_error: String::new(),
+            arena: GenArena::new(max_handles),
         }
     }
 
-    fn buf_mut(&mut self, which: i32) -> Option<&mut Vec<u16>> {
-        match which {
-            0 => Some(&mut self.pat_buf),
-            1 => Some(&mut self.flags_buf),
-            2 => Some(&mut self.input_buf),
-            _ => None,
-        }
+    /// Compiles UTF-16 `pattern` + `flags` and inserts it into the generational arena.
+    pub fn compile(&mut self, pattern: &[u16], flags: &[u16]) -> Result<RegExpHandle, RegExpError> {
+        let compiled = compile_utf16(pattern, flags).map_err(RegExpError::Syntax)?;
+        let raw = self
+            .arena
+            .insert(compiled)
+            .ok_or(RegExpError::LimitExceeded("RegExp handle limit exceeded"))?;
+        Ok(RegExpHandle(raw))
     }
 
-    pub fn buf_reset(&mut self, which: i32, cap_u16: i32) {
-        if let Some(buf) = self.buf_mut(which) {
-            buf.clear();
-            let cap = (cap_u16.max(0) as usize).min(MAX_STAGING_U16);
-            if buf.capacity() < cap {
-                buf.reserve(cap - buf.len());
-            }
-        }
+    /// Compiles Rust `&str` `pattern` + `flags` and inserts it into the arena.
+    pub fn compile_str(&mut self, pattern: &str, flags: &str) -> Result<RegExpHandle, RegExpError> {
+        let pat_u16: Vec<u16> = pattern.encode_utf16().collect();
+        let flg_u16: Vec<u16> = flags.encode_utf16().collect();
+        self.compile(&pat_u16, &flg_u16)
     }
 
-    pub fn buf_write_u64(&mut self, which: i32, word: u64, count_u16: i32) {
-        let count = count_u16.clamp(0, 4) as usize;
-        if let Some(buf) = self.buf_mut(which) {
-            if buf.len().saturating_add(count) > MAX_STAGING_U16 {
-                return;
-            }
-            for i in 0..count {
-                buf.push(((word >> (i * 16)) & 0xFFFF) as u16);
-            }
-        }
+    /// Looks up a live compiled regular expression by generational handle.
+    #[inline]
+    pub fn get(&self, handle: RegExpHandle) -> Option<&CompiledRegExp> {
+        self.arena.get(handle.raw())
     }
 
-    /// Compiles the currently staged pattern (`which=0`) and flags (`which=1`).
-    /// Returns a 1-based handle on success or `-1` on error.
-    pub fn compile_staged(&mut self) -> i32 {
-        match compile_utf16(&self.pat_buf, &self.flags_buf) {
-            Ok(compiled) => {
-                self.last_error.clear();
-                let idx = if let Some(slot_idx) = self.free_list.pop() {
-                    self.slots[slot_idx] = Some(compiled);
-                    slot_idx
-                } else {
-                    let slot_idx = self.slots.len();
-                    self.slots.push(Some(compiled));
-                    slot_idx
-                };
-                self.live_count += 1;
-                (idx + 1) as i32
-            }
-            Err(err) => {
-                self.last_error = err;
-                -1
-            }
-        }
+    /// Executes `handle` against UTF-16 `input` starting at code-unit offset `start_pos`.
+    ///
+    /// Distinguishes normal non-matches (`Ok(None)`) from invalid/stale handles
+    /// (`Err(RegExpError::InvalidHandle)`) and execution limits (`Err(RegExpError::LimitExceeded)`).
+    pub fn exec(
+        &self,
+        handle: RegExpHandle,
+        input: &[u16],
+        start_pos: usize,
+        sticky_override: bool,
+    ) -> Result<Option<MatchResult>, RegExpError> {
+        let re = self.get(handle).ok_or(RegExpError::InvalidHandle)?;
+        re.exec(input, start_pos, sticky_override)
+            .map_err(|err| match err {
+                ExecError::BacktrackLimit => {
+                    RegExpError::LimitExceeded("RegExp backtrack limit exceeded")
+                }
+                ExecError::InputTooLarge => {
+                    RegExpError::LimitExceeded("RegExp input length limit exceeded")
+                }
+            })
     }
 
-    /// Frees a compiled handle (`1`-based). Safe to call with invalid/zero handles.
-    pub fn free_handle(&mut self, handle: i32) {
-        if handle <= 0 {
-            return;
-        }
-        let idx = (handle - 1) as usize;
-        if let Some(slot) = self.slots.get_mut(idx)
-            && slot.take().is_some()
-        {
-            self.live_count -= 1;
-            self.free_list.push(idx);
-        }
+    /// Frees `handle`, advancing its slot generation (or permanently retiring the
+    /// slot at [`MAX_GENERATION`]). Returns `true` if freed, `false` if invalid or stale.
+    pub fn free(&mut self, handle: RegExpHandle) -> bool {
+        self.arena.remove(handle.raw()).is_some()
     }
 
+    /// Number of currently live handles in this store.
     #[inline]
     pub fn live_count(&self) -> usize {
-        self.live_count
+        self.arena.live_count()
     }
 
-    fn get(&self, handle: i32) -> Option<&CompiledRegExp> {
-        if handle <= 0 {
-            return None;
-        }
-        self.slots.get((handle - 1) as usize)?.as_ref()
+    /// Maximum live handles and backing slot count permitted by this store.
+    #[inline]
+    pub fn max_handles(&self) -> usize {
+        self.arena.max_handles()
     }
 
-    /// Executes `handle` against the staged input buffer (`which=2`) at UTF-16
-    /// offset `start_pos`. Returns `1` on match, `0` on no match, `-1` on bad handle.
-    pub fn exec_staged(&mut self, handle: i32, start_pos: i32, sticky_override: bool) -> i32 {
-        self.last_match.clear();
-        if start_pos < 0 {
-            return 0;
-        }
-        let Some(re) = self.get(handle) else {
-            return -1;
-        };
-        match re.exec(&self.input_buf, start_pos as usize, sticky_override) {
-            Some(m) => {
-                self.last_match = m.groups;
-                1
-            }
-            None => 0,
-        }
+    /// Number of permanently retired slots whose generation reached [`MAX_GENERATION`].
+    #[inline]
+    pub fn retired_count(&self) -> usize {
+        self.arena.retired_count()
     }
 
-    pub fn flags(&self, handle: i32) -> i32 {
-        self.get(handle).map_or(-1, |re| i32::from(re.flags.0))
+    /// Total backing slots currently allocated (always `<= max_handles()`).
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.arena.slot_count()
     }
-
-    pub fn group_count(&self, handle: i32) -> i32 {
-        self.get(handle)
-            .map_or(-1, |re| i32::from(re.capture_count) + 1)
-    }
-
-    pub fn group_start(&self, group_idx: i32) -> i32 {
-        if group_idx < 0 {
-            return -1;
-        }
-        self.last_match
-            .get(group_idx as usize)
-            .map_or(-1, |&(s, _)| s)
-    }
-
-    pub fn group_end(&self, group_idx: i32) -> i32 {
-        if group_idx < 0 {
-            return -1;
-        }
-        self.last_match
-            .get(group_idx as usize)
-            .map_or(-1, |&(_, e)| e)
-    }
-
-    pub fn named_group_count(&self, handle: i32) -> i32 {
-        self.get(handle)
-            .map_or(-1, |re| re.named_groups.len() as i32)
-    }
-
-    pub fn named_group_index(&self, handle: i32, nth: i32) -> i32 {
-        if nth < 0 {
-            return -1;
-        }
-        self.get(handle)
-            .and_then(|re| re.named_groups.get(nth as usize))
-            .map_or(-1, |&(idx, _)| i32::from(idx))
-    }
-
-    pub fn named_group_name_len(&self, handle: i32, nth: i32) -> i32 {
-        if nth < 0 {
-            return -1;
-        }
-        self.get(handle)
-            .and_then(|re| re.named_groups.get(nth as usize))
-            .map_or(-1, |(_, name)| name.len() as i32)
-    }
-
-    pub fn named_group_name_u64(&self, handle: i32, nth: i32, byte_off: i32) -> u64 {
-        if nth < 0 || byte_off < 0 {
-            return 0;
-        }
-        let Some(name) = self
-            .get(handle)
-            .and_then(|re| re.named_groups.get(nth as usize))
-            .map(|(_, n)| n.as_bytes())
-        else {
-            return 0;
-        };
-        read_bytes_u64(name, byte_off as usize)
-    }
-
-    pub fn error_len(&self) -> i32 {
-        self.last_error.len() as i32
-    }
-
-    pub fn error_u64(&self, byte_off: i32) -> u64 {
-        if byte_off < 0 {
-            return 0;
-        }
-        read_bytes_u64(self.last_error.as_bytes(), byte_off as usize)
-    }
-}
-
-#[inline]
-fn read_bytes_u64(bytes: &[u8], off: usize) -> u64 {
-    if off >= bytes.len() {
-        return 0;
-    }
-    let slice = &bytes[off..];
-    let n = slice.len().min(8);
-    let mut word = 0u64;
-    for (i, &b) in slice[..n].iter().enumerate() {
-        word |= u64::from(b) << (i * 8);
-    }
-    word
-}
-
-thread_local! {
-    static ENGINE: RefCell<RegExpStore> = RefCell::new(RegExpStore::new());
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_buf_reset(which: i32, cap_u16: i32) {
-    ENGINE.with(|e| e.borrow_mut().buf_reset(which, cap_u16));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_buf_write_u64(which: i32, word: i64, count_u16: i32) {
-    ENGINE.with(|e| e.borrow_mut().buf_write_u64(which, word as u64, count_u16));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_compile() -> i32 {
-    ENGINE.with(|e| e.borrow_mut().compile_staged())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_free(handle: i32) {
-    ENGINE.with(|e| e.borrow_mut().free_handle(handle));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_live_count() -> i32 {
-    ENGINE.with(|e| e.borrow().live_count() as i32)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_flags(handle: i32) -> i32 {
-    ENGINE.with(|e| e.borrow().flags(handle))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_exec(handle: i32, start_pos: i32, sticky_override: i32) -> i32 {
-    ENGINE.with(|e| {
-        e.borrow_mut()
-            .exec_staged(handle, start_pos, sticky_override != 0)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_group_count(handle: i32) -> i32 {
-    ENGINE.with(|e| e.borrow().group_count(handle))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_group_start(group_idx: i32) -> i32 {
-    ENGINE.with(|e| e.borrow().group_start(group_idx))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_group_end(group_idx: i32) -> i32 {
-    ENGINE.with(|e| e.borrow().group_end(group_idx))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_named_group_count(handle: i32) -> i32 {
-    ENGINE.with(|e| e.borrow().named_group_count(handle))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_named_group_index(handle: i32, nth: i32) -> i32 {
-    ENGINE.with(|e| e.borrow().named_group_index(handle, nth))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_named_group_name_len(handle: i32, nth: i32) -> i32 {
-    ENGINE.with(|e| e.borrow().named_group_name_len(handle, nth))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_named_group_name_u64(handle: i32, nth: i32, byte_off: i32) -> i64 {
-    ENGINE.with(|e| e.borrow().named_group_name_u64(handle, nth, byte_off) as i64)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_error_len() -> i32 {
-    ENGINE.with(|e| e.borrow().error_len())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rx_error_u64(byte_off: i32) -> i64 {
-    ENGINE.with(|e| e.borrow().error_u64(byte_off) as i64)
 }
 
 #[cfg(test)]
@@ -348,7 +231,7 @@ mod tests {
     fn exec_str(pat: &str, flags: &str, input: &str) -> Option<Vec<Option<String>>> {
         let re = compile_str(pat, flags).expect("compile");
         let u16s: Vec<u16> = input.encode_utf16().collect();
-        let m = re.exec(&u16s, 0, false)?;
+        let m = re.exec(&u16s, 0, false).expect("exec")?;
         Some(
             m.groups
                 .into_iter()
@@ -450,7 +333,7 @@ mod tests {
             vec![(1, "year".to_owned()), (2, "month".to_owned())]
         );
         let u16s: Vec<u16> = "2026-12-12".encode_utf16().collect();
-        let m = re.exec(&u16s, 0, false).unwrap();
+        let m = re.exec(&u16s, 0, false).unwrap().unwrap();
         assert_eq!(m.groups, vec![(0, 10), (0, 4), (5, 7)]);
 
         // Duplicate capture group name in the same alternative or nested is rejected.
@@ -504,14 +387,20 @@ mod tests {
         let emoji = "\u{1F600}";
         let u16s: Vec<u16> = emoji.encode_utf16().collect();
         let re_u = compile_str("^.$", "u").unwrap();
-        assert_eq!(re_u.exec(&u16s, 0, false).unwrap().groups, vec![(0, 2)]);
+        assert_eq!(
+            re_u.exec(&u16s, 0, false).unwrap().unwrap().groups,
+            vec![(0, 2)]
+        );
         // In non-`u` mode, `.` matches only one UTF-16 code unit.
         let re_bmp = compile_str("^.$", "").unwrap();
-        assert!(re_bmp.exec(&u16s, 0, false).is_none());
+        assert!(re_bmp.exec(&u16s, 0, false).unwrap().is_none());
 
         // Mid-surrogate start_pos snaps back to lead surrogate in `u` mode.
         let re_dot = compile_str(".", "gu").unwrap();
-        assert_eq!(re_dot.exec(&u16s, 1, false).unwrap().groups, vec![(0, 2)]);
+        assert_eq!(
+            re_dot.exec(&u16s, 1, false).unwrap().unwrap().groups,
+            vec![(0, 2)]
+        );
 
         // Unicode Simple Case Folding (`iu` mode): Kelvin sign U+212A <-> 'k', Long S U+017F <-> 's'.
         assert!(exec_str("k", "iu", "\u{212A}").is_some());
@@ -523,7 +412,7 @@ mod tests {
         assert!(exec_str("(s)\\1", "iu", "s\u{017F}").is_some());
         assert!(exec_str("(s)\\1", "i", "s\u{017F}").is_none());
 
-        // Unicode property escapes (`\p{}` / `\P{}`) backed by `shomado_unicode`.
+        // Unicode property escapes (`\p{}` / `\P{}`) backed directly by `shomado_unicode`.
         assert!(exec_str("^\\p{Letter}+$", "u", "HelloΩé").is_some());
         assert!(exec_str("^\\p{Letter}+$", "u", "Hello5").is_none());
         assert!(exec_str("^\\p{sc=Greek}+$", "u", "αβγΩ").is_some());
@@ -576,8 +465,11 @@ mod tests {
         // Sticky (`y`)
         let re_y = compile_str("foo", "y").unwrap();
         let u16s: Vec<u16> = "afoo".encode_utf16().collect();
-        assert!(re_y.exec(&u16s, 0, false).is_none());
-        assert_eq!(re_y.exec(&u16s, 1, false).unwrap().groups, vec![(1, 4)]);
+        assert!(re_y.exec(&u16s, 0, false).unwrap().is_none());
+        assert_eq!(
+            re_y.exec(&u16s, 1, false).unwrap().unwrap().groups,
+            vec![(1, 4)]
+        );
         // Annex B non-`u` syntax vs strict `u` mode
         assert!(compile_str("a}b]", "").is_ok());
         assert!(compile_str("a}b]", "u").is_err());
@@ -591,47 +483,168 @@ mod tests {
     }
 
     #[test]
-    fn c_abi_staging_handles_and_reclamation() {
-        fn stage_str(which: i32, s: &str) {
-            let units: Vec<u16> = s.encode_utf16().collect();
-            rx_buf_reset(which, units.len() as i32);
-            for chunk in units.chunks(4) {
-                let mut word = 0u64;
-                for (i, &u) in chunk.iter().enumerate() {
-                    word |= u64::from(u) << (i * 16);
-                }
-                rx_buf_write_u64(which, word as i64, chunk.len() as i32);
-            }
+    fn store_generational_handles_stale_double_free_and_reuse() {
+        let mut store = RegExpStore::new();
+        let h1 = store.compile_str("(?<word>\\w+)-\\k<word>", "di").unwrap();
+        assert!(h1.raw() > 0);
+        assert_eq!(h1.generation(), 1);
+        assert_eq!(h1.slot_index(), 0);
+        assert_eq!(store.live_count(), 1);
+
+        let re = store.get(h1).expect("live handle");
+        assert_eq!(re.capture_count, 1);
+        assert_eq!(re.named_groups, vec![(1, "word".to_owned())]);
+
+        let input: Vec<u16> = "xx Foo-foo yy".encode_utf16().collect();
+        let m = store.exec(h1, &input, 0, false).unwrap().unwrap();
+        assert_eq!(m.groups, vec![(3, 10), (3, 6)]);
+
+        // Freeing once succeeds; double-free returns false and keeps live_count intact.
+        assert!(store.free(h1));
+        assert_eq!(store.live_count(), 0);
+        assert!(!store.free(h1));
+        assert_eq!(store.live_count(), 0);
+        assert!(store.get(h1).is_none());
+        assert_eq!(
+            store.exec(h1, &input, 0, false),
+            Err(RegExpError::InvalidHandle)
+        );
+
+        // Slot reuse allocates the same slot index with incremented generation.
+        let h2 = store.compile_str("bar", "").unwrap();
+        assert_eq!(h2.slot_index(), h1.slot_index());
+        assert_eq!(h2.generation(), 2);
+        assert_ne!(h2, h1);
+        assert_eq!(store.live_count(), 1);
+
+        // Stale free and stale exec on h1 MUST NOT affect replacement h2!
+        assert!(!store.free(h1));
+        assert_eq!(
+            store.exec(h1, &input, 0, false),
+            Err(RegExpError::InvalidHandle)
+        );
+        assert_eq!(store.live_count(), 1);
+        let bar_u16: Vec<u16> = "bar".encode_utf16().collect();
+        assert!(store.exec(h2, &bar_u16, 0, false).unwrap().is_some());
+
+        // Null and negative raw handles are rejected cleanly.
+        assert!(RegExpHandle::from_raw(0).is_none());
+        assert!(RegExpHandle::from_raw(-1).is_none());
+        assert!(RegExpHandle::from_raw(i64::MIN).is_none());
+        assert!(RegExpHandle::from_raw(1).is_none()); // generation == 0
+        assert!(!store.free(RegExpHandle::NULL));
+    }
+
+    #[test]
+    fn store_generation_exhaustion_permanently_retires_slot() {
+        let mut store = RegExpStore::with_max_handles(2);
+        let h1 = store.compile_str("a", "").unwrap();
+        assert_eq!(h1.slot_index(), 0);
+
+        // Advance slot 0 to MAX_GENERATION and free it -> permanently retired, never wraps!
+        let h1_max = RegExpHandle(
+            store
+                .arena
+                .set_slot_generation_for_test(h1.raw(), MAX_GENERATION),
+        );
+        assert_eq!(h1_max.generation(), MAX_GENERATION);
+        assert!(h1_max.raw() > 0);
+        assert!(store.free(h1_max));
+        assert_eq!(store.live_count(), 0);
+        assert_eq!(store.retired_count(), 1);
+        assert!(store.get(h1_max).is_none());
+        assert!(!store.free(h1_max));
+
+        // Next insert must allocate slot 1, NOT reuse retired slot 0.
+        let h2 = store.compile_str("b", "").unwrap();
+        assert_eq!(h2.slot_index(), 1);
+        assert_eq!(h2.generation(), 1);
+        assert_eq!(store.slot_count(), 2);
+
+        // Arena capacity is bounded at 2 slots total (1 retired + 1 live), so a
+        // third allocation fails with LimitExceeded rather than growing unboundedly.
+        assert!(matches!(
+            store.compile_str("c", ""),
+            Err(RegExpError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn store_capacity_exhaustion_enforces_max_handles() {
+        let mut store = RegExpStore::new();
+        assert_eq!(store.max_handles(), MAX_HANDLES);
+        let mut handles = Vec::with_capacity(MAX_HANDLES);
+        for _ in 0..MAX_HANDLES {
+            handles.push(store.compile_str("a", "").unwrap());
         }
+        assert_eq!(store.live_count(), MAX_HANDLES);
+        assert_eq!(store.slot_count(), MAX_HANDLES);
 
-        let base_live = rx_live_count();
-        stage_str(0, "(?<word>\\w+)-\\k<word>");
-        stage_str(1, "di");
-        let h = rx_compile();
-        assert!(h >= 1);
-        assert_eq!(rx_live_count(), base_live + 1);
-        assert_eq!(rx_group_count(h), 2);
-        assert_eq!(rx_named_group_count(h), 1);
-        assert_eq!(rx_named_group_index(h, 0), 1);
-        assert_eq!(rx_named_group_name_len(h, 0), 4);
-        let name_word = rx_named_group_name_u64(h, 0, 0) as u64;
-        assert_eq!(&name_word.to_le_bytes()[..4], b"word");
+        // Exceeding MAX_HANDLES returns LimitExceeded (code ERR_LIMIT = -2).
+        let err = store.compile_str("a", "").unwrap_err();
+        assert_eq!(err.code(), ERR_LIMIT);
+        assert!(matches!(err, RegExpError::LimitExceeded(_)));
 
-        stage_str(2, "xx Foo-foo yy");
-        assert_eq!(rx_exec(h, 0, 0), 1);
-        assert_eq!(rx_group_start(0), 3);
-        assert_eq!(rx_group_end(0), 10);
-        assert_eq!(rx_group_start(1), 3);
-        assert_eq!(rx_group_end(1), 6);
+        // Freeing one handle allows allocating another without growing backing slots.
+        assert!(store.free(handles.pop().unwrap()));
+        let reused = store.compile_str("b", "").unwrap();
+        assert_eq!(store.live_count(), MAX_HANDLES);
+        assert_eq!(store.slot_count(), MAX_HANDLES);
+        assert_eq!(reused.generation(), 2);
+    }
 
-        rx_free(h);
-        assert_eq!(rx_live_count(), base_live);
-        assert_eq!(rx_exec(h, 0, 0), -1);
+    #[test]
+    fn store_native_instance_isolation() {
+        let mut store_a = RegExpStore::with_max_handles(2);
+        let mut store_b = RegExpStore::with_max_handles(2);
 
-        // Error reporting via staging buffer.
-        stage_str(0, "(unclosed");
-        stage_str(1, "");
-        assert_eq!(rx_compile(), -1);
-        assert!(rx_error_len() > 0);
+        let a1 = store_a.compile_str("alpha", "").unwrap();
+        let a2 = store_a.compile_str("beta", "").unwrap();
+        assert!(matches!(
+            store_a.compile_str("gamma", ""),
+            Err(RegExpError::LimitExceeded(_))
+        ));
+        assert_eq!(store_b.live_count(), 0);
+
+        let b1 = store_b.compile_str("delta", "").unwrap();
+        assert_eq!(store_b.live_count(), 1);
+        assert!(store_a.free(a1));
+        assert_eq!(store_a.live_count(), 1);
+        assert_eq!(store_b.live_count(), 1);
+
+        let delta: Vec<u16> = "delta".encode_utf16().collect();
+        assert!(store_b.exec(b1, &delta, 0, false).unwrap().is_some());
+        assert!(store_a.free(a2));
+        assert_eq!(store_a.live_count(), 0);
+        assert_eq!(store_b.live_count(), 1);
+    }
+
+    #[test]
+    fn quantifier_u16_overflow_returns_compile_error() {
+        // Each `a?` emits a non-fast-path Quant node allocating a counter + empty slot.
+        // Exceeding u16::MAX must return a clean compile error instead of overflowing u16.
+        let pattern = "a?".repeat(MAX_QUANTIFIERS + 1);
+        let err = compile_str(&pattern, "").unwrap_err();
+        assert!(
+            err.contains("quantifier") || err.contains("bytecode"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn backtrack_limit_returns_error_distinct_from_non_match() {
+        let mut store = RegExpStore::new();
+        let h = store.compile_str("^(a+)+b$", "").unwrap();
+        // Normal non-match on short input -> Ok(None).
+        let short: Vec<u16> = "aaac".encode_utf16().collect();
+        assert_eq!(store.exec(h, &short, 0, false), Ok(None));
+
+        // Capturing `(a)+` pushes 1 backtrack entry per matched character, hitting
+        // MAX_BACKTRACK_STACK in linear time without exponential backtracking.
+        let h_bt = store.compile_str("^(a)+$", "").unwrap();
+        let input = vec![b'a' as u16; 2_000_005];
+        let err = store.exec(h_bt, &input, 0, false).unwrap_err();
+        assert_eq!(err.code(), ERR_LIMIT);
+        assert!(matches!(err, RegExpError::LimitExceeded(_)));
     }
 }
