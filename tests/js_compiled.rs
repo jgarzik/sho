@@ -4890,16 +4890,16 @@ fn es2025_regexp_escape_modifiers_and_duplicate_named_groups() {
     );
 }
 
+fn wat_js_array(wat: &str) -> String {
+    let buf = wast::parser::ParseBuffer::new(wat).expect("parse buffer");
+    let mut ast = wast::parser::parse::<wast::Wat>(&buf).expect("parse wat");
+    let bytes = ast.encode().expect("encode wat");
+    let nums: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+    format!("new Uint8Array([{}])", nums.join(","))
+}
+
 #[test]
 fn webassembly_import_object_shared_resources_and_gc_refs() {
-    fn wat_js_array(wat: &str) -> String {
-        let buf = wast::parser::ParseBuffer::new(wat).expect("parse buffer");
-        let mut ast = wast::parser::parse::<wast::Wat>(&buf).expect("parse wat");
-        let bytes = ast.encode().expect("encode wat");
-        let nums: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
-        format!("new Uint8Array([{}])", nums.join(","))
-    }
-
     // 1. JS function imports: scalar, externref, multi-value, re-entrancy, and exception propagation
     let cb_mod = wat_js_array(
         r#"(module
@@ -5140,5 +5140,395 @@ fn webassembly_import_object_shared_resources_and_gc_refs() {
         replies[2].starts_with(r#"{"ok":true,"#),
         "Phase 4 WebAssembly JS API check failed: {}",
         replies[2]
+    );
+}
+
+#[test]
+fn external_review_22_findings_gc_wasm_and_js_regressions() {
+    let mod_111 = wat_js_array(
+        r#"(module
+            (import "env" "tbl" (table 2 funcref))
+            (func $f (export "f") (result i32) (i32.const 111))
+            (elem (i32.const 0) $f)
+        )"#,
+    );
+    let mod_222 = wat_js_array(
+        r#"(module
+            (func (export "g") (result i32) (i32.const 222))
+        )"#,
+    );
+    let mod_two_ext = wat_js_array(
+        r#"(module
+            (func (export "pair") (param externref externref) (result externref externref)
+                (local.get 0) (local.get 1))
+        )"#,
+    );
+    let mod_mem_write = wat_js_array(
+        r#"(module
+            (import "env" "memory" (memory 1))
+            (func (export "write0") (param i32)
+                (i32.store (i32.const 0) (local.get 0)))
+            (func (export "read0") (result i32)
+                (i32.load (i32.const 0)))
+        )"#,
+    );
+    let mod_gen_mv = wat_js_array(
+        r#"(module
+            (import "env" "memory" (memory 1))
+            (import "env" "gen" (func $gen (result i32 i32)))
+            (func (export "run") (result i32)
+                (drop (call $gen))
+                (drop)
+                (i32.load (i32.const 0)))
+        )"#,
+    );
+    let mod_wasmgc = wat_js_array(
+        r#"(module
+            (type $s (struct (field i32)))
+            (import "env" "f" (func $f (param i32) (result i32)))
+            (func (export "run") (param i32) (result i32)
+                (call $f (local.get 0)))
+        )"#,
+    );
+    let mod_cb_loop = wat_js_array(
+        r#"(module
+            (import "env" "log" (func $log (result i32)))
+            (func (export "run") (result i32) (call $log))
+        )"#,
+    );
+    let mod_glb_i32 = wat_js_array(
+        r#"(module
+            (import "env" "base" (global i32))
+            (func (export "get") (result i32) (global.get 0))
+        )"#,
+    );
+    let mod_glb_i64 = wat_js_array(
+        r#"(module
+            (import "env" "big" (global i64))
+            (func (export "get") (result i64) (global.get 0))
+        )"#,
+    );
+    let mod_glb_mut = wat_js_array(
+        r#"(module
+            (import "env" "m" (global (mut i32)))
+            (func (export "get") (result i32) (global.get 0))
+        )"#,
+    );
+    let mod_dup_imp = wat_js_array(
+        r#"(module
+            (import "env" "f" (func $f1 (param i32) (result i32)))
+            (import "env" "f" (func $f2 (param f64) (result f64)))
+            (func (export "call1") (param i32) (result i32) (call $f1 (local.get 0)))
+            (func (export "call2") (param f64) (result f64) (call $f2 (local.get 0)))
+        )"#,
+    );
+
+    let script = format!(
+        r#"
+        const gcChurn = (n = 8000) => {{
+            for (let i = 0; i < n; i++) ({{ pad: i, a: [i] }});
+        }};
+
+        // #1: Iterator.prototype.reduce keeps accumulator rooted across GC
+        const reduceAcc = Array.from({{ length: 20000 }}, (_, i) => i)
+            .values()
+            .reduce((a, x) => ({{ prev: a ? a.x : -1, x }}), null);
+        const f1Ok = reduceAcc && reduceAcc.x === 19999 && reduceAcc.prev === 19998;
+
+        // #2: Set methods keep `has` rooted while `keys` getter triggers GC
+        const setInter = new Set([1, 2, 3]).intersection({{
+            size: 2,
+            get has() {{ return v => v === 2; }},
+            get keys() {{
+                gcChurn(10000);
+                return () => [2][Symbol.iterator]();
+            }}
+        }});
+        const f2Ok = setInter.size === 1 && setInter.has(2);
+
+        // #3: Table funcref wrapper keeps owning module alive (slot not recycled)
+        const sharedTbl = new WebAssembly.Table({{ initial: 2, element: "anyfunc" }});
+        let fFromTbl;
+        {{
+            const m1 = new WebAssembly.Module({mod_111});
+            new WebAssembly.Instance(m1, {{ env: {{ tbl: sharedTbl }} }});
+            gcChurn(8000);
+            fFromTbl = sharedTbl.get(0);
+        }}
+        gcChurn(10000);
+        const inst222 = new WebAssembly.Instance(new WebAssembly.Module({mod_222}));
+        const f3Ok = fFromTbl() === 111 && inst222.exports.g() === 222 && fFromTbl() === 111;
+
+        // #4: Multi-result (externref, externref) survives GC during result marshaling
+        const pairInst = new WebAssembly.Instance(new WebAssembly.Module({mod_two_ext}));
+        let f4Ok = true;
+        for (let i = 0; i < 6000; i++) {{
+            const a = {{ a: i }};
+            const b = {{ b: i }};
+            const res = pairInst.exports.pair(a, b);
+            if (res[0] !== a || res[1] !== b) {{
+                f4Ok = false;
+                break;
+            }}
+        }}
+
+        // #6: TypedArray.prototype.copyWithin handles RAB shrink without panicking:
+        // length-tracking view clamps cleanly to 0; fixed-length view throws TypeError.
+        const rab6a = new ArrayBuffer(8, {{ maxByteLength: 8 }});
+        const u6a = new Uint8Array(rab6a);
+        const r6a = u6a.copyWithin({{ valueOf() {{ rab6a.resize(0); return 0; }} }}, 1);
+        let r6b = false;
+        try {{
+            const rab6b = new ArrayBuffer(8, {{ maxByteLength: 8 }});
+            const u6b = new Uint8Array(rab6b, 0, 8);
+            u6b.copyWithin({{ valueOf() {{ rab6b.resize(0); return 0; }} }}, 1);
+        }} catch (e) {{
+            r6b = e instanceof TypeError;
+        }}
+        const f6Ok = r6a === u6a && u6a.length === 0 && r6b;
+
+        // #7: Reading memory.buffer preserves JS writes
+        const mem7 = new WebAssembly.Memory({{ initial: 1 }});
+        new Uint8Array(mem7.buffer)[0] = 42;
+        new DataView(mem7.buffer).setUint32(4, 0x12345678, true);
+        const f7Ok =
+            new Uint8Array(mem7.buffer)[0] === 42 &&
+            new DataView(mem7.buffer).getUint32(4, true) === 0x12345678;
+
+        // #8: Typed-array views stay synced after WebAssembly.Memory wrapper is dropped
+        function setupMemView() {{
+            const memory = new WebAssembly.Memory({{ initial: 1 }});
+            const inst = new WebAssembly.Instance(new WebAssembly.Module({mod_mem_write}), {{
+                env: {{ memory }},
+            }});
+            const view = new Int32Array(memory.buffer);
+            view[0] = 1;
+            return {{ view, write0: inst.exports.write0, read0: inst.exports.read0 }};
+        }}
+        const mv8 = setupMemView();
+        gcChurn(10000);
+        mv8.write0(7);
+        const viewSawWasm = mv8.view[0] === 7;
+        mv8.view[0] = 99;
+        const wasmSawView = mv8.read0() === 99;
+        const f8Ok = viewSawWasm && wasmSawView;
+
+        // #9: Generator multi-value import writing memory during conversion reaches Wasm
+        const mem9 = new WebAssembly.Memory({{ initial: 1 }});
+        const inst9 = new WebAssembly.Instance(new WebAssembly.Module({mod_gen_mv}), {{
+            env: {{
+                memory: mem9,
+                *gen() {{
+                    new Int32Array(mem9.buffer)[0] = 555;
+                    yield 1;
+                    yield 2;
+                }},
+            }},
+        }});
+        const f9Ok = inst9.exports.run() === 555 && new Int32Array(mem9.buffer)[0] === 555;
+
+        // #10: WasmGC module with leading struct type links JS import & export cleanly
+        const inst10 = new WebAssembly.Instance(new WebAssembly.Module({mod_wasmgc}), {{
+            env: {{ f: x => x * 2 }},
+        }});
+        const f10Ok = inst10.exports.run(7) === 14;
+
+        // #11: transfer() / transferToFixedLength() throw TypeError on Wasm memory buffer
+        const mem11 = new WebAssembly.Memory({{ initial: 1 }});
+        let t11a = false, t11b = false;
+        try {{ mem11.buffer.transfer(); }} catch (e) {{ t11a = e instanceof TypeError; }}
+        try {{ mem11.buffer.transferToFixedLength(); }} catch (e) {{ t11b = e instanceof TypeError; }}
+        const f11Ok = t11a && t11b && mem11.buffer.byteLength === 65536;
+
+        // #12: Moderately large Wasm memory either succeeds or throws catchable RangeError
+        const f12Ok = (() => {{
+            try {{
+                const bigM = new WebAssembly.Memory({{ initial: 340 }});
+                return bigM.buffer.byteLength === 340 * 65536;
+            }} catch (e) {{
+                return e instanceof RangeError;
+            }}
+        }})();
+        gcChurn(4000);
+
+        // #13: Dropping 25x 50-page Wasm memories reclaims host pages (subsequent 10MB alloc works)
+        for (let i = 0; i < 25; i++) {{
+            (() => new WebAssembly.Memory({{ initial: 50 }}))();
+        }}
+        const tenMb = new Uint8Array(10 * 1024 * 1024);
+        tenMb[tenMb.length - 1] = 77;
+        const f13Ok = tenMb[tenMb.length - 1] === 77;
+
+        // #14: Short-lived instances with 1MB closure imports are reclaimed by GC
+        const cbMod = new WebAssembly.Module({mod_cb_loop});
+        let cbSum = 0;
+        for (let i = 0; i < 80; i++) {{
+            const reqBuf = new Uint8Array(1024 * 1024);
+            reqBuf[0] = i & 0xff;
+            const inst = new WebAssembly.Instance(cbMod, {{ env: {{ log: () => reqBuf[0] }} }});
+            cbSum += inst.exports.run();
+        }}
+        const f14Ok = cbSum > 0;
+
+        // #17: Bad global imports throw LinkError (never coerce undefined/string to 0)
+        const gMod32 = new WebAssembly.Module({mod_glb_i32});
+        const gMod64 = new WebAssembly.Module({mod_glb_i64});
+        const gModMut = new WebAssembly.Module({mod_glb_mut});
+        const expectLinkErr = fn => {{
+            try {{ fn(); return false; }} catch (e) {{ return e instanceof WebAssembly.LinkError; }}
+        }};
+        const f17Ok =
+            expectLinkErr(() => new WebAssembly.Instance(gMod32, {{ env: {{}} }})) &&
+            expectLinkErr(() => new WebAssembly.Instance(gMod32, {{ env: {{ base: "x" }} }})) &&
+            expectLinkErr(() => new WebAssembly.Instance(gMod64, {{ env: {{ big: undefined }} }})) &&
+            expectLinkErr(() => new WebAssembly.Instance(gModMut, {{ env: {{ m: 5 }} }})) &&
+            new WebAssembly.Instance(gMod32, {{ env: {{ base: 42 }} }}).exports.get() === 42 &&
+            new WebAssembly.Instance(gMod64, {{ env: {{ big: 99n }} }}).exports.get() === 99n;
+
+        // #18: Duplicate import names with different signatures link cleanly
+        const dupInst = new WebAssembly.Instance(new WebAssembly.Module({mod_dup_imp}), {{
+            env: {{ f: x => x + 1 }},
+        }});
+        const f18Ok = dupInst.exports.call1(41) === 42 && dupInst.exports.call2(1.5) === 2.5;
+
+        // #19: `arguments` inside destructuring assignment and for-of target
+        function fn19a(a) {{ [arguments[0]] = [5]; return arguments[0]; }}
+        function fn19b(a) {{ for ([arguments[0]] of [[9]]) {{}} return arguments[0]; }}
+        const f19Ok = fn19a(0) === 5 && fn19b(0) === 9;
+
+        // #20: Computed key converted once for anonymous functions & supports Symbol
+        let kCalls = 0;
+        const kObj = {{ toString() {{ return "k" + kCalls++; }} }};
+        const o20a = {{ [kObj]: () => 1 }};
+        const kSym = {{ [Symbol.toPrimitive]() {{ return Symbol.iterator; }} }};
+        const o20b = {{ [kSym]: () => 2 }};
+        const f20Ok =
+            kCalls === 1 &&
+            typeof o20a.k0 === "function" &&
+            o20a.k0.name === "k0" &&
+            typeof o20b[Symbol.iterator] === "function" &&
+            o20b[Symbol.iterator].name === "[Symbol.iterator]";
+
+        // #21: toExponential and toPrecision round exact ties UP in magnitude
+        const f21Ok =
+            (12345).toExponential(3) === "1.235e+4" &&
+            (25).toPrecision(1) === "3e+1" &&
+            (12.5).toPrecision(2) === "13" &&
+            (-12.5).toPrecision(2) === "-13" &&
+            (99.5).toExponential(1) === "1.0e+2";
+
+        // #22: Distinct Math.random() across realms created in same millisecond
+        const sr22 = new ShadowRealm();
+        const rMain = Math.random();
+        const rChild = sr22.evaluate("Math.random()");
+        const f22Ok = rMain !== rChild;
+
+        // Also noted #2: Boxed String own keys and property descriptors
+        const bs = Object("abc");
+        const bsForIn = [];
+        for (const k in bs) bsForIn.push(k);
+        const bsDesc1 = Object.getOwnPropertyDescriptor(bs, "1");
+        const bsDescLen = Object.getOwnPropertyDescriptor(bs, "length");
+        const boxedStrOk =
+            JSON.stringify(Object.keys(bs)) === '["0","1","2"]' &&
+            JSON.stringify(bsForIn) === '["0","1","2"]' &&
+            JSON.stringify(Object.getOwnPropertyNames(bs)) === '["0","1","2","length"]' &&
+            bsDesc1 && bsDesc1.value === "b" && bsDesc1.enumerable === true && bsDesc1.writable === false &&
+            bsDescLen && bsDescLen.value === 3 && bsDescLen.enumerable === false;
+
+        JSON.stringify({{
+            f1Ok, f2Ok, f3Ok, f4Ok, f6Ok, f7Ok, f8Ok, f9Ok, f10Ok, f11Ok,
+            f12Ok, f13Ok, f14Ok, f17Ok, f18Ok, f19Ok, f20Ok, f21Ok, f22Ok, boxedStrOk
+        }});
+        "#,
+        mod_111 = mod_111,
+        mod_222 = mod_222,
+        mod_two_ext = mod_two_ext,
+        mod_mem_write = mod_mem_write,
+        mod_gen_mv = mod_gen_mv,
+        mod_wasmgc = mod_wasmgc,
+        mod_cb_loop = mod_cb_loop,
+        mod_glb_i32 = mod_glb_i32,
+        mod_glb_i64 = mod_glb_i64,
+        mod_glb_mut = mod_glb_mut,
+        mod_dup_imp = mod_dup_imp,
+    );
+
+    let out = eval_one(&script);
+    assert_eq!(
+        out,
+        r#"{"f1Ok":true,"f2Ok":true,"f3Ok":true,"f4Ok":true,"f6Ok":true,"f7Ok":true,"f8Ok":true,"f9Ok":true,"f10Ok":true,"f11Ok":true,"f12Ok":true,"f13Ok":true,"f14Ok":true,"f17Ok":true,"f18Ok":true,"f19Ok":true,"f20Ok":true,"f21Ok":true,"f22Ok":true,"boxedStrOk":true}"#,
+        "external review regressions failed: {out}"
+    );
+
+    // #22 cross-domain: two domains started back-to-back must not repeat Math.random()
+    let r1 = eval_one("String(Math.random())");
+    let r2 = eval_one("String(Math.random())");
+    assert_ne!(
+        r1, r2,
+        "Math.random() repeated across separate domains: {r1}"
+    );
+}
+
+#[test]
+fn external_review_finding_5_fatal_import_callback_trap_terminates_domain() {
+    let bytes_js = wat_js_array(
+        r#"(module
+            (import "env" "boom" (func $boom))
+            (func (export "run") (call $boom))
+        )"#,
+    );
+
+    // Spawn a JS domain with a tight 128-page (8 MiB) memory cap so an
+    // infallible Rust allocation inside the JS import callback triggers an
+    // unrecoverable `unreachable` abort; outer JS `try/catch` must NOT catch it.
+    let kernel = Kernel::new(1);
+    let (in_tx, in_rx) = kernel.create_channel(4, 64 * 1024);
+    let (out_tx, out_rx) = kernel.create_channel(4, 64 * 1024);
+    let mut caps = CapTable::new();
+    caps.set_allow_code_load(true);
+    let h_in = caps.insert(in_rx).expect("insert rx");
+    let h_out = caps.insert(out_tx).expect("insert tx");
+
+    let mut spec = DomainSpec::new(js_wasm_module(), "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
+        .with_linked_module("regexp", regexp_wasm_module());
+    spec.caps = caps;
+    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+    spec.config = InstanceConfig {
+        max_memory_pages: 128,
+        ..InstanceConfig::default()
+    };
+
+    let handle = kernel.spawn(spec).expect("spawn js domain");
+    let script = format!(
+        r#"
+        const inst = new WebAssembly.Instance(new WebAssembly.Module({bytes_js}), {{
+            env: {{
+                boom() {{
+                    // Exhaust the 8 MiB store limit via infallible Heap::alloc growth
+                    const arr = [];
+                    while (true) arr.push({{ a: 1, b: 2, c: 3, d: 4 }});
+                }},
+            }},
+        }});
+        try {{
+            inst.exports.run();
+            "no-throw";
+        }} catch (e) {{
+            "caught:" + e.name;
+        }}
+        "#
+    );
+    in_tx.send_blocking(script.into_bytes()).expect("send");
+    drop(in_tx);
+
+    // The domain must terminate fatally rather than replying with "caught:RuntimeError".
+    let reply = out_rx.recv_blocking();
+    let outcome = handle.join();
+    assert!(
+        outcome.result.is_err(),
+        "fatal engine abort in JS import callback must terminate domain, got reply={reply:?} outcome={:?}",
+        outcome.result
     );
 }

@@ -544,6 +544,34 @@ fn build_or_load_js_module(wasm_path: Option<&Path>) -> (Arc<Module>, usize, Dur
     (module, bytes.len(), t0.elapsed())
 }
 
+fn unicode_wasm_module() -> Arc<Module> {
+    static UNICODE_MOD: std::sync::OnceLock<Arc<Module>> = std::sync::OnceLock::new();
+    Arc::clone(UNICODE_MOD.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let wasm_dir = root.join("wasm/unicode");
+        let manifest = wasm_dir.join("Cargo.toml");
+        let status = Command::new("cargo")
+            .current_dir(&wasm_dir)
+            .args([
+                "build",
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+                "--target",
+                "wasm32-unknown-unknown",
+                "--release",
+                "--locked",
+            ])
+            .status()
+            .expect("invoke cargo to build wasm/unicode");
+        assert!(status.success(), "building wasm/unicode failed");
+        let path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_unicode.wasm");
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile sho_unicode.wasm")
+    }))
+}
+
 fn regexp_wasm_module() -> Arc<Module> {
     static REGEXP_MOD: std::sync::OnceLock<Arc<Module>> = std::sync::OnceLock::new();
     Arc::clone(REGEXP_MOD.get_or_init(|| {
@@ -592,6 +620,7 @@ fn run_sho_warm(
     let h_out = caps.insert(out_tx).unwrap();
 
     let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
         .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
@@ -663,6 +692,7 @@ fn run_sho_steady(
     let h_out = caps.insert(out_tx).unwrap();
 
     let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
+        .with_linked_module("unicode", unicode_wasm_module())
         .with_linked_module("regexp", regexp_wasm_module());
     spec.caps = caps;
     spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];

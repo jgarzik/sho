@@ -1553,6 +1553,47 @@ fn collect_captures_in_expr(
     }
 }
 
+fn pattern_references_ident(pat: &Pattern, target: &str) -> bool {
+    match pat {
+        Pattern::Ident(n) => n == target,
+        Pattern::Member { obj, prop } => {
+            expr_references_ident(obj, target)
+                || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
+        }
+        Pattern::Default { pat, default } => {
+            pattern_references_ident(pat, target) || expr_references_ident(default, target)
+        }
+        Pattern::Array { elems, rest } => {
+            elems
+                .iter()
+                .flatten()
+                .any(|p| pattern_references_ident(p, target))
+                || rest
+                    .as_deref()
+                    .is_some_and(|p| pattern_references_ident(p, target))
+        }
+        Pattern::Object { props, rest } => {
+            props.iter().any(|(k, p)| {
+                matches!(k, PropKey::Computed(e) if expr_references_ident(e, target))
+                    || pattern_references_ident(p, target)
+            }) || rest
+                .as_deref()
+                .is_some_and(|p| pattern_references_ident(p, target))
+        }
+    }
+}
+
+fn assign_target_references_ident(t: &AssignTarget, target: &str) -> bool {
+    match t {
+        AssignTarget::Ident(n) => n == target,
+        AssignTarget::Member { obj, prop } => {
+            expr_references_ident(obj, target)
+                || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
+        }
+        AssignTarget::Pattern(p) => pattern_references_ident(p, target),
+    }
+}
+
 fn stmts_reference_ident(stmts: &[Stmt], target: &str) -> bool {
     stmts.iter().any(|s| stmt_references_ident(s, target))
 }
@@ -1564,9 +1605,10 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
         Stmt::Return(e) => e.as_ref().is_some_and(|e| expr_references_ident(e, target)),
         Stmt::Block(list) => stmts_reference_ident(list, target),
         Stmt::VarDecl { decls, .. } => decls.iter().any(|d| {
-            d.init
-                .as_ref()
-                .is_some_and(|e| expr_references_ident(e, target))
+            pattern_references_ident(&d.pat, target)
+                || d.init
+                    .as_ref()
+                    .is_some_and(|e| expr_references_ident(e, target))
         }),
         Stmt::If { test, cons, alt } => {
             expr_references_ident(test, target)
@@ -1586,9 +1628,10 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
         } => {
             let init_hit = match init.as_deref() {
                 Some(ForInit::Var(_, ds)) => ds.iter().any(|d| {
-                    d.init
-                        .as_ref()
-                        .is_some_and(|e| expr_references_ident(e, target))
+                    pattern_references_ident(&d.pat, target)
+                        || d.init
+                            .as_ref()
+                            .is_some_and(|e| expr_references_ident(e, target))
                 }),
                 Some(ForInit::Expr(e)) => expr_references_ident(e, target),
                 None => false,
@@ -1602,8 +1645,15 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
                     .is_some_and(|e| expr_references_ident(e, target))
                 || stmt_references_ident(body, target)
         }
-        Stmt::ForIn { right, body, .. } | Stmt::ForOf { right, body, .. } => {
-            expr_references_ident(right, target) || stmt_references_ident(body, target)
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            let left_hit = match left {
+                ForEachLeft::Var(_, p) => pattern_references_ident(p, target),
+                ForEachLeft::Target(t) => assign_target_references_ident(t, target),
+            };
+            left_hit || expr_references_ident(right, target) || stmt_references_ident(body, target)
         }
         Stmt::Switch { disc, cases } => {
             expr_references_ident(disc, target)
@@ -1671,10 +1721,14 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
             ArrayElem::Hole => false,
         }),
         Expr::Object(ps) => ps.iter().any(|p| match p {
-            ObjProp::Prop(_, e) | ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
-                expr_references_ident(e, target)
+            ObjProp::Prop(k, e) => {
+                matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
+                    || expr_references_ident(e, target)
             }
-            _ => false,
+            ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
+            }
+            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_references_ident(e, target),
         }),
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
             exprs.iter().any(|e| expr_references_ident(e, target))
@@ -1684,28 +1738,13 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
                 || exprs.iter().any(|e| expr_references_ident(e, target))
         }
         Expr::Unary(_, e) => expr_references_ident(e, target),
-        Expr::Update { target: t, .. } => match t {
-            AssignTarget::Ident(n) => n == target,
-            AssignTarget::Member { obj, prop } => {
-                expr_references_ident(obj, target)
-                    || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
-            }
-            AssignTarget::Pattern(_) => false,
-        },
+        Expr::Update { target: t, .. } => assign_target_references_ident(t, target),
         Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
             expr_references_ident(a, target) || expr_references_ident(b, target)
         }
         Expr::PrivateIn { rhs, .. } => expr_references_ident(rhs, target),
         Expr::Assign { left, right, .. } => {
-            let l = match left {
-                AssignTarget::Ident(n) => n == target,
-                AssignTarget::Member { obj, prop } => {
-                    expr_references_ident(obj, target)
-                        || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
-                }
-                AssignTarget::Pattern(_) => false,
-            };
-            l || expr_references_ident(right, target)
+            assign_target_references_ident(left, target) || expr_references_ident(right, target)
         }
         Expr::Conditional { test, cons, alt } => {
             expr_references_ident(test, target)
@@ -6663,7 +6702,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_store_number(dst, *n);
                 Ok(())
             }
-            PropKey::Computed(e) => self.compile_expr(e, dst),
+            PropKey::Computed(e) => {
+                self.compile_expr(e, dst)?;
+                let f = self.mc.import_fn("js_rt_to_property_key", 2, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
             PropKey::Private(s) => Err(format!("SyntaxError: unexpected private name `{s}`")),
         }
     }

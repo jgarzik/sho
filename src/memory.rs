@@ -362,7 +362,7 @@ impl CodeArena {
 /// `hard_cap_pages` plus a 64 KiB `PROT_NONE` guard tail so the base pointer never
 /// moves while explicit Spectre-v1-clamped software bounds checks enforce 64-bit limits.
 pub struct LinearMemory {
-    region: MmapRegion,
+    region: Option<MmapRegion>,
     pages: u64,
     max_pages: u64,
 }
@@ -427,21 +427,30 @@ impl LinearMemory {
         }
 
         Ok(Self {
-            region,
+            region: Some(region),
             pages: initial_pages,
             max_pages: effective_max,
         })
     }
 
+    /// Unmaps the underlying virtual memory slab and resets pages to 0.
+    pub(crate) fn release(&mut self) {
+        self.region = None;
+        self.pages = 0;
+        self.max_pages = 0;
+    }
+
     #[inline]
     pub fn base_ptr(&self) -> *mut u8 {
-        self.region.as_ptr()
+        self.region
+            .as_ref()
+            .map_or(ptr::null_mut(), MmapRegion::as_ptr)
     }
 
     /// Total reserved virtual address slab length in bytes (committed + guard pages).
     #[inline]
     pub fn slab_len(&self) -> usize {
-        self.region.len()
+        self.region.as_ref().map_or(0, MmapRegion::len)
     }
 
     #[inline]
@@ -457,16 +466,22 @@ impl LinearMemory {
     /// Returns an immutable slice over the committed linear memory bytes.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `[0, self.byte_len())` is committed `Prot::ReadWrite`.
-        unsafe { self.region.as_slice(0, self.byte_len()) }
+        match &self.region {
+            // SAFETY: `[0, self.byte_len())` is committed `Prot::ReadWrite`.
+            Some(r) => unsafe { r.as_slice(0, self.byte_len()) },
+            None => &[],
+        }
     }
 
     /// Returns a mutable slice over the committed linear memory bytes.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let len = self.byte_len();
-        // SAFETY: `[0, len)` is committed `Prot::ReadWrite` and uniquely borrowed.
-        unsafe { self.region.as_mut_slice(0, len) }
+        match &mut self.region {
+            // SAFETY: `[0, len)` is committed `Prot::ReadWrite` and uniquely borrowed.
+            Some(r) => unsafe { r.as_mut_slice(0, len) },
+            None => &mut [],
+        }
     }
 
     /// Copies `len` bytes within this linear memory, handling overlapping ranges safely.
@@ -512,6 +527,7 @@ impl LinearMemory {
         if new_pages > self.max_pages {
             return None;
         }
+        let region = self.region.as_mut()?;
         if delta > 0 {
             let old_bytes = usize::try_from(old_pages)
                 .ok()?
@@ -519,9 +535,7 @@ impl LinearMemory {
             let add_bytes = usize::try_from(delta)
                 .ok()?
                 .checked_mul(PAGE_SIZE as usize)?;
-            self.region
-                .protect(old_bytes, add_bytes, Prot::ReadWrite)
-                .ok()?;
+            region.protect(old_bytes, add_bytes, Prot::ReadWrite).ok()?;
             self.pages = new_pages;
         }
         Some(old_pages)

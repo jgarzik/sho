@@ -5729,8 +5729,12 @@ pub fn call_native(
                 return Err(JsThrow);
             };
             if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(r).kind {
+                if ab.wasm_memory.is_some() {
+                    rt.throw_type_error("Cannot detach a WebAssembly.Memory ArrayBuffer");
+                    return Err(JsThrow);
+                }
                 ab.detached = true;
-                ab.data.clear();
+                ab.data = Vec::new();
                 Ok(JsValue::UNDEFINED)
             } else {
                 rt.throw_type_error("$262.detachArrayBuffer requires a non-shared ArrayBuffer");
@@ -8001,15 +8005,90 @@ fn to_utf16_well_formed(units: &[u16]) -> Vec<u16> {
 fn format_js_exponential(n: f64, frac_digits: Option<usize>) -> String {
     let neg = n < 0.0;
     let abs = if n == 0.0 { 0.0 } else { n.abs() };
-    let raw = match frac_digits {
-        Some(f) => format!("{abs:.f$e}"),
-        None => format!("{abs:e}"),
-    };
-    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
-    let exp: i32 = exp_str.parse().unwrap_or(0);
     let sign = if neg { "-" } else { "" };
-    let exp_sign = if exp >= 0 { "+" } else { "-" };
-    format!("{sign}{mant}e{exp_sign}{}", exp.unsigned_abs())
+    let Some(f) = frac_digits else {
+        let raw = format!("{abs:e}");
+        let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
+        let exp: i32 = exp_str.parse().unwrap_or(0);
+        let exp_sign = if exp >= 0 { "+" } else { "-" };
+        return format!("{sign}{mant}e{exp_sign}{}", exp.unsigned_abs());
+    };
+    if abs == 0.0 {
+        return if f == 0 {
+            "0e+0".to_owned()
+        } else {
+            format!("0.{}e+0", "0".repeat(f))
+        };
+    }
+    // Exact IEEE-754 decomposition (`abs = mant * 2^e2`) with half-up
+    // (ties away from zero) decimal rounding per ECMA-262 §21.1.3.2 / §21.1.3.5.
+    use crate::bigint::JsBigInt;
+    let sig_digits = f + 1;
+    let bits = abs.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+    let raw_frac = bits & 0x000F_FFFF_FFFF_FFFF;
+    let (mant, e2) = if raw_exp == 0 {
+        (raw_frac, -1074i32)
+    } else {
+        ((1u64 << 52) | raw_frac, raw_exp - 1075i32)
+    };
+    let ten = JsBigInt::from_u64(10);
+    let five = JsBigInt::from_u64(5);
+    let one = JsBigInt::from_u64(1);
+    let low_bound = ten
+        .pow(&JsBigInt::from_u64((sig_digits - 1) as u64))
+        .unwrap();
+    let high_bound = ten.pow(&JsBigInt::from_u64(sig_digits as u64)).unwrap();
+
+    let mut e10 = abs.log10().floor() as i32;
+    let (mut q, r, den) = loop {
+        let s = (sig_digits as i32) - 1 - e10;
+        let mut num = JsBigInt::from_u64(mant);
+        let mut den = one.clone();
+        let shift2 = e2 + s;
+        if shift2 >= 0 {
+            num = num.shl(&JsBigInt::from_u64(shift2 as u64)).unwrap();
+        } else {
+            den = den.shl(&JsBigInt::from_u64((-shift2) as u64)).unwrap();
+        }
+        if s >= 0 {
+            let p5 = five.pow(&JsBigInt::from_u64(s as u64)).unwrap();
+            num = num.mul(&p5).unwrap();
+        } else {
+            let p5 = five.pow(&JsBigInt::from_u64((-s) as u64)).unwrap();
+            den = den.mul(&p5).unwrap();
+        }
+        let (q, r) = num.div_rem(&den).unwrap();
+        if q < low_bound {
+            e10 -= 1;
+            continue;
+        }
+        if q >= high_bound {
+            e10 += 1;
+            continue;
+        }
+        break (q, r, den);
+    };
+    let two_r = r.shl(&one).unwrap();
+    if two_r >= den {
+        q = q.add(&one);
+        if q >= high_bound {
+            q = low_bound;
+            e10 += 1;
+        }
+    }
+    let digits = q.to_radix_string(10);
+    let exp_sign = if e10 >= 0 { "+" } else { "-" };
+    if f == 0 {
+        format!("{sign}{digits}e{exp_sign}{}", e10.unsigned_abs())
+    } else {
+        format!(
+            "{sign}{}.{}e{exp_sign}{}",
+            &digits[..1],
+            &digits[1..],
+            e10.unsigned_abs()
+        )
+    }
 }
 
 fn format_js_precision(n: f64, precision: usize) -> String {

@@ -967,11 +967,24 @@ impl<'a> HostCaller<'a> {
         }
     }
 
-    /// Returns `(params, results)` value types for a live function in caller's `funcref` table.
-    pub(crate) fn table_func_sig(&self, table_slot: u32) -> Option<(Vec<ValType>, Vec<ValType>)> {
+    /// Returns `(table_addr, params, results)` for a live function in caller's `funcref` table.
+    pub(crate) fn table_func_sig(
+        &self,
+        table_slot: u32,
+    ) -> Option<(u32, Vec<ValType>, Vec<ValType>)> {
+        let caller_idx = self.caller_inst_id?;
+        let caller_inst = InstanceId {
+            store_id: self.store.id,
+            id: caller_idx as u32,
+        };
+        let table_addr = find_caller_funcref_table(self.store, caller_inst)?;
         let (func_addr, _) = self.resolve_caller_table_func(table_slot)?;
         let entry = self.store.funcs.get(func_addr as usize)?;
-        Some((entry.ty.params.clone(), entry.ty.results.clone()))
+        Some((
+            table_addr,
+            entry.ty.params.clone(),
+            entry.ty.results.clone(),
+        ))
     }
 
     /// Allocates a standalone dynamic linear memory in the caller's `Store`.
@@ -1226,11 +1239,116 @@ impl<'a> HostCaller<'a> {
         self.store.register_host_func(ty, cb)
     }
 
+    /// Estimates fuel proportional to the mark-and-sweep work performed by
+    /// `collect_live_externref_ids` (GC heap slots, tables, globals, passive
+    /// element segments, and exception slots).
+    pub(crate) fn gc_work_fuel(&self) -> u64 {
+        let gc_slots = self.store.gc.slot_count() as u64;
+        let table_elems = u64::from(self.store.total_table_elements);
+        let globals = self.store.globals.len() as u64;
+        let exns = self.store.exns.slots.len() as u64;
+        let passive_elems: u64 = self
+            .store
+            .instances
+            .iter()
+            .flat_map(|inst| inst.elem_segments.iter().flatten())
+            .map(|seg| seg.len() as u64)
+            .sum();
+        let unit = FUEL_ELEMS_PER_UNIT as u64;
+        16u64
+            .saturating_add(gc_slots.div_ceil(unit))
+            .saturating_add(table_elems.div_ceil(unit))
+            .saturating_add(globals.div_ceil(unit))
+            .saturating_add(exns.div_ceil(unit))
+            .saturating_add(passive_elems.div_ceil(unit))
+    }
+
     /// Runs a WasmGC collection on the domain's `Store` and returns all live
     /// boxed host `externref` `u64` payloads (for cross-store JS reclamation).
     pub(crate) fn collect_live_externref_ids(&mut self) -> Vec<u64> {
         self.store.collect_gc();
         self.store.gc.live_host_extern_ids()
+    }
+
+    /// Releases a standalone dynamic linear memory's backing pages and slab
+    /// when no `InstanceState` in the store references it.
+    pub(crate) fn release_dynamic_memory(&mut self, h: MemoryHandle) {
+        if h.store_id != self.store.id {
+            return;
+        }
+        if self
+            .store
+            .instances
+            .iter()
+            .any(|inst| inst.memory_ids.contains(&h.id))
+        {
+            return;
+        }
+        let Some(ent) = self.store.memories.get_mut(h.id as usize) else {
+            return;
+        };
+        let pages = ent.mem.pages() as u32;
+        let slab_start = ent.mem.base_ptr() as u64;
+        let slab_end = slab_start.saturating_add(ent.mem.slab_len() as u64);
+        ent.mem.release();
+        ent.view = MemoryView {
+            base: ptr::null_mut(),
+            byte_len: 0,
+        };
+        if slab_start != 0
+            && let Some(pos) = self
+                .store
+                .mem_slabs
+                .iter()
+                .position(|s| s.start == slab_start && s.end == slab_end)
+        {
+            self.store.mem_slabs.swap_remove(pos);
+        }
+        self.store.total_memory_pages = self.store.total_memory_pages.saturating_sub(pages);
+        self.store.sync_runtime_pointers();
+    }
+
+    /// Releases a standalone dynamic table's element storage and quota when no
+    /// `InstanceState` in the store references it.
+    pub(crate) fn release_dynamic_table(&mut self, h: TableHandle) {
+        if h.store_id != self.store.id {
+            return;
+        }
+        if self
+            .store
+            .instances
+            .iter()
+            .any(|inst| inst.table_ids.contains(&h.id))
+        {
+            return;
+        }
+        let Some(tab) = self.store.tables.get_mut(h.id as usize) else {
+            return;
+        };
+        let elems = tab.elems.len() as u32;
+        tab.elems = Vec::new();
+        tab.sync_view();
+        self.store.total_table_elements = self.store.total_table_elements.saturating_sub(elems);
+        self.store.sync_runtime_pointers();
+    }
+
+    /// Clears a standalone dynamic global's value slot (releasing any GC ref or
+    /// externref it holds) when no `InstanceState` in the store references it.
+    pub(crate) fn release_dynamic_global(&mut self, h: GlobalHandle) {
+        if h.store_id != self.store.id {
+            return;
+        }
+        if self
+            .store
+            .instances
+            .iter()
+            .any(|inst| inst.global_ids.contains(&h.id))
+        {
+            return;
+        }
+        if let Some(g) = self.store.globals.get_mut(h.id as usize) {
+            g.val = ValSlot::ZERO;
+        }
     }
 
     /// Instantiates `compiled` with explicit `Imports` (for `WASM_CTL_INSTANTIATE`),
@@ -1473,6 +1591,9 @@ pub type HostCallback =
 #[derive(Clone, Default)]
 pub struct Imports {
     entries: HashMap<String, HashMap<String, ImportEntry>>,
+    /// Optional positional import bindings (1-to-1 with `module.imports` order),
+    /// allowing duplicate `(module, name)` imports with distinct types/values.
+    positional: Option<Vec<ImportEntry>>,
 }
 
 impl Imports {
@@ -1567,9 +1688,25 @@ impl Imports {
         }
     }
 
+    /// Appends a positional external import binding matching `module.imports` order.
+    pub(crate) fn push_positional_extern(&mut self, val: ExternVal) {
+        self.positional
+            .get_or_insert_with(Vec::new)
+            .push(ImportEntry::Extern(val));
+    }
+
     #[inline]
     fn get_entry(&self, module: &str, name: &str) -> Option<&ImportEntry> {
         self.entries.get(module)?.get(name)
+    }
+
+    #[inline]
+    fn get_entry_at(&self, idx: usize, module: &str, name: &str) -> Option<&ImportEntry> {
+        if let Some(pos) = &self.positional {
+            pos.get(idx)
+        } else {
+            self.get_entry(module, name)
+        }
     }
 }
 
@@ -3033,8 +3170,8 @@ impl Store {
         match compiled.backing() {
             CompiledBacking::Dynamic(d) => {
                 let module = d.validated.module();
-                for imp in &module.imports {
-                    let Some(entry) = imports.get_entry(&imp.module, &imp.name) else {
+                for (imp_idx, imp) in module.imports.iter().enumerate() {
+                    let Some(entry) = imports.get_entry_at(imp_idx, &imp.module, &imp.name) else {
                         return Err(LinkError::MissingImport {
                             module: imp.module.clone(),
                             name: imp.name.clone(),
@@ -3263,9 +3400,9 @@ impl Store {
                 }
             }
             CompiledBacking::Static(s) => {
-                for imp in s.imports {
+                for (imp_idx, imp) in s.imports.iter().enumerate() {
                     let expected_cid = store_type_ids[imp.type_idx as usize];
-                    let Some(entry) = imports.get_entry(imp.module, imp.name) else {
+                    let Some(entry) = imports.get_entry_at(imp_idx, imp.module, imp.name) else {
                         return Err(LinkError::MissingImport {
                             module: imp.module.to_owned(),
                             name: imp.name.to_owned(),

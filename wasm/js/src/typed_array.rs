@@ -776,9 +776,18 @@ fn alloc_shared_array_buffer(
         return Err(JsThrow);
     }
     rt.maybe_gc();
+    let mut data = Vec::new();
+    if data.try_reserve_exact(byte_len).is_err() {
+        rt.gc_collect();
+        if data.try_reserve_exact(byte_len).is_err() {
+            rt.throw_range_error("SharedArrayBuffer allocation failed");
+            return Err(JsThrow);
+        }
+    }
+    data.resize(byte_len, 0);
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.shared_array_buffer_proto));
     obj.kind = ObjectKind::SharedArrayBuffer(SharedArrayBufferData {
-        data: vec![0u8; byte_len],
+        data,
         max_byte_length: max_byte_len,
         growable,
     });
@@ -800,12 +809,22 @@ fn alloc_array_buffer_with_max(
         return Err(JsThrow);
     }
     rt.maybe_gc();
+    let mut data = Vec::new();
+    if data.try_reserve_exact(byte_len).is_err() {
+        rt.gc_collect();
+        if data.try_reserve_exact(byte_len).is_err() {
+            rt.throw_range_error("ArrayBuffer allocation failed");
+            return Err(JsThrow);
+        }
+    }
+    data.resize(byte_len, 0);
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
-        data: vec![0u8; byte_len],
+        data,
         max_byte_length: max_byte_len,
         resizable,
         detached: false,
+        wasm_memory: None,
     });
     Ok(rt.heap.alloc_object(obj))
 }
@@ -1283,6 +1302,10 @@ pub fn call_typed_array_native(
                             rt.throw_type_error("Cannot transfer a detached ArrayBuffer");
                             return Err(JsThrow);
                         }
+                        if ab.wasm_memory.is_some() {
+                            rt.throw_type_error("Cannot transfer a WebAssembly.Memory ArrayBuffer");
+                            return Err(JsThrow);
+                        }
                         let target_len = new_len_opt.unwrap_or(ab.data.len());
                         if target_len > MAX_ARRAY_BUFFER_BYTES {
                             rt.throw_range_error("ArrayBuffer allocation failed");
@@ -1297,6 +1320,15 @@ pub fn call_typed_array_native(
                         } else {
                             (target_len, false)
                         };
+                        if target_len > ab.data.len()
+                            && ab
+                                .data
+                                .try_reserve_exact(target_len - ab.data.len())
+                                .is_err()
+                        {
+                            rt.throw_range_error("ArrayBuffer allocation failed");
+                            return Err(JsThrow);
+                        }
                         let moved = std::mem::take(&mut ab.data);
                         ab.detached = true;
                         (moved, target_len, max_len, resizable)
@@ -1310,6 +1342,7 @@ pub fn call_typed_array_native(
                 max_byte_length: new_max,
                 resizable: new_resizable,
                 detached: false,
+                wasm_memory: None,
             });
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
@@ -1887,26 +1920,42 @@ pub fn call_typed_array_native(
         }
         NativeFn::TypedArrayProtoCopyWithin => {
             let (_, ta) = require_typed_array(rt, this_arg)?;
-            let len = ta.length as isize;
+            let Some(init_len) = typed_array_live_len(&rt.heap, ta) else {
+                rt.throw_type_error("TypedArray buffer is detached or out of bounds");
+                return Err(JsThrow);
+            };
+            let len = init_len as isize;
             let target =
                 normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(0))?) as isize, len);
             let start =
                 normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(1))?) as isize, len);
             let end = if arg(2).is_undefined() {
-                ta.length
+                init_len
             } else {
                 normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(2))?) as isize, len)
             };
+            // Re-validate live length after `to_number` coercions in case user
+            // `valueOf()` callbacks shrunk or detached the underlying buffer.
+            let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
+                rt.throw_type_error("TypedArray buffer is detached or out of bounds");
+                return Err(JsThrow);
+            };
             let count = end
                 .saturating_sub(start)
-                .min(ta.length.saturating_sub(target));
+                .min(live_len.saturating_sub(start))
+                .min(live_len.saturating_sub(target));
             let es = ta.kind.elem_size();
             if count > 0
                 && let Some(data) = buffer_bytes_mut(rt, ta.buffer)
             {
                 let src_start = ta.byte_offset + start * es;
                 let dst_start = ta.byte_offset + target * es;
-                data.copy_within(src_start..src_start + count * es, dst_start);
+                let byte_count = count * es;
+                if src_start.saturating_add(byte_count) <= data.len()
+                    && dst_start.saturating_add(byte_count) <= data.len()
+                {
+                    data.copy_within(src_start..src_start + byte_count, dst_start);
+                }
             }
             Ok(this_arg)
         }

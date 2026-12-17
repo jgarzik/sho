@@ -839,6 +839,7 @@ pub enum JsFunction {
     /// Exported WebAssembly function backed by `__indirect_function_table` slot.
     WasmExportFn {
         mod_ref: Option<GcRef>,
+        inst_ref: Option<GcRef>,
         table_slot: u32,
         sig: Box<crate::wasm_api::WasmFuncSig>,
     },
@@ -1227,6 +1228,10 @@ pub struct ArrayBufferData {
     pub max_byte_length: usize,
     pub resizable: bool,
     pub detached: bool,
+    /// Owning `WebAssembly.Memory` when this buffer backs a Wasm linear memory.
+    /// Keeps the `Memory` wrapper alive while any typed-array/DataView view
+    /// references the buffer, and makes the buffer non-detachable by `transfer()`.
+    pub wasm_memory: Option<GcRef>,
 }
 
 /// Backing byte buffer for ES2017/ES2024 `SharedArrayBuffer`.
@@ -1344,8 +1349,9 @@ pub enum ObjectKind {
     /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
     ShadowRealm(u32),
     WasmModule(Box<crate::wasm_api::WasmModuleData>),
-    /// Keeps the backing `WebAssembly.Module` alive for as long as the instance lives.
-    WasmInstance(GcRef),
+    /// Keeps the backing `WebAssembly.Module` and JS import callbacks alive for
+    /// as long as the instance or its exported functions live.
+    WasmInstance(Box<crate::wasm_api::WasmInstanceData>),
     WasmMemory(crate::wasm_api::WasmMemoryData),
     WasmTable(crate::wasm_api::WasmTableData),
     WasmGlobal(crate::wasm_api::WasmGlobalData),
@@ -1594,6 +1600,8 @@ pub struct Heap {
     pub pending_finalization_registries: Vec<GcRef>,
     /// Unreachable `HostObject`s swept during GC, awaiting class finalizers.
     pub dead_host_objects: Vec<crate::ext::HostObjectData>,
+    /// `cb_id`s for JS import callbacks owned by swept `WebAssembly.Instance`s.
+    pub dead_wasm_import_callbacks: Vec<u32>,
 }
 
 impl Default for Heap {
@@ -1617,6 +1625,7 @@ impl Heap {
             dead_wrapped_parent_fns: Vec::new(),
             pending_finalization_registries: Vec::new(),
             dead_host_objects: Vec::new(),
+            dead_wasm_import_callbacks: Vec::new(),
         }
     }
 
@@ -1986,10 +1995,15 @@ impl Heap {
                                 }
                                 ObjectKind::Function(JsFunction::ParentRealmFn { .. }) => {}
                                 ObjectKind::Function(JsFunction::WasmExportFn {
-                                    mod_ref, ..
+                                    mod_ref,
+                                    inst_ref,
+                                    ..
                                 }) => {
                                     if let Some(m) = mod_ref {
                                         children.push(*m);
+                                    }
+                                    if let Some(inst) = inst_ref {
+                                        children.push(*inst);
                                     }
                                 }
                                 ObjectKind::Proxy(p) => {
@@ -2161,13 +2175,23 @@ impl Heap {
                                 ObjectKind::BoolCell(_)
                                 | ObjectKind::PromiseAllCounter(_)
                                 | ObjectKind::Date(_)
-                                | ObjectKind::ArrayBuffer(_)
                                 | ObjectKind::SharedArrayBuffer(_)
                                 | ObjectKind::ShadowRealm(_)
                                 | ObjectKind::Temporal(_)
                                 | ObjectKind::WasmModule(_) => {}
-                                ObjectKind::WasmInstance(mod_ref) => {
-                                    children.push(*mod_ref);
+                                ObjectKind::ArrayBuffer(ab) => {
+                                    if let Some(mem_ref) = ab.wasm_memory {
+                                        children.push(mem_ref);
+                                    }
+                                }
+                                ObjectKind::WasmInstance(wi) => {
+                                    children.push(wi.mod_ref);
+                                    for &cb in &wi.callbacks {
+                                        if let Some(c) = cb.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                    children.extend_from_slice(&wi.deps);
                                 }
                                 ObjectKind::WasmMemory(m) => {
                                     children.push(m.buffer);
@@ -2178,11 +2202,13 @@ impl Heap {
                                             children.push(c);
                                         }
                                     }
+                                    children.extend_from_slice(&t.linked_instances);
                                 }
                                 ObjectKind::WasmGlobal(g) => {
                                     if let Some(c) = g.value.as_gc_ref() {
                                         children.push(c);
                                     }
+                                    children.extend_from_slice(&g.linked_instances);
                                 }
                                 ObjectKind::DataView(dv) => {
                                     children.push(dv.buffer);
@@ -2473,6 +2499,25 @@ impl Heap {
                             ObjectKind::WasmModule(wm) => {
                                 let _ = crate::host::host_module_unload(wm.mod_id);
                             }
+                            ObjectKind::WasmInstance(wi) => {
+                                self.dead_wasm_import_callbacks
+                                    .extend_from_slice(&wi.callback_ids);
+                            }
+                            ObjectKind::WasmMemory(m) => {
+                                if let Some(hid) = m.host_id {
+                                    let _ = crate::host::host_wasm_res_free(1, hid);
+                                }
+                            }
+                            ObjectKind::WasmTable(t) => {
+                                if let Some(hid) = t.host_id {
+                                    let _ = crate::host::host_wasm_res_free(2, hid);
+                                }
+                            }
+                            ObjectKind::WasmGlobal(g) => {
+                                if let Some(hid) = g.host_id {
+                                    let _ = crate::host::host_wasm_res_free(3, hid);
+                                }
+                            }
                             ObjectKind::ShadowRealm(id) => {
                                 self.dead_shadow_realms.push(*id);
                             }
@@ -2566,6 +2611,21 @@ impl Drop for Heap {
                     ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
                     ObjectKind::WasmModule(wm) => {
                         let _ = crate::host::host_module_unload(wm.mod_id);
+                    }
+                    ObjectKind::WasmMemory(m) => {
+                        if let Some(hid) = m.host_id {
+                            let _ = crate::host::host_wasm_res_free(1, hid);
+                        }
+                    }
+                    ObjectKind::WasmTable(t) => {
+                        if let Some(hid) = t.host_id {
+                            let _ = crate::host::host_wasm_res_free(2, hid);
+                        }
+                    }
+                    ObjectKind::WasmGlobal(g) => {
+                        if let Some(hid) = g.host_id {
+                            let _ = crate::host::host_wasm_res_free(3, hid);
+                        }
                     }
                     _ => {}
                 }

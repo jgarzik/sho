@@ -129,6 +129,9 @@ pub const OP_MODULE_CALL: u16 = 10;
 /// function signature query, and cross-store live `externref` query).
 /// Sub-operation is selected by `GuestSqe.flags` (`WASM_CTL_*`; requires `allow_code_load`).
 pub const OP_WASM_CTL: u16 = 11;
+/// `GuestSqe.opcode`: fill up to 256 bytes at `(ptr, len)` with OS CSPRNG
+/// bytes from Linux `getrandom(2)` (for `Math.random()` seeding, etc.).
+pub const OP_RANDOM_BYTES: u16 = 12;
 
 pub const WASM_CTL_MEM_NEW: u16 = 1;
 pub const WASM_CTL_MEM_GROW: u16 = 2;
@@ -146,6 +149,7 @@ pub const WASM_CTL_GLOBAL_SET: u16 = 13;
 pub const WASM_CTL_FUNC_SIG: u16 = 14;
 pub const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
 pub const WASM_CTL_INSTANTIATE: u16 = 16;
+pub const WASM_CTL_RES_FREE: u16 = 17;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -370,6 +374,7 @@ struct DomainDynamicCodeState {
     globals: HashMap<u32, crate::runtime::GlobalHandle>,
     free_table_slots: Vec<(u32, u32)>,
     funcref_slot_cache: HashMap<(u32, u32), u32>,
+    slot_owner: HashMap<(u32, u32), u32>,
     total_code_bytes: usize,
     total_instances: usize,
     total_instance_bytes: usize,
@@ -405,6 +410,7 @@ impl DomainDynamicCodeState {
             globals: HashMap::new(),
             free_table_slots: Vec::new(),
             funcref_slot_cache: HashMap::new(),
+            slot_owner: HashMap::new(),
             total_code_bytes: 0,
             total_instances: 0,
             total_instance_bytes: 0,
@@ -1806,6 +1812,9 @@ fn handle_guest_module_instantiate(
             for &s in &inst.slots {
                 entry.allocated_slots.push((table_addr, s));
             }
+            for &s in &inst.slots {
+                dc.slot_owner.insert((table_addr, s), mod_id);
+            }
         } else {
             // `start` unloaded its own `mod_id` re-entrantly: clear and recycle
             // the newly registered table slots so they never leak.
@@ -1881,6 +1890,9 @@ fn handle_guest_module_unload(
     let unload_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     {
         let mut dc = dynamic_code.lock().unwrap();
+        for &pair in &entry.allocated_slots {
+            dc.slot_owner.remove(&pair);
+        }
         dc.free_table_slots.extend(entry.allocated_slots);
         dc.unload_count = dc.unload_count.saturating_add(1);
         dc.unload_ns = dc.unload_ns.saturating_add(unload_elapsed_ns);
@@ -2193,7 +2205,9 @@ fn handle_guest_wasm_ctl(
                 Ok(v) => v,
                 Err(st) => return err(st, 0),
             };
-            caller.consume_fuel(16u64.saturating_add(u64::from(initial).div_ceil(64)))?;
+            caller.consume_fuel(16u64.saturating_add(
+                u64::from(initial).div_ceil(crate::runtime::FUEL_ELEMS_PER_UNIT as u64),
+            ))?;
             let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
                 Ok(id) => id,
                 Err(st) => return err(st, 0),
@@ -2267,7 +2281,9 @@ fn handle_guest_wasm_ctl(
             let Ok(delta) = u32::try_from(sqe.arg) else {
                 return err(RING_EINVAL, 0);
             };
-            caller.consume_fuel(16u64.saturating_add(u64::from(delta).div_ceil(64)))?;
+            caller.consume_fuel(16u64.saturating_add(
+                u64::from(delta).div_ceil(crate::runtime::FUEL_ELEMS_PER_UNIT as u64),
+            ))?;
             let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
@@ -2367,10 +2383,17 @@ fn handle_guest_wasm_ctl(
         }
         WASM_CTL_FUNC_SIG => {
             caller.consume_fuel(1)?;
-            let Some((params, results)) = caller.table_func_sig(sqe.handle) else {
+            let Some((table_addr, params, results)) = caller.table_func_sig(sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
-            let needed = 8usize
+            let owning_mod_id = dynamic_code
+                .lock()
+                .unwrap()
+                .slot_owner
+                .get(&(table_addr, sqe.handle))
+                .copied()
+                .unwrap_or(0);
+            let needed = 12usize
                 .saturating_add(params.len())
                 .saturating_add(results.len());
             if (sqe.len as usize) < needed {
@@ -2382,6 +2405,7 @@ fn handle_guest_wasm_ctl(
             let mut out = Vec::with_capacity(needed);
             out.extend_from_slice(&(params.len() as u32).to_le_bytes());
             out.extend_from_slice(&(results.len() as u32).to_le_bytes());
+            out.extend_from_slice(&owning_mod_id.to_le_bytes());
             for vt in params {
                 out.push(val_type_to_wire_tag(vt));
             }
@@ -2394,7 +2418,8 @@ fn handle_guest_wasm_ctl(
             ok(needed as u32)
         }
         WASM_CTL_EXTERNREF_LIVE_IDS => {
-            caller.consume_fuel(16)?;
+            let gc_fuel = caller.gc_work_fuel();
+            caller.consume_fuel(gc_fuel)?;
             let ids = caller.collect_live_externref_ids();
             let needed = 8usize.saturating_add(ids.len().saturating_mul(8));
             if (sqe.len as usize) < needed {
@@ -2413,6 +2438,33 @@ fn handle_guest_wasm_ctl(
                 return err(RING_EFAULT, 0);
             }
             ok(needed as u32)
+        }
+        WASM_CTL_RES_FREE => {
+            caller.consume_fuel(1)?;
+            match sqe.arg {
+                1 => {
+                    let mh = dynamic_code.lock().unwrap().memories.remove(&sqe.handle);
+                    if let Some(mh) = mh {
+                        caller.release_dynamic_memory(mh);
+                    }
+                    ok(0)
+                }
+                2 => {
+                    let th = dynamic_code.lock().unwrap().tables.remove(&sqe.handle);
+                    if let Some(th) = th {
+                        caller.release_dynamic_table(th);
+                    }
+                    ok(0)
+                }
+                3 => {
+                    let gh = dynamic_code.lock().unwrap().globals.remove(&sqe.handle);
+                    if let Some(gh) = gh {
+                        caller.release_dynamic_global(gh);
+                    }
+                    ok(0)
+                }
+                _ => err(RING_EINVAL, 0),
+            }
         }
         WASM_CTL_INSTANTIATE => handle_guest_wasm_ctl_instantiate(caller, dynamic_code, sqe),
         _ => err(RING_EINVAL, 0),
@@ -2480,8 +2532,13 @@ fn handle_guest_wasm_ctl_instantiate(
     let import_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_js_import");
     let free_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_free");
 
+    let declared_imports_len = compiled.validated().map_or(0, |v| v.module().imports.len());
+    if num_imports != declared_imports_len {
+        return err(RING_EINVAL, 0);
+    }
+
     let mut imports = Imports::new();
-    for _ in 0..num_imports {
+    for imp_idx in 0..num_imports {
         let mod_len = match read_u32(&mut pos) {
             Ok(n) => n as usize,
             Err(st) => return err(st, 0),
@@ -2524,20 +2581,29 @@ fn handle_guest_wasm_ctl_instantiate(
             Err(st) => return err(st, 0),
         };
 
+        // Verify the positional binding matches the declared import's `(module, name)`.
+        let Some(declared_imp) = compiled
+            .validated()
+            .and_then(|v| v.module().imports.get(imp_idx))
+        else {
+            return err(RING_EINVAL, 0);
+        };
+        if declared_imp.module != mod_str || declared_imp.name != name_str {
+            return err(RING_EINVAL, 0);
+        }
+
         match kind {
             0 => {
                 // Existing Wasm function slot in caller's `__indirect_function_table`
                 let Some(func_addr) = caller.resolve_caller_funcref_slot(val_u32) else {
                     return err(RING_EINVAL, 0);
                 };
-                imports.add_func_handle(
-                    mod_str,
-                    name_str,
+                imports.push_positional_extern(crate::runtime::ExternVal::Func(
                     crate::runtime::FuncHandle {
                         store_id: js_inst_id.store_id,
                         id: func_addr,
                     },
-                );
+                ));
             }
             1 => {
                 // Re-entrant JS callback import (`cb_id = val_u32`)
@@ -2546,14 +2612,11 @@ fn handle_guest_wasm_ctl_instantiate(
                 else {
                     return err(RING_EINVAL, 0);
                 };
-                // Resolve declared `FuncType` for `(mod_str, name_str)` from `compiled`.
+                // Resolve declared `FuncType` by positional import index so duplicate
+                // `(module, name)` imports with distinct signatures link cleanly.
                 let Some(func_ty) = compiled.validated().and_then(|v| {
                     let m = v.module();
-                    let imp = m.imports.iter().find(|i| {
-                        i.module == mod_str
-                            && i.name == name_str
-                            && matches!(i.desc, crate::binary::ImportDesc::Func(_))
-                    })?;
+                    let imp = m.imports.get(imp_idx)?;
                     let crate::binary::ImportDesc::Func(tidx) = imp.desc else {
                         return None;
                     };
@@ -2569,11 +2632,18 @@ fn handle_guest_wasm_ctl_instantiate(
                         LinkError::Trap(Trap::OutOfFuel) => {
                             ic.set_pending_trap(TrapCode::OutOfFuel);
                         }
-                        LinkError::Trap(Trap::Cancelled) => {
+                        LinkError::Trap(trap) => {
+                            // Any trap inside the JS engine's own alloc/trampoline/free
+                            // frames leaves linear-memory SP and runtime state unwound;
+                            // terminate the domain fatally instead of surfacing a
+                            // catchable RuntimeError on a corrupted engine.
+                            ic.mark_cancelled();
+                            ic.set_pending_trap(trap.code());
+                        }
+                        _ => {
                             ic.mark_cancelled();
                             ic.set_pending_trap(TrapCode::Cancelled);
                         }
-                        _ => {}
                     };
                     let slot_cap = args.len().max(result_count);
                     let wire_len = 8 + slot_cap * 16;
@@ -2622,14 +2692,6 @@ fn handle_guest_wasm_ctl_instantiate(
                         },
                         Err(e) => {
                             propagate_fatal(inner_caller, &e);
-                            if !matches!(e, LinkError::Trap(Trap::OutOfFuel | Trap::Cancelled))
-                                && let Err(fe) = inner_caller.call_func_by_addr(
-                                    free_addr,
-                                    &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
-                                )
-                            {
-                                propagate_fatal(inner_caller, &fe);
-                            }
                             return Err(HostError::new("js import trampoline trapped"));
                         }
                     };
@@ -2666,25 +2728,25 @@ fn handle_guest_wasm_ctl_instantiate(
                     Ok(fh) => fh,
                     Err(_) => return err(RING_EINVAL, 0),
                 };
-                imports.add_func_handle(mod_str, name_str, fh);
+                imports.push_positional_extern(crate::runtime::ExternVal::Func(fh));
             }
             2 => {
                 let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&val_u32) else {
                     return err(RING_ENOENT, 0);
                 };
-                imports.add_memory(mod_str, name_str, mh);
+                imports.push_positional_extern(crate::runtime::ExternVal::Memory(mh));
             }
             3 => {
                 let Some(&th) = dynamic_code.lock().unwrap().tables.get(&val_u32) else {
                     return err(RING_ENOENT, 0);
                 };
-                imports.add_table(mod_str, name_str, th);
+                imports.push_positional_extern(crate::runtime::ExternVal::Table(th));
             }
             4 => {
                 let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&val_u32) else {
                     return err(RING_ENOENT, 0);
                 };
-                imports.add_global(mod_str, name_str, gh);
+                imports.push_positional_extern(crate::runtime::ExternVal::Global(gh));
             }
             _ => return err(RING_EINVAL, 0),
         }
@@ -2737,7 +2799,12 @@ fn handle_guest_wasm_ctl_instantiate(
         }
         Err(LinkError::Trap(Trap::Cancelled)) => {
             caller.mark_cancelled();
+            caller.set_pending_trap(TrapCode::Cancelled);
             return Err(Trap::Cancelled);
+        }
+        Err(LinkError::Trap(t)) if caller.is_cancelled() => {
+            caller.set_pending_trap(t.code());
+            return Err(t);
         }
         Err(LinkError::Trap(t)) => return err(RING_ETRAP, t.code() as u32),
         Err(LinkError::Memory(_)) => return err(RING_ELIMIT, 0),
@@ -2751,6 +2818,9 @@ fn handle_guest_wasm_ctl_instantiate(
         if let Some(entry) = dc.modules.get_mut(&mod_id) {
             for &s in &inst.func_slots {
                 entry.allocated_slots.push((table_addr, s));
+            }
+            for &s in &inst.func_slots {
+                dc.slot_owner.insert((table_addr, s), mod_id);
             }
         } else {
             let pairs: Vec<(u32, u32)> = inst.func_slots.iter().map(|&s| (table_addr, s)).collect();
@@ -3025,7 +3095,12 @@ fn handle_guest_module_call(
         }
         Err(LinkError::Trap(Trap::Cancelled)) => {
             caller.mark_cancelled();
+            caller.set_pending_trap(TrapCode::Cancelled);
             return Err(Trap::Cancelled);
+        }
+        Err(LinkError::Trap(trap)) if caller.is_cancelled() => {
+            caller.set_pending_trap(trap.code());
+            return Err(trap);
         }
         Err(LinkError::Trap(trap)) => {
             return Ok(GuestCqe {
@@ -3250,7 +3325,7 @@ fn register_kernel_abi(
                     || (sqe.opcode == OP_MODULE_INSTANTIATE
                         && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
                     || (sqe.opcode == OP_WASM_CTL
-                        && (WASM_CTL_MEM_NEW..=WASM_CTL_INSTANTIATE).contains(&sqe.flags));
+                        && (WASM_CTL_MEM_NEW..=WASM_CTL_RES_FREE).contains(&sqe.flags));
                 if !flags_ok {
                     ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
                         user_data: sqe.user_data,
@@ -3529,45 +3604,65 @@ fn register_kernel_abi(
                         }
                     }
                     OP_MODULE_COMPILE => {
-                        let Ok(cqe) =
-                            handle_guest_module_compile(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        };
+                        let cqe =
+                            match handle_guest_module_compile(caller, &caps, &dynamic_code, &sqe) {
+                                Ok(cqe) => cqe,
+                                Err(trap) => {
+                                    caller.set_pending_trap(trap.code());
+                                    rets[0] = Val::I32(RING_ECLOSED);
+                                    return Ok(());
+                                }
+                            };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_INSTANTIATE => {
-                        let Ok(cqe) =
-                            handle_guest_module_instantiate(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
+                        let cqe = match handle_guest_module_instantiate(
+                            caller,
+                            &caps,
+                            &dynamic_code,
+                            &sqe,
+                        ) {
+                            Ok(cqe) => cqe,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
                         };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_UNLOAD => {
-                        let Ok(cqe) =
-                            handle_guest_module_unload(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        };
+                        let cqe =
+                            match handle_guest_module_unload(caller, &caps, &dynamic_code, &sqe) {
+                                Ok(cqe) => cqe,
+                                Err(trap) => {
+                                    caller.set_pending_trap(trap.code());
+                                    rets[0] = Val::I32(RING_ECLOSED);
+                                    return Ok(());
+                                }
+                            };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_CALL => {
-                        let Ok(cqe) = handle_guest_module_call(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
+                        let cqe = match handle_guest_module_call(caller, &caps, &dynamic_code, &sqe)
+                        {
+                            Ok(cqe) => cqe,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
                         };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_WASM_CTL => {
-                        let Ok(cqe) = handle_guest_wasm_ctl(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
+                        let cqe = match handle_guest_wasm_ctl(caller, &caps, &dynamic_code, &sqe) {
+                            Ok(cqe) => cqe,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
                         };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
@@ -3596,6 +3691,70 @@ fn register_kernel_abi(
                                     user_data: sqe.user_data,
                                     status: RING_OK,
                                     aux: 8,
+                                }
+                            } else {
+                                GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_EFAULT,
+                                    aux: 0,
+                                }
+                            }
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_RANDOM_BYTES => {
+                        let req_len = sqe.len as usize;
+                        let cqe = if req_len == 0 || req_len > 256 {
+                            GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EINVAL,
+                                aux: 0,
+                            }
+                        } else if !validate_guest_range(caller, sqe.ptr, req_len) {
+                            GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EFAULT,
+                                aux: 0,
+                            }
+                        } else {
+                            let fuel = 1u64.saturating_add((req_len as u64).div_ceil(64));
+                            if let Err(trap) = caller.consume_fuel(fuel) {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
+                            let mut buf = [0u8; 256];
+                            let mut filled = 0usize;
+                            let mut ok = true;
+                            while filled < req_len {
+                                // SAFETY: `buf[filled..req_len]` is valid writable memory.
+                                let n = unsafe {
+                                    libc::getrandom(
+                                        buf.as_mut_ptr().add(filled).cast::<libc::c_void>(),
+                                        req_len - filled,
+                                        0,
+                                    )
+                                };
+                                if n > 0 {
+                                    filled += n as usize;
+                                } else if n == 0 {
+                                    ok = false;
+                                    break;
+                                } else {
+                                    // SAFETY: `__errno_location` returns thread-local errno pointer.
+                                    let err = unsafe { *libc::__errno_location() };
+                                    if err == libc::EINTR {
+                                        continue;
+                                    }
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && caller.write_bytes(sqe.ptr, &buf[..req_len]).is_ok() {
+                                GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_OK,
+                                    aux: req_len as u32,
                                 }
                             } else {
                                 GuestCqe {

@@ -552,6 +552,11 @@ impl GcHeap {
     }
 
     #[inline]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
     pub(crate) fn live_bytes(&self) -> usize {
         self.live_bytes
     }

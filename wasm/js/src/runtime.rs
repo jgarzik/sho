@@ -423,8 +423,14 @@ pub struct Runtime {
     pub wasm_import_threw: bool,
     /// Weak map from `__indirect_function_table` slot to exported JS `WasmExportFn` object.
     pub wasm_funcref_wrappers: HashMap<u32, GcRef>,
-    /// Rooted JS functions bound as `WebAssembly.Instance` function imports (`cb_id -> (fn, sig)`).
-    pub wasm_import_callbacks: Vec<(JsValue, crate::wasm_api::WasmFuncSig)>,
+    /// Weak map from host `mod_id` to its JS `WebAssembly.Module` wrapper.
+    pub wasm_modules: HashMap<u32, GcRef>,
+    /// Dispatch map for JS functions bound as `WebAssembly.Instance` function
+    /// imports (`cb_id -> (fn, sig)`). Entries are rooted by their owning
+    /// `WasmInstanceData` and removed when the instance is swept or fails to link.
+    pub wasm_import_callbacks: HashMap<u32, (JsValue, crate::wasm_api::WasmFuncSig)>,
+    /// Monotonic generator for `wasm_import_callbacks` IDs.
+    pub next_wasm_cb_id: u32,
     /// Weak map from host `WASM_CTL` memory handle ID to its JS `WebAssembly.Memory` wrapper.
     pub wasm_host_memories: HashMap<u32, GcRef>,
     /// Weak map from host `WASM_CTL` table handle ID to its JS `WebAssembly.Table` wrapper.
@@ -720,7 +726,9 @@ impl Runtime {
             wasm_externref_pins: Vec::new(),
             wasm_import_threw: false,
             wasm_funcref_wrappers: HashMap::new(),
-            wasm_import_callbacks: Vec::new(),
+            wasm_modules: HashMap::new(),
+            wasm_import_callbacks: HashMap::new(),
+            next_wasm_cb_id: 1,
             wasm_host_memories: HashMap::new(),
             wasm_host_tables: HashMap::new(),
             wasm_host_globals: HashMap::new(),
@@ -728,7 +736,7 @@ impl Runtime {
             host_fns: Vec::new(),
             host_hooks: HostRuntimeHooks::default(),
             in_checkpoint: false,
-            rng_state: (crate::host::host_clock_now_ms() as u64) ^ 0x9e37_79b9_7f4a_7c15,
+            rng_state: crate::host::host_random_u64(),
         };
         rt.define_own_data_property(
             rt.intrinsics.string_proto,
@@ -1136,11 +1144,6 @@ impl Runtime {
                 }
             }
         }
-        for (cb_fn, _) in &self.wasm_import_callbacks {
-            if let Some(r) = cb_fn.as_gc_ref() {
-                roots.push(r);
-            }
-        }
         for job in &self.microtasks {
             match job {
                 Microtask::Reaction { reaction, argument } => {
@@ -1270,8 +1273,13 @@ impl Runtime {
                 self.shadow_realm_free.push(realm_id);
             }
         }
+        let dead_cbs: Vec<u32> = std::mem::take(&mut self.heap.dead_wasm_import_callbacks);
+        for cb_id in dead_cbs {
+            self.wasm_import_callbacks.remove(&cb_id);
+        }
         self.wasm_funcref_wrappers
             .retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_modules.retain(|_, &mut r| self.heap.is_live(r));
         self.wasm_host_memories
             .retain(|_, &mut r| self.heap.is_live(r));
         self.wasm_host_tables
@@ -2981,6 +2989,15 @@ impl Runtime {
                     array_indices.push(i);
                 }
             }
+            ObjectKind::BoxedPrimitive(v) => {
+                if let Some(sr) = v.as_string_ref() {
+                    is_array = true;
+                    let len = self.heap.get_string(sr).utf16_len();
+                    for i in 0..len {
+                        array_indices.push(i);
+                    }
+                }
+            }
             ObjectKind::HostObject(data) => {
                 let data = *data;
                 if let Some(own_keys_fn) = self
@@ -3106,6 +3123,14 @@ impl Runtime {
                 let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
                 for i in 0..len {
                     idx_keys.push((i, JsString::from(i.to_string())));
+                }
+            }
+            ObjectKind::BoxedPrimitive(v) => {
+                if let Some(sr) = v.as_string_ref() {
+                    let len = self.heap.get_string(sr).utf16_len();
+                    for i in 0..len {
+                        idx_keys.push((i, JsString::from(i.to_string())));
+                    }
                 }
             }
             ObjectKind::HostObject(data) => {
@@ -3752,6 +3777,71 @@ impl Runtime {
                 );
                 return d;
             }
+            if let ObjectKind::BoxedPrimitive(v) = self.heap.get_object(obj_ref).kind
+                && let Some(sr) = v.as_string_ref()
+            {
+                let len = self.heap.get_string(sr).utf16_len();
+                if key == SYM_LENGTH {
+                    let d = self.alloc_ordinary_object();
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(
+                        dr,
+                        SYM_VALUE,
+                        JsValue::from_number(len as f64),
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
+                if let Some(key_str) = self.interner.try_get(key)
+                    && let Some(idx) = parse_array_index_str(key_str)
+                    && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
+                {
+                    let ch = self.alloc_string(JsString::from_utf16(vec![cu]));
+                    let saved = self.shadow.sp();
+                    let _ = self.shadow.push(ch);
+                    let d = self.alloc_ordinary_object();
+                    self.shadow.pop_to(saved);
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::TRUE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
+            }
             return JsValue::UNDEFINED;
         };
         let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
@@ -3784,6 +3874,71 @@ impl Runtime {
                     PropertyAttrs::DATA_DEFAULT,
                 );
                 return d;
+            }
+            if let ObjectKind::BoxedPrimitive(v) = self.heap.get_object(obj_ref).kind
+                && let Some(sr) = v.as_string_ref()
+            {
+                let len = self.heap.get_string(sr).utf16_len();
+                if key == SYM_LENGTH {
+                    let d = self.alloc_ordinary_object();
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(
+                        dr,
+                        SYM_VALUE,
+                        JsValue::from_number(len as f64),
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
+                if let Some(key_str) = self.interner.try_get(key)
+                    && let Some(idx) = parse_array_index_str(key_str)
+                    && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
+                {
+                    let ch = self.alloc_string(JsString::from_utf16(vec![cu]));
+                    let saved = self.shadow.sp();
+                    let _ = self.shadow.push(ch);
+                    let d = self.alloc_ordinary_object();
+                    self.shadow.pop_to(saved);
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::TRUE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
             }
             return JsValue::UNDEFINED;
         }

@@ -2426,6 +2426,31 @@ pub extern "C" fn js_rt_set_fn_name(rt_ptr: u32, fn_slot: u32, sym_id: u32) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_to_property_key(rt_ptr: u32, key_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let key_val = rt.shadow.get(key_slot as usize);
+        if key_val.is_string() || key_val.is_symbol() {
+            return 0;
+        }
+        let prim = match rt.to_primitive_hint(key_val, crate::runtime::ToPrimitiveHint::String) {
+            Ok(p) => p,
+            Err(JsThrow) => return 1,
+        };
+        if prim.is_symbol() {
+            rt.shadow.set(key_slot as usize, prim);
+            return 0;
+        }
+        let s = match rt.to_js_string(prim) {
+            Ok(s) => s,
+            Err(JsThrow) => return 1,
+        };
+        let str_val = rt.alloc_string(s);
+        rt.shadow.set(key_slot as usize, str_val);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_set_fn_name_val(rt_ptr: u32, fn_slot: u32, key_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(fn_slot as usize);

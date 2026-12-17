@@ -23,6 +23,8 @@ const OP_CLOCK_NOW: u16 = 9;
 const OP_MODULE_CALL: u16 = 10;
 #[cfg(target_arch = "wasm32")]
 const OP_WASM_CTL: u16 = 11;
+#[cfg(target_arch = "wasm32")]
+const OP_RANDOM_BYTES: u16 = 12;
 
 #[cfg(target_arch = "wasm32")]
 const WASM_CTL_MEM_NEW: u16 = 1;
@@ -56,6 +58,8 @@ const WASM_CTL_FUNC_SIG: u16 = 14;
 const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
 #[cfg(target_arch = "wasm32")]
 const WASM_CTL_INSTANTIATE: u16 = 16;
+#[cfg(target_arch = "wasm32")]
+const WASM_CTL_RES_FREE: u16 = 17;
 
 #[cfg(target_arch = "wasm32")]
 const RING_EBUFFER_TOO_SMALL: i32 = -5;
@@ -817,7 +821,7 @@ pub fn host_wasm_global_set(_global_id: u32, _val: HostModuleVal) -> Result<(), 
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn host_wasm_func_sig(table_slot: u32) -> Result<(Vec<u8>, Vec<u8>), i32> {
+pub fn host_wasm_func_sig(table_slot: u32) -> Result<(u32, Vec<u8>, Vec<u8>), i32> {
     let mut buf = vec![0u8; 64];
     let mut cqe = ring_submit_one(GuestSqe {
         opcode: OP_WASM_CTL,
@@ -849,14 +853,19 @@ pub fn host_wasm_func_sig(table_slot: u32) -> Result<(Vec<u8>, Vec<u8>), i32> {
     }
     let np = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
     let nr = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-    if 8 + np + nr > buf.len() {
+    let owning_mod_id = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    if 12 + np + nr > buf.len() {
         return Err(-6);
     }
-    Ok((buf[8..8 + np].to_vec(), buf[8 + np..8 + np + nr].to_vec()))
+    Ok((
+        owning_mod_id,
+        buf[12..12 + np].to_vec(),
+        buf[12 + np..12 + np + nr].to_vec(),
+    ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_func_sig(_table_slot: u32) -> Result<(Vec<u8>, Vec<u8>), i32> {
+pub fn host_wasm_func_sig(_table_slot: u32) -> Result<(u32, Vec<u8>, Vec<u8>), i32> {
     Err(-1)
 }
 
@@ -904,6 +913,28 @@ pub fn host_wasm_externref_live_ids() -> Result<Vec<u64>, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_wasm_externref_live_ids() -> Result<Vec<u64>, i32> {
     Err(-1)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn host_wasm_res_free(kind: u64, res_id: u32) -> Result<(), i32> {
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_WASM_CTL,
+        flags: WASM_CTL_RES_FREE,
+        handle: res_id,
+        arg: kind,
+        user_data: 11,
+        ..GuestSqe::default()
+    });
+    if cqe.status == 0 {
+        Ok(())
+    } else {
+        Err(cqe.status)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_wasm_res_free(_kind: u64, _res_id: u32) -> Result<(), i32> {
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1021,6 +1052,47 @@ pub fn host_clock_now_ms() -> i64 {
         Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
         Err(e) => -(e.duration().as_millis().min(i64::MAX as u128) as i64),
     }
+}
+
+/// Reads a 64-bit entropy seed from the host kernel (`OP_RANDOM_BYTES`),
+/// falling back to a monotonic counter mixed with wall-clock time if unavailable.
+#[cfg(target_arch = "wasm32")]
+pub fn host_random_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut buf = [0u8; 8];
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_RANDOM_BYTES,
+        ptr: buf.as_mut_ptr() as u32,
+        len: 8,
+        user_data: 12,
+        ..GuestSqe::default()
+    });
+    let mut x = if cqe.status == 0 {
+        u64::from_le_bytes(buf) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    } else {
+        (host_clock_now_ms() as u64).wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    };
+    // SplitMix64 finalizer guarantees high-entropy non-zero xorshift64* state.
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    if x == 0 { 0x9e37_79b9_7f4a_7c15 } else { x }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_random_u64() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(seq);
+    h.write_i64(host_clock_now_ms());
+    let x = h.finish();
+    if x == 0 { 0x9e37_79b9_7f4a_7c15 } else { x }
 }
 
 /// Parks the domain fiber for `ns` nanoseconds via `sho.ring_enter` (`OP_TIMEOUT`).
