@@ -1924,6 +1924,21 @@ impl KernelShared {
         self.wake_any_sleeping_worker(home);
     }
 
+    /// Re-enqueues a domain onto the currently awake `current_worker` after a
+    /// fuel preemption or immediate self-wakeup. Only wakes an idle sibling
+    /// worker when another runnable domain is also queued alongside `slot`.
+    fn enqueue_preempted(&self, current_worker: usize, slot: Arc<DomainSlot>) {
+        let idx = current_worker % self.workers.len();
+        let queued = {
+            let mut q = self.workers[idx].local.lock().unwrap();
+            q.push_back(slot);
+            q.len()
+        };
+        if queued > 1 {
+            self.wake_any_sleeping_worker(idx);
+        }
+    }
+
     fn arm_timer(&self, deadline: Instant, slot: &Arc<DomainSlot>) {
         let seq = self.next_timer_seq.fetch_add(1, Ordering::Relaxed);
         let became_earliest = {
@@ -2532,7 +2547,7 @@ fn run_domain_slice(shared: &Arc<KernelShared>, io_ctx: &mut WorkerIoCtx, slot: 
         YieldReason::Preempt => {
             *slot.exec.lock().unwrap() = Some(exec);
             *slot.state.lock().unwrap() = SchedState::Runnable;
-            shared.enqueue(slot);
+            shared.enqueue_preempted(io_ctx.worker_id, slot);
         }
         YieldReason::Blocked => {
             *slot.exec.lock().unwrap() = Some(exec);
@@ -2556,7 +2571,7 @@ fn run_domain_slice(shared: &Arc<KernelShared>, io_ctx: &mut WorkerIoCtx, slot: 
                 }
             };
             if re_enqueue {
-                shared.enqueue(slot);
+                shared.enqueue_preempted(io_ctx.worker_id, slot);
             }
         }
         YieldReason::Finished | YieldReason::None => {
