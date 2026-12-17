@@ -2619,9 +2619,14 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             let reply = match crate::node::install_node_host(&mut rt, boot) {
                 Ok(()) => "ok".to_owned(),
                 Err(JsThrow) => {
-                    let exc = rt.pending_exception;
-                    rt.pending_exception = JsValue::UNDEFINED;
-                    format!("Error: {}", rt.format_display(exc))
+                    if rt.is_exiting() {
+                        let code = rt.node.as_ref().and_then(|n| n.exit_code).unwrap_or(0);
+                        format!("\0EXIT{code}")
+                    } else {
+                        let exc = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        format!("Error: {}", rt.format_display(exc))
+                    }
                 }
             };
             let _ = host_ipc_send(out_handle, reply.as_bytes());

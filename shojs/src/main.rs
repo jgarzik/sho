@@ -171,11 +171,12 @@ struct Cli {
     #[arg(long = "allow-write", value_name = "DIR", action = ArgAction::Append)]
     allow_write: Vec<PathBuf>,
 
-    /// Allow network access (`IP[:PORT]`, `CIDR`, `loopback`, `/unix`, `dns`, `udp`, `listen[:PORT]`, or bare for all)
+    /// Allow network access (`--allow-net` for all, or `--allow-net=RULE` with `IP[:PORT]`, `CIDR`, `loopback`, `/unix`, `dns`, `udp`, `listen[:PORT]`)
     #[arg(
         long = "allow-net",
         value_name = "RULE",
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "all",
         action = ArgAction::Append
     )]
@@ -593,10 +594,10 @@ fn extract_top_level_json_string(raw: &str, target_key: &str) -> Option<String> 
             } else if b < 0x80 {
                 out.push(b as char);
             } else {
-                // Multi-byte UTF-8 sequence starting at `*i - 1`.
+                // Multi-byte UTF-8 sequence starting at `*i - 1`; `raw` is already
+                // validated UTF-8 so decode one char in O(1).
                 let start = *i - 1;
-                let rest = std::str::from_utf8(&bytes[start..]).ok()?;
-                let ch = rest.chars().next()?;
+                let ch = raw[start..].chars().next()?;
                 out.push(ch);
                 *i = start + ch.len_utf8();
             }
@@ -902,7 +903,19 @@ pub fn spawn_worker_domain(
         .name(format!("shojs-worker-run-{worker_id}"))
         .spawn(move || {
             let _ = in_tx.send_blocking(boot);
-            let _ = out_rx.recv_blocking();
+            if let Ok(boot_reply) = out_rx.recv_blocking() {
+                let s = String::from_utf8_lossy(&boot_reply);
+                if let Some(rest) = s.strip_prefix("\0EXIT") {
+                    let code_str = rest.split('\n').next().unwrap_or("0");
+                    let _ =
+                        from_worker_tx.send_blocking(format!("\0WEXIT\n{code_str}").into_bytes());
+                    return;
+                } else if let Some(err_msg) = s.strip_prefix("Error: ") {
+                    let _ = from_worker_tx.send_blocking(format!("\0WERR\n{err_msg}").into_bytes());
+                    let _ = from_worker_tx.send_blocking(b"\0WEXIT\n1".to_vec());
+                    return;
+                }
+            }
             if is_esm && let Some(ref ep) = worker_entry_spec {
                 let mut reg = Vec::with_capacity(6 + ep.len() + script_body.len());
                 reg.extend_from_slice(b"\0MOD\n");
@@ -1273,7 +1286,14 @@ fn run_js_script(
     in_tx
         .send_blocking(boot)
         .map_err(|e| format!("failed to boot node host: {e:?}"))?;
-    let _ = out_rx.recv_blocking();
+    if let Ok(boot_reply) = out_rx.recv_blocking()
+        && let Some(early) = check_boot_reply(&boot_reply)
+    {
+        drop(in_tx);
+        let _ = handle.join();
+        let _ = svc_thread.join();
+        return early;
+    }
 
     in_tx
         .send_blocking(script.as_bytes().to_vec())
@@ -1291,6 +1311,158 @@ fn run_js_script(
             }
         }
         Err(trap) => Err(format!("error: {trap}")),
+    }
+}
+
+/// Inspects the guest reply to `\0NODE_HOST\n` bootstrap + `-r` preloads.
+/// Returns `Some(Result)` when bootstrap exited early (`process.exit`) or threw.
+fn check_boot_reply(reply: &[u8]) -> Option<Result<u8, String>> {
+    let s = String::from_utf8_lossy(reply);
+    if let Some(rest) = s.strip_prefix("\0EXIT") {
+        let code_str = rest.split('\n').next().unwrap_or("0").trim();
+        let code = code_str.parse::<i32>().unwrap_or(0);
+        return Some(Ok((code & 0xff) as u8));
+    }
+    if s.starts_with("Error: ") {
+        return Some(Err(s.into_owned()));
+    }
+    None
+}
+
+/// Scans static relative ESM specifiers (`./...`, `../...`) from `import`/`export`
+/// clauses while skipping line and block comments.
+fn extract_relative_esm_specifiers(src: &str) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut specs = Vec::new();
+    let mut i = 0usize;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let read_quoted = |bytes: &[u8], pos: &mut usize| -> Option<String> {
+        let q = *bytes.get(*pos)?;
+        if q != b'\'' && q != b'"' {
+            return None;
+        }
+        *pos += 1;
+        let start = *pos;
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            if b == b'\\' {
+                *pos = (*pos + 2).min(bytes.len());
+                continue;
+            }
+            if b == q {
+                let s = std::str::from_utf8(&bytes[start..*pos]).ok()?.to_owned();
+                *pos += 1;
+                return Some(s);
+            }
+            if b == b'\n' || b == b'\r' {
+                return None;
+            }
+            *pos += 1;
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let _ = read_quoted(bytes, &mut i);
+            continue;
+        }
+        let prev_ok = i == 0 || !is_ident(bytes[i - 1]);
+        if prev_ok
+            && bytes[i..].starts_with(b"from")
+            && !bytes.get(i + 4).is_some_and(|&c| is_ident(c))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some(spec) = read_quoted(bytes, &mut j) {
+                if spec.starts_with("./") || spec.starts_with("../") {
+                    specs.push(spec);
+                }
+                i = j;
+                continue;
+            }
+        } else if prev_ok
+            && bytes[i..].starts_with(b"import")
+            && !bytes.get(i + 6).is_some_and(|&c| is_ident(c))
+        {
+            let mut j = i + 6;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if matches!(bytes.get(j), Some(b'\'' | b'"'))
+                && let Some(spec) = read_quoted(bytes, &mut j)
+            {
+                if spec.starts_with("./") || spec.starts_with("../") {
+                    specs.push(spec);
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    specs
+}
+
+/// Bundles relative static ESM dependencies of `entry_path` on the host so
+/// `--deny-fs` / `--deny-all` / narrow `--allow-read` can still load the
+/// entry's own module graph without relaxing guest filesystem capabilities.
+fn collect_relative_esm_graph(
+    entry_path: &Path,
+    entry_source: &str,
+    bundle: &mut Vec<(String, String)>,
+) {
+    const MAX_BUNDLED_MODULES: usize = 256;
+    let entry_norm = normalize_lexical_path(entry_path);
+    let mut visited = HashSet::new();
+    visited.insert(entry_norm.to_string_lossy().into_owned());
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((entry_norm, entry_source.to_owned()));
+
+    while let Some((cur_path, cur_src)) = queue.pop_front() {
+        let Some(base_dir) = cur_path.parent() else {
+            continue;
+        };
+        for spec in extract_relative_esm_specifiers(&cur_src) {
+            if bundle.len() >= MAX_BUNDLED_MODULES {
+                return;
+            }
+            let raw_target = normalize_lexical_path(&base_dir.join(&spec));
+            let candidates = [
+                raw_target.clone(),
+                PathBuf::from(format!("{}.mjs", raw_target.display())),
+                PathBuf::from(format!("{}.js", raw_target.display())),
+            ];
+            let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
+                continue;
+            };
+            let key = found.to_string_lossy().into_owned();
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            if let Ok(src) = fs::read_to_string(&found) {
+                bundle.push((key, src.clone()));
+                queue.push_back((found, src));
+            }
+        }
     }
 }
 
@@ -1339,7 +1511,12 @@ fn run_js_module(
     } else {
         "/stdin.mjs".to_owned()
     };
-    let bundle = vec![(entry_spec.clone(), entry_source.to_owned())];
+    let mut bundle = vec![(entry_spec.clone(), entry_source.to_owned())];
+    if let Some(path) = entry_path
+        && (policy.deny_fs || !policy.allow_read.is_empty())
+    {
+        collect_relative_esm_graph(path, entry_source, &mut bundle);
+    }
 
     let max_msg = bundle
         .iter()
@@ -1413,7 +1590,14 @@ fn run_js_module(
     in_tx
         .send_blocking(boot)
         .map_err(|e| format!("failed to boot node host: {e:?}"))?;
-    let _ = out_rx.recv_blocking();
+    if let Ok(boot_reply) = out_rx.recv_blocking()
+        && let Some(early) = check_boot_reply(&boot_reply)
+    {
+        drop(in_tx);
+        let _ = handle.join();
+        let _ = svc_thread.join();
+        return early;
+    }
 
     for (mod_spec, mod_src) in &bundle {
         let msg = format!("\0MOD\n{mod_spec}\n{mod_src}");
@@ -1546,7 +1730,14 @@ fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
     in_tx
         .send_blocking(boot)
         .map_err(|e| format!("failed to boot repl node host: {e:?}"))?;
-    let _ = out_rx.recv_blocking();
+    if let Ok(boot_reply) = out_rx.recv_blocking()
+        && let Some(early) = check_boot_reply(&boot_reply)
+    {
+        drop(in_tx);
+        let _ = handle.join();
+        let _ = svc_thread.join();
+        return early.map(|_| ());
+    }
 
     if show_banner {
         let mut w = out.lock().unwrap();
@@ -1726,7 +1917,7 @@ mod tests {
 
     #[test]
     fn sandbox_policy_attenuates_cap_table_cleanly() {
-        let cli = Cli::try_parse_from(["shojs", "--deny-all", "--allow-net", "loopback"]).unwrap();
+        let cli = Cli::try_parse_from(["shojs", "--deny-all", "--allow-net=loopback"]).unwrap();
         let pol = SandboxPolicy::from_cli(&cli);
         assert!(pol.deny_fs);
         assert!(!pol.deny_net);

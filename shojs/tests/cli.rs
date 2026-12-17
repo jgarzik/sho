@@ -1063,12 +1063,12 @@ console.log('UNREACHABLE');
     );
     assert_eq!(String::from_utf8(worker_denied.stdout).unwrap(), "true\n");
 
-    // 3. `--deny-all --allow-net /tmp/...` permits Unix only and denies TCP.
+    // 3. `--deny-all --allow-net=/tmp/...` permits Unix only and denies TCP.
+    let unix_flag = format!("--allow-net={}", tmp.path().to_str().unwrap());
     let unix_only = run_shojs(
         &[
             "--deny-all",
-            "--allow-net",
-            tmp.path().to_str().unwrap(),
+            &unix_flag,
             "-e",
             "const net = require('node:net'); const s = net.createServer(); s.on('error', (e) => console.log(e.code)); s.listen(0, '127.0.0.1');",
         ],
@@ -1372,12 +1372,11 @@ console.log('AFTER_TRY');
     );
     assert_eq!(String::from_utf8(esm_out.stdout).unwrap(), "ESM:42\n");
 
-    // #9: `--deny-all --allow-net 10.0.0.5:443` grants connect to 10.0.0.5:443 ONLY (no DNS, no listen).
+    // #9: `--deny-all --allow-net=10.0.0.5:443` grants connect to 10.0.0.5:443 ONLY (no DNS, no listen).
     let net_scope = run_shojs(
         &[
             "--deny-all",
-            "--allow-net",
-            "10.0.0.5:443",
+            "--allow-net=10.0.0.5:443",
             "-e",
             r#"
 const dns = require('node:dns/promises');

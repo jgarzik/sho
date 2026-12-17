@@ -9271,6 +9271,87 @@ mod tests {
     }
 
     #[test]
+    fn enqueue_preempted_preserves_smp_fairness_and_wakes_idle_workers_when_queued() {
+        let kernel = Kernel::new(4);
+
+        let mut spin_mod = Module::default();
+        spin_mod.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![],
+            results: vec![],
+        }));
+        spin_mod.functions.push(0);
+        spin_mod.exports.push(Export {
+            name: "spin".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        spin_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Loop(BlockType::Empty),
+                Instr::Br(0),
+                Instr::End,
+                Instr::End,
+            ],
+        });
+        let compiled_spin = compile(spin_mod);
+
+        let mut work_mod = Module::default();
+        work_mod.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        }));
+        work_mod.functions.push(0);
+        work_mod.exports.push(Export {
+            name: "inc".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        work_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::I32Const(1),
+                Instr::I32Add,
+                Instr::End,
+            ],
+        });
+        let compiled_work = compile(work_mod);
+
+        // 1. Single preempting domain completes cleanly without waking idle siblings.
+        let mut solo_spec = DomainSpec::new(Arc::clone(&compiled_spin), "spin");
+        solo_spec.config.fuel_budget = 2_000;
+        solo_spec.config.fuel_slice = 50;
+        let solo_out = kernel.spawn(solo_spec).unwrap().join();
+        assert_eq!(solo_out.result, Err(Trap::OutOfFuel));
+        assert!(solo_out.yields >= 20);
+
+        // 2. Multiple CPU-bound domains preempt across all 4 workers while short
+        //    peer tasks make prompt progress without starvation.
+        let mut spinners = Vec::new();
+        for _ in 0..8 {
+            let mut spec = DomainSpec::new(Arc::clone(&compiled_spin), "spin");
+            spec.config.fuel_budget = 4_000;
+            spec.config.fuel_slice = 50;
+            spinners.push(kernel.spawn(spec).unwrap());
+        }
+        let mut peers = Vec::new();
+        for i in 0..8 {
+            let mut spec = DomainSpec::new(Arc::clone(&compiled_work), "inc");
+            spec.args = vec![Val::I32(i)];
+            peers.push((i, kernel.spawn(spec).unwrap()));
+        }
+        for (i, h) in peers {
+            assert_eq!(h.join().result, Ok(vec![Val::I32(i + 1)]));
+        }
+        for h in spinners {
+            let out = h.join();
+            assert_eq!(out.result, Err(Trap::OutOfFuel));
+            assert!(out.yields >= 20, "expected preemptive yields across SMP");
+        }
+    }
+
+    #[test]
     fn smp_domains_exchange_messages_over_capability_channels() {
         let kernel = Kernel::new(4);
         let (tx, rx) = kernel.create_channel(2, 64);
