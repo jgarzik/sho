@@ -6,6 +6,9 @@ use super::*;
 pub struct Store {
     pub(super) id: u64,
     pub(super) instances: Vec<InstanceState>,
+    /// Previous `CompiledModule`s retained after in-place Tier-2 upgrades so
+    /// active T1 frames on the call stack never return into unmapped code.
+    pub(super) retired_modules: Vec<Arc<CompiledModule>>,
     // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
     #[allow(clippy::vec_box)]
     pub(super) memories: Vec<Box<MemoryEntity>>,
@@ -80,6 +83,7 @@ impl Store {
         Self {
             id: next_store_id(),
             instances: Vec::new(),
+            retired_modules: Vec::new(),
             memories: Vec::new(),
             tables: Vec::new(),
             globals: Vec::new(),
@@ -934,6 +938,113 @@ impl Store {
             // (preserving access to `inst`'s linear memories).
             self.exec_instance_func_idx_unchecked(inst, start_idx, &[], &mut [])?;
         }
+        Ok(())
+    }
+
+    /// Replaces the compiled code backing a live instance in place (Tier-1 to
+    /// Cranelift Tier-2 promotion), updating `funcs`, `func_entries`, and any
+    /// cross-instance `import_targets` while retaining the previous
+    /// [`CompiledModule`] in `retired_modules` so active frames never UAF.
+    pub(crate) fn upgrade_instance_code(
+        &mut self,
+        inst: InstanceId,
+        opt_compiled: Arc<CompiledModule>,
+    ) -> Result<(), LinkError> {
+        if inst.store_id != self.id {
+            return Err(LinkError::ExportNotFound(format!("instance {}", inst.id)));
+        }
+        let inst_idx = inst.id as usize;
+        let Some(state) = self.instances.get(inst_idx) else {
+            return Err(LinkError::ExportNotFound(format!("instance {}", inst.id)));
+        };
+        let total_funcs = opt_compiled.func_ptrs().len();
+        if total_funcs != state.func_addrs.len() {
+            return Err(LinkError::ExportNotFound("func count mismatch".to_owned()));
+        }
+        let num_imported = match (opt_compiled.validated(), state.compiled.validated()) {
+            (Some(new_v), Some(old_v))
+                if new_v.num_imported_funcs() == old_v.num_imported_funcs() =>
+            {
+                new_v.num_imported_funcs()
+            }
+            _ => {
+                return Err(LinkError::ExportNotFound(
+                    "module metadata mismatch".to_owned(),
+                ));
+            }
+        };
+
+        // Register the new code arena's trap table & fuel ABI before exposing
+        // any new entry pointers.
+        let traps = opt_compiled.traps();
+        let code_range = CodeRange {
+            start: opt_compiled.arena().base() as u64,
+            end: opt_compiled.arena().end() as u64,
+            trap_table: if traps.is_empty() {
+                ptr::null()
+            } else {
+                traps.as_ptr()
+            },
+            trap_count: traps.len(),
+            fuel_in_r13: u8::from(opt_compiled.fuel_in_r13()),
+            _pad: [0; 7],
+        };
+        if !self.code_ranges.contains(&code_range) {
+            self.code_ranges.push(code_range);
+        }
+
+        let old_compiled = std::mem::replace(
+            &mut self.instances[inst_idx].compiled,
+            Arc::clone(&opt_compiled),
+        );
+        self.retired_modules.push(old_compiled);
+
+        let func_ptrs = opt_compiled.func_ptrs();
+        let clif_deltas = opt_compiled.clif_deltas();
+        let mut upgraded: Vec<(u32, *const u8, *const u8)> =
+            Vec::with_capacity(total_funcs.saturating_sub(num_imported));
+
+        for (func_idx, &entry_ptr) in func_ptrs.iter().enumerate().skip(num_imported) {
+            let func_addr = self.instances[inst_idx].func_addrs[func_idx];
+            let clif_delta = clif_deltas.get(func_idx).copied().unwrap_or(0);
+            let clif_entry_ptr = if clif_delta == 0 {
+                ptr::null()
+            } else {
+                entry_ptr.wrapping_offset(clif_delta as isize)
+            };
+            if let Some(ent) = self.funcs.get_mut(func_addr as usize)
+                && let FuncKind::Wasm {
+                    entry_ptr: ep,
+                    clif_entry_ptr: cep,
+                    ..
+                } = &mut ent.kind
+            {
+                *ep = entry_ptr;
+                *cep = clif_entry_ptr;
+            }
+            if let Some(ft_ent) = self.func_entries.get_mut(func_addr as usize) {
+                ft_ent.entry_ptr = entry_ptr;
+                ft_ent.clif_delta = clif_delta;
+            }
+            upgraded.push((func_addr, entry_ptr, clif_entry_ptr));
+        }
+
+        // Refresh any cross-instance import caches pointing at upgraded funcs.
+        if !upgraded.is_empty() {
+            for other in &mut self.instances {
+                for target in &mut other._import_targets {
+                    if let Some(&(_, ep, cep)) = upgraded
+                        .iter()
+                        .find(|&&(fa, _, _)| u64::from(fa) == target.func_addr)
+                    {
+                        target.entry_ptr = ep;
+                        target.clif_entry_ptr = cep;
+                    }
+                }
+            }
+        }
+
+        self.sync_runtime_pointers();
         Ok(())
     }
 

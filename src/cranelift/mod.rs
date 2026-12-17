@@ -413,14 +413,29 @@ pub(crate) fn compile_to_pic_cranelift(
 }
 
 impl CompiledModule {
-    /// Compiles an already-validated module with Cranelift (`opt_level=speed`,
-    /// x86-64-v3) when eligible, falling back to baseline T1 otherwise.
-    pub fn compile_optimized_with_config(
-        validated: ValidatedModule,
+    /// Decodes, validates, and compiles raw WebAssembly binary bytes with
+    /// Cranelift (`opt_level=speed`, x86-64-v3) when eligible, falling back to
+    /// baseline T1 otherwise.
+    pub fn from_bytes_optimized_with_config(
+        bytes: &[u8],
         config: CompileConfig,
     ) -> Result<Arc<Self>, CompileError> {
+        let decoded = crate::binary::decode_module_with_config(bytes, config.decode)
+            .map_err(CompileError::Decode)?;
+        let validated = crate::validate::validate_module_with_config(decoded, config.decode)
+            .map_err(CompileError::Validate)?;
+        Self::compile_optimized_with_config(validated, config)
+    }
+
+    /// Compiles an already-validated module strictly with Cranelift
+    /// (`opt_level=speed`, x86-64-v3), returning `Ok(None)` when the module
+    /// uses instructions/proposals outside the Cranelift backend.
+    pub(crate) fn compile_cranelift_only_with_config(
+        validated: ValidatedModule,
+        config: CompileConfig,
+    ) -> Result<Option<Arc<Self>>, CompileError> {
         if !can_compile_with_cranelift(&validated) {
-            return Self::compile_with_config(validated, config);
+            return Ok(None);
         }
         let pic = compile_to_pic_cranelift(&validated, config)?;
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
@@ -430,7 +445,7 @@ impl CompiledModule {
             .map(|&off| arena.ptr_at(off))
             .collect();
 
-        Ok(Self::from_parts(
+        Ok(Some(Self::from_parts(
             arena,
             CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
                 validated,
@@ -445,7 +460,22 @@ impl CompiledModule {
                 stack_maps: pic.stack_maps,
                 stack_map_offsets: pic.stack_map_offsets,
             })),
-        ))
+        )))
+    }
+
+    /// Compiles an already-validated module with Cranelift (`opt_level=speed`,
+    /// x86-64-v3) when eligible, falling back to baseline T1 otherwise.
+    pub fn compile_optimized_with_config(
+        validated: ValidatedModule,
+        config: CompileConfig,
+    ) -> Result<Arc<Self>, CompileError> {
+        if !can_compile_with_cranelift(&validated) {
+            return Self::compile_with_config(validated, config);
+        }
+        match Self::compile_cranelift_only_with_config(validated, config)? {
+            Some(m) => Ok(m),
+            None => unreachable!("checked can_compile_with_cranelift above"),
+        }
     }
 }
 

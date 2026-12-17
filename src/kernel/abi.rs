@@ -77,6 +77,9 @@ pub const OP_CANCEL: u16 = 5;
 /// `GuestSqe.opcode`: validate and W^X-compile a `.wasm` binary (`ptr`, `len`),
 /// returning `module_id` in `GuestCqe.aux` (requires `CapTable::allows_code_load()`).
 pub const OP_MODULE_COMPILE: u16 = 6;
+/// `OP_MODULE_COMPILE` `GuestSqe.flags` bit: compile directly with Cranelift
+/// (`opt_level=speed`, x86-64-v3) when eligible, falling back to baseline T1.
+pub const MODULE_COMPILE_OPTIMIZE: u16 = 1 << 0;
 /// `OP_MODULE_INSTANTIATE` `GuestSqe.flags` bit: instantiate with empty imports
 /// (no `"env"` access to the caller's memory or exports), isolating untrusted
 /// guest-loaded WebAssembly modules.
@@ -258,6 +261,10 @@ pub const WASM_CTL_FUNC_SIG: u16 = 14;
 pub const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
 pub const WASM_CTL_INSTANTIATE: u16 = 16;
 pub const WASM_CTL_RES_FREE: u16 = 17;
+/// `OP_WASM_CTL` sub-op: recompile an existing dynamic module (`handle = mod_id`)
+/// with Cranelift (`opt_level=speed`, x86-64-v3) and upgrade all of its live
+/// instances in place (`aux = 1` if upgraded/already optimized, `0` if ineligible).
+pub const WASM_CTL_OPTIMIZE_MODULE: u16 = 18;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -511,6 +518,8 @@ impl DomainSpec {
 pub(super) struct DynamicModuleEntry {
     pub(super) compiled: Arc<CompiledModule>,
     pub(super) allocated_slots: Vec<(u32, u32)>,
+    pub(super) instances: Vec<crate::runtime::InstanceId>,
+    pub(super) optimized: bool,
 }
 
 /// Minimum mapped W^X page granularity charged per dynamic module compile

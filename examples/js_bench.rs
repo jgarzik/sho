@@ -541,7 +541,7 @@ fn build_or_load_js_module(wasm_path: Option<&Path>) -> (Arc<Module>, usize, Dur
     let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let t0 = Instant::now();
     let module = Engine::new()
-        .compile(&bytes)
+        .compile_optimized(&bytes)
         .expect("compile shomado_js.wasm");
     (module, bytes.len(), t0.elapsed())
 }
@@ -569,7 +569,7 @@ fn unicode_wasm_module() -> Arc<Module> {
         let path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
         let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         Engine::new()
-            .compile(&bytes)
+            .compile_optimized(&bytes)
             .expect("compile shomado_unicode.wasm")
     }))
 }
@@ -597,7 +597,7 @@ fn regexp_wasm_module() -> Arc<Module> {
         let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
         let bytes = fs::read(&wasm_path).expect("read shomado_regexp.wasm");
         Engine::new()
-            .compile(&bytes)
+            .compile_optimized(&bytes)
             .expect("compile shomado_regexp.wasm")
     }))
 }
@@ -801,7 +801,9 @@ fn run_sho_wasm(
 ) -> WasmRunResult {
     let bytes = (case.build)();
     let t_compile = Instant::now();
-    let module = Engine::new().compile(&bytes).expect("compile raw wasm");
+    let module = Engine::new()
+        .compile_optimized(&bytes)
+        .expect("compile raw wasm");
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
     let x64_bytes = module.code_len();
 
@@ -920,7 +922,9 @@ fn dump_disasm_dir(dir: &Path) {
     let engine = Engine::new();
     for w in WASM_CASES {
         let bytes = (w.build)();
-        let module = engine.compile(&bytes).expect("compile wasm for disasm");
+        let module = engine
+            .compile_optimized(&bytes)
+            .expect("compile wasm for disasm");
         for fidx in 0..module.func_count() {
             if let Some(code) = module.func_machine_code(fidx) {
                 let p = dir.join(format!("{}_fn{fidx}.bin", w.name));

@@ -465,8 +465,11 @@ struct Translator<'a> {
     mf: Mf,
     vmctx: Value,
     store_rt: Value,
-    helpers: Value,
     mem0_base: Option<Value>,
+    /// Register-cached fuel counter for functions containing loops (flushed to
+    /// `store_rt.fuel_remaining` before calls/helpers/returns and reloaded on
+    /// return/refill so hot loops avoid a 5-cycle store-to-load stall per iter).
+    fuel_var: Option<Variable>,
     locals: Vec<Variable>,
     stack: Vec<Value>,
     ctrls: Vec<CtrlFrame>,
@@ -489,6 +492,11 @@ fn is_non_leaf(body: &[Instr]) -> bool {
                 | Instr::ReturnCallIndirect { .. }
         )
     })
+}
+
+/// Pre-scans `body` to check whether the function contains any `loop` header.
+fn has_loops(body: &[Instr]) -> bool {
+    body.iter().any(|i| matches!(i, Instr::Loop(_)))
 }
 
 /// Translates local function `local_idx` (module index `num_imported + local_idx`)
@@ -540,15 +548,31 @@ pub(super) fn translate_function(
     let store_rt = builder
         .ins()
         .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
-    let helpers = builder
-        .ins()
-        .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, helpers) as i32);
     let mem0_base = if !validated.memories().is_empty() {
         Some(
             builder
                 .ins()
                 .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, mem0_base) as i32),
         )
+    } else {
+        None
+    };
+    let has_loop = has_loops(&body.body);
+    let non_leaf = is_non_leaf(&body.body);
+    // Keep fuel in an SSA register only for pure leaf-loop functions:
+    // zero calls means zero flush/reload overhead and no callee-saved register
+    // pressure across calls, while eliminating the 5-cycle store-to-load stall
+    // on hot compute/memory loops.
+    let fuel_var = if has_loop && !non_leaf {
+        let fv = builder.declare_var(I64);
+        let init_fuel = builder.ins().load(
+            I64,
+            mf.trusted,
+            store_rt,
+            offset_of!(StoreRuntime, fuel_remaining) as i32,
+        );
+        builder.def_var(fv, init_fuel);
+        Some(fv)
     } else {
         None
     };
@@ -584,8 +608,8 @@ pub(super) fn translate_function(
         mf,
         vmctx,
         store_rt,
-        helpers,
         mem0_base,
+        fuel_var,
         locals,
         stack: Vec::with_capacity(32),
         ctrls: vec![CtrlFrame {
@@ -608,7 +632,7 @@ pub(super) fn translate_function(
         helper_sigs: HashMap::new(),
     };
 
-    if is_non_leaf(&body.body) {
+    if non_leaf {
         tr.emit_fuel_check();
     }
 
@@ -652,38 +676,89 @@ impl<'a> Translator<'a> {
         }
     }
 
+    #[inline]
+    fn flush_fuel(&mut self) {
+        if let Some(fv) = self.fuel_var {
+            let cur = self.builder.use_var(fv);
+            self.builder.ins().store(
+                self.mf.trusted,
+                cur,
+                self.store_rt,
+                offset_of!(StoreRuntime, fuel_remaining) as i32,
+            );
+        }
+    }
+
+    #[inline]
+    fn reload_fuel(&mut self) {
+        if let Some(fv) = self.fuel_var {
+            let cur = self.builder.ins().load(
+                I64,
+                self.mf.trusted,
+                self.store_rt,
+                offset_of!(StoreRuntime, fuel_remaining) as i32,
+            );
+            self.builder.def_var(fv, cur);
+        }
+    }
+
     fn emit_fuel_check(&mut self) {
         let fuel_off = offset_of!(StoreRuntime, fuel_remaining) as i32;
-        let fuel = self
-            .builder
-            .ins()
-            .load(I64, self.mf.trusted, self.store_rt, fuel_off);
-        let next = self.builder.ins().iadd_imm_s(fuel, -1);
-        let neg = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedLessThan, next, 0);
+        if let Some(fv) = self.fuel_var {
+            let cur = self.builder.use_var(fv);
+            let next = self.builder.ins().iadd_imm_s(cur, -1);
+            self.builder.def_var(fv, next);
+            let neg = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThan, next, 0);
 
-        let cold_blk = self.builder.create_block();
-        let store_blk = self.builder.create_block();
-        let cont_blk = self.builder.create_block();
-        self.builder.set_cold_block(cold_blk);
-        self.builder.ins().brif(neg, cold_blk, &[], store_blk, &[]);
+            let cold_blk = self.builder.create_block();
+            let cont_blk = self.builder.create_block();
+            self.builder.set_cold_block(cold_blk);
+            self.builder.ins().brif(neg, cold_blk, &[], cont_blk, &[]);
 
-        self.builder.switch_to_block(store_blk);
-        self.builder.seal_block(store_blk);
-        self.builder
-            .ins()
-            .store(self.mf.trusted, next, self.store_rt, fuel_off);
-        self.builder.ins().jump(cont_blk, &[]);
+            self.builder.switch_to_block(cold_blk);
+            self.builder.seal_block(cold_blk);
+            self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
+            let refilled = self
+                .builder
+                .ins()
+                .load(I64, self.mf.trusted, self.store_rt, fuel_off);
+            self.builder.def_var(fv, refilled);
+            self.builder.ins().jump(cont_blk, &[]);
 
-        self.builder.switch_to_block(cold_blk);
-        self.builder.seal_block(cold_blk);
-        self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
-        self.builder.ins().jump(cont_blk, &[]);
+            self.builder.switch_to_block(cont_blk);
+            self.builder.seal_block(cont_blk);
+        } else {
+            let fuel = self
+                .builder
+                .ins()
+                .load(I64, self.mf.trusted, self.store_rt, fuel_off);
+            let next = self.builder.ins().iadd_imm_s(fuel, -1);
+            // Safe to write unconditionally: `rt_fuel_check` immediately resets
+            // `fuel_remaining = 0` on the cold refill path before any trap/yield.
+            self.builder
+                .ins()
+                .store(self.mf.trusted, next, self.store_rt, fuel_off);
+            let neg = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedLessThan, next, 0);
 
-        self.builder.switch_to_block(cont_blk);
-        self.builder.seal_block(cont_blk);
+            let cold_blk = self.builder.create_block();
+            let cont_blk = self.builder.create_block();
+            self.builder.set_cold_block(cold_blk);
+            self.builder.ins().brif(neg, cold_blk, &[], cont_blk, &[]);
+
+            self.builder.switch_to_block(cold_blk);
+            self.builder.seal_block(cold_blk);
+            self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
+            self.builder.ins().jump(cont_blk, &[]);
+
+            self.builder.switch_to_block(cont_blk);
+            self.builder.seal_block(cont_blk);
+        }
     }
 
     fn get_func_ref(&mut self, func_idx: u32) -> FuncRef {
@@ -722,7 +797,7 @@ impl<'a> Translator<'a> {
         sref
     }
 
-    fn call_runtime_helper(
+    fn call_runtime_helper_raw(
         &mut self,
         helper_off: usize,
         param_tys: &[Type],
@@ -739,12 +814,31 @@ impl<'a> Translator<'a> {
             }
             self.builder.import_signature(sig)
         });
-        let fn_ptr =
-            self.builder
-                .ins()
-                .load(I64, self.mf.readonly, self.helpers, helper_off as i32);
+        let helpers = self.builder.ins().load(
+            I64,
+            self.mf.readonly,
+            self.vmctx,
+            offset_of!(VmCtx, helpers) as i32,
+        );
+        let fn_ptr = self
+            .builder
+            .ins()
+            .load(I64, self.mf.readonly, helpers, helper_off as i32);
         let inst = self.builder.ins().call_indirect(sig_ref, fn_ptr, args);
         self.builder.inst_results(inst).to_vec()
+    }
+
+    fn call_runtime_helper(
+        &mut self,
+        helper_off: usize,
+        param_tys: &[Type],
+        ret_tys: &[Type],
+        args: &[Value],
+    ) -> Vec<Value> {
+        self.flush_fuel();
+        let res = self.call_runtime_helper_raw(helper_off, param_tys, ret_tys, args);
+        self.reload_fuel();
+        res
     }
 
     fn mem_base(&mut self, mem_idx: u32) -> Value {
@@ -918,6 +1012,23 @@ impl<'a> Translator<'a> {
                 .ins()
                 .load(I32, self.mf.readonly, type_ids_ptr, (type_idx as i32) * 4);
         let tid_eq = self.builder.ins().icmp(IntCC::Equal, got_tid, exp_tid);
+        let check_clif_blk = self.builder.create_block();
+        let fast_blk = self.builder.create_block();
+        let slow_blk = self.builder.create_block();
+        let merge_blk = self.builder.create_block();
+        self.builder.set_cold_block(slow_blk);
+        if !is_tail {
+            for &r in &ft.results {
+                self.builder.append_block_param(merge_blk, clif_type(r));
+            }
+        }
+        self.flush_fuel();
+        self.builder
+            .ins()
+            .brif(tid_eq, check_clif_blk, &[], slow_blk, &[]);
+
+        self.builder.switch_to_block(check_clif_blk);
+        self.builder.seal_block(check_clif_blk);
         let clif_delta = self.builder.ins().load(
             I32,
             self.mf.trusted,
@@ -928,20 +1039,9 @@ impl<'a> Translator<'a> {
             .builder
             .ins()
             .icmp_imm_s(IntCC::NotEqual, clif_delta, 0);
-        let fast_ok = self.builder.ins().band(tid_eq, is_clif);
-
-        let fast_blk = self.builder.create_block();
-        let slow_blk = self.builder.create_block();
-        let merge_blk = self.builder.create_block();
-        self.builder.set_cold_block(slow_blk);
-        if !is_tail {
-            for &r in &ft.results {
-                self.builder.append_block_param(merge_blk, clif_type(r));
-            }
-        }
         self.builder
             .ins()
-            .brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+            .brif(is_clif, fast_blk, &[], slow_blk, &[]);
 
         // Fast path: Cranelift -> Cranelift direct `call_indirect` / `return_call_indirect`.
         self.builder.switch_to_block(fast_blk);
@@ -987,7 +1087,7 @@ impl<'a> Translator<'a> {
         self.builder.seal_block(slow_blk);
         let tidx_val = self.builder.ins().iconst(I32, i64::from(table_idx));
         let exp_idx_val = self.builder.ins().iconst(I32, i64::from(type_idx));
-        self.call_runtime_helper(
+        self.call_runtime_helper_raw(
             offset_of!(RuntimeHelpers, resolve_indirect),
             &[I64, I32, I64, I32],
             &[],
@@ -1107,7 +1207,7 @@ impl<'a> Translator<'a> {
         let prev_fp = self.builder.ins().load(I64, self.mf.trusted, fp, 0);
         let ra = self.builder.ins().get_return_address(I64);
         let one = self.builder.ins().iconst(I32, 1);
-        self.call_runtime_helper(
+        self.call_runtime_helper_raw(
             offset_of!(RuntimeHelpers, call_host),
             &[I64, I32, I64, I64, I32],
             &[I64],
@@ -1139,6 +1239,7 @@ impl<'a> Translator<'a> {
         } else {
             self.builder.switch_to_block(merge_blk);
             self.builder.seal_block(merge_blk);
+            self.reload_fuel();
             let res_vals: Vec<Value> = self.builder.block_params(merge_blk).to_vec();
             for v in res_vals {
                 self.push(v);
@@ -1404,6 +1505,7 @@ impl<'a> Translator<'a> {
             Instr::Return => {
                 let nres = self.ctrls[0].result_tys.len();
                 let res = self.pop_n(nres);
+                self.flush_fuel();
                 self.builder.ins().return_(&res);
                 let base = self.ctrls.last().unwrap().base_height;
                 self.stack.truncate(base);
@@ -1416,7 +1518,9 @@ impl<'a> Translator<'a> {
                 let mut call_args = Vec::with_capacity(nparams + 1);
                 call_args.push(self.vmctx);
                 call_args.extend(wasm_args);
+                self.flush_fuel();
                 let inst = self.builder.ins().call(fref, &call_args);
+                self.reload_fuel();
                 let rets: Vec<Value> = self.builder.inst_results(inst).to_vec();
                 self.stack.extend(rets);
             }
@@ -1427,6 +1531,7 @@ impl<'a> Translator<'a> {
                 let mut call_args = Vec::with_capacity(nparams + 1);
                 call_args.push(self.vmctx);
                 call_args.extend(wasm_args);
+                self.flush_fuel();
                 self.builder.ins().return_call(fref, &call_args);
                 let base = self.ctrls.last().unwrap().base_height;
                 self.stack.truncate(base);
@@ -2015,6 +2120,7 @@ impl<'a> Translator<'a> {
             if frame.end_reachable {
                 self.builder.switch_to_block(frame.end_block);
                 let rets: Vec<Value> = self.builder.block_params(frame.end_block).to_vec();
+                self.flush_fuel();
                 self.builder.ins().return_(&rets);
             }
             return;

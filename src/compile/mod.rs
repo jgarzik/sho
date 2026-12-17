@@ -492,12 +492,33 @@ impl CompiledModule {
     /// Returns the emitted x86-64 machine code bytes for function `func_idx`.
     pub fn func_machine_code(&self, func_idx: usize) -> Option<&[u8]> {
         let ptrs = self.func_ptrs();
-        let start = *ptrs.get(func_idx)? as usize;
-        let end = ptrs
-            .get(func_idx + 1)
-            .map_or(self.arena.end(), |&p| p as usize);
+        let entry = *ptrs.get(func_idx)?;
+        let delta = self.clif_deltas().get(func_idx).copied().unwrap_or(0);
         let base = self.arena.base() as usize;
-        if start < base || end > self.arena.end() || end < start {
+        let arena_end = self.arena.end();
+        let (start, end) = if delta != 0 {
+            let body_start = entry.wrapping_offset(delta as isize) as usize;
+            let mut body_end = arena_end;
+            for (i, &p) in ptrs.iter().enumerate() {
+                let p_addr = p as usize;
+                if p_addr > body_start && p_addr < body_end {
+                    body_end = p_addr;
+                }
+                let d = self.clif_deltas().get(i).copied().unwrap_or(0);
+                if d != 0 {
+                    let b_addr = p.wrapping_offset(d as isize) as usize;
+                    if b_addr > body_start && b_addr < body_end {
+                        body_end = b_addr;
+                    }
+                }
+            }
+            (body_start, body_end)
+        } else {
+            let start = entry as usize;
+            let end = ptrs.get(func_idx + 1).map_or(arena_end, |&p| p as usize);
+            (start, end)
+        };
+        if start < base || end > arena_end || end < start {
             return None;
         }
         // SAFETY: `self.arena` keeps `[base, self.arena.end())` mapped readable

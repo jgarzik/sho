@@ -220,10 +220,12 @@ pub(super) fn register_kernel_abi(
                     return Ok(());
                 }
                 let flags_ok = sqe.flags == 0
+                    || (sqe.opcode == OP_MODULE_COMPILE
+                        && (sqe.flags & !MODULE_COMPILE_OPTIMIZE) == 0)
                     || (sqe.opcode == OP_MODULE_INSTANTIATE
                         && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
                     || (sqe.opcode == OP_WASM_CTL
-                        && (WASM_CTL_MEM_NEW..=WASM_CTL_RES_FREE).contains(&sqe.flags))
+                        && (WASM_CTL_MEM_NEW..=WASM_CTL_OPTIMIZE_MODULE).contains(&sqe.flags))
                     || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
                     || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
                     || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
