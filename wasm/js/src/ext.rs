@@ -484,4 +484,178 @@ mod tests {
             before_cp + 1
         );
     }
+
+    fn host_new_target_ctor(
+        rt: &mut Runtime,
+        _this_arg: JsValue,
+        _args: &[JsValue],
+        is_construct: bool,
+    ) -> JsResult<JsValue> {
+        assert!(is_construct);
+        let nt = rt
+            .new_target_stack
+            .last()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED);
+        let obj = rt.alloc_ordinary_object();
+        let obj_ref = obj.as_object_ref().unwrap();
+        let sym_nt = rt.interner.intern("seenNewTarget");
+        rt.define_own_data_property(obj_ref, sym_nt, nt, PropertyAttrs::DATA_DEFAULT);
+        Ok(obj)
+    }
+
+    #[test]
+    fn host_extension_spread_proto_set_new_target_checkpoint_loop_and_gc() {
+        HOST_STATE.with(|s| *s.borrow_mut() = TestHostState::default());
+
+        let mut rt = Runtime::new();
+        let class_id = rt.register_host_class(HostClassOps {
+            get: Some(hook_get),
+            set: Some(hook_set),
+            has: Some(hook_has),
+            delete: Some(hook_delete),
+            own_keys: Some(hook_own_keys),
+            trace: Some(hook_trace),
+            finalize: Some(hook_finalize),
+        });
+        HOST_STATE.with(|s| {
+            let mut props = HashMap::new();
+            props.insert("dyn_a".to_owned(), 11);
+            s.borrow_mut().objects.insert(9, (props, Vec::new()));
+        });
+
+        let base_proto = rt.intrinsics.object_proto;
+        let host_ref = rt.alloc_host_object(class_id, 9, Some(base_proto));
+        let host_val = JsValue::from_object(host_ref);
+        let sym_exp = rt.interner.intern("exp");
+        let sym_tag = SymId::from_js_symbol(rt.alloc_symbol(Some("tag".to_owned())).unwrap());
+        rt.define_own_data_property(
+            host_ref,
+            sym_exp,
+            JsValue::from_number(5.0),
+            PropertyAttrs::DATA_DEFAULT,
+        );
+        rt.define_own_data_property(
+            host_ref,
+            sym_tag,
+            JsValue::from_number(6.0),
+            PropertyAttrs::DATA_DEFAULT,
+        );
+
+        // #9: `own_enumerable_property_keys` (used by `Object.assign` / `{...obj}`)
+        // merges dynamic host keys with expando string and symbol keys in ECMA-262 order.
+        let prop_keys = rt.own_enumerable_property_keys(host_ref).unwrap();
+        let names: Vec<String> = prop_keys
+            .iter()
+            .map(|&k| {
+                if k == sym_tag {
+                    "Symbol(tag)".to_owned()
+                } else {
+                    rt.interner.get_js_string(k).to_rust_string_lossy()
+                }
+            })
+            .collect();
+        assert_eq!(names, vec!["0", "dyn_a", "exp", "Symbol(tag)"]);
+
+        // #9: `HostObject` in prototype chain handles `set` (both accepted and strict-rejected).
+        let child_ref = rt.alloc_object_with_proto(Some(host_ref));
+        let child_val = JsValue::from_object(child_ref);
+        let sym_dyn_b = rt.interner.intern("dyn_b");
+        let sym_ro = rt.interner.intern("readonly_slot");
+        assert!(
+            rt.set_property_sym(child_val, sym_dyn_b, JsValue::from_number(77.0), true)
+                .unwrap()
+        );
+        assert_eq!(
+            rt.get_property_sym(host_val, sym_dyn_b)
+                .unwrap()
+                .as_number(),
+            Some(77.0)
+        );
+        assert!(
+            rt.set_property_sym(child_val, sym_ro, JsValue::from_number(1.0), true)
+                .is_err()
+        );
+        rt.pending_exception = JsValue::UNDEFINED;
+
+        // #14: `HostExt` constructor observes `new.target` even for direct `new HostCtor()`.
+        let ctor_id = rt.register_host_fn(host_new_target_ctor);
+        let ctor_ref = rt.alloc_host_fn("HostNtCtor", ctor_id, 0, true);
+        let ctor_val = JsValue::from_object(ctor_ref);
+        let inst = rt.construct_value(ctor_val, &[]).unwrap();
+        let sym_nt = rt.interner.intern("seenNewTarget");
+        let seen_nt = rt.get_property_sym(inst, sym_nt).unwrap();
+        assert_eq!(seen_nt.to_bits(), ctor_val.to_bits());
+        assert!(rt.new_target_stack.is_empty());
+
+        // Forced-GC liveness when allocating host functions and host objects with a custom proto.
+        let _ = rt.shadow.push(host_val);
+        for i in 0..16u64 {
+            let custom_proto = rt.alloc_ordinary_object().as_object_ref().unwrap();
+            rt.heap.charge_bytes(16 * 1024 * 1024);
+            let h = rt.alloc_host_object(class_id, 1000 + i, Some(custom_proto));
+            assert_eq!(rt.heap.get_object(h).proto, Some(custom_proto));
+            rt.heap.charge_bytes(16 * 1024 * 1024);
+            let f = rt.alloc_host_fn("gcHostFn", ctor_id, 0, false);
+            assert!(rt.is_callable(JsValue::from_object(f)));
+        }
+        rt.shadow.pop_to(0);
+
+        // #10 & #16: Iterative `drain_microtasks` handles 2,000+ checkpoint->microtask rounds
+        // without recursion/stack overflow, respects `MAX_MICROTASKS_PER_TURN`, and cleans up
+        // uncaught checkpoint exceptions while preserving prior `pending_exception`.
+        fn noop_host_cb(
+            _rt: &mut Runtime,
+            _this: JsValue,
+            _args: &[JsValue],
+            _construct: bool,
+        ) -> JsResult<JsValue> {
+            Ok(JsValue::UNDEFINED)
+        }
+        let noop_id = rt.register_host_fn(noop_host_cb);
+        let noop_ref = rt.alloc_host_fn("noop", noop_id, 0, false);
+        let noop_val = JsValue::from_object(noop_ref);
+        let _ = rt.shadow.push(noop_val);
+        let sym_noop = rt.interner.intern("__test_noop");
+        let global = rt.global_obj;
+        rt.define_own_data_property(global, sym_noop, noop_val, PropertyAttrs::DATA_DEFAULT);
+
+        HOST_STATE.with(|s| s.borrow_mut().checkpoint_count = 0);
+        rt.set_host_hooks(HostRuntimeHooks {
+            on_gc_trace: None,
+            on_gc_sweep_done: None,
+            on_checkpoint: Some(|rt| {
+                let n = HOST_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.checkpoint_count += 1;
+                    st.checkpoint_count
+                });
+                if n <= 3_000 {
+                    let sym = rt.interner.intern("__test_noop");
+                    let g = rt.global_obj;
+                    if let Ok(cb) = rt.get_property_sym(JsValue::from_object(g), sym) {
+                        rt.microtasks
+                            .push_back(crate::runtime::Microtask::Callback(cb));
+                    }
+                }
+                if n == 2 {
+                    rt.throw_type_error("boom inside checkpoint");
+                    return Err(crate::value::JsThrow);
+                }
+                Ok(())
+            }),
+        });
+
+        let sentinel = JsValue::from_number(12345.0);
+        rt.pending_exception = sentinel;
+        rt.drain_microtasks();
+        let rounds = HOST_STATE.with(|s| s.borrow().checkpoint_count);
+        assert!(
+            (2_500..=3_001).contains(&rounds),
+            "expected >2500 iterative checkpoint rounds without overflow, got {rounds}"
+        );
+        assert_eq!(rt.pending_exception.to_bits(), sentinel.to_bits());
+        rt.pending_exception = JsValue::UNDEFINED;
+        rt.shadow.pop_to(0);
+    }
 }

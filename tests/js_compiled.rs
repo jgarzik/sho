@@ -4525,3 +4525,44 @@ fn array_prototype_external_review_regressions() {
         r#"{"bigOk":true,"gcRepeatOk":true,"sparseOk":true,"proxyArrOk":true,"deepFlatOk":true,"fillStrErr":true,"sortGcOk":true,"revGcOk":true}"#
     );
 }
+
+#[test]
+fn object_own_keys_linear_time_and_index_order() {
+    let reply = eval_one(
+        r#"
+        // #11: O(N) Object.keys / Object.getOwnPropertyNames / Reflect.ownKeys / spread on 2,000 keys.
+        const big = {};
+        for (let i = 0; i < 2000; i++) big["k" + i] = i;
+        const ks = Object.keys(big);
+        const names = Object.getOwnPropertyNames(big);
+        const own = Reflect.ownKeys(big);
+        const cloned = { ...big };
+        const linearOk =
+            ks.length === 2000 &&
+            ks[0] === "k0" &&
+            ks[1999] === "k1999" &&
+            names.length === 2000 &&
+            own.length === 2000 &&
+            cloned.k0 === 0 &&
+            cloned.k1999 === 1999;
+
+        // Mixed array indices (dense + accessor on hole) + string + symbol stay in ECMA-262 order.
+        const sym = Symbol("s");
+        const arr = [10, , 30];
+        Object.defineProperty(arr, "1", { get() { return 20; }, enumerable: true });
+        arr.extra = 40;
+        arr[sym] = 50;
+        const arrOwn = Reflect.ownKeys(arr);
+        const orderOk =
+            arrOwn[0] === "0" &&
+            arrOwn[1] === "1" &&
+            arrOwn[2] === "2" &&
+            arrOwn[3] === "length" &&
+            arrOwn[4] === "extra" &&
+            arrOwn[5] === sym;
+
+        JSON.stringify({ linearOk, orderOk });
+        "#,
+    );
+    assert_eq!(reply, r#"{"linearOk":true,"orderOk":true}"#);
+}

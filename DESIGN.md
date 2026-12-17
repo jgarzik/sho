@@ -219,12 +219,14 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `GuestCqe.aux`.
 - **Capability-gated dynamic WASM loading.** Domains granted
   `Rights::CODE_LOAD` (default-deny) can compile validated `.wasm` binaries
-  inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked strictly
-  against the calling instance's own exports under `"env"` while appending
-  exported functions into its growable `__indirect_function_table` for
-  zero-IPC native `call_indirect` (`OP_MODULE_INSTANTIATE`), invoke any live
-  table slot with arbitrary dynamically typed signatures (`i32`, `i64`, `f32`,
-  `f64`, `externref`, `funcref`, multi-value returns, and catchable traps via
+  inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked either
+  strictly against the calling instance's own exports under `"env"` (for
+  trusted JS codegen) or with `MODULE_INSTANTIATE_NO_ENV` and zero imports (for
+  untrusted `WebAssembly.Instance` modules) while appending exported functions
+  into its growable `__indirect_function_table` for zero-IPC native
+  `call_indirect` (`OP_MODULE_INSTANTIATE`), invoke any live table slot with
+  arbitrary dynamically typed signatures (`i32`, `i64`, `f32`, `f64`,
+  `externref`, `funcref`, multi-value returns, and catchable traps via
   `RING_ETRAP` / `-9`) through `OP_MODULE_CALL`, and null/recycle table slots
   on `OP_MODULE_UNLOAD` (while pinning physical `CodeArena`s until domain
   teardown to prevent UAF). Dynamic modules enforce configurable per-domain
