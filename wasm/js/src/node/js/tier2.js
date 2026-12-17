@@ -174,11 +174,14 @@
       }, this._refed);
     }
     connect(opts, hostArg, cbArg) {
-      let port, host, pathOpt, cb;
+      let port, host, pathOpt, cb, familyOpt = 0, autoSelectFamily = true, customLookup = null;
       if (typeof opts === 'object' && opts !== null) {
         port = opts.port;
         host = opts.host || '127.0.0.1';
         pathOpt = opts.path;
+        familyOpt = opts.family || 0;
+        if (opts.autoSelectFamily === false) autoSelectFamily = false;
+        if (typeof opts.lookup === 'function') customLookup = opts.lookup;
         cb = typeof hostArg === 'function' ? hostArg : cbArg;
       } else if (typeof opts === 'string' && isNaN(Number(opts))) {
         pathOpt = opts;
@@ -191,18 +194,35 @@
       if (typeof cb === 'function') this.once('connect', cb);
       this._connecting = true;
 
-      const doConnect = (family, addr, p) => {
+      const tryConnectList = (candidates, idx) => {
+        if (this.destroyed || this._closed) {
+          this._connecting = false;
+          return;
+        }
+        const cand = candidates[idx];
         let info;
         try {
-          info = b.netConnect(family, addr, p, (status) => {
-            this._connecting = false;
+          info = b.netConnect(cand.family, cand.address, cand.port, (status) => {
+            if (this.destroyed || this._closed) {
+              const fdToClose = this._fd;
+              this._fd = 0;
+              if (fdToClose) try { b.fsCloseSync(fdToClose); } catch (_) {}
+              this._connecting = false;
+              return;
+            }
             if (status < 0) {
               const fdToClose = this._fd;
               this._fd = 0;
               if (fdToClose) try { b.fsCloseSync(fdToClose); } catch (_) {}
+              if (idx + 1 < candidates.length) {
+                tryConnectList(candidates, idx + 1);
+                return;
+              }
+              this._connecting = false;
               this.destroy(makeRingError(status, 'connect'));
               return;
             }
+            this._connecting = false;
             this._refreshAddrs();
             this.emit('connect');
             this.emit('ready');
@@ -210,6 +230,10 @@
             this._flushPending();
           });
         } catch (err) {
+          if (idx + 1 < candidates.length && !this.destroyed && !this._closed) {
+            g.process.nextTick(() => tryConnectList(candidates, idx + 1));
+            return;
+          }
           this._connecting = false;
           g.process.nextTick(() => this.destroy(err));
           return;
@@ -218,14 +242,50 @@
       };
 
       if (pathOpt) {
-        doConnect(3, pathOpt, 0);
+        tryConnectList([{ family: 3, address: pathOpt, port: 0 }], 0);
       } else if (isIPv4(host)) {
-        doConnect(1, host, port);
+        tryConnectList([{ family: 1, address: host, port }], 0);
       } else if (isIPv6(host)) {
-        doConnect(2, host, port);
+        tryConnectList([{ family: 2, address: host, port }], 0);
       } else {
-        dnsLookupPromise(host, {}).then(
-          (res) => doConnect(res.family === 6 ? 2 : 1, res.address, port),
+        const lookupOpts = { family: familyOpt, all: autoSelectFamily };
+        const lookupPromise = customLookup
+          ? new Promise((resolve, reject) => {
+              customLookup(host, lookupOpts, (err, addr, fam) => {
+                if (err) reject(err);
+                else if (Array.isArray(addr)) resolve(addr);
+                else resolve([{ address: addr, family: fam || (isIPv6(addr) ? 6 : 4) }]);
+              });
+            })
+          : dnsLookupPromise(host, lookupOpts);
+        lookupPromise.then(
+          (res) => {
+            if (this.destroyed || this._closed) {
+              this._connecting = false;
+              return;
+            }
+            const rawList = Array.isArray(res) ? res : [res];
+            const seen = new Set();
+            const candidates = [];
+            for (const item of rawList) {
+              if (!item || !item.address) continue;
+              const famCode = item.family === 6 || isIPv6(item.address) ? 2 : 1;
+              const key = `${famCode}:${item.address}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              candidates.push({ family: famCode, address: item.address, port });
+              if (!autoSelectFamily) break;
+            }
+            if (candidates.length === 0) {
+              this._connecting = false;
+              const err = new Error(`getaddrinfo ENOTFOUND ${host}`);
+              err.code = 'ENOTFOUND';
+              err.hostname = host;
+              this.destroy(err);
+              return;
+            }
+            tryConnectList(candidates, 0);
+          },
           (err) => { this._connecting = false; this.destroy(err); },
         );
       }
@@ -530,7 +590,13 @@
     createServer: (opts, cb) => new TLSServer(opts, cb),
     connect(opts, cb) {
       if (typeof opts === 'number') opts = { port: opts };
-      const raw = opts.socket || netModule.connect({ port: opts.port, host: opts.host || 'localhost' });
+      const raw = opts.socket || netModule.connect({
+        port: opts.port,
+        host: opts.host || 'localhost',
+        family: opts.family,
+        autoSelectFamily: opts.autoSelectFamily,
+        lookup: opts.lookup,
+      });
       const tlsSock = new TLSSocket(raw, Object.assign({ isServer: false }, opts));
       if (typeof cb === 'function') tlsSock.once('secureConnect', cb);
       return tlsSock;
@@ -899,8 +965,17 @@
             servername: this._opts.servername || this.host,
             rejectUnauthorized: this._opts.rejectUnauthorized !== false,
             ca: this._opts.ca,
+            family: this._opts.family,
+            autoSelectFamily: this._opts.autoSelectFamily,
+            lookup: this._opts.lookup,
           })
-        : netModule.connect({ host: this.host, port: this.port });
+        : netModule.connect({
+            host: this.host,
+            port: this.port,
+            family: this._opts.family,
+            autoSelectFamily: this._opts.autoSelectFamily,
+            lookup: this._opts.lookup,
+          });
       this.socket = sock;
       this.emit('socket', sock);
 

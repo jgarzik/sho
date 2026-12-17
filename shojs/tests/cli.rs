@@ -1103,4 +1103,64 @@ console.log('UNREACHABLE');
         String::from_utf8_lossy(&mkdir_sandbox.stderr)
     );
     assert_eq!(String::from_utf8(mkdir_sandbox.stdout).unwrap(), "true\n");
+
+    // 5. Dual-stack `net.connect` fallback when the first resolved address refuses
+    //    (e.g. `::1` before `127.0.0.1` for `localhost` on dual-stack hosts).
+    let dual_stack = run_shojs(
+        &[
+            "-e",
+            r#"
+const assert = require('node:assert/strict');
+const net = require('node:net');
+
+async function run() {
+  const srv = net.createServer((sock) => sock.on('data', (d) => sock.end(d)));
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
+  const port = srv.address().port;
+
+  // Custom lookup returning an unbound IPv6 loopback before the listening IPv4 loopback.
+  const dualLookup = (_host, opts, cb) => {
+    const list = [
+      { address: '::1', family: 6 },
+      { address: '127.0.0.1', family: 4 },
+    ];
+    if (opts && opts.all) cb(null, list);
+    else cb(null, list[0].address, list[0].family);
+  };
+
+  // Default autoSelectFamily=true falls back from ::1 to 127.0.0.1.
+  const reply = await new Promise((resolve, reject) => {
+    const c = net.connect({ host: 'localhost', port, lookup: dualLookup }, () => c.write('dual-ok'));
+    const bufs = [];
+    c.on('data', (d) => bufs.push(d));
+    c.on('end', () => resolve(Buffer.concat(bufs).toString()));
+    c.on('error', reject);
+  });
+  assert.strictEqual(reply, 'dual-ok');
+
+  // autoSelectFamily=false tries only the first resolved address (::1) and fails.
+  const errCode = await new Promise((resolve) => {
+    const c = net.connect({ host: 'localhost', port, lookup: dualLookup, autoSelectFamily: false });
+    c.on('connect', () => { c.destroy(); resolve('UNEXPECTED_CONNECT'); });
+    c.on('error', (e) => resolve(e.code || 'ERR'));
+  });
+  assert.notStrictEqual(errCode, 'UNEXPECTED_CONNECT');
+
+  await new Promise((res) => srv.close(res));
+  console.log('DUAL_STACK_OK');
+}
+run().catch((e) => { console.error(e); process.exit(1); });
+"#,
+        ],
+        None,
+    );
+    assert!(
+        dual_stack.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dual_stack.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(dual_stack.stdout).unwrap(),
+        "DUAL_STACK_OK\n"
+    );
 }
