@@ -1838,3 +1838,277 @@ w.on('message', (res) => {{
         "FRESH_EYES_EXTRA_OK\n"
     );
 }
+
+#[test]
+fn external_review_16_findings_regressions() {
+    let tmp = TempDir::new("shojs_ext_rev16");
+
+    // #3: Missing `-r` preload must fail (non-zero) and MUST NOT run entry script.
+    let app_js = tmp.path().join("app.js");
+    fs::write(&app_js, "console.log('SHOULD_NOT_RUN');\n").unwrap();
+    let bad_preload = run_shojs(
+        &[
+            "-r",
+            tmp.path().join("missing_preload.js").to_str().unwrap(),
+            app_js.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        !bad_preload.status.success(),
+        "expected missing preload to fail"
+    );
+    assert!(
+        !String::from_utf8_lossy(&bad_preload.stdout).contains("SHOULD_NOT_RUN"),
+        "entry script must not execute when preload fails"
+    );
+
+    // #4: Relative ESM imports work under `--deny-all` while `fs.readFileSync` stays denied.
+    let esm_dir = tmp.path().join("esm_sandbox");
+    fs::create_dir_all(&esm_dir).unwrap();
+    fs::write(esm_dir.join("lib.mjs"), "export const answer = 42;\n").unwrap();
+    let esm_entry = esm_dir.join("app.mjs");
+    fs::write(
+        &esm_entry,
+        r#"
+import { answer } from './lib.mjs';
+import fs from 'node:fs';
+let denied = false;
+try { fs.readFileSync('/etc/hostname'); } catch (e) { denied = (e.code === 'EPERM' || e.code === 'EACCES'); }
+console.log(answer, denied);
+"#,
+    )
+    .unwrap();
+    let esm_denied = run_shojs(&["--deny-all", esm_entry.to_str().unwrap()], None);
+    assert!(
+        esm_denied.status.success(),
+        "sandboxed ESM relative import failed:\nstderr: {}",
+        String::from_utf8_lossy(&esm_denied.stderr)
+    );
+    assert_eq!(String::from_utf8(esm_denied.stdout).unwrap(), "42 true\n");
+
+    // #6: Bare `--allow-net` before an entry file does NOT swallow the entry script.
+    let bare_net_script = tmp.path().join("bare_net.js");
+    fs::write(
+        &bare_net_script,
+        r#"
+const net = require('node:net');
+const s = net.createServer();
+s.listen(0, '127.0.0.1', () => {
+  console.log('BARE_NET_OK', s.address().port > 0);
+  s.close();
+});
+"#,
+    )
+    .unwrap();
+    let bare_net = run_shojs(
+        &[
+            "--deny-all",
+            "--allow-net",
+            bare_net_script.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        bare_net.status.success(),
+        "bare --allow-net failed:\nstderr: {}",
+        String::from_utf8_lossy(&bare_net.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(bare_net.stdout).unwrap(),
+        "BARE_NET_OK true\n"
+    );
+
+    // #10: `require('.')` resolves sibling `index.js`, and #13: wildcard `exports`
+    // prefers the most specific prefix (`./features/*` over `./*`), plus #14:
+    // non-ASCII UTF-8 text in `package.json`.
+    let dot_dir = tmp.path().join("dot_pkg");
+    let feat_pkg = dot_dir.join("node_modules/specpkg");
+    fs::create_dir_all(feat_pkg.join("dist/features")).unwrap();
+    fs::create_dir_all(feat_pkg.join("feat")).unwrap();
+    fs::write(
+        feat_pkg.join("package.json"),
+        r#"{"name":"specpkg","description":"résumé café naïve — π","exports":{"./*":"./dist/*.js","./features/*":"./feat/*.js"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        feat_pkg.join("dist/features/x.js"),
+        "module.exports = 'WRONG_GENERIC';\n",
+    )
+    .unwrap();
+    fs::write(
+        feat_pkg.join("feat/x.js"),
+        "module.exports = 'SPECIFIC_FEAT';\n",
+    )
+    .unwrap();
+    fs::write(dot_dir.join("index.js"), "module.exports = 'DOT_INDEX';\n").unwrap();
+
+    // Non-ASCII ESM package.json check (#14 + #13 ESM).
+    let esm_pkg_dir = tmp.path().join("esm_spec");
+    let esm_dep = esm_pkg_dir.join("node_modules/espec");
+    fs::create_dir_all(esm_dep.join("dist/features")).unwrap();
+    fs::create_dir_all(esm_dep.join("feat")).unwrap();
+    fs::write(
+        esm_dep.join("package.json"),
+        r#"{"name":"espec","type":"module","description":"café résumé — λ","exports":{"./*":"./dist/*.mjs","./features/*":"./feat/*.mjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        esm_dep.join("dist/features/x.mjs"),
+        "export default 'WRONG_ESM';\n",
+    )
+    .unwrap();
+    fs::write(
+        esm_dep.join("feat/x.mjs"),
+        "export default 'SPECIFIC_ESM';\n",
+    )
+    .unwrap();
+    let esm_spec_entry = esm_pkg_dir.join("entry.mjs");
+    fs::write(
+        &esm_spec_entry,
+        "import x from 'espec/features/x'; console.log(x);\n",
+    )
+    .unwrap();
+    let esm_spec_out = run_shojs(&[esm_spec_entry.to_str().unwrap()], None);
+    assert!(
+        esm_spec_out.status.success(),
+        "ESM wildcard exports failed:\nstderr: {}",
+        String::from_utf8_lossy(&esm_spec_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(esm_spec_out.stdout).unwrap(),
+        "SPECIFIC_ESM\n"
+    );
+
+    // Combined JS regression script for #1, #2, #7, #8, #9, #10, #11, #12, #13 (CJS).
+    let combined = dot_dir.join("run_all.js");
+    fs::write(
+        &combined,
+        format!(
+            r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const http = require('node:http');
+const crypto = require('node:crypto');
+const {{ execFileSync }} = require('node:child_process');
+
+const WORK = {work:?};
+
+// #10: `require('.')` resolves sibling `index.js`.
+assert.strictEqual(require('.'), 'DOT_INDEX');
+
+// #13 (CJS): wildcard `exports` prefers longest prefix `./features/*`.
+assert.strictEqual(require('specpkg/features/x'), 'SPECIFIC_FEAT');
+
+// #2: Real POSIX errnos preserved for sync fs ops.
+const existingDir = WORK + '/existing_dir';
+const existingFile = existingDir + '/f.txt';
+fs.mkdirSync(existingDir);
+fs.writeFileSync(existingFile, 'hi');
+assert.throws(() => fs.mkdirSync(existingDir), {{ code: 'EEXIST' }});
+assert.throws(() => fs.openSync(existingFile, 'wx'), {{ code: 'EEXIST' }});
+assert.throws(() => fs.rmdirSync(existingDir), {{ code: 'ENOTEMPTY' }});
+assert.throws(() => fs.readdirSync(existingFile), {{ code: 'ENOTDIR' }});
+assert.throws(() => fs.readFileSync(existingDir), {{ code: 'EISDIR' }});
+
+// #7: `crypto` Hash/Hmac/Cipher `update()` copies caller buffers.
+const mutBuf = Buffer.from('aaaa');
+const h = crypto.createHash('sha256').update(mutBuf);
+mutBuf.fill(0x62);
+const expectedA = crypto.createHash('sha256').update('aaaa').digest('hex');
+assert.strictEqual(h.digest('hex'), expectedA);
+
+const hmBuf = Buffer.from('payload1');
+const hm = crypto.createHmac('sha256', 'secret').update(hmBuf);
+hmBuf.fill(0x7a);
+const expectedHm = crypto.createHmac('sha256', 'secret').update('payload1').digest('hex');
+assert.strictEqual(hm.digest('hex'), expectedHm);
+
+// #9: Runtime `process.env` mutations propagate to child processes.
+process.env.SHO_EXT_REV_VAR = 'hello_env_16';
+const envOut = execFileSync('/usr/bin/env', [], {{ encoding: 'utf8' }});
+assert.ok(envOut.includes('SHO_EXT_REV_VAR=hello_env_16'), 'missing runtime env var in child');
+
+// #12: Out-of-range TCP port rejects with RangeError / ERR_SOCKET_BAD_PORT.
+async function testBadPort() {{
+  const err = await new Promise((resolve) => {{
+    const s = net.createServer();
+    s.on('error', resolve);
+    s.listen(70000, '127.0.0.1');
+  }});
+  assert.strictEqual(err.code, 'ERR_SOCKET_BAD_PORT');
+}}
+
+// #11: `socket.setTimeout` fires `'timeout'` on an idle connection.
+async function testSocketTimeout() {{
+  const idleSrv = net.createServer((sock) => {{
+    // Intentionally hold connection open with no response.
+    sock.on('error', () => {{}});
+  }});
+  await new Promise((r) => idleSrv.listen(0, '127.0.0.1', r));
+  const timedOut = await new Promise((resolve) => {{
+    const cli = net.connect(idleSrv.address().port, '127.0.0.1');
+    cli.setTimeout(50, () => {{
+      cli.destroy();
+      resolve(true);
+    }});
+    cli.on('error', () => resolve(false));
+  }});
+  await new Promise((r) => idleSrv.close(r));
+  assert.strictEqual(timedOut, true);
+}}
+
+// #1 + #8: `uncaughtException` receives throws from `setTimeout`, `setImmediate`,
+// and HTTP server request handlers without clearing other pending timers.
+async function testUncaught() {{
+  const seen = [];
+  const onErr = (e) => seen.push(e.message);
+  process.on('uncaughtException', onErr);
+
+  let intervalTicks = 0;
+  const iv = setInterval(() => {{
+    intervalTicks++;
+    if (intervalTicks >= 2) clearInterval(iv);
+  }}, 15);
+
+  setTimeout(() => {{ throw new Error('timer-boom'); }}, 5);
+  setImmediate(() => {{ throw new Error('imm-boom'); }});
+
+  const boomSrv = http.createServer((_req, res) => {{
+    res.end('ok');
+    throw new Error('http-handler-boom');
+  }});
+  await new Promise((r) => boomSrv.listen(0, '127.0.0.1', r));
+  const resp = await fetch(`http://127.0.0.1:${{boomSrv.address().port}}/`);
+  assert.strictEqual(await resp.text(), 'ok');
+  await new Promise((r) => boomSrv.close(r));
+
+  await new Promise((r) => setTimeout(r, 80));
+  process.removeListener('uncaughtException', onErr);
+  assert.ok(seen.includes('timer-boom'), 'missing timer-boom: ' + JSON.stringify(seen));
+  assert.ok(seen.includes('imm-boom'), 'missing imm-boom: ' + JSON.stringify(seen));
+  assert.ok(seen.includes('http-handler-boom'), 'missing http-handler-boom: ' + JSON.stringify(seen));
+  assert.ok(intervalTicks >= 2, 'setInterval must survive timer uncaughtException: ' + intervalTicks);
+}}
+
+(async () => {{
+  await testBadPort();
+  await testSocketTimeout();
+  await testUncaught();
+  console.log('ALL_16_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+            work = tmp.path().to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let comb_out = run_shojs(&[combined.to_str().unwrap()], None);
+    assert!(
+        comb_out.status.success(),
+        "combined 16-findings test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&comb_out.stdout),
+        String::from_utf8_lossy(&comb_out.stderr)
+    );
+    assert_eq!(String::from_utf8(comb_out.stdout).unwrap(), "ALL_16_OK\n");
+}
