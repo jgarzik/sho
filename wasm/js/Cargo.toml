@@ -4,7 +4,7 @@
 name = "shomado-js"
 version = "0.1.0"
 edition = "2024"
-description = "Sandboxed pure-Rust JavaScript interpreter component for shomado"
+description = "Sandboxed pure-Rust JavaScript compiler and runtime component for shomado"
 license = "GPL-3.0-only"
 publish = false
 

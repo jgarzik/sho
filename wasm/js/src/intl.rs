@@ -2963,6 +2963,90 @@ pub fn call_intl_native(
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
+    match func {
+        IntlFn::GetCanonicalLocales
+        | IntlFn::SupportedValuesOf
+        | IntlFn::LocaleCtor
+        | IntlFn::LocaleToString
+        | IntlFn::LocaleMaximize
+        | IntlFn::LocaleMinimize
+        | IntlFn::LocaleGetBaseName
+        | IntlFn::LocaleGetLanguage
+        | IntlFn::LocaleGetScript
+        | IntlFn::LocaleGetRegion
+        | IntlFn::LocaleGetCalendar
+        | IntlFn::LocaleGetCollation
+        | IntlFn::LocaleGetHourCycle
+        | IntlFn::LocaleGetCaseFirst
+        | IntlFn::LocaleGetNumeric
+        | IntlFn::LocaleGetNumberingSystem => {
+            call_intl_locale(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::CollatorCtor
+        | IntlFn::CollatorSupportedLocalesOf
+        | IntlFn::CollatorGetCompare
+        | IntlFn::CollatorCompareCall
+        | IntlFn::CollatorResolvedOptions
+        | IntlFn::NumberFormatCtor
+        | IntlFn::NumberFormatSupportedLocalesOf
+        | IntlFn::NumberFormatGetFormat
+        | IntlFn::NumberFormatFormatCall
+        | IntlFn::NumberFormatFormatToParts
+        | IntlFn::NumberFormatFormatRange
+        | IntlFn::NumberFormatResolvedOptions => {
+            call_intl_collator_and_number(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::DateTimeFormatCtor
+        | IntlFn::DateTimeFormatSupportedLocalesOf
+        | IntlFn::DateTimeFormatGetFormat
+        | IntlFn::DateTimeFormatFormatCall
+        | IntlFn::DateTimeFormatFormatToParts
+        | IntlFn::DateTimeFormatFormatRange
+        | IntlFn::DateTimeFormatResolvedOptions => {
+            call_intl_datetime(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::PluralRulesCtor
+        | IntlFn::PluralRulesSupportedLocalesOf
+        | IntlFn::PluralRulesSelect
+        | IntlFn::PluralRulesSelectRange
+        | IntlFn::PluralRulesResolvedOptions
+        | IntlFn::ListFormatCtor
+        | IntlFn::ListFormatSupportedLocalesOf
+        | IntlFn::ListFormatFormat
+        | IntlFn::ListFormatFormatToParts
+        | IntlFn::ListFormatResolvedOptions
+        | IntlFn::RelativeTimeFormatCtor
+        | IntlFn::RelativeTimeFormatSupportedLocalesOf
+        | IntlFn::RelativeTimeFormatFormat
+        | IntlFn::RelativeTimeFormatFormatToParts
+        | IntlFn::RelativeTimeFormatResolvedOptions => {
+            call_intl_plural_list_relative(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::SegmenterCtor
+        | IntlFn::SegmenterSupportedLocalesOf
+        | IntlFn::SegmenterSegment
+        | IntlFn::SegmenterResolvedOptions
+        | IntlFn::SegmentsContaining
+        | IntlFn::SegmentsIterator
+        | IntlFn::SegmentIteratorNext
+        | IntlFn::StringLocaleCompare
+        | IntlFn::NumberToLocaleString
+        | IntlFn::BigIntToLocaleString
+        | IntlFn::DateToLocaleString
+        | IntlFn::DateToLocaleDateString
+        | IntlFn::DateToLocaleTimeString => {
+            call_intl_segmenter_and_proto(rt, func, this_arg, args, is_construct)
+        }
+    }
+}
+
+fn call_intl_locale(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
         IntlFn::GetCanonicalLocales => {
@@ -3211,7 +3295,19 @@ pub fn call_intl_native(
                 .map_or(JsValue::UNDEFINED, |s| rt.alloc_string(s)))
         }
 
-        // ---- Intl.Collator ----
+        _ => unreachable!("unexpected IntlFn in call_intl_locale"),
+    }
+}
+
+fn call_intl_collator_and_number(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    _is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::CollatorCtor => {
             let data = build_collator(rt, arg(0), arg(1))?;
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.intl_collator_proto));
@@ -3389,7 +3485,19 @@ pub fn call_intl_native(
             Ok(obj)
         }
 
-        // ---- Intl.DateTimeFormat ----
+        _ => unreachable!("unexpected IntlFn in call_intl_collator_and_number"),
+    }
+}
+
+fn call_intl_datetime(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    _is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::DateTimeFormatCtor => {
             let data = build_date_time_format(rt, arg(0), arg(1), 0)?;
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.intl_date_time_format_proto));
@@ -3531,7 +3639,19 @@ pub fn call_intl_native(
             Ok(obj)
         }
 
-        // ---- Intl.PluralRules ----
+        _ => unreachable!("unexpected IntlFn in call_intl_datetime"),
+    }
+}
+
+fn call_intl_plural_list_relative(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::PluralRulesCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Intl.PluralRules requires 'new'");
@@ -3822,7 +3942,19 @@ pub fn call_intl_native(
             Ok(obj)
         }
 
-        // ---- Intl.Segmenter ----
+        _ => unreachable!("unexpected IntlFn in call_intl_plural_list_relative"),
+    }
+}
+
+fn call_intl_segmenter_and_proto(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::SegmenterCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Intl.Segmenter requires 'new'");
@@ -4010,6 +4142,7 @@ pub fn call_intl_native(
             };
             Ok(rt.alloc_string(parts_to_string(&parts)))
         }
+        _ => unreachable!("unexpected IntlFn in call_intl_segmenter_and_proto"),
     }
 }
 
