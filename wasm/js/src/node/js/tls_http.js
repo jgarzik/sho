@@ -50,6 +50,29 @@
     }
     _pump(netIn, appIn) {
       if (this._tlsClosed || !this._tlsId) return;
+      // Keep each host `tlsFeed` call well within `HostServiceBroker`'s 4 MiB
+      // per-feed output cap by slicing large plaintext/ciphertext buffers into
+      // 1 MiB chunks.
+      const MAX_TLS_FEED_CHUNK = 1024 * 1024;
+      if (netIn && netIn.length > MAX_TLS_FEED_CHUNK) {
+        for (let off = 0; off < netIn.length; off += MAX_TLS_FEED_CHUNK) {
+          if (this._tlsClosed || this.destroyed || !this._tlsId) return;
+          const end = Math.min(off + MAX_TLS_FEED_CHUNK, netIn.length);
+          const tailApp = end === netIn.length ? appIn : null;
+          this._pump(netIn.subarray(off, end), tailApp);
+        }
+        return;
+      }
+      if (appIn && appIn.length > MAX_TLS_FEED_CHUNK) {
+        let first = true;
+        for (let off = 0; off < appIn.length; off += MAX_TLS_FEED_CHUNK) {
+          if (this._tlsClosed || this.destroyed || !this._tlsId) return;
+          const end = Math.min(off + MAX_TLS_FEED_CHUNK, appIn.length);
+          this._pump(first ? netIn : null, appIn.subarray(off, end));
+          first = false;
+        }
+        return;
+      }
       let res;
       try {
         res = b.tlsFeed(this._tlsId, netIn, appIn);

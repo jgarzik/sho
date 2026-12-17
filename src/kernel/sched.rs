@@ -118,14 +118,77 @@ impl Ord for TimerEntry {
     }
 }
 
+const SLEEP_ARMED: u64 = 1;
+const SLEEP_CLAIMED: u64 = 1u64 << 63;
+
+/// RAII guard advancing a worker's sleep epoch to an awake even state
+/// whenever the worker leaves its sleep-preparation / wait block.
+struct SleepArmGuard<'a> {
+    state: &'a AtomicU64,
+    awake_val: u64,
+}
+
+impl Drop for SleepArmGuard<'_> {
+    fn drop(&mut self) {
+        self.state.store(self.awake_val, Ordering::SeqCst);
+    }
+}
+
 pub(super) struct WorkerQueue {
     pub(super) local: Mutex<VecDeque<Arc<DomainSlot>>>,
     /// Pending `io_id`s to cancel on this worker's single-issuer `IoUring`.
     pub(super) pending_cancels: Mutex<Vec<u64>>,
-    /// `false = running`, `true = armed to sleep in io_uring_enter`.
-    pub(super) sleeping: AtomicBool,
+    /// Epoch-tagged sleep state: bit 0 (`SLEEP_ARMED`) = parked/armed in
+    /// `io_uring_enter`, bit 63 (`SLEEP_CLAIMED`) = wakeup claimed by a
+    /// producer, bits 1..62 = monotonic sleep epoch preventing failed wakeups
+    /// from overwriting an already-awake worker back to sleeping.
+    pub(super) sleep_state: AtomicU64,
     /// Worker's `io_uring` fd published on thread startup; kept alive until `KernelShared` drops.
     pub(super) ring_fd: OnceLock<Arc<IoUringFd>>,
+}
+
+impl WorkerQueue {
+    fn arm_sleep(&self, sleep_epoch: &mut u64) -> SleepArmGuard<'_> {
+        *sleep_epoch = sleep_epoch.wrapping_add(2) & !(SLEEP_ARMED | SLEEP_CLAIMED);
+        let awake_val = sleep_epoch.wrapping_add(2) & !(SLEEP_ARMED | SLEEP_CLAIMED);
+        self.sleep_state
+            .store(*sleep_epoch | SLEEP_ARMED, Ordering::SeqCst);
+        SleepArmGuard {
+            state: &self.sleep_state,
+            awake_val,
+        }
+    }
+
+    /// Attempts to claim a wakeup token for this worker if it is armed and not
+    /// already claimed. Returns `Some((armed_state, claimed_state))` on success.
+    fn try_claim_sleep(&self) -> Option<(u64, u64)> {
+        let s = self.sleep_state.load(Ordering::SeqCst);
+        if (s & SLEEP_ARMED) != 0 && (s & SLEEP_CLAIMED) == 0 {
+            let claimed = s | SLEEP_CLAIMED;
+            if self
+                .sleep_state
+                .compare_exchange(s, claimed, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some((s, claimed));
+            }
+        }
+        None
+    }
+
+    /// Restores `armed_state` after a failed wakeup ONLY if the worker is still
+    /// parked in the exact same sleep epoch (`claimed_state`). Returns `true`
+    /// if restored, `false` if the worker had already woken and advanced epochs.
+    fn restore_claimed_sleep(&self, armed_state: u64, claimed_state: u64) -> bool {
+        self.sleep_state
+            .compare_exchange(
+                claimed_state,
+                armed_state,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
 }
 
 pub(super) struct KernelShared {
@@ -177,16 +240,14 @@ impl KernelShared {
         let n = self.workers.len();
         for offset in 0..n {
             let idx = (preferred + offset) % n;
-            if self.workers[idx]
-                .sleeping
-                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
+            if let Some((armed, claimed)) = self.workers[idx].try_claim_sleep() {
                 if self.wake_worker(idx) {
                     return;
                 }
-                // Wakeup delivery failed; restore `sleeping` and try another worker.
-                self.workers[idx].sleeping.store(true, Ordering::SeqCst);
+                // Restore only if the worker is still parked in this exact
+                // sleep epoch; if it already woke on its own, its epoch has
+                // advanced and this CAS fails cleanly.
+                let _ = self.workers[idx].restore_claimed_sleep(armed, claimed);
             }
         }
     }
@@ -194,8 +255,12 @@ impl KernelShared {
     pub(super) fn wake_all_workers(&self) {
         std::sync::atomic::fence(Ordering::SeqCst);
         for idx in 0..self.workers.len() {
-            self.workers[idx].sleeping.store(false, Ordering::SeqCst);
-            let _ = self.wake_worker(idx);
+            let claim = self.workers[idx].try_claim_sleep();
+            if !self.wake_worker(idx)
+                && let Some((armed, claimed)) = claim
+            {
+                let _ = self.workers[idx].restore_claimed_sleep(armed, claimed);
+            }
         }
     }
 
@@ -420,7 +485,7 @@ impl Kernel {
             .map(|_| WorkerQueue {
                 local: Mutex::new(VecDeque::new()),
                 pending_cancels: Mutex::new(Vec::new()),
-                sleeping: AtomicBool::new(false),
+                sleep_state: AtomicU64::new(0),
                 ring_fd: OnceLock::new(),
             })
             .collect();
@@ -610,6 +675,7 @@ pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Ar
     ready.wait();
 
     let mut timer_seq: u64 = 1;
+    let mut sleep_epoch: u64 = 0;
     loop {
         io_ctx.drain_pending_cancels(&shared);
         let _ = io_ctx.ring.flush_deferred();
@@ -621,46 +687,32 @@ pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Ar
             continue;
         }
 
-        // Drain stale wakeups/completions BEFORE arming `sleeping = true` so no
-        // wakeup arriving after `sleeping = true` can ever be dropped.
+        // Drain stale wakeups/completions BEFORE arming `SLEEP_ARMED` so no
+        // wakeup arriving after arming can ever be dropped.
         let _ = io_ctx.ring.flush_deferred();
         io_ctx.drain_cqes(&shared);
 
-        shared.workers[worker_id]
-            .sleeping
-            .store(true, Ordering::SeqCst);
+        let sleep_guard = shared.workers[worker_id].arm_sleep(&mut sleep_epoch);
         if !lock_unpoisoned(&shared.workers[worker_id].pending_cancels).is_empty() {
-            shared.workers[worker_id]
-                .sleeping
-                .store(false, Ordering::Relaxed);
             continue;
         }
         if let Some(slot) = shared.pop_or_steal(worker_id) {
-            shared.workers[worker_id]
-                .sleeping
-                .store(false, Ordering::Relaxed);
+            drop(sleep_guard);
             run_domain_slice(&shared, &mut io_ctx, slot);
             continue;
         }
         if shared.shutdown.load(Ordering::SeqCst) && !shared.has_live_domains() {
-            shared.workers[worker_id]
-                .sleeping
-                .store(false, Ordering::Relaxed);
+            drop(sleep_guard);
             io_ctx.drain_all_on_shutdown(&shared);
             return;
         }
         let next_timer = shared.fire_expired_timers(Instant::now());
         if shared.has_any_runnable() {
-            shared.workers[worker_id]
-                .sleeping
-                .store(false, Ordering::Relaxed);
             continue;
         }
 
         if io_ctx.ring.has_cqe() {
-            shared.workers[worker_id]
-                .sleeping
-                .store(false, Ordering::Relaxed);
+            drop(sleep_guard);
             io_ctx.drain_cqes(&shared);
             continue;
         }
@@ -680,9 +732,7 @@ pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Ar
             } else {
                 // Never sleep indefinitely when a timer is pending and SQ is full:
                 // flush/drain completions and retry on the next loop iteration.
-                shared.workers[worker_id]
-                    .sleeping
-                    .store(false, Ordering::Relaxed);
+                drop(sleep_guard);
                 let _ = io_ctx.ring.submit();
                 let _ = io_ctx.ring.flush_deferred();
                 io_ctx.drain_cqes(&shared);
@@ -695,9 +745,7 @@ pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Ar
         if io_ctx.ring.submit_and_wait(1).is_err() {
             io_ctx.ring.discard_unsubmitted();
         }
-        shared.workers[worker_id]
-            .sleeping
-            .store(false, Ordering::Relaxed);
+        drop(sleep_guard);
         let mut saw_timer = false;
         let mut reaped = Vec::new();
         io_ctx.ring.drain_cqes(|cqe| {
@@ -936,4 +984,43 @@ pub(super) fn prepare_block_waiter() -> BlockPrep {
             Arc::clone(&ctx.shared),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_worker_queue() -> WorkerQueue {
+        WorkerQueue {
+            local: Mutex::new(VecDeque::new()),
+            pending_cancels: Mutex::new(Vec::new()),
+            sleep_state: AtomicU64::new(0),
+            ring_fd: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn sleep_state_epoch_prevents_failed_wakeup_from_overwriting_awake_worker() {
+        let q = test_worker_queue();
+        let mut epoch = 0u64;
+
+        // 1. Arming allows a single claim; restoring while still parked in the
+        //    same epoch re-exposes `SLEEP_ARMED` for another producer.
+        let guard = q.arm_sleep(&mut epoch);
+        let (armed, claimed) = q.try_claim_sleep().expect("armed worker can be claimed");
+        assert!(q.try_claim_sleep().is_none(), "double claim rejected");
+        assert!(q.restore_claimed_sleep(armed, claimed));
+        assert_eq!(q.sleep_state.load(Ordering::SeqCst), armed);
+
+        // 2. If the worker wakes on its own (dropping `SleepArmGuard`) before a
+        //    failed producer tries to restore `armed`, the epoch has advanced
+        //    and `restore_claimed_sleep` must NOT overwrite the awake state.
+        let (armed2, claimed2) = q.try_claim_sleep().expect("re-claimed after restore");
+        drop(guard);
+        let awake = q.sleep_state.load(Ordering::SeqCst);
+        assert_eq!(awake & (SLEEP_ARMED | SLEEP_CLAIMED), 0);
+        assert!(!q.restore_claimed_sleep(armed2, claimed2));
+        assert_eq!(q.sleep_state.load(Ordering::SeqCst), awake);
+        assert!(q.try_claim_sleep().is_none());
+    }
 }

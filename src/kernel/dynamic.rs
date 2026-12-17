@@ -6,7 +6,7 @@ pub(super) fn handle_guest_module_compile(
     dynamic_code: &Mutex<DomainDynamicCodeState>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    if !caps.lock().unwrap().allows_code_load() {
+    if !lock_unpoisoned(caps).allows_code_load() {
         return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EPERM,
@@ -22,7 +22,7 @@ pub(super) fn handle_guest_module_compile(
         });
     }
     let (max_module_bytes, remaining_code_bytes) = {
-        let dc = dynamic_code.lock().unwrap();
+        let dc = lock_unpoisoned(dynamic_code);
         if dc.modules.len() >= dc.max_modules {
             return Ok(GuestCqe {
                 user_data: sqe.user_data,
@@ -117,7 +117,7 @@ pub(super) fn handle_guest_module_compile(
         .saturating_sub(arena.base() as usize)
         .max(DYNAMIC_CODE_PAGE_BYTES);
 
-    let mut dc = dynamic_code.lock().unwrap();
+    let mut dc = lock_unpoisoned(dynamic_code);
     if dc.modules.len() >= dc.max_modules
         || dc
             .total_code_bytes
@@ -186,12 +186,12 @@ pub(super) fn handle_guest_module_instantiate(
     dynamic_code: &Mutex<DomainDynamicCodeState>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    if !caps.lock().unwrap().allows_code_load() {
+    if !lock_unpoisoned(caps).allows_code_load() {
         return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
     }
     let mod_id = sqe.handle;
     let compiled = {
-        let dc = dynamic_code.lock().unwrap();
+        let dc = lock_unpoisoned(dynamic_code);
         let Some(entry) = dc.modules.get(&mod_id) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
@@ -228,7 +228,7 @@ pub(super) fn handle_guest_module_instantiate(
     // Reserve dynamic instantiation quota only after buffer sizing and fuel checks
     // succeed, and roll back if instantiation fails.
     let (mut free_slots, mut funcref_cache, start_epoch) = {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         if dc.total_instances >= dc.max_instances
             || dc
                 .total_instance_bytes
@@ -253,7 +253,7 @@ pub(super) fn handle_guest_module_instantiate(
     );
     let inst_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         dc.free_table_slots.extend(free_slots);
         // Only merge back the taken cache snapshot if no re-entrant unload
         // invalidated or recycled slots during `start`.
@@ -298,7 +298,7 @@ pub(super) fn handle_guest_module_instantiate(
     }
 
     if let Some(table_addr) = inst.table_addr {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         if let Some(entry) = dc.modules.get_mut(&mod_id) {
             for &s in &inst.slots {
                 entry.allocated_slots.push((table_addr, s));
@@ -330,11 +330,11 @@ pub(super) fn handle_guest_module_unload(
     dynamic_code: &Mutex<DomainDynamicCodeState>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    if !caps.lock().unwrap().allows_code_load() {
+    if !lock_unpoisoned(caps).allows_code_load() {
         return Ok(GuestCqe::err(sqe.user_data, RING_EPERM));
     }
     let slot_count = {
-        let dc = dynamic_code.lock().unwrap();
+        let dc = lock_unpoisoned(dynamic_code);
         let Some(entry) = dc.modules.get(&sqe.handle) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
@@ -342,13 +342,13 @@ pub(super) fn handle_guest_module_unload(
     };
     caller.consume_fuel((slot_count.div_ceil(16).max(1)) as u64)?;
     let t0 = Instant::now();
-    let Some(entry) = dynamic_code.lock().unwrap().modules.remove(&sqe.handle) else {
+    let Some(entry) = lock_unpoisoned(dynamic_code).modules.remove(&sqe.handle) else {
         return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
     };
     recycle_dynamic_table_slots(caller, dynamic_code, &entry.allocated_slots);
     let unload_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         dc.unload_count = dc.unload_count.saturating_add(1);
         dc.unload_ns = dc.unload_ns.saturating_add(unload_elapsed_ns);
     }
@@ -433,7 +433,7 @@ pub(super) fn encode_wire_val(
         }
         Val::FuncRef(Some(func_addr)) => {
             let (mut free_slots, mut cache) = {
-                let mut dc = dynamic_code.lock().unwrap();
+                let mut dc = lock_unpoisoned(dynamic_code);
                 (
                     std::mem::take(&mut dc.free_table_slots),
                     std::mem::take(&mut dc.funcref_slot_cache),
@@ -449,7 +449,7 @@ pub(super) fn encode_wire_val(
                 None => caller.register_caller_funcref(func_addr, &mut free_slots, &mut cache),
             };
             {
-                let mut dc = dynamic_code.lock().unwrap();
+                let mut dc = lock_unpoisoned(dynamic_code);
                 dc.free_table_slots.extend(free_slots);
                 dc.funcref_slot_cache.extend(cache);
             }
@@ -509,7 +509,7 @@ pub(super) fn handle_guest_wasm_ctl(
     dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    if !caps.lock().unwrap().allows_code_load() {
+    if !lock_unpoisoned(caps).allows_code_load() {
         return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EPERM,
@@ -547,13 +547,13 @@ pub(super) fn handle_guest_wasm_ctl(
                 None
             };
             caller.consume_fuel(16u64.saturating_add(u64::from(initial)))?;
-            let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
+            let id = match alloc_res_id(&mut lock_unpoisoned(dynamic_code)) {
                 Ok(id) => id,
                 Err(st) => return err(st, 0),
             };
             match caller.create_dynamic_memory(initial, max) {
                 Ok(h) => {
-                    dynamic_code.lock().unwrap().memories.insert(id, h);
+                    lock_unpoisoned(dynamic_code).memories.insert(id, h);
                     ok(id)
                 }
                 Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
@@ -568,7 +568,7 @@ pub(super) fn handle_guest_wasm_ctl(
                 .read_bytes(sqe.ptr, 4)
                 .map_err(|_| Trap::MemoryOutOfBounds)?;
             let delta = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+            let Some(&mh) = lock_unpoisoned(dynamic_code).memories.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             caller.consume_fuel(16u64.saturating_add(u64::from(delta)))?;
@@ -586,7 +586,7 @@ pub(super) fn handle_guest_wasm_ctl(
             if len > 0 && !validate_guest_range(caller, sqe.ptr, len) {
                 return err(RING_EFAULT, 0);
             }
-            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+            let Some(&mh) = lock_unpoisoned(dynamic_code).memories.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             caller.consume_fuel((len.div_ceil(FUEL_BYTES_PER_UNIT).max(1)) as u64)?;
@@ -606,7 +606,7 @@ pub(super) fn handle_guest_wasm_ctl(
             if len > 0 && !validate_guest_range(caller, sqe.ptr, len) {
                 return err(RING_EFAULT, 0);
             }
-            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+            let Some(&mh) = lock_unpoisoned(dynamic_code).memories.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             caller.consume_fuel((len.div_ceil(FUEL_BYTES_PER_UNIT).max(1)) as u64)?;
@@ -625,7 +625,7 @@ pub(super) fn handle_guest_wasm_ctl(
         }
         WASM_CTL_MEM_SIZE => {
             caller.consume_fuel(1)?;
-            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+            let Some(&mh) = lock_unpoisoned(dynamic_code).memories.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             match caller.dynamic_memory_pages(mh) {
@@ -663,13 +663,13 @@ pub(super) fn handle_guest_wasm_ctl(
             caller.consume_fuel(16u64.saturating_add(
                 u64::from(initial).div_ceil(crate::runtime::FUEL_ELEMS_PER_UNIT as u64),
             ))?;
-            let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
+            let id = match alloc_res_id(&mut lock_unpoisoned(dynamic_code)) {
                 Ok(id) => id,
                 Err(st) => return err(st, 0),
             };
             match caller.create_dynamic_table(elem_type, initial, max, init_val) {
                 Ok(th) => {
-                    dynamic_code.lock().unwrap().tables.insert(id, th);
+                    lock_unpoisoned(dynamic_code).tables.insert(id, th);
                     ok(id)
                 }
                 Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
@@ -684,7 +684,7 @@ pub(super) fn handle_guest_wasm_ctl(
                 return err(RING_EINVAL, 0);
             };
             caller.consume_fuel(1)?;
-            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+            let Some(&th) = lock_unpoisoned(dynamic_code).tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             let val = match caller.dynamic_table_get(th, idx) {
@@ -711,7 +711,7 @@ pub(super) fn handle_guest_wasm_ctl(
                 return err(RING_EINVAL, 0);
             };
             caller.consume_fuel(1)?;
-            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+            let Some(&th) = lock_unpoisoned(dynamic_code).tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             let buf = caller
@@ -739,7 +739,7 @@ pub(super) fn handle_guest_wasm_ctl(
             caller.consume_fuel(16u64.saturating_add(
                 u64::from(delta).div_ceil(crate::runtime::FUEL_ELEMS_PER_UNIT as u64),
             ))?;
-            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+            let Some(&th) = lock_unpoisoned(dynamic_code).tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             let buf = caller
@@ -757,7 +757,7 @@ pub(super) fn handle_guest_wasm_ctl(
         }
         WASM_CTL_TABLE_SIZE => {
             caller.consume_fuel(1)?;
-            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+            let Some(&th) = lock_unpoisoned(dynamic_code).tables.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             match caller.dynamic_table_len(th) {
@@ -782,7 +782,7 @@ pub(super) fn handle_guest_wasm_ctl(
                 Ok(v) => v,
                 Err(st) => return err(st, 0),
             };
-            let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
+            let id = match alloc_res_id(&mut lock_unpoisoned(dynamic_code)) {
                 Ok(id) => id,
                 Err(st) => return err(st, 0),
             };
@@ -790,7 +790,7 @@ pub(super) fn handle_guest_wasm_ctl(
                 .create_dynamic_global(crate::binary::GlobalType { val_type, mutable }, init_val)
             {
                 Ok(gh) => {
-                    dynamic_code.lock().unwrap().globals.insert(id, gh);
+                    lock_unpoisoned(dynamic_code).globals.insert(id, gh);
                     ok(id)
                 }
                 Err(_) => err(RING_EINVAL, 0),
@@ -801,7 +801,7 @@ pub(super) fn handle_guest_wasm_ctl(
                 return err(RING_EINVAL, 0);
             }
             caller.consume_fuel(1)?;
-            let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&sqe.handle) else {
+            let Some(&gh) = lock_unpoisoned(dynamic_code).globals.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             let Some(val) = caller.dynamic_global_get(gh) else {
@@ -821,7 +821,7 @@ pub(super) fn handle_guest_wasm_ctl(
                 return err(RING_EINVAL, 0);
             }
             caller.consume_fuel(1)?;
-            let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&sqe.handle) else {
+            let Some(&gh) = lock_unpoisoned(dynamic_code).globals.get(&sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
             let buf = caller
@@ -841,9 +841,7 @@ pub(super) fn handle_guest_wasm_ctl(
             let Some((table_addr, params, results)) = caller.table_func_sig(sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
-            let owning_mod_id = dynamic_code
-                .lock()
-                .unwrap()
+            let owning_mod_id = lock_unpoisoned(dynamic_code)
                 .slot_owner
                 .get(&(table_addr, sqe.handle))
                 .copied()
@@ -898,21 +896,21 @@ pub(super) fn handle_guest_wasm_ctl(
             caller.consume_fuel(1)?;
             match sqe.arg {
                 1 => {
-                    let mh = dynamic_code.lock().unwrap().memories.remove(&sqe.handle);
+                    let mh = lock_unpoisoned(dynamic_code).memories.remove(&sqe.handle);
                     if let Some(mh) = mh {
                         caller.release_dynamic_memory(mh);
                     }
                     ok(0)
                 }
                 2 => {
-                    let th = dynamic_code.lock().unwrap().tables.remove(&sqe.handle);
+                    let th = lock_unpoisoned(dynamic_code).tables.remove(&sqe.handle);
                     if let Some(th) = th {
                         caller.release_dynamic_table(th);
                     }
                     ok(0)
                 }
                 3 => {
-                    let gh = dynamic_code.lock().unwrap().globals.remove(&sqe.handle);
+                    let gh = lock_unpoisoned(dynamic_code).globals.remove(&sqe.handle);
                     if let Some(gh) = gh {
                         caller.release_dynamic_global(gh);
                     }
@@ -949,7 +947,7 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
     }
 
     let (compiled, num_exports, footprint_bytes) = {
-        let dc = dynamic_code.lock().unwrap();
+        let dc = lock_unpoisoned(dynamic_code);
         let Some(entry) = dc.modules.get(&mod_id) else {
             return err(RING_ENOENT, 0);
         };
@@ -1178,19 +1176,19 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
                 imports.push_positional_extern(crate::runtime::ExternVal::Func(fh));
             }
             2 => {
-                let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&val_u32) else {
+                let Some(&mh) = lock_unpoisoned(dynamic_code).memories.get(&val_u32) else {
                     return err(RING_ENOENT, 0);
                 };
                 imports.push_positional_extern(crate::runtime::ExternVal::Memory(mh));
             }
             3 => {
-                let Some(&th) = dynamic_code.lock().unwrap().tables.get(&val_u32) else {
+                let Some(&th) = lock_unpoisoned(dynamic_code).tables.get(&val_u32) else {
                     return err(RING_ENOENT, 0);
                 };
                 imports.push_positional_extern(crate::runtime::ExternVal::Table(th));
             }
             4 => {
-                let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&val_u32) else {
+                let Some(&gh) = lock_unpoisoned(dynamic_code).globals.get(&val_u32) else {
                     return err(RING_ENOENT, 0);
                 };
                 imports.push_positional_extern(crate::runtime::ExternVal::Global(gh));
@@ -1207,7 +1205,7 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
     // Reserve dynamic instantiation quota only after buffer sizing and import
     // validation succeed, and roll back if instantiation fails.
     let (mut free_slots, mut funcref_cache, start_epoch) = {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         if dc.total_instances >= dc.max_instances
             || dc.total_instance_bytes.saturating_add(footprint_bytes) > dc.max_instance_bytes
         {
@@ -1228,7 +1226,7 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
         &mut funcref_cache,
     );
     {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         dc.free_table_slots.extend(free_slots);
         if dc.unload_epoch == start_epoch {
             dc.funcref_slot_cache.extend(funcref_cache);
@@ -1264,7 +1262,7 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
     // If `start` re-entrantly unloaded its own `mod_id`, clear and recycle the
     // newly registered table slots so they never leak.
     if let Some(table_addr) = inst.table_addr {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         if let Some(entry) = dc.modules.get_mut(&mod_id) {
             for &s in &inst.func_slots {
                 entry.allocated_slots.push((table_addr, s));
@@ -1283,7 +1281,7 @@ pub(super) fn handle_guest_wasm_ctl_instantiate(
     let mut out = Vec::with_capacity(4 + inst.exports.len() * 8);
     out.extend_from_slice(&(inst.exports.len() as u32).to_le_bytes());
     {
-        let mut dc = dynamic_code.lock().unwrap();
+        let mut dc = lock_unpoisoned(dynamic_code);
         for item in inst.exports {
             match item {
                 crate::runtime::DynamicExportItem::FuncSlot(slot) => {
@@ -1368,7 +1366,7 @@ pub(super) fn handle_guest_module_call(
     dynamic_code: &Mutex<DomainDynamicCodeState>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    if !caps.lock().unwrap().allows_code_load() {
+    if !lock_unpoisoned(caps).allows_code_load() {
         return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EPERM,

@@ -405,6 +405,12 @@ pub struct Runtime {
     pub parent_export_slots: Vec<u32>,
     /// Active caller realm pointer during a `ShadowRealm` call (null outside cross-realm calls).
     pub parent_realm_ptr: *mut Runtime,
+    /// `(realm_obj_in_parent, realm_id)` for this child realm while executing inside a cross-realm call.
+    pub active_realm_ctx: Option<(GcRef, u32)>,
+    /// Temporarily paused child runtimes currently active on the Rust call stack
+    /// while invoking a reverse-wrapped parent callback, enabling safe nested
+    /// `parent -> child -> parent -> child` re-entrancy without aliasing.
+    pub reentrant_shadow_realms: Vec<(u32, *mut Runtime)>,
     /// Nested GC-inhibition counter preventing automatic collection while unattached
     /// bootstrap or internal objects are being assembled.
     gc_inhibit: u32,
@@ -811,6 +817,8 @@ impl Runtime {
             realm_export_free: Vec::new(),
             parent_export_slots: Vec::new(),
             parent_realm_ptr: std::ptr::null_mut(),
+            active_realm_ctx: None,
+            reentrant_shadow_realms: Vec::new(),
             gc_inhibit: 0,
             next_private_brand: 1,
             kept_objects: Vec::new(),

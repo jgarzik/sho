@@ -143,6 +143,25 @@ fn try_file(rt: &Runtime, base: &str, is_esm: bool) -> Option<String> {
     None
 }
 
+fn try_directory_index(rt: &mut Runtime, norm_dir: &str, is_esm: bool) -> Option<String> {
+    let indices: &[&str] = if is_esm {
+        &["index.mjs", "index.js", "index.cjs", "index.json"]
+    } else {
+        &["index.js", "index.cjs", "index.json", "index.wasm"]
+    };
+    for idx in indices {
+        let cand = if norm_dir == "/" {
+            format!("/{idx}")
+        } else {
+            format!("{norm_dir}/{idx}")
+        };
+        if path_is_file(rt, &cand) {
+            return Some(canonicalize_resolved(rt, cand));
+        }
+    }
+    None
+}
+
 fn try_directory(rt: &mut Runtime, dir: &str, conds: &[String], is_esm: bool) -> Option<String> {
     let norm = normalize_posix_path(dir);
     let pkg_json_path = if norm == "/" {
@@ -150,49 +169,27 @@ fn try_directory(rt: &mut Runtime, dir: &str, conds: &[String], is_esm: bool) ->
     } else {
         format!("{norm}/package.json")
     };
-    if let Some(text) = read_text_file(rt, &pkg_json_path) {
-        match resolve_pkg_json_target(rt, &text, ".", conds) {
-            PkgTarget::Resolved(target) => {
-                let rel = target.strip_prefix("./").unwrap_or(&target);
-                let joined = normalize_posix_path(&format!("{norm}/{rel}"));
-                if !is_within_dir(&norm, &joined) {
-                    return None;
-                }
-                if let Some(hit) = try_file(rt, &joined, is_esm) {
-                    return Some(hit);
-                }
-                let idx = format!("{joined}/index");
-                if is_within_dir(&norm, &idx)
-                    && let Some(hit) = try_file(rt, &idx, is_esm)
-                {
-                    return Some(hit);
-                }
-                return None;
+    if let Some(text) = read_text_file(rt, &pkg_json_path)
+        && let PkgTarget::Main(target) = resolve_pkg_json_target(rt, &text, ".", conds, false)
+    {
+        // Relative/absolute directory loads (`LOAD_AS_DIRECTORY`) ignore
+        // `"exports"` and consult `"main"`, falling through to `index.*`
+        // if `"main"` points to a missing file (matching Node.js DEP0128).
+        let rel = target.strip_prefix("./").unwrap_or(&target);
+        let joined = normalize_posix_path(&format!("{norm}/{rel}"));
+        if is_within_dir(&norm, &joined) {
+            if let Some(hit) = try_file(rt, &joined, is_esm) {
+                return Some(hit);
             }
-            PkgTarget::NotExported => {
-                // Enforce `package.json` `"exports"` encapsulation: never fall
-                // through to `main` or `index.*` when `"exports"` is defined.
-                return None;
+            let idx = format!("{joined}/index");
+            if is_within_dir(&norm, &idx)
+                && let Some(hit) = try_file(rt, &idx, is_esm)
+            {
+                return Some(hit);
             }
-            PkgTarget::NoExportsField => {}
         }
     }
-    let indices: &[&str] = if is_esm {
-        &["index.mjs", "index.js", "index.cjs", "index.json"]
-    } else {
-        &["index.js", "index.cjs", "index.json", "index.wasm"]
-    };
-    for idx in indices {
-        let cand = if norm == "/" {
-            format!("/{idx}")
-        } else {
-            format!("{norm}/{idx}")
-        };
-        if path_is_file(rt, &cand) {
-            return Some(canonicalize_resolved(rt, cand));
-        }
-    }
-    None
+    try_directory_index(rt, &norm, is_esm)
 }
 
 fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
@@ -353,9 +350,14 @@ fn is_within_dir(dir: &str, candidate: &str) -> bool {
 }
 
 enum PkgTarget {
-    Resolved(String),
+    /// Resolved through `"exports"` (encapsulation active; never fall back to `index.*`).
+    ExportsMatch(String),
+    /// `"exports"` is defined and does not export the requested subpath.
     NotExported,
-    NoExportsField,
+    /// Resolved through `"main"` when `"exports"` is absent/ignored (falls back to `index.*` if missing).
+    Main(String),
+    /// Neither `"exports"` nor `"main"` matched.
+    None,
 }
 
 /// Resolves a package `exports` / `main` entry inside `pkg_dir` for `subpath`.
@@ -368,8 +370,8 @@ fn resolve_package_entry(
 ) -> Result<Option<String>, ResolveError> {
     let pkg_json_path = format!("{pkg_dir}/package.json");
     if let Some(text) = read_text_file(rt, &pkg_json_path) {
-        match resolve_pkg_json_target(rt, &text, subpath, conds) {
-            PkgTarget::Resolved(target) => {
+        match resolve_pkg_json_target(rt, &text, subpath, conds, true) {
+            PkgTarget::ExportsMatch(target) => {
                 let rel = target.strip_prefix("./").unwrap_or(&target);
                 let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
                 if !is_within_dir(pkg_dir, &joined) {
@@ -399,11 +401,34 @@ fn resolve_package_entry(
                     ),
                 });
             }
-            PkgTarget::NoExportsField => {}
+            PkgTarget::Main(target) => {
+                let rel = target.strip_prefix("./").unwrap_or(&target);
+                let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
+                if !is_within_dir(pkg_dir, &joined) {
+                    return Err(ResolveError {
+                        code: "ERR_INVALID_PACKAGE_TARGET",
+                        message: format!("Invalid package target '{target}'"),
+                    });
+                }
+                if let Some(hit) = try_file(rt, &joined, is_esm) {
+                    return Ok(Some(hit));
+                }
+                let idx = format!("{joined}/index");
+                if is_within_dir(pkg_dir, &idx)
+                    && let Some(hit) = try_file(rt, &idx, is_esm)
+                {
+                    return Ok(Some(hit));
+                }
+                // Missing `"main"` falls through to `index.*` below (matching Node DEP0128).
+            }
+            PkgTarget::None => {}
         }
     }
     if subpath == "." {
-        Ok(try_file(rt, pkg_dir, is_esm).or_else(|| try_directory(rt, pkg_dir, conds, is_esm)))
+        // `pkg_dir/package.json` ("exports" and "main") was already checked above;
+        // fall directly through to `pkg_dir` file/index lookup without re-parsing.
+        Ok(try_file(rt, pkg_dir, is_esm)
+            .or_else(|| try_directory_index(rt, &normalize_posix_path(pkg_dir), is_esm)))
     } else {
         let rel = subpath.strip_prefix("./").unwrap_or(subpath);
         let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
@@ -448,29 +473,32 @@ fn resolve_pkg_json_target(
     json_text: &str,
     subpath: &str,
     conditions: &[String],
+    respect_exports: bool,
 ) -> PkgTarget {
     let parsed = match crate::json::parse(rt, json_text) {
         Ok(v) => v,
         Err(_) => {
             rt.pending_exception = JsValue::UNDEFINED;
-            return PkgTarget::NoExportsField;
+            return PkgTarget::None;
         }
     };
     let mut rt = rt.shadow_scope();
     if rt.root(parsed).is_err() {
         rt.pending_exception = JsValue::UNDEFINED;
-        return PkgTarget::NoExportsField;
+        return PkgTarget::None;
     }
-    let sym_exports = rt.interner.intern("exports");
-    let Ok(exports_v) = rt.get_property_sym(parsed, sym_exports) else {
-        rt.pending_exception = JsValue::UNDEFINED;
-        return PkgTarget::NoExportsField;
-    };
-    if !exports_v.is_undefined() && !exports_v.is_null() {
-        return match match_exports_field(&mut rt, exports_v, subpath, conditions) {
-            Some(hit) => PkgTarget::Resolved(hit),
-            None => PkgTarget::NotExported,
+    if respect_exports {
+        let sym_exports = rt.interner.intern("exports");
+        let Ok(exports_v) = rt.get_property_sym(parsed, sym_exports) else {
+            rt.pending_exception = JsValue::UNDEFINED;
+            return PkgTarget::None;
         };
+        if !exports_v.is_undefined() && !exports_v.is_null() {
+            return match match_exports_field(&mut rt, exports_v, subpath, conditions) {
+                Some(hit) => PkgTarget::ExportsMatch(hit),
+                None => PkgTarget::NotExported,
+            };
+        }
     }
     if subpath == "." {
         let sym_main = rt.interner.intern("main");
@@ -478,11 +506,11 @@ fn resolve_pkg_json_target(
             && main_v.is_string()
             && let Ok(s) = rt.to_string_rust(main_v)
         {
-            return PkgTarget::Resolved(s);
+            return PkgTarget::Main(s);
         }
         rt.pending_exception = JsValue::UNDEFINED;
     }
-    PkgTarget::NoExportsField
+    PkgTarget::None
 }
 
 fn match_exports_field(

@@ -431,7 +431,7 @@ impl WorkerIoCtx {
                 return;
             };
             let (saturated, should_wake) = {
-                let mut rs = entry.ring_state.lock().unwrap();
+                let mut rs = lock_unpoisoned(&entry.ring_state);
                 if entry.cancelled.load(Ordering::SeqCst) {
                     if cqe.res >= 0 {
                         // SAFETY: Drop accepted fd cleanly if cancelled concurrently.
@@ -487,7 +487,7 @@ impl WorkerIoCtx {
                 let client_rights = Rights::NET_SEND
                     .union(Rights::NET_RECV)
                     .union(Rights::NET_CTL);
-                match entry.caps.lock().unwrap().insert_socket_fd(
+                match lock_unpoisoned(&entry.caps).insert_socket_fd(
                     owned,
                     domain,
                     sock_type,
@@ -516,7 +516,7 @@ impl WorkerIoCtx {
                 }
             };
             let raced_cancel = {
-                let mut rs = entry.ring_state.lock().unwrap();
+                let mut rs = lock_unpoisoned(&entry.ring_state);
                 if entry.cancelled.load(Ordering::SeqCst) {
                     true
                 } else {
@@ -534,7 +534,7 @@ impl WorkerIoCtx {
             };
             if raced_cancel {
                 if let Some(h) = created_handle {
-                    let _ = entry.caps.lock().unwrap().revoke(h);
+                    let _ = lock_unpoisoned(&entry.caps).revoke(h);
                 }
                 return;
             }
@@ -584,7 +584,7 @@ impl WorkerIoCtx {
                 } else {
                     // SAFETY: `IORING_OP_OPENAT2` succeeded and returned a fresh fd.
                     let owned = unsafe { OwnedFd::from_raw_fd(cqe.res) };
-                    let mut table = entry.caps.lock().unwrap();
+                    let mut table = lock_unpoisoned(&entry.caps);
                     let res = if is_dir {
                         table.insert_dir_fd(owned, child_rights)
                     } else {
@@ -662,10 +662,7 @@ impl WorkerIoCtx {
                 } else {
                     // SAFETY: `IORING_OP_SOCKET` succeeded and returned a fresh socket fd.
                     let owned = unsafe { OwnedFd::from_raw_fd(cqe.res) };
-                    match entry
-                        .caps
-                        .lock()
-                        .unwrap()
+                    match lock_unpoisoned(&entry.caps)
                         .insert_socket_fd(owned, domain, sock_type, rights)
                     {
                         Ok(h) => {
@@ -701,7 +698,7 @@ impl WorkerIoCtx {
                     let client_rights = Rights::NET_SEND
                         .union(Rights::NET_RECV)
                         .union(Rights::NET_CTL);
-                    match entry.caps.lock().unwrap().insert_socket_fd(
+                    match lock_unpoisoned(&entry.caps).insert_socket_fd(
                         owned,
                         domain,
                         sock_type,
@@ -747,7 +744,7 @@ impl WorkerIoCtx {
                     let client_rights = Rights::NET_SEND
                         .union(Rights::NET_RECV)
                         .union(Rights::NET_CTL);
-                    match entry.caps.lock().unwrap().insert_socket_fd(
+                    match lock_unpoisoned(&entry.caps).insert_socket_fd(
                         owned,
                         domain,
                         sock_type,
@@ -853,7 +850,7 @@ impl WorkerIoCtx {
         };
 
         let raced_cancel = {
-            let mut rs = entry.ring_state.lock().unwrap();
+            let mut rs = lock_unpoisoned(&entry.ring_state);
             if entry.cancelled.load(Ordering::SeqCst) {
                 true
             } else {
@@ -868,7 +865,7 @@ impl WorkerIoCtx {
         };
         if raced_cancel {
             if let Some(h) = created_handle {
-                let _ = entry.caps.lock().unwrap().revoke(h);
+                let _ = lock_unpoisoned(&entry.caps).revoke(h);
             }
             return;
         }
