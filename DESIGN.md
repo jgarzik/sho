@@ -50,7 +50,7 @@ Four products share one native engine and one guest completion-ring ABI:
    |  +-------------------------------------------------------+  |
    |                             |                               |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
-   |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*, CLK)   |
+   |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*, CTL)   |
    |                             |                               |
    |  +-------------------------------------------------------+  |
    |  | sho kernel (pure-Rust x86-64-v3 Linux 6.1+)           |  |
@@ -211,24 +211,25 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   submitting 32-byte `GuestSqe`s and reaping 16-byte `GuestCqe`s (`OP_LOG`,
   `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`,
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
-  `OP_CLOCK_NOW`, `OP_MODULE_CALL`). Pending SQEs persist across calls with
-  kernel-owned transfer buffers (guest memory pointers are never handed to
-  Linux `io_uring`), and unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`).
-  `OP_IPC_RECV` keeps oversized messages queued atomically, returning
-  `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required byte length in
-  `GuestCqe.aux`.
-- **Capability-gated dynamic WASM loading.** Domains granted
-  `Rights::CODE_LOAD` (default-deny) can compile validated `.wasm` binaries
-  inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked either
-  strictly against the calling instance's own exports under `"env"` (for
-  trusted JS codegen) or with `MODULE_INSTANTIATE_NO_ENV` and zero imports (for
-  untrusted `WebAssembly.Instance` modules) while appending exported functions
-  into its growable `__indirect_function_table` for zero-IPC native
-  `call_indirect` (`OP_MODULE_INSTANTIATE`), invoke any live table slot with
-  arbitrary dynamically typed signatures (`i32`, `i64`, `f32`, `f64`,
-  `externref`, `funcref`, multi-value returns, and catchable traps via
-  `RING_ETRAP` / `-9`) through `OP_MODULE_CALL`, and null/recycle table slots
-  on `OP_MODULE_UNLOAD` (while pinning physical `CodeArena`s until domain
+  `OP_CLOCK_NOW`, `OP_MODULE_CALL`, `OP_WASM_CTL`). Pending SQEs persist across
+  calls with kernel-owned transfer buffers (guest memory pointers are never
+  handed to Linux `io_uring`), and unreaped CQEs are bounded
+  (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages queued
+  atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required
+  byte length in `GuestCqe.aux`.
+- **Capability-gated dynamic WASM loading and JS API control plane.** Domains
+  granted `Rights::CODE_LOAD` (default-deny) compile validated `.wasm` binaries
+  inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked against the
+  calling instance's `"env"` exports (`OP_MODULE_INSTANTIATE`) or with explicit
+  per-import bindings (`OP_WASM_CTL` / `WASM_CTL_INSTANTIATE`, including
+  re-entrant JS-function import callbacks and host-backed `Memory`, `Table`,
+  and `Global` handles via `WASM_CTL_{MEM,TABLE,GLOBAL}_*`), invoke any live
+  `__indirect_function_table` slot with dynamically typed signatures (`i32`,
+  `i64`, `f32`, `f64`, `externref`, `funcref`, multi-value returns, and
+  catchable traps via `RING_ETRAP` / `-9`) through `OP_MODULE_CALL`, inspect
+  `funcref` signatures (`WASM_CTL_FUNC_SIG`), reclaim unreachable cross-store
+  `externref` handles (`WASM_CTL_EXTERNREF_LIVE_IDS`), and null/recycle table
+  slots on `OP_MODULE_UNLOAD` (while pinning physical `CodeArena`s until domain
   teardown to prevent UAF). Dynamic modules enforce configurable per-domain
   module-count, binary-size, cumulative native-code, and dynamic-instance
   count/byte quotas on `DomainSpec` and charge domain fuel.
@@ -258,19 +259,21 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   `--builtin` controls, raw `.wasm` and `.mjs` / `--input-type module`
   detection, stdin execution, and a persistent TTY REPL.
 - `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
-  pure-Rust Unicode 17.0.0 property and simple case-folding component
-  (`sho_unicode.wasm`) exposing Core 1.0 scalar `u_*` exports covering all
-  ECMA-262 binary code-point properties, General Categories, Scripts,
-  Script_Extensions, ES2024 properties of strings, and Simple Case Folding,
-  linked into `sho_regexp.wasm` via `DomainSpec::linked_modules`.
-- `wasm/regexp`: standalone `wasm32-unknown-unknown` pure-Rust ES2024 RegExp
-  bytecode compiler and explicit-stack backtracking VM (`sho_regexp.wasm`)
-  with zero external `wasm32` dependencies, UTF-16 code-unit & Unicode 17.0.0
-  Simple Case Folding, `\p{}`/`\P{}` property escapes, ES2024 `v`
-  (`unicodeSets`) set operations and string disjunctions, O(1)-memory greedy
-  class loops, Annex B non-`u` syntax, and Core 1.0 scalar `rx_*` exports
-  linked into `sho_js.wasm` via `DomainSpec::linked_modules` (same `Store`,
-  isolated linear memories, shared fuel, GC-swept handle reclamation).
+  pure-Rust Unicode 17.0.0 property and simple case-folding component exposing
+  Core 1.0 scalar `u_*` exports covering all ECMA-262 binary code-point
+  properties, General Categories, Scripts, Script_Extensions, ES2024 properties
+  of strings, Simple Case Folding, and `ID_Start`/`ID_Continue` identifier
+  classification, linked into `wasm/regexp` and `wasm/js` via
+  `DomainSpec::linked_modules`.
+- `wasm/regexp`: standalone `wasm32-unknown-unknown` pure-Rust ES2025 RegExp
+  bytecode compiler and explicit-stack backtracking VM with zero external
+  `wasm32` dependencies, UTF-16 code-unit & Unicode 17.0.0 Simple Case Folding,
+  `\p{}`/`\P{}` property escapes, ES2024 `v` (`unicodeSets`) set operations and
+  string disjunctions, ES2025 inline modifiers (`(?ims-ims:...)`) and duplicate
+  named capturing groups across alternatives, O(1)-memory greedy class loops,
+  Annex B non-`u` syntax, and Core 1.0 scalar `rx_*` exports linked into
+  `wasm/js` via `DomainSpec::linked_modules` (same `Store`, isolated linear
+  memories, shared fuel, GC-swept handle reclamation).
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
   (`cdylib` + `rlib`) with zero external `wasm32` dependencies:
   - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,
@@ -286,19 +289,25 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     tracing and finalization hooks, and microtask/script checkpoints for `shojs`
     and embedding `sho-kit` modules.
   - **Compilation and async runtime:** compiles scripts, ES modules (live
-    bindings, cycles, dynamic `import()`), direct `eval`, state-machine
-    generators, and `async`/`await` + async iteration into dynamic WebAssembly
-    modules over `sho.ring_enter`, alongside `Promise` microtasks, `OP_TIMEOUT`
-    timers, `ShadowRealm` isolation, and the `WebAssembly` JS API (including
-    `externref`, `funcref`, multi-value returns, and catchable traps over
-    `OP_MODULE_CALL`).
-  - **Standard library and explicit boundaries:** implements standard
+    bindings, cycles, dynamic `import()`), direct `eval`, ES6
+    `NamedEvaluation`, state-machine generators, and `async`/`await` + async
+    iteration into dynamic WebAssembly modules over `sho.ring_enter`, alongside
+    `Promise` microtasks, `OP_TIMEOUT` timers, `ShadowRealm` isolation, and the
+    `WebAssembly` JS API (full `importObject` linking with re-entrant JS
+    callbacks, host-backed shared `Memory`/`Table`/`Global`, synthesized
+    `funcref` wrappers, GC-reclaimed `externref` handles, multi-value returns,
+    and catchable traps over `OP_MODULE_CALL` and `OP_WASM_CTL`).
+  - **Standard library and explicit boundaries:** implements ES2025 standard
     ECMAScript built-ins (classes with public/private fields, private
     methods/accessors, `#x in obj`, and `static` blocks; `Proxy`/`Reflect` MOP;
-    `Date` over `OP_CLOCK_NOW`; `ArrayBuffer`, `SharedArrayBuffer`, `Atomics`,
-    `DataView`, and all 11 TypedArrays; ES2024 `RegExp` linked against
-    `sho_regexp.wasm` + `sho_unicode.wasm`), plus pure-Rust foundational
-    ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM` offsets) and
-    ES2026 `Temporal` (ISO-8601 calendar, UTC and fixed `±HH:MM` offsets).
-    Unsupported non-UTC IANA time zones and non-ISO calendars fail explicitly
-    with `RangeError`.
+    `Date` over `OP_CLOCK_NOW`; `Promise.{allSettled,any,withResolvers,try}`;
+    `Object.groupBy`/`Map.groupBy`; ES2025 `Set` methods and `Iterator`
+    helpers; `Error` `cause`/`isError` and `AggregateError`; global URI
+    functions; `ResizableArrayBuffer`, `SharedArrayBuffer`, `Atomics`,
+    `DataView`, all 12 TypedArrays including `Float16Array`, and ES2023
+    immutable `TypedArray` methods; ES2025 `RegExp` including `RegExp.escape`,
+    inline modifiers, and duplicate named groups linked against `wasm/regexp`
+    and `wasm/unicode`), plus pure-Rust foundational ECMA-402 `Intl`
+    (`en`/`en-US`/`und`, UTC and fixed `±HH:MM` offsets) and ES2026 `Temporal`
+    (ISO-8601 calendar, UTC and fixed `±HH:MM` offsets). Unsupported non-UTC
+    IANA time zones and non-ISO calendars fail explicitly with `RangeError`.

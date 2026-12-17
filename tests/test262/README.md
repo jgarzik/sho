@@ -15,11 +15,15 @@ vendoring upstream test sources into git.
   under an exclusive `flock`, and atomically renames the verified directory
   into place.
 - `tests/test262.rs` parses Test262 YAML frontmatter (`negative`, `flags`
-  including `async` via `$DONE`, `features`, `includes`), runs each test inside
-  an isolated `sho` domain on the compiled JS-to-WASM engine, reports
-  `passed / failed / skipped / unsupported` counts separately (plus optional
-  per-directory breakdown via `SHO_TEST262_STATS=1`), enforces zero unexpected
-  failures on gated directories, and guards a monotonic overall pass floor.
+  including `async` via `$DONE` and `module`, `features`, `includes`), runs the
+  full standard ECMA-262 corpus (`test/language`, `test/built-ins`, and curated
+  `test/intl402`, excluding Stage <4 proposals) across pooled `sho` worker
+  domains (resetting the JS runtime cleanly per test with opt-in `$262` hooks
+  and ES module / dynamic-import fixture registration), reports
+  `passed / failed / skipped / unsupported` counts and pass percentage (with
+  optional per-bucket stats via `SHO_TEST262_STATS=1` and prefix filtering via
+  `SHO_TEST262_FILTER=<prefix>`), enforces zero unexpected failures on gated
+  directories, and gates a >=90% overall pass rate and monotonic pass floor.
 
 ## Running
 

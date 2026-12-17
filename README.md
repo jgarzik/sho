@@ -50,16 +50,19 @@ and kernel primitives directly:
   `CompletionRing` (`as_raw_fd()` for external event loops), and one
   persistent guest kernel ABI (`sho.ring_enter`) covering logging, bounded
   IPC, monotonic timers, UTC wall-clock time (`OP_CLOCK_NOW`), cancellation,
-  and capability-gated dynamic WebAssembly compilation/linking/unloading
-  (`OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`).
+  and capability-gated dynamic WebAssembly compilation, linking, invocation,
+  resource management, and unloading (`OP_MODULE_COMPILE`,
+  `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`, `OP_MODULE_CALL`,
+  `OP_WASM_CTL`).
 - Complete WebAssembly Core 3.0 binary execution (including WasmGC and typed
   function references, exceeding the >90% Wasm 3.0 milestone) verified against
   the official Core 3.0 `.wast` specification suite and differential fuzzing
-  (`examples/fuzz_runner.rs`), plus standard ECMAScript execution (compiled
-  JS-to-WASM, ES2024 RegExp, Unicode 17.0.0, ES modules, `ShadowRealm`,
-  `WebAssembly` JS API, and foundational `Intl`/`Temporal`) verified against
-  hash-locked upstream TC39 Test262 suites on the path to >90% full standard
-  JS.
+  (`examples/fuzz_runner.rs`), plus ES2025 standard ECMAScript execution
+  (compiled JS-to-WASM, ES2025 RegExp, Unicode 17.0.0, ES modules,
+  `ShadowRealm`, full `WebAssembly` JS API `importObject` and ref lifecycle,
+  `ResizableArrayBuffer`, `Float16Array`, `Set` methods, `Iterator` helpers,
+  and foundational `Intl`/`Temporal`) passing >90% of the full standard
+  ECMA-262 upstream TC39 Test262 corpus in CI.
 
 ## Goals
 
