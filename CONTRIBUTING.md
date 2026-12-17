@@ -69,7 +69,7 @@ nice cargo build --workspace --release --locked
   async host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`,
   `OP_RANDOM_BYTES`), and SMP `io_uring`/`CompletionRing` stress tests
   (`tests/integration.rs`, `tests/host_io.rs`, `tests/js_compiled.rs`), plus
-  `shojs` binary CLI tests (`shojs/tests/cli.rs`) and side-by-side A/B
+  `shojs` binary CLI tests (`shojs/tests/cli_*.rs`) and side-by-side A/B
   Node.js parity tests (`shojs/tests/node_ab.rs`).
 - Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
@@ -85,13 +85,13 @@ unit tests (see [doc/document-engine.md](doc/document-engine.md)).
 
 `cargo test --manifest-path wasm/unicode/Cargo.toml --locked` runs the Unicode
 17.0.0 property and case-folding lookup unit tests for `wasm/unicode`.
-`cargo test --manifest-path wasm/regexp/Cargo.toml --locked` runs the ES2024
+`cargo test --manifest-path wasm/regexp/Cargo.toml --locked` runs the ES2025
 RegExp parser, bytecode VM, Unicode property/case-folding, `v`-flag set
-operations, and Core 1.0 ABI unit tests for `wasm/regexp`.
+operations, generational handle, and Core 1.0 ABI unit tests for `wasm/regexp`.
 `cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
-runtime, tracing GC, shape/JSON, parser, and WASM-compiler unit tests for
-`wasm/js`. See [doc/benchmark.md](doc/benchmark.md) for the A/B benchmark
-harness (`tools/bench-js` and `examples/js_bench.rs`).
+runtime, tracing GC, typed arenas/shapes, JSON, parser, and WASM-compiler unit
+tests for `wasm/js`. See [doc/benchmark.md](doc/benchmark.md) for the A/B
+benchmark harness (`tools/bench-js` and `examples/js_bench.rs`).
 
 ## Engineering rules
 

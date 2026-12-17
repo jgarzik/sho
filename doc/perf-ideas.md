@@ -5,7 +5,7 @@ an A/B loop: state a concrete bottleneck, measure before and after using
 [benchmark.md](benchmark.md), and keep only changes that win without relaxing
 correctness, W^X, or SFI isolation.
 
-## Native x86-64-v3 JIT (`src/compile.rs`, `src/x64.rs`)
+## Native x86-64-v3 JIT (`src/compile/`, `src/x64.rs`)
 
 1. **XMM operand-stack caching and `f64` local pinning.** Cache hot `f32`/`f64`
    values in `xmm0`–`xmm15` and pin hot float locals to avoid `movq`
@@ -47,10 +47,9 @@ correctness, W^X, or SFI isolation.
 6. **Dense unboxed numeric arrays.** Specialize dense numeric arrays into raw
    `Vec<i32>` or `Vec<f64>` storage, transitioning to `Vec<JsValue>` on
    non-numeric writes.
-7. **Shape hash index and cold `ObjectKind` boxing.** Add an open-addressed
-   hash table on `Shape.props` above ~8 keys and box cold `ObjectKind`
-   payloads out of the inline `HeapObj` enum so hot object headers stay in one
-   cache line.
+7. **Shape property hash index.** Add an open-addressed hash table on
+   `Shape.props` for medium shape-mode objects (~8–64 keys) to avoid linear
+   property scans below the `DictProps` transition threshold.
 8. **Zero-copy `Buffer` and HTTP parser fast paths.** Route `Buffer` slices
    and HTTP/1.1 header parsing directly over shared linear-memory buffers to
    minimize copies between `sho.ring_enter` completions and JS handlers.

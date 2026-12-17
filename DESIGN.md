@@ -284,13 +284,17 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   depending on `shoken` plus audited pure-Rust crypto/TLS/zlib crates (zero
   C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`, and
   `wasm/js` into ELF `.text`/`.rodata` at build time, runs a pure-Rust
-  `HostServiceBroker` (`shojs/src/service.rs`) over bounded IPC for TLS
-  1.2/1.3, RustCrypto, `flate2`, OS metadata, and `node:worker_threads` SMP
-  domains, and maps `--deny-*`/`--allow-*`/`--env-file`/`--fuel` flags onto
-  `shoken`'s default-deny `CapTable`. Supports CommonJS (`require`,
-  `package.json` `exports`/`main`/`type`, `node_modules`), ESM (`node:*`,
-  `.json`, `.wasm`, CJS interop), `-r`/`--require`, `--conditions`, shebangs,
-  raw `.wasm`, and an interactive REPL.
+  `HostServiceBroker` (`shojs/src/service.rs`) with an in-repo `rustls`
+  `CryptoProvider` (`shojs/src/tls_provider.rs`, `rsa 0.10`) over bounded IPC
+  for TLS 1.2/1.3, RustCrypto, `flate2`, OS metadata, and `node:worker_threads`
+  SMP domains, launches all script/module/REPL/worker domains through a unified
+  RAII `NodeDomain` (`shojs/src/runner.rs`), and maps
+  `--deny-*`/`--allow-*`/`--env-file`/`--fuel` flags onto `shoken`'s
+  default-deny `CapTable` (`shojs/src/sandbox.rs`). Supports CommonJS
+  (`require`, `package.json` `exports`/`imports`/`main`/`type`,
+  `node_modules`), ESM (`node:*`, `.json`, `.wasm`, CJS interop),
+  `-r`/`--require`, `--conditions`, shebangs, raw `.wasm`, and an interactive
+  REPL (including `worker_threads`).
 - `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
   pure-Rust Unicode 17.0.0 property and simple case-folding component exposing
   Core 1.0 scalar `u_*` exports covering all ECMA-262 binary code-point
@@ -304,9 +308,10 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   `\p{}`/`\P{}` property escapes, ES2024 `v` (`unicodeSets`) set operations and
   string disjunctions, ES2025 inline modifiers (`(?ims-ims:...)`) and duplicate
   named capturing groups across alternatives, O(1)-memory greedy class loops,
-  Annex B non-`u` syntax, and Core 1.0 scalar `rx_*` exports linked into
-  `wasm/js` via `DomainSpec::linked_modules` (same `Store`, isolated linear
-  memories, shared fuel, GC-swept handle reclamation).
+  Annex B non-`u` syntax, generational `i64` handles (`GenArena<T>`), and
+  Core 1.0 scalar `rx_*` exports linked into `wasm/js` via
+  `DomainSpec::linked_modules` (same `Store`, isolated linear memories, shared
+  fuel, GC-swept handle reclamation).
 - `wasm/dom`, `wasm/html`, `wasm/css`: standalone zero-dependency
   `wasm32-unknown-unknown` document-engine components linked inside one
   `Store` (see [doc/document-engine.md](doc/document-engine.md)):
@@ -326,11 +331,14 @@ Workspace layout avoids hyper-splitting while isolating guest components:
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
   (`cdylib` + `rlib`) with zero external `wasm32` dependencies:
   - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,
-    50-bit `Int50`, WTF-16 strings, arbitrary-precision `BigInt`), compact
-    8-byte object property slots with hidden-class shapes and symbol keys, a
-    fixed linear-memory shadow root stack, and an arena mark-sweep GC with
-    ephemeron `WeakMap`/`WeakSet` collection, `WeakRef`/`FinalizationRegistry`,
-    and byte-budget triggers.
+    50-bit `Int50`, WTF-16 strings, arbitrary-precision `BigInt`), five dense
+    typed GC arenas (`objects`, `strings`, `envs`, `bigints`, `accessors`) with
+    cold-boxed `ObjectKind`/`JsFunction` payloads, compact 8-byte property
+    slots with hidden-class shapes and dictionary-mode (`DictProps`) fallback
+    for large or mutated objects, a fixed linear-memory shadow root stack
+    managed via RAII `ShadowScope` / `GcInhibitGuard`, and an iterative
+    mark-sweep GC with ephemeron `WeakMap`/`WeakSet` collection,
+    `WeakRef`/`FinalizationRegistry`, and byte-budget triggers.
   - **Host extension interface (`wasm/js/src/ext.rs`) and opt-in Node host
     (`wasm/js/src/node/`):** exposes domain-agnostic opaque host objects
     (`HostClassId` + `u64` payload), host functions and constructors, dynamic
