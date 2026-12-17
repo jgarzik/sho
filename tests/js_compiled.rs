@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use sho::{
+use shoken::{
     CompileConfig, CompileError, DecodeConfig, DecodeError, Engine, GlobalType, Imports,
     InstanceConfig, InstanceId, Limits, LinkError, MemType, Module, RefType, Store, TableType,
     Trap, Val, ValType,

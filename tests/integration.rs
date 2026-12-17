@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use std::time::Duration;
 
-use sho::{
+use shoken::{
     CapTable, CompletionRing, CqeResult, DomainOutcome, DomainSpec, Engine, InstanceConfig, Kernel,
     Module, OP_CANCEL, OP_IPC_RECV, OP_TIMEOUT, RING_ECANCELED, RING_OK, Sqe, Trap, Val, ValType,
 };
@@ -760,16 +760,16 @@ fn smp_completion_ring_multiplexes_16_js_domains_and_exposes_pollable_fd() {
 
 #[test]
 fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
-    use sho::binary::{
+    use shoken::binary::{
         Export, ExportKind, FuncBody, FuncType, Import, ImportDesc, Instr, Limits, MemArg, MemType,
         Module as AstModule,
     };
-    use sho::validate::validate_module;
+    use shoken::validate::validate_module;
 
     // Build a guest module that arms BOTH an OP_IPC_RECV (ud=1) and a short OP_TIMEOUT (ud=2),
     // waits for 1 completion, then cancels whichever is still armed!
     let mut m = AstModule::default();
-    m.types.push(sho::binary::SubType::func(FuncType {
+    m.types.push(shoken::binary::SubType::func(FuncType {
         params: vec![
             ValType::I32,
             ValType::I32,
@@ -779,7 +779,7 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
         ],
         results: vec![ValType::I32],
     }));
-    m.types.push(sho::binary::SubType::func(FuncType {
+    m.types.push(shoken::binary::SubType::func(FuncType {
         params: vec![ValType::I32, ValType::I64],
         results: vec![ValType::I32, ValType::I32],
     }));
@@ -934,7 +934,7 @@ fn smp_io_uring_persistent_ring_enter_race_and_teardown_stress() {
         assert!(winner == 1 || winner == 2, "invalid winner {winner}");
         // Cancel either canceled the still-pending op (-7) or returned OK/ENOENT if both completed.
         assert!(
-            cancel_st == RING_ECANCELED || cancel_st == RING_OK || cancel_st == sho::RING_ENOENT,
+            cancel_st == RING_ECANCELED || cancel_st == RING_OK || cancel_st == shoken::RING_ENOENT,
             "unexpected cancel status {cancel_st}"
         );
     }

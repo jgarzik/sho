@@ -199,8 +199,8 @@ impl std::error::Error for ValidateError {}
 /// before compilation:
 ///
 /// ```compile_fail
-/// use sho::binary::Module;
-/// use sho::validate::validate_module;
+/// use shoken::binary::Module;
+/// use shoken::validate::validate_module;
 /// let mut vm = validate_module(Module::default()).unwrap();
 /// vm.func_layouts[0].max_stack = 0;
 /// ```
@@ -246,8 +246,8 @@ impl FuncLayout {
 /// safe callers cannot break compiler invariants:
 ///
 /// ```compile_fail
-/// use sho::binary::Module;
-/// use sho::validate::validate_module;
+/// use shoken::binary::Module;
+/// use shoken::validate::validate_module;
 /// let mut vm = validate_module(Module::default()).unwrap();
 /// vm.module.functions.push(0);
 /// ```

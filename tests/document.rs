@@ -1,13 +1,13 @@
 //! End-to-end integration, WPT/html5lib compliance, Chromium computed-value
 //! golden, and P0/P1 hardening tests for the standalone `wasm/{dom,html,css}`
-//! guest modules running inside a shared `sho::Store`.
+//! guest modules running inside a shared `shoken::Store`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use Val::{I32, I64};
-use sho::{Engine, Imports, InstanceConfig, InstanceId, Module, Store, Val};
+use shoken::{Engine, Imports, InstanceConfig, InstanceId, Module, Store, Val};
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))

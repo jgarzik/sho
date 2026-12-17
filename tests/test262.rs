@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sho::{
+use shoken::{
     CapTable, ChannelEndpoint, DomainHandle, DomainSpec, Engine, InstanceConfig, Kernel, Module,
     Val,
 };

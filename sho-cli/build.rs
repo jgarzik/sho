@@ -74,7 +74,7 @@ fn build_and_emit_builtin(
     let wasm_path = wasm_target_dir
         .join("wasm32-unknown-unknown/release")
         .join(wasm_filename);
-    sho::aot::emit_builtin(builtin_name, &wasm_path, out_dir)
+    shoken::aot::emit_builtin(builtin_name, &wasm_path, out_dir)
         .unwrap_or_else(|e| panic!("failed to AOT-compile {wasm_filename} into builtin: {e}"));
 }
 

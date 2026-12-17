@@ -6,11 +6,11 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use clap::{ArgAction, Parser, ValueEnum};
-use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
 
-sho::include_builtin!(js);
-sho::include_builtin!(regexp);
-sho::include_builtin!(unicode);
+shoken::include_builtin!(js);
+shoken::include_builtin!(regexp);
+shoken::include_builtin!(unicode);
 
 /// Compiled-in guest WebAssembly components embedded in this binary.
 const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode"];
@@ -72,7 +72,7 @@ fn parse_workers(raw: &str) -> Result<usize, String> {
 #[derive(Debug, Parser)]
 #[command(
     name = "sho",
-    version = sho::version(),
+    version = shoken::version(),
     disable_version_flag = true,
     about = "x86-64-v3 WebAssembly microkernel and sandboxed JavaScript runtime",
     override_usage = "sho [OPTIONS] [ENTRY] [ARGS]..."
@@ -827,7 +827,7 @@ fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         let _ = writeln!(
             w,
             "Welcome to sho v{} (type `.exit` or Ctrl-D to quit)",
-            sho::version()
+            shoken::version()
         );
     }
 

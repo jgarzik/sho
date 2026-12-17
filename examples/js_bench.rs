@@ -17,7 +17,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sho::{
+use shoken::{
     CapTable, DomainSpec, DomainStats, Engine, Imports, Instance, InstanceConfig, Kernel, Module,
     Val,
 };

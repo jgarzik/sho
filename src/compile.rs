@@ -356,9 +356,9 @@ pub(crate) enum CompiledBacking {
 /// or offsets after compilation:
 ///
 /// ```compile_fail
-/// use sho::binary::Module as AstModule;
-/// use sho::validate::validate_module;
-/// use sho::Module;
+/// use shoken::binary::Module as AstModule;
+/// use shoken::validate::validate_module;
+/// use shoken::Module;
 /// let compiled = Module::compile(validate_module(AstModule::default()).unwrap()).unwrap();
 /// let _ = compiled.func_offsets;
 /// ```
@@ -761,7 +761,7 @@ impl CompiledModule {
 }
 
 /// Position-independent x86-64-v3 compilation artifact shared by both runtime
-/// JIT ([`CompiledModule::compile_with_config`]) and build-time AOT (`sho::aot`).
+/// JIT ([`CompiledModule::compile_with_config`]) and build-time AOT (`shoken::aot`).
 pub(crate) struct PicCompilation {
     pub code: Vec<u8>,
     pub func_offsets: Vec<CodeOffset>,

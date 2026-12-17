@@ -4,11 +4,11 @@ exclude = ["wasm/css", "wasm/dom", "wasm/html", "wasm/js", "wasm/regexp", "wasm/
 resolver = "3"
 
 [package]
-name = "sho"
+name = "shoken"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-description = "x86-64-v3 WebAssembly microkernel and sandboxed browser substrate"
+description = "x86-64-v3 WebAssembly Core 3.0 microkernel and engine library"
 license = "GPL-3.0-only"
 readme = "README.md"
 keywords = ["wasm", "webassembly", "jit", "sandbox", "x86-64"]

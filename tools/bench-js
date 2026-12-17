@@ -142,7 +142,7 @@ def build_artifacts() -> None:
             "--release",
             "--locked",
             "-p",
-            "sho",
+            "shoken",
             "--example",
             "js_bench",
         ],
