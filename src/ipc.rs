@@ -1316,6 +1316,19 @@ impl CapTable {
         }
     }
 
+    /// Clones the `Arc<OwnedFd>` and PID of a live child process capability.
+    pub(crate) fn get_process(
+        &self,
+        handle: CapHandle,
+        required: Rights,
+    ) -> Result<(Arc<OwnedFd>, i32), CapError> {
+        let slot = self.validate_slot(handle, required)?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::Process { pidfd, pid } => Ok((Arc::clone(pidfd), *pid)),
+            _ => Err(CapError::WrongResourceType),
+        }
+    }
+
     /// Removes and returns an OS descriptor resource for explicit `OP_IO_CLOSE`.
     pub(crate) fn take_os_fd_for_close(
         &mut self,

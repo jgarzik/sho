@@ -14,6 +14,8 @@ use crate::ipc::NetPolicy;
 pub(crate) const SYS_OPENAT2: libc::c_long = 437;
 /// Linux x86-64 `pidfd_send_signal(2)` syscall number (`asm/unistd_64.h`).
 pub(crate) const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
+/// Linux x86-64 `pidfd_open(2)` syscall number (`asm/unistd_64.h`).
+const SYS_PIDFD_OPEN: libc::c_long = 434;
 /// Linux x86-64 `getdents64(2)` syscall number (`asm/unistd_64.h`).
 const SYS_GETDENTS64: libc::c_long = 217;
 
@@ -585,6 +587,224 @@ pub(crate) fn resolve_dns_blocking(
         cur = ai.ai_next;
     }
     Ok((out, count))
+}
+
+/// Spawned child process handles returned by [`spawn_child_with_pidfd`].
+pub(crate) struct SpawnedChild {
+    pub pidfd: OwnedFd,
+    pub pid: i32,
+    pub stdin_pipe: Option<OwnedFd>,
+    pub stdout_pipe: Option<OwnedFd>,
+    pub stderr_pipe: Option<OwnedFd>,
+}
+
+fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), i32> {
+    let mut fds = [0i32; 2];
+    // SAFETY: Valid 2-element fd array for `pipe2`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    // SAFETY: Kernel returned two open close-on-exec descriptors.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Spawns `program` with explicit `args`, `env`, optional `cwd_fd`, and optional
+/// stdin/stdout/stderr pipes, returning a race-free Linux `pidfd`.
+///
+/// Unrequested stdio descriptors are redirected to `/dev/null` so the child
+/// never accidentally inherits the host process's terminal/pipes.
+pub(crate) fn spawn_child_with_pidfd(
+    program: &CString,
+    args: &[CString],
+    env: &[CString],
+    cwd_fd: Option<RawFd>,
+    pipe_stdin: bool,
+    pipe_stdout: bool,
+    pipe_stderr: bool,
+) -> Result<SpawnedChild, i32> {
+    let mut argv_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(args.len() + 2);
+    argv_ptrs.push(program.as_ptr());
+    for a in args {
+        argv_ptrs.push(a.as_ptr());
+    }
+    argv_ptrs.push(std::ptr::null());
+
+    let mut envp_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(env.len() + 1);
+    for e in env {
+        envp_ptrs.push(e.as_ptr());
+    }
+    envp_ptrs.push(std::ptr::null());
+
+    let (stdin_r, stdin_w) = if pipe_stdin {
+        let (r, w) = make_cloexec_pipe()?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let (stdout_r, stdout_w) = if pipe_stdout {
+        let (r, w) = make_cloexec_pipe()?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let (stderr_r, stderr_w) = if pipe_stderr {
+        let (r, w) = make_cloexec_pipe()?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let devnull = if !pipe_stdin || !pipe_stdout || !pipe_stderr {
+        let p = CString::new("/dev/null").unwrap();
+        // SAFETY: Valid NUL-terminated path with O_CLOEXEC.
+        let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        // SAFETY: Fresh valid fd returned by `open`.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    } else {
+        None
+    };
+
+    // Error-reporting pipe (O_CLOEXEC): if `execve` succeeds, pipe closes cleanly
+    // with 0 bytes; if `execve` fails, child writes its 4-byte `errno` before `_exit`.
+    let (err_r, err_w) = make_cloexec_pipe()?;
+
+    let child_stdin_fd = stdin_r
+        .as_ref()
+        .or(devnull.as_ref())
+        .expect("stdin fd")
+        .as_raw_fd();
+    let child_stdout_fd = stdout_w
+        .as_ref()
+        .or(devnull.as_ref())
+        .expect("stdout fd")
+        .as_raw_fd();
+    let child_stderr_fd = stderr_w
+        .as_ref()
+        .or(devnull.as_ref())
+        .expect("stderr fd")
+        .as_raw_fd();
+    let err_w_fd = err_w.as_raw_fd();
+
+    // SAFETY: Between `fork()` and `execve()`, child executes strictly async-signal-safe
+    // libc syscalls (`dup2`, `fchdir`, `execve`, `write`, `_exit`) with zero heap allocation.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    if pid == 0 {
+        // Child process: wire fds 0, 1, 2 (dup2 clears O_CLOEXEC on target fd).
+        unsafe {
+            if child_stdin_fd != 0 && libc::dup2(child_stdin_fd, 0) < 0 {
+                let err = *libc::__errno_location();
+                let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
+                libc::_exit(127);
+            }
+            if child_stdout_fd != 1 && libc::dup2(child_stdout_fd, 1) < 0 {
+                let err = *libc::__errno_location();
+                let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
+                libc::_exit(127);
+            }
+            if child_stderr_fd != 2 && libc::dup2(child_stderr_fd, 2) < 0 {
+                let err = *libc::__errno_location();
+                let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
+                libc::_exit(127);
+            }
+            if let Some(dfd) = cwd_fd
+                && libc::fchdir(dfd) < 0
+            {
+                let err = *libc::__errno_location();
+                let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
+                libc::_exit(127);
+            }
+            libc::execve(program.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            let err = *libc::__errno_location();
+            let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
+            libc::_exit(127);
+        }
+    }
+
+    // Parent process: close child-side pipe ends immediately.
+    drop(stdin_r);
+    drop(stdout_w);
+    drop(stderr_w);
+    drop(devnull);
+    drop(err_w);
+
+    // Obtain `pidfd` BEFORE reaping so the PID cannot be recycled.
+    // SAFETY: `pid` is our unreaped child process.
+    let raw_pidfd = unsafe { libc::syscall(SYS_PIDFD_OPEN, pid as libc::pid_t, 0 as libc::c_uint) };
+    if raw_pidfd < 0 {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        // SAFETY: Kill and reap child to prevent zombie leak.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut status = 0i32;
+            let _ = libc::waitpid(pid, &raw mut status, 0);
+        }
+        return Err(errno);
+    }
+    // SAFETY: `pidfd_open` returned a valid close-on-exec pidfd.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as RawFd) };
+
+    // Read exec error pipe: 0 bytes = execve succeeded; 4 bytes = child execve errno.
+    let mut err_buf = [0u8; 4];
+    let mut got = 0usize;
+    loop {
+        // SAFETY: Reading from our owned `err_r` pipe end.
+        let n = unsafe {
+            libc::read(
+                err_r.as_raw_fd(),
+                err_buf.as_mut_ptr().add(got).cast::<libc::c_void>(),
+                4 - got,
+            )
+        };
+        if n > 0 {
+            got += n as usize;
+            if got == 4 {
+                break;
+            }
+        } else if n == 0 {
+            break;
+        } else {
+            let e = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if e == libc::EINTR {
+                continue;
+            }
+            break;
+        }
+    }
+    if got == 4 {
+        let child_errno = i32::from_ne_bytes(err_buf);
+        // Reap failed child before returning error.
+        let mut status = 0i32;
+        // SAFETY: Child already called `_exit(127)`.
+        unsafe {
+            let _ = libc::waitpid(pid, &raw mut status, 0);
+        }
+        return Err(if child_errno > 0 {
+            child_errno
+        } else {
+            libc::ENOENT
+        });
+    }
+
+    Ok(SpawnedChild {
+        pidfd,
+        pid,
+        stdin_pipe: stdin_w,
+        stdout_pipe: stdout_r,
+        stderr_pipe: stderr_r,
+    })
 }
 
 #[cfg(test)]

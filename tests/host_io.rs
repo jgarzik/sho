@@ -16,14 +16,16 @@ use std::time::Duration;
 use shoken::{
     CapTable, DomainSpec, Engine, FS_FSYNC_DATA, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_READ,
     FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, Kernel,
-    NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_UNIX, NET_MSG_ADDR, NET_OPT_NODELAY,
-    NET_OPT_REUSEADDR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET,
-    NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, NetPolicy, OP_CANCEL,
-    OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR,
+    MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_UNIX, NET_MSG_ADDR,
+    NET_OPT_NODELAY, NET_OPT_REUSEADDR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM,
+    NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, NetPolicy,
+    OP_CANCEL, OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR,
     OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE, OP_IPC_SEND, OP_NET_ACCEPT,
     OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN,
-    OP_NET_SOCKET, OP_NET_SOCKOPT, OP_TIMEOUT, RING_ECANCELED, RING_EIO, RING_ENOENT, RING_EPERM,
-    RING_MORE, RING_OK, Rights, Val,
+    OP_NET_SOCKET, OP_NET_SOCKOPT, OP_PROC_INFO, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
+    OP_RANDOM_BYTES, OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
+    PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, ProcPolicy, RING_ECANCELED, RING_EINVAL,
+    RING_EIO, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, Rights, Val,
 };
 
 struct TempDir(PathBuf);
@@ -998,4 +1000,313 @@ fn net_policy_default_deny_and_async_dns_resolve() {
     spec3.caps.set_net_policy(NetPolicy::allow_all());
     let out3 = kernel.spawn(spec3).unwrap().join();
     assert_eq!(out3.result, Ok(vec![Val::I32(1)]));
+}
+
+#[test]
+fn proc_info_stdio_and_default_deny_random_bytes() {
+    let over_rand = MAX_RANDOM_BYTES + 1;
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 3)
+          (data (i32.const 0x1000) "from-guest")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $handle i32)
+                     (param $ptr i32) (param $len i32) (param $arg i64)
+                     (result i32)
+            (i32.store16 (i32.const 0x0000) (local.get $op))
+            (i32.store16 (i32.const 0x0002) (local.get $flags))
+            (i32.store   (i32.const 0x0004) (local.get $handle))
+            (i32.store   (i32.const 0x0008) (local.get $ptr))
+            (i32.store   (i32.const 0x000c) (local.get $len))
+            (i64.store   (i32.const 0x0010) (local.get $arg))
+            (i64.store   (i32.const 0x0018) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x0000) (i32.const 1) (i32.const 0x0100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x0108))
+          )
+
+          (func (export "check_default_deny") (result i32)
+            ;; OP_RANDOM_BYTES must be denied by default
+            (if (i32.ne (call $do1 (i32.const {OP_RANDOM_BYTES}) (i32.const 0) (i32.const 0)
+                (i32.const 0x2000) (i32.const 32) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -1))))
+            ;; argv/env/cwd must be denied by default
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_ARGV}) (i32.const 0)
+                (i32.const 0x2000) (i32.const 64) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -2))))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_ENV}) (i32.const 0)
+                (i32.const 0x2000) (i32.const 64) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -3))))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_CWD}) (i32.const 0)
+                (i32.const 0x2000) (i32.const 64) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -4))))
+            ;; stdio returns [0, 0, 0]
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_STDIO}) (i32.const 0)
+                (i32.const 0x2000) (i32.const 12) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -5))))
+            (if (i32.or (i32.load (i32.const 0x2000))
+                        (i32.or (i32.load (i32.const 0x2004)) (i32.load (i32.const 0x2008))))
+              (then (return (i32.const -51))))
+            (i32.const 1)
+          )
+
+          (func (export "check_granted") (result i32)
+            (local $st i32)
+            (local $stdin_h i32)
+            (local $stdout_h i32)
+            (local $i i32)
+            (local $or_acc i32)
+
+            ;; 1. OP_RANDOM_BYTES 4096 bytes succeeds and is non-zero
+            (local.set $st (call $do1 (i32.const {OP_RANDOM_BYTES}) (i32.const 0) (i32.const 0)
+              (i32.const 0x10000) (i32.const 4096) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+            (if (i32.ne (i32.load (i32.const 0x010c)) (i32.const 4096)) (then (return (i32.const -11))))
+            (local.set $i (i32.const 0))
+            (block $rdone
+              (loop $rlp
+                (br_if $rdone (i32.ge_u (local.get $i) (i32.const 4096)))
+                (local.set $or_acc (i32.or (local.get $or_acc)
+                  (i32.load8_u (i32.add (i32.const 0x10000) (local.get $i)))))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $rlp)
+              )
+            )
+            (if (i32.eqz (local.get $or_acc)) (then (return (i32.const -12))))
+
+            ;; > MAX_RANDOM_BYTES returns RING_EINVAL
+            (if (i32.ne (call $do1 (i32.const {OP_RANDOM_BYTES}) (i32.const 0) (i32.const 0)
+                (i32.const 0x10000) (i32.const {over_rand}) (i64.const 0)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -13))))
+
+            ;; 2. argv = ["shojs", "app.js"] -> "shojs\0app.js\0" (13 bytes, aux=2)
+            (local.set $st (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_ARGV}) (i32.const 0)
+              (i32.const 0x2000) (i32.const 64) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const 13)) (then (return (i32.const -2))))
+            (if (i32.ne (i32.load (i32.const 0x010c)) (i32.const 2)) (then (return (i32.const -21))))
+
+            ;; 3. env = [("A", "1")] -> "A=1\0" (4 bytes, aux=1)
+            (local.set $st (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_ENV}) (i32.const 0)
+              (i32.const 0x2100) (i32.const 64) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const 4)) (then (return (i32.const -3))))
+            (if (i32.ne (i32.load (i32.const 0x010c)) (i32.const 1)) (then (return (i32.const -31))))
+
+            ;; 4. cwd = "/app" (4 bytes)
+            (local.set $st (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_CWD}) (i32.const 0)
+              (i32.const 0x2200) (i32.const 64) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const 4)) (then (return (i32.const -4))))
+
+            ;; 5. stdio pipes: read "to-guest" from stdin, write "from-guest" to stdout
+            (local.set $st (call $do1 (i32.const {OP_PROC_INFO}) (i32.const {PROC_INFO_STDIO}) (i32.const 0)
+              (i32.const 0x2300) (i32.const 12) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -5))))
+            (local.set $stdin_h (i32.load (i32.const 0x2300)))
+            (local.set $stdout_h (i32.load (i32.const 0x2304)))
+
+            (local.set $st (call $do1 (i32.const {OP_FS_READ}) (i32.const 0) (local.get $stdin_h)
+              (i32.const 0x2400) (i32.const 32) (i64.const -1)))
+            (if (i32.ne (local.get $st) (i32.const 8)) (then (return (i32.const -6))))
+
+            (local.set $st (call $do1 (i32.const {OP_FS_WRITE}) (i32.const 0) (local.get $stdout_h)
+              (i32.const 0x1000) (i32.const 10) (i64.const -1)))
+            (if (i32.ne (local.get $st) (i32.const 10)) (then (return (i32.const -7))))
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+
+    let module = compile_wat(&wat);
+    let kernel = Kernel::new(2);
+
+    // 1. Default-deny check.
+    let out1 = kernel
+        .spawn(DomainSpec::new(Arc::clone(&module), "check_default_deny"))
+        .unwrap()
+        .join();
+    assert_eq!(out1.result, Ok(vec![Val::I32(1)]));
+
+    // 2. Opt-in capabilities + pipe-backed stdin/stdout.
+    let mut in_fds = [0i32; 2];
+    let mut out_fds = [0i32; 2];
+    // SAFETY: Valid 2-element fd arrays for `pipe2`.
+    assert_eq!(
+        unsafe { libc::pipe2(in_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    assert_eq!(
+        unsafe { libc::pipe2(out_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    // SAFETY: Kernel returned fresh valid pipe fds.
+    let (in_r, in_w) = unsafe {
+        (
+            OwnedFd::from_raw_fd(in_fds[0]),
+            OwnedFd::from_raw_fd(in_fds[1]),
+        )
+    };
+    let (out_r, out_w) = unsafe {
+        (
+            OwnedFd::from_raw_fd(out_fds[0]),
+            OwnedFd::from_raw_fd(out_fds[1]),
+        )
+    };
+
+    // Pre-write "to-guest" into stdin pipe.
+    let msg = b"to-guest";
+    assert_eq!(
+        unsafe { libc::write(in_w.as_raw_fd(), msg.as_ptr().cast(), msg.len()) },
+        8
+    );
+    drop(in_w);
+
+    let mut caps = CapTable::new();
+    caps.set_allow_random(true);
+    caps.set_argv(vec!["shojs".into(), "app.js".into()]);
+    caps.set_env(vec![("A".into(), "1".into())]);
+    caps.set_cwd("/app");
+    caps.set_stdin_owned(in_r).unwrap();
+    caps.set_stdout_owned(out_w).unwrap();
+
+    let mut spec2 = DomainSpec::new(module, "check_granted");
+    spec2.caps = caps;
+    let out2 = kernel.spawn(spec2).unwrap().join();
+    assert_eq!(out2.result, Ok(vec![Val::I32(1)]));
+
+    let mut got = [0u8; 32];
+    let n = unsafe { libc::read(out_r.as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
+    assert_eq!(n, 10);
+    assert_eq!(&got[..10], b"from-guest");
+}
+
+#[test]
+fn proc_spawn_pipes_async_pidfd_wait_and_kill() {
+    let pipe_flags = PROC_SPAWN_PIPE_STDIN | PROC_SPAWN_PIPE_STDOUT;
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 0x1000) "/bin/cat")
+          (data (i32.const 0x1020) "/bin/sleep")
+          (data (i32.const 0x1040) "30")
+          (data (i32.const 0x1050) "/bin/sh")
+          (data (i32.const 0x1060) "hello child!")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $handle i32)
+                     (param $ptr i32) (param $len i32) (param $arg i64)
+                     (result i32)
+            (i32.store16 (i32.const 0x0000) (local.get $op))
+            (i32.store16 (i32.const 0x0002) (local.get $flags))
+            (i32.store   (i32.const 0x0004) (local.get $handle))
+            (i32.store   (i32.const 0x0008) (local.get $ptr))
+            (i32.store   (i32.const 0x000c) (local.get $len))
+            (i64.store   (i32.const 0x0010) (local.get $arg))
+            (i64.store   (i32.const 0x0018) (i64.const 7))
+            (drop (call $ring_enter (i32.const 0x0000) (i32.const 1) (i32.const 0x0100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x0108))
+          )
+
+          (func (export "run") (result i32)
+            (local $st i32)
+            (local $proc_h i32)
+            (local $in_h i32)
+            (local $out_h i32)
+
+            ;; 1. Spawning disallowed /bin/sh -> RING_EPERM
+            (i32.store (i32.const 0x0200) (i32.const 0x1050)) ;; prog_ptr = "/bin/sh"
+            (i32.store (i32.const 0x0204) (i32.const 7))
+            (i32.store (i32.const 0x0208) (i32.const 0))
+            (i32.store (i32.const 0x020c) (i32.const 0))
+            (i32.store (i32.const 0x0210) (i32.const 0))
+            (i32.store (i32.const 0x0214) (i32.const 0))
+            (i32.store (i32.const 0x0218) (i32.const 0))
+            (i32.store (i32.const 0x021c) (i32.const 0))
+            (i32.store (i32.const 0x0220) (i32.const 0x2000))
+            (i32.store (i32.const 0x0224) (i32.const 20))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const 0) (i32.const 0)
+                (i32.const 0x0200) (i32.const 40) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -1))))
+
+            ;; 2. Spawn /bin/cat with stdin + stdout pipes
+            (i32.store (i32.const 0x0200) (i32.const 0x1000)) ;; "/bin/cat"
+            (i32.store (i32.const 0x0204) (i32.const 8))
+            (local.set $st (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const {pipe_flags}) (i32.const 0)
+              (i32.const 0x0200) (i32.const 40) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
+            (local.set $proc_h (i32.load (i32.const 0x2000)))
+            (local.set $in_h (i32.load (i32.const 0x2008)))
+            (local.set $out_h (i32.load (i32.const 0x200c)))
+
+            ;; Write "hello child!" to child stdin, close stdin to send EOF
+            (local.set $st (call $do1 (i32.const {OP_FS_WRITE}) (i32.const 0) (local.get $in_h)
+              (i32.const 0x1060) (i32.const 12) (i64.const -1)))
+            (if (i32.ne (local.get $st) (i32.const 12)) (then (return (i32.const -3))))
+
+            (local.set $st (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $in_h)
+              (i32.const 0) (i32.const 0) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -4))))
+
+            ;; Read echoed 12 bytes from child stdout
+            (local.set $st (call $do1 (i32.const {OP_FS_READ}) (i32.const 0) (local.get $out_h)
+              (i32.const 0x2100) (i32.const 32) (i64.const -1)))
+            (if (i32.ne (local.get $st) (i32.const 12)) (then (return (i32.const -5))))
+            ;; Check 'h' (104) and '!' (33)
+            (if (i32.ne (i32.load8_u (i32.const 0x2100)) (i32.const 104)) (then (return (i32.const -51))))
+            (if (i32.ne (i32.load8_u (i32.const 0x210b)) (i32.const 33)) (then (return (i32.const -52))))
+
+            ;; Async pidfd wait -> exit status 0
+            (local.set $st (call $do1 (i32.const {OP_PROC_WAIT}) (i32.const 0) (local.get $proc_h)
+              (i32.const 0) (i32.const 0) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -6))))
+            (if (i32.ne (i32.load (i32.const 0x010c)) (i32.const 0)) (then (return (i32.const -61))))
+
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $out_h)
+              (i32.const 0) (i32.const 0) (i64.const 0)))
+            (drop (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $proc_h)
+              (i32.const 0) (i32.const 0) (i64.const 0)))
+
+            ;; 3. Spawn `/bin/sleep 30`, kill with SIGKILL (9), async wait -> wait_status == 9
+            (i32.store (i32.const 0x0200) (i32.const 0x1020)) ;; "/bin/sleep"
+            (i32.store (i32.const 0x0204) (i32.const 10))
+            (i32.store (i32.const 0x0208) (i32.const 0x1040)) ;; "30"
+            (i32.store (i32.const 0x020c) (i32.const 2))
+            (local.set $st (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const 0) (i32.const 0)
+              (i32.const 0x0200) (i32.const 40) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -7))))
+            (local.set $proc_h (i32.load (i32.const 0x2000)))
+
+            (local.set $st (call $do1 (i32.const {OP_PROC_KILL}) (i32.const 0) (local.get $proc_h)
+              (i32.const 0) (i32.const 0) (i64.const 9)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -8))))
+
+            (local.set $st (call $do1 (i32.const {OP_PROC_WAIT}) (i32.const 0) (local.get $proc_h)
+              (i32.const 0) (i32.const 0) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -9))))
+            (if (i32.ne (i32.load (i32.const 0x010c)) (i32.const 9)) (then (return (i32.const -91))))
+
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+
+    let module = compile_wat(&wat);
+    let kernel = Kernel::new(2);
+    let mut caps = CapTable::new();
+    caps.set_proc_policy(ProcPolicy {
+        allow_spawn: true,
+        allowed_programs: vec![PathBuf::from("/bin/cat"), PathBuf::from("/bin/sleep")],
+        max_children: 4,
+    });
+    let mut spec = DomainSpec::new(module, "run");
+    spec.caps = caps;
+
+    let outcome = kernel
+        .spawn(spec)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("proc spawn/wait/kill domain finished");
+    assert_eq!(outcome.result, Ok(vec![Val::I32(1)]));
 }

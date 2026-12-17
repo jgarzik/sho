@@ -411,6 +411,7 @@ fn run_js_script(
     let mut caps = CapTable::new();
     caps.set_allow_log(true);
     caps.set_allow_code_load(true);
+    caps.set_allow_random(true);
     let h_in = caps.insert(in_rx).map_err(|e| e.to_string())?;
     let h_out = caps.insert(out_tx).map_err(|e| e.to_string())?;
 
@@ -714,6 +715,7 @@ fn run_js_module(
     let mut caps = CapTable::new();
     caps.set_allow_log(true);
     caps.set_allow_code_load(true);
+    caps.set_allow_random(true);
     let h_in = caps.insert(in_rx).map_err(|e| e.to_string())?;
     let h_out = caps.insert(out_tx).map_err(|e| e.to_string())?;
 
@@ -799,6 +801,7 @@ fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
     let mut caps = CapTable::new();
     caps.set_allow_log(true);
     caps.set_allow_code_load(true);
+    caps.set_allow_random(true);
     let h_in = caps.insert(in_rx).map_err(|e| e.to_string())?;
     let h_out = caps.insert(out_tx).map_err(|e| e.to_string())?;
 

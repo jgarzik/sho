@@ -44,7 +44,6 @@ const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
 #[cfg(test)]
 const IORING_OP_NOP: u8 = 0;
 const IORING_OP_FSYNC: u8 = 3;
-#[cfg(test)]
 const IORING_OP_POLL_ADD: u8 = 6;
 const IORING_OP_SENDMSG: u8 = 9;
 const IORING_OP_RECVMSG: u8 = 10;
@@ -486,7 +485,6 @@ impl IoUring {
     }
 
     /// Enqueues an `IORING_OP_POLL_ADD` monitoring `fd` for `poll_mask` events.
-    #[cfg(test)]
     pub fn push_poll_add(
         &mut self,
         fd: RawFd,
