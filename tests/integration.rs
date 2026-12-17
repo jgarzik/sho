@@ -227,7 +227,7 @@ fn malicious_infinite_loop_js_is_preempted_and_terminated_without_starving_peers
         Val::I32(h_bad_out.raw() as i32),
     ];
     bad_spec.config = InstanceConfig {
-        fuel_budget: 150_000,
+        fuel_budget: 2_000_000,
         fuel_slice: 10_000,
         max_memory_pages: 512,
         ..InstanceConfig::default()

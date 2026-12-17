@@ -18,7 +18,7 @@ use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
     FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_DONE, SYM_ENUMERABLE,
     SYM_GET, SYM_LAST_INDEX, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE,
-    SYM_RETURN, SYM_SET, SYM_SIZE, SYM_THEN, SYM_THROW, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
+    SYM_RETURN, SYM_SET, SYM_THEN, SYM_THROW, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
     SYM_WK_ASYNC_ITERATOR, SYM_WK_HAS_INSTANCE, SYM_WK_ITERATOR, SYM_WK_MATCH, SYM_WK_SPECIES,
     SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
@@ -192,6 +192,7 @@ pub struct Intrinsics {
     pub range_error_proto: GcRef,
     pub uri_error_proto: GcRef,
     pub eval_error_proto: GcRef,
+    pub aggregate_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
     pub weak_map_proto: GcRef,
@@ -203,9 +204,12 @@ pub struct Intrinsics {
     pub shared_array_buffer_proto: GcRef,
     pub data_view_proto: GcRef,
     pub typed_array_proto: GcRef,
-    pub typed_array_protos: [GcRef; 11],
-    pub typed_array_ctors: [GcRef; 11],
+    pub typed_array_protos: [GcRef; 12],
+    pub typed_array_ctors: [GcRef; 12],
     pub iterator_proto: GcRef,
+    pub iterator_ctor: GcRef,
+    pub iterator_helper_proto: GcRef,
+    pub wrap_for_valid_iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub string_iterator_proto: GcRef,
     pub map_iterator_proto: GcRef,
@@ -272,6 +276,7 @@ impl Intrinsics {
             self.range_error_proto,
             self.uri_error_proto,
             self.eval_error_proto,
+            self.aggregate_error_proto,
             self.map_proto,
             self.set_proto,
             self.weak_map_proto,
@@ -284,6 +289,9 @@ impl Intrinsics {
             self.data_view_proto,
             self.typed_array_proto,
             self.iterator_proto,
+            self.iterator_ctor,
+            self.iterator_helper_proto,
+            self.wrap_for_valid_iterator_proto,
             self.array_iterator_proto,
             self.string_iterator_proto,
             self.map_iterator_proto,
@@ -380,6 +388,8 @@ pub struct Runtime {
     pub module_records: HashMap<String, ModuleRecord>,
     /// Stack of currently executing ES module specifiers (for relative `import()`).
     pub module_stack: Vec<String>,
+    /// Optional fallback base specifier for relative dynamic `import()` from scripts.
+    pub script_base_spec: Option<String>,
     /// Isolated child `ShadowRealm` instances owned by this realm.
     pub shadow_realms: Vec<Option<Box<Runtime>>>,
     /// Free-list of reusable `shadow_realms` slot indices after GC collection.
@@ -398,12 +408,35 @@ pub struct Runtime {
     pub kept_objects: Vec<WeakKey>,
     /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
     pub async_waiters: Vec<AsyncWaiter>,
-    /// Rooted JS values exposed as 1-based WebAssembly `externref` handles.
-    pub wasm_externrefs: Vec<JsValue>,
+    /// Rooted JS values exposed as 1-based WebAssembly `externref` handles
+    /// (reclaimed via `WASM_CTL_EXTERNREF_LIVE_IDS` during GC).
+    pub wasm_externrefs: Vec<Option<JsValue>>,
+    /// Free list of reclaimed 0-based indices into `wasm_externrefs`.
+    pub wasm_externref_free: Vec<u32>,
     /// Deduplication map from `JsValue::to_bits()` to 1-based `externref` handle.
     pub wasm_externref_index: HashMap<u64, u64>,
+    /// Temporarily pinned in-flight `externref` handles being marshaled across a
+    /// host call boundary (protected from `WASM_CTL_EXTERNREF_LIVE_IDS` sweep).
+    pub wasm_externref_pins: Vec<u64>,
+    /// True when a re-entrant JS import threw (distinguishing `throw undefined;`
+    /// from synthetic host/Wasm traps).
+    pub wasm_import_threw: bool,
     /// Weak map from `__indirect_function_table` slot to exported JS `WasmExportFn` object.
     pub wasm_funcref_wrappers: HashMap<u32, GcRef>,
+    /// Weak map from host `mod_id` to its JS `WebAssembly.Module` wrapper.
+    pub wasm_modules: HashMap<u32, GcRef>,
+    /// Dispatch map for JS functions bound as `WebAssembly.Instance` function
+    /// imports (`cb_id -> (fn, sig)`). Entries are rooted by their owning
+    /// `WasmInstanceData` and removed when the instance is swept or fails to link.
+    pub wasm_import_callbacks: HashMap<u32, (JsValue, crate::wasm_api::WasmFuncSig)>,
+    /// Monotonic generator for `wasm_import_callbacks` IDs.
+    pub next_wasm_cb_id: u32,
+    /// Weak map from host `WASM_CTL` memory handle ID to its JS `WebAssembly.Memory` wrapper.
+    pub wasm_host_memories: HashMap<u32, GcRef>,
+    /// Weak map from host `WASM_CTL` table handle ID to its JS `WebAssembly.Table` wrapper.
+    pub wasm_host_tables: HashMap<u32, GcRef>,
+    /// Weak map from host `WASM_CTL` global handle ID to its JS `WebAssembly.Global` wrapper.
+    pub wasm_host_globals: HashMap<u32, GcRef>,
     /// Registered host object class hook tables indexed by [`HostClassId`].
     host_classes: Vec<HostClassOps>,
     /// Registered host extension function callbacks indexed by [`HostFnId`].
@@ -412,10 +445,15 @@ pub struct Runtime {
     host_hooks: HostRuntimeHooks,
     /// Re-entrancy guard preventing recursive checkpoint dispatch.
     in_checkpoint: bool,
+    /// PRNG state for `Math.random()`.
+    pub rng_state: u64,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        for script in self.scripts.drain(..).flatten() {
+            let _ = crate::host::host_module_unload(script.mod_id);
+        }
         if self.host_classes.is_empty() {
             return;
         }
@@ -453,17 +491,25 @@ impl Runtime {
         let function_proto = heap.alloc_object(JsObject::new_function(
             Some(object_proto),
             JsFunction::Native {
-                func: NativeFn::ObjectProtoValueOf,
+                func: NativeFn::FunctionProtoNoop,
                 arity: 0,
                 is_constructor: false,
                 name: crate::intern::SYM_EMPTY,
             },
         ));
         let array_proto = heap.alloc_object(JsObject::new_array(Some(object_proto), Vec::new()));
-        let string_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
-        let number_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let empty_str_val =
+            JsValue::from_string(heap.alloc_string(crate::js_string::JsString::empty()));
+        let mut str_proto_obj = JsObject::new_ordinary(Some(object_proto));
+        str_proto_obj.kind = ObjectKind::BoxedPrimitive(empty_str_val);
+        let string_proto = heap.alloc_object(str_proto_obj);
+        let mut num_proto_obj = JsObject::new_ordinary(Some(object_proto));
+        num_proto_obj.kind = ObjectKind::BoxedPrimitive(JsValue::from_number(0.0));
+        let number_proto = heap.alloc_object(num_proto_obj);
         let bigint_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
-        let boolean_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let mut bool_proto_obj = JsObject::new_ordinary(Some(object_proto));
+        bool_proto_obj.kind = ObjectKind::BoxedPrimitive(JsValue::FALSE);
+        let boolean_proto = heap.alloc_object(bool_proto_obj);
         let symbol_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let error_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let type_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
@@ -472,6 +518,7 @@ impl Runtime {
         let range_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let uri_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let eval_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let aggregate_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
@@ -489,6 +536,9 @@ impl Runtime {
             heap.alloc_object(JsObject::new_ordinary(Some(typed_array_proto)))
         });
         let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let iterator_helper_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let wrap_for_valid_iterator_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let map_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
@@ -563,6 +613,7 @@ impl Runtime {
             range_error_proto,
             uri_error_proto,
             eval_error_proto,
+            aggregate_error_proto,
             map_proto,
             set_proto,
             weak_map_proto,
@@ -575,8 +626,11 @@ impl Runtime {
             data_view_proto,
             typed_array_proto,
             typed_array_protos,
-            typed_array_ctors: [object_proto; 11],
+            typed_array_ctors: [object_proto; 12],
             iterator_proto,
+            iterator_ctor: object_proto,
+            iterator_helper_proto,
+            wrap_for_valid_iterator_proto,
             array_iterator_proto,
             string_iterator_proto,
             map_iterator_proto,
@@ -656,6 +710,7 @@ impl Runtime {
             module_sources: HashMap::new(),
             module_records: HashMap::new(),
             module_stack: Vec::new(),
+            script_base_spec: None,
             shadow_realms: Vec::new(),
             shadow_realm_free: Vec::new(),
             realm_exports: Vec::new(),
@@ -666,13 +721,42 @@ impl Runtime {
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
             wasm_externrefs: Vec::new(),
+            wasm_externref_free: Vec::new(),
             wasm_externref_index: HashMap::new(),
+            wasm_externref_pins: Vec::new(),
+            wasm_import_threw: false,
             wasm_funcref_wrappers: HashMap::new(),
+            wasm_modules: HashMap::new(),
+            wasm_import_callbacks: HashMap::new(),
+            next_wasm_cb_id: 1,
+            wasm_host_memories: HashMap::new(),
+            wasm_host_tables: HashMap::new(),
+            wasm_host_globals: HashMap::new(),
             host_classes: Vec::new(),
             host_fns: Vec::new(),
             host_hooks: HostRuntimeHooks::default(),
             in_checkpoint: false,
+            rng_state: crate::host::host_random_u64(),
         };
+        rt.define_own_data_property(
+            rt.intrinsics.string_proto,
+            SYM_LENGTH,
+            JsValue::from_number(0.0),
+            PropertyAttrs::CONST_HIDDEN,
+        );
+        rt.define_own_data_property(
+            rt.intrinsics.function_proto,
+            SYM_LENGTH,
+            JsValue::from_number(0.0),
+            PropertyAttrs::new(false, false, true),
+        );
+        let empty_fn_name = rt.alloc_string(String::new());
+        rt.define_own_data_property(
+            rt.intrinsics.function_proto,
+            SYM_NAME,
+            empty_fn_name,
+            PropertyAttrs::new(false, false, true),
+        );
         builtins::install_realm_builtins(&mut rt);
         rt
     }
@@ -695,7 +779,7 @@ impl Runtime {
         }
     }
 
-    /// Interns a non-null JS value into the GC-rooted WebAssembly `externref`
+    /// Interns a non-null JS value into the GC-reclaimed WebAssembly `externref`
     /// table, returning its 1-based handle (`1..=65536`, never `u64::MAX`).
     pub fn intern_wasm_externref(&mut self, val: JsValue) -> JsResult<u64> {
         const MAX_WASM_EXTERNREFS: usize = 65_536;
@@ -703,12 +787,34 @@ impl Runtime {
         if let Some(&id) = self.wasm_externref_index.get(&bits) {
             return Ok(id);
         }
+        if let Some(free_idx) = self.wasm_externref_free.pop() {
+            let id = u64::from(free_idx) + 1;
+            self.wasm_externrefs[free_idx as usize] = Some(val);
+            self.wasm_externref_index.insert(bits, id);
+            return Ok(id);
+        }
         if self.wasm_externrefs.len() >= MAX_WASM_EXTERNREFS {
+            let saved = self.shadow.sp();
+            if self.shadow.push(val).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            self.gc_collect();
+            self.shadow.pop_to(saved);
+            if let Some(&id) = self.wasm_externref_index.get(&bits) {
+                return Ok(id);
+            }
+            if let Some(free_idx) = self.wasm_externref_free.pop() {
+                let id = u64::from(free_idx) + 1;
+                self.wasm_externrefs[free_idx as usize] = Some(val);
+                self.wasm_externref_index.insert(bits, id);
+                return Ok(id);
+            }
             self.throw_range_error("WebAssembly externref handle table capacity exceeded");
             return Err(JsThrow);
         }
         let id = (self.wasm_externrefs.len() as u64) + 1;
-        self.wasm_externrefs.push(val);
+        self.wasm_externrefs.push(Some(val));
         self.wasm_externref_index.insert(bits, id);
         Ok(id)
     }
@@ -716,7 +822,7 @@ impl Runtime {
     /// Resolves a 1-based WebAssembly `externref` handle back to its JS value.
     pub fn lookup_wasm_externref(&self, handle: u64) -> Option<JsValue> {
         let idx = handle.checked_sub(1)? as usize;
-        self.wasm_externrefs.get(idx).copied()
+        self.wasm_externrefs.get(idx).copied().flatten()
     }
 
     // -----------------------------------------------------------------------
@@ -1012,9 +1118,30 @@ impl Runtime {
         for r in self.realm_exports.iter().flatten() {
             roots.push(*r);
         }
-        for &v in &self.wasm_externrefs {
-            if let Some(r) = v.as_gc_ref() {
-                roots.push(r);
+        if !self.wasm_externrefs.is_empty() {
+            if let Ok(live_ids) = crate::host::host_wasm_externref_live_ids() {
+                let mut live_set: std::collections::HashSet<u64> = live_ids.into_iter().collect();
+                live_set.extend(self.wasm_externref_pins.iter().copied());
+                for (idx, slot) in self.wasm_externrefs.iter_mut().enumerate() {
+                    if let Some(v) = *slot {
+                        let id = (idx as u64) + 1;
+                        if live_set.contains(&id) {
+                            if let Some(r) = v.as_gc_ref() {
+                                roots.push(r);
+                            }
+                        } else {
+                            self.wasm_externref_index.remove(&v.to_bits());
+                            *slot = None;
+                            self.wasm_externref_free.push(idx as u32);
+                        }
+                    }
+                }
+            } else {
+                for v in self.wasm_externrefs.iter().flatten() {
+                    if let Some(r) = v.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
             }
         }
         for job in &self.microtasks {
@@ -1146,7 +1273,18 @@ impl Runtime {
                 self.shadow_realm_free.push(realm_id);
             }
         }
+        let dead_cbs: Vec<u32> = std::mem::take(&mut self.heap.dead_wasm_import_callbacks);
+        for cb_id in dead_cbs {
+            self.wasm_import_callbacks.remove(&cb_id);
+        }
         self.wasm_funcref_wrappers
+            .retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_modules.retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_host_memories
+            .retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_host_tables
+            .retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_host_globals
             .retain(|_, &mut r| self.heap.is_live(r));
         self.unload_dead_scripts();
         freed
@@ -1362,6 +1500,27 @@ impl Runtime {
             );
         }
         JsValue::from_object(err_ref)
+    }
+
+    pub fn alloc_aggregate_error(&mut self, errors_arr: JsValue, message: &str) -> JsValue {
+        let saved = self.shadow.sp();
+        let _ = self.shadow.push(errors_arr);
+        let err = self.alloc_error(
+            self.intrinsics.aggregate_error_proto,
+            "AggregateError",
+            message,
+        );
+        if let Some(err_ref) = err.as_object_ref() {
+            let sym_errors = self.interner.intern("errors");
+            self.define_own_data_property(
+                err_ref,
+                sym_errors,
+                errors_arr,
+                PropertyAttrs::METHOD_DEFAULT,
+            );
+        }
+        self.shadow.pop_to(saved);
+        err
     }
 
     // -----------------------------------------------------------------------
@@ -1618,12 +1777,6 @@ impl Runtime {
                         return Ok(elem);
                     }
                 }
-                ObjectKind::Map(m) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(m.live_len as f64));
-                }
-                ObjectKind::Set(s) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(s.live_len as f64));
-                }
                 ObjectKind::TypedArray(_) => {
                     if let Some(key_str) = self.interner.try_get(key)
                         && let Some(idx) = parse_array_index_str(key_str)
@@ -1683,6 +1836,47 @@ impl Runtime {
             hops += 1;
             if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
                 return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
+            if hops > 1 {
+                match &self.heap.get_object(obj_ref).kind {
+                    ObjectKind::Array(elems) => {
+                        if key == SYM_LENGTH {
+                            return Ok(JsValue::from_number(elems.len() as f64));
+                        }
+                        if let Some(key_str) = self.interner.try_get(key)
+                            && let Some(idx) = parse_array_index_str(key_str)
+                            && let Some(&elem) = elems.get(idx)
+                            && !elem.is_empty()
+                        {
+                            return Ok(elem);
+                        }
+                    }
+                    ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                        if let Some(key_str) = self.interner.try_get(key)
+                            && let Some(idx) = parse_array_index_str(key_str)
+                        {
+                            let s_ref = inner.as_string_ref().unwrap();
+                            if let Some(ch_s) = self
+                                .heap
+                                .get_string(s_ref)
+                                .code_unit_at(idx)
+                                .map(crate::js_string::JsString::from_code_unit)
+                            {
+                                return Ok(self.alloc_string(ch_s));
+                            }
+                        }
+                    }
+                    ObjectKind::TypedArray(_) => {
+                        if let Some(key_str) = self.interner.try_get(key)
+                            && let Some(idx) = parse_array_index_str(key_str)
+                        {
+                            return Ok(crate::typed_array::read_typed_array_elem(
+                                self, obj_ref, idx,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
             if hops > 1
                 && let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
@@ -2421,10 +2615,18 @@ impl Runtime {
                 return true;
             }
         }
-        if let ObjectKind::TypedArray(ta) = &obj.kind
+        if let ObjectKind::TypedArray(ta) = obj.kind
             && let Some(key_str) = self.interner.try_get(key)
             && let Some(idx) = parse_array_index_str(key_str)
-            && idx < ta.length
+            && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
+        {
+            return true;
+        }
+        if let ObjectKind::BoxedPrimitive(inner) = obj.kind
+            && let Some(s_ref) = inner.as_string_ref()
+            && let Some(key_str) = self.interner.try_get(key)
+            && let Some(idx) = parse_array_index_str(key_str)
+            && idx < self.heap.get_string(s_ref).utf16_len()
         {
             return true;
         }
@@ -2782,8 +2984,18 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                for i in 0..ta.length {
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
+                for i in 0..len {
                     array_indices.push(i);
+                }
+            }
+            ObjectKind::BoxedPrimitive(v) => {
+                if let Some(sr) = v.as_string_ref() {
+                    is_array = true;
+                    let len = self.heap.get_string(sr).utf16_len();
+                    for i in 0..len {
+                        array_indices.push(i);
+                    }
                 }
             }
             ObjectKind::HostObject(data) => {
@@ -2908,8 +3120,17 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                for i in 0..ta.length {
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
+                for i in 0..len {
                     idx_keys.push((i, JsString::from(i.to_string())));
+                }
+            }
+            ObjectKind::BoxedPrimitive(v) => {
+                if let Some(sr) = v.as_string_ref() {
+                    let len = self.heap.get_string(sr).utf16_len();
+                    for i in 0..len {
+                        idx_keys.push((i, JsString::from(i.to_string())));
+                    }
                 }
             }
             ObjectKind::HostObject(data) => {
@@ -3030,7 +3251,13 @@ impl Runtime {
                 .enumerate()
                 .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
                 .collect(),
-            ObjectKind::TypedArray(ta) => (0..ta.length).collect(),
+            ObjectKind::TypedArray(ta) => {
+                (0..crate::typed_array::typed_array_effective_len(&self.heap, *ta)).collect()
+            }
+            ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                let s_ref = inner.as_string_ref().unwrap();
+                (0..self.heap.get_string(s_ref).utf16_len()).collect()
+            }
             ObjectKind::HostObject(data) => {
                 let data = *data;
                 if let Some(own_keys_fn) = self
@@ -3524,7 +3751,7 @@ impl Runtime {
             if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < ta.length
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();
@@ -3550,6 +3777,71 @@ impl Runtime {
                 );
                 return d;
             }
+            if let ObjectKind::BoxedPrimitive(v) = self.heap.get_object(obj_ref).kind
+                && let Some(sr) = v.as_string_ref()
+            {
+                let len = self.heap.get_string(sr).utf16_len();
+                if key == SYM_LENGTH {
+                    let d = self.alloc_ordinary_object();
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(
+                        dr,
+                        SYM_VALUE,
+                        JsValue::from_number(len as f64),
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
+                if let Some(key_str) = self.interner.try_get(key)
+                    && let Some(idx) = parse_array_index_str(key_str)
+                    && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
+                {
+                    let ch = self.alloc_string(JsString::from_utf16(vec![cu]));
+                    let saved = self.shadow.sp();
+                    let _ = self.shadow.push(ch);
+                    let d = self.alloc_ordinary_object();
+                    self.shadow.pop_to(saved);
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::TRUE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
+            }
             return JsValue::UNDEFINED;
         };
         let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
@@ -3557,7 +3849,7 @@ impl Runtime {
             if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < ta.length
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();
@@ -3582,6 +3874,71 @@ impl Runtime {
                     PropertyAttrs::DATA_DEFAULT,
                 );
                 return d;
+            }
+            if let ObjectKind::BoxedPrimitive(v) = self.heap.get_object(obj_ref).kind
+                && let Some(sr) = v.as_string_ref()
+            {
+                let len = self.heap.get_string(sr).utf16_len();
+                if key == SYM_LENGTH {
+                    let d = self.alloc_ordinary_object();
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(
+                        dr,
+                        SYM_VALUE,
+                        JsValue::from_number(len as f64),
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
+                if let Some(key_str) = self.interner.try_get(key)
+                    && let Some(idx) = parse_array_index_str(key_str)
+                    && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
+                {
+                    let ch = self.alloc_string(JsString::from_utf16(vec![cu]));
+                    let saved = self.shadow.sp();
+                    let _ = self.shadow.push(ch);
+                    let d = self.alloc_ordinary_object();
+                    self.shadow.pop_to(saved);
+                    let dr = d.as_object_ref().unwrap();
+                    self.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
+                    self.define_own_data_property(
+                        dr,
+                        SYM_WRITABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_ENUMERABLE,
+                        JsValue::TRUE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    self.define_own_data_property(
+                        dr,
+                        SYM_CONFIGURABLE,
+                        JsValue::FALSE,
+                        PropertyAttrs::DATA_DEFAULT,
+                    );
+                    return d;
+                }
             }
             return JsValue::UNDEFINED;
         }
@@ -4766,6 +5123,7 @@ impl Runtime {
                 index,
                 resolve,
                 already_called,
+                mode,
             } => {
                 let called = match self.heap.get_object(already_called).kind {
                     ObjectKind::BoolCell(b) => b,
@@ -4780,11 +5138,63 @@ impl Runtime {
                         *b = true;
                     }
                     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    let stored_val = match mode {
+                        crate::gc::PromiseCombinatorMode::All
+                        | crate::gc::PromiseCombinatorMode::AnyReject => val,
+                        crate::gc::PromiseCombinatorMode::AllSettledFulfill => {
+                            let saved = self.shadow.sp();
+                            let _ = self.shadow.push(val);
+                            let entry = self.alloc_ordinary_object();
+                            let entry_ref = entry.as_object_ref().unwrap();
+                            let _ = self.shadow.push(entry);
+                            let sym_status = self.interner.intern("status");
+                            let sym_value = self.interner.intern("value");
+                            let st = self.alloc_string("fulfilled");
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_status,
+                                st,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_value,
+                                val,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.shadow.pop_to(saved);
+                            entry
+                        }
+                        crate::gc::PromiseCombinatorMode::AllSettledReject => {
+                            let saved = self.shadow.sp();
+                            let _ = self.shadow.push(val);
+                            let entry = self.alloc_ordinary_object();
+                            let entry_ref = entry.as_object_ref().unwrap();
+                            let _ = self.shadow.push(entry);
+                            let sym_status = self.interner.intern("status");
+                            let sym_reason = self.interner.intern("reason");
+                            let st = self.alloc_string("rejected");
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_status,
+                                st,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_reason,
+                                val,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.shadow.pop_to(saved);
+                            entry
+                        }
+                    };
                     if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(values).kind {
                         if index >= elems.len() {
                             elems.resize(index + 1, JsValue::UNDEFINED);
                         }
-                        elems[index] = val;
+                        elems[index] = stored_val;
                     }
                     let rem = match &mut self.heap.get_object_mut(remaining_cell).kind {
                         ObjectKind::PromiseAllCounter(c) => {
@@ -4794,12 +5204,16 @@ impl Runtime {
                         _ => 1,
                     };
                     if rem == 0 {
-                        self.call_value(
-                            resolve,
-                            JsValue::UNDEFINED,
-                            &[JsValue::from_object(values)],
-                        )
-                        .map(|_| JsValue::UNDEFINED)
+                        let out_arg = if mode == crate::gc::PromiseCombinatorMode::AnyReject {
+                            self.alloc_aggregate_error(
+                                JsValue::from_object(values),
+                                "All promises were rejected",
+                            )
+                        } else {
+                            JsValue::from_object(values)
+                        };
+                        self.call_value(resolve, JsValue::UNDEFINED, &[out_arg])
+                            .map(|_| JsValue::UNDEFINED)
                     } else {
                         Ok(JsValue::UNDEFINED)
                     }
@@ -7838,6 +8252,9 @@ mod tests {
         let back_sym = rt.interner.intern("back");
         let wm_set = rt.get_property_sym(wm, set_sym).unwrap();
         let ws_add = rt.get_property_sym(ws, add_sym).unwrap();
+        // Stabilize GC threshold after intrinsic initialization so all 64
+        // ephemeron cycles are collected in the explicit `gc_collect()` below.
+        rt.gc_collect();
         for _ in 0..64 {
             let k = rt.alloc_ordinary_object();
             let v = rt.alloc_ordinary_object();

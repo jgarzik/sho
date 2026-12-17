@@ -55,6 +55,10 @@ pub enum PropKey {
 #[derive(Clone, Debug)]
 pub enum Pattern {
     Ident(String),
+    Member {
+        obj: Box<Expr>,
+        prop: MemberProp,
+    },
     Array {
         elems: Vec<Option<Pattern>>,
         rest: Option<Box<Pattern>>,

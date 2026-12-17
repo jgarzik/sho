@@ -54,10 +54,40 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     );
 
     // Global functions
-    define_method(rt, global, "parseInt", NativeFn::ParseInt, 2);
-    define_method(rt, global, "parseFloat", NativeFn::ParseFloat, 1);
+    let parse_int_fn = rt.alloc_native_fn("parseInt", NativeFn::ParseInt, 2, false);
+    define_data(
+        rt,
+        global,
+        "parseInt",
+        JsValue::from_object(parse_int_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    let parse_float_fn = rt.alloc_native_fn("parseFloat", NativeFn::ParseFloat, 1, false);
+    define_data(
+        rt,
+        global,
+        "parseFloat",
+        JsValue::from_object(parse_float_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_method(rt, global, "isNaN", NativeFn::IsNaN, 1);
     define_method(rt, global, "isFinite", NativeFn::IsFinite, 1);
+    define_method(rt, global, "encodeURI", NativeFn::EncodeURI, 1);
+    define_method(
+        rt,
+        global,
+        "encodeURIComponent",
+        NativeFn::EncodeURIComponent,
+        1,
+    );
+    define_method(rt, global, "decodeURI", NativeFn::DecodeURI, 1);
+    define_method(
+        rt,
+        global,
+        "decodeURIComponent",
+        NativeFn::DecodeURIComponent,
+        1,
+    );
     let eval_fn = rt.alloc_native_fn("eval", NativeFn::Eval, 1, false);
     rt.intrinsics.eval_fn = eval_fn;
     define_data(
@@ -176,6 +206,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     );
     define_method(rt, obj_ctor, "hasOwn", NativeFn::ObjectHasOwn, 2);
     define_method(rt, obj_ctor, "is", NativeFn::ObjectIs, 2);
+    define_method(rt, obj_ctor, "groupBy", NativeFn::ObjectGroupBy, 2);
     define_method(
         rt,
         obj_proto,
@@ -198,7 +229,42 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         1,
     );
     define_method(rt, obj_proto, "toString", NativeFn::ObjectProtoToString, 0);
+    define_method(
+        rt,
+        obj_proto,
+        "toLocaleString",
+        NativeFn::ObjectProtoToLocaleString,
+        0,
+    );
     define_method(rt, obj_proto, "valueOf", NativeFn::ObjectProtoValueOf, 0);
+    define_method(
+        rt,
+        obj_proto,
+        "__defineGetter__",
+        NativeFn::ObjectProtoDefineGetter,
+        2,
+    );
+    define_method(
+        rt,
+        obj_proto,
+        "__defineSetter__",
+        NativeFn::ObjectProtoDefineSetter,
+        2,
+    );
+    define_method(
+        rt,
+        obj_proto,
+        "__lookupGetter__",
+        NativeFn::ObjectProtoLookupGetter,
+        1,
+    );
+    define_method(
+        rt,
+        obj_proto,
+        "__lookupSetter__",
+        NativeFn::ObjectProtoLookupSetter,
+        1,
+    );
     define_data(
         rt,
         global,
@@ -216,6 +282,36 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, fn_proto, "apply", NativeFn::FunctionProtoApply, 2);
     define_method(rt, fn_proto, "bind", NativeFn::FunctionProtoBind, 1);
     define_method(rt, fn_proto, "toString", NativeFn::FunctionProtoToString, 0);
+    // %ThrowTypeError% intrinsic installed as `{ get, set }` for `caller` & `arguments`
+    let throw_te = rt.heap.alloc_object(JsObject::new_function(
+        Some(fn_proto),
+        JsFunction::Native {
+            func: NativeFn::ThrowTypeError,
+            arity: 0,
+            is_constructor: false,
+            name: crate::intern::SYM_EMPTY,
+        },
+    ));
+    let throw_te_val = JsValue::from_object(throw_te);
+    for prop in ["caller", "arguments"] {
+        let sym = rt.interner.intern(prop);
+        rt.define_own_accessor_property(
+            fn_proto,
+            sym,
+            throw_te_val,
+            throw_te_val,
+            PropertyAttrs::accessor(false, true),
+        );
+    }
+    let empty_s = rt.alloc_string(String::new());
+    rt.define_own_data_property(
+        throw_te,
+        SYM_LENGTH,
+        JsValue::from_number(0.0),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    rt.define_own_data_property(throw_te, SYM_NAME, empty_s, PropertyAttrs::CONST_HIDDEN);
+    rt.heap.get_object_mut(throw_te).extensible = false;
     let has_inst_fn = rt.alloc_native_fn(
         "[Symbol.hasInstance]",
         NativeFn::FunctionProtoHasInstance,
@@ -243,6 +339,15 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, arr_ctor, "isArray", NativeFn::ArrayIsArray, 1);
     define_method(rt, arr_ctor, "from", NativeFn::ArrayFrom, 1);
     define_method(rt, arr_ctor, "of", NativeFn::ArrayOf, 0);
+    let arr_species =
+        rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
+    rt.define_own_accessor_property(
+        arr_ctor,
+        SYM_WK_SPECIES,
+        JsValue::from_object(arr_species),
+        JsValue::UNDEFINED,
+        PropertyAttrs::accessor(false, true),
+    );
     for (name, func, arity) in [
         ("push", NativeFn::ArrayProtoPush, 1),
         ("pop", NativeFn::ArrayProtoPop, 0),
@@ -280,6 +385,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("keys", NativeFn::ArrayProtoKeys, 0),
         ("entries", NativeFn::ArrayProtoEntries, 0),
         ("toString", NativeFn::ArrayProtoToString, 0),
+        ("toLocaleString", NativeFn::ArrayProtoToLocaleString, 0),
     ] {
         define_method(rt, arr_proto, name, func, arity);
     }
@@ -351,6 +457,12 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("replaceAll", NativeFn::StringProtoReplaceAll, 2),
         ("padStart", NativeFn::StringProtoPadStart, 1),
         ("padEnd", NativeFn::StringProtoPadEnd, 1),
+        ("at", NativeFn::StringProtoAt, 1),
+        ("isWellFormed", NativeFn::StringProtoIsWellFormed, 0),
+        ("toWellFormed", NativeFn::StringProtoToWellFormed, 0),
+        ("localeCompare", NativeFn::StringProtoLocaleCompare, 1),
+        ("toLocaleLowerCase", NativeFn::StringProtoToLowerCase, 0),
+        ("toLocaleUpperCase", NativeFn::StringProtoToUpperCase, 0),
         ("toString", NativeFn::StringProtoToString, 0),
         ("valueOf", NativeFn::StringProtoToString, 0),
     ] {
@@ -386,8 +498,20 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         NativeFn::NumberIsSafeInteger,
         1,
     );
-    define_method(rt, num_ctor, "parseInt", NativeFn::ParseInt, 2);
-    define_method(rt, num_ctor, "parseFloat", NativeFn::ParseFloat, 1);
+    define_data(
+        rt,
+        num_ctor,
+        "parseInt",
+        JsValue::from_object(parse_int_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    define_data(
+        rt,
+        num_ctor,
+        "parseFloat",
+        JsValue::from_object(parse_float_fn),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
     define_data(
         rt,
         num_ctor,
@@ -445,7 +569,28 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::CONST_HIDDEN,
     );
     define_method(rt, num_proto, "toFixed", NativeFn::NumberProtoToFixed, 1);
+    define_method(
+        rt,
+        num_proto,
+        "toExponential",
+        NativeFn::NumberProtoToExponential,
+        1,
+    );
+    define_method(
+        rt,
+        num_proto,
+        "toPrecision",
+        NativeFn::NumberProtoToPrecision,
+        1,
+    );
     define_method(rt, num_proto, "toString", NativeFn::NumberProtoToString, 1);
+    define_method(
+        rt,
+        num_proto,
+        "toLocaleString",
+        NativeFn::NumberProtoToLocaleString,
+        0,
+    );
     define_method(rt, num_proto, "valueOf", NativeFn::NumberProtoValueOf, 0);
     define_data(
         rt,
@@ -457,7 +602,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
 
     // `BigInt` & `BigInt.prototype`
     let bi_proto = rt.intrinsics.bigint_proto;
-    let bi_ctor = rt.alloc_native_fn("BigInt", NativeFn::BigIntCtor, 1, false);
+    let bi_ctor = rt.alloc_native_fn("BigInt", NativeFn::BigIntCtor, 1, true);
     link_ctor_proto(rt, bi_ctor, bi_proto);
     define_method(rt, bi_ctor, "asIntN", NativeFn::BigIntAsIntN, 2);
     define_method(rt, bi_ctor, "asUintN", NativeFn::BigIntAsUintN, 2);
@@ -502,10 +647,13 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     // `Math`
     let math = rt.alloc_object_with_proto(Some(obj_proto));
     for (name, val) in [
-        ("PI", std::f64::consts::PI),
         ("E", std::f64::consts::E),
-        ("LN2", std::f64::consts::LN_2),
         ("LN10", std::f64::consts::LN_10),
+        ("LN2", std::f64::consts::LN_2),
+        ("LOG10E", std::f64::consts::LOG10_E),
+        ("LOG2E", std::f64::consts::LOG2_E),
+        ("PI", std::f64::consts::PI),
+        ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
         ("SQRT2", std::f64::consts::SQRT_2),
     ] {
         define_data(
@@ -517,24 +665,42 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         );
     }
     for (name, func, arity) in [
-        ("floor", NativeFn::MathFloor, 1),
-        ("ceil", NativeFn::MathCeil, 1),
-        ("round", NativeFn::MathRound, 1),
-        ("trunc", NativeFn::MathTrunc, 1),
         ("abs", NativeFn::MathAbs, 1),
-        ("sqrt", NativeFn::MathSqrt, 1),
-        ("pow", NativeFn::MathPow, 2),
-        ("min", NativeFn::MathMin, 2),
-        ("max", NativeFn::MathMax, 2),
-        ("sign", NativeFn::MathSign, 1),
+        ("acos", NativeFn::MathAcos, 1),
+        ("acosh", NativeFn::MathAcosh, 1),
+        ("asin", NativeFn::MathAsin, 1),
+        ("asinh", NativeFn::MathAsinh, 1),
+        ("atan", NativeFn::MathAtan, 1),
+        ("atan2", NativeFn::MathAtan2, 2),
+        ("atanh", NativeFn::MathAtanh, 1),
+        ("cbrt", NativeFn::MathCbrt, 1),
+        ("ceil", NativeFn::MathCeil, 1),
         ("clz32", NativeFn::MathClz32, 1),
-        ("imul", NativeFn::MathImul, 2),
-        ("fround", NativeFn::MathFround, 1),
-        ("sin", NativeFn::MathSin, 1),
         ("cos", NativeFn::MathCos, 1),
-        ("tan", NativeFn::MathTan, 1),
-        ("log", NativeFn::MathLog, 1),
+        ("cosh", NativeFn::MathCosh, 1),
         ("exp", NativeFn::MathExp, 1),
+        ("expm1", NativeFn::MathExpm1, 1),
+        ("f16round", NativeFn::MathF16round, 1),
+        ("floor", NativeFn::MathFloor, 1),
+        ("fround", NativeFn::MathFround, 1),
+        ("hypot", NativeFn::MathHypot, 2),
+        ("imul", NativeFn::MathImul, 2),
+        ("log", NativeFn::MathLog, 1),
+        ("log1p", NativeFn::MathLog1p, 1),
+        ("log10", NativeFn::MathLog10, 1),
+        ("log2", NativeFn::MathLog2, 1),
+        ("max", NativeFn::MathMax, 2),
+        ("min", NativeFn::MathMin, 2),
+        ("pow", NativeFn::MathPow, 2),
+        ("random", NativeFn::MathRandom, 0),
+        ("round", NativeFn::MathRound, 1),
+        ("sign", NativeFn::MathSign, 1),
+        ("sin", NativeFn::MathSin, 1),
+        ("sinh", NativeFn::MathSinh, 1),
+        ("sqrt", NativeFn::MathSqrt, 1),
+        ("tan", NativeFn::MathTan, 1),
+        ("tanh", NativeFn::MathTanh, 1),
+        ("trunc", NativeFn::MathTrunc, 1),
     ] {
         define_method(rt, math, name, func, arity);
     }
@@ -563,40 +729,76 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     // `Error` and standard subclasses
     let err_proto = rt.intrinsics.error_proto;
     define_method(rt, err_proto, "toString", NativeFn::ErrorProtoToString, 0);
-    for (name, func, proto) in [
-        ("Error", NativeFn::ErrorCtor, rt.intrinsics.error_proto),
+    let err_ctor = rt.alloc_native_fn("Error", NativeFn::ErrorCtor, 1, true);
+    link_ctor_proto(rt, err_ctor, err_proto);
+    define_method(rt, err_ctor, "isError", NativeFn::ErrorIsError, 1);
+    let err_name_val = rt.alloc_string("Error".to_owned());
+    rt.define_own_data_property(
+        err_proto,
+        SYM_NAME,
+        err_name_val,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    let err_empty_val = rt.alloc_string(String::new());
+    rt.define_own_data_property(
+        err_proto,
+        SYM_MESSAGE,
+        err_empty_val,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    define_data(
+        rt,
+        global,
+        "Error",
+        JsValue::from_object(err_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    for (name, func, arity, proto) in [
         (
             "TypeError",
             NativeFn::TypeErrorCtor,
+            1u32,
             rt.intrinsics.type_error_proto,
         ),
         (
             "ReferenceError",
             NativeFn::ReferenceErrorCtor,
+            1,
             rt.intrinsics.reference_error_proto,
         ),
         (
             "SyntaxError",
             NativeFn::SyntaxErrorCtor,
+            1,
             rt.intrinsics.syntax_error_proto,
         ),
         (
             "RangeError",
             NativeFn::RangeErrorCtor,
+            1,
             rt.intrinsics.range_error_proto,
         ),
         (
             "URIError",
             NativeFn::UriErrorCtor,
+            1,
             rt.intrinsics.uri_error_proto,
         ),
         (
             "EvalError",
             NativeFn::EvalErrorCtor,
+            1,
             rt.intrinsics.eval_error_proto,
         ),
+        (
+            "AggregateError",
+            NativeFn::AggregateErrorCtor,
+            2,
+            rt.intrinsics.aggregate_error_proto,
+        ),
     ] {
-        let ctor = rt.alloc_native_fn(name, func, 1, true);
+        let ctor = rt.alloc_native_fn(name, func, arity, true);
+        rt.heap.get_object_mut(ctor).proto = Some(err_ctor);
         link_ctor_proto(rt, ctor, proto);
         let name_val = rt.alloc_string(name.to_owned());
         let empty_val = rt.alloc_string(String::new());
@@ -615,6 +817,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     let map_proto = rt.intrinsics.map_proto;
     let map_ctor = rt.alloc_native_fn("Map", NativeFn::MapCtor, 0, true);
     link_ctor_proto(rt, map_ctor, map_proto);
+    define_method(rt, map_ctor, "groupBy", NativeFn::MapGroupBy, 2);
     let map_species =
         rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
     rt.define_own_accessor_property(
@@ -650,6 +853,15 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(map_entries_fn),
         PropertyAttrs::METHOD_DEFAULT,
     );
+    let map_size_get = rt.alloc_native_fn("get size", NativeFn::MapProtoGetSize, 0, false);
+    let sym_size = rt.interner.intern("size");
+    rt.define_own_accessor_property(
+        map_proto,
+        sym_size,
+        JsValue::from_object(map_size_get),
+        JsValue::UNDEFINED,
+        PropertyAttrs::accessor(false, true),
+    );
     define_to_string_tag(rt, map_proto, "Map");
     define_data(
         rt,
@@ -678,6 +890,17 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("clear", NativeFn::SetProtoClear, 0),
         ("forEach", NativeFn::SetProtoForEach, 1),
         ("entries", NativeFn::SetProtoEntries, 0),
+        ("union", NativeFn::SetProtoUnion, 1),
+        ("intersection", NativeFn::SetProtoIntersection, 1),
+        ("difference", NativeFn::SetProtoDifference, 1),
+        (
+            "symmetricDifference",
+            NativeFn::SetProtoSymmetricDifference,
+            1,
+        ),
+        ("isSubsetOf", NativeFn::SetProtoIsSubsetOf, 1),
+        ("isSupersetOf", NativeFn::SetProtoIsSupersetOf, 1),
+        ("isDisjointFrom", NativeFn::SetProtoIsDisjointFrom, 1),
     ] {
         define_method(rt, set_proto, name, func, arity);
     }
@@ -701,6 +924,14 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         SYM_WK_ITERATOR,
         JsValue::from_object(set_values_fn),
         PropertyAttrs::METHOD_DEFAULT,
+    );
+    let set_size_get = rt.alloc_native_fn("get size", NativeFn::SetProtoGetSize, 0, false);
+    rt.define_own_accessor_property(
+        set_proto,
+        sym_size,
+        JsValue::from_object(set_size_get),
+        JsValue::UNDEFINED,
+        PropertyAttrs::accessor(false, true),
     );
     define_to_string_tag(rt, set_proto, "Set");
     define_data(
@@ -798,8 +1029,68 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
-    // `%IteratorPrototype%` and built-in iterator prototypes
+    // `Iterator`, `%IteratorPrototype%`, `%IteratorHelperPrototype%`,
+    // `%WrapForValidIteratorPrototype%`, and built-in iterator prototypes
     let iter_proto = rt.intrinsics.iterator_proto;
+    let iter_ctor = rt.alloc_native_fn("Iterator", NativeFn::IteratorCtor, 0, true);
+    rt.intrinsics.iterator_ctor = iter_ctor;
+    rt.define_own_data_property(
+        iter_ctor,
+        SYM_PROTOTYPE,
+        JsValue::from_object(iter_proto),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_method(rt, iter_ctor, "from", NativeFn::IteratorFrom, 1);
+    define_data(
+        rt,
+        global,
+        "Iterator",
+        JsValue::from_object(iter_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    let iter_ctor_get = rt.alloc_native_fn(
+        "get constructor",
+        NativeFn::IteratorProtoConstructorGet,
+        0,
+        false,
+    );
+    let saved_iter_acc = rt.shadow.sp();
+    let _ = rt.shadow.push(JsValue::from_object(iter_ctor_get));
+    let iter_ctor_set = rt.alloc_native_fn(
+        "set constructor",
+        NativeFn::IteratorProtoConstructorSet,
+        1,
+        false,
+    );
+    rt.define_own_accessor_property(
+        iter_proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(iter_ctor_get),
+        JsValue::from_object(iter_ctor_set),
+        PropertyAttrs::accessor(false, true),
+    );
+    rt.shadow.pop_to(saved_iter_acc);
+    let iter_tag_get = rt.alloc_native_fn(
+        "get [Symbol.toStringTag]",
+        NativeFn::IteratorProtoToStringTagGet,
+        0,
+        false,
+    );
+    let _ = rt.shadow.push(JsValue::from_object(iter_tag_get));
+    let iter_tag_set = rt.alloc_native_fn(
+        "set [Symbol.toStringTag]",
+        NativeFn::IteratorProtoToStringTagSet,
+        1,
+        false,
+    );
+    rt.define_own_accessor_property(
+        iter_proto,
+        SYM_WK_TO_STRING_TAG,
+        JsValue::from_object(iter_tag_get),
+        JsValue::from_object(iter_tag_set),
+        PropertyAttrs::accessor(false, true),
+    );
+    rt.shadow.pop_to(saved_iter_acc);
     let iter_self_fn = rt.alloc_native_fn(
         "[Symbol.iterator]",
         NativeFn::IteratorProtoIterator,
@@ -811,6 +1102,52 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         SYM_WK_ITERATOR,
         JsValue::from_object(iter_self_fn),
         PropertyAttrs::METHOD_DEFAULT,
+    );
+    for (name, func, arity) in [
+        ("map", NativeFn::IteratorProtoMap, 1),
+        ("filter", NativeFn::IteratorProtoFilter, 1),
+        ("take", NativeFn::IteratorProtoTake, 1),
+        ("drop", NativeFn::IteratorProtoDrop, 1),
+        ("flatMap", NativeFn::IteratorProtoFlatMap, 1),
+        ("reduce", NativeFn::IteratorProtoReduce, 1),
+        ("toArray", NativeFn::IteratorProtoToArray, 0),
+        ("forEach", NativeFn::IteratorProtoForEach, 1),
+        ("some", NativeFn::IteratorProtoSome, 1),
+        ("every", NativeFn::IteratorProtoEvery, 1),
+        ("find", NativeFn::IteratorProtoFind, 1),
+    ] {
+        define_method(rt, iter_proto, name, func, arity);
+    }
+    let iter_helper_proto = rt.intrinsics.iterator_helper_proto;
+    define_method(
+        rt,
+        iter_helper_proto,
+        "next",
+        NativeFn::IteratorHelperProtoNext,
+        0,
+    );
+    define_method(
+        rt,
+        iter_helper_proto,
+        "return",
+        NativeFn::IteratorHelperProtoReturn,
+        0,
+    );
+    define_to_string_tag(rt, iter_helper_proto, "Iterator Helper");
+    let wrap_iter_proto = rt.intrinsics.wrap_for_valid_iterator_proto;
+    define_method(
+        rt,
+        wrap_iter_proto,
+        "next",
+        NativeFn::WrapForValidIterProtoNext,
+        0,
+    );
+    define_method(
+        rt,
+        wrap_iter_proto,
+        "return",
+        NativeFn::WrapForValidIterProtoReturn,
+        0,
     );
     for (proto, next_fn, tag) in [
         (
@@ -1001,7 +1338,17 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, prom_ctor, "resolve", NativeFn::PromiseResolve, 1);
     define_method(rt, prom_ctor, "reject", NativeFn::PromiseReject, 1);
     define_method(rt, prom_ctor, "all", NativeFn::PromiseAll, 1);
+    define_method(rt, prom_ctor, "allSettled", NativeFn::PromiseAllSettled, 1);
+    define_method(rt, prom_ctor, "any", NativeFn::PromiseAny, 1);
     define_method(rt, prom_ctor, "race", NativeFn::PromiseRace, 1);
+    define_method(
+        rt,
+        prom_ctor,
+        "withResolvers",
+        NativeFn::PromiseWithResolvers,
+        0,
+    );
+    define_method(rt, prom_ctor, "try", NativeFn::PromiseTry, 1);
     let prom_species =
         rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
     rt.define_own_accessor_property(
@@ -1025,7 +1372,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
 
     // `Symbol` & `Symbol.prototype`
     let sym_proto = rt.intrinsics.symbol_proto;
-    let sym_ctor = rt.alloc_native_fn("Symbol", NativeFn::SymbolCtor, 0, false);
+    let sym_ctor = rt.alloc_native_fn("Symbol", NativeFn::SymbolCtor, 0, true);
     link_ctor_proto(rt, sym_ctor, sym_proto);
     define_method(rt, sym_ctor, "for", NativeFn::SymbolFor, 1);
     define_method(rt, sym_ctor, "keyFor", NativeFn::SymbolKeyFor, 1);
@@ -1196,6 +1543,7 @@ pub fn call_native(
             if let Some(compiler) = rt.eval_compiler {
                 let fn_val = compiler(rt, &src, false)?;
                 if let Some(fn_ref) = fn_val.as_object_ref() {
+                    let saved = root_value(rt, fn_val)?;
                     let anon = rt.alloc_string("anonymous".to_owned());
                     rt.define_own_data_property(
                         fn_ref,
@@ -1203,6 +1551,7 @@ pub fn call_native(
                         anon,
                         PropertyAttrs::new(false, false, true),
                     );
+                    rt.shadow.pop_to(saved);
                 }
                 Ok(fn_val)
             } else {
@@ -1296,24 +1645,27 @@ pub fn call_native(
         }
         NativeFn::WasmValidate => crate::wasm_api::wasm_validate(rt, arg(0)),
         NativeFn::WasmCompile => crate::wasm_api::wasm_compile(rt, arg(0)),
-        NativeFn::WasmInstantiate => crate::wasm_api::wasm_instantiate(rt, arg(0)),
+        NativeFn::WasmInstantiate => crate::wasm_api::wasm_instantiate(rt, arg(0), arg(1)),
         NativeFn::WasmCompileErrorCtor => crate::wasm_api::wasm_error_ctor(
             rt,
             rt.intrinsics.wasm_compile_error_proto,
             "CompileError",
             arg(0),
+            arg(1),
         ),
         NativeFn::WasmLinkErrorCtor => crate::wasm_api::wasm_error_ctor(
             rt,
             rt.intrinsics.wasm_link_error_proto,
             "LinkError",
             arg(0),
+            arg(1),
         ),
         NativeFn::WasmRuntimeErrorCtor => crate::wasm_api::wasm_error_ctor(
             rt,
             rt.intrinsics.wasm_runtime_error_proto,
             "RuntimeError",
             arg(0),
+            arg(1),
         ),
         NativeFn::WasmModuleCtor => crate::wasm_api::wasm_module_ctor(rt, is_construct, arg(0)),
         NativeFn::WasmModuleExports => crate::wasm_api::wasm_module_exports(rt, arg(0)),
@@ -1321,7 +1673,9 @@ pub fn call_native(
         NativeFn::WasmModuleCustomSections => {
             crate::wasm_api::wasm_module_custom_sections(rt, arg(0), arg(1))
         }
-        NativeFn::WasmInstanceCtor => crate::wasm_api::wasm_instance_ctor(rt, is_construct, arg(0)),
+        NativeFn::WasmInstanceCtor => {
+            crate::wasm_api::wasm_instance_ctor(rt, is_construct, arg(0), arg(1))
+        }
         NativeFn::WasmMemoryCtor => crate::wasm_api::wasm_memory_ctor(rt, is_construct, arg(0)),
         NativeFn::WasmMemoryProtoGetBuffer => crate::wasm_api::wasm_memory_get_buffer(rt, this_arg),
         NativeFn::WasmMemoryProtoGrow => crate::wasm_api::wasm_memory_grow(rt, this_arg, arg(0)),
@@ -1622,21 +1976,43 @@ pub fn call_native(
             Ok(out_val)
         }
         NativeFn::ObjectAssign => {
-            let target = arg(0);
-            if target.is_nullish() {
-                rt.throw_type_error("Cannot convert undefined or null to object");
-                return Err(JsThrow);
-            }
-            for &src in args.iter().skip(1) {
-                if let Some(src_ref) = src.as_object_ref() {
-                    let keys = rt.own_enumerable_property_keys(src_ref)?;
-                    for sym in keys {
-                        let val = rt.get_property_sym(src, sym)?;
-                        rt.set_property_sym(target, sym, val, true)?;
+            let target = to_object_for_array_method(rt, arg(0))?;
+            let saved = root_value(rt, target)?;
+            let res = (|| -> JsResult<JsValue> {
+                for &raw_src in args.iter().skip(1) {
+                    if raw_src.is_nullish() {
+                        continue;
                     }
+                    let src = to_object_for_array_method(rt, raw_src)?;
+                    let src_ref = src.as_object_ref().unwrap();
+                    let s_sp = root_value(rt, src)?;
+                    let keys_res = rt.own_enumerable_property_keys(src_ref);
+                    let keys = match keys_res {
+                        Ok(k) => k,
+                        Err(e) => {
+                            rt.shadow.pop_to(s_sp);
+                            return Err(e);
+                        }
+                    };
+                    for sym in keys {
+                        let val = match rt.get_property_sym(src, sym) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                rt.shadow.pop_to(s_sp);
+                                return Err(e);
+                            }
+                        };
+                        if let Err(e) = rt.set_property_sym(target, sym, val, true) {
+                            rt.shadow.pop_to(s_sp);
+                            return Err(e);
+                        }
+                    }
+                    rt.shadow.pop_to(s_sp);
                 }
-            }
-            Ok(target)
+                Ok(target)
+            })();
+            rt.shadow.pop_to(saved);
+            res
         }
         NativeFn::ObjectFreeze => {
             let v = arg(0);
@@ -1749,6 +2125,7 @@ pub fn call_native(
             Ok(JsValue::from_bool(!desc.is_undefined()))
         }
         NativeFn::ObjectIs => Ok(JsValue::from_bool(rt.same_value(arg(0), arg(1)))),
+        NativeFn::ObjectGroupBy => crate::es_modern::object_group_by(rt, arg(0), arg(1)),
         NativeFn::ObjectProtoHasOwnProperty => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("Cannot convert undefined or null to object");
@@ -1865,6 +2242,7 @@ pub fn call_native(
             } else if let Some(r) = this_arg.as_object_ref() {
                 match &rt.heap.get_object(r).kind {
                     ObjectKind::Array(_) => "Array".to_owned(),
+                    ObjectKind::Arguments => "Arguments".to_owned(),
                     ObjectKind::Function(_) => "Function".to_owned(),
                     ObjectKind::Error { .. } => "Error".to_owned(),
                     ObjectKind::Map(_) => "Map".to_owned(),
@@ -4133,6 +4511,9 @@ pub fn call_native(
         NativeFn::MathFround => Ok(JsValue::from_number(
             f64::from(rt.to_number(arg(0))? as f32),
         )),
+        NativeFn::MathF16round => Ok(JsValue::from_number(crate::typed_array::f16_round(
+            rt.to_number(arg(0))?,
+        ))),
         NativeFn::MathSin => Ok(JsValue::from_number(rt.to_number(arg(0))?.sin())),
         NativeFn::MathCos => Ok(JsValue::from_number(rt.to_number(arg(0))?.cos())),
         NativeFn::MathTan => Ok(JsValue::from_number(rt.to_number(arg(0))?.tan())),
@@ -4150,28 +4531,57 @@ pub fn call_native(
         }
 
         // ---- Errors ----
-        NativeFn::ErrorCtor => make_error_instance(rt, rt.intrinsics.error_proto, "Error", arg(0)),
-        NativeFn::TypeErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.type_error_proto, "TypeError", arg(0))
-        }
-        NativeFn::ReferenceErrorCtor => make_error_instance(
+        NativeFn::ErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.error_proto,
+            "Error",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::TypeErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.type_error_proto,
+            "TypeError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::ReferenceErrorCtor => crate::es_modern::make_error_instance(
             rt,
             rt.intrinsics.reference_error_proto,
             "ReferenceError",
             arg(0),
+            arg(1),
         ),
-        NativeFn::SyntaxErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.syntax_error_proto, "SyntaxError", arg(0))
-        }
-        NativeFn::RangeErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.range_error_proto, "RangeError", arg(0))
-        }
-        NativeFn::UriErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.uri_error_proto, "URIError", arg(0))
-        }
-        NativeFn::EvalErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.eval_error_proto, "EvalError", arg(0))
-        }
+        NativeFn::SyntaxErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.syntax_error_proto,
+            "SyntaxError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::RangeErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.range_error_proto,
+            "RangeError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::UriErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.uri_error_proto,
+            "URIError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::EvalErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.eval_error_proto,
+            "EvalError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::AggregateErrorCtor => crate::es_modern::aggregate_error_ctor(rt, args),
+        NativeFn::ErrorIsError => Ok(crate::es_modern::error_is_error(rt, arg(0))),
         NativeFn::ErrorProtoToString => {
             if !this_arg.is_object() {
                 rt.throw_type_error("Error.prototype.toString requires an object");
@@ -4423,6 +4833,7 @@ pub fn call_native(
         NativeFn::MapProtoKeys => create_map_iterator(rt, this_arg, IterKind::MapKeys),
         NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
         NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
+        NativeFn::MapGroupBy => crate::es_modern::map_group_by(rt, arg(0), arg(1)),
         NativeFn::SetCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Set requires 'new'");
@@ -4597,7 +5008,84 @@ pub fn call_native(
         }
         NativeFn::SetProtoValues => create_set_iterator(rt, this_arg, IterKind::SetValues),
         NativeFn::SetProtoEntries => create_set_iterator(rt, this_arg, IterKind::SetEntries),
+        NativeFn::SetProtoUnion => crate::es_modern::set_proto_union(rt, this_arg, arg(0)),
+        NativeFn::SetProtoIntersection => {
+            crate::es_modern::set_proto_intersection(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoDifference => {
+            crate::es_modern::set_proto_difference(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoSymmetricDifference => {
+            crate::es_modern::set_proto_symmetric_difference(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoIsSubsetOf => {
+            crate::es_modern::set_proto_is_subset_of(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoIsSupersetOf => {
+            crate::es_modern::set_proto_is_superset_of(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoIsDisjointFrom => {
+            crate::es_modern::set_proto_is_disjoint_from(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorCtor => crate::es_modern::iterator_ctor(rt, is_construct),
+        NativeFn::IteratorFrom => crate::es_modern::iterator_from(rt, arg(0)),
+        NativeFn::IteratorProtoConstructorGet => {
+            Ok(crate::es_modern::iterator_proto_constructor_get(rt))
+        }
+        NativeFn::IteratorProtoConstructorSet => {
+            crate::es_modern::iterator_proto_constructor_set(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoToStringTagGet => {
+            Ok(crate::es_modern::iterator_proto_to_string_tag_get(rt))
+        }
+        NativeFn::IteratorProtoToStringTagSet => {
+            crate::es_modern::iterator_proto_to_string_tag_set(rt, this_arg, arg(0))
+        }
         NativeFn::IteratorProtoIterator => Ok(this_arg),
+        NativeFn::IteratorProtoMap => crate::es_modern::iterator_proto_map(rt, this_arg, arg(0)),
+        NativeFn::IteratorProtoFilter => {
+            crate::es_modern::iterator_proto_filter(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoTake => crate::es_modern::iterator_proto_take(rt, this_arg, arg(0)),
+        NativeFn::IteratorProtoDrop => crate::es_modern::iterator_proto_drop(rt, this_arg, arg(0)),
+        NativeFn::IteratorProtoFlatMap => {
+            crate::es_modern::iterator_proto_flat_map(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoReduce => {
+            crate::es_modern::iterator_proto_reduce(rt, this_arg, args)
+        }
+        NativeFn::IteratorProtoToArray => crate::es_modern::iterator_proto_to_array(rt, this_arg),
+        NativeFn::IteratorProtoForEach => {
+            crate::es_modern::iterator_proto_for_each(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoSome => crate::es_modern::iterator_proto_predicate(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::IterPredMode::Some,
+        ),
+        NativeFn::IteratorProtoEvery => crate::es_modern::iterator_proto_predicate(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::IterPredMode::Every,
+        ),
+        NativeFn::IteratorProtoFind => crate::es_modern::iterator_proto_predicate(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::IterPredMode::Find,
+        ),
+        NativeFn::IteratorHelperProtoNext => crate::es_modern::iterator_helper_next(rt, this_arg),
+        NativeFn::IteratorHelperProtoReturn => {
+            crate::es_modern::iterator_helper_return(rt, this_arg)
+        }
+        NativeFn::WrapForValidIterProtoNext => {
+            crate::es_modern::wrap_for_valid_iter_next(rt, this_arg)
+        }
+        NativeFn::WrapForValidIterProtoReturn => {
+            crate::es_modern::wrap_for_valid_iter_return(rt, this_arg)
+        }
         NativeFn::ArrayIterProtoNext => array_iterator_next(rt, this_arg),
         NativeFn::StringIterProtoNext => string_iterator_next(rt, this_arg),
         NativeFn::MapIterProtoNext => map_iterator_next(rt, this_arg),
@@ -5129,6 +5617,12 @@ pub fn call_native(
         | NativeFn::ArrayBufferIsView
         | NativeFn::ArrayBufferSpecies
         | NativeFn::ArrayBufferProtoByteLength
+        | NativeFn::ArrayBufferProtoMaxByteLength
+        | NativeFn::ArrayBufferProtoResizable
+        | NativeFn::ArrayBufferProtoDetached
+        | NativeFn::ArrayBufferProtoResize
+        | NativeFn::ArrayBufferProtoTransfer
+        | NativeFn::ArrayBufferProtoTransferToFixedLength
         | NativeFn::ArrayBufferProtoSlice
         | NativeFn::DataViewCtor
         | NativeFn::DataViewProtoBuffer
@@ -5140,6 +5634,7 @@ pub fn call_native(
         | NativeFn::DataViewGetUint16
         | NativeFn::DataViewGetInt32
         | NativeFn::DataViewGetUint32
+        | NativeFn::DataViewGetFloat16
         | NativeFn::DataViewGetFloat32
         | NativeFn::DataViewGetFloat64
         | NativeFn::DataViewGetBigInt64
@@ -5150,6 +5645,7 @@ pub fn call_native(
         | NativeFn::DataViewSetUint16
         | NativeFn::DataViewSetInt32
         | NativeFn::DataViewSetUint32
+        | NativeFn::DataViewSetFloat16
         | NativeFn::DataViewSetFloat32
         | NativeFn::DataViewSetFloat64
         | NativeFn::DataViewSetBigInt64
@@ -5175,6 +5671,8 @@ pub fn call_native(
         | NativeFn::TypedArrayProtoReduceRight
         | NativeFn::TypedArrayProtoFind
         | NativeFn::TypedArrayProtoFindIndex
+        | NativeFn::TypedArrayProtoFindLast
+        | NativeFn::TypedArrayProtoFindLastIndex
         | NativeFn::TypedArrayProtoEvery
         | NativeFn::TypedArrayProtoSome
         | NativeFn::TypedArrayProtoIncludes
@@ -5182,7 +5680,10 @@ pub fn call_native(
         | NativeFn::TypedArrayProtoLastIndexOf
         | NativeFn::TypedArrayProtoJoin
         | NativeFn::TypedArrayProtoReverse
+        | NativeFn::TypedArrayProtoToReversed
         | NativeFn::TypedArrayProtoSort
+        | NativeFn::TypedArrayProtoToSorted
+        | NativeFn::TypedArrayProtoWith
         | NativeFn::TypedArrayProtoAt
         | NativeFn::TypedArrayProtoKeys
         | NativeFn::TypedArrayProtoValues
@@ -5213,6 +5714,331 @@ pub fn call_native(
         NativeFn::Temporal(f) => {
             crate::temporal::call_temporal_native(rt, f, this_arg, args, is_construct)
         }
+        NativeFn::Test262EvalScript => {
+            let src = rt.to_string_rust(arg(0))?;
+            let Some(hook) = rt.eval_compiler else {
+                rt.throw_type_error("$262.evalScript unavailable");
+                return Err(JsThrow);
+            };
+            hook(rt, &src, false)
+        }
+        NativeFn::Test262DetachArrayBuffer => {
+            let ab_val = arg(0);
+            let Some(r) = ab_val.as_object_ref() else {
+                rt.throw_type_error("$262.detachArrayBuffer requires an ArrayBuffer");
+                return Err(JsThrow);
+            };
+            if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(r).kind {
+                if ab.wasm_memory.is_some() {
+                    rt.throw_type_error("Cannot detach a WebAssembly.Memory ArrayBuffer");
+                    return Err(JsThrow);
+                }
+                ab.detached = true;
+                ab.data = Vec::new();
+                Ok(JsValue::UNDEFINED)
+            } else {
+                rt.throw_type_error("$262.detachArrayBuffer requires a non-shared ArrayBuffer");
+                Err(JsThrow)
+            }
+        }
+        NativeFn::Test262Gc => {
+            rt.gc_collect();
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::EncodeURI => uri_encode(rt, arg(0), true),
+        NativeFn::EncodeURIComponent => uri_encode(rt, arg(0), false),
+        NativeFn::DecodeURI => uri_decode(rt, arg(0), true),
+        NativeFn::DecodeURIComponent => uri_decode(rt, arg(0), false),
+        NativeFn::ThrowTypeError => {
+            rt.throw_type_error("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them");
+            Err(JsThrow)
+        }
+        NativeFn::FunctionProtoNoop => Ok(JsValue::UNDEFINED),
+        NativeFn::ObjectProtoToLocaleString => {
+            let obj = to_object_for_array_method(rt, this_arg)?;
+            let saved = root_value(rt, obj)?;
+            let res = (|| -> JsResult<JsValue> {
+                let sym_to_str = rt.interner.intern("toString");
+                let fn_val = rt.get_property_sym(obj, sym_to_str)?;
+                rt.call_value(fn_val, obj, &[])
+            })();
+            rt.shadow.pop_to(saved);
+            res
+        }
+        NativeFn::ObjectProtoDefineGetter | NativeFn::ObjectProtoDefineSetter => {
+            let is_getter = func == NativeFn::ObjectProtoDefineGetter;
+            let obj = to_object_for_array_method(rt, this_arg)?;
+            let obj_ref = obj.as_object_ref().unwrap();
+            let saved = root_value(rt, obj)?;
+            let res = (|| -> JsResult<JsValue> {
+                let cb = arg(1);
+                if !rt.is_callable(cb) {
+                    rt.throw_type_error("Accessor must be a function");
+                    return Err(JsThrow);
+                }
+                let sym = rt.to_property_key(arg(0))?;
+                let desc = rt.alloc_ordinary_object();
+                let desc_ref = desc.as_object_ref().unwrap();
+                if rt.shadow.push(desc).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
+                let sym_enum = rt.interner.intern("enumerable");
+                let sym_conf = rt.interner.intern("configurable");
+                rt.define_own_data_property(desc_ref, sym_acc, cb, PropertyAttrs::DATA_DEFAULT);
+                rt.define_own_data_property(
+                    desc_ref,
+                    sym_enum,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                rt.define_own_data_property(
+                    desc_ref,
+                    sym_conf,
+                    JsValue::TRUE,
+                    PropertyAttrs::DATA_DEFAULT,
+                );
+                if !crate::proxy::mop_define_own_property(rt, obj_ref, sym, desc)? {
+                    rt.throw_type_error("Cannot define property");
+                    return Err(JsThrow);
+                }
+                Ok(JsValue::UNDEFINED)
+            })();
+            rt.shadow.pop_to(saved);
+            res
+        }
+        NativeFn::ObjectProtoLookupGetter | NativeFn::ObjectProtoLookupSetter => {
+            let is_getter = func == NativeFn::ObjectProtoLookupGetter;
+            let obj = to_object_for_array_method(rt, this_arg)?;
+            let saved = root_value(rt, obj)?;
+            let res = (|| -> JsResult<JsValue> {
+                let sym = rt.to_property_key(arg(0))?;
+                let sym_acc = rt.interner.intern(if is_getter { "get" } else { "set" });
+                let cur_slot = rt.shadow.sp();
+                if rt.shadow.push(obj).is_none() {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let mut cur = obj.as_object_ref();
+                let mut hops = 0usize;
+                while let Some(r) = cur {
+                    if hops > 512 {
+                        break;
+                    }
+                    hops += 1;
+                    rt.shadow.set(cur_slot, JsValue::from_object(r));
+                    let desc = crate::proxy::mop_get_own_property_descriptor(rt, r, sym)?;
+                    if !desc.is_undefined() {
+                        let d_sp = root_value(rt, desc)?;
+                        let got = rt.get_property_sym(desc, sym_acc);
+                        rt.shadow.pop_to(d_sp);
+                        return got;
+                    }
+                    cur = crate::proxy::mop_get_prototype_of(rt, r)?;
+                }
+                Ok(JsValue::UNDEFINED)
+            })();
+            rt.shadow.pop_to(saved);
+            res
+        }
+        NativeFn::MapProtoGetSize => {
+            if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::Map(m) = &rt.heap.get_object(r).kind
+            {
+                return Ok(JsValue::from_number(m.live_len as f64));
+            }
+            rt.throw_type_error("Method get Map.prototype.size called on incompatible receiver");
+            Err(JsThrow)
+        }
+        NativeFn::SetProtoGetSize => {
+            if let Some(r) = this_arg.as_object_ref()
+                && let ObjectKind::Set(s) = &rt.heap.get_object(r).kind
+            {
+                return Ok(JsValue::from_number(s.live_len as f64));
+            }
+            rt.throw_type_error("Method get Set.prototype.size called on incompatible receiver");
+            Err(JsThrow)
+        }
+        NativeFn::ArrayProtoToLocaleString => {
+            let obj = to_object_for_array_method(rt, this_arg)?;
+            let saved = root_value(rt, obj)?;
+            let res = (|| -> JsResult<JsValue> {
+                let len = length_of_array_like(rt, obj)?;
+                let sym_tls = rt.interner.intern("toLocaleString");
+                let mut out = String::new();
+                for i in 0..len {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let elem = array_like_get_index(rt, obj, i)?;
+                    if !elem.is_nullish() {
+                        let e_sp = root_value(rt, elem)?;
+                        let step_res = (|| -> JsResult<String> {
+                            let fn_val = rt.get_property_sym(elem, sym_tls)?;
+                            let s_val = rt.call_value(fn_val, elem, &[])?;
+                            rt.to_string_rust(s_val)
+                        })();
+                        rt.shadow.pop_to(e_sp);
+                        out.push_str(&step_res?);
+                    }
+                }
+                Ok(rt.alloc_string(out))
+            })();
+            rt.shadow.pop_to(saved);
+            res
+        }
+        NativeFn::StringProtoAt => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("String.prototype.at called on null or undefined");
+                return Err(JsThrow);
+            }
+            let s = rt.to_js_string(this_arg)?;
+            let len = s.utf16_len() as isize;
+            let rel = to_integer_or_infinity(rt.to_number(arg(0))?);
+            let k = if rel < 0.0 { (len as f64) + rel } else { rel };
+            if k < 0.0 || k >= (len as f64) {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let cu = s.code_unit_at(k as usize).unwrap_or(0);
+            Ok(rt.alloc_string(crate::js_string::JsString::from_code_unit(cu)))
+        }
+        NativeFn::StringProtoIsWellFormed => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("String.prototype.isWellFormed called on null or undefined");
+                return Err(JsThrow);
+            }
+            let s = rt.to_js_string(this_arg)?;
+            let units = s.to_utf16_vec();
+            Ok(JsValue::from_bool(is_utf16_well_formed(&units)))
+        }
+        NativeFn::StringProtoToWellFormed => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("String.prototype.toWellFormed called on null or undefined");
+                return Err(JsThrow);
+            }
+            let s = rt.to_js_string(this_arg)?;
+            let units = s.to_utf16_vec();
+            let fixed = to_utf16_well_formed(&units);
+            Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(fixed)))
+        }
+        NativeFn::StringProtoLocaleCompare => {
+            if this_arg.is_nullish() {
+                rt.throw_type_error("String.prototype.localeCompare called on null or undefined");
+                return Err(JsThrow);
+            }
+            let a = rt.to_js_string(this_arg)?.to_utf16_vec();
+            let b = rt.to_js_string(arg(0))?.to_utf16_vec();
+            let ord = match a.cmp(&b) {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            };
+            Ok(JsValue::from_number(ord))
+        }
+        NativeFn::NumberProtoToExponential => {
+            let n = unbox_number(rt, this_arg)?;
+            let f_arg = arg(0);
+            let f = if f_arg.is_undefined() {
+                None
+            } else {
+                let v = to_integer_or_infinity(rt.to_number(f_arg)?);
+                if !n.is_finite() {
+                    return Ok(rt.alloc_string(crate::value::format_number(n)));
+                }
+                if !(0.0..=100.0).contains(&v) {
+                    rt.throw_range_error("toExponential() argument must be between 0 and 100");
+                    return Err(JsThrow);
+                }
+                Some(v as usize)
+            };
+            if !n.is_finite() {
+                return Ok(rt.alloc_string(crate::value::format_number(n)));
+            }
+            Ok(rt.alloc_string(format_js_exponential(n, f)))
+        }
+        NativeFn::NumberProtoToPrecision => {
+            let n = unbox_number(rt, this_arg)?;
+            let p_arg = arg(0);
+            if p_arg.is_undefined() {
+                return Ok(rt.alloc_string(crate::value::format_number(n)));
+            }
+            let p = to_integer_or_infinity(rt.to_number(p_arg)?);
+            if !n.is_finite() {
+                return Ok(rt.alloc_string(crate::value::format_number(n)));
+            }
+            if !(1.0..=100.0).contains(&p) {
+                rt.throw_range_error("toPrecision() argument must be between 1 and 100");
+                return Err(JsThrow);
+            }
+            Ok(rt.alloc_string(format_js_precision(n, p as usize)))
+        }
+        NativeFn::NumberProtoToLocaleString => {
+            let n = unbox_number(rt, this_arg)?;
+            Ok(rt.alloc_string(crate::value::format_number(n)))
+        }
+        NativeFn::MathAcos => Ok(JsValue::from_number(rt.to_number(arg(0))?.acos())),
+        NativeFn::MathAcosh => Ok(JsValue::from_number(rt.to_number(arg(0))?.acosh())),
+        NativeFn::MathAsin => Ok(JsValue::from_number(rt.to_number(arg(0))?.asin())),
+        NativeFn::MathAsinh => Ok(JsValue::from_number(rt.to_number(arg(0))?.asinh())),
+        NativeFn::MathAtan => Ok(JsValue::from_number(rt.to_number(arg(0))?.atan())),
+        NativeFn::MathAtan2 => {
+            let y = rt.to_number(arg(0))?;
+            let x = rt.to_number(arg(1))?;
+            Ok(JsValue::from_number(y.atan2(x)))
+        }
+        NativeFn::MathAtanh => Ok(JsValue::from_number(rt.to_number(arg(0))?.atanh())),
+        NativeFn::MathCbrt => Ok(JsValue::from_number(rt.to_number(arg(0))?.cbrt())),
+        NativeFn::MathCosh => Ok(JsValue::from_number(rt.to_number(arg(0))?.cosh())),
+        NativeFn::MathExpm1 => Ok(JsValue::from_number(rt.to_number(arg(0))?.exp_m1())),
+        NativeFn::MathHypot => {
+            let mut vals = Vec::with_capacity(args.len());
+            for &a in args {
+                vals.push(rt.to_number(a)?);
+            }
+            let mut max_abs = 0.0_f64;
+            let mut has_nan = false;
+            for &v in &vals {
+                if v.is_infinite() {
+                    return Ok(JsValue::from_number(f64::INFINITY));
+                }
+                if v.is_nan() {
+                    has_nan = true;
+                } else {
+                    let a = v.abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+            }
+            if has_nan {
+                return Ok(JsValue::from_number(f64::NAN));
+            }
+            if max_abs == 0.0 {
+                return Ok(JsValue::from_number(0.0));
+            }
+            let mut sum = 0.0_f64;
+            for v in vals {
+                let s = v / max_abs;
+                sum += s * s;
+            }
+            Ok(JsValue::from_number(max_abs * sum.sqrt()))
+        }
+        NativeFn::MathLog1p => Ok(JsValue::from_number(rt.to_number(arg(0))?.ln_1p())),
+        NativeFn::MathLog10 => Ok(JsValue::from_number(rt.to_number(arg(0))?.log10())),
+        NativeFn::MathLog2 => Ok(JsValue::from_number(rt.to_number(arg(0))?.log2())),
+        NativeFn::MathRandom => {
+            // SplitMix64 -> 53-bit uniform IEEE-754 double in [0, 1).
+            rt.rng_state = rt.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rt.rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let unit = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            Ok(JsValue::from_number(unit))
+        }
+        NativeFn::MathSinh => Ok(JsValue::from_number(rt.to_number(arg(0))?.sinh())),
+        NativeFn::MathTanh => Ok(JsValue::from_number(rt.to_number(arg(0))?.tanh())),
         NativeFn::DateCtor
         | NativeFn::DateNow
         | NativeFn::DateParse
@@ -5321,7 +6147,21 @@ pub fn call_native(
         }
         NativeFn::PromiseSpecies => Ok(this_arg),
         NativeFn::PromiseAll => promise_all(rt, this_arg, arg(0)),
+        NativeFn::PromiseAllSettled => crate::es_modern::promise_combinator(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::CombinatorKind::AllSettled,
+        ),
+        NativeFn::PromiseAny => crate::es_modern::promise_combinator(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::CombinatorKind::Any,
+        ),
         NativeFn::PromiseRace => promise_race(rt, this_arg, arg(0)),
+        NativeFn::PromiseWithResolvers => crate::es_modern::promise_with_resolvers(rt, this_arg),
+        NativeFn::PromiseTry => crate::es_modern::promise_try(rt, this_arg, args),
         NativeFn::PromiseProtoThen => {
             let Some(p_ref) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Promise.prototype.then requires a Promise");
@@ -5383,6 +6223,10 @@ pub fn call_native(
             res
         }
         NativeFn::SymbolCtor => {
+            if is_construct {
+                rt.throw_type_error("Symbol is not a constructor");
+                return Err(JsThrow);
+            }
             let desc = if arg(0).is_undefined() {
                 None
             } else {
@@ -5436,6 +6280,7 @@ pub fn call_native(
         NativeFn::RegExpCtor => {
             crate::regexp_builtins::regexp_ctor(rt, arg(0), arg(1), is_construct)
         }
+        NativeFn::RegExpEscape => crate::regexp_builtins::regexp_escape(rt, arg(0)),
         NativeFn::RegExpSpecies => Ok(this_arg),
         NativeFn::RegExpProtoExec => {
             crate::regexp_builtins::regexp_proto_exec(rt, this_arg, arg(0))
@@ -5548,20 +6393,6 @@ fn is_concat_spreadable(rt: &mut Runtime, val: JsValue) -> JsResult<bool> {
     Ok(rt.heap.get_object(obj_ref).is_array())
 }
 
-fn make_error_instance(
-    rt: &mut Runtime,
-    proto: GcRef,
-    name: &str,
-    msg_arg: JsValue,
-) -> JsResult<JsValue> {
-    let msg = if msg_arg.is_undefined() {
-        String::new()
-    } else {
-        rt.to_string_rust(msg_arg)?
-    };
-    Ok(rt.alloc_error(proto, name, &msg))
-}
-
 fn map_rebuild_index(rt: &mut Runtime, r: GcRef, min_cap: usize) {
     let (live_len, hashed_entries): (usize, Vec<(u32, u64)>) = match &rt.heap.get_object(r).kind {
         ObjectKind::Map(m) => {
@@ -5629,7 +6460,7 @@ fn map_find(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<(usize, usize)> 
     }
 }
 
-fn map_get(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<JsValue> {
+pub(crate) fn map_get(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<JsValue> {
     let (_, entry_idx) = map_find(rt, r, key)?;
     match &rt.heap.get_object(r).kind {
         ObjectKind::Map(m) => m.entries[entry_idx].map(|(_, v)| v),
@@ -5650,7 +6481,7 @@ fn map_delete(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
     false
 }
 
-fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
+pub(crate) fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
     // Normalize -0.0 to +0.0 per ECMA-262 Map key semantics.
     if let Some(n) = key.as_number()
         && n == 0.0
@@ -5780,11 +6611,11 @@ fn set_find(rt: &mut Runtime, r: GcRef, val: JsValue) -> Option<(usize, usize)> 
     }
 }
 
-fn set_has(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
+pub(crate) fn set_has(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     set_find(rt, r, val).is_some()
 }
 
-fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
+pub(crate) fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     let Some((bucket_slot, entry_idx)) = set_find(rt, r, val) else {
         return false;
     };
@@ -5797,7 +6628,7 @@ fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     false
 }
 
-fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
+pub(crate) fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
     if let Some(n) = val.as_number()
         && n == 0.0
     {
@@ -5927,7 +6758,9 @@ fn length_of_array_like_u64(rt: &mut Runtime, obj: JsValue) -> JsResult<u64> {
     if let Some(r) = obj.as_object_ref() {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len() as u64),
-            ObjectKind::TypedArray(ta) => return Ok(ta.length as u64),
+            ObjectKind::TypedArray(ta) => {
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta) as u64);
+            }
             _ => {}
         }
     }
@@ -5946,7 +6779,9 @@ fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
     if let Some(r) = obj.as_object_ref() {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len()),
-            ObjectKind::TypedArray(ta) => return Ok(ta.length),
+            ObjectKind::TypedArray(ta) => {
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta));
+            }
             _ => {}
         }
     }
@@ -6031,7 +6866,9 @@ fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<
             let sym = rt.interner.intern(&idx.to_string());
             crate::proxy::mop_has_property(rt, obj_ref, sym)
         }
-        ObjectKind::TypedArray(ta) => Ok(idx < ta.length),
+        ObjectKind::TypedArray(ta) => {
+            Ok(idx < crate::typed_array::typed_array_effective_len(&rt.heap, *ta))
+        }
         ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
             let s_ref = inner.as_string_ref().unwrap();
             if idx < rt.heap.get_string(s_ref).utf16_len() {
@@ -6054,7 +6891,7 @@ fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<
             if let Some(sym) = rt.interner.lookup_usize(idx) {
                 return crate::proxy::mop_has_property(rt, obj_ref, sym);
             }
-            if !proto_chain_has_proxy_or_host(rt, obj_ref) {
+            if !proto_chain_has_indexed_or_exotic(rt, obj_ref) {
                 return Ok(false);
             }
             let sym = rt.interner.intern(&idx.to_string());
@@ -6417,7 +7254,14 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     let target_val = JsValue::from_object(target_ref);
     let len = match &rt.heap.get_object(target_ref).kind {
         ObjectKind::Array(elems) => elems.len(),
-        ObjectKind::TypedArray(ta) => ta.length,
+        ObjectKind::TypedArray(ta) => match crate::typed_array::typed_array_live_len(&rt.heap, *ta)
+        {
+            Some(n) => n,
+            None => {
+                rt.throw_type_error("TypedArray buffer is detached or out of bounds");
+                return Err(JsThrow);
+            }
+        },
         _ => {
             let lv = rt.get_property_sym(target_val, SYM_LENGTH)?;
             let lf = rt.to_number(lv)?;
@@ -6443,7 +7287,11 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     let elem = match &rt.heap.get_object(target_ref).kind {
         ObjectKind::Array(elems) => {
             let v = elems[idx];
-            if v.is_empty() { JsValue::UNDEFINED } else { v }
+            if v.is_empty() {
+                rt.get_property_val(target_val, JsValue::from_number(idx as f64))?
+            } else {
+                v
+            }
         }
         ObjectKind::TypedArray(_) => crate::typed_array::read_typed_array_elem(rt, target_ref, idx),
         _ => rt.get_property_val(target_val, JsValue::from_number(idx as f64))?,
@@ -6772,6 +7620,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
                 index,
                 resolve,
                 already_called,
+                mode: crate::gc::PromiseCombinatorMode::All,
             },
         ));
         let on_ful_val = JsValue::from_object(on_ful);
@@ -6901,6 +7750,374 @@ fn promise_race(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<
             let err = rt.pending_exception;
             rt.pending_exception = JsValue::UNDEFINED;
             return reject_promise_cap(rt, promise, reject, err, saved_sp);
+        }
+    }
+}
+
+/// Installs the opt-in Test262 `$262` host object on `globalThis` when
+/// requested by the Test262 harness (`\0TEST262_HOST\n` / `\0RESET_TEST262\n`).
+pub fn install_test262_host(rt: &mut Runtime) {
+    let host_obj = rt.alloc_object_with_proto(Some(rt.intrinsics.object_proto));
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(JsValue::from_object(host_obj)).is_none() {
+        return;
+    }
+
+    let sym_global = rt.interner.intern("global");
+    let global_val = JsValue::from_object(rt.global_obj);
+    rt.define_own_data_property(
+        host_obj,
+        sym_global,
+        global_val,
+        PropertyAttrs::DATA_DEFAULT,
+    );
+
+    for (name, func, arity) in [
+        ("evalScript", NativeFn::Test262EvalScript, 1),
+        ("detachArrayBuffer", NativeFn::Test262DetachArrayBuffer, 1),
+        ("gc", NativeFn::Test262Gc, 0),
+    ] {
+        let f = rt.alloc_native_fn(name, func, arity, false);
+        let sym = rt.interner.intern(name);
+        rt.define_own_data_property(
+            host_obj,
+            sym,
+            JsValue::from_object(f),
+            PropertyAttrs::METHOD_DEFAULT,
+        );
+    }
+
+    let sym_262 = rt.interner.intern("$262");
+    rt.define_own_data_property(
+        rt.global_obj,
+        sym_262,
+        JsValue::from_object(host_obj),
+        PropertyAttrs::DATA_DEFAULT,
+    );
+    rt.shadow.pop_to(saved);
+}
+
+fn throw_uri_error(rt: &mut Runtime, msg: &str) -> JsThrow {
+    rt.pending_exception = rt.alloc_error(rt.intrinsics.uri_error_proto, "URIError", msg);
+    JsThrow
+}
+
+fn is_uri_unescaped(b: u8, include_reserved: bool) -> bool {
+    if b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
+    {
+        return true;
+    }
+    include_reserved
+        && matches!(
+            b,
+            b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+        )
+}
+
+fn is_uri_reserved_or_hash(b: u8) -> bool {
+    matches!(
+        b,
+        b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+    )
+}
+
+fn uri_encode(rt: &mut Runtime, val: JsValue, include_reserved: bool) -> JsResult<JsValue> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let s = rt.to_js_string(val)?;
+    let units = s.to_utf16_vec();
+    let mut out = String::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let cu = units[i];
+        if cu < 0x80 && is_uri_unescaped(cu as u8, include_reserved) {
+            out.push(cu as u8 as char);
+            i += 1;
+            continue;
+        }
+        let cp: u32 = if (0xDC00..=0xDFFF).contains(&cu) {
+            return Err(throw_uri_error(rt, "URI malformed"));
+        } else if (0xD800..=0xDBFF).contains(&cu) {
+            if i + 1 >= units.len() {
+                return Err(throw_uri_error(rt, "URI malformed"));
+            }
+            let lo = units[i + 1];
+            if !(0xDC00..=0xDFFF).contains(&lo) {
+                return Err(throw_uri_error(rt, "URI malformed"));
+            }
+            i += 2;
+            0x10000 + ((u32::from(cu) - 0xD800) << 10) + (u32::from(lo) - 0xDC00)
+        } else {
+            i += 1;
+            u32::from(cu)
+        };
+        let ch = char::from_u32(cp).ok_or_else(|| throw_uri_error(rt, "URI malformed"))?;
+        let mut utf8 = [0u8; 4];
+        for &b in ch.encode_utf8(&mut utf8).as_bytes() {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    Ok(rt.alloc_string(out))
+}
+
+fn hex_nibble_u16(cu: u16) -> Option<u8> {
+    match cu {
+        0x30..=0x39 => Some((cu - 0x30) as u8),
+        0x41..=0x46 => Some((cu - 0x41 + 10) as u8),
+        0x61..=0x66 => Some((cu - 0x61 + 10) as u8),
+        _ => None,
+    }
+}
+
+fn decode_pct_byte(units: &[u16], pos: usize) -> Option<u8> {
+    if pos + 2 >= units.len() || units[pos] != u16::from(b'%') {
+        return None;
+    }
+    let hi = hex_nibble_u16(units[pos + 1])?;
+    let lo = hex_nibble_u16(units[pos + 2])?;
+    Some((hi << 4) | lo)
+}
+
+fn uri_decode(rt: &mut Runtime, val: JsValue, preserve_reserved: bool) -> JsResult<JsValue> {
+    let s = rt.to_js_string(val)?;
+    let units = s.to_utf16_vec();
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let cu = units[i];
+        if cu != u16::from(b'%') {
+            out.push(cu);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let Some(b0) = decode_pct_byte(&units, i) else {
+            return Err(throw_uri_error(rt, "URI malformed"));
+        };
+        i += 3;
+        if (b0 & 0x80) == 0 {
+            if preserve_reserved && is_uri_reserved_or_hash(b0) {
+                out.extend_from_slice(&units[start..start + 3]);
+            } else {
+                out.push(u16::from(b0));
+            }
+            continue;
+        }
+        let n = b0.leading_ones() as usize;
+        if !(2..=4).contains(&n) {
+            return Err(throw_uri_error(rt, "URI malformed"));
+        }
+        let mut bytes = [0u8; 4];
+        bytes[0] = b0;
+        for b in &mut bytes[1..n] {
+            let Some(bx) = decode_pct_byte(&units, i) else {
+                return Err(throw_uri_error(rt, "URI malformed"));
+            };
+            if (bx & 0xC0) != 0x80 {
+                return Err(throw_uri_error(rt, "URI malformed"));
+            }
+            *b = bx;
+            i += 3;
+        }
+        let v: u32 = match n {
+            2 => ((u32::from(bytes[0] & 0x1F)) << 6) | u32::from(bytes[1] & 0x3F),
+            3 => {
+                ((u32::from(bytes[0] & 0x0F)) << 12)
+                    | ((u32::from(bytes[1] & 0x3F)) << 6)
+                    | u32::from(bytes[2] & 0x3F)
+            }
+            4 => {
+                ((u32::from(bytes[0] & 0x07)) << 18)
+                    | ((u32::from(bytes[1] & 0x3F)) << 12)
+                    | ((u32::from(bytes[2] & 0x3F)) << 6)
+                    | u32::from(bytes[3] & 0x3F)
+            }
+            _ => unreachable!(),
+        };
+        let valid = match n {
+            2 => v >= 0x80,
+            3 => v >= 0x800 && !(0xD800..=0xDFFF).contains(&v),
+            4 => (0x10000..=0x10FFFF).contains(&v),
+            _ => false,
+        };
+        if !valid {
+            return Err(throw_uri_error(rt, "URI malformed"));
+        }
+        if v < 0x10000 {
+            out.push(v as u16);
+        } else {
+            let off = v - 0x10000;
+            out.push((0xD800 + (off >> 10)) as u16);
+            out.push((0xDC00 + (off & 0x3FF)) as u16);
+        }
+    }
+    Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(out)))
+}
+
+fn is_utf16_well_formed(units: &[u16]) -> bool {
+    let mut i = 0;
+    while i < units.len() {
+        let cu = units[i];
+        if (0xD800..=0xDBFF).contains(&cu) {
+            if i + 1 >= units.len() || !(0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                return false;
+            }
+            i += 2;
+        } else if (0xDC00..=0xDFFF).contains(&cu) {
+            return false;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn to_utf16_well_formed(units: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let cu = units[i];
+        if (0xD800..=0xDBFF).contains(&cu) {
+            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                out.push(cu);
+                out.push(units[i + 1]);
+                i += 2;
+            } else {
+                out.push(0xFFFD);
+                i += 1;
+            }
+        } else if (0xDC00..=0xDFFF).contains(&cu) {
+            out.push(0xFFFD);
+            i += 1;
+        } else {
+            out.push(cu);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn format_js_exponential(n: f64, frac_digits: Option<usize>) -> String {
+    let neg = n < 0.0;
+    let abs = if n == 0.0 { 0.0 } else { n.abs() };
+    let sign = if neg { "-" } else { "" };
+    let Some(f) = frac_digits else {
+        let raw = format!("{abs:e}");
+        let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
+        let exp: i32 = exp_str.parse().unwrap_or(0);
+        let exp_sign = if exp >= 0 { "+" } else { "-" };
+        return format!("{sign}{mant}e{exp_sign}{}", exp.unsigned_abs());
+    };
+    if abs == 0.0 {
+        return if f == 0 {
+            "0e+0".to_owned()
+        } else {
+            format!("0.{}e+0", "0".repeat(f))
+        };
+    }
+    // Exact IEEE-754 decomposition (`abs = mant * 2^e2`) with half-up
+    // (ties away from zero) decimal rounding per ECMA-262 §21.1.3.2 / §21.1.3.5.
+    use crate::bigint::JsBigInt;
+    let sig_digits = f + 1;
+    let bits = abs.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+    let raw_frac = bits & 0x000F_FFFF_FFFF_FFFF;
+    let (mant, e2) = if raw_exp == 0 {
+        (raw_frac, -1074i32)
+    } else {
+        ((1u64 << 52) | raw_frac, raw_exp - 1075i32)
+    };
+    let ten = JsBigInt::from_u64(10);
+    let five = JsBigInt::from_u64(5);
+    let one = JsBigInt::from_u64(1);
+    let low_bound = ten
+        .pow(&JsBigInt::from_u64((sig_digits - 1) as u64))
+        .unwrap();
+    let high_bound = ten.pow(&JsBigInt::from_u64(sig_digits as u64)).unwrap();
+
+    let mut e10 = abs.log10().floor() as i32;
+    let (mut q, r, den) = loop {
+        let s = (sig_digits as i32) - 1 - e10;
+        let mut num = JsBigInt::from_u64(mant);
+        let mut den = one.clone();
+        let shift2 = e2 + s;
+        if shift2 >= 0 {
+            num = num.shl(&JsBigInt::from_u64(shift2 as u64)).unwrap();
+        } else {
+            den = den.shl(&JsBigInt::from_u64((-shift2) as u64)).unwrap();
+        }
+        if s >= 0 {
+            let p5 = five.pow(&JsBigInt::from_u64(s as u64)).unwrap();
+            num = num.mul(&p5).unwrap();
+        } else {
+            let p5 = five.pow(&JsBigInt::from_u64((-s) as u64)).unwrap();
+            den = den.mul(&p5).unwrap();
+        }
+        let (q, r) = num.div_rem(&den).unwrap();
+        if q < low_bound {
+            e10 -= 1;
+            continue;
+        }
+        if q >= high_bound {
+            e10 += 1;
+            continue;
+        }
+        break (q, r, den);
+    };
+    let two_r = r.shl(&one).unwrap();
+    if two_r >= den {
+        q = q.add(&one);
+        if q >= high_bound {
+            q = low_bound;
+            e10 += 1;
+        }
+    }
+    let digits = q.to_radix_string(10);
+    let exp_sign = if e10 >= 0 { "+" } else { "-" };
+    if f == 0 {
+        format!("{sign}{digits}e{exp_sign}{}", e10.unsigned_abs())
+    } else {
+        format!(
+            "{sign}{}.{}e{exp_sign}{}",
+            &digits[..1],
+            &digits[1..],
+            e10.unsigned_abs()
+        )
+    }
+}
+
+fn format_js_precision(n: f64, precision: usize) -> String {
+    let neg = n < 0.0;
+    let abs = if n == 0.0 { 0.0 } else { n.abs() };
+    let sign = if neg { "-" } else { "" };
+    if abs == 0.0 {
+        return if precision == 1 {
+            "0".to_owned()
+        } else {
+            format!("0.{}", "0".repeat(precision - 1))
+        };
+    }
+    let exp_str = format_js_exponential(abs, Some(precision - 1));
+    let (mant, e_part) = exp_str.split_once('e').unwrap();
+    let exp: i32 = e_part.parse().unwrap_or(0);
+    if exp < -6 || exp >= precision as i32 {
+        return format!("{sign}{exp_str}");
+    }
+    let digits: String = mant.chars().filter(|&c| c != '.').collect();
+    if exp < 0 {
+        let zeros = (-exp - 1) as usize;
+        format!("{sign}0.{}{digits}", "0".repeat(zeros))
+    } else {
+        let int_len = (exp + 1) as usize;
+        if int_len >= digits.len() {
+            format!("{sign}{digits}{}", "0".repeat(int_len - digits.len()))
+        } else {
+            format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
         }
     }
 }

@@ -552,6 +552,11 @@ impl GcHeap {
     }
 
     #[inline]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
     pub(crate) fn live_bytes(&self) -> usize {
         self.live_bytes
     }
@@ -695,6 +700,19 @@ impl GcHeap {
             },
             true,
         )
+    }
+
+    /// Returns all currently live boxed host `externref` `u64` payloads.
+    pub(crate) fn live_host_extern_ids(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for slot in &self.slots {
+            if let Some(obj) = &slot.obj
+                && let GcObjKind::HostExtern(id) = obj.kind
+            {
+                out.push(id);
+            }
+        }
+        out
     }
 
     /// Resolves a live [`GcObject`] by tagged [`RawVal`], enforcing exact

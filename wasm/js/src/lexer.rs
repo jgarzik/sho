@@ -1190,6 +1190,13 @@ impl<'a> Lexer<'a> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "unicode")]
+unsafe extern "C" {
+    fn u_is_id_start(cp: i32) -> i32;
+    fn u_is_id_continue(cp: i32) -> i32;
+}
+
 #[inline]
 fn is_ident_start_byte(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
@@ -1197,11 +1204,17 @@ fn is_ident_start_byte(b: u8) -> bool {
 
 #[inline]
 fn is_ident_start_char(ch: char) -> bool {
-    ch.is_alphabetic()
-        || matches!(
-            ch,
-            '_' | '$' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
-        )
+    if ch.is_ascii() {
+        return is_ident_start_byte(ch as u8);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        unsafe { u_is_id_start(ch as u32 as i32) != 0 }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ch.is_alphabetic() || matches!(ch, '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}')
+    }
 }
 
 #[inline]
@@ -1226,16 +1239,23 @@ fn push_str_normalized_u16(out: &mut Vec<u16>, s: &str) {
 
 #[inline]
 fn is_ident_continue_char(ch: char) -> bool {
-    is_ident_start_char(ch)
-        || ch.is_alphanumeric()
-        || matches!(
-            ch,
-            '\u{200C}'
-                | '\u{200D}'
-                | '\u{00B7}'
-                | '\u{0387}'
-                | '\u{0300}'..='\u{036F}'
-                | '\u{1369}'..='\u{1371}'
-                | '\u{19DA}'
-        )
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
+    }
+    if matches!(ch, '\u{200C}' | '\u{200D}') {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        unsafe { u_is_id_continue(ch as u32 as i32) != 0 }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        is_ident_start_char(ch)
+            || ch.is_alphanumeric()
+            || matches!(
+                ch,
+                '\u{00B7}' | '\u{0387}' | '\u{0300}'..='\u{036F}' | '\u{1369}'..='\u{1371}' | '\u{19DA}'
+            )
+    }
 }

@@ -14,32 +14,11 @@ architecture lives in [DESIGN.md](../DESIGN.md).
   `io_uring` microkernel), `sho-kit` (modular `.wasm` component catalog
   culminating in a browser), `shojs`, and `websho` (headless web browser
   controlled over high-speed WebSockets and Protocol Buffers).
-- **Internal spec milestones:** >90% standard WebAssembly Core 3.0 (already
-  achieved at 100% binary Core 3.0 spec compliance) and >90% full standard
-  ECMA-262 JavaScript.
+- **Internal spec milestones:** Both >90% standard WebAssembly Core 3.0 (100%
+  binary Core 3.0 spec compliance) and >90% full standard ECMA-262 JavaScript
+  (CI-gated on upstream Test262) are achieved.
 
-## 1. Standard JavaScript >90% (full ECMA-262 Test262)
-
-Close remaining standard ECMAScript gaps so real-world Node.js packages and
-frameworks run unmodified:
-
-- **Standard built-ins and syntax:** Complete ES2020–ES2025 built-in methods
-  (`Promise.{allSettled,any,withResolvers,try}`, ES2023 immutable `TypedArray`
-  methods `toSorted`/`toReversed`/`with`/`findLast`/`findLastIndex`,
-  `Object.groupBy`/`Map.groupBy`, ES2025 `Set` methods, `Iterator` helpers,
-  `ResizableArrayBuffer`, `Float16Array`, `Error` `cause`/`isError`, and
-  `RegExp` `escape`/modifiers/duplicate named groups).
-- **WebAssembly JS API `importObject` and ref lifecycle:** Complete JS-to-Wasm
-  `importObject` bridging (JS-function imports, shared `Memory`/`Table`/
-  `Global`), synthesized JS wrappers for unexported or GC'd `funcref` values,
-  and cross-store `externref` reclamation so long-lived sessions never retain
-  unreachable boxed JS values in the host store.
-- **Full standard Test262 gate:** Expand `tests/test262/manifest.txt` from the
-  curated subset to the full standard ECMA-262 corpus (excluding Stage <4
-  proposals), add `$262`/module/cross-realm harness support, and gate a ≥90%
-  overall pass rate.
-
-## 2. Capability-gated async host I/O in `sho-lib` (`sho.ring_enter`)
+## 1. Capability-gated async host I/O in `sho-lib` (`sho.ring_enter`)
 
 Expose Linux 6.1+ `io_uring` filesystem and networking primitives directly
 through `sho.ring_enter` and `CapTable` rights, giving `shojs` zero-`libuv`
@@ -56,7 +35,7 @@ async I/O and serving as the shared substrate for WASI and `websho`:
   `stderr` streams, `argv`/`env`/cwd queries, CSPRNG (`OP_RANDOM` via
   `getrandom`), and child process spawning/pipes (`OP_PROC_SPAWN`).
 
-## 3. `shojs` (>80% Node.js core parity) and A/B Node/V8 harness
+## 2. `shojs` (>80% Node.js core parity) and A/B Node/V8 harness
 
 Turn `sho-cli` into a drop-in Node.js stand-in (`shojs`) covering >80% of
 Node.js core functionality, with Node-compatible defaults and opt-in
@@ -87,13 +66,14 @@ Node.js core functionality, with Node-compatible defaults and opt-in
   - Tier 2: `node:net`, `node:http` & `node:https` (client + high-throughput
     server), `node:tls`, `node:dns`, `node:crypto`, `node:zlib`,
     `node:child_process`, `node:worker_threads` (backed by `sho` SMP domains
-    and `SharedArrayBuffer`), `node:vm`, `node:test`.
+    and `SharedArrayBuffer`), `node:vm` (including multi-realm / Test262
+    `cross-realm` support), `node:test`.
 - **A/B Node.js parity and benchmark suite:** Automated runner executing
   matched Node.js compatibility tests and real-world workloads (notably
   Node.js-written HTTP servers, streaming file I/O, and compute kernels) on
   both `shojs` and `node` with byte-exact output comparison.
 
-## 4. Optimizing compilation tier and JS/HTTP performance
+## 3. Optimizing compilation tier and JS/HTTP performance
 
 Build on 100% PIC codegen, `sho::aot`, and native `io_uring` I/O to compete
 head-to-head with Node.js/V8:
@@ -109,7 +89,7 @@ head-to-head with Node.js/V8:
   `.wasm` by module hash, compiler build, CPU feature level, and
   `AOT_ABI_VERSION`.
 
-## 5. Product packaging (`sho-lib`, `sho-kit`, `shojs`) and WASI adapters
+## 4. Product packaging (`sho-lib`, `sho-kit`, `shojs`) and WASI adapters
 
 Formalize the multi-product workspace and standards adapters:
 
@@ -122,7 +102,7 @@ Formalize the multi-product workspace and standards adapters:
   async `wasi:http`, `wasi:sockets`, `wasi:filesystem`) directly over
   `sho.ring_enter`'s async host I/O opcodes.
 
-## 6. Two-tier OS-process isolation and hardening
+## 5. Two-tier OS-process isolation and hardening
 
 Plug the macro security boundary behind `ChannelTransport` and `sho.ring_enter`
 for multi-origin untrusted web content without changing guest WASM code:
@@ -136,7 +116,7 @@ for multi-origin untrusted web content without changing guest WASM code:
 - **Native-code verification:** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
-## 7. `sho-kit` browser modules and `websho` headless browser
+## 6. `sho-kit` browser modules and `websho` headless browser
 
 Assemble the headless browser from modular `sho-kit` `.wasm` components (see
 [wasm-modules.md](wasm-modules.md) for the parallel development track for
@@ -151,8 +131,8 @@ Assemble the headless browser from modular `sho-kit` `.wasm` components (see
   cookies), `wasm/storage` (origin-partitioned `localStorage`, IndexedDB, HTTP
   cache), `wasm/streams`, Web IDL bindings coordinating JS wrapper identity and
   GC roots, and same-origin multi-realm shared-heap support (`iframe` /
-  `DOMParser`, deferred from Stages 1–6 while `shojs` uses single-realm +
-  `ShadowRealm` isolation).
+  `DOMParser`, deferred from Stages 1–5 while `shojs` uses single-realm +
+  `ShadowRealm` isolation until `node:vm`).
 - **`websho` browser controller and protocol:** Browsing contexts,
   site-per-process navigation, CSP, permissions, and a dedicated high-speed
   WebSocket + Protocol Buffers control protocol (defined by versioned `.proto`

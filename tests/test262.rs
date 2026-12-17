@@ -1,160 +1,77 @@
 //! Hash-locked upstream TC39 Test262 compliance runner executing official
 //! ECMAScript tests on `wasm/js`'s compiled JS-to-WASM engine inside `sho`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+use sho::{
+    CapTable, ChannelEndpoint, DomainHandle, DomainSpec, Engine, InstanceConfig, Kernel, Module,
+    Val,
+};
 
-/// Test262 flags that require runtime/module features not yet implemented.
-const UNSUPPORTED_FLAGS: &[&str] = &[
-    "module",
-    "CanBlockIsFalse",
-    "CanBlockIsTrue",
-    "non-deterministic",
-];
+/// Test262 flags that require host/runtime modes outside this single-realm runner.
+const UNSUPPORTED_FLAGS: &[&str] = &["CanBlockIsFalse", "CanBlockIsTrue", "non-deterministic"];
 
-/// Test262 feature tags that require proposals/built-ins not yet implemented.
+/// Test262 feature tags for Stage <4 proposals, Annex B / host-specific, or
+/// explicitly deferred capabilities (`cross-realm` deferred to Stage 2/6).
 const UNSUPPORTED_FEATURES: &[&str] = &[
-    "Float16Array",
+    "Array.fromAsync",
+    "Atomics.pause",
+    "Intl.Era-monthcode",
+    "Intl.Locale-info",
     "IsHTMLDDA",
-    "Promise.allSettled",
-    "Promise.any",
-    "Promise.try",
-    "Promise.withResolvers",
-    "RegExp.escape",
+    "Iterator.prototype.join",
+    "Math.sumPrecise",
+    "ShadowRealm", // cross-realm isolation is tested separately in js_compiled
+    "Temporal",    // non-ISO/non-UTC or Stage 3 edge suites filtered below; keep ISO/UTC tracked
+    "await-dictionary",
     "cross-realm",
     "decorators",
-    "dynamic-import",
+    "defer-import-eval",
+    "error-stack-accessor",
     "explicit-resource-management",
     "immutable-arraybuffer",
     "import-assertions",
     "import-attributes",
-    "iterator-helpers",
+    "import-bytes",
+    "import-defer",
+    "import-text",
+    "iterator-chunking",
+    "iterator-includes",
+    "iterator-sequencing",
+    "joint-iteration",
+    "json-modules",
     "json-parse-with-source",
     "regexp-buffer-boundaries",
-    "regexp-duplicate-named-groups",
-    "regexp-modifiers",
-    "resizable-arraybuffer",
-    "set-methods",
+    "source-phase-imports",
+    "source-phase-imports-module-source",
     "tail-call-optimization",
     "top-level-await",
     "u180e",
+    "uint8array-base64",
+    "upsert",
 ];
 
-/// Curated Test262 directories executed end-to-end on compiled JS-to-WASM.
-const CURATED_SUBDIRS: &[&str] = &[
-    "test/language/expressions/addition",
-    "test/language/expressions/subtraction",
-    "test/language/expressions/multiplication",
-    "test/language/expressions/division",
-    "test/language/expressions/modulus",
-    "test/language/expressions/strict-equals",
-    "test/language/expressions/strict-does-not-equals",
-    "test/language/expressions/logical-and",
-    "test/language/expressions/logical-or",
-    "test/language/expressions/logical-not",
-    "test/language/expressions/coalesce",
-    "test/language/expressions/conditional",
-    "test/language/expressions/typeof",
-    "test/language/expressions/void",
-    "test/language/expressions/bitwise-and",
-    "test/language/expressions/bitwise-or",
-    "test/language/expressions/bitwise-xor",
-    "test/language/expressions/left-shift",
-    "test/language/expressions/right-shift",
-    "test/language/expressions/unsigned-right-shift",
-    "test/language/expressions/generators",
-    "test/language/expressions/yield",
-    "test/language/statements/if",
-    "test/language/statements/while",
-    "test/language/statements/do-while",
-    "test/language/statements/switch",
-    "test/language/statements/try",
-    "test/language/statements/throw",
-    "test/language/statements/return",
-    "test/language/statements/for-of",
-    "test/language/statements/generators",
-    "test/language/types",
-    "test/built-ins/Boolean",
-    "test/built-ins/JSON",
-    "test/built-ins/Math/abs",
-    "test/built-ins/Math/floor",
-    "test/built-ins/Math/ceil",
-    "test/built-ins/Math/sqrt",
-    "test/built-ins/Math/min",
-    "test/built-ins/Math/max",
-    "test/built-ins/Object/keys",
-    "test/built-ins/Object/is",
-    "test/built-ins/Object/create",
-    "test/built-ins/Object/freeze",
-    "test/built-ins/Array/isArray",
-    "test/built-ins/Array/prototype/push",
-    "test/built-ins/Array/prototype/pop",
-    "test/built-ins/Array/prototype/join",
-    "test/built-ins/Array/prototype/map",
-    "test/built-ins/Array/prototype/filter",
-    "test/built-ins/Array/prototype/keys",
-    "test/built-ins/Array/prototype/values",
-    "test/built-ins/Array/prototype/entries",
-    "test/built-ins/Symbol",
-    "test/built-ins/Promise",
-    "test/built-ins/GeneratorFunction",
-    "test/built-ins/GeneratorPrototype",
-    "test/built-ins/Map",
-    "test/built-ins/Set",
-    "test/language/literals/regexp",
-    "test/built-ins/RegExp",
-    "test/built-ins/String/prototype/match",
-    "test/built-ins/String/prototype/matchAll",
-    "test/built-ins/String/prototype/replace",
-    "test/built-ins/String/prototype/replaceAll",
-    "test/built-ins/String/prototype/search",
-    "test/built-ins/String/prototype/split",
-    "test/language/expressions/await",
-    "test/language/expressions/async-function",
-    "test/language/expressions/async-arrow-function",
-    "test/language/expressions/async-generator",
-    "test/language/statements/async-function",
-    "test/language/statements/async-generator",
-    "test/language/statements/for-await-of",
-    "test/built-ins/AsyncFunction",
-    "test/built-ins/AsyncGeneratorFunction",
-    "test/built-ins/AsyncGeneratorPrototype",
-    "test/built-ins/AsyncIteratorPrototype",
-    "test/built-ins/AsyncFromSyncIteratorPrototype",
-    "test/built-ins/Proxy",
-    "test/built-ins/Reflect",
-    "test/built-ins/WeakMap",
-    "test/built-ins/WeakSet",
-    "test/built-ins/BigInt",
-    "test/built-ins/Date",
-    "test/built-ins/ArrayBuffer",
-    "test/built-ins/DataView",
-    "test/built-ins/TypedArray",
-    "test/built-ins/TypedArrayConstructors",
-    "test/built-ins/String/fromCodePoint",
-    "test/built-ins/String/raw",
-    "test/built-ins/String/prototype/codePointAt",
-    "test/language/expressions/new.target",
-    "test/language/expressions/tagged-template",
-    "test/built-ins/ShadowRealm",
-    "test/built-ins/WeakRef",
-    "test/built-ins/FinalizationRegistry",
-    "test/built-ins/SharedArrayBuffer",
-    "test/built-ins/Atomics",
-    "test/language/statements/class/elements",
-    "test/language/expressions/class/elements",
+/// Full standard ECMA-262 corpus (`test/language` + `test/built-ins`) plus
+/// curated `test/intl402` directories.
+const CORPUS_SUBDIRS: &[&str] = &[
+    "test/language",
+    "test/built-ins",
     "test/intl402/Intl",
     "test/intl402/Locale",
     "test/intl402/PluralRules",
     "test/intl402/ListFormat",
     "test/intl402/RelativeTimeFormat",
     "test/intl402/Segmenter",
+];
+
+/// Curated ISO/UTC Temporal directories kept active even while broader Stage-3
+/// calendar/timezone Temporal suites are filtered.
+const ENABLED_TEMPORAL_SUBDIRS: &[&str] = &[
     "test/built-ins/Temporal/Now",
     "test/built-ins/Temporal/Instant",
     "test/built-ins/Temporal/PlainDate",
@@ -232,8 +149,15 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/WeakSet",
 ];
 
-/// Monotonic minimum pass count across `CURATED_SUBDIRS`.
-const MIN_PASS_FLOOR: usize = 16_000;
+/// Monotonic minimum pass count across the full standard Test262 corpus.
+const MIN_PASS_FLOOR: usize = 39_000;
+
+/// Minimum required pass percentage (`90%`) across the full standard Test262 corpus.
+const MIN_PASS_RATE_PCT: usize = 90;
+
+/// Maximum tests executed on one pooled worker domain before respawning to keep
+/// cumulative dynamic instantiation and linear-memory watermarks bounded.
+const WORKER_BATCH_LIMIT: usize = 50;
 
 fn js_wasm_module() -> Arc<Module> {
     static JS_MOD: OnceLock<Arc<Module>> = OnceLock::new();
@@ -447,20 +371,51 @@ fn strip_frontmatter(src: &str) -> &str {
     src
 }
 
-fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
+fn uses_unsupported_262_api(text: &str) -> Option<&'static str> {
+    if text.contains("$262.createRealm") {
+        return Some("$262.createRealm");
+    }
+    if text.contains("$262.agent") {
+        return Some("$262.agent");
+    }
+    if text.contains("$262.IsHTMLDDA") {
+        return Some("$262.IsHTMLDDA");
+    }
+    if text.contains("$262.AbstractModuleSource") {
+        return Some("$262.AbstractModuleSource");
+    }
+    if text.contains("$262.destroy") {
+        return Some("$262.destroy");
+    }
+    None
+}
+
+fn is_unsupported(rel: &str, fm: &Frontmatter, src: &str) -> Option<&'static str> {
+    if rel.ends_with("_FIXTURE.js") {
+        return Some("fixture");
+    }
     for flag in &fm.flags {
         if let Some(&u) = UNSUPPORTED_FLAGS.iter().find(|&&u| u == flag) {
             return Some(u);
         }
     }
+    let in_enabled_temporal = ENABLED_TEMPORAL_SUBDIRS
+        .iter()
+        .any(|d| rel.starts_with(d) && rel.as_bytes().get(d.len()) == Some(&b'/'));
     for feat in &fm.features {
+        if feat == "Temporal" && in_enabled_temporal {
+            continue;
+        }
+        if feat == "ShadowRealm" && rel.starts_with("test/built-ins/ShadowRealm/") {
+            continue;
+        }
         if let Some(&u) = UNSUPPORTED_FEATURES.iter().find(|&&u| u == feat) {
             return Some(u);
         }
     }
     let body = strip_frontmatter(src);
-    if body.contains("$262") {
-        return Some("$262-host");
+    if let Some(reason) = uses_unsupported_262_api(body) {
+        return Some(reason);
     }
     if body.contains("with (") || body.contains("with(") {
         return Some("with-stmt");
@@ -468,45 +423,252 @@ fn is_unsupported(fm: &Frontmatter, src: &str) -> Option<&'static str> {
     None
 }
 
-fn run_single_test(
+/// Collects module fixture files referenced by a `flags: [module]` (or dynamic-import)
+/// test from its directory and transitive relative imports.
+fn collect_module_fixtures(suite_root: &Path, test_path: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = Vec::new();
+    if let Ok(rel) = test_path.strip_prefix(suite_root) {
+        visited.insert(format!("/{}", rel.to_string_lossy()));
+    }
+    if let Some(dir) = test_path.parent()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_FIXTURE.js"))
+            {
+                queue.push(p);
+            }
+        }
+    }
+    // Also follow explicit relative string literals (`'./...'` / `'../...'`) up to 32 files.
+    let mut scan_sources = vec![(
+        test_path.to_path_buf(),
+        fs::read_to_string(test_path).unwrap_or_default(),
+    )];
+    while let Some((cur_path, cur_src)) = scan_sources.pop() {
+        if out.len() >= 32 {
+            break;
+        }
+        let Some(cur_dir) = cur_path.parent() else {
+            continue;
+        };
+        for quote in ['\'', '"'] {
+            let mut rest = cur_src.as_str();
+            while let Some(idx) = rest.find(quote) {
+                rest = &rest[idx + 1..];
+                let Some(end) = rest.find(quote) else {
+                    break;
+                };
+                let lit = &rest[..end];
+                rest = &rest[end + 1..];
+                if (lit.starts_with("./") || lit.starts_with("../"))
+                    && lit.ends_with(".js")
+                    && lit.len() < 160
+                {
+                    let candidate = cur_dir.join(lit);
+                    if let Ok(canon) = candidate.canonicalize()
+                        && canon.starts_with(suite_root)
+                    {
+                        queue.push(canon);
+                    }
+                }
+            }
+        }
+        while let Some(p) = queue.pop() {
+            let Ok(rel) = p.strip_prefix(suite_root) else {
+                continue;
+            };
+            let spec = format!("/{}", rel.to_string_lossy());
+            if !visited.insert(spec.clone()) {
+                continue;
+            }
+            if let Ok(src) = fs::read_to_string(&p) {
+                out.push((spec, src.clone()));
+                scan_sources.push((p, src));
+            }
+        }
+    }
+    out
+}
+
+struct WorkerDomain {
+    in_tx: ChannelEndpoint,
+    out_rx: ChannelEndpoint,
+    handle: DomainHandle,
+    runs: usize,
+    needs_reset: bool,
+}
+
+impl WorkerDomain {
+    fn spawn(kernel: &Kernel, js_mod: &Arc<Module>, large_budget: bool) -> Result<Self, String> {
+        let (in_tx, in_rx) = kernel.create_channel(8, 2 * 1024 * 1024);
+        let (out_tx, out_rx) = kernel.create_channel(8, 256 * 1024);
+
+        let mut caps = CapTable::new();
+        caps.set_allow_code_load(true);
+        let h_in = caps.insert(in_rx).unwrap();
+        let h_out = caps.insert(out_tx).unwrap();
+
+        let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
+            .with_linked_module("unicode", unicode_wasm_module())
+            .with_linked_module("regexp", regexp_wasm_module());
+        spec.caps = caps;
+        spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
+        spec.max_dynamic_modules = 1024;
+        spec.max_dynamic_instances = 16_384;
+        spec.max_dynamic_code_bytes = 256 * 1024 * 1024;
+        spec.max_dynamic_instance_bytes = 256 * 1024 * 1024;
+        spec.config = InstanceConfig {
+            fuel_budget: if large_budget {
+                250_000_000
+            } else {
+                1_500_000_000
+            },
+            fuel_slice: 500_000,
+            max_memory_pages: 512,
+            ..InstanceConfig::default()
+        };
+
+        let handle = kernel.spawn(spec).map_err(|e| format!("spawn: {e}"))?;
+        Ok(Self {
+            in_tx,
+            out_rx,
+            handle,
+            runs: 0,
+            needs_reset: false,
+        })
+    }
+
+    fn round_trip(&self, msg: &[u8]) -> Result<String, String> {
+        self.in_tx
+            .send_blocking(msg.to_vec())
+            .map_err(|e| format!("ipc send: {e:?}"))?;
+        let reply = self
+            .out_rx
+            .recv_blocking()
+            .map_err(|e| format!("ipc recv: {e:?}"))?;
+        Ok(String::from_utf8_lossy(&reply).into_owned())
+    }
+
+    fn shutdown(self) -> Result<(), String> {
+        drop(self.in_tx);
+        drop(self.out_rx);
+        match self.handle.join().result {
+            Ok(_) => Ok(()),
+            Err(trap) => Err(format!("wasm trap: {trap}")),
+        }
+    }
+}
+
+fn run_test_on_worker(
+    worker: &mut Option<WorkerDomain>,
     kernel: &Kernel,
     js_mod: &Arc<Module>,
-    harness_prefix: &str,
-    src: &str,
-    fm: &Frontmatter,
+    t: &PreparedTest,
 ) -> Result<(), String> {
-    let (in_tx, in_rx) = kernel.create_channel(4, 2 * 1024 * 1024);
-    let (out_tx, out_rx) = kernel.create_channel(4, 256 * 1024);
+    let large_budget = t.fm.includes.iter().any(|inc| inc == "regExpUtils.js");
+    if large_budget {
+        // Dedicated domain for heavy Unicode RegExp property tests.
+        let dom = WorkerDomain::spawn(kernel, js_mod, true)?;
+        let res = execute_test_messages(&dom, t, false);
+        let join_res = dom.shutdown();
+        return match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(trap) = join_res {
+                    Err(trap)
+                } else {
+                    Err(e)
+                }
+            }
+        };
+    }
 
-    let mut caps = CapTable::new();
-    caps.set_allow_code_load(true);
-    let h_in = caps.insert(in_rx).unwrap();
-    let h_out = caps.insert(out_tx).unwrap();
-
-    let mut spec = DomainSpec::new(Arc::clone(js_mod), "eval_ipc")
-        .with_linked_module("unicode", unicode_wasm_module())
-        .with_linked_module("regexp", regexp_wasm_module());
-    spec.caps = caps;
-    spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
-    let needs_large_unicode_budget = fm.includes.iter().any(|inc| inc == "regExpUtils.js");
-    spec.config = InstanceConfig {
-        fuel_budget: if needs_large_unicode_budget {
-            250_000_000
-        } else {
-            20_000_000
-        },
-        fuel_slice: 500_000,
-        max_memory_pages: 512,
-        ..InstanceConfig::default()
+    let need_respawn = match worker.as_ref() {
+        None => true,
+        Some(w) => w.runs >= WORKER_BATCH_LIMIT,
     };
+    if need_respawn {
+        if let Some(old) = worker.take() {
+            let _ = old.shutdown();
+        }
+        *worker = Some(WorkerDomain::spawn(kernel, js_mod, false)?);
+    }
 
-    let handle = kernel.spawn(spec).map_err(|e| format!("spawn: {e}"))?;
+    let dom = worker.as_mut().unwrap();
+    let do_reset = dom.needs_reset;
+    dom.runs += 1;
+    dom.needs_reset = true;
 
-    let is_async = fm.flags.iter().any(|f| f == "async");
-    let mut expect_replies = 0usize;
+    match execute_test_messages(dom, t, do_reset) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if err.starts_with("ipc ") {
+                let broken = worker.take().unwrap();
+                let shut = broken.shutdown();
+                // If a reused worker exhausted cumulative batch fuel, respawn
+                // a clean worker and retry this test once to avoid flakes.
+                if do_reset && matches!(&shut, Err(s) if s.contains("fuel")) {
+                    *worker = Some(WorkerDomain::spawn(kernel, js_mod, false)?);
+                    let fresh = worker.as_mut().unwrap();
+                    fresh.runs = 1;
+                    fresh.needs_reset = true;
+                    return execute_test_messages(fresh, t, false);
+                }
+                shut?;
+                return Err(err);
+            }
+            // If a reused worker hit a cumulative dynamic-code quota (`status -4`),
+            // respawn a clean worker and retry the test once.
+            if do_reset && err.contains("(status -4)") {
+                if let Some(old) = worker.take() {
+                    let _ = old.shutdown();
+                }
+                *worker = Some(WorkerDomain::spawn(kernel, js_mod, false)?);
+                let fresh = worker.as_mut().unwrap();
+                fresh.runs = 1;
+                fresh.needs_reset = true;
+                return execute_test_messages(fresh, t, false);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn execute_test_messages(
+    dom: &WorkerDomain,
+    t: &PreparedTest,
+    do_reset: bool,
+) -> Result<(), String> {
+    if do_reset {
+        let cmd = if t.needs_262 {
+            b"\0RESET_TEST262\n".as_slice()
+        } else {
+            b"\0RESET\n".as_slice()
+        };
+        let r = dom.round_trip(cmd)?;
+        if r != "ok" {
+            return Err(format!("reset failed: {r}"));
+        }
+    } else if t.needs_262 {
+        let r = dom.round_trip(b"\0TEST262_HOST\n")?;
+        if r != "ok" {
+            return Err(format!("$262 install failed: {r}"));
+        }
+    }
+
+    let is_async = t.fm.flags.iter().any(|f| f == "async");
+    let is_module = t.fm.flags.iter().any(|f| f == "module");
+
     let mut prefix = String::new();
-    if !fm.flags.iter().any(|f| f == "raw") && !harness_prefix.is_empty() {
-        prefix.push_str(harness_prefix);
+    if !t.fm.flags.iter().any(|f| f == "raw") && !t.harness.is_empty() {
+        prefix.push_str(&t.harness);
     }
     if is_async {
         prefix.push_str(
@@ -515,7 +677,7 @@ fn run_single_test(
              function $DONE(err) {\n\
                if (__sho_done_called) { if (!__sho_done_err) __sho_done_err = '$DONE called multiple times'; return; }\n\
                __sho_done_called = true;\n\
-                if (err) {\n\
+               if (err) {\n\
                  __sho_done_err = 'async error';\n\
                  try {\n\
                    __sho_done_err = (err && typeof err === 'object' && 'message' in err)\n\
@@ -529,58 +691,48 @@ fn run_single_test(
         );
     }
     if !prefix.is_empty() {
-        in_tx
-            .send_blocking(prefix.into_bytes())
-            .map_err(|e| format!("send harness: {e:?}"))?;
-        expect_replies += 1;
+        let reply = dom.round_trip(prefix.as_bytes())?;
+        if reply.starts_with("Error: ") {
+            return Err(format!("harness failed: {reply}"));
+        }
     }
 
-    let test_code = if fm.flags.iter().any(|f| f == "onlyStrict") {
-        format!("\"use strict\";\n{src}")
+    for (spec, src) in &t.module_fixtures {
+        let msg = format!("\0MOD\n{spec}\n{src}");
+        let reply = dom.round_trip(msg.as_bytes())?;
+        if reply != "ok" {
+            return Err(format!("module fixture register failed ({spec}): {reply}"));
+        }
+    }
+    if !is_module && !t.module_fixtures.is_empty() {
+        let base_msg = format!("\0BASE\n/{}\n", t.rel);
+        let reply = dom.round_trip(base_msg.as_bytes())?;
+        if reply != "ok" {
+            return Err(format!("script base register failed: {reply}"));
+        }
+    }
+
+    let test_reply = if is_module {
+        let entry_spec = format!("/{}", t.rel);
+        let reg = format!("\0MOD\n{entry_spec}\n{}", t.src);
+        let r = dom.round_trip(reg.as_bytes())?;
+        if r != "ok" {
+            return Err(format!("module entry register failed: {r}"));
+        }
+        let run = format!("\0RUN_MOD\n{entry_spec}");
+        dom.round_trip(run.as_bytes())?
     } else {
-        src.to_owned()
+        let test_code = if t.fm.flags.iter().any(|f| f == "onlyStrict") {
+            format!("\"use strict\";\n{}", t.src)
+        } else {
+            t.src.clone()
+        };
+        dom.round_trip(test_code.as_bytes())?
     };
-    in_tx
-        .send_blocking(test_code.into_bytes())
-        .map_err(|e| format!("send test: {e:?}"))?;
-    expect_replies += 1;
 
-    if is_async {
-        in_tx
-            .send_blocking(
-                b"__sho_done_called ? (__sho_done_err ? 'ASYNC_ERR:' + __sho_done_err : 'ASYNC_OK') : 'ASYNC_NOT_CALLED'"
-                    .to_vec(),
-            )
-            .map_err(|e| format!("send async check: {e:?}"))?;
-        expect_replies += 1;
-    }
-    drop(in_tx);
-
-    let outcome = handle.join();
-    if let Err(trap) = outcome.result {
-        return Err(format!("wasm trap: {trap}"));
-    }
-
-    let mut replies = Vec::new();
-    while let Ok(msg) = out_rx.recv_host() {
-        replies.push(String::from_utf8_lossy(&msg).into_owned());
-    }
-    if replies.len() != expect_replies {
-        return Err(format!(
-            "expected {expect_replies} replies, got {}: {replies:?}",
-            replies.len()
-        ));
-    }
-    let has_prefix =
-        expect_replies >= 2 + usize::from(is_async) || (!is_async && expect_replies == 2);
-    if has_prefix && replies[0].starts_with("Error: ") {
-        return Err(format!("harness failed: {}", replies[0]));
-    }
-    let test_idx = usize::from(has_prefix);
-    let test_reply = &replies[test_idx];
-    if let Some(expected_err) = &fm.negative_type {
+    if let Some(expected_err) = &t.fm.negative_type {
         let matched = test_reply.strip_prefix("Error: ").is_some_and(|rest| {
-            let phase_ok = match fm.negative_phase.as_deref() {
+            let phase_ok = match t.fm.negative_phase.as_deref() {
                 Some("parse") => rest.starts_with("SyntaxError"),
                 _ => true,
             };
@@ -593,13 +745,15 @@ fn run_single_test(
         } else {
             Err(format!(
                 "expected negative error `{expected_err}` (phase={:?}), got `{test_reply}`",
-                fm.negative_phase
+                t.fm.negative_phase
             ))
         }
     } else if test_reply.starts_with("Error: ") {
-        Err(test_reply.clone())
+        Err(test_reply)
     } else if is_async {
-        let async_reply = replies.last().unwrap();
+        let async_reply = dom.round_trip(
+            b"__sho_done_called ? (__sho_done_err ? 'ASYNC_ERR:' + __sho_done_err : 'ASYNC_OK') : 'ASYNC_NOT_CALLED'",
+        )?;
         if async_reply == "ASYNC_OK" {
             Ok(())
         } else {
@@ -610,11 +764,25 @@ fn run_single_test(
     }
 }
 
+fn bucket_for_rel(rel: &str) -> String {
+    let mut parts = rel.split('/');
+    let a = parts.next().unwrap_or("");
+    let b = parts.next().unwrap_or("");
+    let c = parts.next().unwrap_or("");
+    if c.is_empty() {
+        format!("{a}/{b}")
+    } else {
+        format!("{a}/{b}/{c}")
+    }
+}
+
 struct PreparedTest {
     rel: String,
     src: String,
     fm: Frontmatter,
     harness: String,
+    needs_262: bool,
+    module_fixtures: Vec<(String, String)>,
     zero_fail_gated: bool,
 }
 
@@ -626,9 +794,10 @@ fn test262_curated_ecmascript_compliance() {
     let sta_js = fs::read_to_string(harness_dir.join("sta.js")).expect("read sta.js");
     let base_harness = format!("function print() {{}}\n{sta_js}\n{assert_js}\n");
 
+    let filter = std::env::var("SHO_TEST262_FILTER").ok();
     let mut harness_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut files = Vec::new();
-    for subdir in CURATED_SUBDIRS {
+    for subdir in CORPUS_SUBDIRS {
         collect_js_files(&suite_root.join(subdir), &mut files);
     }
     assert!(!files.is_empty(), "expected extracted Test262 files");
@@ -643,15 +812,21 @@ fn test262_curated_ecmascript_compliance() {
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        if let Some(ref flt) = filter
+            && !rel.starts_with(flt)
+        {
+            continue;
+        }
         let src = fs::read_to_string(path).expect("read test262 file");
         let fm = parse_frontmatter(&src);
 
-        if is_unsupported(&fm, &src).is_some() {
+        if is_unsupported(&rel, &fm, &src).is_some() {
             unsupported += 1;
             continue;
         }
         let mut full_harness = base_harness.clone();
         let mut skip_include = false;
+        let mut needs_262 = strip_frontmatter(&src).contains("$262");
         for inc in &fm.includes {
             if inc == "doneprintHandle.js" {
                 continue;
@@ -659,9 +834,12 @@ fn test262_curated_ecmascript_compliance() {
             let content = harness_cache
                 .entry(inc.clone())
                 .or_insert_with(|| fs::read_to_string(harness_dir.join(inc)).unwrap_or_default());
-            if content.is_empty() || content.contains("$262") || content.contains("Reflect.") {
+            if content.is_empty() || uses_unsupported_262_api(content).is_some() {
                 skip_include = true;
                 break;
+            }
+            if content.contains("$262") {
+                needs_262 = true;
             }
             full_harness.push_str(content);
             full_harness.push('\n');
@@ -671,6 +849,14 @@ fn test262_curated_ecmascript_compliance() {
             continue;
         }
 
+        let is_module = fm.flags.iter().any(|f| f == "module");
+        let has_dyn_import = fm.features.iter().any(|f| f == "dynamic-import");
+        let module_fixtures = if is_module || has_dyn_import {
+            collect_module_fixtures(&suite_root, path)
+        } else {
+            Vec::new()
+        };
+
         let zero_fail_gated = ZERO_FAILURE_SUBDIRS
             .iter()
             .any(|dir| rel.starts_with(dir) && rel.as_bytes().get(dir.len()) == Some(&b'/'));
@@ -679,6 +865,8 @@ fn test262_curated_ecmascript_compliance() {
             src,
             fm,
             harness: full_harness,
+            needs_262,
+            module_fixtures,
             zero_fail_gated,
         });
     }
@@ -711,26 +899,20 @@ fn test262_curated_ecmascript_compliance() {
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
+                let mut worker: Option<WorkerDomain> = None;
                 loop {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(t) = prepared.get(idx) else {
                         break;
                     };
-                    let subdir = CURATED_SUBDIRS
-                        .iter()
-                        .copied()
-                        .find(|d| {
-                            t.rel.starts_with(d) && t.rel.as_bytes().get(d.len()) == Some(&b'/')
-                        })
-                        .unwrap_or("other");
-                    match run_single_test(&kernel, &js_mod, &t.harness, &t.src, &t.fm) {
+                    match run_test_on_worker(&mut worker, &kernel, &js_mod, t) {
                         Ok(()) => {
                             passed.fetch_add(1, Ordering::Relaxed);
                             if show_stats {
                                 dir_stats
                                     .lock()
                                     .unwrap()
-                                    .entry(subdir.to_owned())
+                                    .entry(bucket_for_rel(&t.rel))
                                     .or_default()
                                     .passed += 1;
                             }
@@ -739,7 +921,7 @@ fn test262_curated_ecmascript_compliance() {
                             failed.fetch_add(1, Ordering::Relaxed);
                             if show_stats {
                                 let mut map = dir_stats.lock().unwrap();
-                                let entry = map.entry(subdir.to_owned()).or_default();
+                                let entry = map.entry(bucket_for_rel(&t.rel)).or_default();
                                 entry.failed += 1;
                                 if entry.samples.len() < max_samples {
                                     entry.samples.push(format!("{}: {err}", t.rel));
@@ -751,13 +933,28 @@ fn test262_curated_ecmascript_compliance() {
                         }
                     }
                 }
+                if let Some(w) = worker.take() {
+                    let _ = w.shutdown();
+                }
             });
         }
     });
 
     if show_stats {
-        for (dir, stat) in dir_stats.into_inner().unwrap() {
-            eprintln!("  {dir}: passed={} failed={}", stat.passed, stat.failed);
+        let mut stats_vec: Vec<(String, DirStat)> =
+            dir_stats.into_inner().unwrap().into_iter().collect();
+        stats_vec.sort_by(|a, b| b.1.failed.cmp(&a.1.failed).then(a.0.cmp(&b.0)));
+        for (dir, stat) in stats_vec {
+            let tot = stat.passed + stat.failed;
+            let pct = if tot > 0 {
+                (stat.passed as f64) * 100.0 / (tot as f64)
+            } else {
+                100.0
+            };
+            eprintln!(
+                "  {dir}: passed={} failed={} ({pct:.1}%)",
+                stat.passed, stat.failed
+            );
             for s in stat.samples {
                 eprintln!("    FAIL {s}");
             }
@@ -766,11 +963,18 @@ fn test262_curated_ecmascript_compliance() {
 
     let passed_count = passed.load(Ordering::Relaxed);
     let failed_count = failed.load(Ordering::Relaxed);
+    let executed = passed_count + failed_count;
+    let pass_pct = if executed > 0 {
+        (passed_count as f64) * 100.0 / (executed as f64)
+    } else {
+        0.0
+    };
     let gated_fails = gated_failures.into_inner().unwrap();
 
     eprintln!(
-        "Test262 summary: total={} passed={} failed={} skipped={} unsupported={}",
+        "Test262 summary: total={} executed={} passed={} failed={} ({pass_pct:.2}%) skipped={} unsupported={}",
         files.len(),
+        executed,
         passed_count,
         failed_count,
         skipped,
@@ -780,13 +984,20 @@ fn test262_curated_ecmascript_compliance() {
         eprintln!("  GATED FAIL {rel}: {err}");
     }
 
-    assert!(
-        gated_fails.is_empty(),
-        "{} unexpected failure(s) in zero-failure gated Test262 directories",
-        gated_fails.len()
-    );
-    assert!(
-        passed_count >= MIN_PASS_FLOOR,
-        "Test262 pass floor regression: {passed_count} < {MIN_PASS_FLOOR}"
-    );
+    if filter.is_none() {
+        assert!(
+            gated_fails.is_empty(),
+            "{} unexpected failure(s) in zero-failure gated Test262 directories",
+            gated_fails.len()
+        );
+        assert!(
+            passed_count >= MIN_PASS_FLOOR,
+            "Test262 pass floor regression: {passed_count} < {MIN_PASS_FLOOR}"
+        );
+        assert!(
+            executed > 0
+                && passed_count.saturating_mul(100) >= executed.saturating_mul(MIN_PASS_RATE_PCT),
+            "Test262 compliance gate regression: {passed_count}/{executed} ({pass_pct:.2}%) < {MIN_PASS_RATE_PCT}%"
+        );
+    }
 }

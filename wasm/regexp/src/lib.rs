@@ -453,8 +453,45 @@ mod tests {
         let m = re.exec(&u16s, 0, false).unwrap();
         assert_eq!(m.groups, vec![(0, 10), (0, 4), (5, 7)]);
 
-        // Duplicate capture group name is rejected.
+        // Duplicate capture group name in the same alternative or nested is rejected.
         assert!(compile_str("(?<a>x)(?<a>y)", "").is_err());
+        assert!(compile_str("(?<a>(?<a>x))", "").is_err());
+        // ES2025: duplicate capture group names in separate alternatives are valid,
+        // and `\k<name>` resolves to whichever alternative participated.
+        assert_eq!(
+            exec_str("(?:(?<a>x)|(?<a>y))\\k<a>", "", "xx"),
+            Some(vec![Some("xx".into()), Some("x".into()), None])
+        );
+        assert_eq!(
+            exec_str("(?:(?<a>x)|(?<a>y))\\k<a>", "", "yy"),
+            Some(vec![Some("yy".into()), None, Some("y".into())])
+        );
+        assert_eq!(exec_str("(?:(?<a>x)|(?<a>y))\\k<a>", "", "xy"), None);
+        // ES2025: inline modifiers `(?ims-ims:...)`.
+        assert_eq!(
+            exec_str("(?i:ab)c", "", "ABc"),
+            Some(vec![Some("ABc".into())])
+        );
+        assert_eq!(exec_str("(?i:ab)c", "", "ABC"), None);
+        assert_eq!(
+            exec_str("(?-i:a)b", "i", "aB"),
+            Some(vec![Some("aB".into())])
+        );
+        assert_eq!(exec_str("(?-i:a)b", "i", "Ab"), None);
+        assert_eq!(
+            exec_str("(?s:a.b).c", "", "a\nbXc"),
+            Some(vec![Some("a\nbXc".into())])
+        );
+        assert_eq!(exec_str("(?s:a.b).c", "", "a\nb\nc"), None);
+        assert_eq!(
+            exec_str("(?m:^b$)", "", "a\nb\nc"),
+            Some(vec![Some("b".into())])
+        );
+        // Invalid inline modifiers.
+        assert!(compile_str("(?-:a)", "").is_err());
+        assert!(compile_str("(?i-i:a)", "").is_err());
+        assert!(compile_str("(?ii:a)", "").is_err());
+        assert!(compile_str("(?g:a)", "").is_err());
         // Undefined named backref is rejected.
         assert!(compile_str("\\k<missing>", "u").is_err());
         // Non-u Annex B: `\k` is literal 'k' when no named groups exist.

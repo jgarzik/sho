@@ -173,7 +173,13 @@ pub enum Node {
         cap_end: u16,
     },
     BackRef(u16),
+    BackRefMulti(Vec<u16>),
     NamedBackRef(String),
+    /// ES2025 inline modifier group `(?ims-ims:...)` overriding `i`/`m`/`s` flags in `body`.
+    Modifiers {
+        flags: Flags,
+        body: Box<Node>,
+    },
     Quant {
         body: Box<Node>,
         min: u32,
@@ -198,15 +204,24 @@ pub fn parse_pattern(pattern: &[u16], flags: Flags) -> Result<ParsedPattern, Str
         has_named_groups,
         next_capture: 1,
         named_groups: Vec::new(),
-        name_to_index: HashMap::new(),
+        name_to_indices: HashMap::new(),
         depth: 0,
     };
     let mut root = parser.parse_disjunction()?;
     if parser.pos < parser.src.len() {
         return Err("Unmatched ')' in regular expression".to_owned());
     }
+    // Validate ES2025 duplicate named capturing groups: same name is only
+    // allowed across different alternatives of a Disjunction, never in the
+    // same Alternative or nested inside itself.
+    let index_to_name: HashMap<u16, &str> = parser
+        .named_groups
+        .iter()
+        .map(|(idx, name)| (*idx, name.as_str()))
+        .collect();
+    validate_duplicate_group_names(&root, &index_to_name)?;
     // Resolve named backreferences now that all capturing group names are known.
-    resolve_named_backrefs(&mut root, &parser.name_to_index)?;
+    resolve_named_backrefs(&mut root, &parser.name_to_indices)?;
     Ok(ParsedPattern {
         root,
         flags,
@@ -265,21 +280,67 @@ fn prescan_pattern(src: &[u16]) -> Result<(usize, bool), String> {
     Ok((captures, has_named))
 }
 
-fn resolve_named_backrefs(node: &mut Node, names: &HashMap<String, u16>) -> Result<(), String> {
+fn validate_duplicate_group_names<'a>(
+    node: &Node,
+    index_to_name: &HashMap<u16, &'a str>,
+) -> Result<std::collections::HashSet<&'a str>, String> {
+    let mut out = std::collections::HashSet::new();
+    match node {
+        Node::Seq(items) => {
+            for item in items {
+                for name in validate_duplicate_group_names(item, index_to_name)? {
+                    if !out.insert(name) {
+                        return Err(format!("Duplicate capture group name '{name}'"));
+                    }
+                }
+            }
+        }
+        Node::Alt(alts) => {
+            for alt in alts {
+                out.extend(validate_duplicate_group_names(alt, index_to_name)?);
+            }
+        }
+        Node::Capture { index, body } => {
+            out = validate_duplicate_group_names(body, index_to_name)?;
+            if let Some(&name) = index_to_name.get(index)
+                && !out.insert(name)
+            {
+                return Err(format!("Duplicate capture group name '{name}'"));
+            }
+        }
+        Node::Lookaround { body, .. } | Node::Quant { body, .. } | Node::Modifiers { body, .. } => {
+            out = validate_duplicate_group_names(body, index_to_name)?;
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn resolve_named_backrefs(
+    node: &mut Node,
+    names: &HashMap<String, Vec<u16>>,
+) -> Result<(), String> {
     match node {
         Node::Seq(items) | Node::Alt(items) => {
             for item in items {
                 resolve_named_backrefs(item, names)?;
             }
         }
-        Node::Capture { body, .. } | Node::Lookaround { body, .. } | Node::Quant { body, .. } => {
+        Node::Capture { body, .. }
+        | Node::Lookaround { body, .. }
+        | Node::Quant { body, .. }
+        | Node::Modifiers { body, .. } => {
             resolve_named_backrefs(body, names)?;
         }
         Node::NamedBackRef(name) => {
-            let Some(&idx) = names.get(name.as_str()) else {
+            let Some(indices) = names.get(name.as_str()) else {
                 return Err(format!("Invalid named capture referenced: '{name}'"));
             };
-            *node = Node::BackRef(idx);
+            if indices.len() == 1 {
+                *node = Node::BackRef(indices[0]);
+            } else {
+                *node = Node::BackRefMulti(indices.clone());
+            }
         }
         _ => {}
     }
@@ -299,7 +360,7 @@ struct Parser<'a> {
     has_named_groups: bool,
     next_capture: u16,
     named_groups: Vec<(u16, String)>,
-    name_to_index: HashMap<String, u16>,
+    name_to_indices: HashMap<String, Vec<u16>>,
     depth: usize,
 }
 
@@ -562,10 +623,10 @@ impl<'a> Parser<'a> {
                         _ => {
                             let name = self.parse_group_name()?;
                             let idx = self.alloc_capture()?;
-                            if self.name_to_index.contains_key(&name) {
-                                return Err(format!("Duplicate capture group name '{name}'"));
-                            }
-                            self.name_to_index.insert(name.clone(), idx);
+                            self.name_to_indices
+                                .entry(name.clone())
+                                .or_default()
+                                .push(idx);
                             self.named_groups.push((idx, name));
                             let body = self.parse_disjunction()?;
                             self.expect_rparen()?;
@@ -578,6 +639,23 @@ impl<'a> Parser<'a> {
                             ))
                         }
                     }
+                }
+                Some(x) if matches!(x as u8, b'i' | b'm' | b's' | b'-') && x < 128 => {
+                    let (add, remove) = self.parse_inline_modifiers()?;
+                    let outer_flags = self.flags;
+                    let inner_flags = Flags((outer_flags.0 | add) & !remove);
+                    self.flags = inner_flags;
+                    let body_res = self.parse_disjunction();
+                    self.flags = outer_flags;
+                    let body = body_res?;
+                    self.expect_rparen()?;
+                    Ok((
+                        Node::Modifiers {
+                            flags: inner_flags,
+                            body: Box::new(body),
+                        },
+                        true,
+                    ))
                 }
                 _ => Err("Invalid group specifier in regular expression".to_owned()),
             }
@@ -614,6 +692,51 @@ impl<'a> Parser<'a> {
         } else {
             Err("Unterminated group in regular expression".to_owned())
         }
+    }
+
+    /// Parses ES2025 inline modifiers `RegularExpressionModifiers` (`[ims]*(-[ims]*)?:`).
+    fn parse_inline_modifiers(&mut self) -> Result<(u8, u8), String> {
+        let mut add = 0u8;
+        let mut remove = 0u8;
+        let mut seen_dash = false;
+        while let Some(u) = self.peek() {
+            if u == b':' as u16 {
+                self.pos += 1;
+                if add == 0 && remove == 0 {
+                    return Err("Empty modifier group in regular expression".to_owned());
+                }
+                return Ok((add, remove));
+            }
+            if u == b'-' as u16 {
+                if seen_dash {
+                    return Err("Repeated '-' in regular expression modifiers".to_owned());
+                }
+                seen_dash = true;
+                self.pos += 1;
+                continue;
+            }
+            let bit = match u {
+                x if x == b'i' as u16 => Flags::IGNORE_CASE,
+                x if x == b'm' as u16 => Flags::MULTILINE,
+                x if x == b's' as u16 => Flags::DOT_ALL,
+                _ => {
+                    return Err("Invalid modifier flag in regular expression".to_owned());
+                }
+            };
+            self.pos += 1;
+            if seen_dash {
+                if (remove & bit) != 0 || (add & bit) != 0 {
+                    return Err("Duplicate modifier flag in regular expression".to_owned());
+                }
+                remove |= bit;
+            } else {
+                if (add & bit) != 0 {
+                    return Err("Duplicate modifier flag in regular expression".to_owned());
+                }
+                add |= bit;
+            }
+        }
+        Err("Unterminated modifier group in regular expression".to_owned())
     }
 
     /// Parses `RegExpIdentifierName>` after `<` has already been consumed.

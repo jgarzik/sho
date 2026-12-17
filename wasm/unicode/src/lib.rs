@@ -265,6 +265,30 @@ pub extern "C" fn u_simple_case_fold(cp: i32) -> i32 {
     simple_case_fold(cp as u32) as i32
 }
 
+/// Returns `1` if `cp` has the Unicode `ID_Start` binary property, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn u_is_id_start(cp: i32) -> i32 {
+    if cp < 0 {
+        return 0;
+    }
+    let Some(id) = binary_lookup(tables::BIN_PROPS, "ID_Start") else {
+        return 0;
+    };
+    i32::from(ranges_contain(prop_ranges(id), cp as u32))
+}
+
+/// Returns `1` if `cp` has the Unicode `ID_Continue` binary property, else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn u_is_id_continue(cp: i32) -> i32 {
+    if cp < 0 {
+        return 0;
+    }
+    let Some(id) = binary_lookup(tables::BIN_PROPS, "ID_Continue") else {
+        return 0;
+    };
+    i32::from(ranges_contain(prop_ranges(id), cp as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +360,12 @@ mod tests {
         assert_eq!(simple_case_fold(0x212A), 'k' as u32);
         assert_eq!(simple_case_fold(0x017F), 's' as u32);
         assert_eq!(simple_case_fold('Ω' as u32), 'ω' as u32);
+
+        // Unicode ID_Start / ID_Continue exports (ECMA-262 identifier lexing)
+        assert_eq!(u_is_id_start('π' as i32), 1);
+        assert_eq!(u_is_id_start(0x0AFD), 0); // Gujarati sign (combining mark -> ID_Continue only)
+        assert_eq!(u_is_id_continue(0x0AFD), 1);
+        assert_eq!(u_is_id_start(-1), 0);
+        assert_eq!(u_is_id_continue(-1), 0);
     }
 }

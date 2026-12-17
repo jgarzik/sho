@@ -89,6 +89,7 @@ enum ResolvedExport {
 fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
     match pat {
         Pattern::Ident(n) => out.push(n.clone()),
+        Pattern::Member { .. } => {}
         Pattern::Default { pat, .. } => collect_pat_names(pat, out),
         Pattern::Array { elems, rest } => {
             for e in elems.iter().flatten() {
@@ -874,7 +875,9 @@ pub fn dynamic_import(
     lexical_referrer: Option<&str>,
     raw_specifier: &str,
 ) -> JsResult<JsValue> {
-    let referrer = lexical_referrer.or_else(|| rt.module_stack.last().map(String::as_str));
+    let referrer = lexical_referrer
+        .or_else(|| rt.module_stack.last().map(String::as_str))
+        .or(rt.script_base_spec.as_deref());
     let resolved = resolve_specifier(referrer, raw_specifier);
     let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let promise_val = JsValue::from_object(promise_ref);

@@ -19,7 +19,7 @@ use crate::value::{
 /// Upper bound on a single `ArrayBuffer` allocation (64 MiB) against guest OOM DoS.
 const MAX_ARRAY_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
-pub const ALL_TYPED_ARRAY_KINDS: [TypedArrayKind; 11] = [
+pub const ALL_TYPED_ARRAY_KINDS: [TypedArrayKind; 12] = [
     TypedArrayKind::Int8,
     TypedArrayKind::Uint8,
     TypedArrayKind::Uint8Clamped,
@@ -31,7 +31,159 @@ pub const ALL_TYPED_ARRAY_KINDS: [TypedArrayKind; 11] = [
     TypedArrayKind::Float64,
     TypedArrayKind::BigInt64,
     TypedArrayKind::BigUint64,
+    TypedArrayKind::Float16,
 ];
+
+/// Pure-Rust IEEE-754 binary16 conversion (`f64` -> `u16`) with exact
+/// round-to-nearest-even (no intermediate `f32` double-rounding).
+#[inline]
+pub fn f64_to_f16_bits(val: f64) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
+
+    if exp == 0x7FF {
+        if mant != 0 {
+            return 0x7E00; // Canonical quiet NaN
+        }
+        return sign | 0x7C00; // +/- Infinity
+    }
+    if exp == 0 {
+        return sign; // +/- 0.0 (and f64 subnormals underflow to +/- 0.0)
+    }
+
+    let e = exp - 1023;
+    let sig = (1u64 << 52) | mant;
+
+    if e >= -14 {
+        // Normal binary16 range
+        let frac = (sig >> 42) & 0x3FF;
+        let rem = sig & ((1u64 << 42) - 1);
+        let half = 1u64 << 41;
+        let round_up = rem > half || (rem == half && (frac & 1) == 1);
+        let mut h_exp = (e + 15) as u32;
+        let mut h_mant = (frac as u32) + u32::from(round_up);
+        if h_mant == 0x400 {
+            h_mant = 0;
+            h_exp += 1;
+        }
+        if h_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        sign | ((h_exp as u16) << 10) | (h_mant as u16)
+    } else if e >= -25 {
+        // Subnormal binary16 range
+        let shift = (42 + (-14 - e)) as u32;
+        let h_mant = (sig >> shift) as u16;
+        let mask = (1u64 << shift) - 1;
+        let rem = sig & mask;
+        let half = 1u64 << (shift - 1);
+        let round_up = rem > half || (rem == half && (h_mant & 1) == 1);
+        let res = h_mant + u16::from(round_up);
+        // If `res == 0x400`, it naturally encodes min normal (exp=1, mant=0).
+        sign | res
+    } else {
+        sign
+    }
+}
+
+/// Pure-Rust IEEE-754 binary16 conversion (`u16` -> `f64`).
+#[inline]
+pub fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = u64::from(bits >> 15) << 63;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = bits & 0x3FF;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f64::from_bits(sign);
+        }
+        // Normalize subnormal binary16: value = mant * 2^(-24)
+        let lz = mant.leading_zeros() - 5; // bit 10 is at position 10 (5 leading zeros in u16)
+        let norm_mant = (u64::from(mant) << lz) & 0x3FF;
+        let f64_exp = u64::from(1023u32 - 14 - lz) << 52;
+        return f64::from_bits(sign | f64_exp | (norm_mant << 42));
+    }
+    if exp == 0x1F {
+        if mant == 0 {
+            return f64::from_bits(sign | 0x7FF0_0000_0000_0000);
+        }
+        return f64::NAN;
+    }
+    let f64_exp = u64::from(u32::from(exp) + (1023 - 15)) << 52;
+    let f64_mant = u64::from(mant) << 42;
+    f64::from_bits(sign | f64_exp | f64_mant)
+}
+
+/// ES2025 `Math.f16round(x)`.
+#[inline]
+pub fn f16_round(n: f64) -> f64 {
+    if n.is_nan() {
+        return f64::NAN;
+    }
+    if n == 0.0 || n.is_infinite() {
+        return n;
+    }
+    f16_bits_to_f64(f64_to_f16_bits(n))
+}
+
+fn raw_buffer_byte_len(heap: &crate::gc::Heap, buf_ref: GcRef) -> Option<usize> {
+    match &heap.get_object(buf_ref).kind {
+        ObjectKind::ArrayBuffer(ab) if !ab.detached => Some(ab.data.len()),
+        ObjectKind::SharedArrayBuffer(sab) => Some(sab.data.len()),
+        _ => None,
+    }
+}
+
+fn is_buffer_resizable_or_growable(heap: &crate::gc::Heap, buf_ref: GcRef) -> bool {
+    match &heap.get_object(buf_ref).kind {
+        ObjectKind::ArrayBuffer(ab) => ab.resizable,
+        ObjectKind::SharedArrayBuffer(sab) => sab.growable,
+        _ => false,
+    }
+}
+
+/// Returns the live element count of a `TypedArray`, or `None` if its buffer is
+/// detached or has shrunk out-of-bounds of the view.
+pub fn typed_array_live_len(heap: &crate::gc::Heap, ta: TypedArrayData) -> Option<usize> {
+    let buf_len = raw_buffer_byte_len(heap, ta.buffer)?;
+    let elem_size = ta.kind.elem_size();
+    if ta.byte_offset > buf_len {
+        return None;
+    }
+    if ta.auto_length {
+        Some((buf_len - ta.byte_offset) / elem_size)
+    } else {
+        let byte_len = ta.length.checked_mul(elem_size)?;
+        let end = ta.byte_offset.checked_add(byte_len)?;
+        if end > buf_len { None } else { Some(ta.length) }
+    }
+}
+
+/// Returns the live element count of a `TypedArray`, or `0` if detached or OOB.
+#[inline]
+pub fn typed_array_effective_len(heap: &crate::gc::Heap, ta: TypedArrayData) -> usize {
+    typed_array_live_len(heap, ta).unwrap_or(0)
+}
+
+/// Returns the live byte length of a `DataView`, or `None` if detached or OOB.
+pub fn data_view_live_byte_len(heap: &crate::gc::Heap, dv: DataViewData) -> Option<usize> {
+    let buf_len = raw_buffer_byte_len(heap, dv.buffer)?;
+    if dv.byte_offset > buf_len {
+        return None;
+    }
+    if dv.auto_length {
+        Some(buf_len - dv.byte_offset)
+    } else {
+        let end = dv.byte_offset.checked_add(dv.byte_length)?;
+        if end > buf_len {
+            None
+        } else {
+            Some(dv.byte_length)
+        }
+    }
+}
 
 #[inline]
 fn root_push(rt: &mut Runtime, v: JsValue) -> JsResult<()> {
@@ -90,6 +242,34 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
         ab_proto,
         "byteLength",
         NativeFn::ArrayBufferProtoByteLength,
+    );
+    define_getter(
+        rt,
+        ab_proto,
+        "maxByteLength",
+        NativeFn::ArrayBufferProtoMaxByteLength,
+    );
+    define_getter(
+        rt,
+        ab_proto,
+        "resizable",
+        NativeFn::ArrayBufferProtoResizable,
+    );
+    define_getter(rt, ab_proto, "detached", NativeFn::ArrayBufferProtoDetached);
+    define_method(rt, ab_proto, "resize", NativeFn::ArrayBufferProtoResize, 1);
+    define_method(
+        rt,
+        ab_proto,
+        "transfer",
+        NativeFn::ArrayBufferProtoTransfer,
+        0,
+    );
+    define_method(
+        rt,
+        ab_proto,
+        "transferToFixedLength",
+        NativeFn::ArrayBufferProtoTransferToFixedLength,
+        0,
     );
     define_method(rt, ab_proto, "slice", NativeFn::ArrayBufferProtoSlice, 2);
     define_to_string_tag(rt, ab_proto, "ArrayBuffer");
@@ -211,6 +391,7 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
         ("getUint16", NativeFn::DataViewGetUint16, 1),
         ("getInt32", NativeFn::DataViewGetInt32, 1),
         ("getUint32", NativeFn::DataViewGetUint32, 1),
+        ("getFloat16", NativeFn::DataViewGetFloat16, 1),
         ("getFloat32", NativeFn::DataViewGetFloat32, 1),
         ("getFloat64", NativeFn::DataViewGetFloat64, 1),
         ("getBigInt64", NativeFn::DataViewGetBigInt64, 1),
@@ -221,6 +402,7 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
         ("setUint16", NativeFn::DataViewSetUint16, 2),
         ("setInt32", NativeFn::DataViewSetInt32, 2),
         ("setUint32", NativeFn::DataViewSetUint32, 2),
+        ("setFloat16", NativeFn::DataViewSetFloat16, 2),
         ("setFloat32", NativeFn::DataViewSetFloat32, 2),
         ("setFloat64", NativeFn::DataViewSetFloat64, 2),
         ("setBigInt64", NativeFn::DataViewSetBigInt64, 2),
@@ -284,6 +466,8 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
         ("reduceRight", NativeFn::TypedArrayProtoReduceRight, 1),
         ("find", NativeFn::TypedArrayProtoFind, 1),
         ("findIndex", NativeFn::TypedArrayProtoFindIndex, 1),
+        ("findLast", NativeFn::TypedArrayProtoFindLast, 1),
+        ("findLastIndex", NativeFn::TypedArrayProtoFindLastIndex, 1),
         ("every", NativeFn::TypedArrayProtoEvery, 1),
         ("some", NativeFn::TypedArrayProtoSome, 1),
         ("includes", NativeFn::TypedArrayProtoIncludes, 1),
@@ -292,7 +476,10 @@ pub fn install_typed_array_builtins(rt: &mut Runtime, global: GcRef) {
         ("join", NativeFn::TypedArrayProtoJoin, 1),
         ("toString", NativeFn::TypedArrayProtoJoin, 0),
         ("reverse", NativeFn::TypedArrayProtoReverse, 0),
+        ("toReversed", NativeFn::TypedArrayProtoToReversed, 0),
         ("sort", NativeFn::TypedArrayProtoSort, 1),
+        ("toSorted", NativeFn::TypedArrayProtoToSorted, 1),
+        ("with", NativeFn::TypedArrayProtoWith, 2),
         ("at", NativeFn::TypedArrayProtoAt, 1),
         ("keys", NativeFn::TypedArrayProtoKeys, 0),
         ("entries", NativeFn::TypedArrayProtoEntries, 0),
@@ -384,6 +571,7 @@ fn decode_num_from_bytes(kind: TypedArrayKind, bytes: &[u8]) -> f64 {
         TypedArrayKind::Uint32 => {
             f64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
+        TypedArrayKind::Float16 => f16_bits_to_f64(u16::from_le_bytes([bytes[0], bytes[1]])),
         TypedArrayKind::Float32 => {
             f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
         }
@@ -413,6 +601,9 @@ fn encode_num_to_bytes(kind: TypedArrayKind, n: f64) -> [u8; 8] {
         TypedArrayKind::Uint32 => {
             bytes[..4].copy_from_slice(&to_uint32(n).to_le_bytes());
         }
+        TypedArrayKind::Float16 => {
+            bytes[..2].copy_from_slice(&f64_to_f16_bits(n).to_le_bytes());
+        }
         TypedArrayKind::Float32 => {
             bytes[..4].copy_from_slice(&(n as f32).to_le_bytes());
         }
@@ -430,7 +621,10 @@ pub fn read_typed_array_elem(rt: &mut Runtime, ta_ref: GcRef, index: usize) -> J
         ObjectKind::TypedArray(d) => *d,
         _ => return JsValue::UNDEFINED,
     };
-    if index >= ta.length {
+    let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
+        return JsValue::UNDEFINED;
+    };
+    if index >= live_len {
         return JsValue::UNDEFINED;
     }
     let size = ta.kind.elem_size();
@@ -463,6 +657,9 @@ pub fn read_typed_array_elem(rt: &mut Runtime, ta_ref: GcRef, index: usize) -> J
         TypedArrayKind::Uint32 => JsValue::from_number(f64::from(u32::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3],
         ]))),
+        TypedArrayKind::Float16 => {
+            JsValue::from_number(f16_bits_to_f64(u16::from_le_bytes([bytes[0], bytes[1]])))
+        }
         TypedArrayKind::Float32 => JsValue::from_number(f64::from(f32::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3],
         ]))),
@@ -514,6 +711,10 @@ pub fn write_typed_array_elem(
                 let b = to_uint32(n).to_le_bytes();
                 bytes[..4].copy_from_slice(&b);
             }
+            TypedArrayKind::Float16 => {
+                let b = f64_to_f16_bits(n).to_le_bytes();
+                bytes[..2].copy_from_slice(&b);
+            }
             TypedArrayKind::Float32 => {
                 let b = (n as f32).to_le_bytes();
                 bytes[..4].copy_from_slice(&b);
@@ -524,7 +725,10 @@ pub fn write_typed_array_elem(
             TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => unreachable!(),
         }
     }
-    if index >= ta.length {
+    let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
+        return Ok(());
+    };
+    if index >= live_len {
         return Ok(());
     }
     let off = ta.byte_offset + index * size;
@@ -572,27 +776,81 @@ fn alloc_shared_array_buffer(
         return Err(JsThrow);
     }
     rt.maybe_gc();
+    let mut data = Vec::new();
+    if data.try_reserve_exact(byte_len).is_err() {
+        rt.gc_collect();
+        if data.try_reserve_exact(byte_len).is_err() {
+            rt.throw_range_error("SharedArrayBuffer allocation failed");
+            return Err(JsThrow);
+        }
+    }
+    data.resize(byte_len, 0);
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.shared_array_buffer_proto));
     obj.kind = ObjectKind::SharedArrayBuffer(SharedArrayBufferData {
-        data: vec![0u8; byte_len],
+        data,
         max_byte_length: max_byte_len,
         growable,
     });
     Ok(rt.heap.alloc_object(obj))
 }
 
-fn alloc_array_buffer(rt: &mut Runtime, byte_len: usize) -> JsResult<GcRef> {
-    if byte_len > MAX_ARRAY_BUFFER_BYTES {
+fn alloc_array_buffer_with_max(
+    rt: &mut Runtime,
+    byte_len: usize,
+    max_byte_len: usize,
+    resizable: bool,
+) -> JsResult<GcRef> {
+    if byte_len > MAX_ARRAY_BUFFER_BYTES || max_byte_len > MAX_ARRAY_BUFFER_BYTES {
         rt.throw_range_error("ArrayBuffer allocation failed");
         return Err(JsThrow);
     }
+    if byte_len > max_byte_len {
+        rt.throw_range_error("ArrayBuffer byteLength exceeds maxByteLength");
+        return Err(JsThrow);
+    }
     rt.maybe_gc();
+    let mut data = Vec::new();
+    if data.try_reserve_exact(byte_len).is_err() {
+        rt.gc_collect();
+        if data.try_reserve_exact(byte_len).is_err() {
+            rt.throw_range_error("ArrayBuffer allocation failed");
+            return Err(JsThrow);
+        }
+    }
+    data.resize(byte_len, 0);
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
-        data: vec![0u8; byte_len],
+        data,
+        max_byte_length: max_byte_len,
+        resizable,
         detached: false,
+        wasm_memory: None,
     });
     Ok(rt.heap.alloc_object(obj))
+}
+
+fn alloc_array_buffer(rt: &mut Runtime, byte_len: usize) -> JsResult<GcRef> {
+    alloc_array_buffer_with_max(rt, byte_len, byte_len, false)
+}
+
+fn alloc_typed_array_ex(
+    rt: &mut Runtime,
+    kind: TypedArrayKind,
+    buffer: GcRef,
+    byte_offset: usize,
+    length: usize,
+    auto_length: bool,
+) -> GcRef {
+    let proto = rt.intrinsics.typed_array_protos[kind.intrinsic_index()];
+    let mut obj = JsObject::new_ordinary(Some(proto));
+    obj.kind = ObjectKind::TypedArray(TypedArrayData {
+        buffer,
+        kind,
+        byte_offset,
+        length,
+        auto_length,
+    });
+    rt.heap.alloc_object(obj)
 }
 
 fn alloc_typed_array(
@@ -602,15 +860,7 @@ fn alloc_typed_array(
     byte_offset: usize,
     length: usize,
 ) -> GcRef {
-    let proto = rt.intrinsics.typed_array_protos[kind.intrinsic_index()];
-    let mut obj = JsObject::new_ordinary(Some(proto));
-    obj.kind = ObjectKind::TypedArray(TypedArrayData {
-        buffer,
-        kind,
-        byte_offset,
-        length,
-    });
-    rt.heap.alloc_object(obj)
+    alloc_typed_array_ex(rt, kind, buffer, byte_offset, length, false)
 }
 
 fn to_index(rt: &mut Runtime, v: JsValue) -> JsResult<usize> {
@@ -676,20 +926,24 @@ fn require_data_view(rt: &mut Runtime, v: JsValue) -> JsResult<DataViewData> {
     Err(JsThrow)
 }
 
-fn require_typed_array(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef, TypedArrayData)> {
+fn require_typed_array_raw(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef, TypedArrayData)> {
     if let Some(r) = v.as_object_ref()
         && let ObjectKind::TypedArray(ta) = rt.heap.get_object(r).kind
     {
-        if let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(ta.buffer).kind
-            && ab.detached
-        {
-            rt.throw_type_error("Cannot perform operation on a detached ArrayBuffer");
-            return Err(JsThrow);
-        }
         return Ok((r, ta));
     }
     rt.throw_type_error("this is not a TypedArray");
     Err(JsThrow)
+}
+
+fn require_typed_array(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef, TypedArrayData)> {
+    let (r, mut ta) = require_typed_array_raw(rt, v)?;
+    let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
+        rt.throw_type_error("Cannot perform operation on a detached or out-of-bounds TypedArray");
+        return Err(JsThrow);
+    };
+    ta.length = live_len;
+    Ok((r, ta))
 }
 
 fn dv_read_bytes(
@@ -700,11 +954,15 @@ fn dv_read_bytes(
 ) -> JsResult<[u8; 8]> {
     let dv = require_data_view(rt, this_arg)?;
     let offset = to_index(rt, byte_off_val)?;
+    let Some(live_byte_len) = data_view_live_byte_len(&rt.heap, dv) else {
+        rt.throw_type_error("DataView buffer is detached or out of bounds");
+        return Err(JsThrow);
+    };
     let Some(data) = buffer_bytes(rt, dv.buffer) else {
         rt.throw_type_error("ArrayBuffer is detached");
         return Err(JsThrow);
     };
-    if offset.checked_add(size).is_none_or(|e| e > dv.byte_length) {
+    if offset.checked_add(size).is_none_or(|e| e > live_byte_len) {
         rt.throw_range_error("Offset is outside the bounds of the DataView");
         return Err(JsThrow);
     }
@@ -726,13 +984,17 @@ fn dv_write_bytes(
 ) -> JsResult<JsValue> {
     let dv = require_data_view(rt, this_arg)?;
     let offset = to_index(rt, byte_off_val)?;
+    let Some(live_byte_len) = data_view_live_byte_len(&rt.heap, dv) else {
+        rt.throw_type_error("DataView buffer is detached or out of bounds");
+        return Err(JsThrow);
+    };
     let Some(data) = buffer_bytes_mut(rt, dv.buffer) else {
         rt.throw_type_error("ArrayBuffer is detached");
         return Err(JsThrow);
     };
     if offset
         .checked_add(bytes.len())
-        .is_none_or(|e| e > dv.byte_length)
+        .is_none_or(|e| e > live_byte_len)
     {
         rt.throw_range_error("Offset is outside the bounds of the DataView");
         return Err(JsThrow);
@@ -798,8 +1060,15 @@ fn construct_typed_array(
                 return Err(JsThrow);
             }
         };
-        let length = if args.len() >= 3 && !args[2].is_undefined() {
+        let (length, auto_length) = if args.len() >= 3 && !args[2].is_undefined() {
             let l = to_index(rt, args[2])?;
+            let ab_len = match buffer_bytes(rt, first_ref) {
+                Some(d) => d.len(),
+                None => {
+                    rt.throw_type_error("Cannot construct TypedArray on detached ArrayBuffer");
+                    return Err(JsThrow);
+                }
+            };
             if l.checked_mul(elem_size)
                 .and_then(|bl| byte_offset.checked_add(bl))
                 .is_none_or(|end| end > ab_len)
@@ -807,25 +1076,29 @@ fn construct_typed_array(
                 rt.throw_range_error("Invalid typed array length");
                 return Err(JsThrow);
             }
-            l
+            (l, false)
         } else {
-            if byte_offset > ab_len || (ab_len - byte_offset) % elem_size != 0 {
+            let is_res = is_buffer_resizable_or_growable(&rt.heap, first_ref);
+            if byte_offset > ab_len || (!is_res && (ab_len - byte_offset) % elem_size != 0) {
                 rt.throw_range_error("Invalid typed array byte length");
                 return Err(JsThrow);
             }
-            (ab_len - byte_offset) / elem_size
+            ((ab_len - byte_offset) / elem_size, is_res)
         };
-        let ta = alloc_typed_array(rt, kind, first_ref, byte_offset, length);
+        let ta = alloc_typed_array_ex(rt, kind, first_ref, byte_offset, length, auto_length);
         return Ok(JsValue::from_object(ta));
     }
 
     // Case B: `new TypedArray(typedArray)`
     if let ObjectKind::TypedArray(src_ta) = rt.heap.get_object(first_ref).kind {
+        let Some(len) = typed_array_live_len(&rt.heap, src_ta) else {
+            rt.throw_type_error("Source TypedArray is detached or out of bounds");
+            return Err(JsThrow);
+        };
         if src_ta.kind.is_bigint() != kind.is_bigint() {
             rt.throw_type_error("Cannot mix BigInt and other types in TypedArray constructor");
             return Err(JsThrow);
         }
-        let len = src_ta.length;
         let byte_len = len * elem_size;
         let ab = alloc_array_buffer(rt, byte_len)?;
         let ta_ref = alloc_typed_array(rt, kind, ab, 0, len);
@@ -930,7 +1203,19 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let len = to_index(rt, arg(0))?;
-            let ab = alloc_array_buffer(rt, len)?;
+            let opts = arg(1);
+            let (max_len, resizable) = if opts.is_object() {
+                let sym_max = rt.interner.intern("maxByteLength");
+                let max_v = rt.get_property_sym(opts, sym_max)?;
+                if max_v.is_undefined() {
+                    (len, false)
+                } else {
+                    (to_index(rt, max_v)?, true)
+                }
+            } else {
+                (len, false)
+            };
+            let ab = alloc_array_buffer_with_max(rt, len, max_len, resizable)?;
             Ok(JsValue::from_object(ab))
         }
         NativeFn::ArrayBufferIsView => {
@@ -950,6 +1235,116 @@ pub fn call_typed_array_native(
                 _ => 0,
             };
             Ok(JsValue::from_number(len as f64))
+        }
+        NativeFn::ArrayBufferProtoMaxByteLength => {
+            let ab_ref = require_array_buffer(rt, this_arg)?;
+            let len = match &rt.heap.get_object(ab_ref).kind {
+                ObjectKind::ArrayBuffer(ab) if !ab.detached => ab.max_byte_length,
+                _ => 0,
+            };
+            Ok(JsValue::from_number(len as f64))
+        }
+        NativeFn::ArrayBufferProtoResizable => {
+            let ab_ref = require_array_buffer(rt, this_arg)?;
+            let res = match &rt.heap.get_object(ab_ref).kind {
+                ObjectKind::ArrayBuffer(ab) => ab.resizable,
+                _ => false,
+            };
+            Ok(JsValue::from_bool(res))
+        }
+        NativeFn::ArrayBufferProtoDetached => {
+            let ab_ref = require_array_buffer(rt, this_arg)?;
+            let det = match &rt.heap.get_object(ab_ref).kind {
+                ObjectKind::ArrayBuffer(ab) => ab.detached,
+                _ => false,
+            };
+            Ok(JsValue::from_bool(det))
+        }
+        NativeFn::ArrayBufferProtoResize => {
+            let ab_ref = require_array_buffer(rt, this_arg)?;
+            let resizable = match &rt.heap.get_object(ab_ref).kind {
+                ObjectKind::ArrayBuffer(ab) => ab.resizable,
+                _ => false,
+            };
+            if !resizable {
+                rt.throw_type_error("ArrayBuffer is not resizable");
+                return Err(JsThrow);
+            }
+            let new_len = to_index(rt, arg(0))?;
+            match &mut rt.heap.get_object_mut(ab_ref).kind {
+                ObjectKind::ArrayBuffer(ab) => {
+                    if ab.detached {
+                        rt.throw_type_error("Cannot resize a detached ArrayBuffer");
+                        return Err(JsThrow);
+                    }
+                    if new_len > ab.max_byte_length {
+                        rt.throw_range_error("ArrayBuffer.prototype.resize exceeds maxByteLength");
+                        return Err(JsThrow);
+                    }
+                    ab.data.resize(new_len, 0);
+                }
+                _ => unreachable!(),
+            }
+            Ok(JsValue::UNDEFINED)
+        }
+        NativeFn::ArrayBufferProtoTransfer | NativeFn::ArrayBufferProtoTransferToFixedLength => {
+            let preserve_resizability = matches!(func, NativeFn::ArrayBufferProtoTransfer);
+            let ab_ref = require_array_buffer(rt, this_arg)?;
+            let new_len_opt = if arg(0).is_undefined() {
+                None
+            } else {
+                Some(to_index(rt, arg(0))?)
+            };
+            let (mut data, new_len, new_max, new_resizable) =
+                match &mut rt.heap.get_object_mut(ab_ref).kind {
+                    ObjectKind::ArrayBuffer(ab) => {
+                        if ab.detached {
+                            rt.throw_type_error("Cannot transfer a detached ArrayBuffer");
+                            return Err(JsThrow);
+                        }
+                        if ab.wasm_memory.is_some() {
+                            rt.throw_type_error("Cannot transfer a WebAssembly.Memory ArrayBuffer");
+                            return Err(JsThrow);
+                        }
+                        let target_len = new_len_opt.unwrap_or(ab.data.len());
+                        if target_len > MAX_ARRAY_BUFFER_BYTES {
+                            rt.throw_range_error("ArrayBuffer allocation failed");
+                            return Err(JsThrow);
+                        }
+                        let (max_len, resizable) = if preserve_resizability && ab.resizable {
+                            if target_len > ab.max_byte_length {
+                                rt.throw_range_error("New length exceeds maxByteLength");
+                                return Err(JsThrow);
+                            }
+                            (ab.max_byte_length, true)
+                        } else {
+                            (target_len, false)
+                        };
+                        if target_len > ab.data.len()
+                            && ab
+                                .data
+                                .try_reserve_exact(target_len - ab.data.len())
+                                .is_err()
+                        {
+                            rt.throw_range_error("ArrayBuffer allocation failed");
+                            return Err(JsThrow);
+                        }
+                        let moved = std::mem::take(&mut ab.data);
+                        ab.detached = true;
+                        (moved, target_len, max_len, resizable)
+                    }
+                    _ => unreachable!(),
+                };
+            data.resize(new_len, 0);
+            let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
+            obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+                data,
+                max_byte_length: new_max,
+                resizable: new_resizable,
+                detached: false,
+                wasm_memory: None,
+            });
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
         NativeFn::ArrayBufferProtoSlice => {
             let ab_ref = require_array_buffer(rt, this_arg)?;
@@ -1017,21 +1412,30 @@ pub fn call_typed_array_native(
                 rt.throw_range_error("Start offset is outside the bounds of the buffer");
                 return Err(JsThrow);
             }
-            let view_len = if args.len() >= 3 && !args[2].is_undefined() {
+            let (view_len, auto_length) = if args.len() >= 3 && !args[2].is_undefined() {
                 let l = to_index(rt, args[2])?;
-                if offset.checked_add(l).is_none_or(|e| e > ab_len) {
+                let cur_len = match buffer_bytes(rt, ab_ref) {
+                    Some(d) => d.len(),
+                    None => {
+                        rt.throw_type_error("Cannot construct DataView on detached ArrayBuffer");
+                        return Err(JsThrow);
+                    }
+                };
+                if offset.checked_add(l).is_none_or(|e| e > cur_len) {
                     rt.throw_range_error("Invalid DataView length");
                     return Err(JsThrow);
                 }
-                l
+                (l, false)
             } else {
-                ab_len - offset
+                let is_res = is_buffer_resizable_or_growable(&rt.heap, ab_ref);
+                (ab_len - offset, is_res)
             };
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.data_view_proto));
             obj.kind = ObjectKind::DataView(DataViewData {
                 buffer: ab_ref,
                 byte_offset: offset,
                 byte_length: view_len,
+                auto_length,
             });
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
@@ -1041,10 +1445,18 @@ pub fn call_typed_array_native(
         }
         NativeFn::DataViewProtoByteLength => {
             let dv = require_data_view(rt, this_arg)?;
-            Ok(JsValue::from_number(dv.byte_length as f64))
+            let Some(live_len) = data_view_live_byte_len(&rt.heap, dv) else {
+                rt.throw_type_error("DataView buffer is detached or out of bounds");
+                return Err(JsThrow);
+            };
+            Ok(JsValue::from_number(live_len as f64))
         }
         NativeFn::DataViewProtoByteOffset => {
             let dv = require_data_view(rt, this_arg)?;
+            if data_view_live_byte_len(&rt.heap, dv).is_none() {
+                rt.throw_type_error("DataView buffer is detached or out of bounds");
+                return Err(JsThrow);
+            }
             Ok(JsValue::from_number(dv.byte_offset as f64))
         }
         NativeFn::DataViewGetInt8 => {
@@ -1094,6 +1506,16 @@ pub fn call_typed_array_native(
                 u32::from_be_bytes([b[0], b[1], b[2], b[3]])
             };
             Ok(JsValue::from_number(f64::from(v)))
+        }
+        NativeFn::DataViewGetFloat16 => {
+            let le = rt.to_boolean(arg(1));
+            let b = dv_read_bytes(rt, this_arg, arg(0), 2)?;
+            let bits = if le {
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                u16::from_be_bytes([b[0], b[1]])
+            };
+            Ok(JsValue::from_number(f16_bits_to_f64(bits)))
         }
         NativeFn::DataViewGetFloat32 => {
             let le = rt.to_boolean(arg(1));
@@ -1165,6 +1587,16 @@ pub fn call_typed_array_native(
             let v = to_uint32(rt.to_number(arg(1))?);
             let le = rt.to_boolean(arg(2));
             let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            dv_write_bytes(rt, this_arg, arg(0), &bytes)
+        }
+        NativeFn::DataViewSetFloat16 => {
+            let bits = f64_to_f16_bits(rt.to_number(arg(1))?);
+            let le = rt.to_boolean(arg(2));
+            let bytes = if le {
+                bits.to_le_bytes()
+            } else {
+                bits.to_be_bytes()
+            };
             dv_write_bytes(rt, this_arg, arg(0), &bytes)
         }
         NativeFn::DataViewSetFloat32 => {
@@ -1281,22 +1713,29 @@ pub fn call_typed_array_native(
 
         // ---- TypedArray.prototype accessors ----
         NativeFn::TypedArrayProtoBuffer => {
-            let (_, ta) = require_typed_array(rt, this_arg)?;
+            let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             Ok(JsValue::from_object(ta.buffer))
         }
         NativeFn::TypedArrayProtoByteLength => {
-            let (_, ta) = require_typed_array(rt, this_arg)?;
+            let (_, ta) = require_typed_array_raw(rt, this_arg)?;
+            let live_len = typed_array_effective_len(&rt.heap, ta);
             Ok(JsValue::from_number(
-                (ta.length * ta.kind.elem_size()) as f64,
+                (live_len * ta.kind.elem_size()) as f64,
             ))
         }
         NativeFn::TypedArrayProtoByteOffset => {
-            let (_, ta) = require_typed_array(rt, this_arg)?;
-            Ok(JsValue::from_number(ta.byte_offset as f64))
+            let (_, ta) = require_typed_array_raw(rt, this_arg)?;
+            let off = if typed_array_live_len(&rt.heap, ta).is_some() {
+                ta.byte_offset
+            } else {
+                0
+            };
+            Ok(JsValue::from_number(off as f64))
         }
         NativeFn::TypedArrayProtoLength => {
-            let (_, ta) = require_typed_array(rt, this_arg)?;
-            Ok(JsValue::from_number(ta.length as f64))
+            let (_, ta) = require_typed_array_raw(rt, this_arg)?;
+            let live_len = typed_array_effective_len(&rt.heap, ta);
+            Ok(JsValue::from_number(live_len as f64))
         }
         NativeFn::TypedArrayProtoToStringTag => {
             if let Some(r) = this_arg.as_object_ref()
@@ -1326,8 +1765,13 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             if let Some(src_ref) = src.as_object_ref()
-                && let ObjectKind::TypedArray(src_ta) = rt.heap.get_object(src_ref).kind
+                && let ObjectKind::TypedArray(mut src_ta) = rt.heap.get_object(src_ref).kind
             {
+                let Some(src_live) = typed_array_live_len(&rt.heap, src_ta) else {
+                    rt.throw_type_error("Source ArrayBuffer is detached or out of bounds");
+                    return Err(JsThrow);
+                };
+                src_ta.length = src_live;
                 if src_ta.kind.is_bigint() != dst_ta.kind.is_bigint() {
                     rt.throw_type_error("Cannot mix BigInt and other types in TypedArray.set");
                     return Err(JsThrow);
@@ -1400,23 +1844,25 @@ pub fn call_typed_array_native(
             Ok(JsValue::UNDEFINED)
         }
         NativeFn::TypedArrayProtoSubarray => {
-            let (_, ta) = require_typed_array(rt, this_arg)?;
-            let len = ta.length as isize;
+            let (_, ta) = require_typed_array_raw(rt, this_arg)?;
+            let live_len = typed_array_effective_len(&rt.heap, ta) as isize;
             let start = if arg(0).is_undefined() {
                 0
             } else {
                 to_integer_or_infinity(rt.to_number(arg(0))?) as isize
             };
-            let end = if arg(1).is_undefined() {
-                len
+            let end_omitted = arg(1).is_undefined();
+            let end = if end_omitted {
+                live_len
             } else {
                 to_integer_or_infinity(rt.to_number(arg(1))?) as isize
             };
-            let begin = normalize_slice_idx(start, len);
-            let final_idx = normalize_slice_idx(end, len);
+            let begin = normalize_slice_idx(start, live_len);
+            let final_idx = normalize_slice_idx(end, live_len);
             let new_len = final_idx.saturating_sub(begin);
             let new_off = ta.byte_offset + begin * ta.kind.elem_size();
-            let sub = alloc_typed_array(rt, ta.kind, ta.buffer, new_off, new_len);
+            let auto_length = ta.auto_length && end_omitted;
+            let sub = alloc_typed_array_ex(rt, ta.kind, ta.buffer, new_off, new_len, auto_length);
             Ok(JsValue::from_object(sub))
         }
         NativeFn::TypedArrayProtoSlice => {
@@ -1474,26 +1920,42 @@ pub fn call_typed_array_native(
         }
         NativeFn::TypedArrayProtoCopyWithin => {
             let (_, ta) = require_typed_array(rt, this_arg)?;
-            let len = ta.length as isize;
+            let Some(init_len) = typed_array_live_len(&rt.heap, ta) else {
+                rt.throw_type_error("TypedArray buffer is detached or out of bounds");
+                return Err(JsThrow);
+            };
+            let len = init_len as isize;
             let target =
                 normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(0))?) as isize, len);
             let start =
                 normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(1))?) as isize, len);
             let end = if arg(2).is_undefined() {
-                ta.length
+                init_len
             } else {
                 normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(2))?) as isize, len)
             };
+            // Re-validate live length after `to_number` coercions in case user
+            // `valueOf()` callbacks shrunk or detached the underlying buffer.
+            let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
+                rt.throw_type_error("TypedArray buffer is detached or out of bounds");
+                return Err(JsThrow);
+            };
             let count = end
                 .saturating_sub(start)
-                .min(ta.length.saturating_sub(target));
+                .min(live_len.saturating_sub(start))
+                .min(live_len.saturating_sub(target));
             let es = ta.kind.elem_size();
             if count > 0
                 && let Some(data) = buffer_bytes_mut(rt, ta.buffer)
             {
                 let src_start = ta.byte_offset + start * es;
                 let dst_start = ta.byte_offset + target * es;
-                data.copy_within(src_start..src_start + count * es, dst_start);
+                let byte_count = count * es;
+                if src_start.saturating_add(byte_count) <= data.len()
+                    && dst_start.saturating_add(byte_count) <= data.len()
+                {
+                    data.copy_within(src_start..src_start + byte_count, dst_start);
+                }
             }
             Ok(this_arg)
         }
@@ -1900,6 +2362,140 @@ pub fn call_typed_array_native(
             rt.shadow.pop_to(saved);
             res?;
             Ok(this_arg)
+        }
+        NativeFn::TypedArrayProtoFindLast | NativeFn::TypedArrayProtoFindLastIndex => {
+            let is_index = matches!(func, NativeFn::TypedArrayProtoFindLastIndex);
+            let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
+            let cb = arg(0);
+            if !rt.is_callable(cb) {
+                rt.throw_type_error("TypedArray callback is not a function");
+                return Err(JsThrow);
+            }
+            let cb_this = arg(1);
+            let saved = rt.shadow.sp();
+            root_push(rt, this_arg)?;
+            root_push(rt, cb)?;
+            root_push(rt, cb_this)?;
+            let res = (|| -> JsResult<JsValue> {
+                for i in (0..ta.length).rev() {
+                    let v = read_typed_array_elem(rt, ta_ref, i);
+                    let step_sp = rt.shadow.sp();
+                    root_push(rt, v)?;
+                    let r =
+                        rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg]);
+                    rt.shadow.pop_to(step_sp);
+                    if rt.to_boolean(r?) {
+                        return Ok(if is_index {
+                            JsValue::from_number(i as f64)
+                        } else {
+                            v
+                        });
+                    }
+                }
+                Ok(if is_index {
+                    JsValue::from_i32(-1)
+                } else {
+                    JsValue::UNDEFINED
+                })
+            })();
+            rt.shadow.pop_to(saved);
+            res
+        }
+        NativeFn::TypedArrayProtoToReversed => {
+            let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
+            let elem_size = ta.kind.elem_size();
+            let ab = alloc_array_buffer(rt, ta.length * elem_size)?;
+            let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
+            let out_val = JsValue::from_object(out_ref);
+            let saved = rt.shadow.sp();
+            root_push(rt, out_val)?;
+            let res = (|| -> JsResult<JsValue> {
+                for i in 0..ta.length {
+                    let v = read_typed_array_elem(rt, ta_ref, ta.length - 1 - i);
+                    write_typed_array_elem(rt, out_ref, i, v)?;
+                }
+                Ok(out_val)
+            })();
+            rt.shadow.pop_to(saved);
+            res
+        }
+        NativeFn::TypedArrayProtoToSorted => {
+            let cmp_fn = arg(0);
+            if !cmp_fn.is_undefined() && !rt.is_callable(cmp_fn) {
+                rt.throw_type_error("TypedArray.prototype.toSorted comparator must be a function");
+                return Err(JsThrow);
+            }
+            let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
+            let elem_size = ta.kind.elem_size();
+            let byte_len = ta.length * elem_size;
+            let ab = alloc_array_buffer(rt, byte_len)?;
+            if let Some(src_bytes) = buffer_bytes(rt, ta.buffer)
+                && ta.byte_offset + byte_len <= src_bytes.len()
+            {
+                let copied = src_bytes[ta.byte_offset..ta.byte_offset + byte_len].to_vec();
+                if let Some(dst_bytes) = buffer_bytes_mut(rt, ab) {
+                    dst_bytes.copy_from_slice(&copied);
+                }
+            }
+            let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
+            let out_val = JsValue::from_object(out_ref);
+            let saved = rt.shadow.sp();
+            root_push(rt, out_val)?;
+            let _ = ta_ref;
+            let res = call_typed_array_native(
+                rt,
+                NativeFn::TypedArrayProtoSort,
+                out_val,
+                &[cmp_fn],
+                false,
+            );
+            rt.shadow.pop_to(saved);
+            res
+        }
+        NativeFn::TypedArrayProtoWith => {
+            let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
+            let rel = to_integer_or_infinity(rt.to_number(arg(0))?);
+            let actual = if rel >= 0.0 {
+                rel
+            } else {
+                (ta.length as f64) + rel
+            };
+            // Coerce replacement value before throwing RangeError per ECMA-262 23.2.3.36.
+            let coerced = if ta.kind.is_bigint() {
+                let bi = rt.to_bigint(arg(1))?;
+                rt.alloc_bigint(bi)
+            } else {
+                JsValue::from_number(rt.to_number(arg(1))?)
+            };
+            let saved = rt.shadow.sp();
+            root_push(rt, coerced)?;
+            let res = (|| -> JsResult<JsValue> {
+                let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
+                    rt.throw_type_error("TypedArray buffer is detached or out of bounds");
+                    return Err(JsThrow);
+                };
+                if actual < 0.0 || actual >= live_len as f64 {
+                    rt.throw_range_error("Invalid index for TypedArray.prototype.with");
+                    return Err(JsThrow);
+                }
+                let idx = actual as usize;
+                let elem_size = ta.kind.elem_size();
+                let ab = alloc_array_buffer(rt, ta.length * elem_size)?;
+                let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
+                let out_val = JsValue::from_object(out_ref);
+                root_push(rt, out_val)?;
+                for i in 0..ta.length {
+                    let v = if i == idx {
+                        coerced
+                    } else {
+                        read_typed_array_elem(rt, ta_ref, i)
+                    };
+                    write_typed_array_elem(rt, out_ref, i, v)?;
+                }
+                Ok(out_val)
+            })();
+            rt.shadow.pop_to(saved);
+            res
         }
         NativeFn::TypedArrayProtoAt => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
@@ -2385,16 +2981,25 @@ fn validate_integer_typed_array(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef
     };
     if matches!(
         ta.kind,
-        TypedArrayKind::Uint8Clamped | TypedArrayKind::Float32 | TypedArrayKind::Float64
+        TypedArrayKind::Uint8Clamped
+            | TypedArrayKind::Float16
+            | TypedArrayKind::Float32
+            | TypedArrayKind::Float64
     ) {
         rt.throw_type_error("Atomics requires an integer TypedArray");
         return Err(JsThrow);
     }
-    if buffer_bytes(rt, ta.buffer).is_none() {
-        rt.throw_type_error("Cannot perform atomic operation on detached ArrayBuffer");
+    let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
+        rt.throw_type_error("Cannot perform atomic operation on detached or OOB ArrayBuffer");
         return Err(JsThrow);
-    }
-    Ok((r, ta))
+    };
+    Ok((
+        r,
+        TypedArrayData {
+            length: live_len,
+            ..ta
+        },
+    ))
 }
 
 fn validate_atomic_access(

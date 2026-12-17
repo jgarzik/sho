@@ -295,6 +295,7 @@ pub enum NativeFn {
     ObjectIsExtensible,
     ObjectHasOwn,
     ObjectIs,
+    ObjectGroupBy,
     ObjectProtoHasOwnProperty,
     ObjectProtoIsPrototypeOf,
     ObjectProtoPropertyIsEnumerable,
@@ -407,6 +408,7 @@ pub enum NativeFn {
     MathClz32,
     MathImul,
     MathFround,
+    MathF16round,
     MathSin,
     MathCos,
     MathTan,
@@ -423,9 +425,12 @@ pub enum NativeFn {
     RangeErrorCtor,
     UriErrorCtor,
     EvalErrorCtor,
+    AggregateErrorCtor,
+    ErrorIsError,
     ErrorProtoToString,
     // Map & Set
     MapCtor,
+    MapGroupBy,
     MapProtoGet,
     MapProtoSet,
     MapProtoHas,
@@ -443,8 +448,36 @@ pub enum NativeFn {
     SetProtoForEach,
     SetProtoValues,
     SetProtoEntries,
-    // Iterators
+    SetProtoUnion,
+    SetProtoIntersection,
+    SetProtoDifference,
+    SetProtoSymmetricDifference,
+    SetProtoIsSubsetOf,
+    SetProtoIsSupersetOf,
+    SetProtoIsDisjointFrom,
+    // Iterators & ES2025 Iterator Helpers
+    IteratorCtor,
+    IteratorFrom,
+    IteratorProtoConstructorGet,
+    IteratorProtoConstructorSet,
+    IteratorProtoToStringTagGet,
+    IteratorProtoToStringTagSet,
     IteratorProtoIterator,
+    IteratorProtoMap,
+    IteratorProtoFilter,
+    IteratorProtoTake,
+    IteratorProtoDrop,
+    IteratorProtoFlatMap,
+    IteratorProtoReduce,
+    IteratorProtoToArray,
+    IteratorProtoForEach,
+    IteratorProtoSome,
+    IteratorProtoEvery,
+    IteratorProtoFind,
+    IteratorHelperProtoNext,
+    IteratorHelperProtoReturn,
+    WrapForValidIterProtoNext,
+    WrapForValidIterProtoReturn,
     ArrayIterProtoNext,
     StringIterProtoNext,
     MapIterProtoNext,
@@ -459,7 +492,11 @@ pub enum NativeFn {
     PromiseResolve,
     PromiseReject,
     PromiseAll,
+    PromiseAllSettled,
+    PromiseAny,
     PromiseRace,
+    PromiseWithResolvers,
+    PromiseTry,
     PromiseSpecies,
     PromiseProtoThen,
     PromiseProtoCatch,
@@ -474,6 +511,7 @@ pub enum NativeFn {
     SymbolProtoDescription,
     // RegExp
     RegExpCtor,
+    RegExpEscape,
     RegExpSpecies,
     RegExpProtoExec,
     RegExpProtoTest,
@@ -577,6 +615,12 @@ pub enum NativeFn {
     ArrayBufferIsView,
     ArrayBufferSpecies,
     ArrayBufferProtoByteLength,
+    ArrayBufferProtoMaxByteLength,
+    ArrayBufferProtoResizable,
+    ArrayBufferProtoDetached,
+    ArrayBufferProtoResize,
+    ArrayBufferProtoTransfer,
+    ArrayBufferProtoTransferToFixedLength,
     ArrayBufferProtoSlice,
     SharedArrayBufferCtor,
     SharedArrayBufferProtoByteLength,
@@ -608,6 +652,7 @@ pub enum NativeFn {
     DataViewGetUint16,
     DataViewGetInt32,
     DataViewGetUint32,
+    DataViewGetFloat16,
     DataViewGetFloat32,
     DataViewGetFloat64,
     DataViewGetBigInt64,
@@ -618,6 +663,7 @@ pub enum NativeFn {
     DataViewSetUint16,
     DataViewSetInt32,
     DataViewSetUint32,
+    DataViewSetFloat16,
     DataViewSetFloat32,
     DataViewSetFloat64,
     DataViewSetBigInt64,
@@ -643,6 +689,8 @@ pub enum NativeFn {
     TypedArrayProtoReduceRight,
     TypedArrayProtoFind,
     TypedArrayProtoFindIndex,
+    TypedArrayProtoFindLast,
+    TypedArrayProtoFindLastIndex,
     TypedArrayProtoEvery,
     TypedArrayProtoSome,
     TypedArrayProtoIncludes,
@@ -650,15 +698,65 @@ pub enum NativeFn {
     TypedArrayProtoLastIndexOf,
     TypedArrayProtoJoin,
     TypedArrayProtoReverse,
+    TypedArrayProtoToReversed,
     TypedArrayProtoSort,
+    TypedArrayProtoToSorted,
+    TypedArrayProtoWith,
     TypedArrayProtoAt,
     TypedArrayProtoKeys,
     TypedArrayProtoValues,
     TypedArrayProtoEntries,
     // ECMA-402 Intl
     Intl(crate::intl::IntlFn),
+    // Global URI functions (ECMA-262 19.2.6)
+    EncodeURI,
+    EncodeURIComponent,
+    DecodeURI,
+    DecodeURIComponent,
+    // Object.prototype extras & %ThrowTypeError%
+    ObjectProtoToLocaleString,
+    ObjectProtoDefineGetter,
+    ObjectProtoDefineSetter,
+    ObjectProtoLookupGetter,
+    ObjectProtoLookupSetter,
+    ThrowTypeError,
+    FunctionProtoNoop,
+    // Map/Set size getters
+    MapProtoGetSize,
+    SetProtoGetSize,
+    // Array/String/Number prototype additions
+    ArrayProtoToLocaleString,
+    StringProtoAt,
+    StringProtoIsWellFormed,
+    StringProtoToWellFormed,
+    StringProtoLocaleCompare,
+    NumberProtoToExponential,
+    NumberProtoToPrecision,
+    NumberProtoToLocaleString,
+    // ES6 Math methods
+    MathAcos,
+    MathAcosh,
+    MathAsin,
+    MathAsinh,
+    MathAtan,
+    MathAtan2,
+    MathAtanh,
+    MathCbrt,
+    MathCosh,
+    MathExpm1,
+    MathHypot,
+    MathLog1p,
+    MathLog10,
+    MathLog2,
+    MathRandom,
+    MathSinh,
+    MathTanh,
     // ES2026 Temporal
     Temporal(crate::temporal::TemporalFn),
+    // Opt-in Test262 `$262` host hooks (installed only via `\0TEST262_HOST\n`)
+    Test262EvalScript,
+    Test262DetachArrayBuffer,
+    Test262Gc,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -696,13 +794,14 @@ pub enum JsFunction {
         cell: GcRef,
         is_reject: bool,
     },
-    /// ES6 `Promise.all` per-element resolve handler.
+    /// ES6/ES2020/ES2021 `Promise.{all,allSettled,any}` per-element handler.
     PromiseAllElement {
         values: GcRef,
         remaining_cell: GcRef,
         index: usize,
         resolve: JsValue,
         already_called: GcRef,
+        mode: PromiseCombinatorMode,
     },
     /// `Promise.prototype.finally` wrapper invoking `on_finally`.
     PromiseFinallyThunk {
@@ -739,7 +838,8 @@ pub enum JsFunction {
     ParentRealmFn { export_slot: u32 },
     /// Exported WebAssembly function backed by `__indirect_function_table` slot.
     WasmExportFn {
-        mod_ref: GcRef,
+        mod_ref: Option<GcRef>,
+        inst_ref: Option<GcRef>,
         table_slot: u32,
         sig: Box<crate::wasm_api::WasmFuncSig>,
     },
@@ -943,6 +1043,59 @@ pub struct MapData {
     pub iter_depth: u32,
 }
 
+/// Mode for per-element handlers in `Promise.{all, allSettled, any}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseCombinatorMode {
+    All,
+    AllSettledFulfill,
+    AllSettledReject,
+    AnyReject,
+}
+
+/// Lifecycle state for ES2025 lazy `%IteratorHelperPrototype%` objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IteratorHelperState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+/// Operation kind for ES2025 lazy `%IteratorHelperPrototype%` objects.
+#[derive(Clone, Debug)]
+pub enum IteratorHelperKind {
+    Map {
+        mapper: JsValue,
+        counter: u64,
+    },
+    Filter {
+        predicate: JsValue,
+        counter: u64,
+    },
+    Take {
+        remaining: u64,
+        infinite: bool,
+    },
+    Drop {
+        remaining: u64,
+    },
+    FlatMap {
+        mapper: JsValue,
+        counter: u64,
+        inner_iter: JsValue,
+        inner_next: JsValue,
+    },
+}
+
+/// Internal slots for ES2025 `%IteratorHelperPrototype%` objects.
+#[derive(Clone, Debug)]
+pub struct IteratorHelperData {
+    pub underlying_iter: JsValue,
+    pub underlying_next: JsValue,
+    pub state: IteratorHelperState,
+    pub kind: IteratorHelperKind,
+}
+
 /// Insertion-ordered, tombstone-preserving storage for ES6 `Set` with an
 /// open-addressed hash index (`buckets`) for O(1) lookup, insert, and delete.
 #[derive(Clone, Debug, Default)]
@@ -998,7 +1151,7 @@ pub enum WeakKey {
     Symbol(u32),
 }
 
-/// Element type for the 11 ECMAScript TypedArray constructors.
+/// Element type for the 12 ECMAScript TypedArray constructors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypedArrayKind {
     Int8,
@@ -1008,6 +1161,7 @@ pub enum TypedArrayKind {
     Uint16,
     Int32,
     Uint32,
+    Float16,
     Float32,
     Float64,
     BigInt64,
@@ -1019,7 +1173,7 @@ impl TypedArrayKind {
     pub const fn elem_size(self) -> usize {
         match self {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
@@ -1035,6 +1189,7 @@ impl TypedArrayKind {
             Self::Uint16 => "Uint16Array",
             Self::Int32 => "Int32Array",
             Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
             Self::Float32 => "Float32Array",
             Self::Float64 => "Float64Array",
             Self::BigInt64 => "BigInt64Array",
@@ -1061,15 +1216,22 @@ impl TypedArrayKind {
             Self::Float64 => 8,
             Self::BigInt64 => 9,
             Self::BigUint64 => 10,
+            Self::Float16 => 11,
         }
     }
 }
 
-/// Backing byte buffer for ES6 `ArrayBuffer`.
+/// Backing byte buffer for ES6/ES2024 `ArrayBuffer` (fixed or resizable).
 #[derive(Clone, Debug)]
 pub struct ArrayBufferData {
     pub data: Vec<u8>,
+    pub max_byte_length: usize,
+    pub resizable: bool,
     pub detached: bool,
+    /// Owning `WebAssembly.Memory` when this buffer backs a Wasm linear memory.
+    /// Keeps the `Memory` wrapper alive while any typed-array/DataView view
+    /// references the buffer, and makes the buffer non-detachable by `transfer()`.
+    pub wasm_memory: Option<GcRef>,
 }
 
 /// Backing byte buffer for ES2017/ES2024 `SharedArrayBuffer`.
@@ -1080,21 +1242,23 @@ pub struct SharedArrayBufferData {
     pub growable: bool,
 }
 
-/// Internal slots of ES6 `DataView`.
+/// Internal slots of ES6/ES2024 `DataView` (fixed or length-tracking).
 #[derive(Clone, Copy, Debug)]
 pub struct DataViewData {
     pub buffer: GcRef,
     pub byte_offset: usize,
     pub byte_length: usize,
+    pub auto_length: bool,
 }
 
-/// Internal slots of an ES6 integer-indexed `%TypedArray%` view.
+/// Internal slots of an ES6/ES2024 integer-indexed `%TypedArray%` view.
 #[derive(Clone, Copy, Debug)]
 pub struct TypedArrayData {
     pub buffer: GcRef,
     pub kind: TypedArrayKind,
     pub byte_offset: usize,
     pub length: usize,
+    pub auto_length: bool,
 }
 
 /// Registration cell inside an ES2021 `FinalizationRegistry`.
@@ -1162,6 +1326,13 @@ pub enum ObjectKind {
     WeakRef(Option<WeakKey>),
     FinalizationRegistry(FinalizationRegistryData),
     BuiltinIterator(BuiltinIterator),
+    /// ES2025 `Iterator.from` wrapper (`%WrapForValidIteratorPrototype%`).
+    WrapForValidIterator {
+        iter: JsValue,
+        next: JsValue,
+    },
+    /// ES2025 lazy iterator helper (`%IteratorHelperPrototype%`).
+    IteratorHelper(Box<IteratorHelperData>),
     RegExp(Box<RegExpData>),
     RegExpStringIterator(RegExpStringIterData),
     Generator(GeneratorData),
@@ -1178,8 +1349,9 @@ pub enum ObjectKind {
     /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
     ShadowRealm(u32),
     WasmModule(Box<crate::wasm_api::WasmModuleData>),
-    /// Keeps the backing `WebAssembly.Module` alive for as long as the instance lives.
-    WasmInstance(GcRef),
+    /// Keeps the backing `WebAssembly.Module` and JS import callbacks alive for
+    /// as long as the instance or its exported functions live.
+    WasmInstance(Box<crate::wasm_api::WasmInstanceData>),
     WasmMemory(crate::wasm_api::WasmMemoryData),
     WasmTable(crate::wasm_api::WasmTableData),
     WasmGlobal(crate::wasm_api::WasmGlobalData),
@@ -1193,6 +1365,8 @@ pub enum ObjectKind {
     Intl(Box<crate::intl::IntlObject>),
     /// ES2026 `Temporal` date/time/duration objects.
     Temporal(Box<crate::temporal::TemporalObject>),
+    /// Function `arguments` exotic object (`[[ParameterMap]]` / `"[object Arguments]"`).
+    Arguments,
     /// Opaque host extension object with dynamic class hooks and GC tracing/finalization.
     HostObject(crate::ext::HostObjectData),
 }
@@ -1426,6 +1600,8 @@ pub struct Heap {
     pub pending_finalization_registries: Vec<GcRef>,
     /// Unreachable `HostObject`s swept during GC, awaiting class finalizers.
     pub dead_host_objects: Vec<crate::ext::HostObjectData>,
+    /// `cb_id`s for JS import callbacks owned by swept `WebAssembly.Instance`s.
+    pub dead_wasm_import_callbacks: Vec<u32>,
 }
 
 impl Default for Heap {
@@ -1449,6 +1625,7 @@ impl Heap {
             dead_wrapped_parent_fns: Vec::new(),
             pending_finalization_registries: Vec::new(),
             dead_host_objects: Vec::new(),
+            dead_wasm_import_callbacks: Vec::new(),
         }
     }
 
@@ -1703,7 +1880,9 @@ impl Heap {
                                 }
                             }
                             match &obj.kind {
-                                ObjectKind::Ordinary | ObjectKind::Error { .. } => {}
+                                ObjectKind::Ordinary
+                                | ObjectKind::Arguments
+                                | ObjectKind::Error { .. } => {}
                                 ObjectKind::Array(elems) => {
                                     for &v in elems {
                                         if let Some(c) = v.as_gc_ref() {
@@ -1816,9 +1995,16 @@ impl Heap {
                                 }
                                 ObjectKind::Function(JsFunction::ParentRealmFn { .. }) => {}
                                 ObjectKind::Function(JsFunction::WasmExportFn {
-                                    mod_ref, ..
+                                    mod_ref,
+                                    inst_ref,
+                                    ..
                                 }) => {
-                                    children.push(*mod_ref);
+                                    if let Some(m) = mod_ref {
+                                        children.push(*m);
+                                    }
+                                    if let Some(inst) = inst_ref {
+                                        children.push(*inst);
+                                    }
                                 }
                                 ObjectKind::Proxy(p) => {
                                     if let Some(t) = p.target {
@@ -1885,6 +2071,50 @@ impl Heap {
                                         }
                                     }
                                 }
+                                ObjectKind::WrapForValidIterator { iter, next } => {
+                                    if let Some(c) = iter.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = next.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                ObjectKind::IteratorHelper(h) => {
+                                    if let Some(c) = h.underlying_iter.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = h.underlying_next.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    match &h.kind {
+                                        IteratorHelperKind::Map { mapper, .. }
+                                        | IteratorHelperKind::Filter {
+                                            predicate: mapper, ..
+                                        } => {
+                                            if let Some(c) = mapper.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                        }
+                                        IteratorHelperKind::FlatMap {
+                                            mapper,
+                                            inner_iter,
+                                            inner_next,
+                                            ..
+                                        } => {
+                                            if let Some(c) = mapper.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                            if let Some(c) = inner_iter.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                            if let Some(c) = inner_next.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                        }
+                                        IteratorHelperKind::Take { .. }
+                                        | IteratorHelperKind::Drop { .. } => {}
+                                    }
+                                }
                                 ObjectKind::Generator(g) => {
                                     trace_generator_data(g, &mut children);
                                 }
@@ -1945,13 +2175,23 @@ impl Heap {
                                 ObjectKind::BoolCell(_)
                                 | ObjectKind::PromiseAllCounter(_)
                                 | ObjectKind::Date(_)
-                                | ObjectKind::ArrayBuffer(_)
                                 | ObjectKind::SharedArrayBuffer(_)
                                 | ObjectKind::ShadowRealm(_)
                                 | ObjectKind::Temporal(_)
                                 | ObjectKind::WasmModule(_) => {}
-                                ObjectKind::WasmInstance(mod_ref) => {
-                                    children.push(*mod_ref);
+                                ObjectKind::ArrayBuffer(ab) => {
+                                    if let Some(mem_ref) = ab.wasm_memory {
+                                        children.push(mem_ref);
+                                    }
+                                }
+                                ObjectKind::WasmInstance(wi) => {
+                                    children.push(wi.mod_ref);
+                                    for &cb in &wi.callbacks {
+                                        if let Some(c) = cb.as_gc_ref() {
+                                            children.push(c);
+                                        }
+                                    }
+                                    children.extend_from_slice(&wi.deps);
                                 }
                                 ObjectKind::WasmMemory(m) => {
                                     children.push(m.buffer);
@@ -1962,11 +2202,13 @@ impl Heap {
                                             children.push(c);
                                         }
                                     }
+                                    children.extend_from_slice(&t.linked_instances);
                                 }
                                 ObjectKind::WasmGlobal(g) => {
                                     if let Some(c) = g.value.as_gc_ref() {
                                         children.push(c);
                                     }
+                                    children.extend_from_slice(&g.linked_instances);
                                 }
                                 ObjectKind::DataView(dv) => {
                                     children.push(dv.buffer);
@@ -2257,6 +2499,25 @@ impl Heap {
                             ObjectKind::WasmModule(wm) => {
                                 let _ = crate::host::host_module_unload(wm.mod_id);
                             }
+                            ObjectKind::WasmInstance(wi) => {
+                                self.dead_wasm_import_callbacks
+                                    .extend_from_slice(&wi.callback_ids);
+                            }
+                            ObjectKind::WasmMemory(m) => {
+                                if let Some(hid) = m.host_id {
+                                    let _ = crate::host::host_wasm_res_free(1, hid);
+                                }
+                            }
+                            ObjectKind::WasmTable(t) => {
+                                if let Some(hid) = t.host_id {
+                                    let _ = crate::host::host_wasm_res_free(2, hid);
+                                }
+                            }
+                            ObjectKind::WasmGlobal(g) => {
+                                if let Some(hid) = g.host_id {
+                                    let _ = crate::host::host_wasm_res_free(3, hid);
+                                }
+                            }
                             ObjectKind::ShadowRealm(id) => {
                                 self.dead_shadow_realms.push(*id);
                             }
@@ -2350,6 +2611,21 @@ impl Drop for Heap {
                     ObjectKind::RegExp(re) => crate::regexp_bridge::free(re.handle),
                     ObjectKind::WasmModule(wm) => {
                         let _ = crate::host::host_module_unload(wm.mod_id);
+                    }
+                    ObjectKind::WasmMemory(m) => {
+                        if let Some(hid) = m.host_id {
+                            let _ = crate::host::host_wasm_res_free(1, hid);
+                        }
+                    }
+                    ObjectKind::WasmTable(t) => {
+                        if let Some(hid) = t.host_id {
+                            let _ = crate::host::host_wasm_res_free(2, hid);
+                        }
+                    }
+                    ObjectKind::WasmGlobal(g) => {
+                        if let Some(hid) = g.host_id {
+                            let _ = crate::host::host_wasm_res_free(3, hid);
+                        }
                     }
                     _ => {}
                 }

@@ -1298,6 +1298,12 @@ fn collect_captures_in_pattern(
 ) {
     match pat {
         Pattern::Ident(_) => {}
+        Pattern::Member { obj, prop } => {
+            collect_captures_in_expr(obj, in_nested, out, arrow_this);
+            if let MemberProp::Computed(e) = prop {
+                collect_captures_in_expr(e, in_nested, out, arrow_this);
+            }
+        }
         Pattern::Array { elems, rest } => {
             for p in elems.iter().flatten() {
                 collect_captures_in_pattern(p, in_nested, out, arrow_this);
@@ -1332,6 +1338,12 @@ fn collect_captures_in_pattern_nested(
     match pat {
         Pattern::Ident(n) => {
             out.insert(n.clone());
+        }
+        Pattern::Member { obj, prop } => {
+            collect_captures_in_expr(obj, true, out, arrow_this);
+            if let MemberProp::Computed(e) = prop {
+                collect_captures_in_expr(e, true, out, arrow_this);
+            }
         }
         Pattern::Array { elems, rest } => {
             for p in elems.iter().flatten() {
@@ -1541,6 +1553,47 @@ fn collect_captures_in_expr(
     }
 }
 
+fn pattern_references_ident(pat: &Pattern, target: &str) -> bool {
+    match pat {
+        Pattern::Ident(n) => n == target,
+        Pattern::Member { obj, prop } => {
+            expr_references_ident(obj, target)
+                || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
+        }
+        Pattern::Default { pat, default } => {
+            pattern_references_ident(pat, target) || expr_references_ident(default, target)
+        }
+        Pattern::Array { elems, rest } => {
+            elems
+                .iter()
+                .flatten()
+                .any(|p| pattern_references_ident(p, target))
+                || rest
+                    .as_deref()
+                    .is_some_and(|p| pattern_references_ident(p, target))
+        }
+        Pattern::Object { props, rest } => {
+            props.iter().any(|(k, p)| {
+                matches!(k, PropKey::Computed(e) if expr_references_ident(e, target))
+                    || pattern_references_ident(p, target)
+            }) || rest
+                .as_deref()
+                .is_some_and(|p| pattern_references_ident(p, target))
+        }
+    }
+}
+
+fn assign_target_references_ident(t: &AssignTarget, target: &str) -> bool {
+    match t {
+        AssignTarget::Ident(n) => n == target,
+        AssignTarget::Member { obj, prop } => {
+            expr_references_ident(obj, target)
+                || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
+        }
+        AssignTarget::Pattern(p) => pattern_references_ident(p, target),
+    }
+}
+
 fn stmts_reference_ident(stmts: &[Stmt], target: &str) -> bool {
     stmts.iter().any(|s| stmt_references_ident(s, target))
 }
@@ -1552,9 +1605,10 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
         Stmt::Return(e) => e.as_ref().is_some_and(|e| expr_references_ident(e, target)),
         Stmt::Block(list) => stmts_reference_ident(list, target),
         Stmt::VarDecl { decls, .. } => decls.iter().any(|d| {
-            d.init
-                .as_ref()
-                .is_some_and(|e| expr_references_ident(e, target))
+            pattern_references_ident(&d.pat, target)
+                || d.init
+                    .as_ref()
+                    .is_some_and(|e| expr_references_ident(e, target))
         }),
         Stmt::If { test, cons, alt } => {
             expr_references_ident(test, target)
@@ -1574,9 +1628,10 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
         } => {
             let init_hit = match init.as_deref() {
                 Some(ForInit::Var(_, ds)) => ds.iter().any(|d| {
-                    d.init
-                        .as_ref()
-                        .is_some_and(|e| expr_references_ident(e, target))
+                    pattern_references_ident(&d.pat, target)
+                        || d.init
+                            .as_ref()
+                            .is_some_and(|e| expr_references_ident(e, target))
                 }),
                 Some(ForInit::Expr(e)) => expr_references_ident(e, target),
                 None => false,
@@ -1590,8 +1645,15 @@ fn stmt_references_ident(stmt: &Stmt, target: &str) -> bool {
                     .is_some_and(|e| expr_references_ident(e, target))
                 || stmt_references_ident(body, target)
         }
-        Stmt::ForIn { right, body, .. } | Stmt::ForOf { right, body, .. } => {
-            expr_references_ident(right, target) || stmt_references_ident(body, target)
+        Stmt::ForIn { left, right, body }
+        | Stmt::ForOf {
+            left, right, body, ..
+        } => {
+            let left_hit = match left {
+                ForEachLeft::Var(_, p) => pattern_references_ident(p, target),
+                ForEachLeft::Target(t) => assign_target_references_ident(t, target),
+            };
+            left_hit || expr_references_ident(right, target) || stmt_references_ident(body, target)
         }
         Stmt::Switch { disc, cases } => {
             expr_references_ident(disc, target)
@@ -1659,10 +1721,14 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
             ArrayElem::Hole => false,
         }),
         Expr::Object(ps) => ps.iter().any(|p| match p {
-            ObjProp::Prop(_, e) | ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
-                expr_references_ident(e, target)
+            ObjProp::Prop(k, e) => {
+                matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
+                    || expr_references_ident(e, target)
             }
-            _ => false,
+            ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                matches!(k, PropKey::Computed(ke) if expr_references_ident(ke, target))
+            }
+            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_references_ident(e, target),
         }),
         Expr::Template { exprs, .. } | Expr::Sequence(exprs) => {
             exprs.iter().any(|e| expr_references_ident(e, target))
@@ -1672,28 +1738,13 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
                 || exprs.iter().any(|e| expr_references_ident(e, target))
         }
         Expr::Unary(_, e) => expr_references_ident(e, target),
-        Expr::Update { target: t, .. } => match t {
-            AssignTarget::Ident(n) => n == target,
-            AssignTarget::Member { obj, prop } => {
-                expr_references_ident(obj, target)
-                    || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
-            }
-            AssignTarget::Pattern(_) => false,
-        },
+        Expr::Update { target: t, .. } => assign_target_references_ident(t, target),
         Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
             expr_references_ident(a, target) || expr_references_ident(b, target)
         }
         Expr::PrivateIn { rhs, .. } => expr_references_ident(rhs, target),
         Expr::Assign { left, right, .. } => {
-            let l = match left {
-                AssignTarget::Ident(n) => n == target,
-                AssignTarget::Member { obj, prop } => {
-                    expr_references_ident(obj, target)
-                        || matches!(prop, MemberProp::Computed(e) if expr_references_ident(e, target))
-                }
-                AssignTarget::Pattern(_) => false,
-            };
-            l || expr_references_ident(right, target)
+            assign_target_references_ident(left, target) || expr_references_ident(right, target)
         }
         Expr::Conditional { test, cons, alt } => {
             expr_references_ident(test, target)
@@ -1729,6 +1780,10 @@ fn stmts_have_direct_eval(stmts: &[Stmt]) -> bool {
 fn pattern_has_direct_eval(pat: &Pattern) -> bool {
     match pat {
         Pattern::Ident(_) => false,
+        Pattern::Member { obj, prop } => {
+            expr_has_direct_eval(obj)
+                || matches!(prop, MemberProp::Computed(e) if expr_has_direct_eval(e))
+        }
         Pattern::Default { pat, default } => {
             pattern_has_direct_eval(pat) || expr_has_direct_eval(default)
         }
@@ -1938,6 +1993,7 @@ fn expr_has_direct_eval(expr: &Expr) -> bool {
 fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
     match pat {
         Pattern::Ident(n) => out.push(n.clone()),
+        Pattern::Member { .. } => {}
         Pattern::Array { elems, rest } => {
             for p in elems.iter().flatten() {
                 collect_pattern_names(p, out);
@@ -1958,9 +2014,18 @@ fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
     }
 }
 
+fn is_anonymous_fn_def(expr: &Expr) -> bool {
+    match expr {
+        Expr::Arrow(_) => true,
+        Expr::Function(f) => f.name.is_none(),
+        Expr::Class(c) => c.name.is_none(),
+        _ => false,
+    }
+}
+
 fn pattern_has_default(pat: &Pattern) -> bool {
     match pat {
-        Pattern::Ident(_) => false,
+        Pattern::Ident(_) | Pattern::Member { .. } => false,
         Pattern::Default { .. } => true,
         Pattern::Array { elems, rest } => {
             elems.iter().flatten().any(pattern_has_default)
@@ -4035,7 +4100,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let tmp = self.alloc_slot();
         for d in decls {
             if let Some(init) = &d.init {
-                self.compile_expr(init, tmp)?;
+                if let Pattern::Ident(name) = &d.pat {
+                    self.compile_expr_named(init, tmp, name)?;
+                } else {
+                    self.compile_expr(init, tmp)?;
+                }
                 self.compile_pattern_bind(&d.pat, tmp, true)?;
             } else if kind == VarKind::Let {
                 self.emit_store_undefined(tmp);
@@ -6238,8 +6307,77 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     // -----------------------------------------------------------------------
-    // Destructuring Pattern Binding
+    // ES6 NamedEvaluation & Destructuring Pattern Binding
     // -----------------------------------------------------------------------
+
+    fn compile_expr_named(&mut self, expr: &Expr, dst: u32, name: &str) -> Result<(), String> {
+        if is_anonymous_fn_def(expr) {
+            let sym = self.mc.intern_sym(name);
+            self.compile_expr_named_sym(expr, dst, sym)
+        } else {
+            self.compile_expr(expr, dst)
+        }
+    }
+
+    fn compile_expr_named_sym(&mut self, expr: &Expr, dst: u32, sym: u32) -> Result<(), String> {
+        self.compile_expr(expr, dst)?;
+        if is_anonymous_fn_def(expr) {
+            let f = self.mc.import_fn("js_rt_set_fn_name", 3, false);
+            self.body.local_get(P_RT);
+            self.emit_abs_slot(dst);
+            self.body.i32_const(sym as i32);
+            self.body.call(f);
+        }
+        Ok(())
+    }
+
+    fn emit_default_if_undefined(
+        &mut self,
+        effective: u32,
+        default: &Expr,
+        name_hint: Option<&str>,
+    ) -> Result<(), String> {
+        if self.is_suspendable() {
+            let eval_bb = self.new_gen_block();
+            let join_bb = self.new_gen_block();
+            self.body.local_get(self.l_faddr);
+            self.body.i32_load(2, effective * 8 + 4);
+            self.body.i32_const(TAG_UNDEFINED as i32);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_gen_goto(eval_bb);
+            self.body.else_op();
+            self.emit_gen_goto(join_bb);
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.switch_gen_block(eval_bb);
+            if let Some(name) = name_hint {
+                self.compile_expr_named(default, effective, name)?;
+            } else {
+                self.compile_expr(default, effective)?;
+            }
+            self.emit_gen_goto(join_bb);
+
+            self.switch_gen_block(join_bb);
+        } else {
+            self.body.local_get(self.l_faddr);
+            self.body.i32_load(2, effective * 8 + 4);
+            self.body.i32_const(TAG_UNDEFINED as i32);
+            self.body.i32_eq();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            if let Some(name) = name_hint {
+                self.compile_expr_named(default, effective, name)?;
+            } else {
+                self.compile_expr(default, effective)?;
+            }
+            self.body.end();
+            self.wasm_depth -= 1;
+        }
+        Ok(())
+    }
 
     fn compile_pattern_bind(
         &mut self,
@@ -6255,40 +6393,77 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_var_set(name, val_slot)
                 }
             }
+            Pattern::Member { obj, prop } => self.compile_assign_target_store(
+                &AssignTarget::Member {
+                    obj: obj.clone(),
+                    prop: prop.clone(),
+                },
+                val_slot,
+            ),
             Pattern::Default { pat, default } => {
+                // For `Pattern::Member`, evaluate target base/key BEFORE evaluating default.
+                if let Pattern::Member { obj, prop } = pat.as_ref() {
+                    let obj_slot = self.alloc_slot();
+                    self.compile_expr(obj, obj_slot)?;
+                    let key_or_priv = match prop {
+                        MemberProp::Computed(key_expr) => {
+                            let ks = self.alloc_slot();
+                            self.compile_expr(key_expr, ks)?;
+                            Some(ks)
+                        }
+                        MemberProp::Private(name) => {
+                            let ps = self.alloc_slot();
+                            self.emit_var_get(&format!("\0priv:{name}"), ps)?;
+                            Some(ps)
+                        }
+                        MemberProp::Named(_) => None,
+                    };
+                    let effective = self.alloc_slot();
+                    self.emit_copy_rel_to_rel(val_slot, effective);
+                    self.emit_default_if_undefined(effective, default, None)?;
+                    match prop {
+                        MemberProp::Named(name) => {
+                            let sym = self.mc.intern_sym(name);
+                            let f = self.mc.import_fn("js_rt_set_prop", 5, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(obj_slot);
+                            self.body.i32_const(sym as i32);
+                            self.emit_abs_slot(effective);
+                            self.body.i32_const(i32::from(self.is_strict));
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                        MemberProp::Computed(_) => {
+                            let ks = key_or_priv.unwrap();
+                            let f = self.mc.import_fn("js_rt_set_elem", 5, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(obj_slot);
+                            self.emit_abs_slot(ks);
+                            self.emit_abs_slot(effective);
+                            self.body.i32_const(i32::from(self.is_strict));
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                        MemberProp::Private(_) => {
+                            let ps = key_or_priv.unwrap();
+                            let f = self.mc.import_fn("js_rt_private_set", 4, true);
+                            self.body.local_get(P_RT);
+                            self.emit_abs_slot(obj_slot);
+                            self.emit_abs_slot(ps);
+                            self.emit_abs_slot(effective);
+                            self.body.call(f);
+                            self.emit_check_throw();
+                        }
+                    }
+                    return Ok(());
+                }
                 let effective = self.alloc_slot();
                 self.emit_copy_rel_to_rel(val_slot, effective);
-                if self.is_suspendable() {
-                    let eval_bb = self.new_gen_block();
-                    let join_bb = self.new_gen_block();
-                    self.body.local_get(self.l_faddr);
-                    self.body.i32_load(2, effective * 8 + 4);
-                    self.body.i32_const(TAG_UNDEFINED as i32);
-                    self.body.i32_eq();
-                    self.body.if_void();
-                    self.wasm_depth += 1;
-                    self.emit_gen_goto(eval_bb);
-                    self.body.else_op();
-                    self.emit_gen_goto(join_bb);
-                    self.body.end();
-                    self.wasm_depth -= 1;
-
-                    self.switch_gen_block(eval_bb);
-                    self.compile_expr(default, effective)?;
-                    self.emit_gen_goto(join_bb);
-
-                    self.switch_gen_block(join_bb);
-                } else {
-                    self.body.local_get(self.l_faddr);
-                    self.body.i32_load(2, effective * 8 + 4);
-                    self.body.i32_const(TAG_UNDEFINED as i32);
-                    self.body.i32_eq();
-                    self.body.if_void();
-                    self.wasm_depth += 1;
-                    self.compile_expr(default, effective)?;
-                    self.body.end();
-                    self.wasm_depth -= 1;
-                }
+                let name_hint = match pat.as_ref() {
+                    Pattern::Ident(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                self.emit_default_if_undefined(effective, default, name_hint)?;
                 self.compile_pattern_bind(pat, effective, is_init)
             }
             Pattern::Array { elems, rest } => {
@@ -6461,6 +6636,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 Ok(())
             }
             Pattern::Object { props, rest } => {
+                let f_req = self.mc.import_fn("js_rt_require_object_coercible", 2, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(val_slot);
+                self.body.call(f_req);
+                self.emit_check_throw();
+
                 let excl_slot = if rest.is_some() {
                     let s = self.alloc_slot();
                     let f_new = self.mc.import_fn("js_rt_new_array", 2, false);
@@ -6521,7 +6702,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.emit_store_number(dst, *n);
                 Ok(())
             }
-            PropKey::Computed(e) => self.compile_expr(e, dst),
+            PropKey::Computed(e) => {
+                self.compile_expr(e, dst)?;
+                let f = self.mc.import_fn("js_rt_to_property_key", 2, true);
+                self.body.local_get(P_RT);
+                self.emit_abs_slot(dst);
+                self.body.call(f);
+                self.emit_check_throw();
+                Ok(())
+            }
             PropKey::Private(s) => Err(format!("SyntaxError: unexpected private name `{s}`")),
         }
     }
@@ -6703,7 +6892,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 if let Some(keys) = static_keys {
                     let mut shape_id = ShapeTable::EMPTY;
-                    for sym in keys {
+                    for &sym in &keys {
                         shape_id = self
                             .mc
                             .rt
@@ -6714,7 +6903,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     let vals_base = self.alloc_temp_block(props.len() as u32);
                     for (idx, p) in props.iter().enumerate() {
                         if let ObjProp::Prop(_, v) = p {
-                            self.compile_expr(v, vals_base + idx as u32)?;
+                            self.compile_expr_named_sym(v, vals_base + idx as u32, keys[idx].0)?;
                         }
                     }
                     let f_new = self.mc.import_fn("js_rt_new_object_shape", 5, false);
@@ -6737,7 +6926,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     match p {
                         ObjProp::Prop(PropKey::Ident(k), v) if k != "__proto__" => {
                             let sym = self.mc.intern_sym(k);
-                            self.compile_expr(v, val_slot)?;
+                            self.compile_expr_named_sym(v, val_slot, sym)?;
                             let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
@@ -6749,7 +6938,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             if k.as_ascii_str() != Some("__proto__") =>
                         {
                             let sym = self.mc.rt.interner.intern_js_string(k).0;
-                            self.compile_expr(v, val_slot)?;
+                            self.compile_expr_named_sym(v, val_slot, sym)?;
                             let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
@@ -6758,8 +6947,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.body.call(f);
                         }
                         ObjProp::Prop(k, v) => {
+                            let is_proto_lit = matches!(k, PropKey::Ident(s) if s == "__proto__")
+                                || matches!(k, PropKey::Str(s) if s.as_ascii_str() == Some("__proto__"));
                             self.compile_prop_key_to_slot(k, key_slot)?;
                             self.compile_expr(v, val_slot)?;
+                            if !is_proto_lit && is_anonymous_fn_def(v) {
+                                let f_nm = self.mc.import_fn("js_rt_set_fn_name_val", 3, true);
+                                self.body.local_get(P_RT);
+                                self.emit_abs_slot(val_slot);
+                                self.emit_abs_slot(key_slot);
+                                self.body.call(f_nm);
+                                self.emit_check_throw();
+                            }
                             let f = self.mc.import_fn("js_rt_set_elem", 5, true);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
@@ -8701,7 +8900,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if op == AssignOp::Assign {
             match left {
                 AssignTarget::Ident(name) => {
-                    self.compile_expr(right, dst)?;
+                    self.compile_expr_named(right, dst, name)?;
                     self.emit_var_set(name, dst)?;
                 }
                 AssignTarget::Pattern(pat) => {

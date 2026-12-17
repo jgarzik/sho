@@ -2357,6 +2357,7 @@ pub extern "C" fn js_rt_make_arguments(rt_ptr: u32, args_base: u32, argc: u32, d
     with_rt(rt_ptr, |rt| {
         let obj = rt.alloc_ordinary_object();
         let obj_ref = obj.as_object_ref().unwrap();
+        rt.heap.get_object_mut(obj_ref).kind = ObjectKind::Arguments;
         rt.shadow.set(dst as usize, obj);
         for i in 0..argc {
             let val = rt.shadow.get((args_base + i) as usize);
@@ -2376,6 +2377,125 @@ pub extern "C" fn js_rt_make_arguments(rt_ptr: u32, args_base: u32, argc: u32, d
             PropertyAttrs::METHOD_DEFAULT,
         );
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_require_object_coercible(rt_ptr: u32, val_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(val_slot as usize);
+        if val.is_nullish() {
+            rt.throw_type_error("Cannot destructure undefined or null");
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_fn_name(rt_ptr: u32, fn_slot: u32, sym_id: u32) {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(fn_slot as usize);
+        let Some(fn_ref) = val.as_object_ref() else {
+            return;
+        };
+        if !matches!(rt.heap.get_object(fn_ref).kind, ObjectKind::Function(_)) {
+            return;
+        }
+        // Only name anonymous functions/classes (do not clobber explicit `static name`).
+        let shape = rt.heap.get_object(fn_ref).shape;
+        if let Some(prop) = rt.shapes.lookup(shape, crate::intern::SYM_NAME) {
+            let cur = rt.heap.get_object(fn_ref).slots[prop.slot as usize];
+            if let Some(s_ref) = cur.as_string_ref() {
+                if !rt.heap.get_string(s_ref).is_empty() {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        let name_str = rt.interner.get(SymId(sym_id)).into_owned();
+        let name_val = rt.alloc_string(name_str);
+        rt.define_own_data_property(
+            fn_ref,
+            crate::intern::SYM_NAME,
+            name_val,
+            PropertyAttrs::new(false, false, true),
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_to_property_key(rt_ptr: u32, key_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let key_val = rt.shadow.get(key_slot as usize);
+        if key_val.is_string() || key_val.is_symbol() {
+            return 0;
+        }
+        let prim = match rt.to_primitive_hint(key_val, crate::runtime::ToPrimitiveHint::String) {
+            Ok(p) => p,
+            Err(JsThrow) => return 1,
+        };
+        if prim.is_symbol() {
+            rt.shadow.set(key_slot as usize, prim);
+            return 0;
+        }
+        let s = match rt.to_js_string(prim) {
+            Ok(s) => s,
+            Err(JsThrow) => return 1,
+        };
+        let str_val = rt.alloc_string(s);
+        rt.shadow.set(key_slot as usize, str_val);
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_fn_name_val(rt_ptr: u32, fn_slot: u32, key_slot: u32) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let val = rt.shadow.get(fn_slot as usize);
+        let Some(fn_ref) = val.as_object_ref() else {
+            return 0;
+        };
+        if !matches!(rt.heap.get_object(fn_ref).kind, ObjectKind::Function(_)) {
+            return 0;
+        }
+        let shape = rt.heap.get_object(fn_ref).shape;
+        if let Some(prop) = rt.shapes.lookup(shape, crate::intern::SYM_NAME) {
+            let cur = rt.heap.get_object(fn_ref).slots[prop.slot as usize];
+            if let Some(s_ref) = cur.as_string_ref() {
+                if !rt.heap.get_string(s_ref).is_empty() {
+                    return 0;
+                }
+            } else {
+                return 0;
+            }
+        }
+        let key_val = rt.shadow.get(key_slot as usize);
+        let name_str = if let Some(sym_id) = key_val.as_symbol_id() {
+            match rt
+                .symbol_descriptions
+                .get(sym_id as usize)
+                .and_then(|o| o.as_deref())
+            {
+                Some(desc) => format!("[{desc}]"),
+                None => String::new(),
+            }
+        } else {
+            match rt.to_string_rust(key_val) {
+                Ok(s) => s,
+                Err(JsThrow) => return 1,
+            }
+        };
+        let name_val = rt.alloc_string(name_str);
+        rt.define_own_data_property(
+            fn_ref,
+            crate::intern::SYM_NAME,
+            name_val,
+            PropertyAttrs::new(false, false, true),
+        );
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2466,8 +2586,39 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             }
         };
 
-        // Control envelope: `\0MOD\n<specifier>\n<source>` registers an ES module source,
-        // `\0RUN_MOD\n<specifier>` links and evaluates an ES module entrypoint.
+        // Control envelopes:
+        // - `\0RESET\n` / `\0RESET_TEST262\n`: drop & recreate a clean `Runtime`
+        //   inside this worker domain (unloading prior dynamic modules).
+        // - `\0TEST262_HOST\n`: install the opt-in `$262` host object.
+        // - `\0MOD\n<specifier>\n<source>`: register an ES module source.
+        // - `\0RUN_MOD\n<specifier>`: link and evaluate an ES module entrypoint.
+        if script == "\0RESET\n" || script == "\0RESET_TEST262\n" {
+            let install_262 = script == "\0RESET_TEST262\n";
+            drop(rt);
+            rt = Box::new(Runtime::new());
+            rt.eval_compiler = Some(runtime_eval_hook);
+            rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
+            if install_262 {
+                crate::builtins::install_test262_host(&mut rt);
+            }
+            let _ = host_ipc_send(out_handle, b"ok");
+            continue;
+        }
+        if script == "\0TEST262_HOST\n" {
+            crate::builtins::install_test262_host(&mut rt);
+            let _ = host_ipc_send(out_handle, b"ok");
+            continue;
+        }
+        if let Some(rest) = script.strip_prefix("\0BASE\n") {
+            let spec = rest.trim();
+            rt.script_base_spec = if spec.is_empty() {
+                None
+            } else {
+                Some(spec.to_owned())
+            };
+            let _ = host_ipc_send(out_handle, b"ok");
+            continue;
+        }
         if let Some(rest) = script.strip_prefix("\0MOD\n") {
             let reply = if let Some((spec, src)) = rest.split_once('\n') {
                 rt.module_sources.insert(spec.to_owned(), src.to_owned());
@@ -2539,4 +2690,35 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         };
         let _ = host_ipc_send(out_handle, reply.as_bytes());
     }
+}
+
+/// Allocates a temporary byte buffer inside `wasm/js` linear memory for
+/// re-entrant host -> JS `WebAssembly.Instance` import trampolines.
+#[unsafe(no_mangle)]
+pub extern "C" fn __sho_wasm_alloc(len: u32) -> u32 {
+    let cap = (len as usize).max(1);
+    let mut buf = Vec::<u8>::with_capacity(cap);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr as usize as u32
+}
+
+/// Frees a buffer previously returned by [`__sho_wasm_alloc`].
+#[unsafe(no_mangle)]
+pub extern "C" fn __sho_wasm_free(ptr: u32, len: u32) {
+    if ptr == 0 {
+        return;
+    }
+    let cap = (len as usize).max(1);
+    // SAFETY: `ptr` and `cap` came directly from `__sho_wasm_alloc(len)`.
+    unsafe {
+        let _ = Vec::<u8>::from_raw_parts(ptr as usize as *mut u8, 0, cap);
+    }
+}
+
+/// Re-entrant trampoline invoked by `sho-lib` when user WebAssembly calls an
+/// imported JavaScript function from `WebAssembly.Instance(..., importObject)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn __sho_wasm_js_import(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {
+    crate::wasm_api::invoke_js_import_trampoline(cb_id, buf_ptr, buf_len)
 }

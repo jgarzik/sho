@@ -124,6 +124,32 @@ pub const OP_CLOCK_NOW: u16 = 9;
 /// dynamically typed arguments (including `externref`, `funcref`, and
 /// multi-value results) encoded in `(ptr, len)` (requires `allow_code_load`).
 pub const OP_MODULE_CALL: u16 = 10;
+/// `GuestSqe.opcode`: WebAssembly JS API host resource control plane
+/// (`Memory`, `Table`, `Global`, dynamic `importObject` instantiation,
+/// function signature query, and cross-store live `externref` query).
+/// Sub-operation is selected by `GuestSqe.flags` (`WASM_CTL_*`; requires `allow_code_load`).
+pub const OP_WASM_CTL: u16 = 11;
+/// `GuestSqe.opcode`: fill up to 256 bytes at `(ptr, len)` with OS CSPRNG
+/// bytes from Linux `getrandom(2)` (for `Math.random()` seeding, etc.).
+pub const OP_RANDOM_BYTES: u16 = 12;
+
+pub const WASM_CTL_MEM_NEW: u16 = 1;
+pub const WASM_CTL_MEM_GROW: u16 = 2;
+pub const WASM_CTL_MEM_READ: u16 = 3;
+pub const WASM_CTL_MEM_WRITE: u16 = 4;
+pub const WASM_CTL_MEM_SIZE: u16 = 5;
+pub const WASM_CTL_TABLE_NEW: u16 = 6;
+pub const WASM_CTL_TABLE_GET: u16 = 7;
+pub const WASM_CTL_TABLE_SET: u16 = 8;
+pub const WASM_CTL_TABLE_GROW: u16 = 9;
+pub const WASM_CTL_TABLE_SIZE: u16 = 10;
+pub const WASM_CTL_GLOBAL_NEW: u16 = 11;
+pub const WASM_CTL_GLOBAL_GET: u16 = 12;
+pub const WASM_CTL_GLOBAL_SET: u16 = 13;
+pub const WASM_CTL_FUNC_SIG: u16 = 14;
+pub const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
+pub const WASM_CTL_INSTANTIATE: u16 = 16;
+pub const WASM_CTL_RES_FREE: u16 = 17;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -341,9 +367,14 @@ const DYNAMIC_CODE_PAGE_BYTES: usize = 4096;
 /// so in-flight frames or closures can never UAF).
 struct DomainDynamicCodeState {
     next_id: u32,
+    next_res_id: u32,
     modules: HashMap<u32, DynamicModuleEntry>,
+    memories: HashMap<u32, crate::runtime::MemoryHandle>,
+    tables: HashMap<u32, crate::runtime::TableHandle>,
+    globals: HashMap<u32, crate::runtime::GlobalHandle>,
     free_table_slots: Vec<(u32, u32)>,
     funcref_slot_cache: HashMap<(u32, u32), u32>,
+    slot_owner: HashMap<(u32, u32), u32>,
     total_code_bytes: usize,
     total_instances: usize,
     total_instance_bytes: usize,
@@ -372,9 +403,14 @@ impl DomainDynamicCodeState {
     ) -> Self {
         Self {
             next_id: 1,
+            next_res_id: 1,
             modules: HashMap::new(),
+            memories: HashMap::new(),
+            tables: HashMap::new(),
+            globals: HashMap::new(),
             free_table_slots: Vec::new(),
             funcref_slot_cache: HashMap::new(),
+            slot_owner: HashMap::new(),
             total_code_bytes: 0,
             total_instances: 0,
             total_instance_bytes: 0,
@@ -1776,6 +1812,9 @@ fn handle_guest_module_instantiate(
             for &s in &inst.slots {
                 entry.allocated_slots.push((table_addr, s));
             }
+            for &s in &inst.slots {
+                dc.slot_owner.insert((table_addr, s), mod_id);
+            }
         } else {
             // `start` unloaded its own `mod_id` re-entrantly: clear and recycle
             // the newly registered table slots so they never leak.
@@ -1851,6 +1890,9 @@ fn handle_guest_module_unload(
     let unload_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     {
         let mut dc = dynamic_code.lock().unwrap();
+        for &pair in &entry.allocated_slots {
+            dc.slot_owner.remove(&pair);
+        }
         dc.free_table_slots.extend(entry.allocated_slots);
         dc.unload_count = dc.unload_count.saturating_add(1);
         dc.unload_ns = dc.unload_ns.saturating_add(unload_elapsed_ns);
@@ -1859,6 +1901,1018 @@ fn handle_guest_module_unload(
         user_data: sqe.user_data,
         status: RING_OK,
         aux: 0,
+    })
+}
+
+fn decode_wire_val(
+    caller: &HostCaller<'_>,
+    slot: &[u8],
+    target_inst: Option<crate::runtime::InstanceId>,
+) -> Result<Val, i32> {
+    if slot.len() < 16 {
+        return Err(RING_EINVAL);
+    }
+    let tag = slot[0];
+    let flags = slot[1];
+    if slot[2..8] != [0; 6] {
+        return Err(RING_EINVAL);
+    }
+    let payload = u64::from_le_bytes(slot[8..16].try_into().unwrap());
+    match tag {
+        MODULE_CALL_TAG_I32 if flags == 0 => Ok(Val::I32(payload as u32 as i32)),
+        MODULE_CALL_TAG_I64 if flags == 0 => Ok(Val::I64(payload as i64)),
+        MODULE_CALL_TAG_F32 if flags == 0 => Ok(Val::F32(f32::from_bits(payload as u32))),
+        MODULE_CALL_TAG_F64 if flags == 0 => Ok(Val::F64(f64::from_bits(payload))),
+        MODULE_CALL_TAG_EXTERNREF => match flags {
+            0 if payload == 0 => Ok(Val::ExternRef(None)),
+            1 => Ok(Val::ExternRef(Some(payload))),
+            _ => Err(RING_EINVAL),
+        },
+        MODULE_CALL_TAG_FUNCREF => match flags {
+            0 if payload == 0 => Ok(Val::FuncRef(None)),
+            1 => {
+                let slot_idx = u32::try_from(payload).map_err(|_| RING_EINVAL)?;
+                let fh = match target_inst {
+                    Some(inst) => caller.resolve_funcref_in_instance(inst, slot_idx),
+                    None => caller.resolve_caller_funcref_slot(slot_idx),
+                }
+                .ok_or(RING_EINVAL)?;
+                Ok(Val::FuncRef(Some(fh)))
+            }
+            _ => Err(RING_EINVAL),
+        },
+        _ => Err(RING_EINVAL),
+    }
+}
+
+fn encode_wire_val(
+    caller: &mut HostCaller<'_>,
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+    val: Val,
+    target_inst: Option<crate::runtime::InstanceId>,
+) -> Result<[u8; 16], i32> {
+    let mut out = [0u8; 16];
+    match val {
+        Val::I32(v) => {
+            out[0] = MODULE_CALL_TAG_I32;
+            out[8..16].copy_from_slice(&u64::from(v as u32).to_le_bytes());
+        }
+        Val::I64(v) => {
+            out[0] = MODULE_CALL_TAG_I64;
+            out[8..16].copy_from_slice(&(v as u64).to_le_bytes());
+        }
+        Val::F32(v) => {
+            out[0] = MODULE_CALL_TAG_F32;
+            out[8..16].copy_from_slice(&u64::from(v.to_bits()).to_le_bytes());
+        }
+        Val::F64(v) => {
+            out[0] = MODULE_CALL_TAG_F64;
+            out[8..16].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        Val::ExternRef(None) => {
+            out[0] = MODULE_CALL_TAG_EXTERNREF;
+        }
+        Val::ExternRef(Some(v)) => {
+            out[0] = MODULE_CALL_TAG_EXTERNREF;
+            out[1] = 1;
+            out[8..16].copy_from_slice(&v.to_le_bytes());
+        }
+        Val::FuncRef(None) => {
+            out[0] = MODULE_CALL_TAG_FUNCREF;
+        }
+        Val::FuncRef(Some(func_addr)) => {
+            let (mut free_slots, mut cache) = {
+                let mut dc = dynamic_code.lock().unwrap();
+                (
+                    std::mem::take(&mut dc.free_table_slots),
+                    std::mem::take(&mut dc.funcref_slot_cache),
+                )
+            };
+            let slot_res = match target_inst {
+                Some(inst) => caller.register_funcref_in_instance(
+                    inst,
+                    func_addr,
+                    &mut free_slots,
+                    &mut cache,
+                ),
+                None => caller.register_caller_funcref(func_addr, &mut free_slots, &mut cache),
+            };
+            {
+                let mut dc = dynamic_code.lock().unwrap();
+                dc.free_table_slots.extend(free_slots);
+                dc.funcref_slot_cache.extend(cache);
+            }
+            let slot_idx = slot_res.map_err(|_| RING_ELIMIT)?;
+            out[0] = MODULE_CALL_TAG_FUNCREF;
+            out[1] = 1;
+            out[8..16].copy_from_slice(&u64::from(slot_idx).to_le_bytes());
+        }
+        _ => return Err(RING_EINVAL),
+    }
+    Ok(out)
+}
+
+fn val_type_to_wire_tag(vt: crate::binary::ValType) -> u8 {
+    match vt {
+        crate::binary::ValType::I32 => MODULE_CALL_TAG_I32,
+        crate::binary::ValType::I64 => MODULE_CALL_TAG_I64,
+        crate::binary::ValType::F32 => MODULE_CALL_TAG_F32,
+        crate::binary::ValType::F64 => MODULE_CALL_TAG_F64,
+        crate::binary::ValType::EXTERNREF => MODULE_CALL_TAG_EXTERNREF,
+        crate::binary::ValType::FUNCREF => MODULE_CALL_TAG_FUNCREF,
+        _ => 0xFF,
+    }
+}
+
+fn wire_tag_to_val_type(tag: u32) -> Option<crate::binary::ValType> {
+    let tag_b = u8::try_from(tag).ok()?;
+    match tag_b {
+        MODULE_CALL_TAG_I32 => Some(crate::binary::ValType::I32),
+        MODULE_CALL_TAG_I64 => Some(crate::binary::ValType::I64),
+        MODULE_CALL_TAG_F32 => Some(crate::binary::ValType::F32),
+        MODULE_CALL_TAG_F64 => Some(crate::binary::ValType::F64),
+        MODULE_CALL_TAG_EXTERNREF => Some(crate::binary::ValType::EXTERNREF),
+        MODULE_CALL_TAG_FUNCREF => Some(crate::binary::ValType::FUNCREF),
+        _ => None,
+    }
+}
+
+fn alloc_res_id(dc: &mut DomainDynamicCodeState) -> Result<u32, i32> {
+    let total = dc.memories.len() + dc.tables.len() + dc.globals.len();
+    let cap = dc.max_instances.saturating_mul(16).max(256);
+    if total >= cap || dc.next_res_id == u32::MAX {
+        return Err(RING_ELIMIT);
+    }
+    let id = dc.next_res_id;
+    dc.next_res_id += 1;
+    Ok(id)
+}
+
+fn handle_guest_wasm_ctl(
+    caller: &mut HostCaller<'_>,
+    caps: &Mutex<CapTable>,
+    dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    if !caps.lock().unwrap().allows_code_load() {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EPERM,
+            aux: 0,
+        });
+    }
+    let ok = |aux: u32| {
+        Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_OK,
+            aux,
+        })
+    };
+    let err = |status: i32, aux: u32| {
+        Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status,
+            aux,
+        })
+    };
+
+    match sqe.flags {
+        WASM_CTL_MEM_NEW => {
+            if sqe.len < 12 || !validate_guest_range(caller, sqe.ptr, 12) {
+                return err(RING_EINVAL, 0);
+            }
+            let buf = caller
+                .read_bytes(sqe.ptr, 12)
+                .map_err(|_| Trap::MemoryOutOfBounds)?;
+            let initial = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let has_max = u32::from_le_bytes(buf[4..8].try_into().unwrap()) != 0;
+            let max = if has_max {
+                Some(u32::from_le_bytes(buf[8..12].try_into().unwrap()))
+            } else {
+                None
+            };
+            caller.consume_fuel(16u64.saturating_add(u64::from(initial)))?;
+            let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
+                Ok(id) => id,
+                Err(st) => return err(st, 0),
+            };
+            match caller.create_dynamic_memory(initial, max) {
+                Ok(h) => {
+                    dynamic_code.lock().unwrap().memories.insert(id, h);
+                    ok(id)
+                }
+                Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
+                Err(_) => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_MEM_GROW => {
+            if sqe.len < 4 || !validate_guest_range(caller, sqe.ptr, 4) {
+                return err(RING_EINVAL, 0);
+            }
+            let buf = caller
+                .read_bytes(sqe.ptr, 4)
+                .map_err(|_| Trap::MemoryOutOfBounds)?;
+            let delta = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            caller.consume_fuel(16u64.saturating_add(u64::from(delta)))?;
+            match caller.grow_dynamic_memory(mh, delta) {
+                Ok(old_pages) => ok(old_pages),
+                Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
+                Err(_) => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_MEM_READ => {
+            let len = sqe.len as usize;
+            if len > 64 * 1024 * 1024 {
+                return err(RING_ELIMIT, 0);
+            }
+            if len > 0 && !validate_guest_range(caller, sqe.ptr, len) {
+                return err(RING_EFAULT, 0);
+            }
+            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            caller.consume_fuel((len.div_ceil(FUEL_BYTES_PER_UNIT).max(1)) as u64)?;
+            let Some(bytes) = caller.read_dynamic_memory(mh, sqe.arg as usize, len) else {
+                return err(RING_EFAULT, 0);
+            };
+            if len > 0 && caller.write_bytes(sqe.ptr, &bytes).is_err() {
+                return err(RING_EFAULT, 0);
+            }
+            ok(len as u32)
+        }
+        WASM_CTL_MEM_WRITE => {
+            let len = sqe.len as usize;
+            if len > 64 * 1024 * 1024 {
+                return err(RING_ELIMIT, 0);
+            }
+            if len > 0 && !validate_guest_range(caller, sqe.ptr, len) {
+                return err(RING_EFAULT, 0);
+            }
+            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            caller.consume_fuel((len.div_ceil(FUEL_BYTES_PER_UNIT).max(1)) as u64)?;
+            let bytes = if len == 0 {
+                Vec::new()
+            } else {
+                let Ok(b) = caller.read_bytes(sqe.ptr, len) else {
+                    return err(RING_EFAULT, 0);
+                };
+                b
+            };
+            if !caller.write_dynamic_memory(mh, sqe.arg as usize, &bytes) {
+                return err(RING_EFAULT, 0);
+            }
+            ok(len as u32)
+        }
+        WASM_CTL_MEM_SIZE => {
+            caller.consume_fuel(1)?;
+            let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            match caller.dynamic_memory_pages(mh) {
+                Some(pages) => ok(pages),
+                None => err(RING_ENOENT, 0),
+            }
+        }
+        WASM_CTL_TABLE_NEW => {
+            if sqe.len < 32 || !validate_guest_range(caller, sqe.ptr, 32) {
+                return err(RING_EINVAL, 0);
+            }
+            let buf = caller
+                .read_bytes(sqe.ptr, 32)
+                .map_err(|_| Trap::MemoryOutOfBounds)?;
+            let elem_tag_u32 = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let Ok(elem_tag) = u8::try_from(elem_tag_u32) else {
+                return err(RING_EINVAL, 0);
+            };
+            let initial = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            let has_max = u32::from_le_bytes(buf[8..12].try_into().unwrap()) != 0;
+            let max = if has_max {
+                Some(u32::from_le_bytes(buf[12..16].try_into().unwrap()))
+            } else {
+                None
+            };
+            let elem_type = match elem_tag {
+                MODULE_CALL_TAG_EXTERNREF => crate::binary::RefType::EXTERNREF,
+                MODULE_CALL_TAG_FUNCREF => crate::binary::RefType::FUNCREF,
+                _ => return err(RING_EINVAL, 0),
+            };
+            let init_val = match decode_wire_val(caller, &buf[16..32], None) {
+                Ok(v) => v,
+                Err(st) => return err(st, 0),
+            };
+            caller.consume_fuel(16u64.saturating_add(
+                u64::from(initial).div_ceil(crate::runtime::FUEL_ELEMS_PER_UNIT as u64),
+            ))?;
+            let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
+                Ok(id) => id,
+                Err(st) => return err(st, 0),
+            };
+            match caller.create_dynamic_table(elem_type, initial, max, init_val) {
+                Ok(th) => {
+                    dynamic_code.lock().unwrap().tables.insert(id, th);
+                    ok(id)
+                }
+                Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
+                Err(_) => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_TABLE_GET => {
+            if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
+                return err(RING_EINVAL, 0);
+            }
+            let Ok(idx) = u32::try_from(sqe.arg) else {
+                return err(RING_EINVAL, 0);
+            };
+            caller.consume_fuel(1)?;
+            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            let val = match caller.dynamic_table_get(th, idx) {
+                Ok(v) => v,
+                Err(LinkError::Trap(Trap::UndefinedElement)) => {
+                    return err(RING_ETRAP, TrapCode::UndefinedElement as u32);
+                }
+                Err(_) => return err(RING_EINVAL, 0),
+            };
+            let raw = match encode_wire_val(caller, dynamic_code, val, None) {
+                Ok(r) => r,
+                Err(st) => return err(st, 0),
+            };
+            if caller.write_bytes(sqe.ptr, &raw).is_err() {
+                return err(RING_EFAULT, 0);
+            }
+            ok(0)
+        }
+        WASM_CTL_TABLE_SET => {
+            if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
+                return err(RING_EINVAL, 0);
+            }
+            let Ok(idx) = u32::try_from(sqe.arg) else {
+                return err(RING_EINVAL, 0);
+            };
+            caller.consume_fuel(1)?;
+            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            let buf = caller
+                .read_bytes(sqe.ptr, 16)
+                .map_err(|_| Trap::MemoryOutOfBounds)?;
+            let val = match decode_wire_val(caller, &buf, None) {
+                Ok(v) => v,
+                Err(st) => return err(st, 0),
+            };
+            match caller.dynamic_table_set(th, idx, val) {
+                Ok(()) => ok(0),
+                Err(LinkError::Trap(Trap::UndefinedElement)) => {
+                    err(RING_ETRAP, TrapCode::UndefinedElement as u32)
+                }
+                Err(_) => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_TABLE_GROW => {
+            if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
+                return err(RING_EINVAL, 0);
+            }
+            let Ok(delta) = u32::try_from(sqe.arg) else {
+                return err(RING_EINVAL, 0);
+            };
+            caller.consume_fuel(16u64.saturating_add(
+                u64::from(delta).div_ceil(crate::runtime::FUEL_ELEMS_PER_UNIT as u64),
+            ))?;
+            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            let buf = caller
+                .read_bytes(sqe.ptr, 16)
+                .map_err(|_| Trap::MemoryOutOfBounds)?;
+            let init_val = match decode_wire_val(caller, &buf, None) {
+                Ok(v) => v,
+                Err(st) => return err(st, 0),
+            };
+            match caller.dynamic_table_grow(th, delta, init_val) {
+                Ok(old) => ok(old),
+                Err(LinkError::Memory(_)) => err(RING_ELIMIT, 0),
+                Err(_) => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_TABLE_SIZE => {
+            caller.consume_fuel(1)?;
+            let Some(&th) = dynamic_code.lock().unwrap().tables.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            match caller.dynamic_table_len(th) {
+                Some(n) => ok(n),
+                None => err(RING_ENOENT, 0),
+            }
+        }
+        WASM_CTL_GLOBAL_NEW => {
+            if sqe.len < 24 || !validate_guest_range(caller, sqe.ptr, 24) {
+                return err(RING_EINVAL, 0);
+            }
+            caller.consume_fuel(4)?;
+            let buf = caller
+                .read_bytes(sqe.ptr, 24)
+                .map_err(|_| Trap::MemoryOutOfBounds)?;
+            let val_tag = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let mutable = u32::from_le_bytes(buf[4..8].try_into().unwrap()) != 0;
+            let Some(val_type) = wire_tag_to_val_type(val_tag) else {
+                return err(RING_EINVAL, 0);
+            };
+            let init_val = match decode_wire_val(caller, &buf[8..24], None) {
+                Ok(v) => v,
+                Err(st) => return err(st, 0),
+            };
+            let id = match alloc_res_id(&mut dynamic_code.lock().unwrap()) {
+                Ok(id) => id,
+                Err(st) => return err(st, 0),
+            };
+            match caller
+                .create_dynamic_global(crate::binary::GlobalType { val_type, mutable }, init_val)
+            {
+                Ok(gh) => {
+                    dynamic_code.lock().unwrap().globals.insert(id, gh);
+                    ok(id)
+                }
+                Err(_) => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_GLOBAL_GET => {
+            if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
+                return err(RING_EINVAL, 0);
+            }
+            caller.consume_fuel(1)?;
+            let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            let Some(val) = caller.dynamic_global_get(gh) else {
+                return err(RING_ENOENT, 0);
+            };
+            let raw = match encode_wire_val(caller, dynamic_code, val, None) {
+                Ok(r) => r,
+                Err(st) => return err(st, 0),
+            };
+            if caller.write_bytes(sqe.ptr, &raw).is_err() {
+                return err(RING_EFAULT, 0);
+            }
+            ok(0)
+        }
+        WASM_CTL_GLOBAL_SET => {
+            if sqe.len < 16 || !validate_guest_range(caller, sqe.ptr, 16) {
+                return err(RING_EINVAL, 0);
+            }
+            caller.consume_fuel(1)?;
+            let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            let buf = caller
+                .read_bytes(sqe.ptr, 16)
+                .map_err(|_| Trap::MemoryOutOfBounds)?;
+            let val = match decode_wire_val(caller, &buf, None) {
+                Ok(v) => v,
+                Err(st) => return err(st, 0),
+            };
+            match caller.dynamic_global_set(gh, val) {
+                Ok(()) => ok(0),
+                Err(_) => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_FUNC_SIG => {
+            caller.consume_fuel(1)?;
+            let Some((table_addr, params, results)) = caller.table_func_sig(sqe.handle) else {
+                return err(RING_ENOENT, 0);
+            };
+            let owning_mod_id = dynamic_code
+                .lock()
+                .unwrap()
+                .slot_owner
+                .get(&(table_addr, sqe.handle))
+                .copied()
+                .unwrap_or(0);
+            let needed = 12usize
+                .saturating_add(params.len())
+                .saturating_add(results.len());
+            if (sqe.len as usize) < needed {
+                return err(RING_EBUFFER_TOO_SMALL, needed as u32);
+            }
+            if !validate_guest_range(caller, sqe.ptr, needed) {
+                return err(RING_EFAULT, 0);
+            }
+            let mut out = Vec::with_capacity(needed);
+            out.extend_from_slice(&(params.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(results.len() as u32).to_le_bytes());
+            out.extend_from_slice(&owning_mod_id.to_le_bytes());
+            for vt in params {
+                out.push(val_type_to_wire_tag(vt));
+            }
+            for vt in results {
+                out.push(val_type_to_wire_tag(vt));
+            }
+            if caller.write_bytes(sqe.ptr, &out).is_err() {
+                return err(RING_EFAULT, 0);
+            }
+            ok(needed as u32)
+        }
+        WASM_CTL_EXTERNREF_LIVE_IDS => {
+            let gc_fuel = caller.gc_work_fuel();
+            caller.consume_fuel(gc_fuel)?;
+            let ids = caller.collect_live_externref_ids();
+            let needed = 8usize.saturating_add(ids.len().saturating_mul(8));
+            if (sqe.len as usize) < needed {
+                return err(RING_EBUFFER_TOO_SMALL, needed as u32);
+            }
+            if !validate_guest_range(caller, sqe.ptr, needed) {
+                return err(RING_EFAULT, 0);
+            }
+            let mut out = Vec::with_capacity(needed);
+            out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for id in ids {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            if caller.write_bytes(sqe.ptr, &out).is_err() {
+                return err(RING_EFAULT, 0);
+            }
+            ok(needed as u32)
+        }
+        WASM_CTL_RES_FREE => {
+            caller.consume_fuel(1)?;
+            match sqe.arg {
+                1 => {
+                    let mh = dynamic_code.lock().unwrap().memories.remove(&sqe.handle);
+                    if let Some(mh) = mh {
+                        caller.release_dynamic_memory(mh);
+                    }
+                    ok(0)
+                }
+                2 => {
+                    let th = dynamic_code.lock().unwrap().tables.remove(&sqe.handle);
+                    if let Some(th) = th {
+                        caller.release_dynamic_table(th);
+                    }
+                    ok(0)
+                }
+                3 => {
+                    let gh = dynamic_code.lock().unwrap().globals.remove(&sqe.handle);
+                    if let Some(gh) = gh {
+                        caller.release_dynamic_global(gh);
+                    }
+                    ok(0)
+                }
+                _ => err(RING_EINVAL, 0),
+            }
+        }
+        WASM_CTL_INSTANTIATE => handle_guest_wasm_ctl_instantiate(caller, dynamic_code, sqe),
+        _ => err(RING_EINVAL, 0),
+    }
+}
+
+fn handle_guest_wasm_ctl_instantiate(
+    caller: &mut HostCaller<'_>,
+    dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    let err = |status: i32, aux: u32| {
+        Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status,
+            aux,
+        })
+    };
+    let mod_id = sqe.handle;
+    let req_len = sqe.arg as usize;
+    let buf_len = sqe.len as usize;
+    if req_len < 4 || req_len > buf_len || req_len > 4 * 1024 * 1024 {
+        return err(RING_EINVAL, 0);
+    }
+    if !validate_guest_range(caller, sqe.ptr, buf_len) {
+        return err(RING_EFAULT, 0);
+    }
+
+    let (compiled, num_exports, footprint_bytes) = {
+        let dc = dynamic_code.lock().unwrap();
+        let Some(entry) = dc.modules.get(&mod_id) else {
+            return err(RING_ENOENT, 0);
+        };
+        let compiled = Arc::clone(&entry.compiled);
+        let footprint = compiled.instantiation_footprint_bytes();
+        let n_exp = compiled.validated().map_or(0, |v| v.module().exports.len());
+        (compiled, n_exp, footprint)
+    };
+
+    let out_needed = 4usize.saturating_add(num_exports.saturating_mul(8));
+    if buf_len < out_needed {
+        return err(RING_EBUFFER_TOO_SMALL, out_needed as u32);
+    }
+
+    let req_bytes = match caller.read_bytes(sqe.ptr, req_len) {
+        Ok(b) => b,
+        Err(_) => return err(RING_EFAULT, 0),
+    };
+    let mut pos = 0usize;
+    let read_u32 = |p: &mut usize| -> Result<u32, i32> {
+        let end = p.checked_add(4).ok_or(RING_EINVAL)?;
+        let slice = req_bytes.get(*p..end).ok_or(RING_EINVAL)?;
+        *p = end;
+        Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+    };
+    let num_imports = match read_u32(&mut pos) {
+        Ok(n) if n <= 4096 => n as usize,
+        _ => return err(RING_EINVAL, 0),
+    };
+
+    let Some(js_inst_id) = caller.caller_instance_id() else {
+        return err(RING_EINVAL, 0);
+    };
+    let alloc_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_alloc");
+    let import_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_js_import");
+    let free_fn = caller.resolve_instance_export_func(js_inst_id, "__sho_wasm_free");
+
+    let declared_imports_len = compiled.validated().map_or(0, |v| v.module().imports.len());
+    if num_imports != declared_imports_len {
+        return err(RING_EINVAL, 0);
+    }
+
+    let mut imports = Imports::new();
+    for imp_idx in 0..num_imports {
+        let mod_len = match read_u32(&mut pos) {
+            Ok(n) => n as usize,
+            Err(st) => return err(st, 0),
+        };
+        let Some(mod_end) = pos.checked_add(mod_len) else {
+            return err(RING_EINVAL, 0);
+        };
+        let Some(mod_str) = req_bytes
+            .get(pos..mod_end)
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            return err(RING_EINVAL, 0);
+        };
+        pos = mod_end;
+
+        let name_len = match read_u32(&mut pos) {
+            Ok(n) => n as usize,
+            Err(st) => return err(st, 0),
+        };
+        let Some(name_end) = pos.checked_add(name_len) else {
+            return err(RING_EINVAL, 0);
+        };
+        let Some(name_str) = req_bytes
+            .get(pos..name_end)
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            return err(RING_EINVAL, 0);
+        };
+        pos = name_end;
+
+        let Some(kind) = req_bytes.get(pos).copied() else {
+            return err(RING_EINVAL, 0);
+        };
+        pos = match pos.checked_add(4) {
+            Some(p) if p <= req_bytes.len() => p,
+            _ => return err(RING_EINVAL, 0),
+        };
+        let val_u32 = match read_u32(&mut pos) {
+            Ok(v) => v,
+            Err(st) => return err(st, 0),
+        };
+
+        // Verify the positional binding matches the declared import's `(module, name)`.
+        let Some(declared_imp) = compiled
+            .validated()
+            .and_then(|v| v.module().imports.get(imp_idx))
+        else {
+            return err(RING_EINVAL, 0);
+        };
+        if declared_imp.module != mod_str || declared_imp.name != name_str {
+            return err(RING_EINVAL, 0);
+        }
+
+        match kind {
+            0 => {
+                // Existing Wasm function slot in caller's `__indirect_function_table`
+                let Some(func_addr) = caller.resolve_caller_funcref_slot(val_u32) else {
+                    return err(RING_EINVAL, 0);
+                };
+                imports.push_positional_extern(crate::runtime::ExternVal::Func(
+                    crate::runtime::FuncHandle {
+                        store_id: js_inst_id.store_id,
+                        id: func_addr,
+                    },
+                ));
+            }
+            1 => {
+                // Re-entrant JS callback import (`cb_id = val_u32`)
+                let (Some(alloc_addr), Some(tramp_addr), Some(free_addr)) =
+                    (alloc_fn, import_fn, free_fn)
+                else {
+                    return err(RING_EINVAL, 0);
+                };
+                // Resolve declared `FuncType` by positional import index so duplicate
+                // `(module, name)` imports with distinct signatures link cleanly.
+                let Some(func_ty) = compiled.validated().and_then(|v| {
+                    let m = v.module();
+                    let imp = m.imports.get(imp_idx)?;
+                    let crate::binary::ImportDesc::Func(tidx) = imp.desc else {
+                        return None;
+                    };
+                    m.func_type(tidx).cloned()
+                }) else {
+                    return err(RING_EINVAL, 0);
+                };
+                let cb_id = val_u32;
+                let dc_arc = Arc::clone(dynamic_code);
+                let result_count = func_ty.results.len();
+                let cb: crate::runtime::HostCallback = Arc::new(move |inner_caller, args, rets| {
+                    let propagate_fatal = |ic: &mut HostCaller<'_>, e: &LinkError| match e {
+                        LinkError::Trap(Trap::OutOfFuel) => {
+                            ic.set_pending_trap(TrapCode::OutOfFuel);
+                        }
+                        LinkError::Trap(trap) => {
+                            // Any trap inside the JS engine's own alloc/trampoline/free
+                            // frames leaves linear-memory SP and runtime state unwound;
+                            // terminate the domain fatally instead of surfacing a
+                            // catchable RuntimeError on a corrupted engine.
+                            ic.mark_cancelled();
+                            ic.set_pending_trap(trap.code());
+                        }
+                        _ => {
+                            ic.mark_cancelled();
+                            ic.set_pending_trap(TrapCode::Cancelled);
+                        }
+                    };
+                    let slot_cap = args.len().max(result_count);
+                    let wire_len = 8 + slot_cap * 16;
+                    let alloc_res = match inner_caller
+                        .call_func_by_addr(alloc_addr, &[Val::I32(wire_len as i32)])
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            propagate_fatal(inner_caller, &e);
+                            return Err(HostError::new("js import alloc failed"));
+                        }
+                    };
+                    let buf_ptr = match alloc_res.first() {
+                        Some(Val::I32(p)) if *p != 0 => *p as u32,
+                        _ => return Err(HostError::new("js import alloc returned null")),
+                    };
+                    let mut wire = vec![0u8; wire_len];
+                    wire[0..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
+                    wire[4..8].copy_from_slice(&(result_count as u32).to_le_bytes());
+                    for (i, &arg) in args.iter().enumerate() {
+                        let enc = encode_wire_val(inner_caller, &dc_arc, arg, Some(js_inst_id))
+                            .map_err(|_| HostError::new("js import arg encode failed"))?;
+                        wire[8 + i * 16..8 + (i + 1) * 16].copy_from_slice(&enc);
+                    }
+                    if !inner_caller.write_instance_memory0(js_inst_id, buf_ptr, &wire) {
+                        if let Err(e) = inner_caller.call_func_by_addr(
+                            free_addr,
+                            &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
+                        ) {
+                            propagate_fatal(inner_caller, &e);
+                        }
+                        return Err(HostError::new("js import memory write fault"));
+                    }
+                    let call_res = inner_caller.call_func_by_addr(
+                        tramp_addr,
+                        &[
+                            Val::I32(cb_id as i32),
+                            Val::I32(buf_ptr as i32),
+                            Val::I32(wire_len as i32),
+                        ],
+                    );
+                    let status = match call_res {
+                        Ok(vals) => match vals.first() {
+                            Some(Val::I32(s)) => *s,
+                            _ => -1,
+                        },
+                        Err(e) => {
+                            propagate_fatal(inner_caller, &e);
+                            return Err(HostError::new("js import trampoline trapped"));
+                        }
+                    };
+                    if status != 0 {
+                        if let Err(fe) = inner_caller.call_func_by_addr(
+                            free_addr,
+                            &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
+                        ) {
+                            propagate_fatal(inner_caller, &fe);
+                        }
+                        return Err(HostError::new("js exception"));
+                    }
+                    let out_bytes = inner_caller
+                        .read_instance_memory0(js_inst_id, buf_ptr, wire_len)
+                        .ok_or_else(|| HostError::new("js import memory read fault"))?;
+                    if let Err(fe) = inner_caller.call_func_by_addr(
+                        free_addr,
+                        &[Val::I32(buf_ptr as i32), Val::I32(wire_len as i32)],
+                    ) {
+                        propagate_fatal(inner_caller, &fe);
+                        return Err(HostError::new("js import free trapped"));
+                    }
+                    for (i, ret_slot) in rets.iter_mut().enumerate() {
+                        *ret_slot = decode_wire_val(
+                            inner_caller,
+                            &out_bytes[8 + i * 16..8 + (i + 1) * 16],
+                            Some(js_inst_id),
+                        )
+                        .map_err(|_| HostError::new("js import result decode failed"))?;
+                    }
+                    Ok(())
+                });
+                let fh = match caller.register_dynamic_host_func(func_ty, cb) {
+                    Ok(fh) => fh,
+                    Err(_) => return err(RING_EINVAL, 0),
+                };
+                imports.push_positional_extern(crate::runtime::ExternVal::Func(fh));
+            }
+            2 => {
+                let Some(&mh) = dynamic_code.lock().unwrap().memories.get(&val_u32) else {
+                    return err(RING_ENOENT, 0);
+                };
+                imports.push_positional_extern(crate::runtime::ExternVal::Memory(mh));
+            }
+            3 => {
+                let Some(&th) = dynamic_code.lock().unwrap().tables.get(&val_u32) else {
+                    return err(RING_ENOENT, 0);
+                };
+                imports.push_positional_extern(crate::runtime::ExternVal::Table(th));
+            }
+            4 => {
+                let Some(&gh) = dynamic_code.lock().unwrap().globals.get(&val_u32) else {
+                    return err(RING_ENOENT, 0);
+                };
+                imports.push_positional_extern(crate::runtime::ExternVal::Global(gh));
+            }
+            _ => return err(RING_EINVAL, 0),
+        }
+    }
+
+    let inst_fuel = 16u64
+        .saturating_add(num_exports as u64)
+        .saturating_add(footprint_bytes.div_ceil(FUEL_BYTES_PER_UNIT) as u64);
+    caller.consume_fuel(inst_fuel)?;
+
+    // Reserve dynamic instantiation quota only after buffer sizing and import
+    // validation succeed, and roll back if instantiation fails.
+    let (mut free_slots, mut funcref_cache) = {
+        let mut dc = dynamic_code.lock().unwrap();
+        if dc.total_instances >= dc.max_instances
+            || dc.total_instance_bytes.saturating_add(footprint_bytes) > dc.max_instance_bytes
+        {
+            return err(RING_ELIMIT, 0);
+        }
+        dc.total_instances += 1;
+        dc.total_instance_bytes = dc.total_instance_bytes.saturating_add(footprint_bytes);
+        (
+            std::mem::take(&mut dc.free_table_slots),
+            std::mem::take(&mut dc.funcref_slot_cache),
+        )
+    };
+    let inst_res = caller.instantiate_with_explicit_imports(
+        compiled,
+        &imports,
+        &mut free_slots,
+        &mut funcref_cache,
+    );
+    {
+        let mut dc = dynamic_code.lock().unwrap();
+        dc.free_table_slots.extend(free_slots);
+        dc.funcref_slot_cache.extend(funcref_cache);
+        if inst_res.is_ok() {
+            dc.instantiate_count = dc.instantiate_count.saturating_add(1);
+        } else {
+            dc.total_instances = dc.total_instances.saturating_sub(1);
+            dc.total_instance_bytes = dc.total_instance_bytes.saturating_sub(footprint_bytes);
+        }
+    }
+
+    let inst = match inst_res {
+        Ok(r) => r,
+        Err(LinkError::Trap(Trap::OutOfFuel)) => {
+            caller.set_pending_trap(TrapCode::OutOfFuel);
+            return Err(Trap::OutOfFuel);
+        }
+        Err(LinkError::Trap(Trap::Cancelled)) => {
+            caller.mark_cancelled();
+            caller.set_pending_trap(TrapCode::Cancelled);
+            return Err(Trap::Cancelled);
+        }
+        Err(LinkError::Trap(t)) if caller.is_cancelled() => {
+            caller.set_pending_trap(t.code());
+            return Err(t);
+        }
+        Err(LinkError::Trap(t)) => return err(RING_ETRAP, t.code() as u32),
+        Err(LinkError::Memory(_)) => return err(RING_ELIMIT, 0),
+        Err(_) => return err(RING_EINVAL, 0),
+    };
+
+    // If `start` re-entrantly unloaded its own `mod_id`, clear and recycle the
+    // newly registered table slots so they never leak.
+    if let Some(table_addr) = inst.table_addr {
+        let mut dc = dynamic_code.lock().unwrap();
+        if let Some(entry) = dc.modules.get_mut(&mod_id) {
+            for &s in &inst.func_slots {
+                entry.allocated_slots.push((table_addr, s));
+            }
+            for &s in &inst.func_slots {
+                dc.slot_owner.insert((table_addr, s), mod_id);
+            }
+        } else {
+            let pairs: Vec<(u32, u32)> = inst.func_slots.iter().map(|&s| (table_addr, s)).collect();
+            let mut cache = std::mem::take(&mut dc.funcref_slot_cache);
+            drop(dc);
+            caller.clear_dynamic_table_slots(&pairs, &mut cache);
+            let mut dc = dynamic_code.lock().unwrap();
+            dc.funcref_slot_cache.extend(cache);
+            dc.free_table_slots.extend(pairs);
+            return err(RING_ENOENT, 0);
+        }
+    }
+
+    let mut out = Vec::with_capacity(4 + inst.exports.len() * 8);
+    out.extend_from_slice(&(inst.exports.len() as u32).to_le_bytes());
+    {
+        let mut dc = dynamic_code.lock().unwrap();
+        for item in inst.exports {
+            match item {
+                crate::runtime::DynamicExportItem::FuncSlot(slot) => {
+                    out.extend_from_slice(&[0u8, 0, 0, 0]);
+                    out.extend_from_slice(&slot.to_le_bytes());
+                }
+                crate::runtime::DynamicExportItem::Memory(mh) => {
+                    let id = if let Some(existing) = dc
+                        .memories
+                        .iter()
+                        .find_map(|(&k, &v)| (v == mh).then_some(k))
+                    {
+                        existing
+                    } else {
+                        match alloc_res_id(&mut dc) {
+                            Ok(new_id) => {
+                                dc.memories.insert(new_id, mh);
+                                new_id
+                            }
+                            Err(st) => return err(st, 0),
+                        }
+                    };
+                    out.extend_from_slice(&[1u8, 0, 0, 0]);
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+                crate::runtime::DynamicExportItem::Table(th) => {
+                    let id = if let Some(existing) =
+                        dc.tables.iter().find_map(|(&k, &v)| (v == th).then_some(k))
+                    {
+                        existing
+                    } else {
+                        match alloc_res_id(&mut dc) {
+                            Ok(new_id) => {
+                                dc.tables.insert(new_id, th);
+                                new_id
+                            }
+                            Err(st) => return err(st, 0),
+                        }
+                    };
+                    out.extend_from_slice(&[2u8, 0, 0, 0]);
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+                crate::runtime::DynamicExportItem::Global(gh) => {
+                    let id = if let Some(existing) = dc
+                        .globals
+                        .iter()
+                        .find_map(|(&k, &v)| (v == gh).then_some(k))
+                    {
+                        existing
+                    } else {
+                        match alloc_res_id(&mut dc) {
+                            Ok(new_id) => {
+                                dc.globals.insert(new_id, gh);
+                                new_id
+                            }
+                            Err(st) => return err(st, 0),
+                        }
+                    };
+                    out.extend_from_slice(&[3u8, 0, 0, 0]);
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+                crate::runtime::DynamicExportItem::Unsupported => {
+                    out.extend_from_slice(&[0xFFu8, 0, 0, 0]);
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+        }
+    }
+    if caller.write_bytes(sqe.ptr, &out).is_err() {
+        return err(RING_EFAULT, 0);
+    }
+    Ok(GuestCqe {
+        user_data: sqe.user_data,
+        status: RING_OK,
+        aux: out.len() as u32,
     })
 }
 
@@ -2041,7 +3095,12 @@ fn handle_guest_module_call(
         }
         Err(LinkError::Trap(Trap::Cancelled)) => {
             caller.mark_cancelled();
+            caller.set_pending_trap(TrapCode::Cancelled);
             return Err(Trap::Cancelled);
+        }
+        Err(LinkError::Trap(trap)) if caller.is_cancelled() => {
+            caller.set_pending_trap(trap.code());
+            return Err(trap);
         }
         Err(LinkError::Trap(trap)) => {
             return Ok(GuestCqe {
@@ -2264,7 +3323,9 @@ fn register_kernel_abi(
                 }
                 let flags_ok = sqe.flags == 0
                     || (sqe.opcode == OP_MODULE_INSTANTIATE
-                        && sqe.flags == MODULE_INSTANTIATE_NO_ENV);
+                        && sqe.flags == MODULE_INSTANTIATE_NO_ENV)
+                    || (sqe.opcode == OP_WASM_CTL
+                        && (WASM_CTL_MEM_NEW..=WASM_CTL_RES_FREE).contains(&sqe.flags));
                 if !flags_ok {
                     ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
                         user_data: sqe.user_data,
@@ -2543,37 +3604,65 @@ fn register_kernel_abi(
                         }
                     }
                     OP_MODULE_COMPILE => {
-                        let Ok(cqe) =
-                            handle_guest_module_compile(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        };
+                        let cqe =
+                            match handle_guest_module_compile(caller, &caps, &dynamic_code, &sqe) {
+                                Ok(cqe) => cqe,
+                                Err(trap) => {
+                                    caller.set_pending_trap(trap.code());
+                                    rets[0] = Val::I32(RING_ECLOSED);
+                                    return Ok(());
+                                }
+                            };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_INSTANTIATE => {
-                        let Ok(cqe) =
-                            handle_guest_module_instantiate(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
+                        let cqe = match handle_guest_module_instantiate(
+                            caller,
+                            &caps,
+                            &dynamic_code,
+                            &sqe,
+                        ) {
+                            Ok(cqe) => cqe,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
                         };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_UNLOAD => {
-                        let Ok(cqe) =
-                            handle_guest_module_unload(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
-                        };
+                        let cqe =
+                            match handle_guest_module_unload(caller, &caps, &dynamic_code, &sqe) {
+                                Ok(cqe) => cqe,
+                                Err(trap) => {
+                                    caller.set_pending_trap(trap.code());
+                                    rets[0] = Val::I32(RING_ECLOSED);
+                                    return Ok(());
+                                }
+                            };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_CALL => {
-                        let Ok(cqe) = handle_guest_module_call(caller, &caps, &dynamic_code, &sqe)
-                        else {
-                            rets[0] = Val::I32(RING_ECLOSED);
-                            return Ok(());
+                        let cqe = match handle_guest_module_call(caller, &caps, &dynamic_code, &sqe)
+                        {
+                            Ok(cqe) => cqe,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_WASM_CTL => {
+                        let cqe = match handle_guest_wasm_ctl(caller, &caps, &dynamic_code, &sqe) {
+                            Ok(cqe) => cqe,
+                            Err(trap) => {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
                         };
                         ring_state.lock().unwrap().ready_cqes.push_back(cqe);
                     }
@@ -2602,6 +3691,70 @@ fn register_kernel_abi(
                                     user_data: sqe.user_data,
                                     status: RING_OK,
                                     aux: 8,
+                                }
+                            } else {
+                                GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_EFAULT,
+                                    aux: 0,
+                                }
+                            }
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_RANDOM_BYTES => {
+                        let req_len = sqe.len as usize;
+                        let cqe = if req_len == 0 || req_len > 256 {
+                            GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EINVAL,
+                                aux: 0,
+                            }
+                        } else if !validate_guest_range(caller, sqe.ptr, req_len) {
+                            GuestCqe {
+                                user_data: sqe.user_data,
+                                status: RING_EFAULT,
+                                aux: 0,
+                            }
+                        } else {
+                            let fuel = 1u64.saturating_add((req_len as u64).div_ceil(64));
+                            if let Err(trap) = caller.consume_fuel(fuel) {
+                                caller.set_pending_trap(trap.code());
+                                rets[0] = Val::I32(RING_ECLOSED);
+                                return Ok(());
+                            }
+                            let mut buf = [0u8; 256];
+                            let mut filled = 0usize;
+                            let mut ok = true;
+                            while filled < req_len {
+                                // SAFETY: `buf[filled..req_len]` is valid writable memory.
+                                let n = unsafe {
+                                    libc::getrandom(
+                                        buf.as_mut_ptr().add(filled).cast::<libc::c_void>(),
+                                        req_len - filled,
+                                        0,
+                                    )
+                                };
+                                if n > 0 {
+                                    filled += n as usize;
+                                } else if n == 0 {
+                                    ok = false;
+                                    break;
+                                } else {
+                                    // SAFETY: `__errno_location` returns thread-local errno pointer.
+                                    let err = unsafe { *libc::__errno_location() };
+                                    if err == libc::EINTR {
+                                        continue;
+                                    }
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && caller.write_bytes(sqe.ptr, &buf[..req_len]).is_ok() {
+                                GuestCqe {
+                                    user_data: sqe.user_data,
+                                    status: RING_OK,
+                                    aux: req_len as u32,
                                 }
                             } else {
                                 GuestCqe {
@@ -6648,6 +7801,146 @@ mod tests {
         assert_eq!(
             kernel.spawn(spec).unwrap().join().result.unwrap(),
             vec![Val::I32(777)]
+        );
+    }
+
+    #[test]
+    fn wasm_ctl_default_deny_and_host_resource_lifecycle() {
+        let kernel = Kernel::new(1);
+        let wat = format!(
+            r#"(module
+              (import "sho" "ring_enter" (func $ring (param i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (table (export "__indirect_function_table") 0 8 funcref)
+
+              (func $ctl (param $subop i32) (param $handle i32) (param $ptr i32) (param $len i32) (param $arg i64) (result i32)
+                (i32.store (i32.const 0x100) (i32.or (i32.const {OP_WASM_CTL}) (i32.shl (local.get $subop) (i32.const 16))))
+                (i32.store (i32.const 0x104) (local.get $handle))
+                (i32.store (i32.const 0x108) (local.get $ptr))
+                (i32.store (i32.const 0x10c) (local.get $len))
+                (i64.store (i32.const 0x110) (local.get $arg))
+                (i64.store (i32.const 0x118) (i64.const 11))
+                (drop (call $ring (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+                (i32.load (i32.const 0x208))
+              )
+
+              (func (export "run_denied") (result i32)
+                (i32.store (i32.const 0x300) (i32.const 1))
+                (i32.store (i32.const 0x304) (i32.const 0))
+                (i32.store (i32.const 0x308) (i32.const 0))
+                (call $ctl (i32.const {WASM_CTL_MEM_NEW}) (i32.const 0) (i32.const 0x300) (i32.const 12) (i64.const 0))
+              )
+
+              (func (export "run_ok") (result i32)
+                (local $mem i32)
+                (local $tbl i32)
+                (local $glb i32)
+                (local $st i32)
+
+                ;; Unknown sub-op -> RING_EINVAL
+                (local.set $st (call $ctl (i32.const 99) (i32.const 0) (i32.const 0) (i32.const 0) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EINVAL})) (then (return (i32.const -1))))
+
+                ;; Memory: new(1, max=2), write 4 bytes, read back, grow(1) -> old=1, size=2
+                (i32.store (i32.const 0x300) (i32.const 1))
+                (i32.store (i32.const 0x304) (i32.const 1))
+                (i32.store (i32.const 0x308) (i32.const 2))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_MEM_NEW}) (i32.const 0) (i32.const 0x300) (i32.const 12) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
+                (local.set $mem (i32.load (i32.const 0x20c)))
+
+                (i32.store (i32.const 0x320) (i32.const 0x12345678))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_MEM_WRITE}) (local.get $mem) (i32.const 0x320) (i32.const 4) (i64.const 16)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -3))))
+
+                (local.set $st (call $ctl (i32.const {WASM_CTL_MEM_READ}) (local.get $mem) (i32.const 0x330) (i32.const 4) (i64.const 16)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -4))))
+                (if (i32.ne (i32.load (i32.const 0x330)) (i32.const 0x12345678)) (then (return (i32.const -5))))
+
+                (i32.store (i32.const 0x340) (i32.const 1))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_MEM_GROW}) (local.get $mem) (i32.const 0x340) (i32.const 4) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -6))))
+                (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 1)) (then (return (i32.const -7))))
+
+                (local.set $st (call $ctl (i32.const {WASM_CTL_MEM_SIZE}) (local.get $mem) (i32.const 0) (i32.const 0) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -8))))
+                (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 2)) (then (return (i32.const -9))))
+
+                ;; Reject non-zero upper tag bytes in WASM_CTL_TABLE_NEW -> RING_EINVAL
+                (i32.store (i32.const 0x400) (i32.const 0x00010004))
+                (i32.store (i32.const 0x404) (i32.const 1))
+                (i32.store (i32.const 0x408) (i32.const 0))
+                (i32.store (i32.const 0x40c) (i32.const 0))
+                (i64.store (i32.const 0x410) (i64.const {MODULE_CALL_TAG_EXTERNREF}))
+                (i64.store (i32.const 0x418) (i64.const 0))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_NEW}) (i32.const 0) (i32.const 0x400) (i32.const 32) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EINVAL})) (then (return (i32.const -20))))
+
+                ;; Table(externref, initial=1, max=3, init=null), set externref(77), get, grow(2)
+                (i32.store (i32.const 0x400) (i32.const {MODULE_CALL_TAG_EXTERNREF}))
+                (i32.store (i32.const 0x404) (i32.const 1))
+                (i32.store (i32.const 0x408) (i32.const 1))
+                (i32.store (i32.const 0x40c) (i32.const 3))
+                (i64.store (i32.const 0x410) (i64.const {MODULE_CALL_TAG_EXTERNREF}))
+                (i64.store (i32.const 0x418) (i64.const 0))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_NEW}) (i32.const 0) (i32.const 0x400) (i32.const 32) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -10))))
+                (local.set $tbl (i32.load (i32.const 0x20c)))
+
+                ;; Reject sqe.arg >= 2^32 in WASM_CTL_TABLE_GET -> RING_EINVAL
+                (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_GET}) (local.get $tbl) (i32.const 0x430) (i32.const 16) (i64.const 0x100000000)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EINVAL})) (then (return (i32.const -21))))
+
+                (i64.store (i32.const 0x420) (i64.const 0x0104)) ;; tag=4 (externref), flags=1 (non-null)
+                (i64.store (i32.const 0x428) (i64.const 77))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_SET}) (local.get $tbl) (i32.const 0x420) (i32.const 16) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -11))))
+
+                (local.set $st (call $ctl (i32.const {WASM_CTL_TABLE_GET}) (local.get $tbl) (i32.const 0x430) (i32.const 16) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -12))))
+                (if (i64.ne (i64.load (i32.const 0x438)) (i64.const 77)) (then (return (i32.const -13))))
+
+                ;; WASM_CTL_EXTERNREF_LIVE_IDS must see externref id 77 alive in $tbl
+                (local.set $st (call $ctl (i32.const {WASM_CTL_EXTERNREF_LIVE_IDS}) (i32.const 0) (i32.const 0x500) (i32.const 64) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -14))))
+                (if (i32.ne (i32.load (i32.const 0x500)) (i32.const 1)) (then (return (i32.const -15))))
+                (if (i64.ne (i64.load (i32.const 0x508)) (i64.const 77)) (then (return (i32.const -16))))
+
+                ;; Global(i32, mutable=true, init=10), set=42, get=42
+                (i32.store (i32.const 0x440) (i32.const {MODULE_CALL_TAG_I32}))
+                (i32.store (i32.const 0x444) (i32.const 1))
+                (i64.store (i32.const 0x448) (i64.const 0))
+                (i64.store (i32.const 0x450) (i64.const 10))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_GLOBAL_NEW}) (i32.const 0) (i32.const 0x440) (i32.const 24) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -17))))
+                (local.set $glb (i32.load (i32.const 0x20c)))
+
+                (i64.store (i32.const 0x460) (i64.const 0))
+                (i64.store (i32.const 0x468) (i64.const 42))
+                (local.set $st (call $ctl (i32.const {WASM_CTL_GLOBAL_SET}) (local.get $glb) (i32.const 0x460) (i32.const 16) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -18))))
+
+                (local.set $st (call $ctl (i32.const {WASM_CTL_GLOBAL_GET}) (local.get $glb) (i32.const 0x470) (i32.const 16) (i64.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -19))))
+                (i32.wrap_i64 (i64.load (i32.const 0x478)))
+              )
+            )"#
+        );
+        let compiled = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+
+        // Default-deny without allow_code_load
+        let spec_denied = DomainSpec::new(Arc::clone(&compiled), "run_denied");
+        assert_eq!(
+            kernel.spawn(spec_denied).unwrap().join().result.unwrap(),
+            vec![Val::I32(RING_EPERM)]
+        );
+
+        // Full lifecycle with allow_code_load
+        let mut spec_ok = DomainSpec::new(compiled, "run_ok");
+        spec_ok.caps.set_allow_code_load(true);
+        assert_eq!(
+            kernel.spawn(spec_ok).unwrap().join().result.unwrap(),
+            vec![Val::I32(42)]
         );
     }
 }
