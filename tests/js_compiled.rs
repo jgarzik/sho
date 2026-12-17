@@ -4566,3 +4566,147 @@ fn object_own_keys_linear_time_and_index_order() {
     );
     assert_eq!(reply, r#"{"linearOk":true,"orderOk":true}"#);
 }
+
+#[test]
+fn es2020_to_es2025_modern_core_builtins() {
+    let reply = eval_one(
+        r#"
+        // 1. Error cause, Error.isError, AggregateError
+        const rootErr = new TypeError("bad type", { cause: { code: 42 } });
+        const aggErr = new AggregateError([rootErr, new RangeError("oor")], "many", { cause: "top" });
+        const emptyMsgErr = new Error("");
+        const noMsgErr = new Error();
+        const errProxy = new Proxy(rootErr, {});
+        const errOk = [
+            rootErr.cause && rootErr.cause.code === 42,
+            !Object.getOwnPropertyDescriptor(rootErr, "cause").enumerable,
+            Object.getPrototypeOf(TypeError) === Error,
+            Object.getPrototypeOf(AggregateError) === Error,
+            aggErr instanceof AggregateError && aggErr instanceof Error,
+            aggErr.message === "many" && aggErr.cause === "top",
+            Array.isArray(aggErr.errors) && aggErr.errors.length === 2 && aggErr.errors[0] === rootErr,
+            Object.hasOwn(emptyMsgErr, "message") && !Object.hasOwn(noMsgErr, "message"),
+            Error.isError(rootErr) === true,
+            Error.isError(aggErr) === true,
+            Error.isError(errProxy) === false,
+            Error.isError({ name: "Error", message: "fake" }) === false,
+            Error.isError(null) === false,
+        ].every(Boolean);
+
+        // 2. Object.groupBy & Map.groupBy
+        const items = [{ k: "a", v: 1 }, { k: "b", v: 2 }, { k: "a", v: 3 }];
+        const og = Object.groupBy(items, (x) => x.k);
+        const mg = Map.groupBy([1, 2, 3, 4], (x) => (x % 2 === 0 ? "even" : "odd"));
+        const groupOk = [
+            Object.getPrototypeOf(og) === null,
+            og.a.length === 2 && og.a[0].v === 1 && og.a[1].v === 3,
+            og.b.length === 1 && og.b[0].v === 2,
+            mg instanceof Map && mg.size === 2,
+            mg.get("odd").join(",") === "1,3" && mg.get("even").join(",") === "2,4",
+        ].every(Boolean);
+
+        // 3. ES2025 Set methods (including Set-like objects & duplicates)
+        const s1 = new Set([1, 2, 3]);
+        const s2 = new Set([2, 3, 4]);
+        const setLike = {
+            size: 3,
+            has(v) { return v === 2 || v === 4; },
+            keys() { return [2, 2, 4][Symbol.iterator](); },
+        };
+        const setOk = [
+            [...s1.union(s2)].join(",") === "1,2,3,4",
+            [...s1.intersection(s2)].join(",") === "2,3",
+            [...s1.difference(s2)].join(",") === "1",
+            [...s1.symmetricDifference(s2)].join(",") === "1,4",
+            [...s1.symmetricDifference(setLike)].join(",") === "1,3,4",
+            new Set([2, 3]).isSubsetOf(s1) === true,
+            s1.isSubsetOf(s2) === false,
+            s1.isSupersetOf(new Set([1, 3])) === true,
+            s1.isSupersetOf(s2) === false,
+            s1.isDisjointFrom(new Set([4, 5])) === true,
+            s1.isDisjointFrom(s2) === false,
+        ].every(Boolean);
+
+        // 4. ES2025 Iterator constructor, Iterator.from, and Iterator.prototype helpers
+        let directIterErr = false;
+        try { new Iterator(); } catch (e) { directIterErr = e instanceof TypeError; }
+        class Counter extends Iterator {
+            constructor(n) { super(); this.i = 0; this.n = n; }
+            next() { return this.i < this.n ? { value: this.i++, done: false } : { value: undefined, done: true }; }
+        }
+        const fromSub = new Counter(6)
+            .drop(1)
+            .filter((x) => x % 2 === 1)
+            .map((x, idx) => x * 10 + idx)
+            .take(2)
+            .toArray();
+        const plainIter = {
+            n: 0,
+            closed: false,
+            next() { return this.n < 5 ? { value: ++this.n, done: false } : { value: undefined, done: true }; },
+            return() { this.closed = true; return { value: undefined, done: true }; },
+        };
+        const wrapped = Iterator.from(plainIter);
+        const found = wrapped.find((x) => x === 3);
+        const flatRes = Iterator.from([1, 2]).flatMap((x) => [x, x * 10]).toArray();
+        let flatStrErr = false;
+        try { Iterator.from([1]).flatMap(() => "ab").toArray(); } catch (e) { flatStrErr = e instanceof TypeError; }
+        const reduced = Iterator.from([1, 2, 3, 4]).reduce((a, b) => a + b);
+        const fromStr = Iterator.from("hi").toArray();
+        let forEachSum = 0;
+        Iterator.from([2, 4]).forEach((x, i) => { forEachSum += x + i; });
+        const iterOk = [
+            directIterErr,
+            fromSub.join(",") === "10,31",
+            found === 3 && plainIter.closed === true,
+            flatRes.join(",") === "1,10,2,20",
+            flatStrErr,
+            reduced === 10,
+            fromStr.join(",") === "h,i",
+            forEachSum === 7,
+            Iterator.from([2, 4, 6]).every((x) => x % 2 === 0) === true,
+            Iterator.from([1, 3, 4]).some((x) => x % 2 === 0) === true,
+            Iterator.prototype[Symbol.toStringTag] === "Iterator",
+            Iterator.prototype.constructor === Iterator,
+        ].every(Boolean);
+
+        JSON.stringify({ errOk, groupOk, setOk, iterOk });
+        "#,
+    );
+    assert_eq!(
+        reply,
+        r#"{"errOk":true,"groupOk":true,"setOk":true,"iterOk":true}"#
+    );
+    // Run a two-message eval_batch so microtasks drain between statements
+    let replies = eval_batch(&[
+        r#"
+        let out = {};
+        const wr = Promise.withResolvers();
+        wr.resolve(99);
+        Promise.allSettled([wr.promise, Promise.reject("nope")]).then((r) => {
+            out.allSettled =
+                r.length === 2 &&
+                r[0].status === "fulfilled" && r[0].value === 99 &&
+                r[1].status === "rejected" && r[1].reason === "nope";
+        });
+        Promise.any([Promise.reject("e1"), Promise.resolve("win")]).then((v) => {
+            out.anyWin = v === "win";
+        });
+        Promise.any([Promise.reject("e1"), Promise.reject("e2")]).catch((e) => {
+            out.anyFail = e instanceof AggregateError && e.errors.join(",") === "e1,e2";
+        });
+        Promise.any([]).catch((e) => {
+            out.anyEmpty = e instanceof AggregateError && e.errors.length === 0;
+        });
+        Promise.try((a, b) => a + b, 20, 22).then((v) => {
+            out.tryOk = v === 42;
+        });
+        Promise.try(() => { throw new RangeError("sync-boom"); }).catch((e) => {
+            out.tryErr = e instanceof RangeError && e.message === "sync-boom";
+        });
+        "queued";
+        "#,
+        r#"JSON.stringify([out.allSettled, out.anyWin, out.anyFail, out.anyEmpty, out.tryOk, out.tryErr]);"#,
+    ]);
+    assert_eq!(replies[1], "[true,true,true,true,true,true]");
+}

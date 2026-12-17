@@ -192,6 +192,7 @@ pub struct Intrinsics {
     pub range_error_proto: GcRef,
     pub uri_error_proto: GcRef,
     pub eval_error_proto: GcRef,
+    pub aggregate_error_proto: GcRef,
     pub map_proto: GcRef,
     pub set_proto: GcRef,
     pub weak_map_proto: GcRef,
@@ -206,6 +207,9 @@ pub struct Intrinsics {
     pub typed_array_protos: [GcRef; 11],
     pub typed_array_ctors: [GcRef; 11],
     pub iterator_proto: GcRef,
+    pub iterator_ctor: GcRef,
+    pub iterator_helper_proto: GcRef,
+    pub wrap_for_valid_iterator_proto: GcRef,
     pub array_iterator_proto: GcRef,
     pub string_iterator_proto: GcRef,
     pub map_iterator_proto: GcRef,
@@ -272,6 +276,7 @@ impl Intrinsics {
             self.range_error_proto,
             self.uri_error_proto,
             self.eval_error_proto,
+            self.aggregate_error_proto,
             self.map_proto,
             self.set_proto,
             self.weak_map_proto,
@@ -284,6 +289,9 @@ impl Intrinsics {
             self.data_view_proto,
             self.typed_array_proto,
             self.iterator_proto,
+            self.iterator_ctor,
+            self.iterator_helper_proto,
+            self.wrap_for_valid_iterator_proto,
             self.array_iterator_proto,
             self.string_iterator_proto,
             self.map_iterator_proto,
@@ -472,6 +480,7 @@ impl Runtime {
         let range_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let uri_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let eval_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
+        let aggregate_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
         let map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let set_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let weak_map_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
@@ -489,6 +498,9 @@ impl Runtime {
             heap.alloc_object(JsObject::new_ordinary(Some(typed_array_proto)))
         });
         let iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let iterator_helper_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
+        let wrap_for_valid_iterator_proto =
+            heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let array_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let string_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
         let map_iterator_proto = heap.alloc_object(JsObject::new_ordinary(Some(iterator_proto)));
@@ -563,6 +575,7 @@ impl Runtime {
             range_error_proto,
             uri_error_proto,
             eval_error_proto,
+            aggregate_error_proto,
             map_proto,
             set_proto,
             weak_map_proto,
@@ -577,6 +590,9 @@ impl Runtime {
             typed_array_protos,
             typed_array_ctors: [object_proto; 11],
             iterator_proto,
+            iterator_ctor: object_proto,
+            iterator_helper_proto,
+            wrap_for_valid_iterator_proto,
             array_iterator_proto,
             string_iterator_proto,
             map_iterator_proto,
@@ -1362,6 +1378,27 @@ impl Runtime {
             );
         }
         JsValue::from_object(err_ref)
+    }
+
+    pub fn alloc_aggregate_error(&mut self, errors_arr: JsValue, message: &str) -> JsValue {
+        let saved = self.shadow.sp();
+        let _ = self.shadow.push(errors_arr);
+        let err = self.alloc_error(
+            self.intrinsics.aggregate_error_proto,
+            "AggregateError",
+            message,
+        );
+        if let Some(err_ref) = err.as_object_ref() {
+            let sym_errors = self.interner.intern("errors");
+            self.define_own_data_property(
+                err_ref,
+                sym_errors,
+                errors_arr,
+                PropertyAttrs::METHOD_DEFAULT,
+            );
+        }
+        self.shadow.pop_to(saved);
+        err
     }
 
     // -----------------------------------------------------------------------
@@ -4766,6 +4803,7 @@ impl Runtime {
                 index,
                 resolve,
                 already_called,
+                mode,
             } => {
                 let called = match self.heap.get_object(already_called).kind {
                     ObjectKind::BoolCell(b) => b,
@@ -4780,11 +4818,63 @@ impl Runtime {
                         *b = true;
                     }
                     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    let stored_val = match mode {
+                        crate::gc::PromiseCombinatorMode::All
+                        | crate::gc::PromiseCombinatorMode::AnyReject => val,
+                        crate::gc::PromiseCombinatorMode::AllSettledFulfill => {
+                            let saved = self.shadow.sp();
+                            let _ = self.shadow.push(val);
+                            let entry = self.alloc_ordinary_object();
+                            let entry_ref = entry.as_object_ref().unwrap();
+                            let _ = self.shadow.push(entry);
+                            let sym_status = self.interner.intern("status");
+                            let sym_value = self.interner.intern("value");
+                            let st = self.alloc_string("fulfilled");
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_status,
+                                st,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_value,
+                                val,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.shadow.pop_to(saved);
+                            entry
+                        }
+                        crate::gc::PromiseCombinatorMode::AllSettledReject => {
+                            let saved = self.shadow.sp();
+                            let _ = self.shadow.push(val);
+                            let entry = self.alloc_ordinary_object();
+                            let entry_ref = entry.as_object_ref().unwrap();
+                            let _ = self.shadow.push(entry);
+                            let sym_status = self.interner.intern("status");
+                            let sym_reason = self.interner.intern("reason");
+                            let st = self.alloc_string("rejected");
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_status,
+                                st,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.define_own_data_property(
+                                entry_ref,
+                                sym_reason,
+                                val,
+                                PropertyAttrs::DATA_DEFAULT,
+                            );
+                            self.shadow.pop_to(saved);
+                            entry
+                        }
+                    };
                     if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(values).kind {
                         if index >= elems.len() {
                             elems.resize(index + 1, JsValue::UNDEFINED);
                         }
-                        elems[index] = val;
+                        elems[index] = stored_val;
                     }
                     let rem = match &mut self.heap.get_object_mut(remaining_cell).kind {
                         ObjectKind::PromiseAllCounter(c) => {
@@ -4794,12 +4884,16 @@ impl Runtime {
                         _ => 1,
                     };
                     if rem == 0 {
-                        self.call_value(
-                            resolve,
-                            JsValue::UNDEFINED,
-                            &[JsValue::from_object(values)],
-                        )
-                        .map(|_| JsValue::UNDEFINED)
+                        let out_arg = if mode == crate::gc::PromiseCombinatorMode::AnyReject {
+                            self.alloc_aggregate_error(
+                                JsValue::from_object(values),
+                                "All promises were rejected",
+                            )
+                        } else {
+                            JsValue::from_object(values)
+                        };
+                        self.call_value(resolve, JsValue::UNDEFINED, &[out_arg])
+                            .map(|_| JsValue::UNDEFINED)
                     } else {
                         Ok(JsValue::UNDEFINED)
                     }

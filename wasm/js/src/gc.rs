@@ -295,6 +295,7 @@ pub enum NativeFn {
     ObjectIsExtensible,
     ObjectHasOwn,
     ObjectIs,
+    ObjectGroupBy,
     ObjectProtoHasOwnProperty,
     ObjectProtoIsPrototypeOf,
     ObjectProtoPropertyIsEnumerable,
@@ -423,9 +424,12 @@ pub enum NativeFn {
     RangeErrorCtor,
     UriErrorCtor,
     EvalErrorCtor,
+    AggregateErrorCtor,
+    ErrorIsError,
     ErrorProtoToString,
     // Map & Set
     MapCtor,
+    MapGroupBy,
     MapProtoGet,
     MapProtoSet,
     MapProtoHas,
@@ -443,8 +447,36 @@ pub enum NativeFn {
     SetProtoForEach,
     SetProtoValues,
     SetProtoEntries,
-    // Iterators
+    SetProtoUnion,
+    SetProtoIntersection,
+    SetProtoDifference,
+    SetProtoSymmetricDifference,
+    SetProtoIsSubsetOf,
+    SetProtoIsSupersetOf,
+    SetProtoIsDisjointFrom,
+    // Iterators & ES2025 Iterator Helpers
+    IteratorCtor,
+    IteratorFrom,
+    IteratorProtoConstructorGet,
+    IteratorProtoConstructorSet,
+    IteratorProtoToStringTagGet,
+    IteratorProtoToStringTagSet,
     IteratorProtoIterator,
+    IteratorProtoMap,
+    IteratorProtoFilter,
+    IteratorProtoTake,
+    IteratorProtoDrop,
+    IteratorProtoFlatMap,
+    IteratorProtoReduce,
+    IteratorProtoToArray,
+    IteratorProtoForEach,
+    IteratorProtoSome,
+    IteratorProtoEvery,
+    IteratorProtoFind,
+    IteratorHelperProtoNext,
+    IteratorHelperProtoReturn,
+    WrapForValidIterProtoNext,
+    WrapForValidIterProtoReturn,
     ArrayIterProtoNext,
     StringIterProtoNext,
     MapIterProtoNext,
@@ -459,7 +491,11 @@ pub enum NativeFn {
     PromiseResolve,
     PromiseReject,
     PromiseAll,
+    PromiseAllSettled,
+    PromiseAny,
     PromiseRace,
+    PromiseWithResolvers,
+    PromiseTry,
     PromiseSpecies,
     PromiseProtoThen,
     PromiseProtoCatch,
@@ -696,13 +732,14 @@ pub enum JsFunction {
         cell: GcRef,
         is_reject: bool,
     },
-    /// ES6 `Promise.all` per-element resolve handler.
+    /// ES6/ES2020/ES2021 `Promise.{all,allSettled,any}` per-element handler.
     PromiseAllElement {
         values: GcRef,
         remaining_cell: GcRef,
         index: usize,
         resolve: JsValue,
         already_called: GcRef,
+        mode: PromiseCombinatorMode,
     },
     /// `Promise.prototype.finally` wrapper invoking `on_finally`.
     PromiseFinallyThunk {
@@ -943,6 +980,59 @@ pub struct MapData {
     pub iter_depth: u32,
 }
 
+/// Mode for per-element handlers in `Promise.{all, allSettled, any}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromiseCombinatorMode {
+    All,
+    AllSettledFulfill,
+    AllSettledReject,
+    AnyReject,
+}
+
+/// Lifecycle state for ES2025 lazy `%IteratorHelperPrototype%` objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IteratorHelperState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+/// Operation kind for ES2025 lazy `%IteratorHelperPrototype%` objects.
+#[derive(Clone, Debug)]
+pub enum IteratorHelperKind {
+    Map {
+        mapper: JsValue,
+        counter: u64,
+    },
+    Filter {
+        predicate: JsValue,
+        counter: u64,
+    },
+    Take {
+        remaining: u64,
+        infinite: bool,
+    },
+    Drop {
+        remaining: u64,
+    },
+    FlatMap {
+        mapper: JsValue,
+        counter: u64,
+        inner_iter: JsValue,
+        inner_next: JsValue,
+    },
+}
+
+/// Internal slots for ES2025 `%IteratorHelperPrototype%` objects.
+#[derive(Clone, Debug)]
+pub struct IteratorHelperData {
+    pub underlying_iter: JsValue,
+    pub underlying_next: JsValue,
+    pub state: IteratorHelperState,
+    pub kind: IteratorHelperKind,
+}
+
 /// Insertion-ordered, tombstone-preserving storage for ES6 `Set` with an
 /// open-addressed hash index (`buckets`) for O(1) lookup, insert, and delete.
 #[derive(Clone, Debug, Default)]
@@ -1162,6 +1252,13 @@ pub enum ObjectKind {
     WeakRef(Option<WeakKey>),
     FinalizationRegistry(FinalizationRegistryData),
     BuiltinIterator(BuiltinIterator),
+    /// ES2025 `Iterator.from` wrapper (`%WrapForValidIteratorPrototype%`).
+    WrapForValidIterator {
+        iter: JsValue,
+        next: JsValue,
+    },
+    /// ES2025 lazy iterator helper (`%IteratorHelperPrototype%`).
+    IteratorHelper(Box<IteratorHelperData>),
     RegExp(Box<RegExpData>),
     RegExpStringIterator(RegExpStringIterData),
     Generator(GeneratorData),
@@ -1883,6 +1980,50 @@ impl Heap {
                                         ) {
                                             pinned_collections.push(t.0);
                                         }
+                                    }
+                                }
+                                ObjectKind::WrapForValidIterator { iter, next } => {
+                                    if let Some(c) = iter.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = next.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                }
+                                ObjectKind::IteratorHelper(h) => {
+                                    if let Some(c) = h.underlying_iter.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    if let Some(c) = h.underlying_next.as_gc_ref() {
+                                        children.push(c);
+                                    }
+                                    match &h.kind {
+                                        IteratorHelperKind::Map { mapper, .. }
+                                        | IteratorHelperKind::Filter {
+                                            predicate: mapper, ..
+                                        } => {
+                                            if let Some(c) = mapper.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                        }
+                                        IteratorHelperKind::FlatMap {
+                                            mapper,
+                                            inner_iter,
+                                            inner_next,
+                                            ..
+                                        } => {
+                                            if let Some(c) = mapper.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                            if let Some(c) = inner_iter.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                            if let Some(c) = inner_next.as_gc_ref() {
+                                                children.push(c);
+                                            }
+                                        }
+                                        IteratorHelperKind::Take { .. }
+                                        | IteratorHelperKind::Drop { .. } => {}
                                     }
                                 }
                                 ObjectKind::Generator(g) => {

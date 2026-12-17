@@ -340,17 +340,9 @@ pub fn wasm_error_ctor(
     proto: GcRef,
     name: &str,
     msg_arg: JsValue,
+    options_arg: JsValue,
 ) -> JsResult<JsValue> {
-    let err_ref = rt.alloc_object_with_proto(Some(proto));
-    let sym_name = rt.interner.intern(name);
-    rt.heap.get_object_mut(err_ref).kind = ObjectKind::Error { name: sym_name };
-    if !msg_arg.is_undefined() {
-        let msg = rt.to_string_rust(msg_arg)?;
-        let sym_msg = rt.interner.intern("message");
-        let msg_val = rt.alloc_string(msg);
-        rt.define_own_data_property(err_ref, sym_msg, msg_val, PropertyAttrs::METHOD_DEFAULT);
-    }
-    Ok(JsValue::from_object(err_ref))
+    crate::es_modern::make_error_instance(rt, proto, name, msg_arg, options_arg)
 }
 
 /// Extracts raw bytes from an `ArrayBuffer`, `TypedArray`, or `DataView` (`BufferSource`).

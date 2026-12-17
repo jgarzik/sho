@@ -176,6 +176,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     );
     define_method(rt, obj_ctor, "hasOwn", NativeFn::ObjectHasOwn, 2);
     define_method(rt, obj_ctor, "is", NativeFn::ObjectIs, 2);
+    define_method(rt, obj_ctor, "groupBy", NativeFn::ObjectGroupBy, 2);
     define_method(
         rt,
         obj_proto,
@@ -563,40 +564,76 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     // `Error` and standard subclasses
     let err_proto = rt.intrinsics.error_proto;
     define_method(rt, err_proto, "toString", NativeFn::ErrorProtoToString, 0);
-    for (name, func, proto) in [
-        ("Error", NativeFn::ErrorCtor, rt.intrinsics.error_proto),
+    let err_ctor = rt.alloc_native_fn("Error", NativeFn::ErrorCtor, 1, true);
+    link_ctor_proto(rt, err_ctor, err_proto);
+    define_method(rt, err_ctor, "isError", NativeFn::ErrorIsError, 1);
+    let err_name_val = rt.alloc_string("Error".to_owned());
+    let err_empty_val = rt.alloc_string(String::new());
+    rt.define_own_data_property(
+        err_proto,
+        SYM_NAME,
+        err_name_val,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    rt.define_own_data_property(
+        err_proto,
+        SYM_MESSAGE,
+        err_empty_val,
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    define_data(
+        rt,
+        global,
+        "Error",
+        JsValue::from_object(err_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    for (name, func, arity, proto) in [
         (
             "TypeError",
             NativeFn::TypeErrorCtor,
+            1u32,
             rt.intrinsics.type_error_proto,
         ),
         (
             "ReferenceError",
             NativeFn::ReferenceErrorCtor,
+            1,
             rt.intrinsics.reference_error_proto,
         ),
         (
             "SyntaxError",
             NativeFn::SyntaxErrorCtor,
+            1,
             rt.intrinsics.syntax_error_proto,
         ),
         (
             "RangeError",
             NativeFn::RangeErrorCtor,
+            1,
             rt.intrinsics.range_error_proto,
         ),
         (
             "URIError",
             NativeFn::UriErrorCtor,
+            1,
             rt.intrinsics.uri_error_proto,
         ),
         (
             "EvalError",
             NativeFn::EvalErrorCtor,
+            1,
             rt.intrinsics.eval_error_proto,
         ),
+        (
+            "AggregateError",
+            NativeFn::AggregateErrorCtor,
+            2,
+            rt.intrinsics.aggregate_error_proto,
+        ),
     ] {
-        let ctor = rt.alloc_native_fn(name, func, 1, true);
+        let ctor = rt.alloc_native_fn(name, func, arity, true);
+        rt.heap.get_object_mut(ctor).proto = Some(err_ctor);
         link_ctor_proto(rt, ctor, proto);
         let name_val = rt.alloc_string(name.to_owned());
         let empty_val = rt.alloc_string(String::new());
@@ -615,6 +652,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     let map_proto = rt.intrinsics.map_proto;
     let map_ctor = rt.alloc_native_fn("Map", NativeFn::MapCtor, 0, true);
     link_ctor_proto(rt, map_ctor, map_proto);
+    define_method(rt, map_ctor, "groupBy", NativeFn::MapGroupBy, 2);
     let map_species =
         rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
     rt.define_own_accessor_property(
@@ -678,6 +716,17 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("clear", NativeFn::SetProtoClear, 0),
         ("forEach", NativeFn::SetProtoForEach, 1),
         ("entries", NativeFn::SetProtoEntries, 0),
+        ("union", NativeFn::SetProtoUnion, 1),
+        ("intersection", NativeFn::SetProtoIntersection, 1),
+        ("difference", NativeFn::SetProtoDifference, 1),
+        (
+            "symmetricDifference",
+            NativeFn::SetProtoSymmetricDifference,
+            1,
+        ),
+        ("isSubsetOf", NativeFn::SetProtoIsSubsetOf, 1),
+        ("isSupersetOf", NativeFn::SetProtoIsSupersetOf, 1),
+        ("isDisjointFrom", NativeFn::SetProtoIsDisjointFrom, 1),
     ] {
         define_method(rt, set_proto, name, func, arity);
     }
@@ -798,8 +847,63 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         PropertyAttrs::METHOD_DEFAULT,
     );
 
-    // `%IteratorPrototype%` and built-in iterator prototypes
+    // `Iterator`, `%IteratorPrototype%`, `%IteratorHelperPrototype%`,
+    // `%WrapForValidIteratorPrototype%`, and built-in iterator prototypes
     let iter_proto = rt.intrinsics.iterator_proto;
+    let iter_ctor = rt.alloc_native_fn("Iterator", NativeFn::IteratorCtor, 0, true);
+    rt.intrinsics.iterator_ctor = iter_ctor;
+    rt.define_own_data_property(
+        iter_ctor,
+        SYM_PROTOTYPE,
+        JsValue::from_object(iter_proto),
+        PropertyAttrs::CONST_HIDDEN,
+    );
+    define_method(rt, iter_ctor, "from", NativeFn::IteratorFrom, 1);
+    define_data(
+        rt,
+        global,
+        "Iterator",
+        JsValue::from_object(iter_ctor),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    let iter_ctor_get = rt.alloc_native_fn(
+        "get constructor",
+        NativeFn::IteratorProtoConstructorGet,
+        0,
+        false,
+    );
+    let iter_ctor_set = rt.alloc_native_fn(
+        "set constructor",
+        NativeFn::IteratorProtoConstructorSet,
+        1,
+        false,
+    );
+    rt.define_own_accessor_property(
+        iter_proto,
+        SYM_CONSTRUCTOR,
+        JsValue::from_object(iter_ctor_get),
+        JsValue::from_object(iter_ctor_set),
+        PropertyAttrs::accessor(false, true),
+    );
+    let iter_tag_get = rt.alloc_native_fn(
+        "get [Symbol.toStringTag]",
+        NativeFn::IteratorProtoToStringTagGet,
+        0,
+        false,
+    );
+    let iter_tag_set = rt.alloc_native_fn(
+        "set [Symbol.toStringTag]",
+        NativeFn::IteratorProtoToStringTagSet,
+        1,
+        false,
+    );
+    rt.define_own_accessor_property(
+        iter_proto,
+        SYM_WK_TO_STRING_TAG,
+        JsValue::from_object(iter_tag_get),
+        JsValue::from_object(iter_tag_set),
+        PropertyAttrs::accessor(false, true),
+    );
     let iter_self_fn = rt.alloc_native_fn(
         "[Symbol.iterator]",
         NativeFn::IteratorProtoIterator,
@@ -811,6 +915,52 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         SYM_WK_ITERATOR,
         JsValue::from_object(iter_self_fn),
         PropertyAttrs::METHOD_DEFAULT,
+    );
+    for (name, func, arity) in [
+        ("map", NativeFn::IteratorProtoMap, 1),
+        ("filter", NativeFn::IteratorProtoFilter, 1),
+        ("take", NativeFn::IteratorProtoTake, 1),
+        ("drop", NativeFn::IteratorProtoDrop, 1),
+        ("flatMap", NativeFn::IteratorProtoFlatMap, 1),
+        ("reduce", NativeFn::IteratorProtoReduce, 1),
+        ("toArray", NativeFn::IteratorProtoToArray, 0),
+        ("forEach", NativeFn::IteratorProtoForEach, 1),
+        ("some", NativeFn::IteratorProtoSome, 1),
+        ("every", NativeFn::IteratorProtoEvery, 1),
+        ("find", NativeFn::IteratorProtoFind, 1),
+    ] {
+        define_method(rt, iter_proto, name, func, arity);
+    }
+    let iter_helper_proto = rt.intrinsics.iterator_helper_proto;
+    define_method(
+        rt,
+        iter_helper_proto,
+        "next",
+        NativeFn::IteratorHelperProtoNext,
+        0,
+    );
+    define_method(
+        rt,
+        iter_helper_proto,
+        "return",
+        NativeFn::IteratorHelperProtoReturn,
+        0,
+    );
+    define_to_string_tag(rt, iter_helper_proto, "Iterator Helper");
+    let wrap_iter_proto = rt.intrinsics.wrap_for_valid_iterator_proto;
+    define_method(
+        rt,
+        wrap_iter_proto,
+        "next",
+        NativeFn::WrapForValidIterProtoNext,
+        0,
+    );
+    define_method(
+        rt,
+        wrap_iter_proto,
+        "return",
+        NativeFn::WrapForValidIterProtoReturn,
+        0,
     );
     for (proto, next_fn, tag) in [
         (
@@ -1001,7 +1151,17 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     define_method(rt, prom_ctor, "resolve", NativeFn::PromiseResolve, 1);
     define_method(rt, prom_ctor, "reject", NativeFn::PromiseReject, 1);
     define_method(rt, prom_ctor, "all", NativeFn::PromiseAll, 1);
+    define_method(rt, prom_ctor, "allSettled", NativeFn::PromiseAllSettled, 1);
+    define_method(rt, prom_ctor, "any", NativeFn::PromiseAny, 1);
     define_method(rt, prom_ctor, "race", NativeFn::PromiseRace, 1);
+    define_method(
+        rt,
+        prom_ctor,
+        "withResolvers",
+        NativeFn::PromiseWithResolvers,
+        0,
+    );
+    define_method(rt, prom_ctor, "try", NativeFn::PromiseTry, 1);
     let prom_species =
         rt.alloc_native_fn("get [Symbol.species]", NativeFn::PromiseSpecies, 0, false);
     rt.define_own_accessor_property(
@@ -1302,18 +1462,21 @@ pub fn call_native(
             rt.intrinsics.wasm_compile_error_proto,
             "CompileError",
             arg(0),
+            arg(1),
         ),
         NativeFn::WasmLinkErrorCtor => crate::wasm_api::wasm_error_ctor(
             rt,
             rt.intrinsics.wasm_link_error_proto,
             "LinkError",
             arg(0),
+            arg(1),
         ),
         NativeFn::WasmRuntimeErrorCtor => crate::wasm_api::wasm_error_ctor(
             rt,
             rt.intrinsics.wasm_runtime_error_proto,
             "RuntimeError",
             arg(0),
+            arg(1),
         ),
         NativeFn::WasmModuleCtor => crate::wasm_api::wasm_module_ctor(rt, is_construct, arg(0)),
         NativeFn::WasmModuleExports => crate::wasm_api::wasm_module_exports(rt, arg(0)),
@@ -1749,6 +1912,7 @@ pub fn call_native(
             Ok(JsValue::from_bool(!desc.is_undefined()))
         }
         NativeFn::ObjectIs => Ok(JsValue::from_bool(rt.same_value(arg(0), arg(1)))),
+        NativeFn::ObjectGroupBy => crate::es_modern::object_group_by(rt, arg(0), arg(1)),
         NativeFn::ObjectProtoHasOwnProperty => {
             if this_arg.is_nullish() {
                 rt.throw_type_error("Cannot convert undefined or null to object");
@@ -4150,28 +4314,57 @@ pub fn call_native(
         }
 
         // ---- Errors ----
-        NativeFn::ErrorCtor => make_error_instance(rt, rt.intrinsics.error_proto, "Error", arg(0)),
-        NativeFn::TypeErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.type_error_proto, "TypeError", arg(0))
-        }
-        NativeFn::ReferenceErrorCtor => make_error_instance(
+        NativeFn::ErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.error_proto,
+            "Error",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::TypeErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.type_error_proto,
+            "TypeError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::ReferenceErrorCtor => crate::es_modern::make_error_instance(
             rt,
             rt.intrinsics.reference_error_proto,
             "ReferenceError",
             arg(0),
+            arg(1),
         ),
-        NativeFn::SyntaxErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.syntax_error_proto, "SyntaxError", arg(0))
-        }
-        NativeFn::RangeErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.range_error_proto, "RangeError", arg(0))
-        }
-        NativeFn::UriErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.uri_error_proto, "URIError", arg(0))
-        }
-        NativeFn::EvalErrorCtor => {
-            make_error_instance(rt, rt.intrinsics.eval_error_proto, "EvalError", arg(0))
-        }
+        NativeFn::SyntaxErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.syntax_error_proto,
+            "SyntaxError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::RangeErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.range_error_proto,
+            "RangeError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::UriErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.uri_error_proto,
+            "URIError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::EvalErrorCtor => crate::es_modern::make_error_instance(
+            rt,
+            rt.intrinsics.eval_error_proto,
+            "EvalError",
+            arg(0),
+            arg(1),
+        ),
+        NativeFn::AggregateErrorCtor => crate::es_modern::aggregate_error_ctor(rt, args),
+        NativeFn::ErrorIsError => Ok(crate::es_modern::error_is_error(rt, arg(0))),
         NativeFn::ErrorProtoToString => {
             if !this_arg.is_object() {
                 rt.throw_type_error("Error.prototype.toString requires an object");
@@ -4423,6 +4616,7 @@ pub fn call_native(
         NativeFn::MapProtoKeys => create_map_iterator(rt, this_arg, IterKind::MapKeys),
         NativeFn::MapProtoValues => create_map_iterator(rt, this_arg, IterKind::MapValues),
         NativeFn::MapProtoEntries => create_map_iterator(rt, this_arg, IterKind::MapEntries),
+        NativeFn::MapGroupBy => crate::es_modern::map_group_by(rt, arg(0), arg(1)),
         NativeFn::SetCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Set requires 'new'");
@@ -4597,7 +4791,84 @@ pub fn call_native(
         }
         NativeFn::SetProtoValues => create_set_iterator(rt, this_arg, IterKind::SetValues),
         NativeFn::SetProtoEntries => create_set_iterator(rt, this_arg, IterKind::SetEntries),
+        NativeFn::SetProtoUnion => crate::es_modern::set_proto_union(rt, this_arg, arg(0)),
+        NativeFn::SetProtoIntersection => {
+            crate::es_modern::set_proto_intersection(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoDifference => {
+            crate::es_modern::set_proto_difference(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoSymmetricDifference => {
+            crate::es_modern::set_proto_symmetric_difference(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoIsSubsetOf => {
+            crate::es_modern::set_proto_is_subset_of(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoIsSupersetOf => {
+            crate::es_modern::set_proto_is_superset_of(rt, this_arg, arg(0))
+        }
+        NativeFn::SetProtoIsDisjointFrom => {
+            crate::es_modern::set_proto_is_disjoint_from(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorCtor => crate::es_modern::iterator_ctor(rt, is_construct),
+        NativeFn::IteratorFrom => crate::es_modern::iterator_from(rt, arg(0)),
+        NativeFn::IteratorProtoConstructorGet => {
+            Ok(crate::es_modern::iterator_proto_constructor_get(rt))
+        }
+        NativeFn::IteratorProtoConstructorSet => {
+            crate::es_modern::iterator_proto_constructor_set(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoToStringTagGet => {
+            Ok(crate::es_modern::iterator_proto_to_string_tag_get(rt))
+        }
+        NativeFn::IteratorProtoToStringTagSet => {
+            crate::es_modern::iterator_proto_to_string_tag_set(rt, this_arg, arg(0))
+        }
         NativeFn::IteratorProtoIterator => Ok(this_arg),
+        NativeFn::IteratorProtoMap => crate::es_modern::iterator_proto_map(rt, this_arg, arg(0)),
+        NativeFn::IteratorProtoFilter => {
+            crate::es_modern::iterator_proto_filter(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoTake => crate::es_modern::iterator_proto_take(rt, this_arg, arg(0)),
+        NativeFn::IteratorProtoDrop => crate::es_modern::iterator_proto_drop(rt, this_arg, arg(0)),
+        NativeFn::IteratorProtoFlatMap => {
+            crate::es_modern::iterator_proto_flat_map(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoReduce => {
+            crate::es_modern::iterator_proto_reduce(rt, this_arg, args)
+        }
+        NativeFn::IteratorProtoToArray => crate::es_modern::iterator_proto_to_array(rt, this_arg),
+        NativeFn::IteratorProtoForEach => {
+            crate::es_modern::iterator_proto_for_each(rt, this_arg, arg(0))
+        }
+        NativeFn::IteratorProtoSome => crate::es_modern::iterator_proto_predicate(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::IterPredMode::Some,
+        ),
+        NativeFn::IteratorProtoEvery => crate::es_modern::iterator_proto_predicate(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::IterPredMode::Every,
+        ),
+        NativeFn::IteratorProtoFind => crate::es_modern::iterator_proto_predicate(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::IterPredMode::Find,
+        ),
+        NativeFn::IteratorHelperProtoNext => crate::es_modern::iterator_helper_next(rt, this_arg),
+        NativeFn::IteratorHelperProtoReturn => {
+            crate::es_modern::iterator_helper_return(rt, this_arg)
+        }
+        NativeFn::WrapForValidIterProtoNext => {
+            crate::es_modern::wrap_for_valid_iter_next(rt, this_arg)
+        }
+        NativeFn::WrapForValidIterProtoReturn => {
+            crate::es_modern::wrap_for_valid_iter_return(rt, this_arg)
+        }
         NativeFn::ArrayIterProtoNext => array_iterator_next(rt, this_arg),
         NativeFn::StringIterProtoNext => string_iterator_next(rt, this_arg),
         NativeFn::MapIterProtoNext => map_iterator_next(rt, this_arg),
@@ -5321,7 +5592,21 @@ pub fn call_native(
         }
         NativeFn::PromiseSpecies => Ok(this_arg),
         NativeFn::PromiseAll => promise_all(rt, this_arg, arg(0)),
+        NativeFn::PromiseAllSettled => crate::es_modern::promise_combinator(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::CombinatorKind::AllSettled,
+        ),
+        NativeFn::PromiseAny => crate::es_modern::promise_combinator(
+            rt,
+            this_arg,
+            arg(0),
+            crate::es_modern::CombinatorKind::Any,
+        ),
         NativeFn::PromiseRace => promise_race(rt, this_arg, arg(0)),
+        NativeFn::PromiseWithResolvers => crate::es_modern::promise_with_resolvers(rt, this_arg),
+        NativeFn::PromiseTry => crate::es_modern::promise_try(rt, this_arg, args),
         NativeFn::PromiseProtoThen => {
             let Some(p_ref) = this_arg.as_object_ref() else {
                 rt.throw_type_error("Promise.prototype.then requires a Promise");
@@ -5548,20 +5833,6 @@ fn is_concat_spreadable(rt: &mut Runtime, val: JsValue) -> JsResult<bool> {
     Ok(rt.heap.get_object(obj_ref).is_array())
 }
 
-fn make_error_instance(
-    rt: &mut Runtime,
-    proto: GcRef,
-    name: &str,
-    msg_arg: JsValue,
-) -> JsResult<JsValue> {
-    let msg = if msg_arg.is_undefined() {
-        String::new()
-    } else {
-        rt.to_string_rust(msg_arg)?
-    };
-    Ok(rt.alloc_error(proto, name, &msg))
-}
-
 fn map_rebuild_index(rt: &mut Runtime, r: GcRef, min_cap: usize) {
     let (live_len, hashed_entries): (usize, Vec<(u32, u64)>) = match &rt.heap.get_object(r).kind {
         ObjectKind::Map(m) => {
@@ -5629,7 +5900,7 @@ fn map_find(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<(usize, usize)> 
     }
 }
 
-fn map_get(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<JsValue> {
+pub(crate) fn map_get(rt: &mut Runtime, r: GcRef, key: JsValue) -> Option<JsValue> {
     let (_, entry_idx) = map_find(rt, r, key)?;
     match &rt.heap.get_object(r).kind {
         ObjectKind::Map(m) => m.entries[entry_idx].map(|(_, v)| v),
@@ -5650,7 +5921,7 @@ fn map_delete(rt: &mut Runtime, r: GcRef, key: JsValue) -> bool {
     false
 }
 
-fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
+pub(crate) fn map_set(rt: &mut Runtime, r: GcRef, mut key: JsValue, val: JsValue) {
     // Normalize -0.0 to +0.0 per ECMA-262 Map key semantics.
     if let Some(n) = key.as_number()
         && n == 0.0
@@ -5780,11 +6051,11 @@ fn set_find(rt: &mut Runtime, r: GcRef, val: JsValue) -> Option<(usize, usize)> 
     }
 }
 
-fn set_has(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
+pub(crate) fn set_has(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     set_find(rt, r, val).is_some()
 }
 
-fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
+pub(crate) fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     let Some((bucket_slot, entry_idx)) = set_find(rt, r, val) else {
         return false;
     };
@@ -5797,7 +6068,7 @@ fn set_delete(rt: &mut Runtime, r: GcRef, val: JsValue) -> bool {
     false
 }
 
-fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
+pub(crate) fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
     if let Some(n) = val.as_number()
         && n == 0.0
     {
@@ -6772,6 +7043,7 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
                 index,
                 resolve,
                 already_called,
+                mode: crate::gc::PromiseCombinatorMode::All,
             },
         ));
         let on_ful_val = JsValue::from_object(on_ful);
