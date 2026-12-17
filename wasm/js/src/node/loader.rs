@@ -208,8 +208,7 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
                 out.push(b as char);
             } else {
                 let start = *i - 1;
-                let rest = std::str::from_utf8(&bytes[start..]).ok()?;
-                let ch = rest.chars().next()?;
+                let ch = json[start..].chars().next()?;
                 out.push(ch);
                 *i = start + ch.len_utf8();
             }
@@ -409,7 +408,10 @@ fn match_exports_field(
         {
             return match_condition_target(rt, target, conditions);
         }
-        // Wildcard pattern match (`./*`)
+        // Wildcard pattern match (`./*`): prefer the most specific key
+        // (longest prefix before `*`, tie-breaking by longest total key),
+        // matching Node.js `PATTERN_KEY_COMPARE`.
+        let mut wildcard_matches: Vec<(usize, usize, String, String)> = Vec::new();
         for k in &keys {
             let ks = k.to_rust_string_lossy();
             if let Some((prefix, suffix)) = ks.split_once('*')
@@ -417,13 +419,17 @@ fn match_exports_field(
                 && subpath.ends_with(suffix)
                 && subpath.len() >= prefix.len() + suffix.len()
             {
-                let star = &subpath[prefix.len()..subpath.len() - suffix.len()];
-                let sym_k = rt.interner.intern(&ks);
-                if let Ok(target) = rt.get_property_sym(val, sym_k)
-                    && let Some(resolved) = match_condition_target(rt, target, conditions)
-                {
-                    return Some(resolved.replace('*', star));
-                }
+                let star = subpath[prefix.len()..subpath.len() - suffix.len()].to_owned();
+                wildcard_matches.push((prefix.len(), ks.len(), ks, star));
+            }
+        }
+        wildcard_matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, ks, star) in wildcard_matches {
+            let sym_k = rt.interner.intern(&ks);
+            if let Ok(target) = rt.get_property_sym(val, sym_k)
+                && let Some(resolved) = match_condition_target(rt, target, conditions)
+            {
+                return Some(resolved.replace('*', &star));
             }
         }
         return None;
@@ -519,6 +525,12 @@ pub fn resolve_node_esm_specifier(
         };
         if rt.module_sources.contains_key(&joined) || rt.module_records.contains_key(&joined) {
             return joined;
+        }
+        for ext in [".mjs", ".js"] {
+            let cand = format!("{joined}{ext}");
+            if rt.module_sources.contains_key(&cand) || rt.module_records.contains_key(&cand) {
+                return cand;
+            }
         }
         if let Some(found) = resolve_file_candidate(rt, &joined) {
             return found;

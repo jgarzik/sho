@@ -173,6 +173,23 @@ fn write_into_js_bytes(
     Ok(n)
 }
 
+/// Extracts the real positive Linux `errno` from `cqe.aux` when present,
+/// preserving synthetic negative `RING_*` status codes when `cqe.aux == 0`
+/// (such as capability sandbox denials).
+#[inline]
+fn cqe_err(cqe: GuestCqe) -> i32 {
+    if cqe.aux > 0
+        && matches!(
+            cqe.status,
+            RING_EIO | RING_EPERM | RING_ECLOSED | RING_EINVAL | RING_ECANCELED | RING_ENOENT
+        )
+    {
+        cqe.aux as i32
+    } else {
+        cqe.status
+    }
+}
+
 pub(crate) fn ring_status_to_code(status: i32) -> (&'static str, &'static str) {
     match status {
         // Negative `sho.ring_enter` status codes
@@ -185,22 +202,36 @@ pub(crate) fn ring_status_to_code(status: i32) -> (&'static str, &'static str) {
         RING_EFAULT => ("EFAULT", "bad address"),
         RING_EBUFFER_TOO_SMALL => ("ERANGE", "buffer too small"),
         RING_EIO => ("EIO", "i/o error"),
-        // Positive Linux errnos returned by `cqe_to_errno` / `NodeState::fs_*`
+        // Positive Linux errnos returned by `cqe_err` / `cqe_to_errno` / `NodeState::fs_*`
         1 => ("EPERM", "operation not permitted"),
         2 => ("ENOENT", "no such file or directory"),
+        4 => ("EINTR", "interrupted system call"),
+        5 => ("EIO", "i/o error"),
         9 => ("EBADF", "bad file descriptor"),
         11 => ("EAGAIN", "resource temporarily unavailable"),
         12 => ("ENOMEM", "not enough memory"),
         13 => ("EACCES", "permission denied"),
+        14 => ("EFAULT", "bad address"),
         17 => ("EEXIST", "file already exists"),
         18 => ("EXDEV", "cross-device link not permitted"),
         20 => ("ENOTDIR", "not a directory"),
         21 => ("EISDIR", "illegal operation on a directory"),
         22 => ("EINVAL", "invalid argument"),
         24 => ("EMFILE", "too many open files"),
+        28 => ("ENOSPC", "no space left on device"),
         32 => ("EPIPE", "broken pipe"),
+        36 => ("ENAMETOOLONG", "name too long"),
         39 => ("ENOTEMPTY", "directory not empty"),
+        40 => ("ELOOP", "too many symbolic links encountered"),
+        98 => ("EADDRINUSE", "address already in use"),
+        99 => ("EADDRNOTAVAIL", "address not available"),
+        103 => ("ECONNABORTED", "software caused connection abort"),
+        104 => ("ECONNRESET", "connection reset by peer"),
+        107 => ("ENOTCONN", "socket is not connected"),
+        110 => ("ETIMEDOUT", "connection timed out"),
         111 => ("ECONNREFUSED", "connection refused"),
+        113 => ("EHOSTUNREACH", "host is unreachable"),
+        125 => ("ECANCELED", "operation canceled"),
         _ => ("EIO", "i/o error"),
     }
 }
@@ -754,14 +785,12 @@ fn on_async_status_cb(
     cqe: GuestCqe,
     op: &mut PendingAsyncOp,
 ) -> JsResult<()> {
-    invoke_js_cb(
-        rt,
-        op.js_cb,
-        &[
-            JsValue::from_i32(cqe.status),
-            JsValue::from_number(f64::from(cqe.aux)),
-        ],
-    )
+    let second = if cqe.status < 0 {
+        JsValue::from_i32(cqe_err(cqe))
+    } else {
+        JsValue::from_number(f64::from(cqe.aux))
+    };
+    invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(cqe.status), second])
 }
 
 fn on_async_read_cb(
@@ -774,7 +803,11 @@ fn on_async_read_cb(
         return invoke_js_cb(
             rt,
             op.js_cb,
-            &[JsValue::from_i32(cqe.status), JsValue::NULL],
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::NULL,
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
         );
     }
     let n = (cqe.status as usize).min(op.buf.len());
@@ -792,11 +825,23 @@ fn on_async_stat_cb(
         return invoke_js_cb(
             rt,
             op.js_cb,
-            &[JsValue::from_i32(cqe.status), JsValue::NULL],
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::NULL,
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
         );
     }
     let Some(st) = StatRecord::from_le_bytes(&op.buf) else {
-        return invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(RING_EIO), JsValue::NULL]);
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(RING_EIO),
+                JsValue::NULL,
+                JsValue::from_i32(RING_EIO),
+            ],
+        );
     };
     let obj = stat_to_js_object(rt, st)?;
     invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(0), obj])
@@ -816,6 +861,7 @@ fn on_async_accept_cb(
                 JsValue::from_i32(cqe.status),
                 JsValue::from_i32(0),
                 JsValue::from_bool(false),
+                JsValue::from_i32(cqe_err(cqe)),
             ],
         );
     }
@@ -1556,7 +1602,7 @@ fn b_fs_open_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "open", Some(&raw)));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "open", Some(&raw)));
     }
     Ok(JsValue::from_number(f64::from(cqe.aux)))
 }
@@ -1577,7 +1623,7 @@ fn b_fs_close_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "close", None));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "close", None));
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1611,7 +1657,7 @@ fn b_fs_read_sync(
         ..GuestSqe::default()
     });
     if cqe.status < 0 {
-        return Err(throw_sys_error(rt, cqe.status, "read", None));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "read", None));
     }
     let n = (cqe.status as usize).min(tmp.len());
     let written = write_into_js_bytes(rt, target, offset, &tmp[..n])?;
@@ -1652,7 +1698,7 @@ fn b_fs_write_sync(
             ..GuestSqe::default()
         });
         if cqe.status < 0 {
-            return Err(throw_sys_error(rt, cqe.status, "write", None));
+            return Err(throw_sys_error(rt, cqe_err(cqe), "write", None));
         }
         let n = cqe.status as usize;
         if n == 0 {
@@ -1709,7 +1755,7 @@ fn b_fs_write_file_sync(
         ..GuestSqe::default()
     });
     if open_cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, open_cqe.status, "open", Some(&raw)));
+        return Err(throw_sys_error(rt, cqe_err(open_cqe), "open", Some(&raw)));
     }
     let fd = open_cqe.aux;
     let mut off = 0usize;
@@ -1725,7 +1771,7 @@ fn b_fs_write_file_sync(
             ..GuestSqe::default()
         });
         if cqe.status < 0 {
-            err_code = Some(cqe.status);
+            err_code = Some(cqe_err(cqe));
             break;
         }
         let n = cqe.status as usize;
@@ -1785,7 +1831,7 @@ fn b_fs_fstat_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "fstat", None));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "fstat", None));
     }
     let Some(st) = StatRecord::from_le_bytes(&out) else {
         return Err(throw_sys_error(rt, RING_EIO, "fstat", None));
@@ -1811,7 +1857,12 @@ fn b_fs_readdir_sync(
         ..GuestSqe::default()
     });
     if open_cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, open_cqe.status, "scandir", Some(&raw)));
+        return Err(throw_sys_error(
+            rt,
+            cqe_err(open_cqe),
+            "scandir",
+            Some(&raw),
+        ));
     }
     let fd = open_cqe.aux;
     let mut entries: Vec<(String, u8)> = Vec::new();
@@ -1828,7 +1879,7 @@ fn b_fs_readdir_sync(
             ..GuestSqe::default()
         });
         if cqe.status < 0 {
-            err_code = Some(cqe.status);
+            err_code = Some(cqe_err(cqe));
             break;
         }
         let n = (cqe.status as usize).min(buf.len());
@@ -1901,7 +1952,7 @@ fn b_fs_mkdir_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "mkdir", Some(&raw)));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "mkdir", Some(&raw)));
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1925,7 +1976,7 @@ fn b_fs_unlink_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, syscall, Some(&raw)));
+        return Err(throw_sys_error(rt, cqe_err(cqe), syscall, Some(&raw)));
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1954,7 +2005,7 @@ fn b_fs_rename_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "rename", Some(&old_raw)));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "rename", Some(&old_raw)));
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1974,7 +2025,7 @@ fn b_fs_fsync_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "fsync", None));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "fsync", None));
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -2121,10 +2172,41 @@ fn b_fs_stat_async(
 // Networking & DNS Bindings (`OP_NET_*`, `OP_DNS_RESOLVE`)
 // ---------------------------------------------------------------------------
 
+fn arg_port(rt: &mut Runtime, args: &[JsValue], idx: usize) -> JsResult<u16> {
+    let Some(v) = args.get(idx).copied() else {
+        return Ok(0);
+    };
+    if v.is_undefined() || v.is_null() {
+        return Ok(0);
+    }
+    let n = rt.to_number(v)?;
+    if !n.is_finite() || n < 0.0 || n > 65535.0 || n.fract() != 0.0 {
+        let err = rt.alloc_error(
+            rt.intrinsics.range_error_proto,
+            "RangeError",
+            &format!("Port should be >= 0 and < 65536. Received {n}."),
+        );
+        if let Some(r) = err.as_object_ref() {
+            let saved = rt.shadow.sp();
+            let _ = rt.shadow.push(err);
+            let code = rt.alloc_string("ERR_SOCKET_BAD_PORT".to_owned());
+            set_prop(rt, r, "code", code);
+            rt.shadow.pop_to(saved);
+        }
+        rt.pending_exception = err;
+        return Err(JsThrow);
+    }
+    Ok(n as u16)
+}
+
 fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let family = arg_u32(rt, args, 0, 1)? as u16; // 1=IPv4, 2=IPv6, 3=Unix
     let host = arg_str(rt, args, 1)?;
-    let port = arg_u32(rt, args, 2, 0)? as u16;
+    let port = if family == 3 {
+        0
+    } else {
+        arg_port(rt, args, 2)?
+    };
     let backlog = u64::from(arg_u32(rt, args, 3, 511)?);
 
     // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
@@ -2137,7 +2219,7 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
         ..GuestSqe::default()
     });
     if sock_cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, sock_cqe.status, "socket", None));
+        return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
     }
     let fd = sock_cqe.aux;
 
@@ -2168,7 +2250,7 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
             handle: fd,
             ..GuestSqe::default()
         });
-        return Err(throw_sys_error(rt, bind_cqe.status, "bind", None));
+        return Err(throw_sys_error(rt, cqe_err(bind_cqe), "bind", None));
     }
 
     let listen_cqe = host_ring_submit_one(GuestSqe {
@@ -2183,7 +2265,7 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
             handle: fd,
             ..GuestSqe::default()
         });
-        return Err(throw_sys_error(rt, listen_cqe.status, "listen", None));
+        return Err(throw_sys_error(rt, cqe_err(listen_cqe), "listen", None));
     }
     Ok(JsValue::from_number(f64::from(fd)))
 }
@@ -2265,7 +2347,11 @@ fn b_net_accept_start(
 fn b_net_connect(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
     let family = arg_u32(rt, args, 0, 1)? as u16;
     let host = arg_str(rt, args, 1)?;
-    let port = arg_u32(rt, args, 2, 0)? as u16;
+    let port = if family == 3 {
+        0
+    } else {
+        arg_port(rt, args, 2)?
+    };
     let cb = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
 
     // Encode address BEFORE creating the socket fd so invalid addresses cannot leak an fd.
@@ -2278,7 +2364,7 @@ fn b_net_connect(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) ->
         ..GuestSqe::default()
     });
     if sock_cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, sock_cqe.status, "socket", None));
+        return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
     }
     let fd = sock_cqe.aux;
     let buf = addr_wire.into_boxed_slice();
@@ -2572,7 +2658,7 @@ fn b_proc_spawn(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
                         ..GuestSqe::default()
                     });
                     if cqe.status != RING_OK {
-                        return Err(throw_sys_error(rt, cqe.status, "spawn", Some(cwd_str)));
+                        return Err(throw_sys_error(rt, cqe_err(cqe), "spawn", Some(cwd_str)));
                     }
                     cqe.aux
                 }
@@ -2638,7 +2724,7 @@ fn b_proc_spawn(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
         });
     }
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "spawn", Some(&prog)));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "spawn", Some(&prog)));
     }
     let proc_h = u32::from_le_bytes(out[0..4].try_into().unwrap());
     let pid = u32::from_le_bytes(out[4..8].try_into().unwrap());
@@ -2714,7 +2800,7 @@ fn b_proc_wait_sync(
         ..GuestSqe::default()
     });
     if cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, cqe.status, "waitpid", None));
+        return Err(throw_sys_error(rt, cqe_err(cqe), "waitpid", None));
     }
     Ok(JsValue::from_number(f64::from(cqe.aux)))
 }
@@ -2775,7 +2861,7 @@ fn b_proc_run_sync(
                         ..GuestSqe::default()
                     });
                     if cqe.status != RING_OK {
-                        return Err(throw_sys_error(rt, cqe.status, "spawn", Some(cwd_str)));
+                        return Err(throw_sys_error(rt, cqe_err(cqe), "spawn", Some(cwd_str)));
                     }
                     cqe.aux
                 }
@@ -2830,7 +2916,12 @@ fn b_proc_run_sync(
         });
     }
     if spawn_cqe.status != RING_OK {
-        return Err(throw_sys_error(rt, spawn_cqe.status, "spawn", Some(&prog)));
+        return Err(throw_sys_error(
+            rt,
+            cqe_err(spawn_cqe),
+            "spawn",
+            Some(&prog),
+        ));
     }
     let proc_h = u32::from_le_bytes(out[0..4].try_into().unwrap());
     let pid = u32::from_le_bytes(out[4..8].try_into().unwrap());

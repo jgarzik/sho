@@ -750,6 +750,11 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         Ok(())
     })();
     rt.shadow.pop_to(saved);
+    if res.is_err()
+        && let Some(node) = rt.node.as_mut()
+    {
+        node.loaded_bundles &= !bit;
+    }
     res
 }
 
@@ -1020,7 +1025,8 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     refed: entry.refed,
                 });
             }
-            invoke_timer_entry(rt, &entry)?;
+            let res = invoke_timer_entry(rt, &entry);
+            capture_callback_result(rt, res)?;
             drain_turn_queues(rt)?;
             if rt.node.as_ref().is_some_and(|n| n.exited) {
                 return Ok(());
@@ -1044,7 +1050,8 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         if !stashed.is_empty() {
             dispatched_cqe = true;
             for cqe in stashed.drain(..) {
-                dispatch_async_cqe(rt, cqe)?;
+                let res = dispatch_async_cqe(rt, cqe);
+                capture_callback_result(rt, res)?;
                 drain_turn_queues(rt)?;
                 if rt.node.as_ref().is_some_and(|n| n.exited) {
                     return Ok(());
@@ -1078,7 +1085,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     Ok(())
                 };
                 rt.shadow.pop_to(saved_sp);
-                res?;
+                capture_callback_result(rt, res)?;
                 drain_turn_queues(rt)?;
                 if rt.node.as_ref().is_some_and(|n| n.exited) {
                     return Ok(());
@@ -1173,7 +1180,8 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 }
                 continue;
             }
-            dispatch_async_cqe(rt, cqe)?;
+            let res = dispatch_async_cqe(rt, cqe);
+            capture_callback_result(rt, res)?;
             drain_turn_queues(rt)?;
             if rt.node.as_ref().is_some_and(|n| n.exited) {
                 return Ok(());
@@ -1191,6 +1199,21 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 arg: ud,
                 ..GuestSqe::default()
             });
+        }
+    }
+    Ok(())
+}
+
+fn capture_callback_result(rt: &mut Runtime, res: JsResult<()>) -> JsResult<()> {
+    if res.is_err() {
+        if rt.is_exiting() {
+            return Ok(());
+        }
+        let err = rt.take_exception();
+        if let Some(node) = rt.node.as_mut()
+            && node.uncaught_error.is_none()
+        {
+            node.uncaught_error = Some(err);
         }
     }
     Ok(())
@@ -1251,7 +1274,6 @@ fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
     }
     rt.shadow.pop_to(saved_sp);
     if cb_res.is_err() {
-        rt.timers.clear();
         return Err(JsThrow);
     }
     rt.pending_exception = saved_exc;
