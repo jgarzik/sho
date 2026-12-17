@@ -581,10 +581,13 @@ fn utf16_dom_and_guest_limits() {
     let bytes: Vec<u8> = "a🌳b".encode_utf16().flat_map(u16::to_le_bytes).collect();
     let word = i64::from_le_bytes(bytes.clone().try_into().unwrap());
     assert_eq!(
-        call(&mut s, d, "dom_push", &[I32(0), I64(word), I32(9)]),
+        call(&mut s, d, "dom_push_u64", &[I32(0), I64(word), I32(9)]),
         -5
     );
-    assert_eq!(call(&mut s, d, "dom_push", &[I32(0), I64(word), I32(8)]), 0);
+    assert_eq!(
+        call(&mut s, d, "dom_push_u64", &[I32(0), I64(word), I32(8)]),
+        0
+    );
     assert_eq!(call(&mut s, d, "dom_decode_utf16", &[I32(0)]), 6);
     let text = call(&mut s, d, "dom_create", &[I32(3), I32(0)]);
     assert!(
@@ -610,11 +613,37 @@ fn utf16_dom_and_guest_limits() {
         assert_eq!(call(&mut s, d, "dom_byte", &[I32(i as i32)]), i64::from(*b));
     }
 
+    // HTML parser clamps excessive nesting (> 510) cleanly instead of aborting,
+    // while direct `dom_insert` enforces DOM `MAX_DEPTH = 512`.
     let m = html_instance(&mut s, d);
     stage_words(&mut s, m, "html", b"");
-    let doc = call(&mut s, m, "html_begin", &[I32(0)]);
+    let doc = call(&mut s, m, "html_begin", &[I32(4)]);
     stage_words(&mut s, m, "html", &b"<div>".repeat(550));
-    assert_eq!(call(&mut s, m, "html_feed", &[I64(doc), I32(1)]), -3);
+    assert_eq!(call(&mut s, m, "html_feed", &[I64(doc), I32(1)]), 1);
+    // Feeding a finished parser returns Invalid (`-5`), not Limit (`-3`).
+    stage_words(&mut s, m, "html", b"x");
+    assert_eq!(call(&mut s, m, "html_feed", &[I64(doc), I32(1)]), -5);
+    assert_eq!(call(&mut s, m, "html_free", &[I64(doc)]), 0);
+    assert_eq!(call(&mut s, d, "dom_free", &[I64(doc)]), 0);
+
+    stage_dom(&mut s, d, 0, b"div");
+    let mut cur = call(&mut s, d, "dom_create", &[I32(1), I32(1)]);
+    let root = cur;
+    let mut hit_depth_limit = false;
+    for _ in 0..520 {
+        stage_dom(&mut s, d, 0, b"div");
+        let child = call(&mut s, d, "dom_create", &[I32(1), I32(1)]);
+        let rc = call(&mut s, d, "dom_insert", &[I64(cur), I64(child), I64(0)]);
+        if rc == -3 {
+            hit_depth_limit = true;
+            assert_eq!(call(&mut s, d, "dom_free", &[I64(child)]), 0);
+            break;
+        }
+        assert_eq!(rc, 0);
+        cur = child;
+    }
+    assert!(hit_depth_limit);
+    assert_eq!(call(&mut s, d, "dom_free", &[I64(root)]), 0);
 
     let c = css_instance(&mut s, d);
     stage_words(
@@ -727,6 +756,144 @@ fn document_engine_hardening_regressions() {
 
     assert_eq!(call(&mut s, c, "css_free", &[I64(999_999)]), -1);
     assert!(!read_last_error(&mut s, c, "css").is_empty());
+    assert_eq!(call(&mut s, c, "css_free", &[I64(sheet)]), 0);
+    assert_eq!(call(&mut s, h, "html_free", &[I64(doc)]), 0);
+    assert_eq!(call(&mut s, d, "dom_free", &[I64(doc)]), 0);
+    assert_eq!(call(&mut s, d, "dom_live_count", &[]), 0);
+}
+
+#[test]
+fn dom_wasm_exports_and_external_review_regressions() {
+    let mut s = Store::new(InstanceConfig::default());
+    let d = s.instantiate(dom_module(), &Imports::new()).unwrap();
+    let h = html_instance(&mut s, d);
+    let c = css_instance(&mut s, d);
+
+    // Exercise all WASM DOM exports: `dom_clone`, `dom_adopt`, `dom_replace`,
+    // `dom_remove`, `dom_set_state`, `dom_iterator`, `dom_next`, `dom_flat`,
+    // `dom_event`, and `dom_reaction`.
+    let doc1 = call(&mut s, d, "dom_create", &[I32(9), I32(0)]);
+    let doc2 = call(&mut s, d, "dom_create", &[I32(9), I32(0)]);
+    stage_dom(&mut s, d, 0, b"x-host");
+    let host = call(&mut s, d, "dom_create", &[I32(1), I32(1)]);
+    assert_eq!(
+        call(&mut s, d, "dom_insert", &[I64(doc1), I64(host), I64(0)]),
+        0
+    );
+    // Custom element connected reaction queued on insert.
+    assert_eq!(call(&mut s, d, "dom_reaction", &[I32(0)]), host);
+    assert_eq!(call(&mut s, d, "dom_reaction", &[I32(1)]), doc1);
+
+    let shadow = call(&mut s, d, "dom_attach", &[I64(host), I32(1)]);
+    stage_dom(&mut s, d, 0, b"slot");
+    let slot = call(&mut s, d, "dom_create", &[I32(1), I32(1)]);
+    assert_eq!(
+        call(&mut s, d, "dom_insert", &[I64(shadow), I64(slot), I64(0)]),
+        0
+    );
+    stage_dom(&mut s, d, 0, b"span");
+    let a = call(&mut s, d, "dom_create", &[I32(1), I32(1)]);
+    stage_dom(&mut s, d, 0, b"em");
+    let b = call(&mut s, d, "dom_create", &[I32(1), I32(1)]);
+    assert_eq!(
+        call(&mut s, d, "dom_insert", &[I64(host), I64(a), I64(0)]),
+        0
+    );
+    assert_eq!(call(&mut s, d, "dom_flat", &[I64(slot), I32(-1)]), 1);
+    assert_eq!(call(&mut s, d, "dom_flat", &[I64(slot), I32(0)]), a);
+    assert!(
+        call(
+            &mut s,
+            d,
+            "dom_event",
+            &[I64(slot), I32(1), I32(-1), I32(0)]
+        ) >= 3
+    );
+
+    // `dom_replace`, `dom_clone`, `dom_adopt`, `dom_remove`, `dom_set_state`.
+    assert_eq!(
+        call(&mut s, d, "dom_replace", &[I64(host), I64(b), I64(a)]),
+        0
+    );
+    assert_eq!(call(&mut s, d, "dom_flat", &[I64(slot), I32(0)]), b);
+    let b_clone = call(&mut s, d, "dom_clone", &[I64(b), I32(1)]);
+    assert!(b_clone > 0);
+    assert_eq!(call(&mut s, d, "dom_adopt", &[I64(doc2), I64(b_clone)]), 0);
+    assert_eq!(call(&mut s, d, "dom_get", &[I64(b_clone), I32(7)]), doc2);
+    assert_eq!(call(&mut s, d, "dom_set_state", &[I64(b), I32(1)]), 0);
+    stage_words(&mut s, c, "css", b":hover");
+    assert_eq!(call(&mut s, c, "css_matches", &[I64(b), I64(0)]), 1);
+
+    // `dom_iterator` / `dom_next` pre-order walk.
+    let iter = call(&mut s, d, "dom_iterator", &[I64(doc1)]);
+    assert_eq!(call(&mut s, d, "dom_next", &[I64(iter)]), host);
+    assert_eq!(call(&mut s, d, "dom_next", &[I64(iter)]), b);
+    assert_eq!(call(&mut s, d, "dom_next", &[I64(iter)]), 0);
+    assert_eq!(call(&mut s, d, "dom_release", &[I64(iter)]), 0);
+
+    assert_eq!(call(&mut s, d, "dom_remove", &[I64(b)]), 0);
+    for id in [a, b, b_clone, doc1, doc2] {
+        assert_eq!(call(&mut s, d, "dom_free", &[I64(id)]), 0);
+    }
+
+    // End-to-end WASM streaming > 4 MiB script body without `>` in chunks.
+    stage_words(&mut s, h, "html", b"");
+    let doc = call(&mut s, h, "html_begin", &[I32(4)]);
+    stage_words(&mut s, h, "html", b"<script>");
+    assert_eq!(call(&mut s, h, "html_feed", &[I64(doc), I32(0)]), 0);
+    let chunk = vec![b'a'; 128 * 1024];
+    for _ in 0..40 {
+        stage_words(&mut s, h, "html", &chunk);
+        assert_eq!(call(&mut s, h, "html_feed", &[I64(doc), I32(0)]), 0);
+    }
+    stage_words(&mut s, h, "html", b"</script>");
+    assert_eq!(call(&mut s, h, "html_feed", &[I64(doc), I32(1)]), 1);
+    assert_eq!(read_dom(&mut s, d, doc, -1).len(), 40 * 128 * 1024);
+    assert_eq!(call(&mut s, h, "html_free", &[I64(doc)]), 0);
+    assert_eq!(call(&mut s, d, "dom_free", &[I64(doc)]), 0);
+
+    // End-to-end WASM CSS checks: comma `@media`, `only print`, pre-order mixed
+    // rules, inherited `var()`, nested `@layer`, shorthand `var()`, `:host(.dark)`.
+    stage_words(&mut s, h, "html", b"");
+    let doc = call(&mut s, h, "html_begin", &[I32(4)]);
+    stage_words(
+        &mut s,
+        h,
+        "html",
+        b"<!doctype html><div class=dark><a id=x>ok</a></div>",
+    );
+    assert_eq!(call(&mut s, h, "html_feed", &[I64(doc), I32(1)]), 1);
+    let html_el = call(&mut s, d, "dom_get", &[I64(doc), I32(4)]);
+    let body = call(&mut s, d, "dom_get", &[I64(html_el), I32(4)]);
+    let div = call(&mut s, d, "dom_get", &[I64(body), I32(3)]);
+    let a_el = call(&mut s, d, "dom_get", &[I64(div), I32(3)]);
+
+    stage_words(
+        &mut s,
+        c,
+        "css",
+        b"html { --base: 4px; --gap: var(--base); --pad: 3px 6px; } \
+          div { --base: 2px; padding: var(--pad); margin-top: var(--gap); } \
+          @media (min-width: 600px), (max-width: 300px) { \
+            @media (min-width: 0px) { a { color: red; } } \
+            a { color: blue; } \
+          } \
+          @media only print { a { color: green; } } \
+          @layer outer { a { opacity: 0.5; } @layer inner { a { opacity: 0.25; } } }",
+    );
+    let sheet = call(&mut s, c, "css_parse", &[]);
+    assert!(sheet > 0);
+    assert_eq!(read_style(&mut s, c, sheet, div, "margin-top"), "4px");
+    assert_eq!(read_style(&mut s, c, sheet, div, "padding-left"), "6px");
+    assert_eq!(
+        read_style(&mut s, c, sheet, a_el, "color"),
+        "rgb(0, 0, 255)"
+    );
+    assert_eq!(read_style(&mut s, c, sheet, a_el, "opacity"), "0.5");
+
+    stage_words(&mut s, c, "css", b":host(.dark)");
+    assert_eq!(call(&mut s, c, "css_matches", &[I64(div), I64(div)]), 1);
+
     assert_eq!(call(&mut s, c, "css_free", &[I64(sheet)]), 0);
     assert_eq!(call(&mut s, h, "html_free", &[I64(doc)]), 0);
     assert_eq!(call(&mut s, d, "dom_free", &[I64(doc)]), 0);

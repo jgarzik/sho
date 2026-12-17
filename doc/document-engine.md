@@ -51,18 +51,21 @@ with `dom_free`. Element names and attributes share a reference-counted
 
 - **Staging slots:** Slot `0` carries tag names, character data, attribute
   lookup keys, and mutation values; slot `1` carries attribute values for
-  `dom_set_attr`. `dom_push` / `dom_push_u64` accept little-endian words;
+  `dom_set_attr`. `dom_push_u64` appends 1–8 little-endian bytes;
   `dom_decode_utf16(slot)` converts staged UTF-16LE into UTF-8 (rejecting
   unpaired surrogates), and `dom_encode_utf16()` converts the output buffer
   back to UTF-16LE and returns its code-unit length. Internal storage is UTF-8
-  with UTF-16 offsets at range boundaries.
+  with UTF-16 offsets at range boundaries. Linked `html` and `css` guests reuse
+  `"dom"`'s staging slots and output buffer, so embedders must finish staged
+  `dom_*` sequences before calling `html_feed` or `css_get`.
 - **Tree and data operations:** `dom_create(kind, ns)`, `dom_attach(host,
   mode)` (`0` template content, `1` open shadow root, `2` closed shadow root),
   `dom_insert(parent, child, before)`, `dom_replace(parent, child, old)`,
   `dom_remove(node)`, `dom_adopt(doc, node)`, `dom_free(node)`,
   `dom_clone(node, deep)`, `dom_set_data(node)`, `dom_append_data(node)`
-  (O(chunk) append for streaming text merges), `dom_set_attr(node, remove)`,
-  `dom_set_state(node, mask)`, and `dom_live_count()`.
+  (O(chunk) append for streaming text merges), `dom_set_attr(node, mode)` (`0`
+  set, `1` remove, `2` silent parser init), `dom_set_state(node, mask)`, and
+  `dom_live_count()`.
 - **Scalar and text reads:** `dom_get(node, key)` reads keys `0..=15` (`kind`,
   `namespace`, `parent`, `first_child`, `last_child`, `prev_sibling`,
   `next_sibling`, `owner_document`, `shadow_root`, `template_content`,
