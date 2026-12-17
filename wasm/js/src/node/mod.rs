@@ -727,6 +727,7 @@ fn query_proc_info_stdio() -> (u32, u32, u32) {
 
 const GLOBALS_JS: &str = include_str!("js/globals.js");
 const TIER1_JS: &str = include_str!("js/tier1.js");
+const TIER2_JS: &str = include_str!("js/tier2.js");
 
 /// Lazily compiles and registers Tier 1 (or Tier 2) built-in `node:*` modules
 /// on first `require()` / `import` so startup stays minimal for scripts that do
@@ -742,6 +743,7 @@ pub fn ensure_tier_loaded(rt: &mut Runtime, tier: u32) -> JsResult<()> {
     }
     let src = match tier {
         1 => TIER1_JS,
+        2 => TIER2_JS,
         _ => return Ok(()),
     };
     if let Some(node) = rt.node.as_mut() {

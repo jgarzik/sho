@@ -672,3 +672,326 @@ main().catch((e) => { console.error(e); process.exit(1); });
     );
     assert_eq!(String::from_utf8(denied.stdout).unwrap(), "EPERM\n");
 }
+
+#[test]
+fn node_tier2_net_http_https_crypto_zlib_proc_worker_vm_test_and_sandbox() {
+    let tmp = TempDir::new("tier2");
+
+    // 1. crypto, zlib, dns, net (TCP + Unix), http + fetch, https/tls, child_process, worker_threads, vm
+    let script = tmp.path().join("tier2.mjs");
+    fs::write(
+        &script,
+        r#"
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
+import cp from 'node:child_process';
+import { Worker } from 'node:worker_threads';
+import vm from 'node:vm';
+import path from 'node:path';
+import { Readable, Writable } from 'node:stream';
+import streamP from 'node:stream/promises';
+
+const TEST_CA = `-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUMF7CsE9ZbWeWQlXaekMpwMlDrjAwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJU2hvVGVzdENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEV0onoVwTr1T7wt3qD1v+phBE7KEWVFMs2sQPfBWptKaV1WwaEWWRnJte
+sTZHsmL8JMRYKAs+fFpxqSriwUpLEqNjMGEwHQYDVR0OBBYEFHWWOv097MLYNcvs
+iu5zfk0aNSnjMB8GA1UdIwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMA8GA1Ud
+EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIGx3
+S/W8F/H5T4PR6aJ3jn2qva8dxa1dfs0psQb88JCKAiEAulJEn/z6XAcBpC/yJ47y
+XCyH+77dqdO847SwamOOvAE=
+-----END CERTIFICATE-----`;
+
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBvDCCAWOgAwIBAgIUGRVsNCfoE2+SUUsqPHQrI8+j1kgwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEiEotJ0DBLuGh8nl8Y+nFfKgLFaRfM1onnL/mTvwGm6B4HKLsAXkqYzus
+gkj5KY0+3It2DJpXo55wResIzDlzlKOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1Ud
+DwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFEqgLX2pNDCTga1dK0TA8F3uzCpqMB8GA1Ud
+IwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMAoGCCqGSM49BAMCA0cAMEQCID2L
+Q1Ur/Kbyh+fsiM4kHvwe+spqSARlclMtItZrO+RFAiBHk0+XaSt/L428OYDPIE4C
+qREolDAzWDO3ADk+YNLNaA==
+-----END CERTIFICATE-----`;
+
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNOIpTCrjAubTZQYT
+AENxkNaPhGvbk5dIkZqU5y0IjcGhRANCAASISi0nQMEu4aHyeXxj6cV8qAsVpF8z
+Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU
+-----END PRIVATE KEY-----`;
+
+async function main() {
+  const workDir = process.argv[2];
+
+  // 1. node:crypto
+  assert.strictEqual(
+    crypto.createHash('sha256').update('hello ').update('shojs').digest('hex'),
+    crypto.hash('sha256', 'hello shojs', 'hex'),
+  );
+  const hmacHex = crypto.createHmac('sha256', 'secret').update('msg').digest('hex');
+  assert.strictEqual(hmacHex.length, 64);
+
+  const key32 = crypto.randomBytes(32);
+  const iv12 = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key32, iv12);
+  cipher.setAAD(Buffer.from('aad-meta'));
+  const ct = Buffer.concat([cipher.update('top secret payload', 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key32, iv12);
+  decipher.setAAD(Buffer.from('aad-meta'));
+  decipher.setAuthTag(tag);
+  const pt = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+  assert.strictEqual(pt, 'top secret payload');
+
+  const iv16 = crypto.randomBytes(16);
+  const cbc = crypto.createCipheriv('aes-256-cbc', key32, iv16);
+  const cbcCt = Buffer.concat([cbc.update('cbc-data'), cbc.final()]);
+  const cbcDec = crypto.createDecipheriv('aes-256-cbc', key32, iv16);
+  assert.strictEqual(Buffer.concat([cbcDec.update(cbcCt), cbcDec.final()]).toString(), 'cbc-data');
+
+  const pbk = crypto.pbkdf2Sync('pass', 'salt', 100, 32, 'sha256');
+  assert.strictEqual(pbk.length, 32);
+  const hk = Buffer.from(crypto.hkdfSync('sha256', 'ikm', 'salt', 'info', 32));
+  assert.strictEqual(hk.length, 32);
+  const scr = crypto.scryptSync('pass', 'salt', 32, { N: 1024, r: 8, p: 1 });
+  assert.strictEqual(scr.length, 32);
+
+  const ed = crypto.generateKeyPairSync('ed25519');
+  const sig = crypto.sign(null, Buffer.from('signed-msg'), ed.privateKey);
+  assert.strictEqual(crypto.verify(null, Buffer.from('signed-msg'), ed.publicKey, sig), true);
+  assert.strictEqual(crypto.verify(null, Buffer.from('tampered'), ed.publicKey, sig), false);
+
+  const alice = crypto.generateKeyPairSync('x25519');
+  const bob = crypto.generateKeyPairSync('x25519');
+  const s1 = crypto.diffieHellman({ privateKey: alice.privateKey, publicKey: bob.publicKey });
+  const s2 = crypto.diffieHellman({ privateKey: bob.privateKey, publicKey: alice.publicKey });
+  assert.strictEqual(crypto.timingSafeEqual(s1, s2), true);
+
+  // 2. node:zlib (sync + streaming)
+  const sample = Buffer.from('shojs zlib compression test '.repeat(20));
+  assert.ok(zlib.gunzipSync(zlib.gzipSync(sample)).equals(sample));
+  assert.ok(zlib.inflateSync(zlib.deflateSync(sample)).equals(sample));
+  assert.ok(zlib.inflateRawSync(zlib.deflateRawSync(sample)).equals(sample));
+  const zOut = [];
+  await streamP.pipeline(
+    Readable.from([sample]),
+    zlib.createGzip(),
+    zlib.createGunzip(),
+    new Writable({ write(c, _e, cb) { zOut.push(c); cb(); } }),
+  );
+  assert.ok(Buffer.concat(zOut).equals(sample));
+
+  // 3. node:dns
+  const looked = await dns.lookup('localhost');
+  assert.ok(looked.address === '127.0.0.1' || looked.address === '::1');
+
+  // 4. node:net TCP echo + Unix socket echo
+  const tcpSrv = net.createServer((sock) => {
+    sock.on('data', (chunk) => { sock.end(Buffer.concat([Buffer.from('echo:'), chunk])); });
+  });
+  await new Promise((res) => tcpSrv.listen(0, '127.0.0.1', res));
+  const tcpPort = tcpSrv.address().port;
+  const tcpReply = await new Promise((resolve, reject) => {
+    const c = net.connect(tcpPort, '127.0.0.1', () => c.write('ping'));
+    const bufs = [];
+    c.on('data', (d) => bufs.push(d));
+    c.on('end', () => resolve(Buffer.concat(bufs).toString()));
+    c.on('error', reject);
+  });
+  assert.strictEqual(tcpReply, 'echo:ping');
+  await new Promise((res) => tcpSrv.close(res));
+
+  const unixPath = path.join(workDir, 'test.sock');
+  const unixSrv = net.createServer((sock) => {
+    sock.on('data', (d) => sock.end(d));
+  });
+  await new Promise((res) => unixSrv.listen(unixPath, res));
+  const unixReply = await new Promise((resolve, reject) => {
+    const c = net.connect(unixPath, () => c.write('unix-ok'));
+    const bufs = [];
+    c.on('data', (d) => bufs.push(d));
+    c.on('end', () => resolve(Buffer.concat(bufs).toString()));
+    c.on('error', reject);
+  });
+  assert.strictEqual(unixReply, 'unix-ok');
+  await new Promise((res) => unixSrv.close(res));
+
+  // 5. node:http + global fetch (GET, POST, 302 redirect, chunked)
+  const httpSrv = http.createServer((req, res) => {
+    if (req.url === '/redir') {
+      res.writeHead(302, { Location: '/final' });
+      res.end();
+      return;
+    }
+    if (req.url === '/final') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, method: req.method }));
+      return;
+    }
+    if (req.url === '/echo' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.write('got:');
+        res.end(Buffer.concat(chunks));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end('nope');
+  });
+  await new Promise((res) => httpSrv.listen(0, '127.0.0.1', res));
+  const httpPort = httpSrv.address().port;
+
+  const r1 = await fetch(`http://127.0.0.1:${httpPort}/redir`);
+  assert.strictEqual(r1.status, 200);
+  assert.strictEqual(r1.redirected, true);
+  assert.deepStrictEqual(await r1.json(), { ok: true, method: 'GET' });
+
+  const r2 = await fetch(`http://127.0.0.1:${httpPort}/echo`, { method: 'POST', body: 'hello-post' });
+  assert.strictEqual(await r2.text(), 'got:hello-post');
+  await new Promise((res) => httpSrv.close(res));
+
+  // 6. node:https + node:tls (pure-Rust rustls loopback server + client + fetch)
+  const httpsSrv = https.createServer({ cert: TEST_CERT, key: TEST_KEY }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end(`tls:${req.url}`);
+  });
+  await new Promise((res) => httpsSrv.listen(0, '127.0.0.1', res));
+  const httpsPort = httpsSrv.address().port;
+  const httpsResp = await fetch(`https://localhost:${httpsPort}/secure`, { ca: TEST_CA });
+  assert.strictEqual(httpsResp.status, 200);
+  assert.strictEqual(await httpsResp.text(), 'tls:/secure');
+  await new Promise((res) => httpsSrv.close(res));
+
+  // 7. node:child_process (sync + async spawn)
+  const syncOut = cp.execFileSync('/bin/echo', ['hello-proc'], { encoding: 'utf8' });
+  assert.strictEqual(syncOut.trim(), 'hello-proc');
+  const asyncOut = await new Promise((resolve, reject) => {
+    const child = cp.spawn('/bin/sh', ['-c', 'echo async-child']);
+    const chunks = [];
+    child.stdout.on('data', (c) => chunks.push(c));
+    child.on('close', (code) => {
+      if (code === 0) resolve(Buffer.concat(chunks).toString().trim());
+      else reject(new Error(`exit ${code}`));
+    });
+    child.on('error', reject);
+  });
+  assert.strictEqual(asyncOut, 'async-child');
+
+  // 8. node:worker_threads (SMP domain + workerData + bidirectional postMessage)
+  const workerRes = await new Promise((resolve, reject) => {
+    const w = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      parentPort.on('message', (msg) => {
+        parentPort.postMessage({ sum: workerData.base + msg.add });
+        parentPort.close();
+      });
+    `, { eval: true, workerData: { base: 40 } });
+    w.on('message', (m) => resolve(m));
+    w.on('error', reject);
+    w.postMessage({ add: 2 });
+  });
+  assert.deepStrictEqual(workerRes, { sum: 42 });
+
+  // 9. node:vm (isolated context with persistent lexical bindings)
+  const sandbox = { x: 10 };
+  vm.createContext(sandbox);
+  assert.strictEqual(vm.isContext(sandbox), true);
+  assert.strictEqual(vm.isContext({}), false);
+  vm.runInContext('let k = 5; var y = x + k;', sandbox);
+  assert.strictEqual(sandbox.y, 15);
+  assert.strictEqual(vm.runInContext('k + y', sandbox), 20);
+  assert.strictEqual(typeof globalThis.y, 'undefined');
+  const scrObj = new vm.Script('a * b');
+  assert.strictEqual(scrObj.runInNewContext({ a: 6, b: 7 }), 42);
+
+  console.log('TIER2_OK');
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(
+        &[script.to_str().unwrap(), tmp.path().to_str().unwrap()],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "TIER2_OK\n");
+
+    // 2. node:test runner
+    let test_file = tmp.path().join("sample.test.mjs");
+    fs::write(
+        &test_file,
+        r#"
+import { describe, it, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+describe('math suite', () => {
+  let base = 0;
+  beforeEach(() => { base = 10; });
+  it('adds numbers', () => { assert.strictEqual(base + 5, 15); });
+  it('supports async subtests', async (t) => {
+    await t.test('nested', async () => {
+      assert.strictEqual(await Promise.resolve(base * 2), 20);
+    });
+  });
+});
+"#,
+    )
+    .unwrap();
+    let out = run_shojs(&[test_file.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let test_out = String::from_utf8(out.stdout).unwrap();
+    assert!(test_out.contains("# pass 3"), "got: {test_out}");
+    assert!(test_out.contains("# fail 0"), "got: {test_out}");
+
+    // 3. Sandbox enforcement: `--deny-net` blocks sockets, `--deny-run` blocks spawnSync
+    let deny_net = run_shojs(
+        &[
+            "--deny-net",
+            "-e",
+            "const net = require('node:net'); const s = net.createServer(); s.on('error', (e) => { console.log(e.code); }); s.listen(0, '127.0.0.1');",
+        ],
+        None,
+    );
+    assert!(
+        deny_net.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&deny_net.stderr)
+    );
+    assert_eq!(String::from_utf8(deny_net.stdout).unwrap(), "EACCES\n");
+
+    let deny_run = run_shojs(
+        &[
+            "--deny-run",
+            "-e",
+            "const cp = require('node:child_process'); const r = cp.spawnSync('/bin/echo', ['hi']); console.log(r.error && r.error.code);",
+        ],
+        None,
+    );
+    assert!(
+        deny_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&deny_run.stderr)
+    );
+    assert_eq!(String::from_utf8(deny_run.stdout).unwrap(), "EACCES\n");
+}

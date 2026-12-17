@@ -1615,7 +1615,7 @@
       b.fsStatAsync(toPathStr(p), false, (status, raw) => {
         if (status < 0) {
           const err = new Error(`ENOENT: stat failed (${status})`);
-          err.code = status === -6 ? 'ENOENT' : status === -2 ? 'EACCES' : 'EIO';
+          err.code = status === -8 ? 'ENOENT' : status === -1 ? 'EACCES' : 'EIO';
           reject(err);
         } else {
           resolve(new Stats(raw));
@@ -1626,7 +1626,7 @@
       b.fsStatAsync(toPathStr(p), true, (status, raw) => {
         if (status < 0) {
           const err = new Error(`ENOENT: lstat failed (${status})`);
-          err.code = status === -6 ? 'ENOENT' : status === -2 ? 'EACCES' : 'EIO';
+          err.code = status === -8 ? 'ENOENT' : status === -1 ? 'EACCES' : 'EIO';
           reject(err);
         } else {
           resolve(new Stats(raw));
