@@ -81,6 +81,7 @@ pub(crate) unsafe extern "C" fn rt_resolve_call_ref(ctx: *mut VmCtx, raw_ref: u6
                 match callee.kind {
                     FuncKind::Wasm {
                         entry_ptr,
+                        clif_entry_ptr,
                         vmctx,
                         mem0_base,
                     } => ResolvedFunc {
@@ -88,12 +89,14 @@ pub(crate) unsafe extern "C" fn rt_resolve_call_ref(ctx: *mut VmCtx, raw_ref: u6
                         vmctx,
                         mem0_base,
                         func_addr: func_addr as u64,
+                        clif_entry_ptr,
                     },
                     FuncKind::Host { .. } => ResolvedFunc {
                         entry_ptr: ptr::null(),
                         vmctx: ptr::null_mut(),
                         mem0_base: ptr::null_mut(),
                         func_addr: func_addr as u64,
+                        clif_entry_ptr: ptr::null(),
                     },
                 }
             };

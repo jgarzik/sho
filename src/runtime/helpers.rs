@@ -446,7 +446,32 @@ pub(super) unsafe fn unwind_exception(
             cur_pc = cur_pc.wrapping_sub(1);
         }
 
-        // Every compiled WASM frame saves its own `VMCTX` at `[rbp - 8]` and `MEM0` at `[rbp - 16]`.
+        // Cranelift AOT/T2 frames (`fuel_in_r13 == 0`) do not store a T1 `VmCtx`
+        // slot at `[rbp - 8]` and carry no EH catch tables in Phase 1; skip them
+        // cleanly along the preserved frame-pointer chain.
+        let is_cranelift_frame = {
+            let store = unsafe { &*store_ptr };
+            store
+                .code_ranges
+                .iter()
+                .any(|r| r.fuel_in_r13 == 0 && cur_pc >= r.start && cur_pc < r.end)
+        };
+        if is_cranelift_frame {
+            if let Err(code) = unsafe { consume_fuel_units(ctx, 1) } {
+                if reclaim_if_unref {
+                    unsafe { (*store_ptr).exns.reclaim_unescaped(exn.id) };
+                }
+                unsafe { trap_now(ctx, code) }
+            }
+            let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+            let prev_ret = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
+            cur_rbp = prev_rbp;
+            cur_pc = prev_ret;
+            is_ret_addr = true;
+            continue;
+        }
+
+        // Every T1 compiled WASM frame saves its own `VMCTX` at `[rbp - 8]` and `MEM0` at `[rbp - 16]`.
         let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
         let frame_mem0 = unsafe { *(cur_rbp.wrapping_sub(16) as *const *mut u8) };
         // Dereference `frame_vmctx` BEFORE borrowing `store` to avoid aliasing `Box<VmCtx>`.
@@ -579,20 +604,22 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
                         match callee.kind {
                             FuncKind::Wasm {
                                 entry_ptr,
+                                clif_entry_ptr,
                                 vmctx,
                                 mem0_base,
-                                ..
                             } => ResolvedFunc {
                                 entry_ptr,
                                 vmctx,
                                 mem0_base,
                                 func_addr: func_addr as u64,
+                                clif_entry_ptr,
                             },
                             FuncKind::Host { .. } => ResolvedFunc {
                                 entry_ptr: ptr::null(),
                                 vmctx: ptr::null_mut(),
                                 mem0_base: ptr::null_mut(),
                                 func_addr: func_addr as u64,
+                                clif_entry_ptr: ptr::null(),
                             },
                         }
                     }

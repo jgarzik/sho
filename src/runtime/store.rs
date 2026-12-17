@@ -285,20 +285,29 @@ impl Store {
     pub(super) unsafe fn trace_jit_chain(&mut self, mut cur_rbp: u64, mut cur_ret_pc: u64) {
         let enter_ret = enter_jit_ret_addr();
         while cur_rbp != 0 && cur_ret_pc != 0 && cur_ret_pc != enter_ret {
-            let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
-            if !frame_vmctx.is_null() {
-                let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
-                if let Some(inst) = self.instances.get(inst_id) {
-                    let code_base = inst.compiled.arena().base() as u64;
-                    let code_len = inst.compiled.arena().code_len() as u64;
-                    if cur_ret_pc >= code_base && cur_ret_pc <= code_base.wrapping_add(code_len) {
-                        let rel_pc = (cur_ret_pc - code_base) as u32;
-                        if let Some(offsets) = inst.compiled.find_stack_map(rel_pc) {
-                            for &off in offsets {
-                                let raw_bits = unsafe {
-                                    *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
-                                };
-                                self.gc.mark_raw(RawVal(raw_bits));
+            // Cranelift frames (`fuel_in_r13 == 0`) do not store a T1 `VmCtx`
+            // at `[rbp - 8]` and carry no WasmGC stack maps in Phase 1.
+            let is_cranelift = self
+                .code_ranges
+                .iter()
+                .any(|r| r.fuel_in_r13 == 0 && cur_ret_pc >= r.start && cur_ret_pc <= r.end);
+            if !is_cranelift {
+                let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
+                if !frame_vmctx.is_null() {
+                    let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
+                    if let Some(inst) = self.instances.get(inst_id) {
+                        let code_base = inst.compiled.arena().base() as u64;
+                        let code_len = inst.compiled.arena().code_len() as u64;
+                        if cur_ret_pc >= code_base && cur_ret_pc <= code_base.wrapping_add(code_len)
+                        {
+                            let rel_pc = (cur_ret_pc - code_base) as u32;
+                            if let Some(offsets) = inst.compiled.find_stack_map(rel_pc) {
+                                for &off in offsets {
+                                    let raw_bits = unsafe {
+                                        *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
+                                    };
+                                    self.gc.mark_raw(RawVal(raw_bits));
+                                }
                             }
                         }
                     }
@@ -625,21 +634,30 @@ impl Store {
         let entry = match &kind {
             FuncKind::Wasm {
                 entry_ptr,
+                clif_entry_ptr,
                 vmctx,
                 mem0_base,
-            } => FuncTableEntry {
-                entry_ptr: *entry_ptr,
-                vmctx: *vmctx,
-                mem0_base: *mem0_base,
-                store_type_id,
-                _pad: 0,
-            },
+            } => {
+                let clif_delta = if clif_entry_ptr.is_null() {
+                    0
+                } else {
+                    let delta = (*clif_entry_ptr as isize) - (*entry_ptr as isize);
+                    i32::try_from(delta).unwrap_or(0)
+                };
+                FuncTableEntry {
+                    entry_ptr: *entry_ptr,
+                    vmctx: *vmctx,
+                    mem0_base: *mem0_base,
+                    store_type_id,
+                    clif_delta,
+                }
+            }
             FuncKind::Host { .. } => FuncTableEntry {
                 entry_ptr: ptr::null(),
                 vmctx: ptr::null_mut(),
                 mem0_base: ptr::null_mut(),
                 store_type_id,
-                _pad: 0,
+                clif_delta: 0,
             },
         };
         let addr = self.funcs.len() as u32;

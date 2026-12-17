@@ -188,13 +188,61 @@ impl TrapCode {
     }
 }
 
-/// Registered immutable JIT/AOT code range `[start, end)` checked by `segv_handler`.
+/// PC-indexed software trap entry (`ud2` / `SIGILL`) emitted by Cranelift AOT/T2.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrapSite {
+    /// Byte offset from the module `CodeArena` base to the trapping `ud2` instruction.
+    pub pc_off: u32,
+    /// [`TrapCode`] discriminant (`u8`).
+    pub trap_code: u8,
+    pub _pad: [u8; 3],
+}
+
+impl TrapSite {
+    /// Constructs a [`TrapSite`] entry for a sorted PC-indexed trap table.
+    #[inline]
+    pub const fn new(pc_off: u32, trap_code: u8) -> Self {
+        Self {
+            pc_off,
+            trap_code,
+            _pad: [0; 3],
+        }
+    }
+}
+
+/// Registered immutable JIT/AOT code range `[start, end)` checked by signal handlers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CodeRange {
     pub start: u64,
     pub end: u64,
+    /// Sorted PC-indexed `ud2` trap table (null / 0 for baseline T1 modules).
+    pub trap_table: *const TrapSite,
+    pub trap_count: usize,
+    /// `1` if this code range pins live slice fuel in `r13` (baseline T1),
+    /// `0` if fuel lives authoritatively in `StoreRuntime.fuel_remaining` (Cranelift).
+    pub fuel_in_r13: u8,
+    pub _pad: [u8; 7],
 }
+
+impl Default for CodeRange {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            trap_table: ptr::null(),
+            trap_count: 0,
+            fuel_in_r13: 1,
+            _pad: [0; 7],
+        }
+    }
+}
+
+// SAFETY: `trap_table` points to immutable `'static` `.rodata` or `CompiledModule`-owned
+// `Vec<TrapSite>` kept alive for the lifetime of the `Store`.
+unsafe impl Send for CodeRange {}
+unsafe impl Sync for CodeRange {}
 
 /// Registered linear-memory virtual address slab `[start, end)` checked by `segv_handler`.
 #[repr(C)]
@@ -284,6 +332,8 @@ impl PrevSigAction {
 
 static PREV_SIGACTION: PrevSigAction = PrevSigAction::zeroed();
 static PREV_SIGACTION_READY: AtomicBool = AtomicBool::new(false);
+static PREV_SIGILL_ACTION: PrevSigAction = PrevSigAction::zeroed();
+static PREV_SIGILL_ACTION_READY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Pointer to the currently executing domain/fiber's [`TrapFrame`] on this OS thread.
@@ -407,26 +457,42 @@ impl Drop for TrapFrameGuard {
 }
 
 /// Installs the process-wide `SIGSEGV` trap handler once and ensures the calling
-/// thread has an alternate signal stack.
+/// Installs the process-wide `SIGSEGV` and `SIGILL` trap handlers (once) and
+/// ensures the current thread has an alternate signal stack.
 pub fn install_signal_handler() -> Result<(), MemoryError> {
     static INSTALLED: OnceLock<Result<(), i32>> = OnceLock::new();
     let res = *INSTALLED.get_or_init(|| {
-        // SAFETY: Query and publish the prior `SIGSEGV` action BEFORE installing
-        // `segv_handler` so concurrent faults on sibling threads never race on
-        // `PREV_SIGACTION`.
+        // SAFETY: Query and publish prior `SIGSEGV`/`SIGILL` actions BEFORE
+        // installing our handlers so concurrent faults on sibling threads never
+        // race on `PREV_SIGACTION` / `PREV_SIGILL_ACTION`.
         unsafe {
-            let mut prev: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(libc::SIGSEGV, ptr::null(), &mut prev) != 0 {
+            let mut prev_segv: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGSEGV, ptr::null(), &mut prev_segv) != 0 {
                 return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
             }
-            PREV_SIGACTION.store(prev);
+            PREV_SIGACTION.store(prev_segv);
             PREV_SIGACTION_READY.store(true, Ordering::Release);
+
+            let mut prev_ill: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGILL, ptr::null(), &mut prev_ill) != 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+            PREV_SIGILL_ACTION.store(prev_ill);
+            PREV_SIGILL_ACTION_READY.store(true, Ordering::Release);
 
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = segv_handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&mut sa.sa_mask);
-            if libc::sigaction(libc::SIGSEGV, &sa, ptr::null_mut()) == 0 {
+            if libc::sigaction(libc::SIGSEGV, &sa, ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+
+            let mut sa_ill: libc::sigaction = std::mem::zeroed();
+            sa_ill.sa_sigaction = ill_handler as *const () as usize;
+            sa_ill.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa_ill.sa_mask);
+            if libc::sigaction(libc::SIGILL, &sa_ill, ptr::null_mut()) == 0 {
                 Ok(())
             } else {
                 Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
@@ -439,106 +505,85 @@ pub fn install_signal_handler() -> Result<(), MemoryError> {
     ensure_thread_alt_stack()
 }
 
-unsafe extern "C" fn segv_handler(
+/// Async-signal-safe lookup of the [`CodeRange`] containing `rip`.
+#[inline]
+unsafe fn find_code_range(frame_ptr: *mut TrapFrame, rip: u64) -> Option<CodeRange> {
+    let code_ranges = unsafe { (*frame_ptr).code_ranges };
+    let code_range_count = unsafe { (*frame_ptr).code_range_count };
+    if code_ranges.is_null() {
+        return None;
+    }
+    for i in 0..code_range_count {
+        let r = unsafe { *code_ranges.add(i) };
+        if rip >= r.start && rip < r.end {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Async-signal-safe binary search over a sorted `TrapSite` table.
+#[inline]
+unsafe fn lookup_trap_site(table: *const TrapSite, count: usize, rel_pc: u32) -> Option<u8> {
+    if table.is_null() || count == 0 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = unsafe { *table.add(mid) };
+        if entry.pc_off < rel_pc {
+            lo = mid + 1;
+        } else if entry.pc_off > rel_pc {
+            hi = mid;
+        } else {
+            return Some(entry.trap_code);
+        }
+    }
+    None
+}
+
+/// Redirects `ucontext_t` to `TrapFrame::recover_rip` with `rax = trap_code`.
+#[inline]
+unsafe fn redirect_to_trap_frame(
+    frame_ptr: *mut TrapFrame,
+    uc: &mut libc::ucontext_t,
+    code: u64,
+    fuel_in_r13: bool,
+) {
+    unsafe {
+        if fuel_in_r13 {
+            let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
+            (*frame_ptr).trapped_fuel = live_r13.max(0) as u64;
+            (*frame_ptr).has_trapped_fuel = 1;
+        } else {
+            (*frame_ptr).has_trapped_fuel = 0;
+        }
+        (*frame_ptr).active = 0;
+        uc.uc_mcontext.gregs[libc::REG_RAX as usize] = code as i64;
+        uc.uc_mcontext.gregs[libc::REG_RSP as usize] = (*frame_ptr).saved_rsp as i64;
+        uc.uc_mcontext.gregs[libc::REG_RBP as usize] = (*frame_ptr).saved_rbp as i64;
+        uc.uc_mcontext.gregs[libc::REG_RBX as usize] = (*frame_ptr).saved_rbx as i64;
+        uc.uc_mcontext.gregs[libc::REG_R12 as usize] = (*frame_ptr).saved_r12 as i64;
+        uc.uc_mcontext.gregs[libc::REG_R13 as usize] = (*frame_ptr).saved_r13 as i64;
+        uc.uc_mcontext.gregs[libc::REG_R14 as usize] = (*frame_ptr).saved_r14 as i64;
+        uc.uc_mcontext.gregs[libc::REG_R15 as usize] = (*frame_ptr).saved_r15 as i64;
+        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = (*frame_ptr).recover_rip as i64;
+    }
+}
+
+/// Chains an unrecognized signal to its prior action or restores default and re-raises.
+unsafe fn chain_prev_signal(
     sig: libc::c_int,
     info: *mut libc::siginfo_t,
     uctx: *mut libc::c_void,
+    prev_ready: &AtomicBool,
+    prev_action: &PrevSigAction,
 ) {
-    let frame_ptr = ACTIVE_TRAP_FRAME
-        .try_with(|slot| slot.load(Ordering::Relaxed))
-        .unwrap_or(ptr::null_mut());
-    if !frame_ptr.is_null() && !uctx.is_null() && !info.is_null() {
-        // Access `TrapFrame` strictly via raw pointers (never forming `&mut TrapFrame`)
-        // so unrelated recoverable host faults cannot alias live Rust references.
-        let active = unsafe { (*frame_ptr).active };
-        if active != 0 {
-            let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
-            let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
-            let fault_addr = unsafe { (*info).si_addr() as u64 };
-            let code_ranges = unsafe { (*frame_ptr).code_ranges };
-            let code_range_count = unsafe { (*frame_ptr).code_range_count };
-
-            // Only recover faults whose faulting instruction lies strictly inside
-            // registered JIT/AOT code so Rust/libc frames (and mutex guards/allocators)
-            // are never skipped by nonlocal recovery.
-            let mut in_jit_code = false;
-            if !code_ranges.is_null() {
-                for i in 0..code_range_count {
-                    let r = unsafe { *code_ranges.add(i) };
-                    if rip >= r.start && rip < r.end {
-                        in_jit_code = true;
-                        break;
-                    }
-                }
-            }
-            if in_jit_code {
-                let stack_guard_start = unsafe { (*frame_ptr).stack_guard_start };
-                let stack_guard_end = unsafe { (*frame_ptr).stack_guard_end };
-                let in_stack_guard = stack_guard_start != 0
-                    && fault_addr >= stack_guard_start
-                    && fault_addr < stack_guard_end;
-
-                let mem_slabs = unsafe { (*frame_ptr).mem_slabs };
-                let mem_slab_count = unsafe { (*frame_ptr).mem_slab_count };
-                let trap_code = if in_stack_guard {
-                    Some(TrapCode::CallStackExhausted as u64)
-                } else if !mem_slabs.is_null() {
-                    let mut in_mem_slab = false;
-                    for i in 0..mem_slab_count {
-                        let s = unsafe { *mem_slabs.add(i) };
-                        if s.start != 0 && fault_addr >= s.start && fault_addr < s.end {
-                            in_mem_slab = true;
-                            break;
-                        }
-                    }
-                    if in_mem_slab {
-                        Some(TrapCode::MemoryOutOfBounds as u64)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(code) = trap_code {
-                    // Reconcile the live guest fuel counter in pinned register `r13`
-                    // (guaranteed to be the guest counter since `rip` is in JIT code).
-                    let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
-                    unsafe {
-                        (*frame_ptr).trapped_fuel = live_r13.max(0) as u64;
-                        (*frame_ptr).has_trapped_fuel = 1;
-                        (*frame_ptr).active = 0;
-                        uc.uc_mcontext.gregs[libc::REG_RAX as usize] = code as i64;
-                        uc.uc_mcontext.gregs[libc::REG_RSP as usize] =
-                            (*frame_ptr).saved_rsp as i64;
-                        uc.uc_mcontext.gregs[libc::REG_RBP as usize] =
-                            (*frame_ptr).saved_rbp as i64;
-                        uc.uc_mcontext.gregs[libc::REG_RBX as usize] =
-                            (*frame_ptr).saved_rbx as i64;
-                        uc.uc_mcontext.gregs[libc::REG_R12 as usize] =
-                            (*frame_ptr).saved_r12 as i64;
-                        uc.uc_mcontext.gregs[libc::REG_R13 as usize] =
-                            (*frame_ptr).saved_r13 as i64;
-                        uc.uc_mcontext.gregs[libc::REG_R14 as usize] =
-                            (*frame_ptr).saved_r14 as i64;
-                        uc.uc_mcontext.gregs[libc::REG_R15 as usize] =
-                            (*frame_ptr).saved_r15 as i64;
-                        uc.uc_mcontext.gregs[libc::REG_RIP as usize] =
-                            (*frame_ptr).recover_rip as i64;
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    // Not a recognized guest fault: chain to the previously installed handler
-    // (preserving embedder handlers and Rust's stack-overflow reporting), or
-    // restore default disposition, unblock the signal, and re-raise so host
-    // faults terminate immediately and never go masked.
     unsafe {
-        if PREV_SIGACTION_READY.load(Ordering::Acquire) {
-            let old = PREV_SIGACTION.load();
+        if prev_ready.load(Ordering::Acquire) {
+            let old = prev_action.load();
             let handler_addr = old.sa_sigaction;
             let is_custom_handler =
                 handler_addr != 0 && handler_addr != libc::SIG_DFL && handler_addr != libc::SIG_IGN;
@@ -571,6 +616,116 @@ unsafe extern "C" fn segv_handler(
         libc::sigaddset(&mut unblock, sig);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, ptr::null_mut());
         libc::raise(sig);
+    }
+}
+
+unsafe extern "C" fn ill_handler(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    uctx: *mut libc::c_void,
+) {
+    let frame_ptr = ACTIVE_TRAP_FRAME
+        .try_with(|slot| slot.load(Ordering::Relaxed))
+        .unwrap_or(ptr::null_mut());
+    if !frame_ptr.is_null() && !uctx.is_null() && !info.is_null() {
+        let active = unsafe { (*frame_ptr).active };
+        if active != 0 {
+            let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
+            let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
+            if let Some(range) = unsafe { find_code_range(frame_ptr, rip) } {
+                let rel_pc = (rip - range.start) as u32;
+                if let Some(code) =
+                    unsafe { lookup_trap_site(range.trap_table, range.trap_count, rel_pc) }
+                {
+                    unsafe {
+                        redirect_to_trap_frame(
+                            frame_ptr,
+                            uc,
+                            u64::from(code),
+                            range.fuel_in_r13 != 0,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    unsafe {
+        chain_prev_signal(
+            sig,
+            info,
+            uctx,
+            &PREV_SIGILL_ACTION_READY,
+            &PREV_SIGILL_ACTION,
+        );
+    }
+}
+
+unsafe extern "C" fn segv_handler(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    uctx: *mut libc::c_void,
+) {
+    let frame_ptr = ACTIVE_TRAP_FRAME
+        .try_with(|slot| slot.load(Ordering::Relaxed))
+        .unwrap_or(ptr::null_mut());
+    if !frame_ptr.is_null() && !uctx.is_null() && !info.is_null() {
+        // Access `TrapFrame` strictly via raw pointers (never forming `&mut TrapFrame`)
+        // so unrelated recoverable host faults cannot alias live Rust references.
+        let active = unsafe { (*frame_ptr).active };
+        if active != 0 {
+            let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
+            let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
+            let fault_addr = unsafe { (*info).si_addr() as u64 };
+
+            // Only recover faults whose faulting instruction lies strictly inside
+            // registered JIT/AOT code so Rust/libc frames (and mutex guards/allocators)
+            // are never skipped by nonlocal recovery.
+            if let Some(range) = unsafe { find_code_range(frame_ptr, rip) } {
+                let stack_guard_start = unsafe { (*frame_ptr).stack_guard_start };
+                let stack_guard_end = unsafe { (*frame_ptr).stack_guard_end };
+                let in_stack_guard = stack_guard_start != 0
+                    && fault_addr >= stack_guard_start
+                    && fault_addr < stack_guard_end;
+
+                let mem_slabs = unsafe { (*frame_ptr).mem_slabs };
+                let mem_slab_count = unsafe { (*frame_ptr).mem_slab_count };
+                let trap_code = if in_stack_guard {
+                    Some(TrapCode::CallStackExhausted as u64)
+                } else if !mem_slabs.is_null() {
+                    let mut in_mem_slab = false;
+                    for i in 0..mem_slab_count {
+                        let s = unsafe { *mem_slabs.add(i) };
+                        if s.start != 0 && fault_addr >= s.start && fault_addr < s.end {
+                            in_mem_slab = true;
+                            break;
+                        }
+                    }
+                    if in_mem_slab {
+                        Some(TrapCode::MemoryOutOfBounds as u64)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(code) = trap_code {
+                    unsafe {
+                        redirect_to_trap_frame(frame_ptr, uc, code, range.fuel_in_r13 != 0);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Not a recognized guest fault: chain to the previously installed handler
+    // (preserving embedder handlers and Rust's stack-overflow reporting), or
+    // restore default disposition, unblock the signal, and re-raise so host
+    // faults terminate immediately and never go masked.
+    unsafe {
+        chain_prev_signal(sig, info, uctx, &PREV_SIGACTION_READY, &PREV_SIGACTION);
     }
 }
 
@@ -864,5 +1019,94 @@ mod tests {
             assert!(active.ss_size >= 64 * 1024);
         });
         handle.join().expect("thread exits cleanly");
+    }
+
+    #[test]
+    fn sigill_handler_recovers_cranelift_ud2_trap_without_clobbering_fuel() {
+        use crate::runtime::{ResolvedFunc, StoreRuntime, ValSlot, VmCtx};
+
+        install_signal_handler().expect("install SIGSEGV+SIGILL handlers");
+
+        // Publish a tiny RX code snippet: `mov r13, 0x123456789abcdef0; ud2; ret`
+        // (simulating Cranelift using `r13` as a scratch callee-saved reg before `ud2`).
+        let mut asm = Asm::with_capacity(64);
+        asm.mov_ri64(Reg::R13, 0x1234_5678_9abc_def0);
+        let ud2_off = asm.pos() as u32;
+        asm.ud2();
+        asm.ret();
+        let code = asm.try_finish().expect("valid snippet");
+        let arena = CodeArena::publish(code).expect("publish RX arena");
+
+        let traps = [
+            TrapSite::new(0, TrapCode::Unreachable as u8),
+            TrapSite::new(ud2_off, TrapCode::IntegerDivideByZero as u8),
+            TrapSite::new(ud2_off + 2, TrapCode::IntegerOverflow as u8),
+        ];
+        let ranges = [CodeRange {
+            start: arena.base() as u64,
+            end: arena.end() as u64,
+            trap_table: traps.as_ptr(),
+            trap_count: traps.len(),
+            fuel_in_r13: 0,
+            _pad: [0; 7],
+        }];
+
+        let mut frame = TrapFrame {
+            code_ranges: ranges.as_ptr(),
+            code_range_count: ranges.len(),
+            ..TrapFrame::default()
+        };
+        let mut call_args = [ValSlot::ZERO; 6];
+        let mut call_rets = [ValSlot::ZERO; 1];
+        let mut store_rt = StoreRuntime {
+            call_args: call_args.as_mut_ptr(),
+            call_rets: call_rets.as_mut_ptr(),
+            fuel_remaining: 777,
+            fuel_budget: u64::MAX,
+            fuel_slice: u64::MAX,
+            fuel_yield_hook: None,
+            yield_user_data: ptr::null_mut(),
+            trap_frame: &raw mut frame,
+            stack_limit: 0,
+            cancelled: ptr::null(),
+            indirect_target: ResolvedFunc::null(),
+            store: ptr::null_mut(),
+            fuel_granted: 0,
+            funcs_ptr: ptr::null(),
+            funcs_len: 0,
+            gc_safepoint_rbp: 0,
+            gc_safepoint_pc: 0,
+        };
+        let mut vmctx = VmCtx {
+            store_rt: &raw mut store_rt,
+            helpers: ptr::null(),
+            memories: ptr::null(),
+            globals: ptr::null(),
+            func_addrs: ptr::null(),
+            import_targets: ptr::null(),
+            mem0_base: ptr::null_mut(),
+            instance_id: 0,
+            tables: ptr::null(),
+            type_ids: ptr::null(),
+        };
+
+        let code_ret = {
+            let _guard = TrapFrameGuard::activate(&raw mut frame);
+            unsafe {
+                enter_jit_fn()(
+                    &raw mut frame,
+                    (&raw mut vmctx).cast(),
+                    arena.base(),
+                    ptr::null_mut(),
+                    777,
+                )
+            }
+        };
+        assert_eq!(code_ret, TrapCode::IntegerDivideByZero as u64);
+        assert_eq!(
+            frame.has_trapped_fuel, 0,
+            "Cranelift range (fuel_in_r13 == 0) must NOT read r13 as guest fuel"
+        );
+        assert_eq!(store_rt.fuel_remaining, 777);
     }
 }

@@ -24,7 +24,7 @@ use crate::runtime::{
     VmCtx, encode_heap_type_imm,
 };
 use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
-use crate::trap::TrapCode;
+use crate::trap::{TrapCode, TrapSite};
 use crate::types::CanonStorageType;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
 use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
@@ -341,6 +341,9 @@ pub(crate) struct DynamicCompiledData {
     pub validated: ValidatedModule,
     pub func_offsets: Vec<CodeOffset>,
     pub func_ptrs: Box<[*const u8]>,
+    pub clif_deltas: Vec<i32>,
+    pub traps: Vec<TrapSite>,
+    pub fuel_in_r13: bool,
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
@@ -423,6 +426,35 @@ impl CompiledModule {
         match &self.backing {
             CompiledBacking::Dynamic(d) => &d.func_ptrs,
             CompiledBacking::Static(s) => s.func_ptrs(),
+        }
+    }
+
+    /// Returns signed byte deltas from each function's T1-ABI entry point to its
+    /// native Cranelift `CallConv::Tail` body (`0` for T1 / imports).
+    #[inline]
+    pub(crate) fn clif_deltas(&self) -> &[i32] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.clif_deltas,
+            CompiledBacking::Static(s) => s.clif_deltas,
+        }
+    }
+
+    /// Returns the sorted PC-indexed `ud2` trap table for Cranelift code.
+    #[inline]
+    pub(crate) fn traps(&self) -> &[TrapSite] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.traps,
+            CompiledBacking::Static(s) => s.traps,
+        }
+    }
+
+    /// Returns `true` if this module pins live fuel in `r13` (baseline T1),
+    /// or `false` if fuel lives authoritatively in `StoreRuntime.fuel_remaining` (Cranelift).
+    #[inline]
+    pub(crate) fn fuel_in_r13(&self) -> bool {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.fuel_in_r13,
+            CompiledBacking::Static(s) => s.fuel_in_r13,
         }
     }
 
@@ -732,6 +764,9 @@ impl CompiledModule {
                 validated,
                 func_offsets: pic.func_offsets,
                 func_ptrs,
+                clif_deltas: pic.clif_deltas,
+                traps: pic.traps,
+                fuel_in_r13: pic.fuel_in_r13,
                 try_tables: pic.try_tables,
                 try_spans: pic.try_spans,
                 catch_clauses: pic.catch_clauses,
@@ -749,6 +784,9 @@ impl CompiledModule {
 pub(crate) struct PicCompilation {
     pub code: Vec<u8>,
     pub func_offsets: Vec<CodeOffset>,
+    pub clif_deltas: Vec<i32>,
+    pub traps: Vec<TrapSite>,
+    pub fuel_in_r13: bool,
     pub try_tables: Vec<TryTableEntry>,
     pub try_spans: Vec<TrySpan>,
     pub catch_clauses: Vec<CompiledCatchClause>,
@@ -904,6 +942,9 @@ pub(crate) fn compile_to_pic(
     Ok(PicCompilation {
         code,
         func_offsets,
+        clif_deltas: Vec::new(),
+        traps: Vec::new(),
+        fuel_in_r13: true,
         try_tables,
         try_spans,
         catch_clauses,
