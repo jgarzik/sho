@@ -1088,7 +1088,7 @@ fn main() {
 
     // Default human-readable summary table (warm + steady + Layer-A raw WASM).
     println!(
-        "sho JS-to-WASM benchmark (shomado_js.wasm: {} KiB -> x86-64: {} KiB in {:.1} ms)",
+        "shojs JS-to-WASM benchmark (shomado_js.wasm: {} KiB -> x86-64: {} KiB in {:.1} ms)",
         js_wasm_bytes / 1024,
         js_mod.code_len() / 1024,
         js_jit_dur.as_secs_f64() * 1000.0

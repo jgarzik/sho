@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Reproducible Node.js vs sho A/B benchmark and hardware perf attribution suite.
+"""Reproducible Node.js vs shojs A/B benchmark and hardware perf attribution suite.
 
 Measures four matched modes on a pinned P-core with alternating rounds and
 exact oracle result verification:
-  1. cold   : fresh CLI process (`sho -e` vs `node -e`), wall time + peak RSS
+  1. cold   : fresh CLI process (`shojs -e` vs `node -e`), wall time + peak RSS
   2. warm   : persistent runtime fresh script compile+exec (`eval_ipc` vs indirect eval)
   3. steady : pre-compiled hot function timed over N inner iterations (warmup excluded)
-  4. wasm   : Layer-A isolation — identical raw `.wasm` kernels on `sho` vs `node` WebAssembly
+  4. wasm   : Layer-A isolation — identical raw `.wasm` kernels on `shoken` vs `node` WebAssembly
 
 Optional `--perf` collects hardware `perf stat` PMU counters (`cycles`,
 `instructions`, IPC, `branches`, `branch-misses`, `cache-references`,
@@ -32,9 +32,9 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SHO_BIN = ROOT / "target" / "release" / "sho"
+SHOJS_BIN = ROOT / "target" / "release" / "shojs"
 JS_BENCH_BIN = ROOT / "target" / "release" / "examples" / "js_bench"
-SHO_JS_WASM = ROOT / "wasm" / "js" / "target" / "wasm32-unknown-unknown" / "release" / "shomado_js.wasm"
+SHOMADO_JS_WASM = ROOT / "wasm" / "js" / "target" / "wasm32-unknown-unknown" / "release" / "shomado_js.wasm"
 
 DEFAULT_PERF_CASES = [
     "numeric_loop_1m",
@@ -100,7 +100,7 @@ def host_metadata(cpu: int) -> dict[str, Any]:
         "kernel": platform.release(),
         "node_version": node_ver,
         "sho_commit": git_rev,
-        "sho_js_wasm_bytes": SHO_JS_WASM.stat().st_size if SHO_JS_WASM.exists() else 0,
+        "shomado_js_wasm_bytes": SHOMADO_JS_WASM.stat().st_size if SHOMADO_JS_WASM.exists() else 0,
     }
 
 
@@ -120,7 +120,7 @@ def build_artifacts() -> None:
         cwd=ROOT / "wasm" / "js",
         check=True,
     )
-    print("Building sho-cli and examples/js_bench (--release)...", file=sys.stderr)
+    print("Building shojs and examples/js_bench (--release)...", file=sys.stderr)
     subprocess.run(
         [
             "cargo",
@@ -128,9 +128,9 @@ def build_artifacts() -> None:
             "--release",
             "--locked",
             "-p",
-            "sho-cli",
+            "shojs",
             "--bin",
-            "sho",
+            "shojs",
         ],
         cwd=ROOT,
         check=True,
@@ -227,7 +227,7 @@ def bench_cold_cli(cases: list[dict[str, Any]], runs: int, cpu: int) -> list[dic
                 sho_file.write_text(common_src)
                 node_file.write_text(common_src)
 
-            sho_cmd = taskset_cmd(cpu, [str(SHO_BIN), str(sho_file)])
+            sho_cmd = taskset_cmd(cpu, [str(SHOJS_BIN), str(sho_file)])
             node_cmd = taskset_cmd(cpu, ["node", str(node_file)])
 
             sho_ms: list[float] = []
@@ -425,7 +425,7 @@ def bench_warm_or_steady(
                     "--warmup",
                     str(warmup),
                     "--wasm-path",
-                    str(SHO_JS_WASM),
+                    str(SHOMADO_JS_WASM),
                     "--json",
                 ],
             )
@@ -703,7 +703,7 @@ def run_perf_profile(
                     "--iters",
                     str(sho_iters),
                     "--wasm-path",
-                    str(SHO_JS_WASM),
+                    str(SHOMADO_JS_WASM),
                     "--json",
                 ]
                 node_cmd = [
@@ -783,9 +783,9 @@ def run_perf_profile(
 def print_tables(report: dict[str, Any]) -> None:
     meta = report["meta"]
     print(
-        f"\n=== sho vs Node A/B Benchmark ===\n"
+        f"\n=== shojs vs Node A/B Benchmark ===\n"
         f"CPU: {meta['cpu_model']} (pinned cpu{meta['pinned_cpu']}, gov={meta['governor']}) | "
-        f"Linux {meta['kernel']} | Node {meta['node_version']} | sho@{meta['sho_commit']}\n"
+        f"Linux {meta['kernel']} | Node {meta['node_version']} | shojs@{meta['sho_commit']}\n"
     )
 
     for mode in ("cold", "warm", "steady"):
@@ -859,7 +859,7 @@ def print_tables(report: dict[str, Any]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Node.js vs sho A/B benchmark & perf harness")
+    ap = argparse.ArgumentParser(description="Node.js vs shojs A/B benchmark & perf harness")
     ap.add_argument(
         "--modes",
         default="cold,warm,steady,wasm",

@@ -57,7 +57,7 @@ fn css_instance(store: &mut Store, dom: InstanceId) -> InstanceId {
         .expect("instantiate shomado_css")
 }
 
-fn sho_bin() -> PathBuf {
+fn shojs_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let status = Command::new("cargo")
@@ -65,16 +65,16 @@ fn sho_bin() -> PathBuf {
             .args([
                 "build",
                 "-p",
-                "sho-cli",
+                "shojs",
                 "--bin",
-                "sho",
+                "shojs",
                 "--release",
                 "--locked",
             ])
             .status()
-            .expect("build sho binary");
-        assert!(status.success(), "failed to build sho");
-        repo_root().join("target/release/sho")
+            .expect("build shojs binary");
+        assert!(status.success(), "failed to build shojs");
+        repo_root().join("target/release/shojs")
     })
     .clone()
 }
@@ -926,12 +926,12 @@ fn wpt_harness_four_styles() {
              tests.forEach(function(t){{console.log(t.name,t.status)}}); console.log(\"complete\",status.status);\n\
          }});\n"
     );
-    let mut child = Command::new(sho_bin())
+    let mut child = Command::new(shojs_bin())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn sho");
+        .expect("spawn shojs");
     use std::io::Write as _;
     child
         .stdin
