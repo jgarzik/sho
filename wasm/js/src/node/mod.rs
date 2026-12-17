@@ -1,0 +1,1097 @@
+//! Opt-in Node.js and Web platform runtime inside `shomado-js`.
+//!
+//! Strictly inactive by default (leaving pure ECMA-262 / Test262 untouched);
+//! activated only when `shojs` sends the `\0NODE_HOST\n...` boot envelope over
+//! `eval_ipc`. All host I/O flows through `sho.ring_enter` (`OP_FS_*`,
+//! `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`, `OP_IO_CLOSE`, `OP_RANDOM_BYTES`,
+//! `OP_TIMEOUT`) plus the `shojs` pure-Rust host service channel (`zlib`,
+//! `crypto`, `tls`, `os`, `worker_threads`).
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::host::{
+    FS_OPEN_READ, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES,
+    OP_CANCEL, OP_FS_OPENAT, OP_FS_READ, OP_FS_STAT, OP_IO_CLOSE, OP_IPC_RECV, OP_PROC_INFO,
+    OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
+    RING_EBUFFER_TOO_SMALL, RING_EIO, RING_MORE, RING_OK, host_clock_now_ms,
+    host_drain_stashed_cqes, host_ipc_recv, host_ipc_send, host_ring_enter, host_ring_submit_one,
+};
+use crate::runtime::{Runtime, TimerEntry};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue};
+
+// Service request opcodes matching `shojs/src/service.rs`.
+pub const SVC_ZLIB_OP: u16 = 1;
+pub const SVC_CRYPTO_HASH: u16 = 2;
+pub const SVC_CRYPTO_HMAC: u16 = 3;
+pub const SVC_CRYPTO_PBKDF2: u16 = 4;
+pub const SVC_CRYPTO_HKDF: u16 = 5;
+pub const SVC_CRYPTO_SCRYPT: u16 = 6;
+pub const SVC_CRYPTO_CIPHER: u16 = 7;
+pub const SVC_CRYPTO_KEYGEN: u16 = 8;
+pub const SVC_CRYPTO_SIGN: u16 = 9;
+pub const SVC_CRYPTO_VERIFY: u16 = 10;
+pub const SVC_CRYPTO_DH: u16 = 11;
+pub const SVC_TLS_CLIENT_NEW: u16 = 20;
+pub const SVC_TLS_SERVER_NEW: u16 = 21;
+pub const SVC_TLS_FEED: u16 = 22;
+pub const SVC_TLS_CLOSE: u16 = 23;
+pub const SVC_WORKER_SPAWN: u16 = 30;
+pub const SVC_WORKER_POST: u16 = 31;
+pub const SVC_WORKER_TERMINATE: u16 = 32;
+pub const SVC_OS_INFO: u16 = 40;
+pub const SVC_CHDIR: u16 = 41;
+
+// Async worker event tags matching `shojs/src/service.rs`.
+pub const EVT_WORKER_MSG: u8 = 1;
+pub const EVT_WORKER_EXIT: u8 = 2;
+pub const EVT_WORKER_ERR: u8 = 3;
+
+/// Parsed `\0NODE_HOST\n...` boot configuration sent by `shojs`.
+#[derive(Clone, Debug, Default)]
+pub struct NodeBootConfig {
+    pub svc_req: u32,
+    pub svc_rep: u32,
+    pub evt_rx: u32,
+    pub parent_rx: u32,
+    pub parent_tx: u32,
+    pub worker_id: u32,
+    pub worker_data_json: Option<String>,
+    /// Preopened directory capabilities: `(cap_handle, canonical_mount_path)`.
+    pub dirs: Vec<(u32, String)>,
+    pub conditions: Vec<String>,
+    pub preloads: Vec<String>,
+    pub entry_path: Option<String>,
+    pub mode: String,
+    pub print_result: bool,
+}
+
+impl NodeBootConfig {
+    pub fn parse(body: &str) -> Self {
+        let mut cfg = Self::default();
+        for line in body.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            match k {
+                "svc_req" => cfg.svc_req = v.parse().unwrap_or(0),
+                "svc_rep" => cfg.svc_rep = v.parse().unwrap_or(0),
+                "evt_rx" => cfg.evt_rx = v.parse().unwrap_or(0),
+                "parent_rx" => cfg.parent_rx = v.parse().unwrap_or(0),
+                "parent_tx" => cfg.parent_tx = v.parse().unwrap_or(0),
+                "worker_id" => cfg.worker_id = v.parse().unwrap_or(0),
+                "worker_data" => cfg.worker_data_json = Some(v.to_owned()),
+                "dir" => {
+                    if let Some((h_str, path)) = v.split_once(':')
+                        && let Ok(h) = h_str.parse::<u32>()
+                    {
+                        cfg.dirs.push((h, normalize_posix_path(path)));
+                    }
+                }
+                "cond" => cfg.conditions.push(v.to_owned()),
+                "require" => cfg.preloads.push(v.to_owned()),
+                "entry" => {
+                    if !v.is_empty() {
+                        cfg.entry_path = Some(v.to_owned());
+                    }
+                }
+                "mode" => cfg.mode = v.to_owned(),
+                "print" => cfg.print_result = v == "1",
+                _ => {}
+            }
+        }
+        // Sort longest mount prefix first for unambiguous capability path resolution.
+        cfg.dirs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+        cfg
+    }
+}
+
+/// Callback invoked when an async `sho.ring_enter` operation completes.
+pub type AsyncIoCallback = fn(&mut Runtime, u64, GuestCqe, &mut PendingAsyncOp) -> JsResult<()>;
+
+/// Heap-pinned buffers and JS callback state for an in-flight `sho.ring_enter` op.
+pub struct PendingAsyncOp {
+    pub user_data: u64,
+    /// When `true`, keeps the Node event loop alive (unref'd handles do not).
+    pub refed: bool,
+    /// When `true`, remains registered across `RING_MORE` CQEs (multishot accept).
+    pub multishot: bool,
+    /// Primary pinned byte buffer (e.g., recv/read/stat/dns output or send payload).
+    pub buf: Box<[u8]>,
+    /// Secondary pinned byte buffer (e.g., sockaddr or descriptor bytes).
+    pub aux_buf: Box<[u8]>,
+    /// Optional 16-byte descriptor buffer (kept pinned until CQE).
+    pub desc: Box<[u8]>,
+    /// Associated JS callback/target object (GC-rooted).
+    pub js_cb: JsValue,
+    /// Associated JS auxiliary value (e.g. socket/server/promise resolve/reject, GC-rooted).
+    pub js_aux: JsValue,
+    /// Associated JS extra value (GC-rooted).
+    pub js_extra: JsValue,
+    /// Numeric tag (fd handle, worker id, etc.).
+    pub tag: u64,
+    pub on_complete: AsyncIoCallback,
+}
+
+/// Scheduled `setImmediate` callback entry.
+pub struct ImmediateEntry {
+    pub id: u32,
+    pub callback: JsValue,
+    pub args: Vec<JsValue>,
+    pub refed: bool,
+}
+
+/// Decoded `statx` 88-byte record from `OP_FS_STAT`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatRecord {
+    pub size: u64,
+    pub ino: u64,
+    pub dev: u64,
+    pub nlink: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub blksize: u32,
+    pub blocks: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub atime_sec: i64,
+    pub atime_nsec: u32,
+    pub btime_sec: i64,
+    pub btime_nsec: u32,
+}
+
+impl StatRecord {
+    pub fn from_le_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() < FS_STAT_RECORD_SIZE {
+            return None;
+        }
+        Some(Self {
+            size: u64::from_le_bytes(b[0..8].try_into().ok()?),
+            ino: u64::from_le_bytes(b[8..16].try_into().ok()?),
+            dev: u64::from_le_bytes(b[16..24].try_into().ok()?),
+            nlink: u32::from_le_bytes(b[24..28].try_into().ok()?),
+            mode: u32::from_le_bytes(b[28..32].try_into().ok()?),
+            uid: u32::from_le_bytes(b[32..36].try_into().ok()?),
+            gid: u32::from_le_bytes(b[36..40].try_into().ok()?),
+            blksize: u32::from_le_bytes(b[40..44].try_into().ok()?),
+            blocks: u64::from_le_bytes(b[44..52].try_into().ok()?),
+            mtime_sec: i64::from_le_bytes(b[52..60].try_into().ok()?),
+            mtime_nsec: u32::from_le_bytes(b[60..64].try_into().ok()?),
+            atime_sec: i64::from_le_bytes(b[64..72].try_into().ok()?),
+            atime_nsec: u32::from_le_bytes(b[72..76].try_into().ok()?),
+            btime_sec: i64::from_le_bytes(b[76..84].try_into().ok()?),
+            btime_nsec: u32::from_le_bytes(b[84..88].try_into().ok()?),
+        })
+    }
+
+    pub fn is_file(&self) -> bool {
+        (self.mode & 0o170000) == 0o100000
+    }
+
+    pub fn is_dir(&self) -> bool {
+        (self.mode & 0o170000) == 0o040000
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        (self.mode & 0o170000) == 0o120000
+    }
+
+    pub fn is_fifo(&self) -> bool {
+        (self.mode & 0o170000) == 0o010000
+    }
+
+    pub fn is_socket(&self) -> bool {
+        (self.mode & 0o170000) == 0o140000
+    }
+}
+
+/// Active Node.js host state owned by `Runtime::node` when booted by `shojs`.
+pub struct NodeState {
+    pub boot: NodeBootConfig,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+    pub stdin_handle: u32,
+    pub stdout_handle: u32,
+    pub stderr_handle: u32,
+    pub exit_code: Option<i32>,
+    pub exited: bool,
+    pub next_tick_queue: VecDeque<(JsValue, Vec<JsValue>)>,
+    pub immediate_queue: VecDeque<ImmediateEntry>,
+    pub next_immediate_id: u32,
+    pub next_async_ud: u64,
+    pub async_ops: HashMap<u64, PendingAsyncOp>,
+    /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
+    pub armed_timer_ud: Option<u64>,
+    /// Cached built-in `node:*` module export objects (GC-rooted).
+    pub builtin_cache: HashMap<String, JsValue>,
+    /// Cached CommonJS `require.cache` module objects (GC-rooted).
+    pub cjs_cache: HashMap<String, JsValue>,
+    /// Cached JS references (`process`, `Buffer` ctor/proto, `EventEmitter`, `URL`, etc.).
+    pub roots: HashMap<String, JsValue>,
+    /// Console timers (`console.time` / `console.timeEnd`) in ms.
+    pub console_timers: HashMap<String, f64>,
+    /// Console counters (`console.count` / `console.countReset`).
+    pub console_counts: HashMap<String, u64>,
+    /// Worker objects indexed by `worker_id` (for `evt_rx` message dispatch).
+    pub worker_objs: HashMap<u32, JsValue>,
+    /// `parentPort` JS object in worker domains (for `parent_rx` dispatch).
+    pub parent_port_obj: JsValue,
+    /// `evt_rx` async recv `user_data` if currently armed.
+    pub evt_rx_ud: Option<u64>,
+    /// `parent_rx` async recv `user_data` if currently armed.
+    pub parent_rx_ud: Option<u64>,
+}
+
+impl NodeState {
+    pub fn from_boot(boot: NodeBootConfig) -> Self {
+        let argv = query_proc_info_nul_list(PROC_INFO_ARGV).unwrap_or_default();
+        let env_raw = query_proc_info_nul_list(PROC_INFO_ENV).unwrap_or_default();
+        let mut env = Vec::with_capacity(env_raw.len());
+        for item in env_raw {
+            if let Some((k, v)) = item.split_once('=') {
+                env.push((k.to_owned(), v.to_owned()));
+            }
+        }
+        let cwd = query_proc_info_cwd().unwrap_or_else(|| "/".to_owned());
+        let (stdin_handle, stdout_handle, stderr_handle) = query_proc_info_stdio();
+        Self {
+            boot,
+            argv,
+            env,
+            cwd,
+            stdin_handle,
+            stdout_handle,
+            stderr_handle,
+            exit_code: None,
+            exited: false,
+            next_tick_queue: VecDeque::new(),
+            immediate_queue: VecDeque::new(),
+            next_immediate_id: 1,
+            next_async_ud: 1,
+            async_ops: HashMap::new(),
+            armed_timer_ud: None,
+            builtin_cache: HashMap::new(),
+            cjs_cache: HashMap::new(),
+            roots: HashMap::new(),
+            console_timers: HashMap::new(),
+            console_counts: HashMap::new(),
+            worker_objs: HashMap::new(),
+            parent_port_obj: JsValue::UNDEFINED,
+            evt_rx_ud: None,
+            parent_rx_ud: None,
+        }
+    }
+
+    pub fn alloc_async_ud(&mut self) -> u64 {
+        let id = self.next_async_ud;
+        self.next_async_ud = self.next_async_ud.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn trace_roots(&self, out: &mut Vec<GcRef>) {
+        for (cb, args) in &self.next_tick_queue {
+            if let Some(r) = cb.as_gc_ref() {
+                out.push(r);
+            }
+            for &a in args {
+                if let Some(r) = a.as_gc_ref() {
+                    out.push(r);
+                }
+            }
+        }
+        for imm in &self.immediate_queue {
+            if let Some(r) = imm.callback.as_gc_ref() {
+                out.push(r);
+            }
+            for &a in &imm.args {
+                if let Some(r) = a.as_gc_ref() {
+                    out.push(r);
+                }
+            }
+        }
+        for op in self.async_ops.values() {
+            if let Some(r) = op.js_cb.as_gc_ref() {
+                out.push(r);
+            }
+            if let Some(r) = op.js_aux.as_gc_ref() {
+                out.push(r);
+            }
+            if let Some(r) = op.js_extra.as_gc_ref() {
+                out.push(r);
+            }
+        }
+        for &v in self.builtin_cache.values() {
+            if let Some(r) = v.as_gc_ref() {
+                out.push(r);
+            }
+        }
+        for &v in self.cjs_cache.values() {
+            if let Some(r) = v.as_gc_ref() {
+                out.push(r);
+            }
+        }
+        for &v in self.roots.values() {
+            if let Some(r) = v.as_gc_ref() {
+                out.push(r);
+            }
+        }
+        for &v in self.worker_objs.values() {
+            if let Some(r) = v.as_gc_ref() {
+                out.push(r);
+            }
+        }
+        if let Some(r) = self.parent_port_obj.as_gc_ref() {
+            out.push(r);
+        }
+    }
+
+    /// Calls the `shojs` pure-Rust host service broker over the dedicated IPC channel.
+    pub fn service_call(&self, op: u16, body: &[u8]) -> Result<Vec<u8>, String> {
+        if self.boot.svc_req == 0 || self.boot.svc_rep == 0 {
+            return Err("host service channel unavailable".to_owned());
+        }
+        let mut frame = Vec::with_capacity(2 + body.len());
+        frame.extend_from_slice(&op.to_le_bytes());
+        frame.extend_from_slice(body);
+        let st = host_ipc_send(self.boot.svc_req as i32, &frame);
+        if st < 0 {
+            return Err(format!("service send failed (ring status {st})"));
+        }
+        let mut resp = vec![0u8; 4096];
+        let n = host_ipc_recv(self.boot.svc_rep as i32, &mut resp);
+        if n <= 0 {
+            return Err(format!("service recv failed (ring status {n})"));
+        }
+        let slice = &resp[..n as usize];
+        if slice[0] == 0 {
+            Ok(slice[1..].to_vec())
+        } else {
+            Err(String::from_utf8_lossy(&slice[1..]).into_owned())
+        }
+    }
+
+    /// Resolves a POSIX path (relative to `self.cwd` or absolute) against the
+    /// longest matching preopened directory capability, returning `(dir_handle, rel_path)`.
+    /// Returns `Err(libc::EPERM = 1)` if no granted directory covers the path.
+    pub fn resolve_dir_cap(&self, raw_path: &str) -> Result<(u32, String), i32> {
+        let abs = if raw_path.starts_with('/') {
+            normalize_posix_path(raw_path)
+        } else if self.cwd == "/" {
+            normalize_posix_path(&format!("/{raw_path}"))
+        } else {
+            normalize_posix_path(&format!("{}/{raw_path}", self.cwd))
+        };
+        for (handle, mount) in &self.boot.dirs {
+            if mount == "/" {
+                let rel = abs.trim_start_matches('/');
+                return Ok((
+                    *handle,
+                    if rel.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        rel.to_owned()
+                    },
+                ));
+            }
+            if abs == *mount {
+                return Ok((*handle, ".".to_owned()));
+            }
+            if let Some(rest) = abs.strip_prefix(mount.as_str())
+                && let Some(sub) = rest.strip_prefix('/')
+            {
+                return Ok((
+                    *handle,
+                    if sub.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        sub.to_owned()
+                    },
+                ));
+            }
+        }
+        Err(1) // EPERM
+    }
+
+    /// Synchronously reads an entire file via `OP_FS_OPENAT` + `OP_FS_READ` + `OP_IO_CLOSE`.
+    pub fn fs_read_file_sync(&self, path: &str) -> Result<Vec<u8>, i32> {
+        let (dir_h, rel) = self.resolve_dir_cap(path)?;
+        let cqe = host_ring_submit_one(GuestSqe {
+            opcode: OP_FS_OPENAT,
+            flags: FS_OPEN_READ,
+            handle: dir_h,
+            ptr: rel.as_ptr() as u32,
+            len: rel.len() as u32,
+            arg: 0,
+            user_data: 0,
+        });
+        if cqe.status != RING_OK {
+            return Err(cqe_to_errno(cqe));
+        }
+        let fd_h = cqe.aux;
+        let mut out = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut off = 0u64;
+        let mut read_err = None;
+        loop {
+            let rcqe = host_ring_submit_one(GuestSqe {
+                opcode: OP_FS_READ,
+                flags: 0,
+                handle: fd_h,
+                ptr: chunk.as_mut_ptr() as u32,
+                len: chunk.len().min(MAX_IO_CHUNK_BYTES) as u32,
+                arg: off,
+                user_data: 0,
+            });
+            if rcqe.status < 0 {
+                read_err = Some(cqe_to_errno(rcqe));
+                break;
+            }
+            let n = rcqe.status as usize;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+            off += n as u64;
+        }
+        let _ = host_ring_submit_one(GuestSqe {
+            opcode: OP_IO_CLOSE,
+            handle: fd_h,
+            ..GuestSqe::default()
+        });
+        if let Some(e) = read_err {
+            Err(e)
+        } else {
+            Ok(out)
+        }
+    }
+
+    /// Synchronously stats a path via `OP_FS_STAT`.
+    pub fn fs_stat_sync(&self, path: &str, nofollow: bool) -> Result<StatRecord, i32> {
+        let (dir_h, rel) = self.resolve_dir_cap(path)?;
+        let mut out = [0u8; FS_STAT_RECORD_SIZE];
+        let mut desc = [0u8; 16];
+        let is_dot = rel == ".";
+        if is_dot {
+            desc[0..4].copy_from_slice(&0u32.to_le_bytes());
+            desc[4..8].copy_from_slice(&0u32.to_le_bytes());
+        } else {
+            desc[0..4].copy_from_slice(&(rel.as_ptr() as u32).to_le_bytes());
+            desc[4..8].copy_from_slice(&(rel.len() as u32).to_le_bytes());
+        }
+        desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
+        desc[12..16].copy_from_slice(&(FS_STAT_RECORD_SIZE as u32).to_le_bytes());
+        let cqe = host_ring_submit_one(GuestSqe {
+            opcode: OP_FS_STAT,
+            flags: if nofollow { FS_STAT_NOFOLLOW } else { 0 },
+            handle: dir_h,
+            ptr: desc.as_ptr() as u32,
+            len: 16,
+            arg: 0,
+            user_data: 0,
+        });
+        if cqe.status != RING_OK {
+            return Err(cqe_to_errno(cqe));
+        }
+        StatRecord::from_le_bytes(&out).ok_or(5) // EIO
+    }
+
+    /// Writes bytes directly to stdout/stderr capability handle (falls back to `OP_LOG`).
+    pub fn write_stdio(&self, is_stderr: bool, data: &[u8]) {
+        let handle = if is_stderr {
+            self.stderr_handle
+        } else {
+            self.stdout_handle
+        };
+        if handle == 0 {
+            if let Ok(s) = std::str::from_utf8(data) {
+                crate::host::host_log(s.trim_end_matches('\n'));
+            }
+            return;
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let chunk = (data.len() - off).min(MAX_IO_CHUNK_BYTES);
+            let cqe = host_ring_submit_one(GuestSqe {
+                opcode: crate::host::OP_FS_WRITE,
+                flags: 0,
+                handle,
+                ptr: data[off..].as_ptr() as u32,
+                len: chunk as u32,
+                arg: u64::MAX, // append / stream fd (current offset)
+                user_data: 0,
+            });
+            if cqe.status <= 0 {
+                break;
+            }
+            off += cqe.status as usize;
+        }
+    }
+
+    pub fn has_refed_async_ops(&self) -> bool {
+        self.async_ops.values().any(|op| op.refed)
+    }
+
+    pub fn has_refed_immediates(&self) -> bool {
+        self.immediate_queue.iter().any(|im| im.refed)
+    }
+}
+
+/// Normalizes a POSIX path lexically (collapsing `//`, `.`, and `..`).
+pub fn normalize_posix_path(path: &str) -> String {
+    let is_abs = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Maps a `GuestCqe` failure status into a positive Linux `errno`.
+pub fn cqe_to_errno(cqe: GuestCqe) -> i32 {
+    if cqe.aux > 0 && matches!(cqe.status, RING_EIO | -2 | -6 | -1 | -7 | -8) {
+        return cqe.aux as i32;
+    }
+    match cqe.status {
+        -1 => 22,  // EINVAL
+        -2 => 1,   // EPERM
+        -3 => 14,  // EFAULT
+        -4 => 9,   // EBADF
+        -6 => 2,   // ENOENT
+        -7 => 125, // ECANCELED
+        -8 => 24,  // EMFILE
+        _ => 5,    // EIO
+    }
+}
+
+/// Maps a Linux `errno` to standard Node.js error code string (`ENOENT`, `EACCES`, ...).
+pub fn errno_name(errno: i32) -> &'static str {
+    match errno {
+        1 => "EPERM",
+        2 => "ENOENT",
+        4 => "EINTR",
+        5 => "EIO",
+        9 => "EBADF",
+        11 => "EAGAIN",
+        12 => "ENOMEM",
+        13 => "EACCES",
+        14 => "EFAULT",
+        16 => "EBUSY",
+        17 => "EEXIST",
+        18 => "EXDEV",
+        20 => "ENOTDIR",
+        21 => "EISDIR",
+        22 => "EINVAL",
+        24 => "EMFILE",
+        28 => "ENOSPC",
+        30 => "EROFS",
+        32 => "EPIPE",
+        36 => "ENAMETOOLONG",
+        39 => "ENOTEMPTY",
+        40 => "ELOOP",
+        98 => "EADDRINUSE",
+        99 => "EADDRNOTAVAIL",
+        104 => "ECONNRESET",
+        107 => "ENOTCONN",
+        110 => "ETIMEDOUT",
+        111 => "ECONNREFUSED",
+        113 => "EHOSTUNREACH",
+        125 => "ECANCELED",
+        _ => "EIO",
+    }
+}
+
+fn query_proc_info_nul_list(flags: u16) -> Option<Vec<String>> {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let cqe = host_ring_submit_one(GuestSqe {
+            opcode: OP_PROC_INFO,
+            flags,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            ..GuestSqe::default()
+        });
+        if cqe.status == RING_EBUFFER_TOO_SMALL {
+            let need = cqe.aux as usize;
+            if need == 0 || need > 1024 * 1024 {
+                return None;
+            }
+            buf.resize(need, 0);
+            continue;
+        }
+        if cqe.status < 0 {
+            return None;
+        }
+        let data = &buf[..cqe.status as usize];
+        let mut out = Vec::new();
+        for chunk in data.split(|&b| b == 0) {
+            if !chunk.is_empty() {
+                out.push(String::from_utf8_lossy(chunk).into_owned());
+            }
+        }
+        return Some(out);
+    }
+}
+
+fn query_proc_info_cwd() -> Option<String> {
+    let mut buf = vec![0u8; 1024];
+    loop {
+        let cqe = host_ring_submit_one(GuestSqe {
+            opcode: OP_PROC_INFO,
+            flags: PROC_INFO_CWD,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            ..GuestSqe::default()
+        });
+        if cqe.status == RING_EBUFFER_TOO_SMALL {
+            let need = cqe.aux as usize;
+            if need == 0 || need > 65_536 {
+                return None;
+            }
+            buf.resize(need, 0);
+            continue;
+        }
+        if cqe.status < 0 {
+            return None;
+        }
+        return Some(String::from_utf8_lossy(&buf[..cqe.status as usize]).into_owned());
+    }
+}
+
+fn query_proc_info_stdio() -> (u32, u32, u32) {
+    let mut out = [0u8; 12];
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_PROC_INFO,
+        flags: PROC_INFO_STDIO,
+        ptr: out.as_mut_ptr() as u32,
+        len: 12,
+        ..GuestSqe::default()
+    });
+    if cqe.status == RING_OK {
+        (
+            u32::from_le_bytes(out[0..4].try_into().unwrap()),
+            u32::from_le_bytes(out[4..8].try_into().unwrap()),
+            u32::from_le_bytes(out[8..12].try_into().unwrap()),
+        )
+    } else {
+        (0, 0, 0)
+    }
+}
+
+/// Installs the opt-in Node.js runtime state on `rt` (invoked on `\0NODE_HOST\n`).
+pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) {
+    let state = NodeState::from_boot(boot);
+    rt.node = Some(Box::new(state));
+}
+
+/// Drains `process.nextTick` callbacks before Promise microtasks.
+pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
+    const MAX_TICKS: usize = 100_000;
+    let mut count = 0usize;
+    while count < MAX_TICKS {
+        let next = rt.node.as_mut().and_then(|n| {
+            if n.exited {
+                None
+            } else {
+                n.next_tick_queue.pop_front()
+            }
+        });
+        let Some((cb, args)) = next else {
+            break;
+        };
+        count += 1;
+        let saved_sp = rt.shadow.sp();
+        let mut ok = rt.shadow.push(cb).is_some();
+        if ok {
+            for &a in &args {
+                if rt.shadow.push(a).is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let res = if ok {
+            rt.call_value(cb, JsValue::UNDEFINED, &args).map(|_| ())
+        } else {
+            Ok(())
+        };
+        rt.shadow.pop_to(saved_sp);
+        res?;
+    }
+    Ok(())
+}
+
+/// Unified Node.js event loop over `sho.ring_enter`:
+/// 1. Drains `process.nextTick` + microtasks.
+/// 2. Fires due timers (`setTimeout`/`setInterval`).
+/// 3. Polls non-blocking `sho.ring_enter` completions (plus stashed CQEs).
+/// 4. Fires `setImmediate` callbacks.
+/// 5. Exits when `process.exit()` fired or when no ref'd timers, immediates,
+///    or async I/O operations remain; otherwise parks in `sho.ring_enter` with
+///    the earliest ref'd timer's `OP_TIMEOUT` armed alongside active I/O.
+pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
+    const MAX_LOOPS: usize = 500_000;
+    let mut cqes = [GuestCqe::default(); 64];
+    let mut stashed = Vec::new();
+    let mut loops = 0usize;
+
+    loop {
+        if rt.node.as_ref().is_some_and(|n| n.exited) {
+            break;
+        }
+        drain_next_ticks(rt)?;
+        rt.drain_microtasks();
+        if rt.node.as_ref().is_some_and(|n| n.exited) {
+            break;
+        }
+        loops += 1;
+        if loops > MAX_LOOPS {
+            break;
+        }
+
+        // 1. Fire all currently due timers.
+        let now = host_clock_now_ms();
+        let mut fired_timer = false;
+        while let Some(idx) = find_earliest_due_timer(&rt.timers, now) {
+            fired_timer = true;
+            let entry = rt.timers.remove(idx);
+            rt.async_waiters.retain(|w| w.timer_id != Some(entry.id));
+            if let Some(iv) = entry.interval_ms {
+                rt.timers.push(TimerEntry {
+                    id: entry.id,
+                    callback: entry.callback,
+                    args: entry.args.clone(),
+                    due_ms: now.saturating_add(iv),
+                    interval_ms: Some(iv),
+                    refed: entry.refed,
+                });
+            }
+            invoke_timer_entry(rt, &entry)?;
+            drain_next_ticks(rt)?;
+            rt.drain_microtasks();
+            if rt.node.as_ref().is_some_and(|n| n.exited) {
+                return Ok(());
+            }
+        }
+
+        // 2. Drain any stashed or ready non-blocking `sho.ring_enter` CQEs.
+        stashed.clear();
+        host_drain_stashed_cqes(&mut stashed);
+        let has_async = rt
+            .node
+            .as_ref()
+            .is_some_and(|n| !n.async_ops.is_empty() || n.armed_timer_ud.is_some());
+        if has_async {
+            let n = host_ring_enter(&[], &mut cqes, 0);
+            if n > 0 {
+                stashed.extend_from_slice(&cqes[..(n as usize).min(cqes.len())]);
+            }
+        }
+        let mut dispatched_cqe = false;
+        if !stashed.is_empty() {
+            dispatched_cqe = true;
+            for cqe in stashed.drain(..) {
+                dispatch_async_cqe(rt, cqe)?;
+                drain_next_ticks(rt)?;
+                rt.drain_microtasks();
+                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                    return Ok(());
+                }
+            }
+        }
+
+        // 3. Fire one batch of `setImmediate` callbacks.
+        let immediates: Vec<ImmediateEntry> = rt
+            .node
+            .as_mut()
+            .map(|n| n.immediate_queue.drain(..).collect())
+            .unwrap_or_default();
+        if !immediates.is_empty() {
+            for imm in immediates {
+                let saved_sp = rt.shadow.sp();
+                let mut ok = rt.shadow.push(imm.callback).is_some();
+                if ok {
+                    for &a in &imm.args {
+                        if rt.shadow.push(a).is_none() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                let res = if ok {
+                    let global_this = JsValue::from_object(rt.global_obj);
+                    rt.call_value(imm.callback, global_this, &imm.args)
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                rt.shadow.pop_to(saved_sp);
+                res?;
+                drain_next_ticks(rt)?;
+                rt.drain_microtasks();
+                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+
+        if fired_timer || dispatched_cqe {
+            continue;
+        }
+
+        // 4. Determine whether any ref'd work keeps the event loop alive.
+        let has_refed_timers = rt.timers.iter().any(|t| t.refed);
+        let has_refed_io = rt
+            .node
+            .as_ref()
+            .is_some_and(|n| n.has_refed_async_ops() || n.has_refed_immediates());
+        let has_next_ticks = rt
+            .node
+            .as_ref()
+            .is_some_and(|n| !n.next_tick_queue.is_empty());
+        if has_next_ticks {
+            continue;
+        }
+        if !has_refed_timers && !has_refed_io {
+            break;
+        }
+
+        // 5. Park in `sho.ring_enter(..., min_complete=1)` with the earliest
+        //    timer's `OP_TIMEOUT` armed alongside active async I/O.
+        let mut sqes = Vec::new();
+        let next_due = rt.timers.iter().map(|t| t.due_ms).min();
+        let mut armed_ud: Option<u64> = None;
+        if let Some(due_ms) = next_due {
+            let now2 = host_clock_now_ms();
+            if due_ms <= now2 {
+                continue;
+            }
+            let wait_ns = ((due_ms - now2) as u64).saturating_mul(1_000_000);
+            if let Some(node) = rt.node.as_mut() {
+                if let Some(prev) = node.armed_timer_ud.take() {
+                    sqes.push(GuestSqe {
+                        opcode: OP_CANCEL,
+                        arg: prev,
+                        user_data: 0,
+                        ..GuestSqe::default()
+                    });
+                }
+                let ud = node.alloc_async_ud();
+                node.armed_timer_ud = Some(ud);
+                armed_ud = Some(ud);
+                sqes.push(GuestSqe {
+                    opcode: OP_TIMEOUT,
+                    arg: wait_ns,
+                    user_data: ud,
+                    ..GuestSqe::default()
+                });
+            }
+        }
+        let n = host_ring_enter(&sqes, &mut cqes, 1);
+        if n < 0 {
+            break;
+        }
+        let count = (n as usize).min(cqes.len());
+        let mut saw_timer = false;
+        for &cqe in &cqes[..count] {
+            if armed_ud == Some(cqe.user_data) {
+                saw_timer = true;
+                if let Some(node) = rt.node.as_mut() {
+                    node.armed_timer_ud = None;
+                }
+                continue;
+            }
+            dispatch_async_cqe(rt, cqe)?;
+            drain_next_ticks(rt)?;
+            rt.drain_microtasks();
+            if rt.node.as_ref().is_some_and(|n| n.exited) {
+                return Ok(());
+            }
+        }
+        // Cancel the timeout SQE if an I/O CQE woke us before the timer expired.
+        if let Some(ud) = armed_ud
+            && !saw_timer
+        {
+            if let Some(node) = rt.node.as_mut() {
+                node.armed_timer_ud = None;
+            }
+            let _ = host_ring_submit_one(GuestSqe {
+                opcode: OP_CANCEL,
+                arg: ud,
+                ..GuestSqe::default()
+            });
+        }
+    }
+    Ok(())
+}
+
+fn find_earliest_due_timer(timers: &[TimerEntry], now: i64) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, t) in timers.iter().enumerate() {
+        if t.due_ms <= now {
+            match best {
+                None => best = Some(i),
+                Some(b) => {
+                    let bt = &timers[b];
+                    if t.due_ms < bt.due_ms || (t.due_ms == bt.due_ms && t.id < bt.id) {
+                        best = Some(i);
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn invoke_timer_entry(rt: &mut Runtime, entry: &TimerEntry) -> JsResult<()> {
+    let saved_sp = rt.shadow.sp();
+    let saved_exc = rt.pending_exception;
+    let mut root_ok =
+        rt.shadow.push(saved_exc).is_some() && rt.shadow.push(entry.callback).is_some();
+    if root_ok {
+        for &a in &entry.args {
+            if rt.shadow.push(a).is_none() {
+                root_ok = false;
+                break;
+            }
+        }
+    }
+    let mut cb_res: JsResult<()> = Ok(());
+    if root_ok {
+        rt.pending_exception = JsValue::UNDEFINED;
+        if rt.is_callable(entry.callback) {
+            let global_this = JsValue::from_object(rt.global_obj);
+            if rt
+                .call_value(entry.callback, global_this, &entry.args)
+                .is_err()
+            {
+                cb_res = Err(JsThrow);
+            }
+        } else if let Some(eval_fn) = rt.eval_compiler {
+            match rt.to_string_rust(entry.callback) {
+                Ok(src) => {
+                    if eval_fn(rt, &src, false).is_err() {
+                        cb_res = Err(JsThrow);
+                    }
+                }
+                Err(JsThrow) => cb_res = Err(JsThrow),
+            }
+        }
+    }
+    rt.shadow.pop_to(saved_sp);
+    if cb_res.is_err() {
+        rt.timers.clear();
+        return Err(JsThrow);
+    }
+    rt.pending_exception = saved_exc;
+    Ok(())
+}
+
+fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
+    let is_more = cqe.status == RING_MORE;
+    let op_opt = rt.node.as_mut().and_then(|n| {
+        if let Some(op) = n.async_ops.get(&cqe.user_data)
+            && op.multishot
+            && is_more
+        {
+            // Temporarily remove while invoking callback, then re-insert!
+            return n.async_ops.remove(&cqe.user_data);
+        }
+        n.async_ops.remove(&cqe.user_data)
+    });
+    let Some(mut op) = op_opt else {
+        return Ok(());
+    };
+    let keep = op.multishot && is_more;
+    let cb = op.on_complete;
+    let res = cb(rt, cqe.user_data, cqe, &mut op);
+    if keep && let Some(node) = rt.node.as_mut() {
+        node.async_ops.insert(cqe.user_data, op);
+    }
+    res
+}
+
+/// Strips a leading Unix shebang (`#!...`) line from a JS script or module.
+pub fn strip_shebang(src: &str) -> &str {
+    if src.starts_with("#!") {
+        match src.find('\n') {
+            Some(pos) => &src[pos..],
+            None => "",
+        }
+    } else {
+        src
+    }
+}
+
+/// Submits an async `sho.ring_enter` SQE and registers `op` in `NodeState::async_ops`.
+pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsyncOp) -> u64 {
+    let ud = rt.node.as_mut().expect("node host active").alloc_async_ud();
+    sqe.user_data = ud;
+    op.user_data = ud;
+    rt.node
+        .as_mut()
+        .expect("node host active")
+        .async_ops
+        .insert(ud, op);
+    let mut cqes = [GuestCqe::default(); 8];
+    let n = host_ring_enter(&[sqe], &mut cqes, 0);
+    if n > 0 {
+        for &cqe in &cqes[..(n as usize).min(cqes.len())] {
+            let _ = dispatch_async_cqe(rt, cqe);
+        }
+    }
+    ud
+}
+
+/// Arms an async `OP_IPC_RECV` on `ipc_handle` if not already armed.
+pub fn arm_ipc_recv(
+    rt: &mut Runtime,
+    ipc_handle: u32,
+    refed: bool,
+    on_complete: AsyncIoCallback,
+) -> u64 {
+    let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+    let ptr = buf.as_mut_ptr() as u32;
+    let len = buf.len() as u32;
+    let op = PendingAsyncOp {
+        user_data: 0,
+        refed,
+        multishot: false,
+        buf,
+        aux_buf: Box::new([]),
+        desc: Box::new([]),
+        js_cb: JsValue::UNDEFINED,
+        js_aux: JsValue::UNDEFINED,
+        js_extra: JsValue::UNDEFINED,
+        tag: u64::from(ipc_handle),
+        on_complete,
+    };
+    submit_async_op(
+        rt,
+        GuestSqe {
+            opcode: OP_IPC_RECV,
+            handle: ipc_handle,
+            ptr,
+            len,
+            ..GuestSqe::default()
+        },
+        op,
+    )
+}

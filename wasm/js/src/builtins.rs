@@ -1614,6 +1614,7 @@ pub fn call_native(
                 args: cb_args,
                 due_ms: now.saturating_add(delay_ms),
                 interval_ms: if is_interval { Some(delay_ms) } else { None },
+                refed: true,
             });
             Ok(JsValue::from_i32(id as i32))
         }

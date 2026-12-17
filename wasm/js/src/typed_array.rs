@@ -2905,6 +2905,7 @@ pub fn call_typed_array_native(
                         args: vec![timed_out_str],
                         due_ms: now.saturating_add(delay_ms),
                         interval_ms: None,
+                        refed: true,
                     });
                     Some(id)
                 } else {

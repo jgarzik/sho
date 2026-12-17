@@ -23,6 +23,7 @@ pub mod js_string;
 pub mod json;
 pub mod lexer;
 pub mod modules;
+pub mod node;
 pub mod parser;
 pub mod proxy;
 pub mod regexp_bridge;

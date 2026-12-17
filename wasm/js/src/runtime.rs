@@ -163,6 +163,7 @@ pub struct TimerEntry {
     pub args: Vec<JsValue>,
     pub due_ms: i64,
     pub interval_ms: Option<i64>,
+    pub refed: bool,
 }
 
 /// Active ES2024 `Atomics.waitAsync` waiter entry (GC-rooted).
@@ -447,6 +448,8 @@ pub struct Runtime {
     in_checkpoint: bool,
     /// PRNG state for `Math.random()`.
     pub rng_state: u64,
+    /// Opt-in Node.js / Web platform host state (strictly `None` for pure ECMA-262).
+    pub node: Option<Box<crate::node::NodeState>>,
 }
 
 impl Drop for Runtime {
@@ -737,6 +740,7 @@ impl Runtime {
             host_hooks: HostRuntimeHooks::default(),
             in_checkpoint: false,
             rng_state: crate::host::host_random_u64(),
+            node: None,
         };
         rt.define_own_data_property(
             rt.intrinsics.string_proto,
@@ -936,12 +940,9 @@ impl Runtime {
         if self.shapes.lookup(shape, key).is_some() {
             return Ok(None);
         }
-        let Some(has_fn) = self
-            .host_classes
-            .get(data.class_id.0 as usize)
-            .and_then(|c| c.has)
-        else {
-            return Ok(None);
+        let ops = match self.host_classes.get(data.class_id.0 as usize) {
+            Some(c) => *c,
+            None => return Ok(None),
         };
         let obj_val = JsValue::from_object(obj_ref);
         let saved = self.shadow.sp();
@@ -950,6 +951,48 @@ impl Runtime {
             return Err(JsThrow);
         }
         let res = (|| -> JsResult<Option<JsValue>> {
+            if let Some(gop_fn) = ops.get_own_property {
+                match gop_fn(self, obj_ref, data.payload, key)? {
+                    HostPropResult::Handled(None) => return Ok(None),
+                    HostPropResult::Handled(Some(desc)) => {
+                        if self.shadow.push(desc.value).is_none() {
+                            self.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        let d = self.alloc_ordinary_object();
+                        let dr = d.as_object_ref().unwrap();
+                        self.define_own_data_property(
+                            dr,
+                            SYM_VALUE,
+                            desc.value,
+                            PropertyAttrs::DATA_DEFAULT,
+                        );
+                        self.define_own_data_property(
+                            dr,
+                            SYM_WRITABLE,
+                            JsValue::from_bool(desc.writable),
+                            PropertyAttrs::DATA_DEFAULT,
+                        );
+                        self.define_own_data_property(
+                            dr,
+                            SYM_ENUMERABLE,
+                            JsValue::from_bool(desc.enumerable),
+                            PropertyAttrs::DATA_DEFAULT,
+                        );
+                        self.define_own_data_property(
+                            dr,
+                            SYM_CONFIGURABLE,
+                            JsValue::from_bool(desc.configurable),
+                            PropertyAttrs::DATA_DEFAULT,
+                        );
+                        return Ok(Some(d));
+                    }
+                    HostPropResult::NotHandled => {}
+                }
+            }
+            let Some(has_fn) = ops.has else {
+                return Ok(None);
+            };
             let present = match has_fn(self, obj_ref, data.payload, key)? {
                 HostPropResult::Handled(b) => b,
                 HostPropResult::NotHandled => false,
@@ -957,11 +1000,7 @@ impl Runtime {
             if !present {
                 return Ok(None);
             }
-            let val = if let Some(get_fn) = self
-                .host_classes
-                .get(data.class_id.0 as usize)
-                .and_then(|c| c.get)
-            {
+            let val = if let Some(get_fn) = ops.get {
                 match get_fn(self, obj_ref, data.payload, key, obj_val)? {
                     HostPropResult::Handled(v) => v,
                     HostPropResult::NotHandled => JsValue::UNDEFINED,
@@ -1210,6 +1249,9 @@ impl Runtime {
             }
         }
         roots.extend_from_slice(extra_refs);
+        if let Some(node) = &self.node {
+            node.trace_roots(&mut roots);
+        }
         if let Some(on_gc_trace) = self.host_hooks.on_gc_trace {
             let mut tracer = HostTracer::new(&mut roots);
             on_gc_trace(&mut tracer);
@@ -7834,6 +7876,9 @@ impl Runtime {
     /// `setTimeout`/`setInterval` timers have completed, parking via kernel
     /// `OP_TIMEOUT` (`io_uring` `IORING_OP_TIMEOUT`) between timer expirations.
     pub fn run_event_loop(&mut self) -> JsResult<()> {
+        if self.node.is_some() {
+            return crate::node::drive_node_event_loop(self);
+        }
         const MAX_TIMER_TICKS: usize = 100_000;
         self.drain_microtasks();
         let mut ticks = 0usize;
@@ -7866,6 +7911,7 @@ impl Runtime {
                     args: entry.args.clone(),
                     due_ms: now.saturating_add(iv),
                     interval_ms: Some(iv),
+                    refed: entry.refed,
                 });
             }
             let saved_sp = self.shadow.sp();
