@@ -13,7 +13,7 @@ use crate::value::{JsResult, JsThrow, JsValue};
 
 use super::encoding::target_js_byte_len;
 use super::{
-    alloc_uint8_array, arg_bool, arg_str, arg_u32, cqe_err, extract_bytes, on_async_read_cb,
+    alloc_buffer, arg_bool, arg_str, arg_u32, cqe_err, extract_bytes, on_async_read_cb,
     on_async_stat_cb, on_async_status_cb, resolve_cap_for_js, set_prop, stat_to_js_object,
     throw_sys_error, write_into_js_bytes,
 };
@@ -190,6 +190,15 @@ pub(super) fn b_fs_read_file_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let raw = arg_str(rt, args, 0)?;
+    let enc_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let want_utf8 = if let Some(sref) = enc_val.as_string_ref() {
+        rt.heap
+            .get_string(sref)
+            .as_ascii_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("utf8") || s.eq_ignore_ascii_case("utf-8"))
+    } else {
+        false
+    };
     let res = match rt.node.as_ref() {
         Some(node) => node.fs_read_file_sync(&raw),
         None => Err(RING_EPERM),
@@ -198,7 +207,14 @@ pub(super) fn b_fs_read_file_sync(
         Ok(b) => b,
         Err(code) => return Err(throw_sys_error(rt, code, "open", Some(&raw))),
     };
-    alloc_uint8_array(rt, data)
+    if want_utf8 {
+        let s = match String::from_utf8(data) {
+            Ok(valid) => valid,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        return Ok(rt.alloc_string(s));
+    }
+    alloc_buffer(rt, data)
 }
 
 pub(super) fn b_fs_write_file_sync(
@@ -208,7 +224,7 @@ pub(super) fn b_fs_write_file_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let raw = arg_str(rt, args, 0)?;
-    let data = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let data_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let flags_str = if args.get(2).is_none_or(|v| v.is_undefined()) {
         "w".to_owned()
     } else {
@@ -229,13 +245,23 @@ pub(super) fn b_fs_write_file_sync(
         return Err(throw_sys_error(rt, cqe_err(open_cqe), "open", Some(&raw)));
     }
     let fd = RingFd::new(open_cqe.aux);
+    // Zero-copy fast path for pure-ASCII strings (no intermediate Vec/Uint8Array).
+    let owned_buf: Vec<u8>;
+    let slice: &[u8] = if let Some(sref) = data_val.as_string_ref()
+        && let Some(ascii) = rt.heap.get_string(sref).as_ascii_str()
+    {
+        ascii.as_bytes()
+    } else {
+        owned_buf = extract_bytes(rt, data_val)?;
+        &owned_buf
+    };
     let mut off = 0usize;
-    while off < data.len() {
-        let chunk = (data.len() - off).min(MAX_IO_CHUNK_BYTES);
+    while off < slice.len() {
+        let chunk = (slice.len() - off).min(MAX_IO_CHUNK_BYTES);
         let cqe = host_ring_submit_one(GuestSqe {
             opcode: OP_FS_WRITE,
             handle: fd.raw(),
-            ptr: data[off..].as_ptr() as u32,
+            ptr: slice[off..].as_ptr() as u32,
             len: chunk as u32,
             arg: u64::MAX,
             ..GuestSqe::default()

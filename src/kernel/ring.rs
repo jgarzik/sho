@@ -903,12 +903,9 @@ pub(super) fn register_kernel_abi(
                 }
             }
 
-            if submitted_uring_ops {
-                poll_current_worker_io();
-            }
-
             // 2. Poll persistent pending SQEs once (even when min_complete == 0) and
             //    park the fiber until `ready_cqes.len() >= min_complete` or no pending SQEs remain.
+            let mut need_io_poll = submitted_uring_ops;
             loop {
                 if caller.is_cancelled() {
                     caller.mark_cancelled();
@@ -916,8 +913,12 @@ pub(super) fn register_kernel_abi(
                     return Ok(());
                 }
 
-                // Poll current worker `io_uring` once so fast completions surface before blocking.
-                poll_current_worker_io();
+                // Poll current worker `io_uring` once when new ops were submitted
+                // or when existing pending ops may have completions ready.
+                if need_io_poll || !lock_unpoisoned(&ring_state).pending.is_empty() {
+                    poll_current_worker_io();
+                    need_io_poll = false;
+                }
 
                 // Drain any completed async/blocking I/O into guest linear memory before deciding to block.
                 let drained_io: Vec<CompletedIo> = {

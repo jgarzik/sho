@@ -58,6 +58,27 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 // ---------------------------------------------------------------------------
 
 pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
+    alloc_u8_with_proto(
+        rt,
+        data,
+        rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()],
+    )
+}
+
+/// Allocates a Node `Buffer` (backed by an owned `ArrayBuffer`) directly with
+/// `Buffer.prototype` when initialized, avoiding an extra JS `new Buffer(...)`
+/// wrapper allocation.
+pub(crate) fn alloc_buffer(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
+    let proto = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("bufferProto").copied())
+        .and_then(|v| v.as_object_ref())
+        .unwrap_or(rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()]);
+    alloc_u8_with_proto(rt, data, proto)
+}
+
+fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResult<JsValue> {
     let len = data.len();
     let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     ab_obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
@@ -73,7 +94,6 @@ pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsV
         rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
-    let proto = rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()];
     let mut ta_obj = JsObject::new_ordinary(Some(proto));
     ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
         buffer: ab_ref,

@@ -631,6 +631,7 @@
   Buffer.prototype.writeBigUint64LE = Buffer.prototype.writeBigUInt64LE;
   Buffer.prototype.writeBigUint64BE = Buffer.prototype.writeBigUInt64BE;
   g.Buffer = Buffer;
+  b.setNodeHook('bufferProto', Buffer.prototype);
   internal.toBuf = function toBuf(data, enc) {
     if (Buffer.isBuffer(data)) return data;
     if (typeof data === 'string') return Buffer.from(data, enc || 'utf8');

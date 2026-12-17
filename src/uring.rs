@@ -980,6 +980,47 @@ impl IoUring {
         }
     }
 
+    /// Submits all staged SQEs and flushes any `IORING_SETUP_DEFER_TASKRUN`
+    /// task-work in a single `io_uring_enter` syscall whenever work is pending.
+    pub fn submit_and_flush(&mut self) -> io::Result<u32> {
+        let head = self.sq_head().load(Ordering::Acquire);
+        let mut to_submit = self.sq_local_tail.wrapping_sub(head);
+        if to_submit > 0 {
+            self.sq_tail().store(self.sq_local_tail, Ordering::Release);
+        } else {
+            let sq_flags = self.sq_flags().load(Ordering::Acquire);
+            if (sq_flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0 {
+                return Ok(0);
+            }
+        }
+        let mut total_submitted = 0u32;
+        loop {
+            // SAFETY: Valid non-blocking `io_uring_enter(to_submit, 0, GETEVENTS)`.
+            let ret = unsafe {
+                libc::syscall(
+                    SYS_IO_URING_ENTER,
+                    self.fd.as_raw_fd() as libc::c_uint,
+                    to_submit as libc::c_uint,
+                    0 as libc::c_uint,
+                    IORING_ENTER_GETEVENTS as libc::c_uint,
+                    ptr::null::<libc::sigset_t>(),
+                    0usize,
+                )
+            };
+            if ret >= 0 {
+                total_submitted = total_submitted.saturating_add(ret as u32);
+                return Ok(total_submitted);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                let new_head = self.sq_head().load(Ordering::Acquire);
+                to_submit = self.sq_local_tail.wrapping_sub(new_head);
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
     /// Submits all staged SQEs without blocking for completions.
     pub fn submit(&mut self) -> io::Result<u32> {
         self.submit_and_wait(0)

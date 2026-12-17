@@ -609,15 +609,26 @@ impl NodeState {
         }
         let fd = RingFd::new(cqe.aux);
         let mut out = Vec::new();
-        let mut chunk = vec![0u8; 64 * 1024];
+        // Start with an 8 KiB stack buffer to avoid 64 KiB guest+host zero-fill
+        // on small files, scaling up to 64 KiB heap chunks only for larger files.
+        let mut small = [0u8; 8 * 1024];
+        let mut large: Vec<u8> = Vec::new();
         let mut off = 0u64;
         loop {
+            let (ptr, cap) = if large.is_empty() {
+                (small.as_mut_ptr() as u32, small.len() as u32)
+            } else {
+                (
+                    large.as_mut_ptr() as u32,
+                    large.len().min(MAX_IO_CHUNK_BYTES) as u32,
+                )
+            };
             let rcqe = host_ring_submit_one(GuestSqe {
                 opcode: OP_FS_READ,
                 flags: 0,
                 handle: fd.raw(),
-                ptr: chunk.as_mut_ptr() as u32,
-                len: chunk.len().min(MAX_IO_CHUNK_BYTES) as u32,
+                ptr,
+                len: cap,
                 arg: off,
                 user_data: 0,
             });
@@ -628,7 +639,14 @@ impl NodeState {
             if n == 0 {
                 break;
             }
-            out.extend_from_slice(&chunk[..n]);
+            if large.is_empty() {
+                out.extend_from_slice(&small[..n]);
+                if n == small.len() {
+                    large = vec![0u8; 64 * 1024];
+                }
+            } else {
+                out.extend_from_slice(&large[..n]);
+            }
             off += n as u64;
         }
         Ok(out)
