@@ -246,9 +246,6 @@ pub trait DomRead {
     /// Looks up attribute `name` on element `node` (case-sensitive exact match).
     fn read_attr(&self, node: NodeId, name: &str) -> PeerResult<Option<String>>;
 
-    /// Reads the `index`-th attribute `(name, value)` pair on element `node`.
-    fn read_attr_at(&self, node: NodeId, index: usize) -> PeerResult<(String, String)>;
-
     /// Returns the monotonic DOM mutation revision counter.
     fn revision(&self) -> PeerResult<u64>;
 
@@ -284,6 +281,10 @@ pub trait DomMut: DomRead {
 
     /// Sets or removes (`None`) attribute `name` on element `node`.
     fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) -> PeerResult<()>;
+
+    /// Sets an initial attribute on a detached element during parsing without
+    /// emitting observer records, custom-element reactions, or revision churn.
+    fn init_attr(&mut self, node: NodeId, name: &str, value: &str) -> PeerResult<()>;
 }
 
 impl DomRead for Dom {
@@ -304,12 +305,6 @@ impl DomRead for Dom {
     fn read_attr(&self, node: NodeId, name: &str) -> PeerResult<Option<String>> {
         let n = self.get(node)?;
         Ok(self.node_attr(n, name).map(str::to_owned))
-    }
-
-    fn read_attr_at(&self, node: NodeId, index: usize) -> PeerResult<(String, String)> {
-        let n = self.get(node)?;
-        let &(k, v) = n.attrs.get(index).ok_or(DomError::Missing)?;
-        Ok((self.pool_str(k).to_owned(), self.pool_str(v).to_owned()))
     }
 
     fn revision(&self) -> PeerResult<u64> {
@@ -356,5 +351,9 @@ impl DomMut for Dom {
 
     fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) -> PeerResult<()> {
         self.attr(node, name, value)
+    }
+
+    fn init_attr(&mut self, node: NodeId, name: &str, value: &str) -> PeerResult<()> {
+        self.init_attr(node, name, value)
     }
 }

@@ -36,8 +36,13 @@ pub type NodeId = i64;
 pub const MAX_NODES: usize = 100_000;
 /// Maximum ancestor/nesting depth permitted in a DOM tree.
 pub const MAX_DEPTH: usize = 512;
-/// Maximum combined UTF-8 bytes across interned atoms and character-data nodes.
+/// Maximum combined bytes across interned atoms, node overhead, attribute vectors,
+/// and character-data nodes.
 pub const MAX_BYTES: usize = 12 << 20;
+/// Accounted structural overhead per live node in [`MAX_BYTES`].
+const NODE_OVERHEAD_BYTES: usize = 64;
+/// Accounted structural overhead per attribute `(AtomId, AtomId)` pair in [`MAX_BYTES`].
+const ATTR_ENTRY_BYTES: usize = size_of::<(AtomId, AtomId)>();
 /// Maximum attributes permitted on a single element.
 pub const MAX_ATTRS_PER_ELEMENT: usize = 4_096;
 /// Maximum live ranges or tree iterators tracked simultaneously.
@@ -70,18 +75,6 @@ pub enum DomError {
 }
 
 impl DomError {
-    /// Converts a negative ABI status code back into a [`DomError`].
-    #[inline]
-    pub const fn from_i64(code: i64) -> Self {
-        match code {
-            -1 => Self::Stale,
-            -2 => Self::Hierarchy,
-            -3 => Self::Limit,
-            -4 => Self::Missing,
-            _ => Self::Invalid,
-        }
-    }
-
     /// Short human-readable diagnostic message exposed via `dom_last_error_*`.
     #[inline]
     pub const fn message(self) -> &'static str {
@@ -106,6 +99,8 @@ pub struct Node {
     pub name: AtomId,
     pub data: String,
     pub parent: NodeId,
+    pub prev_sibling: NodeId,
+    pub next_sibling: NodeId,
     pub owner: NodeId,
     pub host: NodeId,
     pub shadow: NodeId,
@@ -124,6 +119,8 @@ impl Node {
             name: AtomId::EMPTY,
             data: String::new(),
             parent: 0,
+            prev_sibling: 0,
+            next_sibling: 0,
             owner: 0,
             host: 0,
             shadow: 0,
@@ -263,19 +260,30 @@ impl Dom {
         if self.live_count >= MAX_NODES {
             return Err(DomError::Limit);
         }
+        let base_overhead = self
+            .total_bytes()
+            .checked_add(NODE_OVERHEAD_BYTES)
+            .ok_or(DomError::Limit)?;
+        if base_overhead > MAX_BYTES {
+            return Err(DomError::Limit);
+        }
         let mut node = Node::new(kind, ns);
         if matches!(kind, NodeKind::Text | NodeKind::Cdata | NodeKind::Comment) {
-            let next_bytes = self
-                .total_bytes()
+            let next_bytes = base_overhead
                 .checked_add(value.len())
                 .ok_or(DomError::Limit)?;
             if next_bytes > MAX_BYTES {
                 return Err(DomError::Limit);
             }
             node.data = value.to_owned();
-            self.data_bytes += value.len();
+            self.data_bytes += NODE_OVERHEAD_BYTES + value.len();
         } else {
-            node.name = self.pool.intern(value, self.data_bytes, MAX_BYTES)?;
+            let other = self
+                .data_bytes
+                .checked_add(NODE_OVERHEAD_BYTES)
+                .ok_or(DomError::Limit)?;
+            node.name = self.pool.intern(value, other, MAX_BYTES)?;
+            self.data_bytes = other;
         }
 
         let slot_idx = match self.free.pop() {
@@ -498,9 +506,41 @@ impl Dom {
         Ok(rec)
     }
 
+    fn has_observer_for(&self, handle: NodeId) -> bool {
+        if self.observers.is_empty() {
+            return false;
+        }
+        let mut cur = handle;
+        let mut depth = 0usize;
+        while cur != 0 && depth <= MAX_DEPTH {
+            if self.observers.contains_key(&cur) {
+                return true;
+            }
+            let Ok(n) = self.get(cur) else {
+                break;
+            };
+            cur = n.parent;
+            depth += 1;
+        }
+        false
+    }
+
+    #[inline]
+    fn is_custom_element(&self, node: &Node) -> bool {
+        node.kind == NodeKind::Element
+            && node.ns == Namespace::Html
+            && is_valid_custom_element_name(self.pool.get(node.name))
+    }
+
     /// Sets or removes (`None`) attribute `key` on element `handle`.
     pub fn attr(&mut self, handle: NodeId, key: &str, value: Option<&str>) -> Result<()> {
         self.set_attr_inner(handle, key, value, true)
+    }
+
+    /// Sets an initial attribute on a newly created detached element without
+    /// emitting observer records, custom-element reactions, or revision churn.
+    pub fn init_attr(&mut self, handle: NodeId, key: &str, value: &str) -> Result<()> {
+        self.set_attr_inner(handle, key, Some(value), false)
     }
 
     fn set_attr_inner(
@@ -521,9 +561,29 @@ impl Dom {
         if pos.is_none() && n.attrs.len() >= MAX_ATTRS_PER_ELEMENT {
             return Err(DomError::Limit);
         }
+        let extra_struct_bytes = if pos.is_none() && value.is_some() {
+            ATTR_ENTRY_BYTES
+        } else {
+            0
+        };
+        let next_data_bytes = self
+            .data_bytes
+            .checked_add(extra_struct_bytes)
+            .ok_or(DomError::Limit)?;
+        if next_data_bytes
+            .checked_add(self.pool.total_bytes())
+            .ok_or(DomError::Limit)?
+            > MAX_BYTES
+        {
+            return Err(DomError::Limit);
+        }
         let old_ids = pos.map(|i| n.attrs[i]);
-        let old_str = old_ids.map(|(_, v)| self.pool.get(v).to_owned());
-        let is_custom = self.pool.get(n.name).contains('-');
+        let is_custom = self.is_custom_element(n);
+        let old_str = if emit_events && self.has_observer_for(handle) {
+            old_ids.map(|(_, v)| self.pool.get(v).to_owned())
+        } else {
+            None
+        };
         let slots = if emit_events {
             self.slots_before(handle)?
         } else {
@@ -532,8 +592,8 @@ impl Dom {
 
         let new_pair = match value {
             Some(v) => {
-                let k_id = self.pool.intern(key, self.data_bytes, MAX_BYTES)?;
-                let v_id = match self.pool.intern(v, self.data_bytes, MAX_BYTES) {
+                let k_id = self.pool.intern(key, next_data_bytes, MAX_BYTES)?;
+                let v_id = match self.pool.intern(v, next_data_bytes, MAX_BYTES) {
                     Ok(id) => id,
                     Err(e) => {
                         self.pool.release(k_id);
@@ -557,9 +617,11 @@ impl Dom {
                 let (old_k, old_v) = attrs.remove(i);
                 self.pool.release(old_k);
                 self.pool.release(old_v);
+                self.data_bytes = self.data_bytes.saturating_sub(ATTR_ENTRY_BYTES);
             }
             (None, Some(pair)) => {
                 attrs.push(pair);
+                self.data_bytes = next_data_bytes;
             }
             (None, None) => {}
         }
@@ -613,14 +675,16 @@ impl Dom {
         {
             return Err(DomError::Limit);
         }
+        let record_old = emit_events && self.has_observer_for(handle);
         let old = std::mem::replace(&mut self.edit(handle)?.data, text.to_owned());
         self.data_bytes = next_data_bytes;
 
+        // WHATWG DOM "replace data(node, 0, old_len, text)": live range offsets
+        // inside the replaced span reset to offset 0.
         if !self.ranges.is_empty() {
-            let new_utf16_len = text.encode_utf16().count();
             for Point(x, offset) in self.ranges.values_mut().flatten() {
-                if *x == handle && *offset > new_utf16_len {
-                    *offset = new_utf16_len;
+                if *x == handle && *offset > 0 {
+                    *offset = 0;
                 }
             }
         }
@@ -628,7 +692,7 @@ impl Dom {
             self.notify(Record {
                 target: handle,
                 attribute: None,
-                old: Some(old),
+                old: record_old.then_some(old),
                 added: Vec::new(),
                 removed: Vec::new(),
                 previous: 0,
@@ -665,10 +729,10 @@ impl Dom {
         {
             return Err(DomError::Limit);
         }
-        let old = if self.observers.is_empty() {
-            None
-        } else {
+        let old = if self.has_observer_for(handle) {
             Some(self.get(handle)?.data.clone())
+        } else {
+            None
         };
         self.edit(handle)?.data.push_str(chunk);
         self.data_bytes = next_data_bytes;
@@ -685,19 +749,11 @@ impl Dom {
     }
 
     /// Returns the previous (`next == false`) or next (`next == true`) sibling
-    /// of `handle`, or `0` if none.
+    /// of `handle` in O(1) time, or `0` if none.
+    #[inline]
     pub fn sibling(&self, handle: NodeId, next: bool) -> Result<NodeId> {
-        let parent = self.get(handle)?.parent;
-        if parent == 0 {
-            return Ok(0);
-        }
-        let children = &self.get(parent)?.children;
-        let idx = children
-            .iter()
-            .position(|&v| v == handle)
-            .ok_or(DomError::Missing)?;
-        let target = if next { idx + 1 } else { idx.wrapping_sub(1) };
-        Ok(children.get(target).copied().unwrap_or(0))
+        let n = self.get(handle)?;
+        Ok(if next { n.next_sibling } else { n.prev_sibling })
     }
 
     /// Removes `handle` from its parent, emitting mutation notifications.
@@ -745,8 +801,28 @@ impl Dom {
         }
 
         self.edit(parent)?.children.remove(idx);
-        self.edit(handle)?.parent = 0;
-        let is_custom = self.pool.get(self.get(handle)?.name).contains('-');
+        {
+            let node = self.edit(handle)?;
+            node.parent = 0;
+            node.prev_sibling = 0;
+            node.next_sibling = 0;
+        }
+        if previous != 0 {
+            self.edit(previous)?.next_sibling = next;
+        }
+        if next != 0 {
+            self.edit(next)?.prev_sibling = previous;
+        }
+        let custom_removed: Vec<NodeId> = self
+            .walk(handle, false)?
+            .into_iter()
+            .filter_map(|(sub, _)| {
+                self.get(sub)
+                    .ok()
+                    .filter(|n| self.is_custom_element(n))
+                    .map(|_| sub)
+            })
+            .collect();
         if emit_notify {
             self.notify(Record {
                 target: parent,
@@ -758,8 +834,8 @@ impl Dom {
                 old: None,
             });
         }
-        if is_custom {
-            self.push_reaction(handle, 0);
+        for sub in custom_removed {
+            self.push_reaction(sub, 0);
         }
         self.check_slots(slots)
     }
@@ -803,10 +879,10 @@ impl Dom {
         }
         let path = self.ancestors(parent, true)?;
         let child_node = self.get(child)?;
-        if path.contains(&child) || child_node.host != 0 {
+        let is_fragment = child_node.kind == NodeKind::DocumentFragment;
+        if path.contains(&child) || (child_node.host != 0 && !is_fragment) {
             return Err(DomError::Hierarchy);
         }
-        let is_fragment = child_node.kind == NodeKind::DocumentFragment;
         let added = if is_fragment {
             child_node.children.clone()
         } else {
@@ -910,16 +986,49 @@ impl Dom {
                 *offset += added.len();
             }
         }
-        for &item in &added {
-            self.edit(item)?.parent = parent;
-            if self.get(item)?.owner != owner {
+        for (offset_i, &item) in added.iter().enumerate() {
+            let prev_sib = if offset_i == 0 {
+                previous
+            } else {
+                added[offset_i - 1]
+            };
+            let next_sib = added.get(offset_i + 1).copied().unwrap_or(before);
+            {
+                let node = self.edit(item)?;
+                node.parent = parent;
+                node.prev_sibling = prev_sib;
+                node.next_sibling = next_sib;
+            }
+            if owner != 0 && self.get(item)?.owner != owner {
                 for (sub, _) in self.walk(item, true)? {
                     self.edit(sub)?.owner = owner;
                 }
             }
-            if emit_events && self.pool.get(self.get(item)?.name).contains('-') {
-                self.push_reaction(item, parent);
+            if emit_events {
+                let custom_added: Vec<NodeId> = self
+                    .walk(item, false)?
+                    .into_iter()
+                    .filter_map(|(sub, _)| {
+                        self.get(sub)
+                            .ok()
+                            .filter(|n| self.is_custom_element(n))
+                            .map(|_| sub)
+                    })
+                    .collect();
+                for sub in custom_added {
+                    self.push_reaction(sub, parent);
+                }
             }
+        }
+        if let Some(&first_added) = added.first()
+            && previous != 0
+        {
+            self.edit(previous)?.next_sibling = first_added;
+        }
+        if let Some(&last_added) = added.last()
+            && before != 0
+        {
+            self.edit(before)?.prev_sibling = last_added;
         }
         self.edit(parent)?
             .children
@@ -1000,13 +1109,29 @@ impl Dom {
                     {
                         self.set_data_inner(copy, &src_node.data, false)?;
                     }
-                    let attr_pairs: Vec<(String, String)> = src_node
-                        .attrs
-                        .iter()
-                        .map(|&(k, v)| (self.pool.get(k).to_owned(), self.pool.get(v).to_owned()))
-                        .collect();
-                    for (k, v) in attr_pairs {
-                        self.set_attr_inner(copy, &k, Some(&v), false)?;
+                    if !src_node.attrs.is_empty() {
+                        let attr_bytes = src_node
+                            .attrs
+                            .len()
+                            .checked_mul(ATTR_ENTRY_BYTES)
+                            .ok_or(DomError::Limit)?;
+                        let next_data_bytes = self
+                            .data_bytes
+                            .checked_add(attr_bytes)
+                            .ok_or(DomError::Limit)?;
+                        if next_data_bytes
+                            .checked_add(self.pool.total_bytes())
+                            .ok_or(DomError::Limit)?
+                            > MAX_BYTES
+                        {
+                            return Err(DomError::Limit);
+                        }
+                        for &(k, v) in &src_node.attrs {
+                            self.pool.retain(k);
+                            self.pool.retain(v);
+                        }
+                        self.edit(copy)?.attrs = src_node.attrs;
+                        self.data_bytes = next_data_bytes;
                     }
                     copy
                 };
@@ -1121,6 +1246,21 @@ impl Dom {
         Ok(idx_a < idx_b)
     }
 
+    /// Advances live tree iterator `iter_id` in pre-order traversal, returning `0` at end.
+    pub fn iterator_next(&mut self, iter_id: NodeId) -> Result<NodeId> {
+        let &(root, current) = self.iterators.get(&iter_id).ok_or(DomError::Stale)?;
+        let mut cur = current;
+        let mut next = self.get(cur)?.children.first().copied().unwrap_or(0);
+        while next == 0 && cur != root {
+            next = self.sibling(cur, true)?;
+            cur = self.get(cur)?.parent;
+        }
+        if next != 0 {
+            self.iterators.insert(iter_id, (root, next));
+        }
+        Ok(next)
+    }
+
     /// Releases detached subtree `handle`, reclaiming all node slots, atoms,
     /// observer queues, live ranges, and tree iterators referencing freed nodes.
     pub fn free(&mut self, handle: NodeId) -> Result<()> {
@@ -1143,7 +1283,10 @@ impl Dom {
             }
             let slot = &mut self.slots[slot_idx];
             let node = slot.1.take().ok_or(DomError::Stale)?;
-            self.data_bytes = self.data_bytes.saturating_sub(node.data.len());
+            let attr_bytes = node.attrs.len().saturating_mul(ATTR_ENTRY_BYTES);
+            self.data_bytes = self
+                .data_bytes
+                .saturating_sub(NODE_OVERHEAD_BYTES + node.data.len() + attr_bytes);
             self.pool.release(node.name);
             for (k, v) in node.attrs {
                 self.pool.release(k);
@@ -1484,6 +1627,23 @@ fn dump_attr(ns: Namespace, key: &str) -> String {
 }
 
 #[inline]
+fn is_valid_custom_element_name(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.contains('-')
+        && !matches!(
+            name,
+            "annotation-xml"
+                | "color-profile"
+                | "font-face"
+                | "font-face-src"
+                | "font-face-uri"
+                | "font-face-format"
+                | "font-face-name"
+                | "missing-glyph"
+        )
+}
+
+#[inline]
 fn is_html_void_element(name: &str) -> bool {
     matches!(
         name,
@@ -1642,12 +1802,13 @@ mod tests {
             [(html_slot, html_slot), (root, html_slot), (host, host)]
         );
 
-        // append_data preserves existing valid range offsets; data() clamps to new UTF-16 len.
+        // append_data preserves existing valid range offsets; data() follows
+        // WHATWG "replace data(0, old_len, text)" resetting offsets to 0.
         d.ranges.insert(1, [Point(t, 2), Point(t, 5)]);
         d.append_data(t, " world")?;
         assert_eq!(d.ranges[&1], [Point(t, 2), Point(t, 5)]);
         d.data(t, "hi")?;
-        assert_eq!(d.ranges[&1], [Point(t, 2), Point(t, 2)]);
+        assert_eq!(d.ranges[&1], [Point(t, 0), Point(t, 0)]);
 
         // Inverted range rejected.
         assert_eq!(
@@ -1727,6 +1888,85 @@ mod tests {
             &"&".repeat(3 * 1024 * 1024),
         )?;
         assert_eq!(d.serialize(t, false), Err(DomError::Limit));
+        Ok(())
+    }
+
+    #[test]
+    fn attr_storage_charges_max_bytes_on_clone() -> Result<()> {
+        let mut d = Dom::default();
+        let el = d.create(NodeKind::Element, Namespace::Html, "div")?;
+        for i in 0..2048 {
+            d.attr(el, &format!("a{i}"), Some("v"))?;
+        }
+        // Repeated cloning must hit MAX_BYTES (`Limit`) cleanly rather than OOMing.
+        let mut hit_limit = false;
+        for _ in 0..1000 {
+            match d.clone_node(el, false) {
+                Ok(_) => {}
+                Err(DomError::Limit) => {
+                    hit_limit = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        assert!(hit_limit);
+        Ok(())
+    }
+
+    #[test]
+    fn o1_siblings_subtree_reactions_template_content_and_iterator() -> Result<()> {
+        let mut d = Dom::default();
+        let body = d.create(NodeKind::Element, Namespace::Html, "body")?;
+        let mut children = Vec::with_capacity(5_000);
+        for _ in 0..5_000 {
+            let p = d.create(NodeKind::Element, Namespace::Html, "p")?;
+            d.insert(body, p, 0)?;
+            children.push(p);
+        }
+        // Walk all 5,000 siblings forward and backward in O(N).
+        let mut cur = d.get(body)?.children[0];
+        let mut count = 0usize;
+        while cur != 0 {
+            count += 1;
+            cur = d.sibling(cur, true)?;
+        }
+        assert_eq!(count, 5_000);
+        assert_eq!(d.sibling(children[2500], false)?, children[2499]);
+
+        // Inserting `<div><x-foo>` queues connected reaction for nested `<x-foo>`,
+        // while PI `xml-stylesheet` and MathML `annotation-xml` queue nothing.
+        let wrap = d.create(NodeKind::Element, Namespace::Html, "div")?;
+        let xfoo = d.create(NodeKind::Element, Namespace::Html, "x-foo")?;
+        let pi = d.create(
+            NodeKind::ProcessingInstruction,
+            Namespace::None,
+            "xml-stylesheet",
+        )?;
+        let math_ax = d.create(NodeKind::Element, Namespace::MathMl, "annotation-xml")?;
+        d.insert(wrap, xfoo, 0)?;
+        d.insert(wrap, pi, 0)?;
+        d.insert(wrap, math_ax, 0)?;
+        d.reactions.clear();
+        d.insert(body, wrap, 0)?;
+        assert_eq!(d.reactions.len(), 1);
+        assert_eq!(d.reactions[0], (xfoo, body));
+
+        // Inserting a `<template>`'s content fragment moves its children into target.
+        let tpl = d.create(NodeKind::Element, Namespace::Html, "template")?;
+        let content = d.attach(tpl, AttachMode::TemplateContent)?;
+        let span = d.create(NodeKind::Element, Namespace::Html, "span")?;
+        d.insert(content, span, 0)?;
+        d.insert(body, content, 0)?;
+        assert_eq!(d.get(span)?.parent, body);
+        assert!(d.get(content)?.children.is_empty());
+
+        // Pre-order iterator traversal via native `iterator_next`.
+        d.iterators.insert(99, (wrap, wrap));
+        assert_eq!(d.iterator_next(99)?, xfoo);
+        assert_eq!(d.iterator_next(99)?, pi);
+        assert_eq!(d.iterator_next(99)?, math_ax);
+        assert_eq!(d.iterator_next(99)?, 0);
         Ok(())
     }
 }

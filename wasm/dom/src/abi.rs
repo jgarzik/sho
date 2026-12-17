@@ -86,12 +86,6 @@ pub extern "C" fn dom_push_u64(slot: i32, word: i64, len: i32) -> i64 {
     })
 }
 
-/// Legacy alias for [`dom_push_u64`].
-#[unsafe(no_mangle)]
-pub extern "C" fn dom_push(slot: i32, word: i64, len: i32) -> i64 {
-    dom_push_u64(slot, word, len)
-}
-
 /// Convenience byte staging: `byte == -1` clears `slot`, otherwise pushes `0..=255`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_stage(slot: i32, byte: i32) -> i64 {
@@ -282,17 +276,26 @@ pub extern "C" fn dom_append_data(node: NodeId) -> i64 {
     })
 }
 
-/// Sets (`remove == 0`, slot 0 = name, slot 1 = value) or removes (`remove != 0`) an attribute.
+/// Sets (`mode == 0`), removes (`mode == 1`), or silently initializes (`mode == 2`,
+/// for parser element creation) attribute slot 0 (with value in slot 1 for `0`/`2`).
 #[unsafe(no_mangle)]
-pub extern "C" fn dom_set_attr(node: NodeId, remove: i32) -> i64 {
+pub extern "C" fn dom_set_attr(node: NodeId, mode: i32) -> i64 {
     run(|g| {
         let key = g.staged_str(0)?.to_owned();
-        let val = if remove == 0 {
-            Some(g.staged_str(1)?.to_owned())
-        } else {
-            None
-        };
-        g.dom.attr(node, &key, val.as_deref())?;
+        match mode {
+            0 => {
+                let val = g.staged_str(1)?.to_owned();
+                g.dom.attr(node, &key, Some(&val))?;
+            }
+            1 => {
+                g.dom.attr(node, &key, None)?;
+            }
+            2 => {
+                let val = g.staged_str(1)?.to_owned();
+                g.dom.init_attr(node, &key, &val)?;
+            }
+            _ => return Err(DomError::Invalid),
+        }
         Ok(0)
     })
 }
@@ -409,7 +412,7 @@ pub extern "C" fn dom_range(
         let start = Point(start_node, s_off);
         let end = Point(end_node, e_off);
         g.dom.validate_range(start, end)?;
-        if g.dom.ranges.len() >= MAX_TRACKED_HANDLES {
+        if g.dom.ranges.len().saturating_add(g.dom.iterators.len()) >= MAX_TRACKED_HANDLES {
             return Err(DomError::Limit);
         }
         g.next_tracked = g.next_tracked.checked_add(1).ok_or(DomError::Limit)?;
@@ -438,7 +441,7 @@ pub extern "C" fn dom_boundary(range_id: NodeId, key: i32) -> i64 {
 pub extern "C" fn dom_iterator(root: NodeId) -> NodeId {
     run(|g| {
         g.dom.get(root)?;
-        if g.dom.iterators.len() >= MAX_TRACKED_HANDLES {
+        if g.dom.ranges.len().saturating_add(g.dom.iterators.len()) >= MAX_TRACKED_HANDLES {
             return Err(DomError::Limit);
         }
         g.next_tracked = g.next_tracked.checked_add(1).ok_or(DomError::Limit)?;
@@ -450,19 +453,7 @@ pub extern "C" fn dom_iterator(root: NodeId) -> NodeId {
 /// Advances live tree iterator `iter_id` in pre-order traversal, returning `0` at end.
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_next(iter_id: NodeId) -> NodeId {
-    run(|g| {
-        let &(root, current) = g.dom.iterators.get(&iter_id).ok_or(DomError::Stale)?;
-        let mut cur = current;
-        let mut next = g.dom.get(cur)?.children.first().copied().unwrap_or(0);
-        while next == 0 && cur != root {
-            next = g.dom.sibling(cur, true)?;
-            cur = g.dom.get(cur)?.parent;
-        }
-        if next != 0 {
-            g.dom.iterators.insert(iter_id, (root, next));
-        }
-        Ok(next)
-    })
+    run(|g| g.dom.iterator_next(iter_id))
 }
 
 /// Releases a live range or tree iterator handle.

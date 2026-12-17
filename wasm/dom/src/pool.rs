@@ -18,11 +18,6 @@ pub struct AtomId(u32);
 impl AtomId {
     /// Handle for the canonical empty string `""` (pinned permanently at slot 0).
     pub const EMPTY: Self = Self(0);
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
 }
 
 struct PoolEntry {
@@ -91,9 +86,9 @@ impl StringPool {
             .map_or("", |e| e.text.as_str())
     }
 
-    /// Increments the reference count of an existing [`AtomId`].
+    /// Increments the reference count of an existing live [`AtomId`].
     #[inline]
-    pub fn retain(&mut self, id: AtomId) {
+    pub(crate) fn retain(&mut self, id: AtomId) {
         if id == AtomId::EMPTY {
             return;
         }
