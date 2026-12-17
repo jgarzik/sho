@@ -1,6 +1,6 @@
 [workspace]
 members = [".", "sho-cli"]
-exclude = ["wasm/js", "wasm/regexp", "wasm/unicode"]
+exclude = ["wasm/dom", "wasm/js", "wasm/regexp", "wasm/unicode"]
 resolver = "3"
 
 [package]
