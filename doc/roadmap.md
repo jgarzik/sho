@@ -18,24 +18,7 @@ architecture lives in [DESIGN.md](../DESIGN.md).
   binary Core 3.0 spec compliance) and >90% full standard ECMA-262 JavaScript
   (CI-gated on upstream Test262) are achieved.
 
-## 1. Capability-gated async host I/O in `shoken` (`sho.ring_enter`)
-
-Expose Linux 6.1+ `io_uring` filesystem and networking primitives directly
-through `sho.ring_enter` and `CapTable` rights, giving `shojs` zero-`libuv`
-async I/O and serving as the shared substrate for WASI and `websho`:
-
-- **Filesystem (`OP_FS_*`):** Capability-scoped directory handles (`openat`,
-  `read`, `write`, `stat`, `readdir`, `mkdir`, `rename`, `unlink`, `fsync`,
-  `close`) executed asynchronously on worker `io_uring` rings.
-- **Networking (`OP_NET_*`, `OP_DNS_*`):** Non-blocking TCP, UDP, and Unix
-  domain sockets (`socket`, `bind`, `listen`, `accept`/multishot accept,
-  `connect`, `send`, `recv`, `shutdown`, `setsockopt`) plus async DNS
-  resolution.
-- **Process, stdio, env, and entropy:** Capability-gated `stdin`/`stdout`/
-  `stderr` streams, `argv`/`env`/cwd queries, CSPRNG (`OP_RANDOM` via
-  `getrandom`), and child process spawning/pipes (`OP_PROC_SPAWN`).
-
-## 2. `shojs` (>80% Node.js core parity) and A/B Node/V8 harness
+## 1. `shojs` (>80% Node.js core parity) and A/B Node/V8 harness
 
 Turn `shojs` into a drop-in Node.js stand-in covering >80% of Node.js core
 functionality, with Node-compatible defaults and opt-in
@@ -73,7 +56,7 @@ functionality, with Node-compatible defaults and opt-in
   Node.js-written HTTP servers, streaming file I/O, and compute kernels) on
   both `shojs` and `node` with byte-exact output comparison.
 
-## 3. Optimizing compilation tier and JS/HTTP performance
+## 2. Optimizing compilation tier and JS/HTTP performance
 
 Build on 100% PIC codegen, `shoken::aot`, and native `io_uring` I/O to compete
 head-to-head with Node.js/V8:
@@ -89,7 +72,7 @@ head-to-head with Node.js/V8:
   `.wasm` by module hash, compiler build, CPU feature level, and
   `AOT_ABI_VERSION`.
 
-## 4. Product packaging (`shoken`, `shomado`, `shojs`) and WASI adapters
+## 3. Product packaging (`shoken`, `shomado`, `shojs`) and WASI adapters
 
 Formalize the multi-product catalog and standards adapters:
 
@@ -102,7 +85,7 @@ Formalize the multi-product catalog and standards adapters:
   async `wasi:http`, `wasi:sockets`, `wasi:filesystem`) directly over
   `sho.ring_enter`'s async host I/O opcodes.
 
-## 5. Two-tier OS-process isolation and hardening
+## 4. Two-tier OS-process isolation and hardening
 
 Plug the macro security boundary behind `ChannelTransport` and `sho.ring_enter`
 for multi-origin untrusted web content without changing guest WASM code:
@@ -116,7 +99,7 @@ for multi-origin untrusted web content without changing guest WASM code:
 - **Native-code verification:** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
-## 6. `shomado` browser modules and `websho` headless browser
+## 5. `shomado` browser modules and `websho` headless browser
 
 Assemble the headless browser from modular `shomado` `.wasm` components (see
 [document-engine.md](document-engine.md) for the implemented
