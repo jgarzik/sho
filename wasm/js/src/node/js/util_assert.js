@@ -158,7 +158,7 @@
     if (expected === undefined || expected === null) return true;
     if (expected instanceof RegExp) return expected.test(String(err && err.message !== undefined ? err.message : err));
     if (typeof expected === 'function') {
-      if (err instanceof expected) return true;
+      if (expected.prototype !== undefined && err instanceof expected) return true;
       return Boolean(expected(err));
     }
     if (typeof expected === 'object') {

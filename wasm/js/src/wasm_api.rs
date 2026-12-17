@@ -329,14 +329,6 @@ pub fn install_webassembly(rt: &mut Runtime) {
         JsValue::from_object(glb_ctor),
         PropertyAttrs::METHOD_DEFAULT,
     );
-
-    let sym_wasm = rt.interner.intern("WebAssembly");
-    rt.define_own_data_property(
-        global,
-        sym_wasm,
-        JsValue::from_object(wasm_obj),
-        PropertyAttrs::METHOD_DEFAULT,
-    );
 }
 
 fn link_proto(rt: &mut Runtime, ctor: GcRef, proto: GcRef, tag: &str) {

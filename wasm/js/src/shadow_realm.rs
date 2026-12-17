@@ -219,6 +219,53 @@ fn wrap_from_parent(
     Err(JsThrow)
 }
 
+enum BorrowedChild {
+    Owned(Box<Runtime>),
+    Reentrant(*mut Runtime),
+}
+
+impl BorrowedChild {
+    fn as_mut(&mut self) -> &mut Runtime {
+        match self {
+            Self::Owned(b) => b,
+            // SAFETY: Pushed by `call_wrapped_parent_fn` while its `child_rt`
+            // borrow is paused and popped exclusively while this nested child
+            // frame runs, maintaining strictly LIFO non-aliasing borrows.
+            Self::Reentrant(ptr) => unsafe { &mut **ptr },
+        }
+    }
+}
+
+fn take_child_realm(parent: &mut Runtime, realm_id: u32) -> Option<BorrowedChild> {
+    if let Some(owned) = parent
+        .shadow_realms
+        .get_mut(realm_id as usize)
+        .and_then(Option::take)
+    {
+        return Some(BorrowedChild::Owned(owned));
+    }
+    if let Some(pos) = parent
+        .reentrant_shadow_realms
+        .iter()
+        .rposition(|&(id, _)| id == realm_id)
+    {
+        let (_, ptr) = parent.reentrant_shadow_realms.remove(pos);
+        return Some(BorrowedChild::Reentrant(ptr));
+    }
+    None
+}
+
+fn restore_child_realm(parent: &mut Runtime, realm_id: u32, borrowed: BorrowedChild) {
+    match borrowed {
+        BorrowedChild::Owned(owned) => {
+            parent.shadow_realms[realm_id as usize] = Some(owned);
+        }
+        BorrowedChild::Reentrant(ptr) => {
+            parent.reentrant_shadow_realms.push((realm_id, ptr));
+        }
+    }
+}
+
 fn is_syntax_error_val(rt: &Runtime, exc: JsValue) -> bool {
     let Some(r) = exc.as_object_ref() else {
         return false;
@@ -285,24 +332,22 @@ pub fn shadow_realm_evaluate(
     };
     let src = rt.heap.get_string(sref).to_rust_string_lossy();
 
-    let Some(mut child) = rt
-        .shadow_realms
-        .get_mut(realm_id as usize)
-        .and_then(Option::take)
-    else {
+    let Some(mut borrowed_child) = take_child_realm(rt, realm_id) else {
         rt.throw_type_error("ShadowRealm is unavailable");
         return Err(JsThrow);
     };
+    let child = borrowed_child.as_mut();
 
-    // `child` is now owned outside `rt.shadow_realms`, so `rt` and `child` are
-    // strictly disjoint allocations. Only raw `parent_ptr` is stored while
-    // `child` runs so no `&mut Runtime` to `rt` exists across callbacks.
+    // `child` is now exclusively borrowed outside `rt.shadow_realms`, so `rt`
+    // and `child` are strictly disjoint allocations. Only raw `parent_ptr` is
+    // stored while `child` runs so no `&mut Runtime` to `rt` exists across callbacks.
     let saved_child_sp = child.shadow.sp();
     let (eval_res, was_syntax_err, err_msg) = {
         let parent_ptr: *mut Runtime = rt;
         let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
+        let prev_ctx = child.active_realm_ctx.replace((realm_obj, realm_id));
         let res = match child.eval_compiler {
-            Some(eval_fn) => eval_fn(&mut child, &src, false),
+            Some(eval_fn) => eval_fn(child, &src, false),
             None => {
                 child.throw_type_error("ShadowRealm eval compiler not initialized");
                 Err(JsThrow)
@@ -324,20 +369,21 @@ pub fn shadow_realm_evaluate(
             Err(JsThrow) => {
                 let exc = child.pending_exception;
                 child.pending_exception = JsValue::UNDEFINED;
-                let syn = is_syntax_error_val(&child, exc);
+                let syn = is_syntax_error_val(child, exc);
                 let msg = child.format_display(exc);
                 child.drain_microtasks();
                 (Err(JsThrow), syn, msg)
             }
         };
+        child.active_realm_ctx = prev_ctx;
         child.parent_realm_ptr = prev_parent;
         out
     };
 
-    rt.reclaim_child_parent_exports(&mut child);
+    rt.reclaim_child_parent_exports(child);
 
     let result = match eval_res {
-        Ok(val) => wrap_from_child(rt, &mut child, realm_obj, realm_id, val),
+        Ok(val) => wrap_from_child(rt, child, realm_obj, realm_id, val),
         Err(JsThrow) => {
             if was_syntax_err {
                 rt.throw_syntax_error(&err_msg);
@@ -348,7 +394,7 @@ pub fn shadow_realm_evaluate(
         }
     };
     child.shadow.pop_to(saved_child_sp);
-    rt.shadow_realms[realm_id as usize] = Some(child);
+    restore_child_realm(rt, realm_id, borrowed_child);
     result
 }
 
@@ -376,17 +422,14 @@ pub fn shadow_realm_import_value(
     let prom_val = JsValue::from_object(prom_ref);
     scope.root(prom_val)?;
 
-    let Some(mut child) = scope
-        .shadow_realms
-        .get_mut(realm_id as usize)
-        .and_then(Option::take)
-    else {
+    let Some(mut borrowed_child) = take_child_realm(&mut scope, realm_id) else {
         scope.throw_type_error("ShadowRealm is unavailable");
         let exc = scope.pending_exception;
         scope.pending_exception = JsValue::UNDEFINED;
         scope.reject_promise(prom_ref, exc);
         return Ok(prom_val);
     };
+    let child = borrowed_child.as_mut();
 
     let saved_child_sp = child.shadow.sp();
     let child_val_res: Result<JsValue, String> = {
@@ -395,9 +438,10 @@ pub fn shadow_realm_import_value(
             child.module_sources.entry(k).or_insert(v);
         }
         let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
+        let prev_ctx = child.active_realm_ctx.replace((realm_obj, realm_id));
         let res = (|| -> Result<JsValue, String> {
             let resolved = crate::modules::resolve_specifier(None, &spec_str);
-            let ns_ref = match crate::modules::evaluate_module_entry(&mut child, &resolved) {
+            let ns_ref = match crate::modules::evaluate_module_entry(child, &resolved) {
                 Ok(ns) => ns,
                 Err(JsThrow) => {
                     let exc = child.pending_exception;
@@ -434,14 +478,15 @@ pub fn shadow_realm_import_value(
                 Err(msg)
             }
         };
+        child.active_realm_ctx = prev_ctx;
         child.parent_realm_ptr = prev_parent;
         res
     };
 
-    scope.reclaim_child_parent_exports(&mut child);
+    scope.reclaim_child_parent_exports(child);
 
     match child_val_res {
-        Ok(val) => match wrap_from_child(&mut scope, &mut child, realm_obj, realm_id, val) {
+        Ok(val) => match wrap_from_child(&mut scope, child, realm_obj, realm_id, val) {
             Ok(wrapped) => scope.fulfill_promise(prom_ref, wrapped),
             Err(JsThrow) => {
                 let exc = scope.pending_exception;
@@ -458,7 +503,7 @@ pub fn shadow_realm_import_value(
     }
 
     child.shadow.pop_to(saved_child_sp);
-    scope.shadow_realms[realm_id as usize] = Some(child);
+    restore_child_realm(&mut scope, realm_id, borrowed_child);
     Ok(prom_val)
 }
 
@@ -471,14 +516,11 @@ pub fn call_wrapped_child_fn(
     export_slot: u32,
     args: &[JsValue],
 ) -> JsResult<JsValue> {
-    let Some(mut child) = parent_rt
-        .shadow_realms
-        .get_mut(realm_id as usize)
-        .and_then(Option::take)
-    else {
+    let Some(mut borrowed_child) = take_child_realm(parent_rt, realm_id) else {
         parent_rt.throw_type_error("ShadowRealm is unavailable");
         return Err(JsThrow);
     };
+    let child = borrowed_child.as_mut();
 
     let Some(target) = child
         .realm_exports
@@ -486,7 +528,7 @@ pub fn call_wrapped_child_fn(
         .copied()
         .flatten()
     else {
-        parent_rt.shadow_realms[realm_id as usize] = Some(child);
+        restore_child_realm(parent_rt, realm_id, borrowed_child);
         parent_rt.throw_type_error("WrappedFunction target is no longer available");
         return Err(JsThrow);
     };
@@ -496,17 +538,17 @@ pub fn call_wrapped_child_fn(
     let saved_sp = child.shadow.sp();
     let mut wrapped_args = Vec::with_capacity(args.len());
     for &a in args {
-        let wa = match wrap_from_parent(parent_rt, &mut child, a) {
+        let wa = match wrap_from_parent(parent_rt, child, a) {
             Ok(v) => v,
             Err(JsThrow) => {
                 child.shadow.pop_to(saved_sp);
-                parent_rt.shadow_realms[realm_id as usize] = Some(child);
+                restore_child_realm(parent_rt, realm_id, borrowed_child);
                 return Err(JsThrow);
             }
         };
         if child.shadow.push(wa).is_none() {
             child.shadow.pop_to(saved_sp);
-            parent_rt.shadow_realms[realm_id as usize] = Some(child);
+            restore_child_realm(parent_rt, realm_id, borrowed_child);
             parent_rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
@@ -517,6 +559,7 @@ pub fn call_wrapped_child_fn(
     let call_res: Result<JsValue, String> = {
         let parent_ptr: *mut Runtime = parent_rt;
         let prev_parent = std::mem::replace(&mut child.parent_realm_ptr, parent_ptr);
+        let prev_ctx = child.active_realm_ctx.replace((realm_obj, realm_id));
         let res = match child.call_value(
             JsValue::from_object(target),
             JsValue::UNDEFINED,
@@ -544,21 +587,22 @@ pub fn call_wrapped_child_fn(
                 Err(msg)
             }
         };
+        child.active_realm_ctx = prev_ctx;
         child.parent_realm_ptr = prev_parent;
         res
     };
 
-    parent_rt.reclaim_child_parent_exports(&mut child);
+    parent_rt.reclaim_child_parent_exports(child);
 
     let result = match call_res {
-        Ok(val) => wrap_from_child(parent_rt, &mut child, realm_obj, realm_id, val),
+        Ok(val) => wrap_from_child(parent_rt, child, realm_obj, realm_id, val),
         Err(msg) => {
             parent_rt.throw_type_error(&format!("WrappedFunction call threw: {msg}"));
             Err(JsThrow)
         }
     };
     child.shadow.pop_to(saved_sp);
-    parent_rt.shadow_realms[realm_id as usize] = Some(child);
+    restore_child_realm(parent_rt, realm_id, borrowed_child);
     result
 }
 
@@ -590,17 +634,42 @@ pub fn call_wrapped_parent_fn(
     // Push each transferred argument onto `parent.shadow` via an RAII scope
     // so GC triggered by a later argument cannot sweep an earlier one and any
     // early error return automatically restores `parent.shadow`.
+    let active_ctx = child_rt.active_realm_ctx;
     let call_res: Result<JsValue, String> = {
         let mut parent_scope = parent.shadow_scope();
         let mut wrapped_args = Vec::with_capacity(args.len());
         for &a in args {
-            let prim = match transfer_primitive(child_rt, &mut parent_scope, a) {
+            let transferred = match transfer_primitive(child_rt, &mut parent_scope, a) {
                 Ok(Some(p)) => p,
                 Ok(None) => {
-                    child_rt.throw_type_error(
-                        "WrappedFunction cannot transfer non-callable object to parent realm",
-                    );
-                    return Err(JsThrow);
+                    if child_rt.is_callable(a)
+                        && let Some(target_ref) = a.as_object_ref()
+                        && let Some((realm_obj, realm_id)) = active_ctx
+                    {
+                        let child_slot = child_rt.alloc_realm_export(target_ref);
+                        let (len, name) = wrapped_fn_meta(child_rt, target_ref);
+                        if parent_scope.root(JsValue::from_object(realm_obj)).is_err() {
+                            child_rt.free_realm_export(child_slot);
+                            parent_scope.pending_exception = JsValue::UNDEFINED;
+                            child_rt.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        alloc_wrapped_fn(
+                            &mut parent_scope,
+                            JsFunction::WrappedRealmFn {
+                                realm_obj,
+                                realm_id,
+                                export_slot: child_slot,
+                            },
+                            len,
+                            &name,
+                        )
+                    } else {
+                        child_rt.throw_type_error(
+                            "WrappedFunction cannot transfer non-callable object to parent realm",
+                        );
+                        return Err(JsThrow);
+                    }
                 }
                 Err(JsThrow) => {
                     let exc = parent_scope.pending_exception;
@@ -616,15 +685,28 @@ pub fn call_wrapped_parent_fn(
                     return Err(JsThrow);
                 }
             };
-            if parent_scope.root(prim).is_err() {
+            if parent_scope.root(transferred).is_err() {
                 parent_scope.pending_exception = JsValue::UNDEFINED;
                 child_rt.throw_range_error("Maximum call stack size exceeded");
                 return Err(JsThrow);
             }
-            wrapped_args.push(prim);
+            wrapped_args.push(transferred);
         }
 
-        match parent_scope.call_value(
+        // Expose paused `child_rt` for strictly nested LIFO re-entrant calls
+        // (e.g. parent invoking a child callback passed as an argument above)
+        // while `child_rt` is untouched for the duration of `parent.call_value`.
+        let pushed_reentrant = if let Some((_, realm_id)) = active_ctx {
+            let child_ptr: *mut Runtime = child_rt;
+            parent_scope
+                .reentrant_shadow_realms
+                .push((realm_id, child_ptr));
+            Some(realm_id)
+        } else {
+            None
+        };
+
+        let res = match parent_scope.call_value(
             JsValue::from_object(target_in_parent),
             JsValue::UNDEFINED,
             &wrapped_args,
@@ -635,7 +717,17 @@ pub fn call_wrapped_parent_fn(
                 parent_scope.pending_exception = JsValue::UNDEFINED;
                 Err(parent_scope.format_display(exc))
             }
+        };
+
+        if let Some(realm_id) = pushed_reentrant
+            && let Some(pos) = parent_scope
+                .reentrant_shadow_realms
+                .iter()
+                .rposition(|&(id, _)| id == realm_id)
+        {
+            parent_scope.reentrant_shadow_realms.remove(pos);
         }
+        res
     };
 
     match call_res {

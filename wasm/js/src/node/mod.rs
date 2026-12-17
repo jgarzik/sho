@@ -21,7 +21,7 @@ use crate::host::{
     RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO,
     RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, host_clock_now_ms,
     host_drain_stashed_cqes, host_ipc_recv, host_ipc_send, host_ring_enter, host_ring_submit_one,
-    host_stash_cqes,
+    host_stash_cqes, host_unstash_cqes_front,
 };
 use crate::runtime::{Runtime, TimerEntry};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue};
@@ -1163,7 +1163,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
                 if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
                     if i + 1 < stashed.len() {
-                        host_stash_cqes(&stashed[i + 1..]);
+                        host_unstash_cqes_front(&stashed[i + 1..]);
                     }
                     step?;
                     return Ok(());
@@ -1460,8 +1460,8 @@ pub fn strip_shebang(src: &str) -> &str {
 }
 
 /// Submits an async `sho.ring_enter` SQE and registers `op` in `NodeState::async_ops`.
-/// Returns `0` and rolls back the registration if the node host is inactive or
-/// the ring submission fails.
+/// If `host_ring_enter` returns an immediate error (`n < 0`), keeps `op` registered
+/// and stashes a synthetic error CQE so the JS callback always fires with the error.
 pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsyncOp) -> u64 {
     let Some(node) = rt.node.as_mut() else {
         return 0;
@@ -1473,10 +1473,12 @@ pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsync
     let mut cqes = [GuestCqe::default(); 8];
     let n = host_ring_enter(&[sqe], &mut cqes, 0);
     if n < 0 {
-        if let Some(node) = rt.node.as_mut() {
-            node.async_ops.remove(&ud);
-        }
-        return 0;
+        host_stash_cqes(&[GuestCqe {
+            user_data: ud,
+            status: n,
+            aux: 0,
+        }]);
+        return ud;
     }
     if n > 0 {
         host_stash_cqes(&cqes[..(n as usize).min(cqes.len())]);

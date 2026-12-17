@@ -1361,3 +1361,143 @@ console.log('SYMLINK_ALLOW_READ_OK');
         "SYMLINK_ALLOW_READ_OK\n"
     );
 }
+
+#[test]
+fn external_review_12_findings_regressions() {
+    let tmp = TempDir::new("ext12");
+
+    // 1. Finding #3: package whose `main` points to missing file falls back to `index.js`.
+    let pkg_missing_main = tmp.path().join("node_modules/missing_main");
+    fs::create_dir_all(&pkg_missing_main).unwrap();
+    fs::write(
+        pkg_missing_main.join("package.json"),
+        r#"{"name":"missing_main","main":"dist/never_built.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_missing_main.join("index.js"),
+        "module.exports = 'FALLBACK_INDEX_OK';\n",
+    )
+    .unwrap();
+
+    // 2. Finding #4: relative `require('./lib')` ignores `exports` without `.` and uses `main`,
+    //    while bare `require('encapsulated')` without `.` still fails with ERR_PACKAGE_PATH_NOT_EXPORTED.
+    let rel_lib = tmp.path().join("lib");
+    fs::create_dir_all(&rel_lib).unwrap();
+    fs::write(
+        rel_lib.join("package.json"),
+        r#"{"exports":{"./feature":"./f.js"},"main":"main.js"}"#,
+    )
+    .unwrap();
+    fs::write(rel_lib.join("main.js"), "module.exports = 'DIR_MAIN_OK';\n").unwrap();
+    fs::write(rel_lib.join("f.js"), "module.exports = 'FEAT';\n").unwrap();
+
+    let pkg_encap = tmp.path().join("node_modules/encapsulated");
+    fs::create_dir_all(&pkg_encap).unwrap();
+    fs::write(
+        pkg_encap.join("package.json"),
+        r#"{"name":"encapsulated","exports":{"./feature":"./f.js"},"main":"main.js"}"#,
+    )
+    .unwrap();
+    fs::write(pkg_encap.join("main.js"), "module.exports = 'NOPE';\n").unwrap();
+    fs::write(pkg_encap.join("f.js"), "module.exports = 'ENCAP_FEAT';\n").unwrap();
+
+    let script = tmp.path().join("test_all.cjs");
+    fs::write(
+        &script,
+        r#"
+const assert = require('node:assert');
+const https = require('node:https');
+
+const TEST_CA = `-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUMF7CsE9ZbWeWQlXaekMpwMlDrjAwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJU2hvVGVzdENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEV0onoVwTr1T7wt3qD1v+phBE7KEWVFMs2sQPfBWptKaV1WwaEWWRnJte
+sTZHsmL8JMRYKAs+fFpxqSriwUpLEqNjMGEwHQYDVR0OBBYEFHWWOv097MLYNcvs
+iu5zfk0aNSnjMB8GA1UdIwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMA8GA1Ud
+EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIGx3
+S/W8F/H5T4PR6aJ3jn2qva8dxa1dfs0psQb88JCKAiEAulJEn/z6XAcBpC/yJ47y
+XCyH+77dqdO847SwamOOvAE=
+-----END CERTIFICATE-----`;
+
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBvDCCAWOgAwIBAgIUGRVsNCfoE2+SUUsqPHQrI8+j1kgwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEiEotJ0DBLuGh8nl8Y+nFfKgLFaRfM1onnL/mTvwGm6B4HKLsAXkqYzus
+gkj5KY0+3It2DJpXo55wResIzDlzlKOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1Ud
+DwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFEqgLX2pNDCTga1dK0TA8F3uzCpqMB8GA1Ud
+IwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMAoGCCqGSM49BAMCA0cAMEQCID2L
+Q1Ur/Kbyh+fsiM4kHvwe+spqSARlclMtItZrO+RFAiBHk0+XaSt/L428OYDPIE4C
+qREolDAzWDO3ADk+YNLNaA==
+-----END CERTIFICATE-----`;
+
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNOIpTCrjAubTZQYT
+AENxkNaPhGvbk5dIkZqU5y0IjcGhRANCAASISi0nQMEu4aHyeXxj6cV8qAsVpF8z
+Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU
+-----END PRIVATE KEY-----`;
+
+// Finding #3: missing `main` falls back to `index.js`.
+assert.strictEqual(require('missing_main'), 'FALLBACK_INDEX_OK');
+
+// Finding #4: relative directory ignores `exports` without `.` and uses `main`.
+assert.strictEqual(require('./lib'), 'DIR_MAIN_OK');
+assert.strictEqual(require('encapsulated/feature'), 'ENCAP_FEAT');
+assert.throws(() => require('encapsulated'), (err) => err.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED');
+
+// Finding #6: ShadowRealm child passing callable argument to wrapped parent callback.
+const sr = new ShadowRealm();
+const invokeWithChildFn = sr.evaluate('(parentCb) => parentCb((x) => x + 1)');
+assert.strictEqual(invokeWithChildFn((childCb) => childCb(41)), 42);
+// Deeper nested re-entrancy: parent -> child -> parent -> child -> parent.
+const deep = sr.evaluate('(p) => p((c) => p(() => c + 10))');
+assert.strictEqual(deep((f) => f(5)), 15);
+
+// Finding #2: single TLS write > 4 MiB (5 MiB POST upload) succeeds cleanly.
+(async () => {
+  const payload = Buffer.alloc(5 * 1024 * 1024, 0x41);
+  let received = 0;
+  const srv = https.createServer({ cert: TEST_CERT, key: TEST_KEY }, (req, res) => {
+    req.on('data', (chunk) => { received += chunk.length; });
+    req.on('end', () => {
+      res.writeHead(200);
+      res.end(String(received));
+    });
+  });
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
+  const port = srv.address().port;
+  const respText = await new Promise((resolve, reject) => {
+    const req = https.request(
+      { host: 'localhost', port, path: '/upload', method: 'POST', ca: TEST_CA },
+      (res) => {
+        let out = '';
+        res.on('data', (c) => { out += c.toString('utf8'); });
+        res.on('end', () => resolve(out));
+      },
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+  assert.strictEqual(Number(respText), payload.length);
+  await new Promise((res) => srv.close(res));
+  console.log('EXT12_OK');
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "external_review_12_findings_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "EXT12_OK\n");
+}

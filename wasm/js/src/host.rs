@@ -246,6 +246,21 @@ pub fn host_stash_cqes(cqes: &[GuestCqe]) {
     });
 }
 
+/// Pushes undispatched async CQEs back onto the front of the stash queue in
+/// their original FIFO order so they are delivered before any newer CQEs
+/// stashed during an earlier callback.
+pub fn host_unstash_cqes_front(cqes: &[GuestCqe]) {
+    if cqes.is_empty() {
+        return;
+    }
+    STASHED_CQES.with(|q| {
+        let mut q = q.borrow_mut();
+        for &cqe in cqes.iter().rev() {
+            q.push_front(cqe);
+        }
+    });
+}
+
 /// Drains any async event-loop CQEs stashed while synchronous ring calls were
 /// waiting for their own completions.
 pub fn host_drain_stashed_cqes(out: &mut Vec<GuestCqe>) {
@@ -1308,4 +1323,40 @@ pub unsafe fn call_compiled_js(
     _env_ref: u32,
 ) -> i32 {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unstash_cqes_front_preserves_fifo_order_ahead_of_newer_completions() {
+        let mut drained = Vec::new();
+        host_drain_stashed_cqes(&mut drained);
+        drained.clear();
+
+        // Newer completion C stashed during callback A.
+        host_stash_cqes(&[GuestCqe {
+            user_data: 3,
+            status: 30,
+            aux: 0,
+        }]);
+        // Undispatched remainder [B1, B2] re-stashed at front on early exit.
+        host_unstash_cqes_front(&[
+            GuestCqe {
+                user_data: 1,
+                status: 10,
+                aux: 0,
+            },
+            GuestCqe {
+                user_data: 2,
+                status: 20,
+                aux: 0,
+            },
+        ]);
+
+        host_drain_stashed_cqes(&mut drained);
+        let ids: Vec<u64> = drained.iter().map(|c| c.user_data).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
 }
