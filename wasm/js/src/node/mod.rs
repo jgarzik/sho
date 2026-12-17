@@ -262,9 +262,10 @@ pub struct NodeState {
     /// Uncaught exception captured during a nested microtask/`nextTick` drain
     /// to be surfaced by `drive_node_event_loop`.
     pub uncaught_error: Option<JsValue>,
-    /// Rejected promises that had no handler when rejected; inspected at the
-    /// end of each microtask checkpoint.
-    pub unhandled_rejections: Vec<GcRef>,
+    /// Rejected promises that had no handler when rejected; inspected one by
+    /// one at the end of each microtask checkpoint so remaining entries stay
+    /// GC-rooted while listeners execute.
+    pub unhandled_rejections: VecDeque<GcRef>,
 }
 
 impl NodeState {
@@ -305,7 +306,7 @@ impl NodeState {
             entry_ran: false,
             loaded_bundles: 0,
             uncaught_error: None,
-            unhandled_rejections: Vec::new(),
+            unhandled_rejections: VecDeque::new(),
         }
     }
 
@@ -900,42 +901,48 @@ fn invoke_node_bool_hook(rt: &mut Runtime, name: &str, args: &[JsValue]) -> JsRe
 }
 
 /// Drains `process.nextTick`, microtasks, deferred uncaught microtask/`nextTick`
-/// errors, and unhandled promise rejections at a turn checkpoint.
+/// errors, and unhandled promise rejections in a unified turn loop.
 fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
-    drain_next_ticks(rt)?;
-    rt.drain_microtasks();
-    if rt.is_exiting() {
-        return Ok(());
-    }
-    if let Some(err) = rt.node.as_mut().and_then(|n| n.uncaught_error.take()) {
-        let saved_sp = rt.shadow.sp();
-        let _ = rt.shadow.push(err);
-        let handled = invoke_node_bool_hook(rt, "emitUncaughtException", &[err]);
-        rt.shadow.pop_to(saved_sp);
+    loop {
         if rt.is_exiting() {
             return Ok(());
         }
-        if !handled? {
-            rt.pending_exception = err;
-            return Err(JsThrow);
+        if let Err(JsThrow) = drain_next_ticks(rt) {
+            if rt.is_exiting() {
+                return Ok(());
+            }
+            let err = rt.take_exception();
+            if let Some(node) = rt.node.as_mut()
+                && node.uncaught_error.is_none()
+            {
+                node.uncaught_error = Some(err);
+            }
         }
-        drain_next_ticks(rt)?;
         rt.drain_microtasks();
         if rt.is_exiting() {
             return Ok(());
         }
-    }
-    // Check promises rejected without a handler at the end of this microtask checkpoint.
-    loop {
-        let pending = rt
+        if let Some(err) = rt.node.as_mut().and_then(|n| n.uncaught_error.take()) {
+            let saved_sp = rt.shadow.sp();
+            let _ = rt.shadow.push(err);
+            let handled = invoke_node_bool_hook(rt, "emitUncaughtException", &[err]);
+            rt.shadow.pop_to(saved_sp);
+            if rt.is_exiting() {
+                return Ok(());
+            }
+            if !handled? {
+                rt.pending_exception = err;
+                return Err(JsThrow);
+            }
+            continue;
+        }
+        // Pop one rejected promise at a time so any remaining entries stay
+        // GC-rooted in `NodeState::unhandled_rejections` while JS listeners run.
+        let next_prom = rt
             .node
             .as_mut()
-            .map(|n| std::mem::take(&mut n.unhandled_rejections))
-            .unwrap_or_default();
-        if pending.is_empty() {
-            break;
-        }
-        for prom_ref in pending {
+            .and_then(|n| n.unhandled_rejections.pop_front());
+        if let Some(prom_ref) = next_prom {
             let reason_opt = match &mut rt.heap.get_object_mut(prom_ref).kind {
                 crate::gc::ObjectKind::Promise(p)
                     if p.state == crate::gc::PromiseState::Rejected && !p.handled =>
@@ -945,27 +952,31 @@ fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
                 }
                 _ => None,
             };
-            let Some(reason) = reason_opt else {
-                continue;
-            };
-            let prom_val = JsValue::from_object(prom_ref);
-            let saved_sp = rt.shadow.sp();
-            let _ = rt.shadow.push(reason);
-            let _ = rt.shadow.push(prom_val);
-            let handled = invoke_node_bool_hook(rt, "emitUnhandledRejection", &[reason, prom_val]);
-            rt.shadow.pop_to(saved_sp);
-            if rt.is_exiting() {
-                return Ok(());
+            if let Some(reason) = reason_opt {
+                let prom_val = JsValue::from_object(prom_ref);
+                let saved_sp = rt.shadow.sp();
+                let _ = rt.shadow.push(reason);
+                let _ = rt.shadow.push(prom_val);
+                let handled =
+                    invoke_node_bool_hook(rt, "emitUnhandledRejection", &[reason, prom_val]);
+                rt.shadow.pop_to(saved_sp);
+                if rt.is_exiting() {
+                    return Ok(());
+                }
+                if !handled? {
+                    rt.pending_exception = reason;
+                    return Err(JsThrow);
+                }
             }
-            if !handled? {
-                rt.pending_exception = reason;
-                return Err(JsThrow);
-            }
-            drain_next_ticks(rt)?;
-            rt.drain_microtasks();
-            if rt.is_exiting() {
-                return Ok(());
-            }
+            continue;
+        }
+        let has_more = rt.node.as_ref().is_some_and(|n| {
+            !n.next_tick_queue.is_empty()
+                || n.uncaught_error.is_some()
+                || !n.unhandled_rejections.is_empty()
+        }) || !rt.microtasks.is_empty();
+        if !has_more {
+            break;
         }
     }
     Ok(())

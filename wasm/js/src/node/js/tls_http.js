@@ -473,7 +473,10 @@
       }
       if (!this._headers.has('host')) {
         const defaultPort = isHttps ? 443 : 80;
-        this.setHeader('Host', this.port === defaultPort ? this.host : `${this.host}:${this.port}`);
+        const hostHdr = this.host.includes(':') && !this.host.startsWith('[')
+          ? `[${this.host}]`
+          : this.host;
+        this.setHeader('Host', this.port === defaultPort ? hostHdr : `${hostHdr}:${this.port}`);
       }
       if (!this._headers.has('connection')) this.setHeader('Connection', 'close');
       this._bodyChunks = [];

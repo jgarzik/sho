@@ -382,8 +382,10 @@ impl ZlibStreamSession {
     }
 }
 
+const MAX_WORKER_OUTBOUND_QUEUE: usize = 1024;
+
 struct SpawnedWorker {
-    to_worker_queue: mpsc::Sender<Vec<u8>>,
+    to_worker_queue: mpsc::SyncSender<Vec<u8>>,
     handle: Option<DomainHandle>,
     finished: Arc<AtomicBool>,
 }
@@ -826,10 +828,11 @@ impl HostServiceBroker {
             from_worker_tx,
         )?;
 
-        // Dedicated host-side outbound message pump so `worker.postMessage` can
-        // queue >64 messages before a booting worker drains them without blocking
-        // the broker thread or throwing `ChannelError::Full`.
-        let (to_worker_queue, to_worker_rx) = mpsc::channel::<Vec<u8>>();
+        // Dedicated bounded host-side outbound message pump so `worker.postMessage`
+        // can burst >64 messages before a booting worker drains them without
+        // blocking the broker thread or allowing unbounded host heap growth.
+        let (to_worker_queue, to_worker_rx) =
+            mpsc::sync_channel::<Vec<u8>>(MAX_WORKER_OUTBOUND_QUEUE);
         std::thread::Builder::new()
             .name(format!("shojs-worker-tx-{worker_id}"))
             .spawn(move || {
@@ -900,8 +903,15 @@ impl HostServiceBroker {
             .get(&worker_id)
             .ok_or_else(|| format!("unknown worker id {worker_id}"))?;
         w.to_worker_queue
-            .send(msg.to_vec())
-            .map_err(|_| "worker postMessage failed: worker channel closed".to_owned())?;
+            .try_send(msg.to_vec())
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => {
+                    "worker postMessage failed: outbound queue full".to_owned()
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    "worker postMessage failed: worker channel closed".to_owned()
+                }
+            })?;
         Ok(Vec::new())
     }
 

@@ -10,7 +10,7 @@
   // TypedArrays, ArrayBuffer, DataView, and shared/cyclic object graphs).
   // -------------------------------------------------------------------------
   const SC_MAGIC = '__SHO_SC1__:';
-  const TYPED_ARRAY_CTORS = {
+  const TYPED_ARRAY_CTORS = Object.assign(Object.create(null), {
     Uint8Array: g.Uint8Array,
     Int8Array: g.Int8Array,
     Uint8ClampedArray: g.Uint8ClampedArray,
@@ -22,7 +22,7 @@
     Float64Array: g.Float64Array,
     BigInt64Array: g.BigInt64Array,
     BigUint64Array: g.BigUint64Array,
-  };
+  });
 
   function serializeStructured(root) {
     const seen = new Map();
@@ -47,7 +47,8 @@
       nodes.push(null);
       let node;
       if (val instanceof Date) {
-        node = { $t: 'date', v: val.getTime() };
+        const t = val.getTime();
+        node = { $t: 'date', v: Number.isNaN(t) ? null : t };
       } else if (val instanceof RegExp) {
         node = { $t: 're', s: val.source, f: val.flags };
       } else if (val instanceof Error) {
@@ -118,7 +119,11 @@
       if (!n) return undefined;
       hasCache[id] = true;
       switch (n.$t) {
-        case 'date': { const d = new Date(n.v); cache[id] = d; return d; }
+        case 'date': {
+          const d = n.v === null ? new Date(NaN) : new Date(n.v);
+          cache[id] = d;
+          return d;
+        }
         case 're': { const r = new RegExp(n.s, n.f); cache[id] = r; return r; }
         case 'err': {
           const e = new Error(n.message);
@@ -173,7 +178,18 @@
         case 'obj': {
           const o = {};
           cache[id] = o;
-          for (const [k, v] of n.e) o[k] = decode(v);
+          for (const [k, v] of n.e) {
+            if (k === '__proto__') {
+              Object.defineProperty(o, k, {
+                value: decode(v),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
+            } else {
+              o[k] = decode(v);
+            }
+          }
           return o;
         }
         default:
@@ -242,7 +258,9 @@
       super();
       this._refed = true;
       const isEval = Boolean(opts.eval);
-      const codeOrPath = isEval ? String(filename) : (filename instanceof g.URL ? internal.loadBuiltin('url').fileURLToPath(filename) : String(filename));
+      const codeOrPath = isEval || typeof filename === 'string'
+        ? String(filename)
+        : (filename instanceof g.URL ? internal.loadBuiltin('url').fileURLToPath(filename) : String(filename));
       const wdWire = opts.workerData === undefined ? 'null' : serializeStructured(opts.workerData);
       this.threadId = b.workerSpawn(isEval, codeOrPath, wdWire);
       workersById.set(this.threadId, this);

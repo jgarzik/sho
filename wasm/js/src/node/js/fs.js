@@ -8,8 +8,9 @@
   // node:fs & node:fs/promises (directly over shoken OP_FS_* ring ops)
   // -------------------------------------------------------------------------
   function toPathStr(p) {
-    if (p instanceof g.URL) return internal.loadBuiltin('url').fileURLToPath(p);
+    if (typeof p === 'string') return p;
     if (Buffer.isBuffer(p)) return p.toString('utf8');
+    if (p instanceof g.URL) return internal.loadBuiltin('url').fileURLToPath(p);
     return String(p);
   }
 
@@ -123,7 +124,7 @@
       err.path = target;
       throw err;
     }
-    const info = b.osInfo();
+    const info = internal.getOsInfo();
     const uid = info && typeof info.uid === 'number' ? info.uid : -1;
     const gid = info && typeof info.gid === 'number' ? info.gid : -1;
     const perms = st.mode & 0o777;
@@ -378,6 +379,10 @@
       write(chunk, _enc, cb) {
         ensureOpen((err) => {
           if (err) { cb(err); return; }
+          if (fd === null || openState !== 'open') {
+            cb(new Error('Write stream closed'));
+            return;
+          }
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           let off = 0;
           const writeNext = () => {

@@ -482,6 +482,7 @@ fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy, String> {
             continue;
         }
         if let Some((ip_part, port_str)) = s.rsplit_once(':')
+            && ((s.starts_with('[') && ip_part.ends_with(']')) || !ip_part.contains(':'))
             && let Ok(port) = port_str.parse::<u16>()
             && let Ok(ip) = ip_part.trim_matches(['[', ']']).parse::<IpAddr>()
         {
@@ -1749,6 +1750,18 @@ mod tests {
             IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
             53
         ));
+
+        // Unbracketed IPv6 with numeric trailing hextet must parse as full IPv6
+        // (port = None), while bracketed `[addr]:port` scopes to that port.
+        let v6_pol = build_net_policy_from_rules(&[
+            "2001:db8::1:2".to_owned(),
+            "[2001:db8::3]:443".to_owned(),
+        ])
+        .unwrap();
+        assert!(v6_pol.allows_ip_connect(true, "2001:db8::1:2".parse().unwrap(), 8080));
+        assert!(!v6_pol.allows_ip_connect(true, "2001:db8::1".parse().unwrap(), 2));
+        assert!(v6_pol.allows_ip_connect(true, "2001:db8::3".parse().unwrap(), 443));
+        assert!(!v6_pol.allows_ip_connect(true, "2001:db8::3".parse().unwrap(), 80));
     }
 
     #[test]

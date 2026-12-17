@@ -74,11 +74,11 @@ same x86-64-v3 Linux host (`shojs` release vs `node v26.15.0`):
 
 | Workload | `shojs` (ms) | `node` (ms) | `shojs / node` |
 | :--- | ---: | ---: | ---: |
-| Cold startup (`print ok`) | 21.53 | 17.42 | 1.24x |
-| JS compute + JSON (5k objects) | 30.72 | 24.46 | 1.26x |
-| FS sync write/read/rm (100 files) | 51.41 | 22.91 | 2.24x |
-| Crypto SHA-256 + Zlib gzip (50x) | 27.75 | 28.77 | 0.96x |
-| HTTP/1.1 loopback server + `fetch` (50 reqs) | 88.09 | 70.93 | 1.24x |
+| Cold startup (`print ok`) | 24.90 | 17.93 | 1.39x |
+| JS compute + JSON (5k objects) | 27.26 | 24.25 | 1.12x |
+| FS sync write/read/rm (100 files) | 41.26 | 18.76 | 2.20x |
+| Crypto SHA-256 + Zlib gzip (50x) | 27.82 | 25.32 | 1.10x |
+| HTTP/1.1 loopback server + `fetch` (50 reqs) | 83.79 | 66.36 | 1.26x |
 
 ### Cold CLI and steady JS
 

@@ -1753,4 +1753,89 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
         String::from_utf8_lossy(&mega_out.stderr)
     );
     assert_eq!(String::from_utf8(mega_out.stdout).unwrap(), "ALL_24_OK\n");
+
+    // Fresh-eyes review regressions:
+    // - `fs.accessSync` honors owner-only 0o600 permissions via `internal.getOsInfo()`.
+    // - `process.nextTick` throw fires `uncaughtException`.
+    // - Multiple queued unhandled rejections stay GC-rooted across GC churn.
+    // - Overridden lazy Web global is not clobbered when a sibling global loads.
+    // - Structured clone preserves `Invalid Date` and `__proto__` as own property.
+    let owner_only = tmp.path().join("owner_only.txt");
+    fs::write(&owner_only, b"secret").unwrap();
+    fs::set_permissions(&owner_only, fs::Permissions::from_mode(0o600)).unwrap();
+    let fe_script = tmp.path().join("fresh_eyes_extra.js");
+    fs::write(
+        &fe_script,
+        format!(
+            r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {{ Worker }} = require('node:worker_threads');
+
+// 1. Lazy Web global override is preserved when sibling global in same bundle loads.
+const mockFetch = () => 'MOCK';
+globalThis.fetch = mockFetch;
+const h = new Headers({{ 'x-test': '1' }});
+assert.strictEqual(h.get('x-test'), '1');
+assert.strictEqual(globalThis.fetch, mockFetch);
+
+// 2. Owner-only 0o600 file passes R_OK | W_OK in `fs.accessSync`.
+fs.accessSync({owner_only:?}, fs.constants.R_OK | fs.constants.W_OK);
+
+// 3. Direct `process.nextTick` throw invokes `uncaughtException`.
+let caughtNt = null;
+process.on('uncaughtException', (err) => {{ caughtNt = err.message; }});
+process.nextTick(() => {{ throw new Error('nt-boom'); }});
+
+// 4. Multiple unhandled rejections stay GC-rooted while listener allocates heavily.
+const rejectedReasons = [];
+process.on('unhandledRejection', (reason) => {{
+  rejectedReasons.push(String(reason));
+  const churn = [];
+  for (let i = 0; i < 4000; i++) churn.push({{ i, s: 'gc-pressure-' + i }});
+}});
+Promise.reject('ur-1');
+Promise.reject('ur-2');
+Promise.reject('ur-3');
+
+// 5. Structured clone preserves Invalid Date and `__proto__` own property.
+const w = new Worker(`
+  const {{ parentPort }} = require('node:worker_threads');
+  parentPort.on('message', (msg) => {{
+    parentPort.postMessage({{
+      badDateNaN: msg.d instanceof Date && Number.isNaN(msg.d.getTime()),
+      hasOwnProto: Object.prototype.hasOwnProperty.call(msg.o, '__proto__'),
+      ownProtoVal: msg.o['__proto__'] && msg.o['__proto__'].polluted,
+      protoUntouched: Object.getPrototypeOf(msg.o) === Object.prototype,
+    }});
+    parentPort.close();
+  }});
+`, {{ eval: true }});
+const payload = {{ d: new Date(NaN), o: Object.defineProperty({{}}, '__proto__', {{ value: {{ polluted: 42 }}, enumerable: true, writable: true, configurable: true }}) }};
+w.postMessage(payload);
+w.on('message', (res) => {{
+  assert.strictEqual(res.badDateNaN, true);
+  assert.strictEqual(res.hasOwnProto, true);
+  assert.strictEqual(res.ownProtoVal, 42);
+  assert.strictEqual(res.protoUntouched, true);
+  assert.strictEqual(caughtNt, 'nt-boom');
+  assert.deepStrictEqual(rejectedReasons, ['ur-1', 'ur-2', 'ur-3']);
+  console.log('FRESH_EYES_EXTRA_OK');
+}});
+"#,
+            owner_only = owner_only.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let fe_out = run_shojs(&[fe_script.to_str().unwrap()], None);
+    assert!(
+        fe_out.status.success(),
+        "fresh_eyes_extra failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fe_out.stdout),
+        String::from_utf8_lossy(&fe_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(fe_out.stdout).unwrap(),
+        "FRESH_EYES_EXTRA_OK\n"
+    );
 }

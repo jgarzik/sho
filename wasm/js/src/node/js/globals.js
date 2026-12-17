@@ -1076,15 +1076,33 @@
   // -------------------------------------------------------------------------
   // Lazy Web Platform Globals (compiled only on first property access)
   // -------------------------------------------------------------------------
+  const lazyGlobalGetters = Object.create(null);
+  internal.installLazyGlobal = function installLazyGlobal(name, val) {
+    const expected = lazyGlobalGetters[name];
+    if (!expected) return;
+    delete lazyGlobalGetters[name];
+    const desc = Object.getOwnPropertyDescriptor(g, name);
+    if (desc && desc.get === expected) {
+      Object.defineProperty(g, name, {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  };
   function defineLazyGlobal(name, bundleId) {
+    const getter = function lazyGlobalGet() {
+      b.ensureBundleLoaded(bundleId);
+      return g[name];
+    };
+    lazyGlobalGetters[name] = getter;
     Object.defineProperty(g, name, {
       configurable: true,
       enumerable: true,
-      get() {
-        b.ensureBundleLoaded(bundleId);
-        return g[name];
-      },
+      get: getter,
       set(val) {
+        delete lazyGlobalGetters[name];
         Object.defineProperty(g, name, {
           value: val,
           writable: true,

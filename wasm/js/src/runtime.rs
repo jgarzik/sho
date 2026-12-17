@@ -7483,7 +7483,7 @@ impl Runtime {
             && let Some(node) = self.node.as_mut()
             && !node.exited
         {
-            node.unhandled_rejections.push(promise);
+            node.unhandled_rejections.push_back(promise);
         }
         for reaction in reactions {
             self.microtasks.push_back(Microtask::Reaction {

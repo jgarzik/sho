@@ -6,7 +6,7 @@
   // -------------------------------------------------------------------------
   // atob / btoa / TextEncoder / TextDecoder
   // -------------------------------------------------------------------------
-  g.btoa = function btoa(str) {
+  function btoa(str) {
     const s = String(str);
     const bytes = new Uint8Array(s.length);
     for (let i = 0; i < s.length; i++) {
@@ -16,7 +16,7 @@
     }
     return b.decodeBytes(bytes, 0, bytes.length, 'base64');
   };
-  g.atob = function atob(str) {
+  function atob(str) {
     const cleaned = String(str).replace(/[\t\n\f\r ]+/g, '');
     if (cleaned.length % 4 === 1 || /[^A-Za-z0-9+/=]/.test(cleaned)) {
       throw new Error('InvalidCharacterError: Invalid base64 string');
@@ -181,8 +181,10 @@
       return out;
     }
   }
-  g.TextEncoder = TextEncoder;
-  g.TextDecoder = TextDecoder;
+  internal.installLazyGlobal('btoa', btoa);
+  internal.installLazyGlobal('atob', atob);
+  internal.installLazyGlobal('TextEncoder', TextEncoder);
+  internal.installLazyGlobal('TextDecoder', TextDecoder);
 
   // -------------------------------------------------------------------------
   // URL & URLSearchParams (WHATWG)
@@ -488,13 +490,13 @@
       try { return new URL(url, base); } catch (_) { return null; }
     }
   }
-  g.URL = URL;
-  g.URLSearchParams = URLSearchParams;
+  internal.installLazyGlobal('URL', URL);
+  internal.installLazyGlobal('URLSearchParams', URLSearchParams);
 
   // -------------------------------------------------------------------------
   // structuredClone
   // -------------------------------------------------------------------------
-  g.structuredClone = function structuredClone(value) {
+  function structuredClone(value) {
     const seen = new Map();
     function clone(v) {
       if (v === null || typeof v !== 'object') {
@@ -658,11 +660,12 @@
     constructor() { this.signal = new AbortSignal(); }
     abort(reason) { this.signal._triggerAbort(reason); }
   }
-  g.Event = Event;
-  g.CustomEvent = CustomEvent;
-  g.EventTarget = EventTarget;
-  g.AbortSignal = AbortSignal;
-  g.AbortController = AbortController;
+  internal.installLazyGlobal('structuredClone', structuredClone);
+  internal.installLazyGlobal('Event', Event);
+  internal.installLazyGlobal('CustomEvent', CustomEvent);
+  internal.installLazyGlobal('EventTarget', EventTarget);
+  internal.installLazyGlobal('AbortSignal', AbortSignal);
+  internal.installLazyGlobal('AbortController', AbortController);
 
   // -------------------------------------------------------------------------
   // performance global
@@ -712,5 +715,5 @@
     },
     toJSON() { return { timeOrigin: this.timeOrigin }; },
   };
-  g.performance = performanceObj;
+  internal.installLazyGlobal('performance', performanceObj);
 });

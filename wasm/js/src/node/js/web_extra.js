@@ -172,8 +172,8 @@
       return typedArray;
     },
   };
-  g.crypto = webCrypto;
-  g.CryptoKey = CryptoKey;
+  internal.installLazyGlobal('crypto', webCrypto);
+  internal.installLazyGlobal('CryptoKey', CryptoKey);
   internal.webCrypto = webCrypto;
 
   // -------------------------------------------------------------------------
@@ -360,11 +360,11 @@
       });
     }
   }
-  g.ReadableStream = ReadableStream;
-  g.WritableStream = WritableStream;
-  g.TransformStream = TransformStream;
-  g.CountQueuingStrategy = CountQueuingStrategy;
-  g.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
+  internal.installLazyGlobal('ReadableStream', ReadableStream);
+  internal.installLazyGlobal('WritableStream', WritableStream);
+  internal.installLazyGlobal('TransformStream', TransformStream);
+  internal.installLazyGlobal('CountQueuingStrategy', CountQueuingStrategy);
+  internal.installLazyGlobal('ByteLengthQueuingStrategy', ByteLengthQueuingStrategy);
 
   // -------------------------------------------------------------------------
   // Fetch API (`Headers`, `Request`, `Response`, `fetch`)
@@ -496,14 +496,14 @@
       return r;
     }
   }
-  g.Headers = Headers;
-  g.Request = Request;
-  g.Response = Response;
-  g.fetch = async function fetch(input, init) {
+  internal.installLazyGlobal('Headers', Headers);
+  internal.installLazyGlobal('Request', Request);
+  internal.installLazyGlobal('Response', Response);
+  internal.installLazyGlobal('fetch', async function fetch(input, init) {
     if (typeof internal.fetchTransport !== 'function') {
       // Lazily load http module which wires `internal.fetchTransport`.
       internal.loadBuiltin('http');
     }
     return internal.fetchTransport(input, init);
-  };
+  });
 });
