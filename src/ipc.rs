@@ -1259,6 +1259,98 @@ impl CapTable {
         }
     }
 
+    /// Clones the `Arc<OwnedFd>` and effective [`Rights`] of a directory capability.
+    pub(crate) fn get_dir_fd(
+        &self,
+        handle: CapHandle,
+        required: Rights,
+    ) -> Result<(Arc<OwnedFd>, Rights), CapError> {
+        let slot = self.validate_slot(handle, required)?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::Dir(fd) => Ok((Arc::clone(fd), slot.rights)),
+            _ => Err(CapError::WrongResourceType),
+        }
+    }
+
+    /// Clones the `Arc<OwnedFd>` of a readable/writable file or pipe capability.
+    pub(crate) fn get_stream_fd(
+        &self,
+        handle: CapHandle,
+        required: Rights,
+    ) -> Result<Arc<OwnedFd>, CapError> {
+        let slot = self.validate_slot(handle, required)?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::File(fd) | CapResource::Pipe(fd) => Ok(Arc::clone(fd)),
+            _ => Err(CapError::WrongResourceType),
+        }
+    }
+
+    /// Clones the `Arc<OwnedFd>` of a directory or file capability (for `stat`/`fsync`).
+    pub(crate) fn get_fs_fd(
+        &self,
+        handle: CapHandle,
+        required: Rights,
+    ) -> Result<(Arc<OwnedFd>, bool), CapError> {
+        let slot = self.validate_slot(handle, required)?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::Dir(fd) => Ok((Arc::clone(fd), true)),
+            CapResource::File(fd) => Ok((Arc::clone(fd), false)),
+            _ => Err(CapError::WrongResourceType),
+        }
+    }
+
+    /// Removes and returns an OS descriptor resource for explicit `OP_IO_CLOSE`.
+    pub(crate) fn take_os_fd_for_close(
+        &mut self,
+        handle: CapHandle,
+    ) -> Result<Option<OwnedFd>, CapError> {
+        if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
+            return Err(CapError::InvalidHandle);
+        }
+        let slot_idx = handle.slot();
+        let slot = self
+            .slots
+            .get_mut(slot_idx)
+            .ok_or(CapError::InvalidHandle)?;
+        if slot.retired || slot.generation != handle.generation() || slot.resource.is_none() {
+            return Err(CapError::StaleHandle);
+        }
+        if matches!(slot.resource.as_ref(), Some(CapResource::Channel(_))) {
+            return Err(CapError::WrongResourceType);
+        }
+        let res = slot.resource.take().expect("checked present");
+        let is_proc = res.is_process();
+        slot.rights = Rights::NONE;
+        if slot.generation >= 0x7fff {
+            slot.retired = true;
+        } else {
+            slot.generation += 1;
+            self.free_slots.push(slot_idx as u16);
+        }
+        self.open_fds = self.open_fds.saturating_sub(1);
+        if is_proc {
+            self.active_children = self.active_children.saturating_sub(1);
+        }
+        if self.stdin == Some(handle) {
+            self.stdin = None;
+        }
+        if self.stdout == Some(handle) {
+            self.stdout = None;
+        }
+        if self.stderr == Some(handle) {
+            self.stderr = None;
+        }
+        let arc_fd = match res {
+            CapResource::Dir(fd)
+            | CapResource::File(fd)
+            | CapResource::Pipe(fd)
+            | CapResource::Socket { fd, .. }
+            | CapResource::Process { pidfd: fd, .. } => fd,
+            CapResource::Channel(_) => unreachable!(),
+        };
+        Ok(Arc::try_unwrap(arc_fd).ok())
+    }
+
     /// Revokes `handle`, closing its resource and advancing the slot generation
     /// (retiring the slot permanently when its 15-bit generation is exhausted).
     pub fn revoke(&mut self, handle: CapHandle) -> Result<(), CapError> {

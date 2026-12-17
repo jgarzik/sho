@@ -43,11 +43,23 @@ const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
 // Opcodes (`enum io_uring_op`).
 #[cfg(test)]
 const IORING_OP_NOP: u8 = 0;
+const IORING_OP_FSYNC: u8 = 3;
 #[cfg(test)]
 const IORING_OP_POLL_ADD: u8 = 6;
 const IORING_OP_TIMEOUT: u8 = 11;
 const IORING_OP_ASYNC_CANCEL: u8 = 14;
+const IORING_OP_CLOSE: u8 = 19;
+const IORING_OP_STATX: u8 = 21;
+const IORING_OP_READ: u8 = 22;
+const IORING_OP_WRITE: u8 = 23;
+const IORING_OP_OPENAT2: u8 = 28;
+const IORING_OP_RENAMEAT: u8 = 35;
+const IORING_OP_UNLINKAT: u8 = 36;
+const IORING_OP_MKDIRAT: u8 = 37;
 const IORING_OP_MSG_RING: u8 = 40;
+
+/// `IORING_OP_FSYNC` flag for `fdatasync(2)`.
+pub(crate) const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
 
 // `IORING_OP_MSG_RING` command type (`sqe.addr`).
 const IORING_MSG_DATA: u64 = 0;
@@ -488,6 +500,191 @@ impl IoUring {
             opcode: IORING_OP_ASYNC_CANCEL,
             addr: target_user_data,
             op_flags: IORING_ASYNC_CANCEL_USERDATA,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_OPENAT2` opening `path` beneath `dir_fd` with `how`.
+    ///
+    /// # Safety
+    /// `path` and `how` must remain valid at stable addresses until the CQE is reaped.
+    pub unsafe fn push_openat2(
+        &mut self,
+        dir_fd: RawFd,
+        path: *const libc::c_char,
+        how: *const crate::io::OpenHow,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_OPENAT2,
+            fd: dir_fd,
+            addr: path as u64,
+            len: std::mem::size_of::<crate::io::OpenHow>() as u32,
+            off_or_addr2: how as u64,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_READ` into `buf[..len]` at `offset` (`u64::MAX` = current fd offset).
+    ///
+    /// # Safety
+    /// `buf` must remain valid writable memory for `len` bytes and `fd` must stay open
+    /// until the CQE is reaped.
+    pub unsafe fn push_read(
+        &mut self,
+        fd: RawFd,
+        buf: *mut u8,
+        len: u32,
+        offset: u64,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_READ,
+            fd,
+            addr: buf as u64,
+            len,
+            off_or_addr2: offset,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_WRITE` from `buf[..len]` at `offset` (`u64::MAX` = current fd offset).
+    ///
+    /// # Safety
+    /// `buf` must remain valid readable memory for `len` bytes and `fd` must stay open
+    /// until the CQE is reaped.
+    pub unsafe fn push_write(
+        &mut self,
+        fd: RawFd,
+        buf: *const u8,
+        len: u32,
+        offset: u64,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_WRITE,
+            fd,
+            addr: buf as u64,
+            len,
+            off_or_addr2: offset,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_STATX` writing into `statx_buf`.
+    ///
+    /// # Safety
+    /// `path` and `statx_buf` must remain valid at stable addresses and `dir_fd`
+    /// must stay open until the CQE is reaped.
+    pub unsafe fn push_statx(
+        &mut self,
+        dir_fd: RawFd,
+        path: *const libc::c_char,
+        at_flags: u32,
+        mask: u32,
+        statx_buf: *mut libc::statx,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_STATX,
+            fd: dir_fd,
+            addr: path as u64,
+            len: mask,
+            off_or_addr2: statx_buf as u64,
+            op_flags: at_flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_MKDIRAT`.
+    ///
+    /// # Safety
+    /// `path` must remain valid and `dir_fd` must stay open until the CQE is reaped.
+    pub unsafe fn push_mkdirat(
+        &mut self,
+        dir_fd: RawFd,
+        path: *const libc::c_char,
+        mode: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_MKDIRAT,
+            fd: dir_fd,
+            addr: path as u64,
+            len: mode,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_RENAMEAT`.
+    ///
+    /// # Safety
+    /// `old_path` and `new_path` must remain valid and both dir fds must stay open
+    /// until the CQE is reaped.
+    pub unsafe fn push_renameat(
+        &mut self,
+        old_dir_fd: RawFd,
+        old_path: *const libc::c_char,
+        new_dir_fd: RawFd,
+        new_path: *const libc::c_char,
+        flags: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_RENAMEAT,
+            fd: old_dir_fd,
+            addr: old_path as u64,
+            len: new_dir_fd as u32,
+            off_or_addr2: new_path as u64,
+            op_flags: flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_UNLINKAT`.
+    ///
+    /// # Safety
+    /// `path` must remain valid and `dir_fd` must stay open until the CQE is reaped.
+    pub unsafe fn push_unlinkat(
+        &mut self,
+        dir_fd: RawFd,
+        path: *const libc::c_char,
+        flags: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_UNLINKAT,
+            fd: dir_fd,
+            addr: path as u64,
+            op_flags: flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_FSYNC` on `fd`.
+    pub fn push_fsync(&mut self, fd: RawFd, flags: u32, user_data: u64) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_FSYNC,
+            fd,
+            op_flags: flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_CLOSE` on `fd` (ownership of `fd` transfers to the kernel).
+    pub fn push_close(&mut self, fd: RawFd, user_data: u64) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_CLOSE,
+            fd,
             user_data,
             ..IoUringSqe::default()
         })

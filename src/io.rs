@@ -3,7 +3,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -11,11 +11,20 @@ use std::path::Path;
 pub(crate) const SYS_OPENAT2: libc::c_long = 437;
 /// Linux x86-64 `pidfd_send_signal(2)` syscall number (`asm/unistd_64.h`).
 pub(crate) const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
+/// Linux x86-64 `getdents64(2)` syscall number (`asm/unistd_64.h`).
+const SYS_GETDENTS64: libc::c_long = 217;
 
 /// `open_how.resolve`: block `..`, absolute paths, and symlink escapes outside `dirfd`.
 pub(crate) const RESOLVE_BENEATH: u64 = 0x08;
 /// `open_how.resolve`: block traversal through `/proc`-style magic links.
 pub(crate) const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+/// `open_how.resolve`: block traversal through any symlink.
+pub(crate) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+
+/// Maximum UTF-8 path byte length accepted on `OP_FS_*` descriptors.
+pub(crate) const MAX_FS_PATH_BYTES: usize = 4096;
+/// Compact little-endian `OP_FS_STAT` output record size in bytes.
+pub(crate) const FS_STAT_RECORD_BYTES: usize = 88;
 
 /// Linux `struct open_how` (exact 24-byte ABI layout from `linux/openat2.h`).
 #[repr(C)]
@@ -142,6 +151,172 @@ pub(crate) fn openat2_raw(dir_fd: RawFd, path: &CString, how: &OpenHow) -> Resul
         // SAFETY: `openat2` returned a valid owned file descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
     }
+}
+
+/// Validates a relative guest path (no NUL, non-empty, `<= MAX_FS_PATH_BYTES`,
+/// no leading `/`) and returns a `CString`.
+pub(crate) fn validate_guest_rel_path(path: &[u8]) -> Result<CString, i32> {
+    if path.is_empty() || path.len() > MAX_FS_PATH_BYTES {
+        return Err(libc::EINVAL);
+    }
+    if path[0] == b'/' {
+        return Err(libc::EXDEV);
+    }
+    CString::new(path).map_err(|_| libc::EINVAL)
+}
+
+/// Resolves the parent directory of `rel_path` strictly beneath `dir_fd` via
+/// Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | O_PATH | O_DIRECTORY)`,
+/// returning `(optional_parent_fd, leaf_basename)`.
+///
+/// Guarantees that symlinks, `..`, or absolute prefixes cannot escape `dir_fd`
+/// even for syscalls (`mkdirat`, `unlinkat`, `renameat`, `statx`) that lack a
+/// native `RESOLVE_BENEATH` flag.
+pub(crate) fn resolve_parent_beneath(
+    dir_fd: RawFd,
+    rel_path: &[u8],
+) -> Result<(Option<OwnedFd>, CString), i32> {
+    let trimmed = rel_path.strip_suffix(b"/").unwrap_or(rel_path);
+    if trimmed.is_empty() || trimmed.len() > MAX_FS_PATH_BYTES {
+        return Err(libc::EINVAL);
+    }
+    if trimmed[0] == b'/' {
+        return Err(libc::EXDEV);
+    }
+    if trimmed.contains(&0) {
+        return Err(libc::EINVAL);
+    }
+    let (parent_bytes, leaf_bytes) = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+        None => (&[][..], trimmed),
+    };
+    if leaf_bytes.is_empty() || leaf_bytes == b"." || leaf_bytes == b".." {
+        return Err(libc::EXDEV);
+    }
+    let leaf = CString::new(leaf_bytes).map_err(|_| libc::EINVAL)?;
+    if parent_bytes.is_empty() {
+        return Ok((None, leaf));
+    }
+    let parent_c = CString::new(parent_bytes).map_err(|_| libc::EINVAL)?;
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+    };
+    let parent_fd = openat2_raw(dir_fd, &parent_c, &how)?;
+    Ok((Some(parent_fd), leaf))
+}
+
+/// Encodes a Linux `libc::statx` into `shoken`'s fixed 88-byte little-endian record:
+/// `size(u64), ino(u64), dev(u64), nlink(u32), mode(u32), uid(u32), gid(u32),
+/// blksize(u32), blocks(u64), mtime_sec(i64), mtime_nsec(u32),
+/// atime_sec(i64), atime_nsec(u32), btime_sec(i64), btime_nsec(u32)`.
+pub(crate) fn encode_statx_record(stx: &libc::statx) -> [u8; FS_STAT_RECORD_BYTES] {
+    let mut out = [0u8; FS_STAT_RECORD_BYTES];
+    let dev = ((u64::from(stx.stx_dev_major)) << 32) | u64::from(stx.stx_dev_minor);
+    out[0..8].copy_from_slice(&stx.stx_size.to_le_bytes());
+    out[8..16].copy_from_slice(&stx.stx_ino.to_le_bytes());
+    out[16..24].copy_from_slice(&dev.to_le_bytes());
+    out[24..28].copy_from_slice(&stx.stx_nlink.to_le_bytes());
+    out[28..32].copy_from_slice(&u32::from(stx.stx_mode).to_le_bytes());
+    out[32..36].copy_from_slice(&stx.stx_uid.to_le_bytes());
+    out[36..40].copy_from_slice(&stx.stx_gid.to_le_bytes());
+    out[40..44].copy_from_slice(&stx.stx_blksize.to_le_bytes());
+    out[44..52].copy_from_slice(&stx.stx_blocks.to_le_bytes());
+    out[52..60].copy_from_slice(&stx.stx_mtime.tv_sec.to_le_bytes());
+    out[60..64].copy_from_slice(&stx.stx_mtime.tv_nsec.to_le_bytes());
+    out[64..72].copy_from_slice(&stx.stx_atime.tv_sec.to_le_bytes());
+    out[72..76].copy_from_slice(&stx.stx_atime.tv_nsec.to_le_bytes());
+    out[76..84].copy_from_slice(&stx.stx_btime.tv_sec.to_le_bytes());
+    out[84..88].copy_from_slice(&stx.stx_btime.tv_nsec.to_le_bytes());
+    out
+}
+
+/// Reads directory entries from `dir_fd` using Linux `getdents64(2)` (skipping `.`
+/// and `..`, starting at entry index `start_index`) and encodes them as compact
+/// little-endian records `[u8 d_type, u8 pad, u16 name_len, u64 ino, name_bytes...]`
+/// up to `max_bytes`. Returns `(encoded_bytes, entry_count)` or `Err(errno)`.
+pub(crate) fn read_dir_entries(
+    dir_fd: RawFd,
+    start_index: u64,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, u32), i32> {
+    // Open an independent directory descriptor via `openat2(dir_fd, ".", O_RDONLY|O_DIRECTORY)`
+    // so concurrent `readdir` calls never clobber the shared dirfd offset!
+    let dot = CString::new(".").unwrap();
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+    };
+    let iter_fd = openat2_raw(dir_fd, &dot, &how)?;
+    let mut raw_buf = vec![0u8; 8192];
+    let mut out = Vec::new();
+    let mut seen: u64 = 0;
+    let mut count: u32 = 0;
+
+    loop {
+        // SAFETY: Valid `getdents64(2)` call into `raw_buf`.
+        let n = unsafe {
+            libc::syscall(
+                SYS_GETDENTS64,
+                iter_fd.as_raw_fd() as libc::c_uint,
+                raw_buf.as_mut_ptr().cast::<libc::c_void>(),
+                raw_buf.len() as libc::c_uint,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        if n == 0 {
+            break;
+        }
+        let n = n as usize;
+        let mut pos = 0usize;
+        while pos + 19 <= n {
+            let d_ino = u64::from_ne_bytes(raw_buf[pos..pos + 8].try_into().unwrap());
+            let d_reclen =
+                u16::from_ne_bytes(raw_buf[pos + 16..pos + 18].try_into().unwrap()) as usize;
+            let d_type = raw_buf[pos + 18];
+            if d_reclen < 19 || pos + d_reclen > n {
+                break;
+            }
+            let name_area = &raw_buf[pos + 19..pos + d_reclen];
+            let name_len = name_area
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_area.len());
+            let name = &name_area[..name_len];
+            pos += d_reclen;
+            if name == b"." || name == b".." {
+                continue;
+            }
+            if seen < start_index {
+                seen += 1;
+                continue;
+            }
+            let rec_len = 12usize.saturating_add(name.len());
+            if name.len() > u16::MAX as usize {
+                continue;
+            }
+            if out.len().saturating_add(rec_len) > max_bytes {
+                if count == 0 {
+                    return Err(-((rec_len.min(i32::MAX as usize)) as i32));
+                }
+                return Ok((out, count));
+            }
+            out.push(d_type);
+            out.push(0u8);
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&d_ino.to_le_bytes());
+            out.extend_from_slice(name);
+            seen += 1;
+            count = count.saturating_add(1);
+        }
+    }
+    Ok((out, count))
 }
 
 #[cfg(test)]
