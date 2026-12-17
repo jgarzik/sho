@@ -4401,6 +4401,54 @@ mod tests {
     }
 
     #[test]
+    fn json_parse_deep_malformed_shadow_stack_invariance_and_proto() {
+        let mut rt = Runtime::new();
+        let malformed_cases = [
+            format!("{}{{", "[".repeat(120)),
+            format!("{}x", "{\"a\":".repeat(127)),
+            format!("{}1", "[".repeat(128)),
+            format!("{}{}", "[".repeat(256), "]".repeat(256)),
+            format!("{}[1,2,3,\"hello\",", "{\"k\":".repeat(64)),
+        ];
+        let base_sp = rt.shadow.sp();
+        for case in &malformed_cases {
+            assert!(json::parse(&mut rt, case).is_err());
+            let exc = rt.take_exception();
+            assert!(
+                rt.format_display(exc).contains("SyntaxError"),
+                "expected SyntaxError for malformed JSON"
+            );
+            assert_eq!(
+                rt.shadow.sp(),
+                base_sp,
+                "shadow stack must unwind completely on JSON.parse error"
+            );
+            rt.gc_collect();
+        }
+
+        // Subsequent valid parse + __proto__ own-data-property safety.
+        let parsed = json::parse(&mut rt, r#"{"__proto__":{"polluted":true},"ok":[1,2]}"#).unwrap();
+        let obj_ref = parsed.as_object_ref().unwrap();
+        let sym_proto = rt.interner.intern("__proto__");
+        assert!(
+            rt.heap
+                .get_object(obj_ref)
+                .lookup_prop(&rt.shapes, sym_proto)
+                .is_some(),
+            "__proto__ must be defined as an own data property"
+        );
+        let sym_polluted = rt.interner.intern("polluted");
+        let obj_proto_val = JsValue::from_object(rt.intrinsics.object_proto);
+        assert!(
+            rt.get_property_sym(obj_proto_val, sym_polluted)
+                .unwrap()
+                .is_undefined(),
+            "Object.prototype must not be polluted"
+        );
+        assert_eq!(rt.shadow.sp(), base_sp);
+    }
+
+    #[test]
     fn ephemeron_weakmap_collects_key_value_cycles_and_preserves_chains() {
         let mut rt = Runtime::new();
         let wm_sym = rt.interner.intern("WeakMap");

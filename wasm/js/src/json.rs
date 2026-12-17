@@ -451,32 +451,29 @@ impl<'a> JsonParser<'a> {
     fn parse_array(&mut self, rt: &mut Runtime) -> Result<JsValue, String> {
         self.pos += 1; // '['
         self.depth += 1;
-        let saved_sp = rt.shadow.sp();
+        let res = self.parse_array_inner(rt);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_array_inner(&mut self, rt: &mut Runtime) -> Result<JsValue, String> {
+        let mut rt = rt.shadow_scope();
         let arr_val = rt.alloc_array(Vec::new());
         if rt.shadow.push(arr_val).is_none() {
-            self.depth -= 1;
             return Err("Shadow stack overflow during JSON.parse".to_owned());
         }
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            self.depth -= 1;
-            rt.shadow.pop_to(saved_sp);
             return Ok(arr_val);
         }
         let arr_ref = arr_val.as_object_ref().expect("array object");
         loop {
-            let elem = match self.parse_value(rt) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.depth -= 1;
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(e);
-                }
-            };
+            let elem = self.parse_value(&mut rt)?;
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
                 elems.push(elem);
             }
+            rt.heap.charge_bytes(8);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -484,66 +481,47 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                _ => {
-                    self.depth -= 1;
-                    rt.shadow.pop_to(saved_sp);
-                    return Err("Expected `,` or `]` in JSON array".to_owned());
-                }
+                _ => return Err("Expected `,` or `]` in JSON array".to_owned()),
             }
         }
-        self.depth -= 1;
-        rt.shadow.pop_to(saved_sp);
         Ok(arr_val)
     }
 
     fn parse_object(&mut self, rt: &mut Runtime) -> Result<JsValue, String> {
         self.pos += 1; // '{'
         self.depth += 1;
-        let saved_sp = rt.shadow.sp();
+        let res = self.parse_object_inner(rt);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_object_inner(&mut self, rt: &mut Runtime) -> Result<JsValue, String> {
+        let mut rt = rt.shadow_scope();
         let obj_val = rt.alloc_ordinary_object();
         if rt.shadow.push(obj_val).is_none() {
-            self.depth -= 1;
             return Err("Shadow stack overflow during JSON.parse".to_owned());
         }
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            self.depth -= 1;
-            rt.shadow.pop_to(saved_sp);
             return Ok(obj_val);
         }
         let obj_ref = obj_val.as_object_ref().expect("ordinary object");
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                self.depth -= 1;
-                rt.shadow.pop_to(saved_sp);
                 return Err("Expected string key in JSON object".to_owned());
             }
-            let sym = match self.parse_string_fast() {
-                Ok(ParsedJsonString::AsciiBorrowed(raw)) => rt.interner.intern(raw),
-                Ok(ParsedJsonString::Owned(k)) => rt.interner.intern_js_string(&k),
-                Err(e) => {
-                    self.depth -= 1;
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(e);
-                }
+            let sym = match self.parse_string_fast()? {
+                ParsedJsonString::AsciiBorrowed(raw) => rt.interner.intern(raw),
+                ParsedJsonString::Owned(k) => rt.interner.intern_js_string(&k),
             };
             self.skip_ws();
             if self.peek() != Some(b':') {
-                self.depth -= 1;
-                rt.shadow.pop_to(saved_sp);
                 return Err("Expected `:` after JSON object key".to_owned());
             }
             self.pos += 1;
-            let val = match self.parse_value(rt) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.depth -= 1;
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(e);
-                }
-            };
+            let val = self.parse_value(&mut rt)?;
             rt.define_own_data_property(obj_ref, sym, val, crate::gc::PropertyAttrs::DATA_DEFAULT);
             self.skip_ws();
             match self.peek() {
@@ -552,15 +530,9 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                _ => {
-                    self.depth -= 1;
-                    rt.shadow.pop_to(saved_sp);
-                    return Err("Expected `,` or `}` in JSON object".to_owned());
-                }
+                _ => return Err("Expected `,` or `}` in JSON object".to_owned()),
             }
         }
-        self.depth -= 1;
-        rt.shadow.pop_to(saved_sp);
         Ok(obj_val)
     }
 
