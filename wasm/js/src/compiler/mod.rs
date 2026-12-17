@@ -277,6 +277,11 @@ pub fn eval_precompiled_script(
     mod_id: u32,
     meta_bytes: &[u8],
 ) -> JsResult<JsValue> {
+    if script_id >= NUM_AOT_NODE_BUNDLES {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error("Invalid precompiled AOT bundle script ID");
+        return Err(JsThrow);
+    }
     let Some(meta) = decode_program_meta(meta_bytes) else {
         let _ = host_module_unload(mod_id);
         rt.throw_range_error("Invalid precompiled AOT bundle metadata");
@@ -365,6 +370,9 @@ pub fn eval_precompiled_script(
     let needed = (script_id as usize) + 1;
     if rt.scripts.len() < needed {
         rt.scripts.resize(needed, None);
+    }
+    if let Some(prev) = rt.scripts[script_id as usize].take() {
+        let _ = host_module_unload(prev.mod_id);
     }
     let entry_slot = funcs[0].table_slot;
     rt.scripts[script_id as usize] = Some(CompiledScript {

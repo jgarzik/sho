@@ -573,11 +573,18 @@ impl DomainSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DynamicOptState {
+    Unoptimized,
+    Optimized,
+    Ineligible,
+}
+
 pub(super) struct DynamicModuleEntry {
     pub(super) compiled: Arc<CompiledModule>,
     pub(super) allocated_slots: Vec<(u32, u32)>,
     pub(super) instances: Vec<crate::runtime::InstanceId>,
-    pub(super) optimized: bool,
+    pub(super) opt_state: DynamicOptState,
 }
 
 /// Minimum mapped W^X page granularity charged per dynamic module compile

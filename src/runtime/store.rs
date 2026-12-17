@@ -1503,8 +1503,8 @@ impl Store {
             call_state.code
         };
 
-        let trapped_fuel =
-            (self.trap_frame.has_trapped_fuel != 0).then_some(self.trap_frame.trapped_fuel);
+        let trap_fuel_kind = self.trap_frame.has_trapped_fuel;
+        let trapped_fuel = self.trap_frame.trapped_fuel;
         self.trap_frame.has_trapped_fuel = 0;
         self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
         self.store_rt.gc_safepoint_pc = prev_sp_pc;
@@ -1529,10 +1529,14 @@ impl Store {
         }
 
         if code != 0 {
-            if let Some(tfuel) = trapped_fuel {
-                self.store_rt.fuel_remaining = tfuel;
-            }
             let tc = TrapCode::from_u64(code);
+            if trap_fuel_kind == 1 {
+                self.store_rt.fuel_remaining = trapped_fuel;
+            } else if trap_fuel_kind == 2 && self.store_rt.fuel_budget != u64::MAX {
+                // Forfeit the active uncharged slice on a Cranelift OOB SIGSEGV
+                // so trapped leaf-loop functions cannot bypass fuel metering.
+                self.store_rt.fuel_remaining = 0;
+            }
             if tc == TrapCode::UncaughtException {
                 let exn = self.pending_exception.take().unwrap_or(ExnRef::INVALID);
                 return Err(Trap::UncaughtException(exn));

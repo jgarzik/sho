@@ -573,6 +573,11 @@ unsafe fn redirect_to_trap_frame(
             let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
             (*frame_ptr).trapped_fuel = live_r13.max(0) as u64;
             (*frame_ptr).has_trapped_fuel = 1;
+        } else if code == TrapCode::MemoryOutOfBounds as u64 {
+            // Cranelift leaf-loop functions cache the active fuel slice in an
+            // SSA register; signal Store::call_func to forfeit the active slice
+            // on OOB SIGSEGV so trapped memory loops cannot bypass metering.
+            (*frame_ptr).has_trapped_fuel = 2;
         } else {
             (*frame_ptr).has_trapped_fuel = 0;
         }

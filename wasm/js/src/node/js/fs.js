@@ -167,7 +167,7 @@
     }
     try {
       b.fsMkdirSync(target, mode);
-      return target;
+      return pathPosix.resolve(target);
     } catch (err) {
       if (err && err.code === 'EEXIST') {
         const st = b.fsStatSync(target, false);

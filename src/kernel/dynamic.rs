@@ -150,14 +150,18 @@ pub(super) fn handle_guest_module_compile(
     dc.total_wasm_bytes = dc.total_wasm_bytes.saturating_add(byte_len as u64);
     dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
     dc.compile_ns = dc.compile_ns.saturating_add(compile_elapsed_ns);
-    let optimized = !compiled.fuel_in_r13();
+    let opt_state = if !compiled.fuel_in_r13() {
+        DynamicOptState::Optimized
+    } else {
+        DynamicOptState::Unoptimized
+    };
     dc.modules.insert(
         id,
         DynamicModuleEntry {
             compiled,
             allocated_slots: Vec::new(),
             instances: Vec::new(),
-            optimized,
+            opt_state,
         },
     );
     Ok(GuestCqe {
@@ -1555,8 +1559,10 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
         let Some(entry) = dc.modules.get(&mod_id) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
-        if entry.optimized {
-            return Ok(GuestCqe::ok(sqe.user_data, 1));
+        match entry.opt_state {
+            DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
+            DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
+            DynamicOptState::Unoptimized => {}
         }
         let rem = dc.max_code_bytes.saturating_sub(dc.total_code_bytes);
         if rem == 0 {
@@ -1588,7 +1594,7 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
             Ok(Some(m)) => m,
             Ok(None) => {
                 if let Some(entry) = lock_unpoisoned(dynamic_code).modules.get_mut(&mod_id) {
-                    entry.optimized = true;
+                    entry.opt_state = DynamicOptState::Ineligible;
                 }
                 return Ok(GuestCqe::ok(sqe.user_data, 0));
             }
@@ -1620,11 +1626,13 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
         let Some(entry) = dc.modules.get_mut(&mod_id) else {
             return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
         };
-        if entry.optimized {
-            return Ok(GuestCqe::ok(sqe.user_data, 1));
+        match entry.opt_state {
+            DynamicOptState::Optimized => return Ok(GuestCqe::ok(sqe.user_data, 1)),
+            DynamicOptState::Ineligible => return Ok(GuestCqe::ok(sqe.user_data, 0)),
+            DynamicOptState::Unoptimized => {}
         }
         entry.compiled = Arc::clone(&opt_compiled);
-        entry.optimized = true;
+        entry.opt_state = DynamicOptState::Optimized;
         let insts = entry.instances.clone();
         dc.total_code_bytes += mapped_bytes;
         dc.total_x64_bytes = dc.total_x64_bytes.saturating_add(x64_code_bytes);
@@ -1697,7 +1705,7 @@ pub(super) fn handle_guest_wasm_ctl_load_precompiled(
             compiled,
             allocated_slots: Vec::new(),
             instances: Vec::new(),
-            optimized: true,
+            opt_state: DynamicOptState::Optimized,
         },
     );
     Ok(GuestCqe::ok(sqe.user_data, id))

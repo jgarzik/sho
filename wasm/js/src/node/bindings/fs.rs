@@ -231,6 +231,19 @@ pub(super) fn b_fs_write_file_sync(
         arg_str(rt, args, 2)?
     };
     let mode = u64::from(arg_u32(rt, args, 3, 0o666)?);
+    // Validate and convert `data_val` BEFORE opening/truncating the target file
+    // so invalid data throws TypeError without clobbering existing files.
+    let ascii_sref: Option<crate::value::GcRef>;
+    let owned_buf: Vec<u8>;
+    if let Some(sref) = data_val.as_string_ref()
+        && rt.heap.get_string(sref).as_ascii_str().is_some()
+    {
+        ascii_sref = Some(sref);
+        owned_buf = Vec::new();
+    } else {
+        ascii_sref = None;
+        owned_buf = extract_bytes(rt, data_val)?;
+    }
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "open")?;
     let open_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_FS_OPENAT,
@@ -246,13 +259,13 @@ pub(super) fn b_fs_write_file_sync(
     }
     let fd = RingFd::new(open_cqe.aux);
     // Zero-copy fast path for pure-ASCII strings (no intermediate Vec/Uint8Array).
-    let owned_buf: Vec<u8>;
-    let slice: &[u8] = if let Some(sref) = data_val.as_string_ref()
-        && let Some(ascii) = rt.heap.get_string(sref).as_ascii_str()
-    {
-        ascii.as_bytes()
+    let slice: &[u8] = if let Some(sref) = ascii_sref {
+        rt.heap
+            .get_string(sref)
+            .as_ascii_str()
+            .expect("verified ascii string")
+            .as_bytes()
     } else {
-        owned_buf = extract_bytes(rt, data_val)?;
         &owned_buf
     };
     let mut off = 0usize;

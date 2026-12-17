@@ -3699,3 +3699,74 @@ fn wasm_ctl_load_precompiled_returns_metadata_and_instantiates_linked_to_caller(
         vec![Val::I32(100)]
     );
 }
+
+#[test]
+fn cranelift_trapped_leaf_loop_cannot_bypass_fuel_metering() {
+    // Leaf loop burns N iterations then traps via `unreachable`, `div/0`, or OOB load.
+    let wat = r#"
+        (module
+          (memory 1)
+          (func (export "spin_unreachable") (param $n i32) (result i32)
+            (local $i i32)
+            (loop $l
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_s (local.get $i) (local.get $n)))
+            )
+            (unreachable)
+          )
+          (func (export "spin_div0") (param $n i32) (result i32)
+            (local $i i32)
+            (loop $l
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_s (local.get $i) (local.get $n)))
+            )
+            (i32.div_s (local.get $i) (i32.const 0))
+          )
+          (func (export "spin_oob") (param $n i32) (result i32)
+            (local $i i32)
+            (loop $l
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $l (i32.lt_s (local.get $i) (local.get $n)))
+            )
+            (i32.load (i32.const 0x20000))
+          )
+        )
+    "#;
+    let compiled =
+        CompiledModule::from_bytes_optimized_with_config(&wat_bytes(wat), CompileConfig::default())
+            .unwrap();
+    let cfg = InstanceConfig {
+        fuel_budget: 20_000,
+        ..InstanceConfig::default()
+    };
+    let mut inst = Instance::instantiate(compiled, &Imports::new(), cfg).unwrap();
+
+    // 1. `unreachable` flushes exact fuel right before trapping.
+    assert_eq!(
+        inst.call("spin_unreachable", &[Val::I32(5_000)]),
+        Err(LinkError::Trap(Trap::Unreachable))
+    );
+    let after_unreach = inst.fuel_consumed();
+    assert!(
+        (4_990..=5_050).contains(&after_unreach),
+        "expected ~5000 fuel charged on unreachable leaf loop, got {after_unreach}"
+    );
+
+    // 2. `div/0` flushes exact fuel right before dividing.
+    assert_eq!(
+        inst.call("spin_div0", &[Val::I32(3_000)]),
+        Err(LinkError::Trap(Trap::IntegerDivideByZero))
+    );
+    let after_div = inst.fuel_consumed();
+    assert!(
+        after_div >= after_unreach + 2_990 && after_div < 15_000,
+        "expected ~3000 additional fuel charged on div/0 leaf loop, got {after_div}"
+    );
+
+    // 3. OOB `memory.load` SIGSEGV forfeits the active uncharged slice cleanly.
+    assert_eq!(
+        inst.call("spin_oob", &[Val::I32(1_000)]),
+        Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+    );
+    assert_eq!(inst.fuel_consumed(), 20_000);
+}

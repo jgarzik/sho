@@ -1536,3 +1536,111 @@ assert.throws(() => { throw new Error('ok'); }, nullProtoPred);
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "EXT12_OK\n");
 }
+
+#[test]
+fn track4_checkpoint_self_review_regressions() {
+    let dir = TempDir::new("shojs_t4_rev");
+
+    // 1. Lazy global / FastConsole descriptor preservation & method identity BEFORE globals boot.
+    let s1 = dir.path().join("lazy_globals_and_console.js");
+    fs::write(
+        &s1,
+        r#"
+let consoleGetterCalls = 0;
+const customConsole = { tag: 'custom' };
+Object.defineProperty(globalThis, 'console', {
+  get() { consoleGetterCalls++; return customConsole; },
+  configurable: true,
+  enumerable: true,
+});
+Object.defineProperty(globalThis, 'fetch', {
+  value: 12345,
+  writable: true,
+  configurable: true,
+  enumerable: true,
+});
+// Trigger lazy GLOBALS_JS bootstrap via `Buffer`.
+const b = Buffer.from('ok');
+const assert = require('node:assert');
+assert.strictEqual(b.toString(), 'ok');
+assert.strictEqual(globalThis.fetch, 12345);
+assert.strictEqual(globalThis.console, customConsole);
+assert.strictEqual(consoleGetterCalls, 1);
+const cDesc = Object.getOwnPropertyDescriptor(globalThis, 'console');
+assert.strictEqual(typeof cDesc.get, 'function');
+assert.strictEqual('value' in cDesc, false);
+"#,
+    )
+    .unwrap();
+    let out1 = run_shojs(&[s1.to_str().unwrap()], None);
+    assert!(
+        out1.status.success(),
+        "lazy_globals_and_console failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. FastConsole method identity (`log !== info`), `delete console.log`,
+    //    `writeFileSync` invalid data does not truncate, `mkdirSync` returns resolved path,
+    //    and `server.close()` inside request handler flushes active response cleanly.
+    let s2 = dir.path().join("fs_http_console.js");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(
+        &s2,
+        format!(
+            r#"
+const logRef = console.log;
+const infoRef = console.info;
+if (logRef === infoRef) throw new Error('console.log must not alias console.info');
+delete console.Console;
+
+const assert = require('node:assert');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+
+assert.strictEqual('Console' in console, false);
+
+const existing = path.join({work:?}, 'keep.txt');
+fs.writeFileSync(existing, 'ORIGINAL_CONTENT');
+assert.throws(() => fs.writeFileSync(existing, 12345), TypeError);
+assert.strictEqual(fs.readFileSync(existing, 'utf8'), 'ORIGINAL_CONTENT');
+
+const prevCwd = process.cwd();
+process.chdir({work:?});
+const created = fs.mkdirSync('rel_dir', {{ recursive: true }});
+process.chdir(prevCwd);
+assert.strictEqual(created, path.join({work:?}, 'rel_dir'));
+
+(async () => {{
+  const srv = http.createServer((req, res) => {{
+    res.writeHead(200, {{ 'Content-Type': 'text/plain' }});
+    res.end('FLUSHED_OK');
+    // Closing server immediately after `res.end` must NOT abort active response!
+    srv.close();
+  }});
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const resp = await fetch(`http://127.0.0.1:${{port}}/test`);
+  assert.strictEqual(resp.status, 200);
+  assert.strictEqual(await resp.text(), 'FLUSHED_OK');
+  process.stdout.write('T4_REV_OK\n');
+}})().catch((e) => {{
+  process.stderr.write(String(e && e.stack || e) + '\n');
+  process.exit(1);
+}});
+"#,
+            work = work_dir.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let out2 = run_shojs(&[s2.to_str().unwrap()], None);
+    assert!(
+        out2.status.success(),
+        "fs_http_console failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(String::from_utf8(out2.stdout).unwrap(), "T4_REV_OK\n");
+}

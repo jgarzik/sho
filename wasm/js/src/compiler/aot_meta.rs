@@ -221,6 +221,9 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
     let mut dec = Dec::new(&buf[9..total_len]);
 
     let func_count = dec.u32()? as usize;
+    if func_count == 0 {
+        return None;
+    }
     let mut funcs = Vec::with_capacity(func_count.min(4096));
     for _ in 0..func_count {
         let arity = dec.u32()?;
@@ -255,7 +258,11 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
         let klen = dec.u32()? as usize;
         let mut keys = Vec::with_capacity(klen.min(64));
         for _ in 0..klen {
-            keys.push(dec.u32()?);
+            let sym_idx = dec.u32()?;
+            if (sym_idx as usize) >= const_syms.len() {
+                return None;
+            }
+            keys.push(sym_idx);
         }
         const_shapes.push(keys);
     }

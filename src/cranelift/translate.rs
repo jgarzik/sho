@@ -1296,6 +1296,7 @@ impl<'a> Translator<'a> {
 
         match *instr {
             Instr::Unreachable => {
+                self.flush_fuel();
                 self.builder.ins().trap(user_trap(TrapCode::Unreachable));
                 let base = self.ctrls.last().unwrap().base_height;
                 self.stack.truncate(base);
@@ -1830,21 +1831,25 @@ impl<'a> Translator<'a> {
                 self.push(r);
             }
             Instr::I32DivS | Instr::I64DivS => {
+                self.flush_fuel();
                 let (a, b) = self.pop2();
                 let r = self.builder.ins().sdiv(a, b);
                 self.push(r);
             }
             Instr::I32DivU | Instr::I64DivU => {
+                self.flush_fuel();
                 let (a, b) = self.pop2();
                 let r = self.builder.ins().udiv(a, b);
                 self.push(r);
             }
             Instr::I32RemS | Instr::I64RemS => {
+                self.flush_fuel();
                 let (a, b) = self.pop2();
                 let r = self.builder.ins().srem(a, b);
                 self.push(r);
             }
             Instr::I32RemU | Instr::I64RemU => {
+                self.flush_fuel();
                 let (a, b) = self.pop2();
                 let r = self.builder.ins().urem(a, b);
                 self.push(r);
