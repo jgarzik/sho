@@ -1,5 +1,5 @@
-//! `sho-dom`: standalone pure-Rust generational arena DOM tree component for
-//! `sho` (`sho_dom.wasm`).
+//! `shomado-dom`: standalone pure-Rust generational arena DOM tree component for
+//! `sho` (`shomado_dom.wasm`).
 //!
 //! Design invariants:
 //! - Positive `i64` node handles ([`NodeId`]) pack a 32-bit generation above a

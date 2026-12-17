@@ -1,4 +1,4 @@
-//! Core 1.0 WebAssembly C-ABI exports for `sho_css.wasm`.
+//! Core 1.0 WebAssembly C-ABI exports for `shomado_css.wasm`.
 //!
 //! Uses symmetric 64-bit little-endian word staging (`css_stage_reset`,
 //! `css_push_u64`, `css_pull_u64`) alongside single-byte convenience exports

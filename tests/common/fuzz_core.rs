@@ -13,7 +13,7 @@
 //!    WasmGC (`struct.*`, `array.*`, `i31.*`, `ref.eq`, `ref.test`, `ref.cast`,
 //!    `br_on_null`, `br_on_non_null`, `br_on_cast*`, `any/extern` conversions).
 //! 3. Independent pure-Rust reference AST interpreter oracle executing decoded
-//!    modules directly without touching `sho`'s x86-64-v3 JIT or native runtime.
+//!    modules directly without touching `shoken`'s x86-64-v3 JIT or native runtime.
 //! 4. Differential runner comparing return values, exported globals, full
 //!    linear memory bytes, and trap categories between `sho` JIT and oracle.
 //! 5. Raw binary mutation fuzzer exercising `Engine::compile` and bounded
@@ -23,13 +23,13 @@
 
 use std::sync::Arc;
 
-use sho::binary::{
+use shoken::binary::{
     BlockType, CatchClause, DecodeConfig, ElemItems, ElemMode, ExportKind, GcInstr, Instr,
     Module as AstModule, PackedType, RefType, SimdInstr, StorageType, ValType,
     decode_module_with_config,
 };
-use sho::types::{CanonHeapType, CanonicalTypeId, TypeRegistry};
-use sho::{CompileConfig, Engine, Imports, InstanceConfig, LinkError, Store, Trap, Val};
+use shoken::types::{CanonHeapType, CanonicalTypeId, TypeRegistry};
+use shoken::{CompileConfig, Engine, Imports, InstanceConfig, LinkError, Store, Trap, Val};
 
 // ---------------------------------------------------------------------------
 // Deterministic PRNG (`SplitMix64`)
@@ -2724,7 +2724,7 @@ fn oval_matches_val(o: OVal, v: Val) -> bool {
 }
 
 /// Runs one structured differential test case: generates a random Core 3.0 +
-/// WasmGC module from `seed`, executes it on BOTH `sho` x86-64-v3 JIT and the
+/// WasmGC module from `seed`, executes it on BOTH `shoken` x86-64-v3 JIT and the
 /// independent reference interpreter oracle, and asserts exact equivalence of
 /// return values, exported globals, full linear memory bytes, and trap classes.
 pub fn run_differential_case(
@@ -2782,7 +2782,7 @@ pub fn run_differential_case(
                 .exports(inst)
                 .into_iter()
                 .find_map(|(n, ev)| match ev {
-                    sho::ExternVal::Memory(h) if n == "mem" => Some(h),
+                    shoken::ExternVal::Memory(h) if n == "mem" => Some(h),
                     _ => None,
                 })
                 .unwrap();
@@ -2929,7 +2929,7 @@ pub fn run_mutation_case(seed: u64, corpus: &[Vec<u8>]) {
     let exports: Vec<String> = store
         .exports(inst)
         .into_iter()
-        .filter_map(|(name, ev)| matches!(ev, sho::ExternVal::Func(_)).then_some(name))
+        .filter_map(|(name, ev)| matches!(ev, shoken::ExternVal::Func(_)).then_some(name))
         .collect();
     for name in exports {
         let _ = store.call(inst, &name, &[]);

@@ -1,5 +1,5 @@
 //! Zero-dependency reproducible benchmark and Layer-A isolation driver for the
-//! compiled JS-to-WASM engine (`wasm/js`) running on `sho`'s x86-64-v3 backend.
+//! compiled JS-to-WASM engine (`wasm/js`) running on `shoken`'s x86-64-v3 backend.
 //!
 //! Run standalone for a quick human-readable table:
 //! `cargo run --release --example js_bench`
@@ -17,7 +17,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sho::{
+use shoken::{
     CapTable, DomainSpec, DomainStats, Engine, Imports, Instance, InstanceConfig, Kernel, Module,
     Val,
 };
@@ -535,12 +535,14 @@ fn build_or_load_js_module(wasm_path: Option<&Path>) -> (Arc<Module>, usize, Dur
                 .status()
                 .expect("invoke cargo to build wasm/js");
             assert!(status.success(), "building wasm/js failed");
-            wasm_dir.join("target/wasm32-unknown-unknown/release/sho_js.wasm")
+            wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_js.wasm")
         }
     };
     let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let t0 = Instant::now();
-    let module = Engine::new().compile(&bytes).expect("compile sho_js.wasm");
+    let module = Engine::new()
+        .compile(&bytes)
+        .expect("compile shomado_js.wasm");
     (module, bytes.len(), t0.elapsed())
 }
 
@@ -564,11 +566,11 @@ fn unicode_wasm_module() -> Arc<Module> {
             .status()
             .expect("invoke cargo to build wasm/unicode");
         assert!(status.success(), "building wasm/unicode failed");
-        let path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_unicode.wasm");
+        let path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
         let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         Engine::new()
             .compile(&bytes)
-            .expect("compile sho_unicode.wasm")
+            .expect("compile shomado_unicode.wasm")
     }))
 }
 
@@ -592,11 +594,11 @@ fn regexp_wasm_module() -> Arc<Module> {
             .status()
             .expect("invoke cargo to build wasm/regexp");
         assert!(status.success(), "building wasm/regexp failed");
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_regexp.wasm");
-        let bytes = fs::read(&wasm_path).expect("read sho_regexp.wasm");
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
+        let bytes = fs::read(&wasm_path).expect("read shomado_regexp.wasm");
         Engine::new()
             .compile(&bytes)
-            .expect("compile sho_regexp.wasm")
+            .expect("compile shomado_regexp.wasm")
     }))
 }
 
@@ -1050,7 +1052,7 @@ fn main() {
             let min = r.samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
             if json_out {
                 println!(
-                    "{{\"mode\":{},\"name\":{},\"category\":{},\"median_ms\":{:.6},\"min_ms\":{:.6},\"result\":{},\"samples_ms\":{},\"sho_js_wasm_bytes\":{},\"sho_js_x64_bytes\":{},\"fuel_consumed\":{},\"dynamic_compiles\":{},\"dynamic_wasm_bytes\":{},\"dynamic_x64_bytes\":{},\"dynamic_compile_ns\":{},\"dynamic_instantiate_ns\":{},\"dynamic_unload_ns\":{}}}",
+                    "{{\"mode\":{},\"name\":{},\"category\":{},\"median_ms\":{:.6},\"min_ms\":{:.6},\"result\":{},\"samples_ms\":{},\"shomado_js_wasm_bytes\":{},\"shomado_js_x64_bytes\":{},\"fuel_consumed\":{},\"dynamic_compiles\":{},\"dynamic_wasm_bytes\":{},\"dynamic_x64_bytes\":{},\"dynamic_compile_ns\":{},\"dynamic_instantiate_ns\":{},\"dynamic_unload_ns\":{}}}",
                     json_escape(&mode),
                     json_escape(case.name),
                     json_escape(case.category),
@@ -1086,7 +1088,7 @@ fn main() {
 
     // Default human-readable summary table (warm + steady + Layer-A raw WASM).
     println!(
-        "sho JS-to-WASM benchmark (sho_js.wasm: {} KiB -> x86-64: {} KiB in {:.1} ms)",
+        "shojs JS-to-WASM benchmark (shomado_js.wasm: {} KiB -> x86-64: {} KiB in {:.1} ms)",
         js_wasm_bytes / 1024,
         js_mod.code_len() / 1024,
         js_jit_dur.as_secs_f64() * 1000.0
@@ -1113,7 +1115,7 @@ fn main() {
             warm.result
         );
     }
-    println!("\nLayer-A raw WebAssembly kernels (sho x86-64-v3 JIT):");
+    println!("\nLayer-A raw WebAssembly kernels (shoken x86-64-v3 JIT):");
     println!(
         "{:<26} {:<20} {:>10} {:>10} {:>8}  result",
         "kernel", "paired JS", "compile", "steady", "x64 B"

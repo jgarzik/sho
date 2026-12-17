@@ -1,11 +1,11 @@
-//! Cross-module WebAssembly ABI bridge to `sho_regexp.wasm`.
+//! Cross-module WebAssembly ABI bridge to `shomado_regexp.wasm`.
 //!
 //! On `wasm32-unknown-unknown`, calls imported `"regexp"::*` Core 1.0 functions
 //! linked inside the same `Store` (isolated linear memories, shared fuel).
 //! On native host targets (used by `cargo test --manifest-path wasm/js/Cargo.toml`),
-//! delegates directly to the `sho_regexp` crate's identical `rx_*` functions.
+//! delegates directly to the `shomado_regexp` crate's identical `rx_*` functions.
 
-/// Flag bitmask constants matching `sho_regexp::Flags`.
+/// Flag bitmask constants matching `shomado_regexp::Flags`.
 pub const FLAG_HAS_INDICES: u8 = 1 << 0; // d
 pub const FLAG_GLOBAL: u8 = 1 << 1; // g
 pub const FLAG_IGNORE_CASE: u8 = 1 << 2; // i
@@ -37,7 +37,7 @@ unsafe extern "C" {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use sho_regexp::{
+use shomado_regexp::{
     rx_buf_reset, rx_buf_write_u64, rx_compile, rx_error_len, rx_error_u64, rx_exec, rx_flags,
     rx_free, rx_group_count, rx_group_end, rx_group_start, rx_live_count, rx_named_group_count,
     rx_named_group_index, rx_named_group_name_len, rx_named_group_name_u64,
@@ -57,7 +57,7 @@ macro_rules! rx_call {
     };
 }
 
-/// Metadata returned when compiling a pattern in `sho_regexp.wasm`.
+/// Metadata returned when compiling a pattern in `shomado_regexp.wasm`.
 #[derive(Clone, Debug)]
 pub struct CompiledHandle {
     pub handle: i32,
@@ -66,7 +66,7 @@ pub struct CompiledHandle {
     pub named_groups: Vec<(u16, String)>,
 }
 
-/// Stages a Rust `&str` into `sho_regexp.wasm`'s UTF-16 buffer `which` (`0=pat, 1=flags, 2=input`).
+/// Stages a Rust `&str` into `shomado_regexp.wasm`'s UTF-16 buffer `which` (`0=pat, 1=flags, 2=input`).
 fn stage_str_utf16(which: i32, s: &str) {
     if s.is_ascii() {
         let bytes = s.as_bytes();
@@ -99,7 +99,7 @@ fn stage_str_utf16(which: i32, s: &str) {
     }
 }
 
-/// Stages a UTF-16 slice directly into `sho_regexp.wasm`'s buffer `which`.
+/// Stages a UTF-16 slice directly into `shomado_regexp.wasm`'s buffer `which`.
 fn stage_u16_slice(which: i32, units: &[u16]) {
     rx_call!(rx_buf_reset(which, units.len() as i32));
     for chunk in units.chunks(4) {
@@ -138,7 +138,7 @@ pub fn validate(pattern: &str, flags: &str) -> Result<(), String> {
     }
 }
 
-/// Compiles `pattern` + `flags` in `sho_regexp.wasm` and returns an owned handle.
+/// Compiles `pattern` + `flags` in `shomado_regexp.wasm` and returns an owned handle.
 pub fn compile(pattern: &str, flags: &str) -> Result<CompiledHandle, String> {
     stage_str_utf16(0, pattern);
     stage_str_utf16(1, flags);
@@ -174,7 +174,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<CompiledHandle, String> {
     })
 }
 
-/// Frees a compiled handle in `sho_regexp.wasm` (invoked during GC sweep).
+/// Frees a compiled handle in `shomado_regexp.wasm` (invoked during GC sweep).
 #[inline]
 pub fn free(handle: i32) {
     if handle > 0 {
@@ -182,13 +182,13 @@ pub fn free(handle: i32) {
     }
 }
 
-/// Returns the number of live handles currently retained in `sho_regexp.wasm`.
+/// Returns the number of live handles currently retained in `shomado_regexp.wasm`.
 #[inline]
 pub fn live_count() -> i32 {
     rx_call!(rx_live_count())
 }
 
-/// Stages a [`crate::js_string::JsString`] directly into `sho_regexp.wasm`'s UTF-16 buffer `which`.
+/// Stages a [`crate::js_string::JsString`] directly into `shomado_regexp.wasm`'s UTF-16 buffer `which`.
 fn stage_js_string(which: i32, s: &crate::js_string::JsString) {
     match s {
         crate::js_string::JsString::Ascii(st) => stage_str_utf16(which, st),

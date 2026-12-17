@@ -1,7 +1,7 @@
 //! Direct JS-to-WASM compiler.
 //!
 //! Compiles parsed ES6+ ASTs directly into validated WebAssembly modules
-//! targeting `sho`'s x86-64-v3 backend, with:
+//! targeting `shoken`'s x86-64-v3 backend, with:
 //! - Compile-time lexical scope and closure capture resolution.
 //! - Direct inline WASM fast paths over 8-byte NaN-boxed `ShadowStack` slots for
 //!   50-bit integer and `f64` arithmetic, comparisons, bitwise ops, literal stores,
@@ -195,7 +195,7 @@ fn instantiate_and_run_compiled(
 }
 
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
-/// executes natively on `sho`'s x86-64-v3 backend, and returns the completion value.
+/// executes natively on `shoken`'s x86-64-v3 backend, and returns the completion value.
 pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
     let prog = match parse_program(src, force_strict) {
         Ok(p) => p,

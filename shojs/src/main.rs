@@ -6,11 +6,11 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use clap::{ArgAction, Parser, ValueEnum};
-use sho::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
+use shoken::{CapTable, DomainSpec, Engine, InstanceConfig, Kernel, Module, Val};
 
-sho::include_builtin!(js);
-sho::include_builtin!(regexp);
-sho::include_builtin!(unicode);
+shoken::include_builtin!(js);
+shoken::include_builtin!(regexp);
+shoken::include_builtin!(unicode);
 
 /// Compiled-in guest WebAssembly components embedded in this binary.
 const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode"];
@@ -34,7 +34,7 @@ struct BuiltinOverride {
 fn parse_builtin_override(raw: &str) -> Result<BuiltinOverride, String> {
     let Some((name, path)) = raw.split_once('=') else {
         return Err(format!(
-            "invalid --builtin `{raw}` (expected `NAME=PATH`, e.g. `js=./sho_js.wasm`)"
+            "invalid --builtin `{raw}` (expected `NAME=PATH`, e.g. `js=./shomado_js.wasm`)"
         ));
     };
     validate_builtin_name(name)?;
@@ -68,14 +68,14 @@ fn parse_workers(raw: &str) -> Result<usize, String> {
     Ok(n)
 }
 
-/// Node-compatible CLI for the `sho` x86-64-v3 WebAssembly microkernel.
+/// Node-compatible CLI (`shojs`) built on `shoken` and `shomado`.
 #[derive(Debug, Parser)]
 #[command(
-    name = "sho",
-    version = sho::version(),
+    name = "shojs",
+    version = shoken::version(),
     disable_version_flag = true,
     about = "x86-64-v3 WebAssembly microkernel and sandboxed JavaScript runtime",
-    override_usage = "sho [OPTIONS] [ENTRY] [ARGS]..."
+    override_usage = "shojs [OPTIONS] [ENTRY] [ARGS]..."
 )]
 struct Cli {
     /// Print version information
@@ -144,7 +144,7 @@ struct Cli {
     builtin: Vec<BuiltinOverride>,
 
     /// Script or WebAssembly module path (`-` reads stdin; omit on TTY for REPL),
-    /// followed by any arguments forwarded to the script (not parsed as `sho` flags)
+    /// followed by any arguments forwarded to the script (not parsed as `shojs` flags)
     #[arg(value_name = "ENTRY", trailing_var_arg = true)]
     entry_and_args: Vec<String>,
 }
@@ -826,8 +826,8 @@ fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
         let mut w = out.lock().unwrap();
         let _ = writeln!(
             w,
-            "Welcome to sho v{} (type `.exit` or Ctrl-D to quit)",
-            sho::version()
+            "Welcome to shojs v{} (type `.exit` or Ctrl-D to quit)",
+            shoken::version()
         );
     }
 
@@ -930,20 +930,20 @@ mod tests {
     #[test]
     fn clap_node_style_parsing_and_trailing_args() {
         // Basic eval and print flags.
-        let cli = Cli::try_parse_from(["sho", "-e", "console.log(1)"]).unwrap();
+        let cli = Cli::try_parse_from(["shojs", "-e", "console.log(1)"]).unwrap();
         assert_eq!(cli.eval.as_deref(), Some("console.log(1)"));
         assert!(cli.print.is_none());
         assert!(cli.entry().is_none());
 
-        let cli = Cli::try_parse_from(["sho", "-p", "2 + 2"]).unwrap();
+        let cli = Cli::try_parse_from(["shojs", "-p", "2 + 2"]).unwrap();
         assert_eq!(cli.print.as_deref(), Some("2 + 2"));
 
         // `-e` and `-p` conflict cleanly.
-        assert!(Cli::try_parse_from(["sho", "-e", "1", "-p", "2"]).is_err());
+        assert!(Cli::try_parse_from(["shojs", "-e", "1", "-p", "2"]).is_err());
 
-        // Flags after ENTRY are forwarded verbatim to script `args`, NOT parsed by `sho`.
+        // Flags after ENTRY are forwarded verbatim to script `args`, NOT parsed by `shojs`.
         let cli = Cli::try_parse_from([
-            "sho", "--fuel", "5000", "app.js", "--fuel", "999", "-e", "ignored",
+            "shojs", "--fuel", "5000", "app.js", "--fuel", "999", "-e", "ignored",
         ])
         .unwrap();
         assert_eq!(cli.fuel, Some(5000));
@@ -951,13 +951,13 @@ mod tests {
         assert_eq!(cli.script_args(), &["--fuel", "999", "-e", "ignored"]);
 
         // `--` stops option parsing so dash-prefixed filenames work.
-        let cli = Cli::try_parse_from(["sho", "--", "-weird.js", "--arg"]).unwrap();
+        let cli = Cli::try_parse_from(["shojs", "--", "-weird.js", "--arg"]).unwrap();
         assert_eq!(cli.entry(), Some("-weird.js"));
         assert_eq!(cli.script_args(), &["--arg"]);
 
         // Builtin disable/override flags + validation.
         let cli = Cli::try_parse_from([
-            "sho",
+            "shojs",
             "--no-builtins",
             "--builtin",
             "js=/tmp/custom.wasm",
@@ -971,33 +971,33 @@ mod tests {
         assert_eq!(cli.builtin[0].path, PathBuf::from("/tmp/custom.wasm"));
 
         // Unknown builtin names are rejected at parse time.
-        assert!(Cli::try_parse_from(["sho", "--no-builtin", "nonexistent"]).is_err());
-        assert!(Cli::try_parse_from(["sho", "--builtin", "nonexistent=/tmp/x.wasm"]).is_err());
-        assert!(Cli::try_parse_from(["sho", "--builtin", "js"]).is_err());
-        assert!(Cli::try_parse_from(["sho", "--workers", "0"]).is_err());
+        assert!(Cli::try_parse_from(["shojs", "--no-builtin", "nonexistent"]).is_err());
+        assert!(Cli::try_parse_from(["shojs", "--builtin", "nonexistent=/tmp/x.wasm"]).is_err());
+        assert!(Cli::try_parse_from(["shojs", "--builtin", "js"]).is_err());
+        assert!(Cli::try_parse_from(["shojs", "--workers", "0"]).is_err());
     }
 
     #[test]
     fn builtin_registry_respects_no_builtins_and_no_builtin_js() {
-        let cli_all = Cli::try_parse_from(["sho", "--no-builtins"]).unwrap();
+        let cli_all = Cli::try_parse_from(["shojs", "--no-builtins"]).unwrap();
         let reg_all = BuiltinRegistry::from_cli(&cli_all);
         let Err(err) = reg_all.resolve("js") else {
             panic!("expected js builtin to be disabled");
         };
         assert!(err.contains("disabled"), "got: {err}");
 
-        let cli_one = Cli::try_parse_from(["sho", "--no-builtin", "js"]).unwrap();
+        let cli_one = Cli::try_parse_from(["shojs", "--no-builtin", "js"]).unwrap();
         let reg_one = BuiltinRegistry::from_cli(&cli_one);
         assert!(reg_one.resolve("js").is_err());
         assert!(reg_one.resolve("regexp").unwrap().is_static());
 
-        let cli_rx = Cli::try_parse_from(["sho", "--no-builtin", "regexp"]).unwrap();
+        let cli_rx = Cli::try_parse_from(["shojs", "--no-builtin", "regexp"]).unwrap();
         let reg_rx = BuiltinRegistry::from_cli(&cli_rx);
         assert!(reg_rx.resolve("regexp").is_err());
         assert!(reg_rx.resolve("js").unwrap().is_static());
 
         // Default allows autoloading compiled-in `js` and `regexp`.
-        let cli_def = Cli::try_parse_from(["sho"]).unwrap();
+        let cli_def = Cli::try_parse_from(["shojs"]).unwrap();
         let reg_def = BuiltinRegistry::from_cli(&cli_def);
         assert!(reg_def.resolve("js").unwrap().is_static());
         assert!(reg_def.resolve("regexp").unwrap().is_static());
@@ -1063,7 +1063,7 @@ mod tests {
             0x07, 0x0a, 0x01, 0x06, b'_', b's', b't', b'a', b'r', b't', 0x00, 0x00, 0x0a, 0x07,
             0x01, 0x05, 0x00, 0x41, 0xcd, 0x00, 0x0b, // i32.const 77 (LEB128)
         ];
-        let cli = Cli::try_parse_from(["sho", "--no-builtins"]).unwrap();
+        let cli = Cli::try_parse_from(["shojs", "--no-builtins"]).unwrap();
         let reg = BuiltinRegistry::from_cli(&cli);
         // Raw WASM runs cleanly even with `--no-builtins`.
         run_bytes(&reg, None, None, wasm, "_start", u64::MAX, 1).expect("run wasm");

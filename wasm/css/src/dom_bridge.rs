@@ -1,15 +1,17 @@
-//! Read-only peer DOM bridge for `sho-css`.
+//! Read-only peer DOM bridge for `shomado-css`.
 //!
-//! On native targets, `sho-css` re-exports [`sho_dom::peer::DomRead`] directly
+//! On native targets, `shomado-css` re-exports [`shomado_dom::peer::DomRead`] directly
 //! so multiple threads can match selectors and compute styles concurrently over
 //! a shared `&Dom` with zero `thread_local!` state. On `wasm32-unknown-unknown`,
-//! `sho-css` has zero Cargo dependencies and imports read-only `"dom"` queries
+//! `shomado-css` has zero Cargo dependencies and imports read-only `"dom"` queries
 //! via symmetric 64-bit word staging (`dom_push_u64` / `dom_pull_u64`).
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use sho_dom::peer::{DomRead, GetKey, Namespace, NodeKind, PeerResult, ReadKey, state_bits};
+pub use shomado_dom::peer::{
+    DomRead, GetKey, Namespace, NodeKind, PeerResult, ReadKey, state_bits,
+};
 #[cfg(not(target_arch = "wasm32"))]
-pub use sho_dom::{Dom, DomError, NodeId};
+pub use shomado_dom::{Dom, DomError, NodeId};
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm_peer::{
@@ -22,7 +24,7 @@ mod wasm_peer {
     /// Generational DOM node handle (`(generation << 32) | slot_index`).
     pub type NodeId = i64;
 
-    /// Error codes matching `sho_dom::DomError`.
+    /// Error codes matching `shomado_dom::DomError`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i64)]
     pub enum DomError {
@@ -49,7 +51,7 @@ mod wasm_peer {
     /// Result type for peer DOM operations.
     pub type PeerResult<T> = std::result::Result<T, DomError>;
 
-    /// DOM node kind discriminants matching `sho_dom::peer::NodeKind`.
+    /// DOM node kind discriminants matching `shomado_dom::peer::NodeKind`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i32)]
     pub enum NodeKind {
@@ -59,14 +61,14 @@ mod wasm_peer {
         ShadowRoot = 12,
     }
 
-    /// Element namespace discriminants matching `sho_dom::peer::Namespace`.
+    /// Element namespace discriminants matching `shomado_dom::peer::Namespace`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i32)]
     pub enum Namespace {
         Html = 1,
     }
 
-    /// Scalar property keys matching `sho_dom::peer::GetKey`.
+    /// Scalar property keys matching `shomado_dom::peer::GetKey`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i32)]
     pub enum GetKey {
@@ -81,7 +83,7 @@ mod wasm_peer {
         AssignedSlot = 13,
     }
 
-    /// Text/serialization read keys matching `sho_dom::peer::ReadKey`.
+    /// Text/serialization read keys matching `shomado_dom::peer::ReadKey`.
     pub struct ReadKey;
 
     impl ReadKey {
@@ -90,7 +92,7 @@ mod wasm_peer {
         pub const ATTR_VALUE: i32 = 2;
     }
 
-    /// Element pseudo-class state bitflags matching `sho_dom::peer::state_bits`.
+    /// Element pseudo-class state bitflags matching `shomado_dom::peer::state_bits`.
     pub mod state_bits {
         pub const HOVER: u32 = 1 << 0;
         pub const FOCUS: u32 = 1 << 1;

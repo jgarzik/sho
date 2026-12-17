@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "sho-unicode"
+name = "shomado-unicode"
 version = "0.1.0"

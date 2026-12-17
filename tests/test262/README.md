@@ -17,7 +17,7 @@ vendoring upstream test sources into git.
 - `tests/test262.rs` parses Test262 YAML frontmatter (`negative`, `flags`
   including `async` via `$DONE` and `module`, `features`, `includes`), runs the
   full standard ECMA-262 corpus (`test/language`, `test/built-ins`, and curated
-  `test/intl402`, excluding Stage <4 proposals) across pooled `sho` worker
+  `test/intl402`, excluding Stage <4 proposals) across pooled `shoken` worker
   domains (resetting the JS runtime cleanly per test with opt-in `$262` hooks
   and ES module / dynamic-import fixture registration), reports
   `passed / failed / skipped / unsupported` counts and pass percentage (with

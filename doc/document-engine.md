@@ -1,27 +1,28 @@
 # Document engine interfaces
 
-The document engine consists of three standalone, zero-dependency `sho-kit`
+The document engine consists of three standalone, zero-dependency `shomado`
 WebAssembly components under `wasm/dom`, `wasm/html`, and `wasm/css`. Build
 and instantiate `wasm/dom` first, then link `wasm/html` and `wasm/css` against
-the `"dom"` instance inside one `sho::Store`.
+the `"dom"` instance inside one `shoken::Store`.
 
-- `sho_dom.wasm` has no imports and owns all document trees, attributes,
+- `shomado_dom.wasm` has no imports and owns all document trees, attributes,
   interned strings, character data, live ranges, iterators, shadow roots,
   mutation observer queues, custom-element reactions, and event paths.
-- `sho_html.wasm` imports mutable `"dom"` operations and implements the
+- `shomado_html.wasm` imports mutable `"dom"` operations and implements the
   [WHATWG HTML](https://html.spec.whatwg.org/multipage/parsing.html)
   tokenizer and iterative tree builder without owning a duplicate DOM tree.
-- `sho_css.wasm` imports read-only `"dom"` operations and owns editable
+- `shomado_css.wasm` imports read-only `"dom"` operations and owns editable
   stylesheets, Selectors Level 4 matching, cascade resolution, `@property`
   registration, and bounded DOM-revision computed-style caching.
 - Guest calls never invoke JavaScript. The embedding driver owns script
   execution, JS wrapper lifetime, and delivery of queued observers, slot
   changes, and custom-element reactions.
 
-On native Rust targets (`rlib`), `sho-dom` exposes split immutable `DomRead`
-(`&self`) and mutable `DomMut` (`&mut self`) traits in `wasm/dom/src/peer.rs`
-with zero `thread_local!` state, allowing concurrent multi-core reads over a
-shared `&Dom` alongside single-writer `&mut Dom` tree construction.
+On native Rust targets (`rlib`), `shomado-dom` exposes split immutable
+`DomRead` (`&self`) and mutable `DomMut` (`&mut self`) traits in
+`wasm/dom/src/peer.rs` with zero `thread_local!` state, allowing concurrent
+multi-core reads over a shared `&Dom` alongside single-writer `&mut Dom` tree
+construction.
 
 ## Shared staging and error conventions
 
@@ -137,7 +138,7 @@ at-rules increment `css_unsupported` without trapping.
 ## Compliance fixtures
 
 `tests/document.rs` compiles and links all three release `.wasm` guests inside
-`sho::Store` and verifies:
+`shoken::Store` and verifies:
 
 - Hash-locked upstream `html5lib-tests` tokenizer fixtures and WPT HTML5
   tree-construction fixtures (`tests/document/manifest`, fetched via
@@ -147,7 +148,7 @@ at-rules increment `css_unsupported` without trapping.
   and `tests/document/trees.fail`. Non-scripted tree fixtures run both whole
   and 1-byte chunked; the `scripted_*.dat` fixtures require a script driver
   and are excluded from standalone parser runs.
-- Pinned WPT `resources/testharness.js` execution on `sho`.
+- Pinned WPT `resources/testharness.js` execution on `shojs`.
 - Randomized DOM mutation and incremental CSS restyle stress suites, plus
   Chromium computed-value goldens (`tests/document/style.html` and
   `tests/document/style.golden`, refreshable with

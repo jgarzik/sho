@@ -1,7 +1,7 @@
 # Performance ideas
 
-Open optimization hypotheses for `sho` and `wasm/js`. Each change follows an
-A/B loop: state a concrete bottleneck, measure before and after using
+Open optimization hypotheses for `shoken` and `wasm/js`. Each change follows
+an A/B loop: state a concrete bottleneck, measure before and after using
 [benchmark.md](benchmark.md), and keep only changes that win without relaxing
 correctness, W^X, or SFI isolation.
 

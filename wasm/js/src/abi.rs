@@ -2559,11 +2559,11 @@ pub fn runtime_direct_eval_hook(
     crate::compiler::eval_direct_source(rt, src, cur_env, caller_strict, this_val)
 }
 
-/// Guest WASM entrypoint invoked by `sho` domains (`sho-cli` and integration tests).
+/// Guest WASM entrypoint invoked by `shoken` domains (`shojs` and integration tests).
 ///
 /// Loops reading UTF-8 JavaScript source messages from `in_handle`, compiling
 /// each script directly to WebAssembly, loading it dynamically through
-/// `sho.ring_enter`, executing natively on `sho`'s x86-64-v3 backend, and
+/// `sho.ring_enter`, executing natively on `shoken`'s x86-64-v3 backend, and
 /// replying with the formatted result or `"Error: ..."` on `out_handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
@@ -2716,7 +2716,7 @@ pub extern "C" fn __sho_wasm_free(ptr: u32, len: u32) {
     }
 }
 
-/// Re-entrant trampoline invoked by `sho-lib` when user WebAssembly calls an
+/// Re-entrant trampoline invoked by `shoken` when user WebAssembly calls an
 /// imported JavaScript function from `WebAssembly.Instance(..., importObject)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __sho_wasm_js_import(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {

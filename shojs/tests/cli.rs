@@ -1,4 +1,4 @@
-//! End-to-end subprocess integration tests for the Node-compatible `sho` CLI.
+//! End-to-end subprocess integration tests for the Node-compatible `shojs` CLI.
 
 use std::fs;
 use std::io::Write;
@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn sho_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_sho")
+fn shojs_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_shojs")
 }
 
 struct TempDir(PathBuf);
@@ -17,7 +17,7 @@ impl TempDir {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("sho-cli-test-{tag}-{}-{id}", std::process::id()));
+            std::env::temp_dir().join(format!("shojs-test-{tag}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -34,15 +34,15 @@ impl Drop for TempDir {
     }
 }
 
-fn run_sho(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
-    let mut cmd = Command::new(sho_bin());
+fn run_shojs(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(shojs_bin());
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn().expect("spawn sho binary");
+    let mut child = cmd.spawn().expect("spawn shojs binary");
     if let Some(bytes) = stdin_bytes {
         child
             .stdin
@@ -51,7 +51,7 @@ fn run_sho(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
             .write_all(bytes)
             .expect("write stdin");
     }
-    child.wait_with_output().expect("wait sho binary")
+    child.wait_with_output().expect("wait shojs binary")
 }
 
 /// Minimal valid WebAssembly binary exporting `answer() -> i32` (returns 42)
@@ -73,14 +73,14 @@ fn sample_wasm_binary() -> Vec<u8> {
 fn version_help_eval_print_and_error_exit_codes() {
     // `-v` and `--version` match Node's flag convention.
     for flag in ["-v", "--version"] {
-        let out = run_sho(&[flag], None);
+        let out = run_shojs(&[flag], None);
         assert!(out.status.success());
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.starts_with("sho "), "got: {stdout}");
+        assert!(stdout.starts_with("shojs "), "got: {stdout}");
     }
 
     // `-e` suppresses final expression value; only `console.log` prints.
-    let out = run_sho(
+    let out = run_shojs(
         &["-e", "const sq = x => x * x; console.log('hi'); sq(7)"],
         None,
     );
@@ -89,23 +89,23 @@ fn version_help_eval_print_and_error_exit_codes() {
     assert!(out.stderr.is_empty());
 
     // `-p` prints final expression value (including `undefined`).
-    let out = run_sho(&["-p", "6 * 7"], None);
+    let out = run_shojs(&["-p", "6 * 7"], None);
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "42\n");
 
-    let out = run_sho(&["-p", "let x = 1;"], None);
+    let out = run_shojs(&["-p", "let x = 1;"], None);
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "undefined\n");
 
     // Uncaught JS errors go to stderr and exit non-zero (1).
-    let out = run_sho(&["-e", "throw 'kaboom'"], None);
+    let out = run_shojs(&["-e", "throw 'kaboom'"], None);
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("Error: kaboom"), "got stderr: {stderr}");
 
     // Unknown flag before entrypoint fails as CLI argument error (not file not found).
-    let out = run_sho(&["--unknown-flag"], None);
+    let out = run_shojs(&["--unknown-flag"], None);
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
@@ -114,7 +114,7 @@ fn version_help_eval_print_and_error_exit_codes() {
     );
 
     // `--eval` + `--input-type wasm` is rejected cleanly.
-    let out = run_sho(&["--input-type", "wasm", "-e", "1+1"], None);
+    let out = run_shojs(&["--input-type", "wasm", "-e", "1+1"], None);
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("--input-type wasm"), "got stderr: {stderr}");
@@ -127,7 +127,7 @@ fn file_execution_trailing_script_args_and_stdin_modes() {
     fs::write(&script_path, "console.log('from-file', 1 + 2); 999").unwrap();
 
     // Script file suppresses trailing value and forwards hyphen flags after ENTRY untouched.
-    let out = run_sho(
+    let out = run_shojs(
         &[
             script_path.to_str().unwrap(),
             "--unknown-script-flag",
@@ -145,7 +145,7 @@ fn file_execution_trailing_script_args_and_stdin_modes() {
 
     // Piped stdin with no positional args and with explicit `-`.
     for args in [&[][..], &["-"][..]] {
-        let out = run_sho(args, Some(b"console.log('stdin-ok', 3 * 4)\n"));
+        let out = run_shojs(args, Some(b"console.log('stdin-ok', 3 * 4)\n"));
         assert!(out.status.success());
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "stdin-ok 12\n");
     }
@@ -161,7 +161,7 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
     fs::write(&magic_noext_path, &wasm).unwrap();
 
     // Auto-detect `.wasm` extension and run `_start` even with `--no-builtins`.
-    let out = run_sho(&["--no-builtins", wasm_path.to_str().unwrap()], None);
+    let out = run_shojs(&["--no-builtins", wasm_path.to_str().unwrap()], None);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -170,7 +170,7 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "[I32(77)]\n");
 
     // Auto-detect `\0asm` magic bytes on extensionless file + custom `--wasm-func`.
-    let out = run_sho(
+    let out = run_shojs(
         &[
             "--no-builtins",
             "--wasm-func",
@@ -183,7 +183,7 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "[I32(42)]\n");
 
     // Auto-detect `\0asm` magic bytes on piped stdin.
-    let out = run_sho(&["--no-builtins", "--wasm-func", "answer"], Some(&wasm));
+    let out = run_shojs(&["--no-builtins", "--wasm-func", "answer"], Some(&wasm));
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "[I32(42)]\n");
 
@@ -192,7 +192,7 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
         &["--no-builtins", "-p", "1+1"][..],
         &["--no-builtin", "js", "-p", "1+1"][..],
     ] {
-        let out = run_sho(flags, None);
+        let out = run_shojs(flags, None);
         assert!(!out.status.success());
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
@@ -205,7 +205,7 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
     // (using a missing path proves `--builtin` is consulted rather than the compiled-in ELF).
     let missing_js = tmp.path().join("missing_js.wasm");
     let override_arg = format!("js={}", missing_js.display());
-    let out = run_sho(
+    let out = run_shojs(
         &["--no-builtins", "--builtin", &override_arg, "-p", "1+1"],
         None,
     );
@@ -217,7 +217,7 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
     );
 
     // `--no-builtin regexp` disables the compiled-in `regexp` library module.
-    let out = run_sho(&["--no-builtin", "regexp", "-p", "1+1"], None);
+    let out = run_shojs(&["--no-builtin", "regexp", "-p", "1+1"], None);
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
@@ -228,7 +228,7 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
     // `--builtin regexp=<path>` consults the override path.
     let missing_rx = tmp.path().join("missing_regexp.wasm");
     let rx_override = format!("regexp={}", missing_rx.display());
-    let out = run_sho(&["--builtin", &rx_override, "-p", "1+1"], None);
+    let out = run_shojs(&["--builtin", &rx_override, "-p", "1+1"], None);
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
@@ -254,7 +254,7 @@ fn es_module_mjs_files_and_input_type_module() {
     .unwrap();
 
     // Auto-detect `.mjs` file and bundle local relative dependencies into sandboxed guest.
-    let out = run_sho(&[main_path.to_str().unwrap()], None);
+    let out = run_shojs(&[main_path.to_str().unwrap()], None);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -263,7 +263,7 @@ fn es_module_mjs_files_and_input_type_module() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "12 7 42\n");
 
     // Explicit `--input-type module -e` evaluates ES module syntax inline.
-    let out = run_sho(
+    let out = run_shojs(
         &[
             "--input-type",
             "module",
@@ -299,7 +299,7 @@ fn es_module_mjs_files_and_input_type_module() {
         ),
     )
     .unwrap();
-    let out = run_sho(&[tricky_path.to_str().unwrap()], None);
+    let out = run_shojs(&[tricky_path.to_str().unwrap()], None);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -308,7 +308,7 @@ fn es_module_mjs_files_and_input_type_module() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "true 321 2\n");
 
     // Uncaught exception inside `setTimeout` must exit non-zero and surface the error.
-    let out = run_sho(
+    let out = run_shojs(
         &[
             "-e",
             "setTimeout(() => { throw new Error('cli-timer-fail'); }, 1);",

@@ -1,5 +1,5 @@
-//! `sho-regexp`: standalone pure-Rust ES2024 RegExp bytecode engine compiled to
-//! `sho_regexp.wasm` and linked into `sho_js.wasm` via `sho`'s same-`Store`
+//! `shomado-regexp`: standalone pure-Rust ES2024 RegExp bytecode engine compiled to
+//! `shomado_regexp.wasm` and linked into `shomado_js.wasm` via `shoken`'s same-`Store`
 //! library linking.
 //!
 //! All exported `rx_*` functions use Core 1.0 WebAssembly scalar (`i32`/`i64`)
@@ -523,7 +523,7 @@ mod tests {
         assert!(exec_str("(s)\\1", "iu", "s\u{017F}").is_some());
         assert!(exec_str("(s)\\1", "i", "s\u{017F}").is_none());
 
-        // Unicode property escapes (`\p{}` / `\P{}`) backed by `sho_unicode`.
+        // Unicode property escapes (`\p{}` / `\P{}`) backed by `shomado_unicode`.
         assert!(exec_str("^\\p{Letter}+$", "u", "HelloΩé").is_some());
         assert!(exec_str("^\\p{Letter}+$", "u", "Hello5").is_none());
         assert!(exec_str("^\\p{sc=Greek}+$", "u", "αβγΩ").is_some());

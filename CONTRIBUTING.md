@@ -53,8 +53,8 @@ nice cargo build --workspace --release --locked
 
 `cargo test --workspace` runs:
 
-- Unit tests across `sho` (decoder, validator, x86-64 emitter, PIC/AOT,
-  `io_uring`, memory/traps, runtime, IPC, and SMP kernel) and `sho-cli`.
+- Unit tests across `shoken` (decoder, validator, x86-64 emitter, PIC/AOT,
+  `io_uring`, memory/traps, runtime, IPC, and SMP kernel) and `shojs`.
 - Compile-fail encapsulation doctests.
 - Exhaustive instruction tests (`tests/wasm_ops.rs`).
 - Official WebAssembly Core 3.0 `.wast` specification tests
@@ -67,8 +67,7 @@ nice cargo build --workspace --release --locked
   multi-threaded runs).
 - End-to-end integration, compiled JS-to-WASM compliance, and SMP
   `io_uring`/`CompletionRing` stress tests (`tests/integration.rs`,
-  `tests/js_compiled.rs`), plus `sho` binary CLI tests
-  (`sho-cli/tests/cli.rs`).
+  `tests/js_compiled.rs`), plus `shojs` binary CLI tests (`shojs/tests/cli.rs`).
 - Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
   set `SHO_OFFLINE=1` to require a warm cache).
@@ -96,16 +95,16 @@ harness (`tools/bench-js` and `examples/js_bench.rs`).
 - **Target only x86-64-v3 Linux 6.1+.** Do not add cross-OS or
   cross-architecture portability layers.
 - **Pure Rust with opinionated minimal dependencies.**
-  - `sho-lib` (the core `sho` crate `[dependencies]` and `[build-dependencies]`)
-    is strictly pure Rust with `libc` only: no C, C++, native build crates
-    (`cc`, `cmake`, `bindgen`), or external Rust WebAssembly crates.
-  - `sho-kit` guest `.wasm` modules (`wasm/*`) default to zero Cargo
+  - `shoken` (root crate `[dependencies]` and `[build-dependencies]`) is
+    strictly pure Rust with `libc` only: no C, C++, native build crates (`cc`,
+    `cmake`, `bindgen`), or external Rust WebAssembly crates.
+  - `shomado` guest `.wasm` modules (`wasm/*`) default to zero Cargo
     dependencies on `wasm32-unknown-unknown`.
-  - Thin application crates (`sho-cli`/`shojs`, `websho`) may use pure-Rust CLI
-    and protocol crates (such as `clap`). Violating the zero-dependency
-    preference for `sho-kit` or app crates is permitted only with pure-Rust
-    crates (zero C/C++/`*-sys`) when security or data clearly justify it (for
-    example, audited TLS/cryptography), preferring the app edge over `sho-kit`.
+  - Thin application crates (`shojs`, `websho`) may use pure-Rust CLI and
+    protocol crates (such as `clap`). Violating the zero-dependency preference
+    for `shomado` or app crates is permitted only with pure-Rust crates (zero
+    C/C++/`*-sys`) when security or data clearly justify it (for example,
+    audited TLS/cryptography), preferring the app edge over `shomado`.
   - Test harnesses (such as `wast`) belong strictly in `[dev-dependencies]`.
     Pin Cargo dependencies to major versions only.
 - **Fail fast on missing features.** An unimplemented WebAssembly opcode or
@@ -119,7 +118,7 @@ harness (`tools/bench-js` and `examples/js_bench.rs`).
   the code change. Wrap prose at 78–80 columns and use sentence-case headings.
   For `wasm/{dom,html,css}` interfaces see
   [doc/document-engine.md](doc/document-engine.md); for new standalone
-  `sho-kit` `.wasm` modules follow [doc/wasm-modules.md](doc/wasm-modules.md).
+  `shomado` `.wasm` modules follow [doc/wasm-modules.md](doc/wasm-modules.md).
 - **Commit cleanly on `updates`.** Use small, logical, bisectable commits
   that each build and pass all checks. Never amend commits. Never create
   changelog files; git history is the changelog.

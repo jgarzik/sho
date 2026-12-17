@@ -14,11 +14,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sho::{
+use shoken::{
     DomainSpec, Engine, Imports, InstanceConfig, Kernel, LinkError, Store, Trap, Val, ValType,
 };
 
-fn compile_wat(wat: &str) -> Arc<sho::Module> {
+fn compile_wat(wat: &str) -> Arc<shoken::Module> {
     let buf = wast::parser::ParseBuffer::new(wat).expect("lex WAT");
     let mut parsed: wast::Wat<'_> = wast::parser::parse(&buf).expect("parse WAT");
     let bytes = parsed.encode().expect("encode WAT");
@@ -550,9 +550,9 @@ fn aot_rejects_wasmgc_modules_explicitly() {
     let mut parsed: wast::Wat<'_> = wast::parser::parse(&buf).unwrap();
     let wasm_bytes = parsed.encode().unwrap();
     let tmp = std::env::temp_dir().join("sho_aot_gc_reject_test");
-    let err = sho::aot::emit_builtin_from_bytes("gc_reject", &wasm_bytes, &tmp).unwrap_err();
+    let err = shoken::aot::emit_builtin_from_bytes("gc_reject", &wasm_bytes, &tmp).unwrap_err();
     assert!(
-        matches!(err, sho::aot::AotError::UnsupportedFeature(_)),
+        matches!(err, shoken::aot::AotError::UnsupportedFeature(_)),
         "expected AotError::UnsupportedFeature, got {err:?}"
     );
 }
@@ -632,10 +632,10 @@ fn boxing_externref_in_new_exception_and_call_args_preserves_siblings() {
 /// must validate in O(1) time without looping 2^32 times.
 #[test]
 fn unreachable_array_new_fixed_u32_max_validates_quickly() {
-    use sho::binary::{
+    use shoken::binary::{
         ArrayType, CompositeType, FieldType, FuncBody, FuncType, Module, StorageType, SubType,
     };
-    use sho::validate::validate_module;
+    use shoken::validate::validate_module;
 
     let mut m = Module::default();
     m.types.push(SubType {
@@ -653,15 +653,15 @@ fn unreachable_array_new_fixed_u32_max_validates_quickly() {
         results: vec![],
     }));
     m.functions.push(1);
-    let mut body = vec![sho::binary::Instr::Unreachable];
+    let mut body = vec![shoken::binary::Instr::Unreachable];
     for _ in 0..16 {
-        body.push(sho::binary::Instr::Gc(sho::GcInstr::ArrayNewFixed {
+        body.push(shoken::binary::Instr::Gc(shoken::GcInstr::ArrayNewFixed {
             type_idx: 0,
             len: u32::MAX,
         }));
-        body.push(sho::binary::Instr::Drop);
+        body.push(shoken::binary::Instr::Drop);
     }
-    body.push(sho::binary::Instr::End);
+    body.push(shoken::binary::Instr::End);
     m.codes.push(FuncBody {
         locals: vec![],
         body,
@@ -680,7 +680,7 @@ fn unreachable_array_new_fixed_u32_max_validates_quickly() {
 /// reject `HeapType::Concrete` cleanly instead of panicking or aliasing `RecGroupIdx(0)`.
 #[test]
 fn standalone_host_func_and_tag_reject_concrete_heap_types() {
-    use sho::{HeapType, RefType};
+    use shoken::{HeapType, RefType};
 
     let mut store = Store::new(InstanceConfig::default());
     let concrete0 = ValType::Ref(RefType::new(true, HeapType::Concrete(0)));
@@ -775,10 +775,10 @@ fn host_func_and_tag_link_against_non_final_sub_types_and_call_indirect() {
 /// whose `rec_groups` and flat `types` lists disagree.
 #[test]
 fn validator_rejects_inconsistent_rec_groups_and_types() {
-    use sho::binary::{
+    use shoken::binary::{
         CompositeType, FieldType, Module, RecGroup, StorageType, StructType, SubType,
     };
-    use sho::validate::{ValidateError, validate_module};
+    use shoken::validate::{ValidateError, validate_module};
 
     let f_i32 = FieldType {
         storage: StorageType::Val(ValType::I32),

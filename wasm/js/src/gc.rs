@@ -1111,7 +1111,7 @@ pub struct SetData {
 }
 
 /// Compiled ES2022 `RegExp` internal slots (`[[OriginalSource]]`,
-/// `[[OriginalFlags]]`, and handle into `sho_regexp.wasm`).
+/// `[[OriginalFlags]]`, and handle into `shomado_regexp.wasm`).
 ///
 /// The compiled handle is freed automatically when GC sweeps the object or when
 /// [`Heap`] is dropped.

@@ -12,7 +12,7 @@ use crate::unicode::{
 };
 
 /// Maximum backtrack stack entries before aborting (prevents OOM on pathological
-/// backtracking patterns; normal execution is also bounded by `sho`'s shared fuel).
+/// backtracking patterns; normal execution is also bounded by `shoken`'s shared fuel).
 const MAX_BACKTRACK_STACK: usize = 2_000_000;
 
 /// Pre-compiled character class referenced by `Inst::Class`.

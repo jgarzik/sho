@@ -1,8 +1,8 @@
-# Standalone `sho-kit` WASM module guide
+# Standalone `shomado` WASM module guide
 
-This guide describes how to build a standalone `sho-kit` `.wasm` component
+This guide describes how to build a standalone `shomado` `.wasm` component
 under `wasm/<name>/` (such as `layout`, `fetch`, `storage`, `streams`, or
-`crypto`) so it drops cleanly into `sho`. Use `wasm/dom`, `wasm/html`,
+`crypto`) so it drops cleanly into `shoken`. Use `wasm/dom`, `wasm/html`,
 `wasm/css`, `wasm/unicode`, and `wasm/regexp` as live reference
 implementations; see [document-engine.md](document-engine.md) for the
 implemented `dom`/`html`/`css` ABI.
@@ -17,10 +17,10 @@ workspace; add `"wasm/<name>"` to `exclude` in root `Cargo.toml` and
 [workspace]
 
 [package]
-name = "sho-<name>"
+name = "shomado-<name>"
 version = "0.1.0"
 edition = "2024"
-description = "Sandboxed pure-Rust <summary> component for sho"
+description = "Sandboxed pure-Rust <summary> component for shomado"
 license = "GPL-3.0-only"
 publish = false
 
@@ -42,19 +42,19 @@ Dependency rules:
 - Native host builds
   (`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`) may reference
   peer `wasm/*` crates by path (see `wasm/html/Cargo.toml` and
-  `wasm/css/Cargo.toml` linking `sho-dom`, or `wasm/regexp/Cargo.toml` linking
-  `sho-unicode`).
+  `wasm/css/Cargo.toml` linking `shomado-dom`, or `wasm/regexp/Cargo.toml`
+  linking `shomado-unicode`).
 - **Zero ambient host imports:** pure parsers, style/layout engines, and tree
-  stores do not import `sho.ring_enter`. Only peer `sho-kit` imports (for
+  stores do not import `sho.ring_enter`. Only peer `shomado` imports (for
   example, `#[link(wasm_import_module = "dom")]`) are allowed when
   cross-linking.
 
 ## WebAssembly ABI conventions
 
-`sho-lib` links peer `sho-kit` `.wasm` modules inside one `Store` with isolated
+`shoken` links peer `shomado` `.wasm` modules inside one `Store` with isolated
 linear memories and shared fuel (`DomainSpec::linked_modules` or
 `Imports::add_instance`). Follow these rules so every module links cleanly and
-stays compatible with both JIT and build-time `sho::aot`:
+stays compatible with both JIT and build-time `shoken::aot`:
 
 - **Core 1.0 scalar exports:** Export `#[unsafe(no_mangle)] pub extern "C" fn`
   functions taking and returning `i32`/`i64` only, prefixed by module name
@@ -76,7 +76,7 @@ stays compatible with both JIT and build-time `sho::aot`:
 - **Zero `thread_local!` in native `rlib` APIs:** Gate guest C-ABI
   `thread_local!` state behind `#[cfg(target_arch = "wasm32")]` (or keep it
   isolated in `abi.rs`), and parameterize core algorithms on split read/write
-  traits (such as `sho_dom::peer::{DomRead, DomMut}`) so native tests,
+  traits (such as `shomado_dom::peer::{DomRead, DomMut}`) so native tests,
   fuzzers, and multi-core host callers pass `&T` / `&mut T` directly.
 
 ## Check-in checklist
@@ -97,16 +97,16 @@ nice cargo clippy --manifest-path wasm/<name>/Cargo.toml --locked --target wasm3
 nice cargo test --manifest-path wasm/<name>/Cargo.toml --locked
 ```
 
-3. **Release `.wasm` build and `sho` runtime smoke test:**
+3. **Release `.wasm` build and `shoken` runtime smoke test:**
 
 ```bash
 nice cargo build --manifest-path wasm/<name>/Cargo.toml --target wasm32-unknown-unknown --release --locked
 ```
 
-   Verify the emitted `sho_<name>.wasm` decodes, validates, instantiates, and
-   executes end-to-end on `sho::Engine` / `Store` (exercising normal inputs,
-   handle reclamation, malformed-input error codes, DoS budgets, and fuel
-   exhaustion), and wire `fmt`/`clippy`/`test` steps into
+   Verify the emitted `shomado_<name>.wasm` decodes, validates, instantiates,
+   and executes end-to-end on `shoken::Engine` / `Store` (exercising normal
+   inputs, handle reclamation, malformed-input error codes, DoS budgets, and
+   fuel exhaustion), and wire `fmt`/`clippy`/`test` steps into
    `.github/workflows/rust.yml`.
 4. **No workspace regressions:** Leave `git status` clean of scratch artifacts
    and commit sequentially on `updates` with a detailed message.

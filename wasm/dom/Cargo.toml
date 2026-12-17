@@ -1,10 +1,10 @@
 [workspace]
 
 [package]
-name = "sho-dom"
+name = "shomado-dom"
 version = "0.1.0"
 edition = "2024"
-description = "Sandboxed pure-Rust DOM tree component for sho"
+description = "Sandboxed pure-Rust DOM tree component for shomado"
 license = "GPL-3.0-only"
 publish = false
 

@@ -1,4 +1,4 @@
-//! `sho`: x86-64-v3 WebAssembly microkernel and sandboxed browser substrate.
+//! `shoken`: x86-64-v3 WebAssembly Core 3.0 microkernel and engine library.
 //!
 //! This crate exposes a curated WasmKit embedding facade at the crate root
 //! ([`Engine`], [`Module`], [`Store`], [`Imports`], [`Instance`], [`Kernel`],
@@ -10,7 +10,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-compile_error!("sho targets x86-64-v3 Linux hosts only");
+compile_error!("shoken targets x86-64-v3 Linux hosts only");
 
 use std::sync::{Arc, OnceLock};
 

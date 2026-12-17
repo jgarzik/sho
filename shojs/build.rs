@@ -74,7 +74,7 @@ fn build_and_emit_builtin(
     let wasm_path = wasm_target_dir
         .join("wasm32-unknown-unknown/release")
         .join(wasm_filename);
-    sho::aot::emit_builtin(builtin_name, &wasm_path, out_dir)
+    shoken::aot::emit_builtin(builtin_name, &wasm_path, out_dir)
         .unwrap_or_else(|e| panic!("failed to AOT-compile {wasm_filename} into builtin: {e}"));
 }
 
@@ -88,7 +88,7 @@ fn main() {
         &out_dir,
         &cargo,
         "../wasm/unicode",
-        "sho_unicode.wasm",
+        "shomado_unicode.wasm",
         "unicode",
     );
     build_and_emit_builtin(
@@ -96,7 +96,7 @@ fn main() {
         &out_dir,
         &cargo,
         "../wasm/regexp",
-        "sho_regexp.wasm",
+        "shomado_regexp.wasm",
         "regexp",
     );
     build_and_emit_builtin(
@@ -104,7 +104,7 @@ fn main() {
         &out_dir,
         &cargo,
         "../wasm/js",
-        "sho_js.wasm",
+        "shomado_js.wasm",
         "js",
     );
 }

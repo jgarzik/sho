@@ -1,10 +1,10 @@
 [workspace]
 
 [package]
-name = "sho-unicode"
+name = "shomado-unicode"
 version = "0.1.0"
 edition = "2024"
-description = "Sandboxed pure-Rust Unicode 17.0 property & case-folding component for sho"
+description = "Sandboxed pure-Rust Unicode 17.0 property & case-folding component for shomado"
 license = "GPL-3.0-only"
 publish = false
 

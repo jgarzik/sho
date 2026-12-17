@@ -1,19 +1,19 @@
 [package]
-name = "sho-cli"
+name = "shojs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-description = "Command-line runner for the sho WebAssembly microkernel"
+description = "Node.js-compatible CLI runtime for shoken and shomado"
 license = "GPL-3.0-only"
 publish = false
 
 [[bin]]
-name = "sho"
+name = "shojs"
 path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-sho = { path = ".." }
+shoken = { path = ".." }
 
 [build-dependencies]
-sho = { path = ".." }
+shoken = { path = ".." }

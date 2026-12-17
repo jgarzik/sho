@@ -1,8 +1,8 @@
-//! Sandboxed pure-Rust WHATWG HTML5 tokenizer and tree builder (`sho-html`).
+//! Sandboxed pure-Rust WHATWG HTML5 tokenizer and tree builder (`shomado-html`).
 //!
 //! Compiles with zero Cargo dependencies on `wasm32-unknown-unknown`, importing
 //! peer DOM operations from `"dom"` via symmetric 64-bit word staging. On native
-//! targets, callers pass `&mut sho_dom::Dom` directly to [`tree::Parser`] with
+//! targets, callers pass `&mut shomado_dom::Dom` directly to [`tree::Parser`] with
 //! zero `thread_local!` state.
 
 #[cfg(target_arch = "wasm32")]
