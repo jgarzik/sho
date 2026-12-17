@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(h_rep[1], 0xba);
         assert_eq!(h_rep[2], 0x78);
 
-        // 3. OS info.
+        // 3. OS info (unrestricted + `--allow-env`-gated broker check).
         req_tx
             .send_blocking(service::SVC_OS_INFO.to_le_bytes().to_vec())
             .unwrap();
@@ -425,6 +425,25 @@ mod tests {
 
         drop(req_tx);
         th.join().unwrap();
+
+        let (req_tx2, req_rx2) = kernel.create_channel(4, 64 * 1024);
+        let (rep_tx2, rep_rx2) = kernel.create_channel(4, 64 * 1024);
+        let restricted = SandboxPolicy {
+            allow_env: vec!["ONLY_ALLOWED".to_owned()],
+            ..SandboxPolicy::default()
+        };
+        let broker2 = HostServiceBroker::new(Instant::now(), restricted, None, None);
+        let th2 = std::thread::spawn(move || broker2.run_loop(req_rx2, rep_tx2));
+        req_tx2
+            .send_blocking(service::SVC_OS_INFO.to_le_bytes().to_vec())
+            .unwrap();
+        let os_rep2 = rep_rx2.recv_blocking().unwrap();
+        assert_eq!(os_rep2[0], 0);
+        let os_json = std::str::from_utf8(&os_rep2[1..]).unwrap();
+        assert!(os_json.contains("\"homedir\":\"\""), "got: {os_json}");
+        assert!(os_json.contains("\"tmpdir\":\"/tmp\""), "got: {os_json}");
+        drop(req_tx2);
+        th2.join().unwrap();
     }
 
     #[test]
@@ -506,6 +525,45 @@ mod tests {
             "undefined\nlive 20\n42\n21\n"
         );
         assert_eq!(String::from_utf8(err).unwrap(), "Error: boom\n");
+    }
+
+    #[test]
+    fn repl_supports_worker_threads_via_unified_node_domain() {
+        let input = concat!(
+            "const { Worker } = require('node:worker_threads');\n",
+            "const w = new Worker(\"const { parentPort } = require('node:worker_threads'); parentPort.postMessage('repl-worker-ok');\", { eval: true }); w.on('message', (m) => console.log('REPL_MSG:' + m)); w.on('exit', (c) => console.log('REPL_EXIT:' + c));\n",
+            ".exit\n"
+        );
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut err = Vec::new();
+        let policy = SandboxPolicy::default();
+        run_repl_io(
+            test_modules(),
+            u64::MAX,
+            2,
+            input.as_bytes(),
+            Arc::clone(&out),
+            &mut err,
+            false,
+            &policy,
+            &[],
+            &[],
+        )
+        .expect("repl worker_threads exited cleanly");
+        let stdout_str = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(
+            err.is_empty(),
+            "unexpected REPL stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(
+            stdout_str.contains("REPL_MSG:repl-worker-ok"),
+            "expected repl worker message in stdout, got: {stdout_str:?}"
+        );
+        assert!(
+            stdout_str.contains("REPL_EXIT:0"),
+            "expected repl worker exit 0 in stdout, got: {stdout_str:?}"
+        );
     }
 
     #[test]
