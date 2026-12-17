@@ -224,11 +224,12 @@ impl BoundaryKey {
 /// Element pseudo-class state bitflags stored on [`crate::Node::state`].
 pub mod state_bits {
     pub const HOVER: u32 = 1 << 0;
-    pub const ACTIVE: u32 = 1 << 1;
-    pub const FOCUS: u32 = 1 << 2;
-    pub const CHECKED: u32 = 1 << 3;
-    pub const DISABLED: u32 = 1 << 4;
-    pub const VISITED: u32 = 1 << 5;
+    pub const FOCUS: u32 = 1 << 1;
+    pub const CHECKED: u32 = 1 << 2;
+    pub const DEFINED: u32 = 1 << 3;
+    pub const ACTIVE: u32 = 1 << 4;
+    pub const DISABLED: u32 = 1 << 5;
+    pub const VISITED: u32 = 1 << 6;
 }
 
 /// Immutable DOM query interface used by CSS selector matching and style

@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "sho-css"
+version = "0.1.0"
+edition = "2024"
+description = "Sandboxed pure-Rust CSS selector, cascade, and computed-style engine for sho"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# On `wasm32-unknown-unknown`, `sho_css.wasm` has zero Cargo dependencies and
+# imports `"dom"::*` directly from the peer `sho_dom.wasm` module via `sho`'s
+# same-`Store` library linking. Native host unit tests use `sho-dom` directly
+# with `&Dom` (`DomRead`) and zero `thread_local!` state.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sho-dom = { path = "../dom" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
