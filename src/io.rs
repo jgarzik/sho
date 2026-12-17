@@ -28,6 +28,8 @@ pub(crate) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
 /// Maximum UTF-8 path byte length accepted on `OP_FS_*` descriptors.
 pub(crate) const MAX_FS_PATH_BYTES: usize = 4096;
+/// Maximum byte length of a `SockAddrWire` payload (`4 + 107` for `AF_UNIX`).
+pub(crate) const MAX_SOCKADDR_WIRE_BYTES: usize = 111;
 /// Compact little-endian `OP_FS_STAT` output record size in bytes.
 pub(crate) const FS_STAT_RECORD_BYTES: usize = 88;
 
@@ -100,6 +102,17 @@ pub(crate) fn pidfd_send_signal(pidfd: RawFd, sig: i32) -> Result<(), i32> {
     }
 }
 
+fn decode_waitid_status(info: &libc::siginfo_t) -> i32 {
+    // SAFETY: `si_status` and `si_code` are populated when `si_pid != 0`.
+    let status = unsafe { info.si_status() };
+    match info.si_code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        libc::CLD_KILLED => status & 0x7f,
+        libc::CLD_DUMPED => (status & 0x7f) | 0x80,
+        _ => status,
+    }
+}
+
 /// Reaps a `pidfd` child without blocking (returns `Ok(Some(wait_status))` if
 /// exited, `Ok(None)` if still running).
 pub(crate) fn reap_pidfd_nonblocking(pidfd: RawFd) -> Result<Option<i32>, i32> {
@@ -126,14 +139,29 @@ pub(crate) fn reap_pidfd_nonblocking(pidfd: RawFd) -> Result<Option<i32>, i32> {
     if si_pid == 0 {
         return Ok(None);
     }
-    // SAFETY: `si_status` and `si_code` are populated when `si_pid != 0`.
-    let status = unsafe { info.si_status() };
-    let encoded = match info.si_code {
-        libc::CLD_EXITED => (status & 0xff) << 8,
-        libc::CLD_KILLED | libc::CLD_DUMPED => status & 0x7f,
-        _ => status,
-    };
-    Ok(Some(encoded))
+    Ok(Some(decode_waitid_status(&info)))
+}
+
+/// Kills and synchronously reaps an unreaped `pidfd` child so no zombie can leak
+/// and child-process quotas cannot be bypassed by closing handles early.
+pub(crate) fn kill_and_reap_pidfd(pidfd: RawFd) {
+    const P_PIDFD: libc::idtype_t = 3;
+    let _ = pidfd_send_signal(pidfd, libc::SIGKILL);
+    loop {
+        // SAFETY: `siginfo_t` is POD and zero-initialized before `waitid`.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: Blocking `waitid(P_PIDFD, pidfd, &mut info, WEXITED)` after SIGKILL.
+        let ret =
+            unsafe { libc::waitid(P_PIDFD, pidfd as libc::id_t, &raw mut info, libc::WEXITED) };
+        if ret == 0 {
+            return;
+        }
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::EINTR {
+            continue;
+        }
+        return;
+    }
 }
 
 /// Executes `openat2(2)` with `how` and returns the fresh `OwnedFd` or positive Linux errno.
@@ -181,7 +209,11 @@ pub(crate) fn resolve_parent_beneath(
     dir_fd: RawFd,
     rel_path: &[u8],
 ) -> Result<(Option<OwnedFd>, CString), i32> {
-    let trimmed = rel_path.strip_suffix(b"/").unwrap_or(rel_path);
+    let mut end = rel_path.len();
+    while end > 0 && rel_path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let trimmed = &rel_path[..end];
     if trimmed.is_empty() || trimmed.len() > MAX_FS_PATH_BYTES {
         return Err(libc::EINVAL);
     }
@@ -404,7 +436,7 @@ pub(crate) fn decode_sockaddr_wire(bytes: &[u8]) -> Result<DecodedSockAddr, i32>
             let sa = libc::sockaddr_in6 {
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: port.to_be(),
-                sin6_flowinfo: flowinfo,
+                sin6_flowinfo: flowinfo.to_be(),
                 sin6_addr: libc::in6_addr { s6_addr: ip_bytes },
                 sin6_scope_id: scope_id,
             };
@@ -479,7 +511,7 @@ pub(crate) fn encode_sockaddr_wire(
             out.push(0u8);
             out.extend_from_slice(&port.to_le_bytes());
             out.extend_from_slice(&sa.sin6_addr.s6_addr);
-            out.extend_from_slice(&sa.sin6_flowinfo.to_le_bytes());
+            out.extend_from_slice(&u32::from_be(sa.sin6_flowinfo).to_le_bytes());
             out.extend_from_slice(&sa.sin6_scope_id.to_le_bytes());
             out
         }
@@ -598,6 +630,22 @@ pub(crate) struct SpawnedChild {
     pub stderr_pipe: Option<OwnedFd>,
 }
 
+fn relocate_above_stdio(fd: OwnedFd) -> Result<OwnedFd, i32> {
+    if fd.as_raw_fd() >= 3 {
+        return Ok(fd);
+    }
+    // SAFETY: `F_DUPFD_CLOEXEC` with minimum fd 3 ensures `dup2(..., 0/1/2)` in
+    // the forked child can never clobber another child fd or retain `FD_CLOEXEC`.
+    let new_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if new_fd < 0 {
+        return Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    // SAFETY: `new_fd` is a fresh close-on-exec fd >= 3.
+    Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
+}
+
 fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), i32> {
     let mut fds = [0i32; 2];
     // SAFETY: Valid 2-element fd array for `pipe2`.
@@ -607,7 +655,8 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), i32> {
             .unwrap_or(libc::EIO));
     }
     // SAFETY: Kernel returned two open close-on-exec descriptors.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    Ok((relocate_above_stdio(r)?, relocate_above_stdio(w)?))
 }
 
 /// Spawns `program` with explicit `args`, `env`, optional `cwd_fd`, and optional
@@ -665,10 +714,27 @@ pub(crate) fn spawn_child_with_pidfd(
                 .unwrap_or(libc::EIO));
         }
         // SAFETY: Fresh valid fd returned by `open`.
-        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+        Some(relocate_above_stdio(unsafe { OwnedFd::from_raw_fd(fd) })?)
     } else {
         None
     };
+
+    // Relocate optional `cwd_fd` above 0..=2 so `dup2` cannot clobber it if host
+    // closed stdin/stdout/stderr.
+    let relocated_cwd = match cwd_fd {
+        Some(fd) if fd < 3 => {
+            // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open borrowed dir fd above 2.
+            let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+            if n < 0 {
+                return Err(io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO));
+            }
+            Some(unsafe { OwnedFd::from_raw_fd(n) })
+        }
+        _ => None,
+    };
+    let effective_cwd_fd = relocated_cwd.as_ref().map(|f| f.as_raw_fd()).or(cwd_fd);
 
     // Error-reporting pipe (O_CLOEXEC): if `execve` succeeds, pipe closes cleanly
     // with 0 bytes; if `execve` fails, child writes its 4-byte `errno` before `_exit`.
@@ -717,7 +783,7 @@ pub(crate) fn spawn_child_with_pidfd(
                 let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);
                 libc::_exit(127);
             }
-            if let Some(dfd) = cwd_fd
+            if let Some(dfd) = effective_cwd_fd
                 && libc::fchdir(dfd) < 0
             {
                 let err = *libc::__errno_location();

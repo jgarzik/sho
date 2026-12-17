@@ -16,7 +16,7 @@ use std::time::Duration;
 use shoken::{
     CapTable, DomainSpec, Engine, FS_FSYNC_DATA, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_READ,
     FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, Kernel,
-    MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_UNIX, NET_MSG_ADDR,
+    MAX_RANDOM_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6, NET_AF_UNIX, NET_MSG_ADDR,
     NET_OPT_NODELAY, NET_OPT_REUSEADDR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM,
     NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, NetPolicy,
     OP_CANCEL, OP_DNS_RESOLVE, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR,
@@ -1308,5 +1308,192 @@ fn proc_spawn_pipes_async_pidfd_wait_and_kill() {
         .unwrap()
         .join_timeout(Duration::from_secs(5))
         .expect("proc spawn/wait/kill domain finished");
+    assert_eq!(outcome.result, Ok(vec![Val::I32(1)]));
+}
+
+#[test]
+fn host_io_security_hardening_regressions() {
+    let tmp = TempDir::new("hardening");
+    fs::write(tmp.path().join("ok.txt"), b"inside-jail").unwrap();
+    fs::create_dir(tmp.path().join("sub")).unwrap();
+    // Intra-jail relative symlink pointing back to root `ok.txt`.
+    symlink("../ok.txt", tmp.path().join("sub").join("link")).unwrap();
+    // Escaping symlink pointing outside the root directory.
+    symlink("/etc/hosts", tmp.path().join("escape")).unwrap();
+
+    let tcp4 = NET_AF_INET | NET_SOCK_STREAM;
+    let tcp6 = NET_AF_INET6 | NET_SOCK_STREAM;
+    let exdev = libc::EXDEV;
+
+    let wat = format!(
+        r#"
+        (module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (data (i32.const 0x1000) "sub/link")
+          (data (i32.const 0x1010) "escape")
+          (data (i32.const 0x1020) "trailing///")
+          (data (i32.const 0x1040) "localhost")
+          (data (i32.const 0x1060) "/bin/sleep")
+          (data (i32.const 0x1070) "30")
+          ;; 0.0.0.0:0 IPv4 SockAddrWire (8 bytes at 0x1100)
+          (data (i32.const 0x1100) "\01\00\00\00\00\00\00\00")
+          ;; 127.0.0.1:0 IPv4 SockAddrWire (8 bytes at 0x1110)
+          (data (i32.const 0x1110) "\01\00\00\00\7f\00\00\01")
+          ;; [::ffff:8.8.8.8]:53 IPv6 SockAddrWire (28 bytes at 0x1120)
+          (data (i32.const 0x1120) "\02\00\35\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\ff\ff\08\08\08\08\00\00\00\00")
+
+          (func $do1 (param $op i32) (param $flags i32) (param $handle i32)
+                     (param $ptr i32) (param $len i32) (param $arg i64)
+                     (result i32)
+            (i32.store16 (i32.const 0x0000) (local.get $op))
+            (i32.store16 (i32.const 0x0002) (local.get $flags))
+            (i32.store   (i32.const 0x0004) (local.get $handle))
+            (i32.store   (i32.const 0x0008) (local.get $ptr))
+            (i32.store   (i32.const 0x000c) (local.get $len))
+            (i64.store   (i32.const 0x0010) (local.get $arg))
+            (i64.store   (i32.const 0x0018) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x0000) (i32.const 1) (i32.const 0x0100) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x0108))
+          )
+
+          (func (export "run") (param $dir i32) (result i32)
+            (local $st i32)
+            (local $s4 i32)
+            (local $s6 i32)
+            (local $p1 i32)
+            (local $p2 i32)
+
+            ;; 1. Intra-jail symlink `sub/link -> ../ok.txt` succeeds on OP_FS_STAT (size == 11)
+            (i32.store (i32.const 0x0200) (i32.const 0x1000))
+            (i32.store (i32.const 0x0204) (i32.const 8))
+            (i32.store (i32.const 0x0208) (i32.const 0x2000))
+            (i32.store (i32.const 0x020c) (i32.const {FS_STAT_RECORD_SIZE}))
+            (local.set $st (call $do1 (i32.const {OP_FS_STAT}) (i32.const 0) (local.get $dir)
+              (i32.const 0x0200) (i32.const 16) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+            (if (i64.ne (i64.load (i32.const 0x2000)) (i64.const 11)) (then (return (i32.const -11))))
+
+            ;; 2. Escaping symlink `escape -> /etc/hosts` still fails with RING_EPERM + EXDEV
+            (i32.store (i32.const 0x0200) (i32.const 0x1010))
+            (i32.store (i32.const 0x0204) (i32.const 6))
+            (local.set $st (call $do1 (i32.const {OP_FS_STAT}) (i32.const 0) (local.get $dir)
+              (i32.const 0x0200) (i32.const 16) (i64.const 0)))
+            (if (i32.ne (local.get $st) (i32.const {RING_EPERM})) (then (return (i32.const -2))))
+            (if (i32.ne (i32.load (i32.const 0x010c)) (i32.const {exdev})) (then (return (i32.const -21))))
+
+            ;; 3. Trailing slashes on mkdir / unlink_dir work cleanly
+            (if (i32.ne (call $do1 (i32.const {OP_FS_MKDIR}) (i32.const 0) (local.get $dir)
+                (i32.const 0x1020) (i32.const 11) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -3))))
+            (if (i32.ne (call $do1 (i32.const {OP_FS_UNLINK}) (i32.const {FS_UNLINK_DIR}) (local.get $dir)
+                (i32.const 0x1020) (i32.const 11) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -31))))
+
+            ;; 4. Upper-bit truncation rejected on OP_FS_RENAME (arg > u32::MAX) and OP_DNS_RESOLVE (arg > u16::MAX)
+            (i32.store (i32.const 0x0200) (i32.const 0x1000))
+            (i32.store (i32.const 0x0204) (i32.const 8))
+            (i32.store (i32.const 0x0208) (i32.const 0x1010))
+            (i32.store (i32.const 0x020c) (i32.const 6))
+            (if (i32.ne (call $do1 (i32.const {OP_FS_RENAME}) (i32.const 0) (local.get $dir)
+                (i32.const 0x0200) (i32.const 16) (i64.const 0x100000001)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -4))))
+
+            (i32.store (i32.const 0x0200) (i32.const 0x1040))
+            (i32.store (i32.const 0x0204) (i32.const 9))
+            (i32.store (i32.const 0x0208) (i32.const 0x2100))
+            (i32.store (i32.const 0x020c) (i32.const 64))
+            (if (i32.ne (call $do1 (i32.const {OP_DNS_RESOLVE}) (i32.const {NET_AF_INET}) (i32.const 0)
+                (i32.const 0x0200) (i32.const 16) (i64.const 70000)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -41))))
+
+            ;; 5. Disallowed IPPROTO_ICMP (1) on OP_NET_SOCKET -> RING_EINVAL
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKET}) (i32.const {tcp4}) (i32.const 0)
+                (i32.const 0) (i32.const 0) (i64.const 1)) (i32.const {RING_EINVAL}))
+              (then (return (i32.const -5))))
+
+            ;; 6. Unbound OP_NET_LISTEN -> RING_EPERM; bind 0.0.0.0 -> RING_EPERM; bind 127.0.0.1 + listen -> RING_OK
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKET}) (i32.const {tcp4}) (i32.const 0)
+                (i32.const 0) (i32.const 0) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -6))))
+            (local.set $s4 (i32.load (i32.const 0x010c)))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_LISTEN}) (i32.const 0) (local.get $s4)
+                (i32.const 0) (i32.const 0) (i64.const 8)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -61))))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_BIND}) (i32.const 0) (local.get $s4)
+                (i32.const 0x1100) (i32.const 8) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -62))))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_BIND}) (i32.const 0) (local.get $s4)
+                (i32.const 0x1110) (i32.const 8) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -63))))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_LISTEN}) (i32.const 0) (local.get $s4)
+                (i32.const 0) (i32.const 0) (i64.const 8)) (i32.const {RING_OK}))
+              (then (return (i32.const -64))))
+
+            ;; 7. IPv4-mapped IPv6 [::ffff:8.8.8.8]:53 connect blocked under loopback_only
+            (if (i32.ne (call $do1 (i32.const {OP_NET_SOCKET}) (i32.const {tcp6}) (i32.const 0)
+                (i32.const 0) (i32.const 0) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -7))))
+            (local.set $s6 (i32.load (i32.const 0x010c)))
+            (if (i32.ne (call $do1 (i32.const {OP_NET_CONNECT}) (i32.const 0) (local.get $s6)
+                (i32.const 0x1120) (i32.const 28) (i64.const 0)) (i32.const {RING_EPERM}))
+              (then (return (i32.const -71))))
+
+            ;; 8. Closing an active Process handle via OP_IO_CLOSE kills + reaps it so max_children=1 allows respawning
+            (i32.store (i32.const 0x0200) (i32.const 0x1060))
+            (i32.store (i32.const 0x0204) (i32.const 10))
+            (i32.store (i32.const 0x0208) (i32.const 0x1070))
+            (i32.store (i32.const 0x020c) (i32.const 2))
+            (i32.store (i32.const 0x0210) (i32.const 0))
+            (i32.store (i32.const 0x0214) (i32.const 0))
+            (i32.store (i32.const 0x0218) (i32.const 0))
+            (i32.store (i32.const 0x021c) (i32.const 0))
+            (i32.store (i32.const 0x0220) (i32.const 0x2200))
+            (i32.store (i32.const 0x0224) (i32.const 20))
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const 0) (i32.const 0)
+                (i32.const 0x0200) (i32.const 40) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -8))))
+            (local.set $p1 (i32.load (i32.const 0x2200)))
+            (if (i32.ne (call $do1 (i32.const {OP_IO_CLOSE}) (i32.const 0) (local.get $p1)
+                (i32.const 0) (i32.const 0) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -81))))
+            ;; Spawning a 2nd child succeeds because $p1 was reaped & freed from max_children=1;
+            ;; leaving $p2 open tests that domain teardown kills & reaps it cleanly too.
+            (if (i32.ne (call $do1 (i32.const {OP_PROC_SPAWN}) (i32.const 0) (i32.const 0)
+                (i32.const 0x0200) (i32.const 40) (i64.const 0)) (i32.const {RING_OK}))
+              (then (return (i32.const -82))))
+            (local.set $p2 (i32.load (i32.const 0x2200)))
+            (if (i32.eqz (local.get $p2)) (then (return (i32.const -83))))
+
+            (i32.const 1)
+          )
+        )
+        "#
+    );
+
+    let module = compile_wat(&wat);
+    let kernel = Kernel::new(2);
+    let mut caps = CapTable::new();
+    let dir_h = caps
+        .insert_dir(tmp.path(), Rights::FS_ALL)
+        .unwrap()
+        .unwrap();
+    let mut net = NetPolicy::loopback_only();
+    net.allow_dns = true;
+    caps.set_net_policy(net);
+    caps.set_proc_policy(ProcPolicy {
+        allow_spawn: true,
+        allowed_programs: vec![PathBuf::from("/bin/sleep")],
+        max_children: 1,
+    });
+    let mut spec = DomainSpec::new(module, "run");
+    spec.args = vec![Val::I32(dir_h.raw() as i32)];
+    spec.caps = caps;
+
+    let outcome = kernel
+        .spawn(spec)
+        .unwrap()
+        .join_timeout(Duration::from_secs(5))
+        .expect("hardening regressions domain finished");
     assert_eq!(outcome.result, Ok(vec![Val::I32(1)]));
 }

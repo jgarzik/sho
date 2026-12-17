@@ -76,6 +76,8 @@ const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
 const IORING_MSG_DATA: u64 = 0;
 
 // `IORING_OP_ASYNC_CANCEL` flags.
+const IORING_ASYNC_CANCEL_ALL: u32 = 1 << 0;
+const IORING_ASYNC_CANCEL_ANY: u32 = 1 << 2;
 const IORING_ASYNC_CANCEL_USERDATA: u32 = 1 << 4;
 
 /// Kernel `struct __kernel_timespec` for `IORING_OP_TIMEOUT`.
@@ -510,6 +512,16 @@ impl IoUring {
             opcode: IORING_OP_ASYNC_CANCEL,
             addr: target_user_data,
             op_flags: IORING_ASYNC_CANCEL_USERDATA,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_ASYNC_CANCEL` canceling ALL in-flight requests on this ring.
+    pub fn push_async_cancel_all(&mut self, user_data: u64) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_ASYNC_CANCEL,
+            op_flags: IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY,
             user_data,
             ..IoUringSqe::default()
         })

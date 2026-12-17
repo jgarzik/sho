@@ -10,8 +10,8 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::io as sys_io;
@@ -173,6 +173,16 @@ pub struct NetAddrRule {
     pub port: Option<u16>,
 }
 
+fn canonicalize_ip(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
 impl NetAddrRule {
     /// Creates a rule matching an exact IP address (and optional port).
     pub const fn exact(ip: IpAddr, port: Option<u16>) -> Self {
@@ -196,6 +206,35 @@ impl NetAddrRule {
         }
     }
 
+    /// Returns `true` if `addr` matches this rule's IP/CIDR (ignoring port),
+    /// canonicalizing IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4.
+    pub fn matches_ip(&self, addr: IpAddr) -> bool {
+        let target = canonicalize_ip(addr);
+        match (self.ip, target) {
+            (IpAddr::V4(net), IpAddr::V4(t)) => {
+                if self.prefix_len == 0 {
+                    true
+                } else if self.prefix_len >= 32 {
+                    net == t
+                } else {
+                    let mask = !0u32 << (32 - self.prefix_len);
+                    (u32::from(net) & mask) == (u32::from(t) & mask)
+                }
+            }
+            (IpAddr::V6(net), IpAddr::V6(t)) => {
+                if self.prefix_len == 0 {
+                    true
+                } else if self.prefix_len >= 128 {
+                    net == t
+                } else {
+                    let mask = !0u128 << (128 - self.prefix_len);
+                    (u128::from(net) & mask) == (u128::from(t) & mask)
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` if `(addr, port)` matches this rule.
     pub fn matches(&self, addr: IpAddr, port: u16) -> bool {
         if let Some(p) = self.port
@@ -203,29 +242,7 @@ impl NetAddrRule {
         {
             return false;
         }
-        match (self.ip, addr) {
-            (IpAddr::V4(net), IpAddr::V4(target)) => {
-                if self.prefix_len == 0 {
-                    true
-                } else if self.prefix_len >= 32 {
-                    net == target
-                } else {
-                    let mask = !0u32 << (32 - self.prefix_len);
-                    (u32::from(net) & mask) == (u32::from(target) & mask)
-                }
-            }
-            (IpAddr::V6(net), IpAddr::V6(target)) => {
-                if self.prefix_len == 0 {
-                    true
-                } else if self.prefix_len >= 128 {
-                    net == target
-                } else {
-                    let mask = !0u128 << (128 - self.prefix_len);
-                    (u128::from(net) & mask) == (u128::from(target) & mask)
-                }
-            }
-            _ => false,
-        }
+        self.matches_ip(addr)
     }
 }
 
@@ -325,14 +342,14 @@ impl NetPolicy {
         if !self.allowed_bind_ports.is_empty() && !self.allowed_bind_ports.contains(&port) {
             return false;
         }
-        // If connect rules restrict exclusively to loopback and the caller tries to bind a
-        // non-loopback non-unspecified address, enforce address allowlist consistency.
+        // When IP allowlist rules are configured (e.g. `loopback_only`), require
+        // the bind address itself to match an allowed IP/CIDR (blocking `0.0.0.0`
+        // / `::` wildcard binds on all host interfaces).
         if !self.allowed_connect_addrs.is_empty()
-            && !addr.is_unspecified()
             && !self
                 .allowed_connect_addrs
                 .iter()
-                .any(|r| r.matches(addr, port))
+                .any(|r| r.matches_ip(addr))
         {
             return false;
         }
@@ -344,12 +361,36 @@ impl NetPolicy {
         if !self.allow_unix {
             return false;
         }
+        // Reject `..` and `.` components so lexical prefix checks cannot be bypassed.
+        if path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return false;
+        }
         if self.allowed_unix_prefixes.is_empty() {
             return true;
         }
-        self.allowed_unix_prefixes
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
+        for prefix in &self.allowed_unix_prefixes {
+            let Ok(rel) = path.strip_prefix(prefix) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            // If `prefix` exists on disk, verify the parent directory of `rel` stays
+            // strictly beneath `prefix` via Linux `openat2(RESOLVE_BENEATH)` so symlinks
+            // inside `prefix` cannot redirect socket creation/connection outside.
+            if let Ok(prefix_fd) = sys_io::open_dir_fd(prefix) {
+                let rel_bytes = std::os::unix::ffi::OsStrExt::as_bytes(rel.as_os_str());
+                if sys_io::resolve_parent_beneath(prefix_fd.as_raw_fd(), rel_bytes).is_ok() {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -782,10 +823,12 @@ pub(crate) enum CapResource {
         fd: Arc<OwnedFd>,
         domain: i32,
         sock_type: i32,
+        bound: bool,
     },
     Process {
         pidfd: Arc<OwnedFd>,
         pid: i32,
+        reaped: Arc<AtomicBool>,
     },
 }
 
@@ -800,13 +843,14 @@ impl CapResource {
         matches!(self, Self::Process { .. })
     }
 
-    fn close(self, kill_child: bool) {
+    fn close(self) {
         match self {
             Self::Channel(mut ep) => ep.close(),
-            Self::Process { pidfd, .. } => {
-                if kill_child {
-                    let _ = sys_io::pidfd_send_signal(pidfd.as_raw_fd(), libc::SIGKILL);
-                    let _ = sys_io::reap_pidfd_nonblocking(pidfd.as_raw_fd());
+            Self::Process { pidfd, reaped, .. } => {
+                // Always kill & synchronously reap any unreaped child on revoke or
+                // domain teardown so zombies never leak and `max_children` cannot be bypassed.
+                if !reaped.swap(true, Ordering::SeqCst) {
+                    sys_io::kill_and_reap_pidfd(pidfd.as_raw_fd());
                 }
             }
             Self::Dir(_) | Self::File(_) | Self::Pipe(_) | Self::Socket { .. } => {}
@@ -1170,6 +1214,7 @@ impl CapTable {
                 fd: Arc::new(fd),
                 domain,
                 sock_type,
+                bound: false,
             },
             masked,
         )
@@ -1187,6 +1232,7 @@ impl CapTable {
             CapResource::Process {
                 pidfd: Arc::new(pidfd),
                 pid,
+                reaped: Arc::new(AtomicBool::new(false)),
             },
             masked,
         )
@@ -1299,32 +1345,49 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<OwnedFd>` and `(domain, sock_type)` of a live socket capability.
+    /// Clones the `Arc<OwnedFd>` and `(domain, sock_type, bound)` of a live socket capability.
     pub(crate) fn get_socket(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<OwnedFd>, i32, i32), CapError> {
+    ) -> Result<(Arc<OwnedFd>, i32, i32, bool), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Socket {
                 fd,
                 domain,
                 sock_type,
-            } => Ok((Arc::clone(fd), *domain, *sock_type)),
+                bound,
+            } => Ok((Arc::clone(fd), *domain, *sock_type, *bound)),
             _ => Err(CapError::WrongResourceType),
         }
     }
 
-    /// Clones the `Arc<OwnedFd>` and PID of a live child process capability.
+    /// Marks a socket capability as explicitly bound after `OP_NET_BIND` succeeds.
+    pub(crate) fn mark_socket_bound(&mut self, handle: CapHandle) {
+        if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
+            return;
+        }
+        if let Some(slot) = self.slots.get_mut(handle.slot())
+            && !slot.retired
+            && slot.generation == handle.generation()
+            && let Some(CapResource::Socket { bound, .. }) = slot.resource.as_mut()
+        {
+            *bound = true;
+        }
+    }
+
+    /// Clones the `Arc<OwnedFd>`, PID, and `reaped` flag of a live child process capability.
     pub(crate) fn get_process(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<OwnedFd>, i32), CapError> {
+    ) -> Result<(Arc<OwnedFd>, i32, Arc<AtomicBool>), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
-            CapResource::Process { pidfd, pid } => Ok((Arc::clone(pidfd), *pid)),
+            CapResource::Process { pidfd, pid, reaped } => {
+                Ok((Arc::clone(pidfd), *pid, Arc::clone(reaped)))
+            }
             _ => Err(CapError::WrongResourceType),
         }
     }
@@ -1374,8 +1437,15 @@ impl CapTable {
             CapResource::Dir(fd)
             | CapResource::File(fd)
             | CapResource::Pipe(fd)
-            | CapResource::Socket { fd, .. }
-            | CapResource::Process { pidfd: fd, .. } => fd,
+            | CapResource::Socket { fd, .. } => fd,
+            CapResource::Process { pidfd, reaped, .. } => {
+                // Kill and synchronously reap any unreaped child before closing pidfd
+                // so guests cannot bypass `max_children` or leak zombies via `OP_IO_CLOSE`.
+                if !reaped.swap(true, Ordering::SeqCst) {
+                    sys_io::kill_and_reap_pidfd(pidfd.as_raw_fd());
+                }
+                pidfd
+            }
             CapResource::Channel(_) => unreachable!(),
         };
         Ok(Arc::try_unwrap(arc_fd).ok())
@@ -1420,7 +1490,7 @@ impl CapTable {
         if self.stderr == Some(handle) {
             self.stderr = None;
         }
-        res.close(false);
+        res.close();
         Ok(())
     }
 
@@ -1438,7 +1508,7 @@ impl CapTable {
                 continue;
             }
             if let Some(res) = slot.resource.take() {
-                res.close(true);
+                res.close();
                 slot.rights = Rights::NONE;
                 if slot.generation >= 0x7fff {
                     slot.retired = true;
@@ -1716,16 +1786,32 @@ mod tests {
         assert!(loop_only.allows_ip_connect(true, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9)), 8080));
         assert!(loop_only.allows_ip_connect(true, IpAddr::V6(Ipv6Addr::LOCALHOST), 8080));
         assert!(!loop_only.allows_ip_connect(true, IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
+        // IPv4-mapped IPv6 addresses are canonicalized to IPv4 before policy evaluation.
+        let v4_mapped_ext = IpAddr::V6(Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped());
+        let v4_mapped_lo = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        assert!(!loop_only.allows_ip_connect(true, v4_mapped_ext, 53));
+        assert!(loop_only.allows_ip_connect(true, v4_mapped_lo, 8080));
+        // Wildcard binds (`0.0.0.0`, `::`) are denied under `loopback_only`.
+        assert!(!loop_only.allows_ip_bind(true, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        assert!(!loop_only.allows_ip_bind(true, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
         assert!(!loop_only.allows_ip_bind(true, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080));
         assert!(loop_only.allows_ip_bind(true, IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        assert!(loop_only.allows_ip_bind(true, v4_mapped_lo, 0));
 
+        let unix_base =
+            std::env::temp_dir().join(format!("shoken-unix-pol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&unix_base);
+        std::fs::create_dir_all(&unix_base).unwrap();
         let mut custom = NetPolicy::allow_all();
         custom.allowed_bind_ports = vec![0, 8080];
-        custom.allowed_unix_prefixes = vec![PathBuf::from("/tmp/sho")];
+        custom.allowed_unix_prefixes = vec![unix_base.clone()];
         assert!(custom.allows_ip_bind(true, IpAddr::V4(Ipv4Addr::LOCALHOST), 8080));
+        assert!(custom.allows_ip_bind(true, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080));
         assert!(!custom.allows_ip_bind(true, IpAddr::V4(Ipv4Addr::LOCALHOST), 9090));
-        assert!(custom.allows_unix_path(Path::new("/tmp/sho/app.sock")));
+        assert!(custom.allows_unix_path(&unix_base.join("app.sock")));
+        assert!(!custom.allows_unix_path(&unix_base.join("..").join("escape.sock")));
         assert!(!custom.allows_unix_path(Path::new("/var/run/docker.sock")));
+        let _ = std::fs::remove_dir_all(&unix_base);
 
         let mut pp = ProcPolicy::deny_all();
         assert!(!pp.allows_program(Path::new("/bin/echo")));
