@@ -64,6 +64,28 @@ pub const DEFAULT_MAX_DYNAMIC_MODULE_BYTES: usize = 1024 * 1024;
 /// Default maximum cumulative native W^X code bytes compiled dynamically per domain (16 MiB).
 pub const DEFAULT_MAX_DYNAMIC_CODE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default maximum cumulative dynamic instantiation count per domain.
+pub const DEFAULT_MAX_DYNAMIC_INSTANCES: usize = 4_096;
+
+/// Default maximum cumulative dynamic instantiation heap footprint (16 MiB) per domain.
+pub const DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of arguments accepted by a single [`OP_MODULE_CALL`] request.
+pub const MAX_MODULE_CALL_ARGS: usize = 256;
+
+/// Wire tag in [`OP_MODULE_CALL`] tagged value slots: `i32` scalar.
+pub const MODULE_CALL_TAG_I32: u8 = 0;
+/// Wire tag in [`OP_MODULE_CALL`] tagged value slots: `i64` scalar.
+pub const MODULE_CALL_TAG_I64: u8 = 1;
+/// Wire tag in [`OP_MODULE_CALL`] tagged value slots: `f32` scalar.
+pub const MODULE_CALL_TAG_F32: u8 = 2;
+/// Wire tag in [`OP_MODULE_CALL`] tagged value slots: `f64` scalar.
+pub const MODULE_CALL_TAG_F64: u8 = 3;
+/// Wire tag in [`OP_MODULE_CALL`] tagged value slots: `externref` (`flags=0` null, `flags=1` host `u64`).
+pub const MODULE_CALL_TAG_EXTERNREF: u8 = 4;
+/// Wire tag in [`OP_MODULE_CALL`] tagged value slots: `funcref` (`flags=0` null, `flags=1` caller table slot).
+pub const MODULE_CALL_TAG_FUNCREF: u8 = 5;
+
 // ---------------------------------------------------------------------------
 // Guest `sho.ring_enter` ABI constants & wire structs
 // ---------------------------------------------------------------------------
@@ -93,6 +115,10 @@ pub const OP_MODULE_UNLOAD: u16 = 8;
 /// `GuestSqe.opcode`: read UTC wall-clock epoch milliseconds (`i64` LE) into
 /// guest memory at `(ptr, 8)` (requires `len >= 8`).
 pub const OP_CLOCK_NOW: u16 = 9;
+/// `GuestSqe.opcode`: invoke caller `funcref` table slot `handle` with
+/// dynamically typed arguments (including `externref`, `funcref`, and
+/// multi-value results) encoded in `(ptr, len)` (requires `allow_code_load`).
+pub const OP_MODULE_CALL: u16 = 10;
 
 /// `sho.ring_enter` / `GuestCqe.status`: operation succeeded.
 pub const RING_OK: i32 = 0;
@@ -110,8 +136,10 @@ pub const RING_EBUFFER_TOO_SMALL: i32 = -5;
 pub const RING_EINVAL: i32 = -6;
 /// In-flight SQE was canceled via [`OP_CANCEL`].
 pub const RING_ECANCELED: i32 = -7;
-/// Target `user_data` was not found in flight for [`OP_CANCEL`].
+/// Target `user_data` was not found in flight for [`OP_CANCEL`], or handle not found.
 pub const RING_ENOENT: i32 = -8;
+/// Callee invoked via [`OP_MODULE_CALL`] trapped (`GuestCqe.aux` holds numeric `TrapCode`).
+pub const RING_ETRAP: i32 = -9;
 
 /// Guest-to-kernel submission queue entry for `sho.ring_enter` (exact 32-byte LE layout).
 #[repr(C)]
@@ -247,6 +275,10 @@ pub struct DomainSpec {
     pub max_dynamic_module_bytes: usize,
     /// Maximum cumulative native W^X code bytes compiled dynamically (default: 16 MiB).
     pub max_dynamic_code_bytes: usize,
+    /// Maximum cumulative dynamic instantiation count per domain (default: 4,096).
+    pub max_dynamic_instances: usize,
+    /// Maximum cumulative dynamic instantiation heap footprint (default: 16 MiB).
+    pub max_dynamic_instance_bytes: usize,
 }
 
 impl DomainSpec {
@@ -267,6 +299,8 @@ impl DomainSpec {
             max_dynamic_modules: DEFAULT_MAX_DYNAMIC_MODULES,
             max_dynamic_module_bytes: DEFAULT_MAX_DYNAMIC_MODULE_BYTES,
             max_dynamic_code_bytes: DEFAULT_MAX_DYNAMIC_CODE_BYTES,
+            max_dynamic_instances: DEFAULT_MAX_DYNAMIC_INSTANCES,
+            max_dynamic_instance_bytes: DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES,
         }
     }
 
@@ -287,12 +321,6 @@ struct DynamicModuleEntry {
     compiled: Arc<CompiledModule>,
     allocated_slots: Vec<(u32, u32)>,
 }
-
-/// Default cumulative dynamic instantiation count per domain.
-const DEFAULT_MAX_DYNAMIC_INSTANCES: usize = 4_096;
-
-/// Default cumulative dynamic instantiation heap footprint (16 MiB) per domain.
-const DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES: usize = 16 * 1024 * 1024;
 
 /// Minimum mapped W^X page granularity charged per dynamic module compile
 /// (matches Linux x86-64 4 KiB page size and prevents VMA exhaustion via tiny
@@ -329,7 +357,13 @@ struct DomainDynamicCodeState {
 }
 
 impl DomainDynamicCodeState {
-    fn new(max_modules: usize, max_module_bytes: usize, max_code_bytes: usize) -> Self {
+    fn new(
+        max_modules: usize,
+        max_module_bytes: usize,
+        max_code_bytes: usize,
+        max_instances: usize,
+        max_instance_bytes: usize,
+    ) -> Self {
         Self {
             next_id: 1,
             modules: HashMap::new(),
@@ -340,8 +374,8 @@ impl DomainDynamicCodeState {
             max_modules,
             max_module_bytes,
             max_code_bytes,
-            max_instances: DEFAULT_MAX_DYNAMIC_INSTANCES,
-            max_instance_bytes: DEFAULT_MAX_DYNAMIC_INSTANTIATION_BYTES,
+            max_instances,
+            max_instance_bytes,
             compile_count: 0,
             instantiate_count: 0,
             unload_count: 0,
@@ -962,6 +996,8 @@ impl Kernel {
             spec.max_dynamic_modules,
             spec.max_dynamic_module_bytes,
             spec.max_dynamic_code_bytes,
+            spec.max_dynamic_instances,
+            spec.max_dynamic_instance_bytes,
         )));
 
         for (mod_name, _) in &spec.linked_modules {
@@ -1793,6 +1829,301 @@ fn handle_guest_module_unload(
     })
 }
 
+fn handle_guest_module_call(
+    caller: &mut HostCaller<'_>,
+    caps: &Mutex<CapTable>,
+    dynamic_code: &Mutex<DomainDynamicCodeState>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    if !caps.lock().unwrap().allows_code_load() {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EPERM,
+            aux: 0,
+        });
+    }
+    let buf_len = sqe.len as usize;
+    if buf_len < 8 {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    }
+    if !validate_guest_range(caller, sqe.ptr, buf_len) {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    }
+    let Some(mem) = caller.memory(0) else {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    };
+    let start = sqe.ptr as usize;
+    let Some(hdr) = mem.get(start..start + 8) else {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    };
+    let argc = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+    let reserved = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    if reserved != 0 || argc > MAX_MODULE_CALL_ARGS {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    }
+    let Some(in_bytes) = argc.checked_mul(16).and_then(|n| n.checked_add(8)) else {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    };
+    if buf_len < in_bytes {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    }
+    let Some(raw_args) = mem.get(start + 8..start + in_bytes).map(<[u8]>::to_vec) else {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    };
+
+    let Some((func_addr, result_count)) = caller.resolve_caller_table_func(sqe.handle) else {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ENOENT,
+            aux: 0,
+        });
+    };
+
+    let needed_out_bytes = match result_count.checked_mul(16).and_then(|n| n.checked_add(8)) {
+        Some(n) if n <= u32::MAX as usize => n,
+        _ => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+    };
+    if buf_len < needed_out_bytes {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EBUFFER_TOO_SMALL,
+            aux: needed_out_bytes as u32,
+        });
+    }
+    let mut args = Vec::with_capacity(argc);
+    for i in 0..argc {
+        let slot = &raw_args[i * 16..(i + 1) * 16];
+        let tag = slot[0];
+        let flags = slot[1];
+        if slot[2..8] != [0; 6] {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EINVAL,
+                aux: 0,
+            });
+        }
+        let payload = u64::from_le_bytes(slot[8..16].try_into().unwrap());
+        let val = match tag {
+            MODULE_CALL_TAG_I32 if flags == 0 => Val::I32(payload as u32 as i32),
+            MODULE_CALL_TAG_I64 if flags == 0 => Val::I64(payload as i64),
+            MODULE_CALL_TAG_F32 if flags == 0 => Val::F32(f32::from_bits(payload as u32)),
+            MODULE_CALL_TAG_F64 if flags == 0 => Val::F64(f64::from_bits(payload)),
+            MODULE_CALL_TAG_EXTERNREF => match flags {
+                0 if payload == 0 => Val::ExternRef(None),
+                1 => Val::ExternRef(Some(payload)),
+                _ => {
+                    return Ok(GuestCqe {
+                        user_data: sqe.user_data,
+                        status: RING_EINVAL,
+                        aux: 0,
+                    });
+                }
+            },
+            MODULE_CALL_TAG_FUNCREF => match flags {
+                0 if payload == 0 => Val::FuncRef(None),
+                1 => {
+                    let Ok(slot_idx) = u32::try_from(payload) else {
+                        return Ok(GuestCqe {
+                            user_data: sqe.user_data,
+                            status: RING_EINVAL,
+                            aux: 0,
+                        });
+                    };
+                    let Some(fh) = caller.resolve_caller_funcref_slot(slot_idx) else {
+                        return Ok(GuestCqe {
+                            user_data: sqe.user_data,
+                            status: RING_EINVAL,
+                            aux: 0,
+                        });
+                    };
+                    Val::FuncRef(Some(fh))
+                }
+                _ => {
+                    return Ok(GuestCqe {
+                        user_data: sqe.user_data,
+                        status: RING_EINVAL,
+                        aux: 0,
+                    });
+                }
+            },
+            _ => {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                });
+            }
+        };
+        args.push(val);
+    }
+
+    let call_fuel = 16u64
+        .saturating_add(argc as u64)
+        .saturating_add(result_count as u64);
+    caller.consume_fuel(call_fuel)?;
+
+    let results = match caller.call_func_by_addr(func_addr, &args) {
+        Ok(vals) => vals,
+        Err(LinkError::Trap(Trap::OutOfFuel)) => {
+            caller.set_pending_trap(TrapCode::OutOfFuel);
+            return Err(Trap::OutOfFuel);
+        }
+        Err(LinkError::Trap(Trap::Cancelled)) => {
+            caller.mark_cancelled();
+            return Err(Trap::Cancelled);
+        }
+        Err(LinkError::Trap(trap)) => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ETRAP,
+                aux: trap.code() as u32,
+            });
+        }
+        Err(LinkError::Memory(_)) => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        Err(_) => {
+            return Ok(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EINVAL,
+                aux: 0,
+            });
+        }
+    };
+
+    let mut out = Vec::with_capacity(8 + results.len() * 16);
+    out.extend_from_slice(&(results.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for val in &results {
+        let mut slot = [0u8; 16];
+        match *val {
+            Val::I32(v) => {
+                slot[0] = MODULE_CALL_TAG_I32;
+                slot[8..16].copy_from_slice(&u64::from(v as u32).to_le_bytes());
+            }
+            Val::I64(v) => {
+                slot[0] = MODULE_CALL_TAG_I64;
+                slot[8..16].copy_from_slice(&(v as u64).to_le_bytes());
+            }
+            Val::F32(v) => {
+                slot[0] = MODULE_CALL_TAG_F32;
+                slot[8..16].copy_from_slice(&u64::from(v.to_bits()).to_le_bytes());
+            }
+            Val::F64(v) => {
+                slot[0] = MODULE_CALL_TAG_F64;
+                slot[8..16].copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Val::ExternRef(None) => {
+                slot[0] = MODULE_CALL_TAG_EXTERNREF;
+                slot[1] = 0;
+            }
+            Val::ExternRef(Some(v)) => {
+                slot[0] = MODULE_CALL_TAG_EXTERNREF;
+                slot[1] = 1;
+                slot[8..16].copy_from_slice(&v.to_le_bytes());
+            }
+            Val::FuncRef(None) => {
+                slot[0] = MODULE_CALL_TAG_FUNCREF;
+                slot[1] = 0;
+            }
+            Val::FuncRef(Some(fh)) => {
+                let mut free_slots =
+                    std::mem::take(&mut dynamic_code.lock().unwrap().free_table_slots);
+                let reg_res = caller.register_caller_funcref(fh, &mut free_slots);
+                dynamic_code
+                    .lock()
+                    .unwrap()
+                    .free_table_slots
+                    .extend(free_slots);
+                let slot_idx = match reg_res {
+                    Ok(idx) => idx,
+                    Err(LinkError::Memory(_)) => {
+                        return Ok(GuestCqe {
+                            user_data: sqe.user_data,
+                            status: RING_ELIMIT,
+                            aux: 0,
+                        });
+                    }
+                    Err(_) => {
+                        return Ok(GuestCqe {
+                            user_data: sqe.user_data,
+                            status: RING_EINVAL,
+                            aux: 0,
+                        });
+                    }
+                };
+                slot[0] = MODULE_CALL_TAG_FUNCREF;
+                slot[1] = 1;
+                slot[8..16].copy_from_slice(&u64::from(slot_idx).to_le_bytes());
+            }
+            Val::V128(_) | Val::ExnRef(_) | Val::GcRef(_) | Val::I31(_) => {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                });
+            }
+        }
+        out.extend_from_slice(&slot);
+    }
+
+    if caller.write_bytes(sqe.ptr, &out).is_err() {
+        return Ok(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    }
+
+    Ok(GuestCqe {
+        user_data: sqe.user_data,
+        status: RING_OK,
+        aux: results.len() as u32,
+    })
+}
+
 /// Registers the sole default-deny `"sho"` kernel capability ABI import:
 /// `sho.ring_enter(sq_ptr, sq_len, cq_ptr, cq_cap, min_complete) -> i32`.
 fn register_kernel_abi(
@@ -2191,6 +2522,14 @@ fn register_kernel_abi(
                     OP_MODULE_UNLOAD => {
                         let Ok(cqe) =
                             handle_guest_module_unload(caller, &caps, &dynamic_code, &sqe)
+                        else {
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        };
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_MODULE_CALL => {
+                        let Ok(cqe) = handle_guest_module_call(caller, &caps, &dynamic_code, &sqe)
                         else {
                             rets[0] = Val::I32(RING_ECLOSED);
                             return Ok(());
@@ -5817,5 +6156,287 @@ mod tests {
                 mem_idx: 0,
             }),
         ]);
+    }
+
+    fn wat_bytes(src: &str) -> Vec<u8> {
+        let buf = wast::parser::ParseBuffer::new(src).expect("lex wat");
+        let mut wat = wast::parser::parse::<wast::Wat<'_>>(&buf).expect("parse wat");
+        wat.encode().expect("encode wat")
+    }
+
+    #[test]
+    fn domain_spec_dynamic_instance_caps_are_configurable() {
+        let kernel = Kernel::new(1);
+        let child_wasm =
+            wat_bytes(r#"(module (func (export "id") (param i32) (result i32) (local.get 0)))"#);
+        let child_len = child_wasm.len() as i32;
+        let child_hex: String = child_wasm.iter().map(|b| format!("\\{b:02x}")).collect();
+
+        // Guest: compile child once, then attempt `count` OP_MODULE_INSTANTIATE calls.
+        // Returns the CQE status of the last attempt.
+        let host_wat = format!(
+            r#"(module
+              (import "sho" "ring_enter" (func $ring (param i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (table (export "__indirect_function_table") 0 16 funcref)
+              (data (i32.const 0x1000) "{child_hex}")
+              (func (export "run") (param $count i32) (result i32)
+                (local $mod_id i32)
+                (local $i i32)
+                (local $status i32)
+                ;; SQE @ 0x100: OP_MODULE_COMPILE(ptr=0x1000, len=child_len)
+                (i32.store (i32.const 0x100) (i32.const {OP_MODULE_COMPILE}))
+                (i32.store (i32.const 0x104) (i32.const 0))
+                (i32.store (i32.const 0x108) (i32.const 0x1000))
+                (i32.store (i32.const 0x10c) (i32.const {child_len}))
+                (i64.store (i32.const 0x110) (i64.const 0))
+                (i64.store (i32.const 0x118) (i64.const 1))
+                (drop (call $ring (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+                (local.set $mod_id (i32.load (i32.const 0x20c)))
+                (loop $lp
+                  (i32.store (i32.const 0x100) (i32.const {OP_MODULE_INSTANTIATE}))
+                  (i32.store (i32.const 0x104) (local.get $mod_id))
+                  (i32.store (i32.const 0x108) (i32.const 0))
+                  (i32.store (i32.const 0x10c) (i32.const 0))
+                  (i64.store (i32.const 0x110) (i64.const 0))
+                  (i64.store (i32.const 0x118) (i64.const 2))
+                  (drop (call $ring (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+                  (local.set $status (i32.load (i32.const 0x208)))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $lp (i32.lt_u (local.get $i) (local.get $count)))
+                )
+                (local.get $status)
+              )
+            )"#
+        );
+        let compiled = CompiledModule::from_bytes(&wat_bytes(&host_wat)).unwrap();
+
+        // Cap of 2 rejects the 3rd instantiation with RING_ELIMIT.
+        let mut s1 = DomainSpec::new(Arc::clone(&compiled), "run");
+        s1.caps.set_allow_code_load(true);
+        s1.max_dynamic_instances = 2;
+        s1.args = vec![Val::I32(3)];
+        assert_eq!(
+            kernel.spawn(s1).unwrap().join().result.unwrap(),
+            vec![Val::I32(RING_ELIMIT)]
+        );
+
+        // Cap of 5 allows 3 instantiations.
+        let mut s2 = DomainSpec::new(Arc::clone(&compiled), "run");
+        s2.caps.set_allow_code_load(true);
+        s2.max_dynamic_instances = 5;
+        s2.args = vec![Val::I32(3)];
+        assert_eq!(
+            kernel.spawn(s2).unwrap().join().result.unwrap(),
+            vec![Val::I32(RING_OK)]
+        );
+
+        // Byte cap of 0 rejects even the 1st instantiation with RING_ELIMIT.
+        let mut s3 = DomainSpec::new(compiled, "run");
+        s3.caps.set_allow_code_load(true);
+        s3.max_dynamic_instance_bytes = 0;
+        s3.args = vec![Val::I32(1)];
+        assert_eq!(
+            kernel.spawn(s3).unwrap().join().result.unwrap(),
+            vec![Val::I32(RING_ELIMIT)]
+        );
+    }
+
+    #[test]
+    fn op_module_call_handles_arbitrary_signatures_externref_funcref_traps_and_limits() {
+        let kernel = Kernel::new(1);
+        let child_wasm = wat_bytes(
+            r#"(module
+              (func $mix (export "mix")
+                (param $a i32) (param $b i64) (param $c f32) (param $d f64)
+                (param $e externref) (param $f funcref)
+                (result externref i64 funcref)
+                (local.get $e)
+                (i64.add
+                  (i64.add (i64.extend_i32_s (local.get $a)) (local.get $b))
+                  (i64.add (i64.trunc_f32_s (local.get $c)) (i64.trunc_f64_s (local.get $d))))
+                (local.get $f)
+              )
+              (func (export "boom") (unreachable))
+              (func (export "spin") (loop $l (br $l)))
+              (func (export "three") (result i32 i32 i32)
+                (i32.const 1) (i32.const 2) (i32.const 3))
+            )"#,
+        );
+        let child_len = child_wasm.len() as i32;
+        let child_hex: String = child_wasm.iter().map(|b| format!("\\{b:02x}")).collect();
+
+        // Guest helper exercises all modes:
+        // mode 0: default-deny OP_MODULE_CALL without allow_code_load -> RING_EPERM
+        // mode 1: full multi-type + externref + funcref round-trip, null refs,
+        //         buffer-too-small check, caught trap + recovery, and unload -> RING_ENOENT
+        // mode 2: OutOfFuel propagation inside OP_MODULE_CALL callee
+        let host_wat = format!(
+            r#"(module
+              (import "sho" "ring_enter" (func $ring (param i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (table (export "__indirect_function_table") 0 16 funcref)
+              (data (i32.const 0x2000) "{child_hex}")
+
+              (func $submit (param $op i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+                (i32.store (i32.const 0x100) (local.get $op))
+                (i32.store (i32.const 0x104) (local.get $handle))
+                (i32.store (i32.const 0x108) (local.get $ptr))
+                (i32.store (i32.const 0x10c) (local.get $len))
+                (i64.store (i32.const 0x110) (i64.const 0))
+                (i64.store (i32.const 0x118) (i64.const 1))
+                (drop (call $ring (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+                (i32.load (i32.const 0x208))
+              )
+
+              (func (export "run") (param $mode i32) (result i32)
+                (local $mod_id i32)
+                (local $slot_mix i32)
+                (local $slot_boom i32)
+                (local $slot_spin i32)
+                (local $slot_three i32)
+                (local $st i32)
+
+                ;; mode 0: direct OP_MODULE_CALL without capability
+                (if (i32.eq (local.get $mode) (i32.const 0))
+                  (then
+                    (i32.store (i32.const 0x400) (i32.const 0))
+                    (i32.store (i32.const 0x404) (i32.const 0))
+                    (return (call $submit (i32.const {OP_MODULE_CALL}) (i32.const 0) (i32.const 0x400) (i32.const 8)))
+                  )
+                )
+
+                ;; Compile + instantiate child (4 exported functions -> slots at 0x300)
+                (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0x2000) (i32.const {child_len})))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -100))))
+                (local.set $mod_id (i32.load (i32.const 0x20c)))
+
+                (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (local.get $mod_id) (i32.const 0x300) (i32.const 16)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -101))))
+                (local.set $slot_mix (i32.load (i32.const 0x300)))
+                (local.set $slot_boom (i32.load (i32.const 0x304)))
+                (local.set $slot_spin (i32.load (i32.const 0x308)))
+                (local.set $slot_three (i32.load (i32.const 0x30c)))
+
+                ;; mode 2: OutOfFuel inside spin()
+                (if (i32.eq (local.get $mode) (i32.const 2))
+                  (then
+                    (i32.store (i32.const 0x400) (i32.const 0))
+                    (i32.store (i32.const 0x404) (i32.const 0))
+                    (return (call $submit (i32.const {OP_MODULE_CALL}) (local.get $slot_spin) (i32.const 0x400) (i32.const 8)))
+                  )
+                )
+
+                ;; 1) Call mix(10, 20, 3.0, 4.0, externref(0x1122334455667788), funcref(slot_mix))
+                ;; Buffer at 0x400, len = 8 + 6*16 = 104
+                (i32.store (i32.const 0x400) (i32.const 6))
+                (i32.store (i32.const 0x404) (i32.const 0))
+                ;; arg 0: i32(10)
+                (i64.store (i32.const 0x408) (i64.const {MODULE_CALL_TAG_I32}))
+                (i64.store (i32.const 0x410) (i64.const 10))
+                ;; arg 1: i64(20)
+                (i64.store (i32.const 0x418) (i64.const {MODULE_CALL_TAG_I64}))
+                (i64.store (i32.const 0x420) (i64.const 20))
+                ;; arg 2: f32(3.0) = 0x40400000
+                (i64.store (i32.const 0x428) (i64.const {MODULE_CALL_TAG_F32}))
+                (i64.store (i32.const 0x430) (i64.const 0x40400000))
+                ;; arg 3: f64(4.0) = 0x4010000000000000
+                (i64.store (i32.const 0x438) (i64.const {MODULE_CALL_TAG_F64}))
+                (i64.store (i32.const 0x440) (i64.const 0x4010000000000000))
+                ;; arg 4: externref(Some(0x1122334455667788)) -> tag=4, flags=1 -> 0x0104
+                (i64.store (i32.const 0x448) (i64.const 0x0104))
+                (i64.store (i32.const 0x450) (i64.const 0x1122334455667788))
+                ;; arg 5: funcref(Some(slot_mix)) -> tag=5, flags=1 -> 0x0105
+                (i64.store (i32.const 0x458) (i64.const 0x0105))
+                (i64.store (i32.const 0x460) (i64.extend_i32_u (local.get $slot_mix)))
+
+                (local.set $st (call $submit (i32.const {OP_MODULE_CALL}) (local.get $slot_mix) (i32.const 0x400) (i32.const 104)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -102))))
+                ;; aux == 3 results
+                (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 3)) (then (return (i32.const -103))))
+                ;; res 0: externref Some(0x1122334455667788)
+                (if (i64.ne (i64.load (i32.const 0x408)) (i64.const 0x0104)) (then (return (i32.const -104))))
+                (if (i64.ne (i64.load (i32.const 0x410)) (i64.const 0x1122334455667788)) (then (return (i32.const -105))))
+                ;; res 1: i64(10 + 20 + 3 + 4 = 37)
+                (if (i64.ne (i64.load (i32.const 0x418)) (i64.const {MODULE_CALL_TAG_I64})) (then (return (i32.const -106))))
+                (if (i64.ne (i64.load (i32.const 0x420)) (i64.const 37)) (then (return (i32.const -107))))
+                ;; res 2: funcref Some(slot_mix)
+                (if (i64.ne (i64.load (i32.const 0x428)) (i64.const 0x0105)) (then (return (i32.const -108))))
+                (if (i64.ne (i64.load (i32.const 0x430)) (i64.extend_i32_u (local.get $slot_mix))) (then (return (i32.const -109))))
+
+                ;; 2) Buffer-too-small check on three() -> RING_EBUFFER_TOO_SMALL, aux = 56
+                (i32.store (i32.const 0x400) (i32.const 0))
+                (i32.store (i32.const 0x404) (i32.const 0))
+                (local.set $st (call $submit (i32.const {OP_MODULE_CALL}) (local.get $slot_three) (i32.const 0x400) (i32.const 8)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EBUFFER_TOO_SMALL})) (then (return (i32.const -110))))
+                (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 56)) (then (return (i32.const -111))))
+
+                ;; 3) Caught trap on boom() -> RING_ETRAP, aux = TrapCode::Unreachable (1)
+                (i32.store (i32.const 0x400) (i32.const 0))
+                (i32.store (i32.const 0x404) (i32.const 0))
+                (local.set $st (call $submit (i32.const {OP_MODULE_CALL}) (local.get $slot_boom) (i32.const 0x400) (i32.const 8)))
+                (if (i32.ne (local.get $st) (i32.const {RING_ETRAP})) (then (return (i32.const -112))))
+                (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const 1)) (then (return (i32.const -113))))
+
+                ;; 4) Caller survived trap: call mix with null externref & null funcref
+                (i32.store (i32.const 0x400) (i32.const 6))
+                (i32.store (i32.const 0x404) (i32.const 0))
+                (i64.store (i32.const 0x408) (i64.const {MODULE_CALL_TAG_I32}))
+                (i64.store (i32.const 0x410) (i64.const 1))
+                (i64.store (i32.const 0x418) (i64.const {MODULE_CALL_TAG_I64}))
+                (i64.store (i32.const 0x420) (i64.const 2))
+                (i64.store (i32.const 0x428) (i64.const {MODULE_CALL_TAG_F32}))
+                (i64.store (i32.const 0x430) (i64.const 0))
+                (i64.store (i32.const 0x438) (i64.const {MODULE_CALL_TAG_F64}))
+                (i64.store (i32.const 0x440) (i64.const 0))
+                (i64.store (i32.const 0x448) (i64.const {MODULE_CALL_TAG_EXTERNREF}))
+                (i64.store (i32.const 0x450) (i64.const 0))
+                (i64.store (i32.const 0x458) (i64.const {MODULE_CALL_TAG_FUNCREF}))
+                (i64.store (i32.const 0x460) (i64.const 0))
+                (local.set $st (call $submit (i32.const {OP_MODULE_CALL}) (local.get $slot_mix) (i32.const 0x400) (i32.const 104)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -114))))
+                (if (i64.ne (i64.load (i32.const 0x408)) (i64.const {MODULE_CALL_TAG_EXTERNREF})) (then (return (i32.const -115))))
+                (if (i64.ne (i64.load (i32.const 0x428)) (i64.const {MODULE_CALL_TAG_FUNCREF})) (then (return (i32.const -116))))
+
+                ;; 5) Unload module -> calling unloaded slot returns RING_ENOENT
+                (local.set $st (call $submit (i32.const {OP_MODULE_UNLOAD}) (local.get $mod_id) (i32.const 0) (i32.const 0)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -117))))
+                (i32.store (i32.const 0x400) (i32.const 0))
+                (i32.store (i32.const 0x404) (i32.const 0))
+                (local.set $st (call $submit (i32.const {OP_MODULE_CALL}) (local.get $slot_three) (i32.const 0x400) (i32.const 56)))
+                (if (i32.ne (local.get $st) (i32.const {RING_ENOENT})) (then (return (i32.const -118))))
+
+                (i32.const 42)
+              )
+            )"#
+        );
+        let compiled = CompiledModule::from_bytes(&wat_bytes(&host_wat)).unwrap();
+
+        // Mode 0: default-deny without allow_code_load
+        let mut s0 = DomainSpec::new(Arc::clone(&compiled), "run");
+        s0.args = vec![Val::I32(0)];
+        assert_eq!(
+            kernel.spawn(s0).unwrap().join().result.unwrap(),
+            vec![Val::I32(RING_EPERM)]
+        );
+
+        // Mode 1: full success across all checks
+        let mut s1 = DomainSpec::new(Arc::clone(&compiled), "run");
+        s1.caps.set_allow_code_load(true);
+        s1.args = vec![Val::I32(1)];
+        assert_eq!(
+            kernel.spawn(s1).unwrap().join().result.unwrap(),
+            vec![Val::I32(42)]
+        );
+
+        // Mode 2: OutOfFuel inside spin() propagates out of OP_MODULE_CALL
+        let mut s2 = DomainSpec::new(compiled, "run");
+        s2.caps.set_allow_code_load(true);
+        s2.config.fuel_budget = 2_000;
+        s2.args = vec![Val::I32(2)];
+        assert_eq!(
+            kernel.spawn(s2).unwrap().join().result,
+            Err(Trap::OutOfFuel)
+        );
     }
 }

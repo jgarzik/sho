@@ -713,6 +713,117 @@ impl<'a> HostCaller<'a> {
             }
         }
     }
+
+    /// Resolves `table_slot` in the caller's exported `funcref` table to
+    /// `(func_addr, result_count)` if the slot is in bounds and non-null.
+    pub(crate) fn resolve_caller_table_func(&self, table_slot: u32) -> Option<(u32, usize)> {
+        let caller_idx = self.caller_inst_id?;
+        let caller_inst = InstanceId {
+            store_id: self.store.id,
+            id: caller_idx as u32,
+        };
+        let table_addr = find_caller_funcref_table(self.store, caller_inst)?;
+        let tab = self.store.tables.get(table_addr as usize)?;
+        let raw = *tab.elems.get(table_slot as usize)?;
+        if raw == RawVal::NULL_REF {
+            return None;
+        }
+        let func_addr = raw.0 as u32;
+        let entry = self.store.funcs.get(func_addr as usize)?;
+        Some((func_addr, entry.canon_ty.results.len()))
+    }
+
+    /// Resolves `table_slot` in the caller's exported `funcref` table to a
+    /// live store function address.
+    pub(crate) fn resolve_caller_funcref_slot(&self, table_slot: u32) -> Option<u32> {
+        let (func_addr, _) = self.resolve_caller_table_func(table_slot)?;
+        Some(func_addr)
+    }
+
+    /// Returns a slot in the caller's exported `funcref` table holding `func_addr`,
+    /// reusing an existing slot when present or registering into a recycled /
+    /// newly grown slot within table limits.
+    pub(crate) fn register_caller_funcref(
+        &mut self,
+        func_addr: u32,
+        free_slots: &mut Vec<(u32, u32)>,
+    ) -> Result<u32, LinkError> {
+        if (func_addr as usize) >= self.store.funcs.len() {
+            return Err(LinkError::InvalidFuncIndex(func_addr));
+        }
+        let Some(caller_idx) = self.caller_inst_id else {
+            return Err(LinkError::ExportNotFound("caller instance".to_owned()));
+        };
+        let caller_inst = InstanceId {
+            store_id: self.store.id,
+            id: caller_idx as u32,
+        };
+        let table_addr = find_caller_funcref_table(self.store, caller_inst)
+            .ok_or_else(|| LinkError::ExportNotFound("__indirect_function_table".to_owned()))?;
+        let target_raw = RawVal(u64::from(func_addr));
+        if let Some(pos) = self.store.tables[table_addr as usize]
+            .elems
+            .iter()
+            .position(|&e| e == target_raw)
+        {
+            return u32::try_from(pos).map_err(|_| LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
+            let (_, slot_idx) = free_slots.swap_remove(pos);
+            let tab = &mut self.store.tables[table_addr as usize];
+            tab.elems[slot_idx as usize] = target_raw;
+            tab.sync_view();
+            return Ok(slot_idx);
+        }
+        let tab = &mut self.store.tables[table_addr as usize];
+        let new_len = (tab.elems.len() as u64)
+            .checked_add(1)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_len > u64::from(u32::MAX) {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        if let Some(max) = tab.max
+            && new_len > max
+        {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let new_total = self
+            .store
+            .total_table_elements
+            .checked_add(1)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_total > self.store.max_table_elements {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        tab.elems
+            .try_reserve(1)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        let slot_idx = tab.elems.len() as u32;
+        tab.elems.push(target_raw);
+        self.store.total_table_elements += 1;
+        tab.sync_view();
+        self.store.sync_runtime_pointers();
+        Ok(slot_idx)
+    }
+
+    /// Invokes a function in the caller's [`Store`] by `func_addr`, clearing
+    /// any caught non-fatal `pending_trap` before returning so the outer caller
+    /// can observe the error cleanly.
+    pub(crate) fn call_func_by_addr(
+        &mut self,
+        func_addr: u32,
+        args: &[Val],
+    ) -> Result<Vec<Val>, LinkError> {
+        let handle = FuncHandle {
+            store_id: self.store.id,
+            id: func_addr,
+        };
+        let res = self.store.call_func(handle, args);
+        if res.is_err() {
+            self.store.pending_trap = None;
+        }
+        res
+    }
 }
 
 /// Finds the caller instance's exported `funcref` table, preferring
