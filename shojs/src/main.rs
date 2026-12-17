@@ -1092,175 +1092,8 @@ fn run_js_script(
     }
 }
 
-/// Scans `src` for quoted or static-template relative module specifiers
-/// (`./...` or `../...`) used by `import`/`export ... from` or `import(...)`
-/// while skipping line comments (`//`), block comments (`/* ... */`), and
-/// RegExp literals so apostrophes/quotes in comments or regexes cannot desync
-/// the scanner.
-fn extract_relative_specifiers(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    let mut prev_allows_regex = true;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'/' && prev_allows_regex {
-            i += 1;
-            let mut in_class = false;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else if c == b'[' {
-                    in_class = true;
-                    i += 1;
-                } else if c == b']' {
-                    in_class = false;
-                    i += 1;
-                } else if c == b'/' && !in_class {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                        i += 1;
-                    }
-                    break;
-                } else if c == b'\n' || c == b'\r' {
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            prev_allows_regex = false;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let start = i + 1;
-            i += 1;
-            while i < bytes.len() && bytes[i] != b {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if i < bytes.len() {
-                let lit = &src[start..i];
-                if lit.starts_with("./") || lit.starts_with("../") {
-                    out.push(lit.to_owned());
-                }
-                i += 1;
-            }
-            prev_allows_regex = false;
-            continue;
-        }
-        if b == b'`' {
-            let start = i + 1;
-            i += 1;
-            let mut has_expr = false;
-            while i < bytes.len() && bytes[i] != b'`' {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                    has_expr = true;
-                    i += 2;
-                    let mut depth = 1usize;
-                    while i < bytes.len() && depth > 0 {
-                        match bytes[i] {
-                            b'{' => {
-                                depth += 1;
-                                i += 1;
-                            }
-                            b'}' => {
-                                depth -= 1;
-                                i += 1;
-                            }
-                            b'"' | b'\'' => {
-                                let q = bytes[i];
-                                i += 1;
-                                while i < bytes.len() && bytes[i] != q {
-                                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                                        i += 2;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                if i < bytes.len() {
-                                    i += 1;
-                                }
-                            }
-                            _ => i += 1,
-                        }
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if i < bytes.len() {
-                if !has_expr {
-                    let lit = &src[start..i];
-                    if lit.starts_with("./") || lit.starts_with("../") {
-                        out.push(lit.to_owned());
-                    }
-                }
-                i += 1;
-            }
-            prev_allows_regex = false;
-            continue;
-        }
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            let word = &src[start..i];
-            prev_allows_regex = matches!(
-                word,
-                "return"
-                    | "throw"
-                    | "case"
-                    | "delete"
-                    | "void"
-                    | "typeof"
-                    | "yield"
-                    | "await"
-                    | "in"
-                    | "instanceof"
-                    | "of"
-                    | "new"
-                    | "else"
-                    | "do"
-            );
-            continue;
-        }
-        prev_allows_regex = !matches!(b, b')' | b']' | b'}');
-        i += 1;
-    }
-    out
-}
-
 /// Lexically normalizes a filesystem path (resolving `.` and `..` without
-/// dereferencing symlinks) so host-bundled module keys match the guest's
-/// lexical `resolve_specifier` even when imports traverse symlinked directories.
+/// dereferencing symlinks) so entry module specifiers match guest lexical paths.
 fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let abs = if path.is_absolute() {
@@ -1285,41 +1118,6 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn collect_disk_module_graph(
-    entry_path: &Path,
-    entry_source: &str,
-) -> Result<(String, Vec<(String, String)>), String> {
-    let lex_entry = normalize_lexical_path(entry_path);
-    let entry_spec = lex_entry.to_string_lossy().into_owned();
-    let mut visited = HashSet::new();
-    let mut bundle = Vec::new();
-    let mut queue = vec![(lex_entry, entry_spec.clone(), Some(entry_source.to_owned()))];
-
-    while let Some((disk_path, spec, preloaded)) = queue.pop() {
-        if !visited.insert(spec.clone()) {
-            continue;
-        }
-        let src = match preloaded {
-            Some(s) => s,
-            None => fs::read_to_string(&disk_path)
-                .map_err(|e| format!("failed to read module `{}`: {e}", disk_path.display()))?,
-        };
-        if let Some(parent) = disk_path.parent() {
-            for rel in extract_relative_specifiers(&src) {
-                let candidate = normalize_lexical_path(&parent.join(&rel));
-                if candidate.is_file() {
-                    let dep_spec = candidate.to_string_lossy().into_owned();
-                    if !visited.contains(&dep_spec) {
-                        queue.push((candidate, dep_spec, None));
-                    }
-                }
-            }
-        }
-        bundle.push((spec, src));
-    }
-    Ok((entry_spec, bundle))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_js_module(
     compiled: Arc<Module>,
@@ -1334,14 +1132,12 @@ fn run_js_module(
     conditions: &[String],
     preloads: &[String],
 ) -> Result<u8, String> {
-    let (entry_spec, bundle) = if let Some(path) = entry_path {
-        collect_disk_module_graph(path, entry_source)?
+    let entry_spec = if let Some(path) = entry_path {
+        normalize_lexical_path(path).to_string_lossy().into_owned()
     } else {
-        (
-            "/stdin.mjs".to_owned(),
-            vec![("/stdin.mjs".to_owned(), entry_source.to_owned())],
-        )
+        "/stdin.mjs".to_owned()
     };
+    let bundle = vec![(entry_spec.clone(), entry_source.to_owned())];
 
     let max_msg = bundle
         .iter()

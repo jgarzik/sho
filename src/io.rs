@@ -21,10 +21,42 @@ const SYS_GETDENTS64: libc::c_long = 217;
 
 /// `open_how.resolve`: block `..`, absolute paths, and symlink escapes outside `dirfd`.
 pub(crate) const RESOLVE_BENEATH: u64 = 0x08;
+/// `open_how.resolve`: treat `dirfd` as root for absolute symlinks (used strictly
+/// when `dirfd` is the host root `/`).
+pub(crate) const RESOLVE_IN_ROOT: u64 = 0x10;
 /// `open_how.resolve`: block traversal through `/proc`-style magic links.
 pub(crate) const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 /// `open_how.resolve`: block traversal through any symlink.
 pub(crate) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+
+/// Returns `RESOLVE_IN_ROOT` when `dir_fd` refers to the host root `/` (allowing
+/// absolute symlinks beneath `/` while staying strictly rooted at `/`), and
+/// `RESOLVE_BENEATH` for all subdirectory capabilities so absolute symlinks inside
+/// a jail cannot escape confinement.
+pub(crate) fn dir_resolve_flag(dir_fd: RawFd) -> u64 {
+    static ROOT_ID: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let &(root_dev, root_ino) = ROOT_ID.get_or_init(|| {
+        // SAFETY: `libc::stat` is POD.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: Valid NUL-terminated path and writable `stat` buffer.
+        if unsafe { libc::stat(c"/".as_ptr(), &raw mut st) } == 0 {
+            (st.st_dev, st.st_ino)
+        } else {
+            (u64::MAX, u64::MAX)
+        }
+    });
+    // SAFETY: `libc::stat` is POD.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a live directory descriptor.
+    if unsafe { libc::fstat(dir_fd, &raw mut st) } == 0
+        && st.st_dev == root_dev
+        && st.st_ino == root_ino
+    {
+        RESOLVE_IN_ROOT
+    } else {
+        RESOLVE_BENEATH
+    }
+}
 
 /// Maximum UTF-8 path byte length accepted on `OP_FS_*` descriptors.
 pub(crate) const MAX_FS_PATH_BYTES: usize = 4096;
@@ -238,7 +270,7 @@ pub(crate) fn resolve_parent_beneath(
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
         mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+        resolve: dir_resolve_flag(dir_fd) | RESOLVE_NO_MAGICLINKS,
     };
     let parent_fd = openat2_raw(dir_fd, &parent_c, &how)?;
     Ok((Some(parent_fd), leaf))

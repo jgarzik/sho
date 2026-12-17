@@ -7679,7 +7679,20 @@ impl Runtime {
     pub fn drain_microtasks(&mut self) {
         let mut executed = 0usize;
         loop {
-            while let Some(job) = self.microtasks.pop_front() {
+            loop {
+                if self
+                    .node
+                    .as_ref()
+                    .is_some_and(|n| !n.exited && !n.next_tick_queue.is_empty())
+                {
+                    let _ = crate::node::drain_next_ticks(self);
+                    if self.node.as_ref().is_some_and(|n| n.exited) {
+                        return;
+                    }
+                }
+                let Some(job) = self.microtasks.pop_front() else {
+                    break;
+                };
                 if executed >= MAX_MICROTASKS_PER_TURN {
                     self.microtasks.clear();
                     break;

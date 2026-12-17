@@ -277,7 +277,10 @@ fn es_module_mjs_files_and_input_type_module() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "/stdin.mjs 99\n");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "file:///stdin.mjs 99\n"
+    );
 
     // Comments with apostrophes, regex literals with quotes, template-literal dynamic
     // `import()`, and imports through a symlinked directory must all bundle cleanly.
@@ -324,4 +327,194 @@ fn es_module_mjs_files_and_input_type_module() {
         stderr.contains("cli-timer-fail"),
         "expected timer error on stderr, got: {stderr}"
     );
+}
+
+#[test]
+fn node_globals_cjs_esm_json_preloads_and_web_apis() {
+    let tmp = TempDir::new("node-globals");
+
+    // 1. Buffer, process.env descriptor, timers/nextTick/setImmediate ordering,
+    //    URL/URLSearchParams, TextEncoder/Decoder, atob/btoa, structuredClone,
+    //    AbortController/EventTarget, WebCrypto subtle.digest, Web Streams.
+    let out = run_shojs(
+        &[
+            "-e",
+            r#"
+(async () => {
+  // Buffer
+  const b1 = Buffer.from('hello world', 'utf8');
+  const b2 = Buffer.from(b1.toString('base64'), 'base64');
+  const b3 = Buffer.from(b2.toString('hex'), 'hex');
+  const num = Buffer.alloc(6);
+  num.writeUInt32BE(0x12345678, 0);
+  num.writeInt16LE(-42, 4);
+  const bufOk = Buffer.isBuffer(b1) && (b1 instanceof Uint8Array)
+    && b3.equals(b1) && b1.indexOf('world') === 6
+    && num.readUInt32BE(0) === 0x12345678 && num.readInt16LE(4) === -42;
+
+  // process.env HostObject proxy + getOwnPropertyDescriptor
+  process.env.SHOJS_TEST_KEY = 'abc123';
+  const envDesc = Object.getOwnPropertyDescriptor(process.env, 'SHOJS_TEST_KEY');
+  const envOk = envDesc && envDesc.value === 'abc123' && envDesc.enumerable === true
+    && ('SHOJS_TEST_KEY' in process.env) && Object.keys(process.env).includes('SHOJS_TEST_KEY');
+  delete process.env.SHOJS_TEST_KEY;
+  const envDelOk = !('SHOJS_TEST_KEY' in process.env);
+
+  // URL + URLSearchParams + TextEncoder/Decoder + atob/btoa
+  const u = new URL('https://example.com:8443/a/b/../c?x=1&y=2#frag');
+  u.searchParams.append('z', '3');
+  const urlOk = u.origin === 'https://example.com:8443'
+    && u.pathname === '/a/c'
+    && u.search === '?x=1&y=2&z=3'
+    && u.hash === '#frag'
+    && URL.canParse('https://sho.dev/ok')
+    && !URL.canParse('not a url');
+  const te = new TextEncoder();
+  const td = new TextDecoder();
+  const txtOk = td.decode(te.encode('café 🦀')) === 'café 🦀'
+    && atob(btoa('shojs-test')) === 'shojs-test';
+
+  // structuredClone with cycle + Map + Uint8Array
+  const orig = { a: 1, m: new Map([['k', [1, 2]]]), u: new Uint8Array([9, 8]) };
+  orig.self = orig;
+  const cloned = structuredClone(orig);
+  const cloneOk = cloned !== orig && cloned.self === cloned
+    && cloned.m.get('k')[1] === 2 && cloned.u[0] === 9;
+
+  // AbortController + EventTarget
+  const ac = new AbortController();
+  let abortedEvt = false;
+  ac.signal.addEventListener('abort', () => { abortedEvt = true; });
+  ac.abort('stop');
+  const abortOk = ac.signal.aborted && ac.signal.reason === 'stop' && abortedEvt;
+
+  // WebCrypto subtle.digest + randomUUID
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode('abc')));
+  const shaHex = Buffer.from(digest).toString('hex');
+  const cryptoOk = shaHex === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID());
+
+  // Web Streams
+  const rs = new ReadableStream({
+    start(c) { c.enqueue('a'); c.enqueue('b'); c.close(); }
+  });
+  const ts = new TransformStream({
+    transform(chunk, c) { c.enqueue(chunk.toUpperCase()); }
+  });
+  let streamed = '';
+  for await (const ch of rs.pipeThrough(ts)) streamed += ch;
+  const streamOk = streamed === 'AB';
+
+  // nextTick > microtask > setImmediate ordering + unref'd timer doesn't hang
+  const order = [];
+  const t = setTimeout(() => {}, 60000);
+  t.unref();
+  setImmediate(() => {
+    order.push('imm');
+    console.log(JSON.stringify({ bufOk, envOk, envDelOk, urlOk, txtOk, cloneOk, abortOk, cryptoOk, streamOk, order }));
+  });
+  Promise.resolve().then(() => order.push('micro'));
+  process.nextTick(() => order.push('tick'));
+})();
+"#,
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout.trim(),
+        r#"{"bufOk":true,"envOk":true,"envDelOk":true,"urlOk":true,"txtOk":true,"cloneOk":true,"abortOk":true,"cryptoOk":true,"streamOk":true,"order":["tick","micro","imm"]}"#
+    );
+
+    // 2. CommonJS require, package.json exports + node_modules, JSON, -r preload, shebang,
+    //    and ESM importing CJS + JSON!
+    let pkg_dir = tmp.path().join("node_modules").join("my-pkg");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"my-pkg","exports":{".":{"require":"./cjs.js","import":"./esm.mjs"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("cjs.js"),
+        "module.exports = { kind: 'cjs', n: 41 };\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("esm.mjs"),
+        "export const kind = 'esm'; export const n = 42;\n",
+    )
+    .unwrap();
+    fs::write(tmp.path().join("data.json"), r#"{"hello":"json"}"#).unwrap();
+    fs::write(
+        tmp.path().join("preload.js"),
+        "globalThis.__PRELOADED = 'yes';\n",
+    )
+    .unwrap();
+
+    let cjs_entry = tmp.path().join("app.cjs");
+    fs::write(
+        &cjs_entry,
+        concat!(
+            "#!/usr/bin/env shojs\n",
+            "const pkg = require('my-pkg');\n",
+            "const data = require('./data.json');\n",
+            "console.log(globalThis.__PRELOADED, pkg.kind, pkg.n, data.hello, require.main === module);\n",
+        ),
+    )
+    .unwrap();
+
+    let out = run_shojs(
+        &[
+            "-r",
+            tmp.path().join("preload.js").to_str().unwrap(),
+            cjs_entry.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "yes cjs 41 json true\n"
+    );
+
+    // ESM importing package conditional exports ("import") + JSON + CJS interop!
+    let esm_entry = tmp.path().join("app.mjs");
+    fs::write(
+        &esm_entry,
+        concat!(
+            "import { kind, n } from 'my-pkg';\n",
+            "import data from './data.json';\n",
+            "import cjsMod from './node_modules/my-pkg/cjs.js';\n",
+            "console.log(kind, n, data.hello, cjsMod.kind);\n",
+        ),
+    )
+    .unwrap();
+    let out = run_shojs(&[esm_entry.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "esm 42 json cjs\n");
+
+    // 3. `process.exit(7)` exits immediately with code 7 and skips following lines.
+    let out = run_shojs(
+        &[
+            "-e",
+            "console.log('before'); process.exit(7); console.log('after');",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "before\n");
 }

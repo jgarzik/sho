@@ -24,11 +24,11 @@ use crate::binary::{DecodeConfig, ValType};
 use crate::compile::{CompileConfig, CompileError, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::io::{
-    FS_STAT_RECORD_BYTES, MAX_FS_PATH_BYTES, MAX_SOCKADDR_WIRE_BYTES, OpenHow, RESOLVE_BENEATH,
-    RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, decode_sockaddr_wire, encode_sockaddr_wire,
-    encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal, read_dir_entries,
-    reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath, spawn_child_with_pidfd,
-    validate_guest_rel_path,
+    FS_STAT_RECORD_BYTES, MAX_FS_PATH_BYTES, MAX_SOCKADDR_WIRE_BYTES, OpenHow,
+    RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, decode_sockaddr_wire, dir_resolve_flag,
+    encode_sockaddr_wire, encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal,
+    read_dir_entries, reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath,
+    spawn_child_with_pidfd, validate_guest_rel_path,
 };
 use crate::ipc::{
     CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, CloseFdOutcome,
@@ -4848,7 +4848,7 @@ fn handle_guest_fs_openat(
     } else {
         0
     };
-    let mut resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+    let mut resolve = dir_resolve_flag(dir_fd.as_raw_fd()) | RESOLVE_NO_MAGICLINKS;
     if want_nofollow {
         resolve |= RESOLVE_NO_SYMLINKS;
     }
@@ -5144,7 +5144,7 @@ fn handle_guest_fs_stat(
             let how = OpenHow {
                 flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
                 mode: 0,
-                resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+                resolve: dir_resolve_flag(base_fd.as_raw_fd()) | RESOLVE_NO_MAGICLINKS,
             };
             let resolved = match crate::io::openat2_raw(base_fd.as_raw_fd(), &full_cpath, &how) {
                 Ok(fd) => fd,

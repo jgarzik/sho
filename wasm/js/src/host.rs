@@ -235,6 +235,17 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
+/// Stashes async event-loop CQEs so they are dispatched cleanly on the next
+/// event-loop turn instead of re-entering JS callbacks synchronously.
+pub fn host_stash_cqes(cqes: &[GuestCqe]) {
+    if cqes.is_empty() {
+        return;
+    }
+    STASHED_CQES.with(|q| {
+        q.borrow_mut().extend(cqes.iter().copied());
+    });
+}
+
 /// Drains any async event-loop CQEs stashed while synchronous ring calls were
 /// waiting for their own completions.
 pub fn host_drain_stashed_cqes(out: &mut Vec<GuestCqe>) {

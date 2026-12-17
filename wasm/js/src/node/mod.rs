@@ -7,6 +7,9 @@
 //! `OP_TIMEOUT`) plus the `shojs` pure-Rust host service channel (`zlib`,
 //! `crypto`, `tls`, `os`, `worker_threads`).
 
+pub mod bindings;
+pub mod loader;
+
 use std::collections::{HashMap, VecDeque};
 
 use crate::host::{
@@ -15,6 +18,7 @@ use crate::host::{
     OP_TIMEOUT, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
     RING_EBUFFER_TOO_SMALL, RING_EIO, RING_MORE, RING_OK, host_clock_now_ms,
     host_drain_stashed_cqes, host_ipc_recv, host_ipc_send, host_ring_enter, host_ring_submit_one,
+    host_stash_cqes,
 };
 use crate::runtime::{Runtime, TimerEntry};
 use crate::value::{GcRef, JsResult, JsThrow, JsValue};
@@ -241,6 +245,16 @@ pub struct NodeState {
     pub evt_rx_ud: Option<u64>,
     /// `parent_rx` async recv `user_data` if currently armed.
     pub parent_rx_ud: Option<u64>,
+    /// Boot timestamp in milliseconds (for `performance.now()` / `process.uptime()`).
+    pub boot_ms: f64,
+    /// Number of active ref'd child `worker_threads` keeping `evt_rx` alive.
+    pub active_refed_workers: u32,
+    /// Whether `parentPort` keeps this worker's event loop alive.
+    pub parent_port_refed: bool,
+    /// Per-context lexical bindings for `node:vm` (`sandbox_gc_id -> global_lex`).
+    pub vm_lex_envs: HashMap<u32, Vec<(crate::value::SymId, JsValue, bool)>>,
+    /// Set once the entry CommonJS file has been executed (so REPL/subsequent calls run normally).
+    pub entry_ran: bool,
 }
 
 impl NodeState {
@@ -280,6 +294,11 @@ impl NodeState {
             parent_port_obj: JsValue::UNDEFINED,
             evt_rx_ud: None,
             parent_rx_ud: None,
+            boot_ms: host_clock_now_ms() as f64,
+            active_refed_workers: 0,
+            parent_port_refed: false,
+            vm_lex_envs: HashMap::new(),
+            entry_ran: false,
         }
     }
 
@@ -343,6 +362,13 @@ impl NodeState {
         }
         if let Some(r) = self.parent_port_obj.as_gc_ref() {
             out.push(r);
+        }
+        for bindings in self.vm_lex_envs.values() {
+            for &(_, val, _) in bindings {
+                if let Some(r) = val.as_gc_ref() {
+                    out.push(r);
+                }
+            }
         }
     }
 
@@ -694,10 +720,87 @@ fn query_proc_info_stdio() -> (u32, u32, u32) {
     }
 }
 
-/// Installs the opt-in Node.js runtime state on `rt` (invoked on `\0NODE_HOST\n`).
-pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) {
+const GLOBALS_JS: &str = include_str!("js/globals.js");
+
+/// Installs the opt-in Node.js runtime state, globals, and CJS/ESM hooks on `rt`
+/// (invoked on `\0NODE_HOST\n`).
+pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()> {
     let state = NodeState::from_boot(boot);
     rt.node = Some(Box::new(state));
+
+    let binding = bindings::create_internal_binding_object(rt)?;
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(binding).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+
+    let bootstrap_res = (|| -> JsResult<()> {
+        let init_fn = crate::compiler::eval_script_source(rt, GLOBALS_JS, false)?;
+        let _ = rt.shadow.push(init_fn);
+        rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
+        if let Some(node) = rt.node.as_mut() {
+            node.roots.insert("binding".to_owned(), binding);
+        }
+        // Run `-r` / `--require` preload modules before main entry.
+        let run_preloads = rt
+            .node
+            .as_ref()
+            .and_then(|n| n.roots.get("runPreloads").copied())
+            .unwrap_or(JsValue::UNDEFINED);
+        if rt.is_callable(run_preloads) {
+            rt.call_value(run_preloads, JsValue::UNDEFINED, &[])?;
+        }
+        Ok(())
+    })();
+    rt.shadow.pop_to(saved);
+    bootstrap_res
+}
+
+/// Evaluates an entry script in CommonJS file mode when `boot.mode == "cjs"`
+/// and `boot.entry_path` is set; returns `Ok(Some(val))` if handled as a CJS
+/// file or `Ok(None)` to fall through to standard script evaluation (`-e`/`-p`/REPL).
+pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue>> {
+    let entry_opt = rt.node.as_mut().and_then(|n| {
+        if !n.entry_ran && n.boot.mode == "cjs" && n.boot.entry_path.is_some() {
+            n.entry_ran = true;
+            n.boot.entry_path.clone()
+        } else {
+            None
+        }
+    });
+    let Some(entry_path) = entry_opt else {
+        return Ok(None);
+    };
+    let run_fn = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("runCjsFile").copied())
+        .unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable(run_fn) {
+        return Ok(None);
+    }
+    let saved = rt.shadow.sp();
+    let p_val = rt.alloc_string(entry_path);
+    let _ = rt.shadow.push(p_val);
+    let s_val = rt.alloc_string(src.to_owned());
+    let _ = rt.shadow.push(s_val);
+    let res = rt.call_value(run_fn, JsValue::UNDEFINED, &[p_val, s_val]);
+    rt.shadow.pop_to(saved);
+    res.map(Some)
+}
+
+/// Invokes a zero-arg Node lifecycle hook (`emitBeforeExit` / `emitExit`).
+fn invoke_node_lifecycle_hook(rt: &mut Runtime, name: &str) -> JsResult<()> {
+    let cb = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get(name).copied())
+        .unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable(cb) {
+        return Ok(());
+    }
+    rt.call_value(cb, JsValue::UNDEFINED, &[]).map(|_| ())
 }
 
 /// Drains `process.nextTick` callbacks before Promise microtasks.
@@ -870,6 +973,27 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             continue;
         }
         if !has_refed_timers && !has_refed_io {
+            // Fire `process.emit('beforeExit')` once when the loop empties; if
+            // listeners schedule new work, continue looping.
+            let is_repl = rt.node.as_ref().is_some_and(|n| n.boot.mode == "repl");
+            if !is_repl {
+                invoke_node_lifecycle_hook(rt, "emitBeforeExit")?;
+                drain_next_ticks(rt)?;
+                rt.drain_microtasks();
+                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                    break;
+                }
+                let more_work = rt.timers.iter().any(|t| t.refed)
+                    || rt.node.as_ref().is_some_and(|n| {
+                        n.has_refed_async_ops()
+                            || n.has_refed_immediates()
+                            || !n.next_tick_queue.is_empty()
+                    });
+                if more_work {
+                    continue;
+                }
+                invoke_node_lifecycle_hook(rt, "emitExit")?;
+            }
             break;
         }
 
@@ -1053,9 +1177,7 @@ pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsync
     let mut cqes = [GuestCqe::default(); 8];
     let n = host_ring_enter(&[sqe], &mut cqes, 0);
     if n > 0 {
-        for &cqe in &cqes[..(n as usize).min(cqes.len())] {
-            let _ = dispatch_async_cqe(rt, cqe);
-        }
+        host_stash_cqes(&cqes[..(n as usize).min(cqes.len())]);
     }
     ud
 }

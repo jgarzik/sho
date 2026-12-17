@@ -2611,8 +2611,15 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         }
         if let Some(rest) = script.strip_prefix("\0NODE_HOST\n") {
             let boot = crate::node::NodeBootConfig::parse(rest);
-            crate::node::install_node_host(&mut rt, boot);
-            let _ = host_ipc_send(out_handle, b"ok");
+            let reply = match crate::node::install_node_host(&mut rt, boot) {
+                Ok(()) => "ok".to_owned(),
+                Err(JsThrow) => {
+                    let exc = rt.pending_exception;
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    format!("Error: {}", rt.format_display(exc))
+                }
+            };
+            let _ = host_ipc_send(out_handle, reply.as_bytes());
             continue;
         }
         if let Some(rest) = script.strip_prefix("\0BASE\n") {
@@ -2651,23 +2658,43 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                         }
                     }
                     Err(JsThrow) => {
-                        let exc = rt.pending_exception;
-                        rt.pending_exception = JsValue::UNDEFINED;
-                        format!("Error: {}", rt.format_display(exc))
+                        if let Some(code) = rt
+                            .node
+                            .as_ref()
+                            .filter(|n| n.exited)
+                            .map(|n| n.exit_code.unwrap_or(0))
+                        {
+                            rt.pending_exception = JsValue::UNDEFINED;
+                            format!("\0EXIT{code}\nundefined")
+                        } else {
+                            let exc = rt.pending_exception;
+                            rt.pending_exception = JsValue::UNDEFINED;
+                            format!("Error: {}", rt.format_display(exc))
+                        }
                     }
                 },
                 Err(JsThrow) => {
-                    let exc = rt.pending_exception;
-                    rt.pending_exception = JsValue::UNDEFINED;
-                    let saved_sp = rt.shadow.sp();
-                    let pushed = rt.shadow.push(exc).is_some();
-                    let _ = rt.run_event_loop();
-                    rt.pending_exception = JsValue::UNDEFINED;
-                    let s = format!("Error: {}", rt.format_display(exc));
-                    if pushed {
-                        rt.shadow.pop_to(saved_sp);
+                    if let Some(code) = rt
+                        .node
+                        .as_ref()
+                        .filter(|n| n.exited)
+                        .map(|n| n.exit_code.unwrap_or(0))
+                    {
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        format!("\0EXIT{code}\nundefined")
+                    } else {
+                        let exc = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        let saved_sp = rt.shadow.sp();
+                        let pushed = rt.shadow.push(exc).is_some();
+                        let _ = rt.run_event_loop();
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        let s = format!("Error: {}", rt.format_display(exc));
+                        if pushed {
+                            rt.shadow.pop_to(saved_sp);
+                        }
+                        s
                     }
-                    s
                 }
             };
             let _ = host_ipc_send(out_handle, reply.as_bytes());
@@ -2679,7 +2706,16 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         } else {
             script
         };
-        let reply = match eval_script_source(&mut rt, exec_src, false) {
+        let eval_res = if rt.node.is_some() {
+            match crate::node::try_run_cjs_entry(&mut rt, exec_src) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => eval_script_source(&mut rt, exec_src, false),
+                Err(JsThrow) => Err(JsThrow),
+            }
+        } else {
+            eval_script_source(&mut rt, exec_src, false)
+        };
+        let reply = match eval_res {
             Ok(val) => {
                 let saved_sp = rt.shadow.sp();
                 let pushed = rt.shadow.push(val).is_some();
@@ -2693,9 +2729,19 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                         }
                     }
                     Err(JsThrow) => {
-                        let exc = rt.pending_exception;
-                        rt.pending_exception = JsValue::UNDEFINED;
-                        format!("Error: {}", rt.format_display(exc))
+                        if let Some(code) = rt
+                            .node
+                            .as_ref()
+                            .filter(|n| n.exited)
+                            .map(|n| n.exit_code.unwrap_or(0))
+                        {
+                            rt.pending_exception = JsValue::UNDEFINED;
+                            format!("\0EXIT{code}\nundefined")
+                        } else {
+                            let exc = rt.pending_exception;
+                            rt.pending_exception = JsValue::UNDEFINED;
+                            format!("Error: {}", rt.format_display(exc))
+                        }
                     }
                 };
                 if pushed {
@@ -2704,17 +2750,27 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
                 s
             }
             Err(JsThrow) => {
-                let exc = rt.pending_exception;
-                rt.pending_exception = JsValue::UNDEFINED;
-                let saved_sp = rt.shadow.sp();
-                let pushed = rt.shadow.push(exc).is_some();
-                let _ = rt.run_event_loop();
-                rt.pending_exception = JsValue::UNDEFINED;
-                let s = format!("Error: {}", rt.format_display(exc));
-                if pushed {
-                    rt.shadow.pop_to(saved_sp);
+                if let Some(code) = rt
+                    .node
+                    .as_ref()
+                    .filter(|n| n.exited)
+                    .map(|n| n.exit_code.unwrap_or(0))
+                {
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    format!("\0EXIT{code}\nundefined")
+                } else {
+                    let exc = rt.pending_exception;
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    let saved_sp = rt.shadow.sp();
+                    let pushed = rt.shadow.push(exc).is_some();
+                    let _ = rt.run_event_loop();
+                    rt.pending_exception = JsValue::UNDEFINED;
+                    let s = format!("Error: {}", rt.format_display(exc));
+                    if pushed {
+                        rt.shadow.pop_to(saved_sp);
+                    }
+                    s
                 }
-                s
             }
         };
         let _ = host_ipc_send(out_handle, reply.as_bytes());
