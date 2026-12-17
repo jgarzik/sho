@@ -248,7 +248,7 @@
     });
   }
   function makeZlibSync(mode) {
-    return (buf, opts = {}) => wrapBuf(b.zlibOp(mode, opts.level !== undefined ? opts.level : 6, toBuf(buf)));
+    return (buf, opts = {}) => b.zlibOp(mode, opts.level !== undefined ? opts.level : 6, toBuf(buf));
   }
   function makeZlibAsync(mode) {
     const syncFn = makeZlibSync(mode);

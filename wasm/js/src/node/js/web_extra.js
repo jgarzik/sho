@@ -458,13 +458,21 @@
       this.redirected = Boolean(init.redirected);
       this.type = 'default';
       this.bodyUsed = false;
-      this._bodyBytes = body === null || body === undefined ? Buffer.alloc(0) : bodyToBuffer(body);
-      this.body = body === null || body === undefined ? null : new ReadableStream({
-        start: (c) => {
-          if (this._bodyBytes.length > 0) c.enqueue(new Uint8Array(this._bodyBytes));
-          c.close();
-        },
-      });
+      this._hasBody = body !== null && body !== undefined;
+      this._bodyBytes = this._hasBody ? bodyToBuffer(body) : Buffer.alloc(0);
+      this._bodyStream = undefined;
+    }
+    get body() {
+      if (!this._hasBody) return null;
+      if (this._bodyStream === undefined) {
+        this._bodyStream = new ReadableStream({
+          start: (c) => {
+            if (this._bodyBytes.length > 0) c.enqueue(new Uint8Array(this._bodyBytes));
+            c.close();
+          },
+        });
+      }
+      return this._bodyStream;
     }
     get ok() { return this.status >= 200 && this.status < 300; }
     async arrayBuffer() {

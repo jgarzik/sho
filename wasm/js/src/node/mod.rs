@@ -537,16 +537,17 @@ impl NodeState {
         if st < 0 {
             return Err(format!("service send failed (ring status {st})"));
         }
-        let mut resp = vec![0u8; 4096];
+        let mut resp = vec![0u8; 16 * 1024];
         let n = host_ipc_recv(self.boot.svc_rep as i32, &mut resp);
         if n <= 0 {
             return Err(format!("service recv failed (ring status {n})"));
         }
-        let slice = &resp[..n as usize];
-        if slice[0] == 0 {
-            Ok(slice[1..].to_vec())
+        resp.truncate(n as usize);
+        if resp[0] == 0 {
+            resp.remove(0);
+            Ok(resp)
         } else {
-            Err(String::from_utf8_lossy(&slice[1..]).into_owned())
+            Err(String::from_utf8_lossy(&resp[1..]).into_owned())
         }
     }
 

@@ -142,22 +142,32 @@
       this._timeoutTimer = null;
       this.bytesRead = 0;
       this.bytesWritten = 0;
-      this.remoteAddress = undefined;
-      this.remotePort = undefined;
-      this.remoteFamily = undefined;
-      this.localAddress = undefined;
-      this.localPort = undefined;
+      this._localAddr = null;
+      this._peerAddr = null;
       if (this._fd) {
-        this._refreshAddrs();
         this._startRecv();
       }
     }
+    _getLocalAddr() {
+      if (this._localAddr === null && this._fd) {
+        this._localAddr = b.netAddr(this._fd, false) || false;
+      }
+      return this._localAddr || null;
+    }
+    _getPeerAddr() {
+      if (this._peerAddr === null && this._fd) {
+        this._peerAddr = b.netAddr(this._fd, true) || false;
+      }
+      return this._peerAddr || null;
+    }
+    get localAddress() { const a = this._getLocalAddr(); return a ? a.address : undefined; }
+    get localPort() { const a = this._getLocalAddr(); return a ? a.port : undefined; }
+    get remoteAddress() { const a = this._getPeerAddr(); return a ? a.address : undefined; }
+    get remotePort() { const a = this._getPeerAddr(); return a ? a.port : undefined; }
+    get remoteFamily() { const a = this._getPeerAddr(); return a ? a.family : undefined; }
     _refreshAddrs() {
-      if (!this._fd) return;
-      const local = b.netAddr(this._fd, false);
-      if (local) { this.localAddress = local.address; this.localPort = local.port; }
-      const peer = b.netAddr(this._fd, true);
-      if (peer) { this.remoteAddress = peer.address; this.remotePort = peer.port; this.remoteFamily = peer.family; }
+      this._localAddr = null;
+      this._peerAddr = null;
     }
     address() {
       if (!this._fd) return {};
@@ -192,7 +202,7 @@
     unref() { this._refed = false; if (this._recvUd) b.ioSetRef(this._recvUd, false); return this; }
     _startRecv() {
       if (!this._fd || this._closed || this.destroyed || this._recvUd) return;
-      this._recvUd = b.netRecv(this._fd, 65536, (status, data, osErrno) => {
+      this._recvUd = b.netRecv(this._fd, 16384, (status, data, osErrno) => {
         this._recvUd = 0;
         if (this._closed || this.destroyed) return;
         if (status < 0) {
