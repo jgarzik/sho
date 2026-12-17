@@ -3,3 +3,4 @@
 /wasm/regexp/target
 /wasm/unicode/target
 /wasm/dom/target
+/wasm/html/target
