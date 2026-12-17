@@ -7212,10 +7212,10 @@ impl Runtime {
     }
 
     // -----------------------------------------------------------------------
-    // ES2024 RegExp allocation & classification (backed by sho_regexp.wasm)
+    // ES2024 RegExp allocation & classification (backed by shomado_regexp.wasm)
     // -----------------------------------------------------------------------
 
-    /// Compiles `pattern` + `flags` via `sho_regexp.wasm` and allocates a new
+    /// Compiles `pattern` + `flags` via `shomado_regexp.wasm` and allocates a new
     /// ES2022 `RegExp` object with `lastIndex` initialized to `0`
     /// (`{ writable: true, enumerable: false, configurable: false }`).
     pub fn alloc_regexp(

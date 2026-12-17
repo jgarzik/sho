@@ -1,7 +1,7 @@
 //! Generic host extension interface for embedding `wasm/js` as an `rlib`.
 //!
 //! Keeps `wasm/js` strictly agnostic of host domains (CLI runtimes, Node.js
-//! builtins, or future `sho-kit` modules) while giving embedders first-class
+//! builtins, or future `shomado` modules) while giving embedders first-class
 //! opaque host objects, host functions/constructors, dynamic indexed and named
 //! property hooks, cross-graph GC tracing and finalization, and microtask /
 //! script checkpoints.

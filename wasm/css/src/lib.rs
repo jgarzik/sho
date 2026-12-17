@@ -1,8 +1,8 @@
-//! Sandboxed pure-Rust CSS selector, cascade, and computed-style engine (`sho-css`).
+//! Sandboxed pure-Rust CSS selector, cascade, and computed-style engine (`shomado-css`).
 //!
 //! Compiles with zero Cargo dependencies on `wasm32-unknown-unknown`, importing
 //! read-only DOM queries from `"dom"` via symmetric 64-bit word staging. On
-//! native targets, callers pass `&sho_dom::Dom` (`DomRead`) directly with zero
+//! native targets, callers pass `&shomado_dom::Dom` (`DomRead`) directly with zero
 //! `thread_local!` state, enabling lock-free multi-threaded style resolution.
 
 #[cfg(target_arch = "wasm32")]

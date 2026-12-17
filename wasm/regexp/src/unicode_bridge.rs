@@ -1,13 +1,13 @@
-//! Cross-module WebAssembly ABI bridge to `sho_unicode.wasm`.
+//! Cross-module WebAssembly ABI bridge to `shomado_unicode.wasm`.
 //!
 //! When compiled for `wasm32-unknown-unknown`, functions are imported directly
 //! from the peer `"unicode"` module linked in the same `sho` `Store`. When
 //! compiled natively (for unit tests), this module delegates directly to the
-//! `sho-unicode` crate's identical `u_*` functions.
+//! `shomado-unicode` crate's identical `u_*` functions.
 
 use crate::unicode::CharSet;
 
-/// Resolved Unicode property result from `sho_unicode.wasm`.
+/// Resolved Unicode property result from `shomado_unicode.wasm`.
 #[derive(Clone, Debug)]
 pub enum UnicodeProp {
     CodePoints(CharSet),
@@ -34,7 +34,7 @@ unsafe extern "C" {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use sho_unicode::{
+use shomado_unicode::{
     u_lookup_staged, u_name_reset, u_name_write_u64, u_prop_range_count, u_prop_range_packed,
     u_simple_case_fold, u_str_prop_cp_range_count, u_str_prop_cp_range_packed,
     u_str_prop_seq_count, u_str_prop_seq_cp, u_str_prop_seq_len,
@@ -85,7 +85,7 @@ fn stage_name(expr: &str) {
     }
 }
 
-/// Resolves an ECMAScript `\p{...}` / `\P{...}` property expression via `sho_unicode.wasm`.
+/// Resolves an ECMAScript `\p{...}` / `\P{...}` property expression via `shomado_unicode.wasm`.
 pub fn lookup_unicode_property(expr: &str, v_mode: bool) -> Option<UnicodeProp> {
     if expr.is_empty() || !expr.is_ascii() {
         return None;

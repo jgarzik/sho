@@ -183,9 +183,11 @@ fn js_wasm_module() -> Arc<Module> {
             "building wasm/js failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_js.wasm");
-        let bytes = fs::read(&wasm_path).expect("read sho_js.wasm");
-        Engine::new().compile(&bytes).expect("compile sho_js.wasm")
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_js.wasm");
+        let bytes = fs::read(&wasm_path).expect("read shomado_js.wasm");
+        Engine::new()
+            .compile(&bytes)
+            .expect("compile shomado_js.wasm")
     }))
 }
 
@@ -213,11 +215,11 @@ fn regexp_wasm_module() -> Arc<Module> {
             "building wasm/regexp failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_regexp.wasm");
-        let bytes = fs::read(&wasm_path).expect("read sho_regexp.wasm");
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
+        let bytes = fs::read(&wasm_path).expect("read shomado_regexp.wasm");
         Engine::new()
             .compile(&bytes)
-            .expect("compile sho_regexp.wasm")
+            .expect("compile shomado_regexp.wasm")
     }))
 }
 
@@ -245,11 +247,11 @@ fn unicode_wasm_module() -> Arc<Module> {
             "building wasm/unicode failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/sho_unicode.wasm");
-        let bytes = fs::read(&wasm_path).expect("read sho_unicode.wasm");
+        let wasm_path = wasm_dir.join("target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
+        let bytes = fs::read(&wasm_path).expect("read shomado_unicode.wasm");
         Engine::new()
             .compile(&bytes)
-            .expect("compile sho_unicode.wasm")
+            .expect("compile shomado_unicode.wasm")
     }))
 }
 

@@ -1,17 +1,17 @@
-//! Peer DOM bridge for `sho-html`.
+//! Peer DOM bridge for `shomado-html`.
 //!
-//! On native targets, `sho-html` re-exports [`sho_dom::peer`] directly so callers
+//! On native targets, `shomado-html` re-exports [`shomado_dom::peer`] directly so callers
 //! pass `&mut Dom` with zero `thread_local!` state. On `wasm32-unknown-unknown`,
-//! `sho-html` has zero Cargo dependencies and calls the linked `"dom"` module
+//! `shomado-html` has zero Cargo dependencies and calls the linked `"dom"` module
 //! through [`WasmDom`] using symmetric 64-bit word staging (`dom_push_u64` /
 //! `dom_pull_u64`) and `dom_append_data`.
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use sho_dom::peer::{
+pub use shomado_dom::peer::{
     AttachMode, DomMut, DomRead, GetKey, Namespace, NodeKind, PeerResult, ReadKey,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use sho_dom::{Dom, DomError, NodeId};
+pub use shomado_dom::{Dom, DomError, NodeId};
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm_peer::{
@@ -24,7 +24,7 @@ mod wasm_peer {
     /// Generational DOM node handle (`(generation << 32) | slot_index`).
     pub type NodeId = i64;
 
-    /// Error codes matching `sho_dom::DomError`.
+    /// Error codes matching `shomado_dom::DomError`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i64)]
     pub enum DomError {
@@ -51,7 +51,7 @@ mod wasm_peer {
     /// Result type for peer DOM operations.
     pub type PeerResult<T> = std::result::Result<T, DomError>;
 
-    /// DOM node kind discriminants matching `sho_dom::peer::NodeKind`.
+    /// DOM node kind discriminants matching `shomado_dom::peer::NodeKind`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i32)]
     pub enum NodeKind {
@@ -64,7 +64,7 @@ mod wasm_peer {
         DocumentFragment = 11,
     }
 
-    /// Element namespace discriminants matching `sho_dom::peer::Namespace`.
+    /// Element namespace discriminants matching `shomado_dom::peer::Namespace`.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     #[repr(i32)]
     pub enum Namespace {
@@ -75,7 +75,7 @@ mod wasm_peer {
         MathMl = 3,
     }
 
-    /// Attachment modes matching `sho_dom::peer::AttachMode`.
+    /// Attachment modes matching `shomado_dom::peer::AttachMode`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i32)]
     pub enum AttachMode {
@@ -84,7 +84,7 @@ mod wasm_peer {
         ClosedShadow = 2,
     }
 
-    /// Scalar property keys matching `sho_dom::peer::GetKey`.
+    /// Scalar property keys matching `shomado_dom::peer::GetKey`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(i32)]
     pub enum GetKey {
@@ -98,7 +98,7 @@ mod wasm_peer {
         AttrCount = 14,
     }
 
-    /// Text/serialization read keys matching `sho_dom::peer::ReadKey`.
+    /// Text/serialization read keys matching `shomado_dom::peer::ReadKey`.
     pub struct ReadKey;
 
     impl ReadKey {

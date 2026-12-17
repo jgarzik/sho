@@ -1,4 +1,4 @@
-//! Pure-Rust compiled JavaScript-to-WebAssembly guest engine (`sho_js.wasm`)
+//! Pure-Rust compiled JavaScript-to-WebAssembly guest engine (`shomado_js.wasm`)
 //! for the `sho` x86-64-v3 microkernel.
 //!
 //! Compiles ES6+ JavaScript directly to validated WebAssembly binaries inside
@@ -155,7 +155,7 @@ mod compiler_tests {
     }
 
     #[test]
-    fn gc_sweep_reclaims_regexp_handles_in_sho_regexp() {
+    fn gc_sweep_reclaims_regexp_handles_in_shomado_regexp() {
         let mut rt = Runtime::new();
         let before = crate::regexp_bridge::live_count();
         for _ in 0..32 {

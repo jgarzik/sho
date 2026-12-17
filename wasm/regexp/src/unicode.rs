@@ -132,7 +132,7 @@ const SUPPLEMENTARY_CASED_BLOCKS: &[(u32, u32)] = &[
 #[inline]
 pub fn canonicalize(ch: u32, unicode: bool) -> u32 {
     if unicode {
-        // Unicode mode: exact Unicode 17.0.0 Simple Case Folding via `sho_unicode.wasm`.
+        // Unicode mode: exact Unicode 17.0.0 Simple Case Folding via `shomado_unicode.wasm`.
         crate::unicode_bridge::simple_case_fold(ch)
     } else {
         // Non-Unicode mode: single-code-unit `toUpperCase`, rejecting non-ASCII -> ASCII folds.

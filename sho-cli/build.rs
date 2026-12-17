@@ -88,7 +88,7 @@ fn main() {
         &out_dir,
         &cargo,
         "../wasm/unicode",
-        "sho_unicode.wasm",
+        "shomado_unicode.wasm",
         "unicode",
     );
     build_and_emit_builtin(
@@ -96,7 +96,7 @@ fn main() {
         &out_dir,
         &cargo,
         "../wasm/regexp",
-        "sho_regexp.wasm",
+        "shomado_regexp.wasm",
         "regexp",
     );
     build_and_emit_builtin(
@@ -104,7 +104,7 @@ fn main() {
         &out_dir,
         &cargo,
         "../wasm/js",
-        "sho_js.wasm",
+        "shomado_js.wasm",
         "js",
     );
 }

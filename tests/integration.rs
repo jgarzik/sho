@@ -37,11 +37,11 @@ fn js_wasm_module() -> Arc<Module> {
             "building wasm/js failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let wasm_path = root.join("wasm/js/target/wasm32-unknown-unknown/release/sho_js.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled sho_js.wasm");
+        let wasm_path = root.join("wasm/js/target/wasm32-unknown-unknown/release/shomado_js.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_js.wasm");
         Engine::new()
             .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile sho_js.wasm")
+            .expect("decode, validate, and x64-JIT compile shomado_js.wasm")
     }))
 }
 
@@ -70,11 +70,11 @@ fn regexp_wasm_module() -> Arc<Module> {
             String::from_utf8_lossy(&output.stderr)
         );
         let wasm_path =
-            root.join("wasm/regexp/target/wasm32-unknown-unknown/release/sho_regexp.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled sho_regexp.wasm");
+            root.join("wasm/regexp/target/wasm32-unknown-unknown/release/shomado_regexp.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_regexp.wasm");
         Engine::new()
             .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile sho_regexp.wasm")
+            .expect("decode, validate, and x64-JIT compile shomado_regexp.wasm")
     }))
 }
 
@@ -103,11 +103,11 @@ fn unicode_wasm_module() -> Arc<Module> {
             String::from_utf8_lossy(&output.stderr)
         );
         let wasm_path =
-            root.join("wasm/unicode/target/wasm32-unknown-unknown/release/sho_unicode.wasm");
-        let bytes = std::fs::read(&wasm_path).expect("read compiled sho_unicode.wasm");
+            root.join("wasm/unicode/target/wasm32-unknown-unknown/release/shomado_unicode.wasm");
+        let bytes = std::fs::read(&wasm_path).expect("read compiled shomado_unicode.wasm");
         Engine::new()
             .compile(&bytes)
-            .expect("decode, validate, and x64-JIT compile sho_unicode.wasm")
+            .expect("decode, validate, and x64-JIT compile shomado_unicode.wasm")
     }))
 }
 

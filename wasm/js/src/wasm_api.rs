@@ -1236,7 +1236,7 @@ fn wrap_host_global(rt: &mut Runtime, host_id: u32, val_type: WasmValType, mutab
     g_ref
 }
 
-/// Re-entrant trampoline invoked by `sho-lib` when user WebAssembly calls a
+/// Re-entrant trampoline invoked by `shoken` when user WebAssembly calls a
 /// JS function supplied via `WebAssembly.Instance(..., importObject)`.
 pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {
     let rt_ptr = ACTIVE_WASM_RT.with(|c| c.get());

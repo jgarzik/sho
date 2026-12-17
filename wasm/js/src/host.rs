@@ -1,4 +1,4 @@
-//! Guest-side `sho.ring_enter` completion-ring bindings for `sho_js.wasm`.
+//! Guest-side `sho.ring_enter` completion-ring bindings for `shomado_js.wasm`.
 //!
 //! All kernel interactions (logging, bounded IPC, and capability-gated dynamic
 //! WebAssembly loading) flow through the single `sho.ring_enter` import.

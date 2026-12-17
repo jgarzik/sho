@@ -1,6 +1,6 @@
-//! `sho-unicode`: standalone zero-dependency pure-Rust Unicode 17.0.0 property
-//! and simple case-folding component compiled to `sho_unicode.wasm` and linked
-//! into `sho_regexp.wasm` via `sho`'s same-`Store` library linking.
+//! `shomado-unicode`: standalone zero-dependency pure-Rust Unicode 17.0.0 property
+//! and simple case-folding component compiled to `shomado_unicode.wasm` and linked
+//! into `shomado_regexp.wasm` via `shoken`'s same-`Store` library linking.
 //!
 //! All exported `u_*` functions use Core 1.0 WebAssembly scalar (`i32`/`i64`)
 //! signatures over isolated linear memory with zero ambient imports.

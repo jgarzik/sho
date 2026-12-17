@@ -2716,7 +2716,7 @@ pub extern "C" fn __sho_wasm_free(ptr: u32, len: u32) {
     }
 }
 
-/// Re-entrant trampoline invoked by `sho-lib` when user WebAssembly calls an
+/// Re-entrant trampoline invoked by `shoken` when user WebAssembly calls an
 /// imported JavaScript function from `WebAssembly.Instance(..., importObject)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __sho_wasm_js_import(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {

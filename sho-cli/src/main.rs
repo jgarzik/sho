@@ -34,7 +34,7 @@ struct BuiltinOverride {
 fn parse_builtin_override(raw: &str) -> Result<BuiltinOverride, String> {
     let Some((name, path)) = raw.split_once('=') else {
         return Err(format!(
-            "invalid --builtin `{raw}` (expected `NAME=PATH`, e.g. `js=./sho_js.wasm`)"
+            "invalid --builtin `{raw}` (expected `NAME=PATH`, e.g. `js=./shomado_js.wasm`)"
         ));
     };
     validate_builtin_name(name)?;

@@ -1,5 +1,5 @@
 //! Shared DOM ABI constants, typed keys, and [`DomRead`] / [`DomMut`] peer
-//! traits used by `sho-html`, `sho-css`, and native host tests.
+//! traits used by `shomado-html`, `shomado-css`, and native host tests.
 //!
 //! Splitting immutable [`DomRead`] (`&self`) from mutable [`DomMut`] (`&mut self`)
 //! allows CSS selector matching and style resolution to read `&Dom` concurrently
@@ -253,7 +253,7 @@ pub trait DomRead {
     fn change_at(&self, rev: u64) -> PeerResult<NodeId>;
 }
 
-/// Mutable DOM operations used by `sho-html` tree construction.
+/// Mutable DOM operations used by `shomado-html` tree construction.
 pub trait DomMut: DomRead {
     /// Allocates a new detached node of `kind` and `ns` initialized with `value`.
     fn create_node(&mut self, kind: NodeKind, ns: Namespace, value: &str) -> PeerResult<NodeId>;

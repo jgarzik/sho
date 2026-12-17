@@ -28,7 +28,7 @@ fn build_guest(name: &str) -> Arc<Module> {
         .expect("spawn cargo build for guest");
     assert!(status.success(), "guest build failed for wasm/{name}");
     let wasm_path = dir.join(format!(
-        "target/wasm32-unknown-unknown/release/sho_{name}.wasm"
+        "target/wasm32-unknown-unknown/release/shomado_{name}.wasm"
     ));
     let bytes = std::fs::read(&wasm_path).expect("read compiled guest wasm");
     Engine::new().compile(&bytes).expect("compile guest wasm")
@@ -45,7 +45,7 @@ fn html_instance(store: &mut Store, dom: InstanceId) -> InstanceId {
     imports.add_instance("dom", store, dom);
     store
         .instantiate(MODULE.get_or_init(|| build_guest("html")).clone(), &imports)
-        .expect("instantiate sho_html")
+        .expect("instantiate shomado_html")
 }
 
 fn css_instance(store: &mut Store, dom: InstanceId) -> InstanceId {
@@ -54,7 +54,7 @@ fn css_instance(store: &mut Store, dom: InstanceId) -> InstanceId {
     imports.add_instance("dom", store, dom);
     store
         .instantiate(MODULE.get_or_init(|| build_guest("css")).clone(), &imports)
-        .expect("instantiate sho_css")
+        .expect("instantiate shomado_css")
 }
 
 fn sho_bin() -> PathBuf {

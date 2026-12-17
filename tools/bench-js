@@ -34,7 +34,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 SHO_BIN = ROOT / "target" / "release" / "sho"
 JS_BENCH_BIN = ROOT / "target" / "release" / "examples" / "js_bench"
-SHO_JS_WASM = ROOT / "wasm" / "js" / "target" / "wasm32-unknown-unknown" / "release" / "sho_js.wasm"
+SHO_JS_WASM = ROOT / "wasm" / "js" / "target" / "wasm32-unknown-unknown" / "release" / "shomado_js.wasm"
 
 DEFAULT_PERF_CASES = [
     "numeric_loop_1m",
@@ -681,7 +681,7 @@ def run_perf_profile(
                 case = js_by_name[name]
                 payload_path = td_path / f"{name}.json"
                 payload_path.write_text(json.dumps(case))
-                # Size steady iterations so sho runs ~150-350ms (well above 19ms sho_js JIT startup).
+                # Size steady iterations so sho runs ~150-350ms (well above 19ms shomado_js JIT startup).
                 if name == "map_set_churn_20k":
                     sho_iters, node_iters = 2, 50
                 elif name == "macro_nbody_f64":
