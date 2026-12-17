@@ -555,7 +555,8 @@ mod tests {
         asm.mov_rr32(Reg::Rax, Reg::Rdi);
         asm.add_rr32(Reg::Rax, Reg::Rsi);
         asm.ret();
-        let arena = CodeArena::publish(asm.finish()).expect("publish W^X code");
+        let arena = CodeArena::publish(asm.try_finish().expect("valid x64 label fixups"))
+            .expect("publish W^X code");
         // SAFETY: Emitted code matches SysV `extern "C" fn(i32, i32) -> i32`.
         let f: extern "C" fn(i32, i32) -> i32 = unsafe { arena.fn_ptr(CodeOffset(0)) };
         assert_eq!(f(19, 23), 42);
@@ -585,7 +586,8 @@ mod tests {
     fn code_arena_ptr_at_rejects_out_of_bounds_offset() {
         let mut asm = Asm::default();
         asm.ret();
-        let arena = CodeArena::publish(asm.finish()).expect("publish W^X code");
+        let arena = CodeArena::publish(asm.try_finish().expect("valid x64 label fixups"))
+            .expect("publish W^X code");
         assert_eq!(arena.end(), arena.base() as usize + arena.code_len());
         let _ = arena.ptr_at(CodeOffset(arena.code_len()));
     }

@@ -5,7 +5,7 @@ pub(super) fn handle_guest_proc_info(
     caps: &Arc<Mutex<CapTable>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    let table = caps.lock().unwrap();
+    let table = lock_unpoisoned(caps);
     match sqe.flags {
         PROC_INFO_ARGV => {
             let Some(argv) = table.argv() else {
@@ -262,7 +262,7 @@ pub(super) fn handle_guest_proc_spawn(
         1 + usize::from(pipe_stdin) + usize::from(pipe_stdout) + usize::from(pipe_stderr);
 
     let (cwd_fd, domain_env) = {
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         if !table
             .proc_policy()
             .allows_program(std::path::Path::new(prog_str))
@@ -341,7 +341,7 @@ pub(super) fn handle_guest_proc_spawn(
         // Enforce `ProcPolicy::allows_env_key` on every guest-supplied `KEY=VAL` entry
         // so dynamic-loader and command-hook variables (`LD_PRELOAD`, `BASH_ENV`, `PATH`,
         // `GIT_SSH_COMMAND`, etc.) cannot defeat `allowed_programs`.
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         for entry in &parsed {
             let Ok(s) = entry.to_str() else {
                 return Ok(GuestCqe {
@@ -499,7 +499,7 @@ pub(super) fn handle_guest_proc_wait(
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let (pidfd, _pid, reaped) = match caps.lock().unwrap().get_process(handle, Rights::PROC_WAIT) {
+    let (pidfd, _pid, reaped) = match lock_unpoisoned(caps).get_process(handle, Rights::PROC_WAIT) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {

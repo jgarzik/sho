@@ -31,7 +31,7 @@ pub(super) fn handle_guest_net_socket(
         }
     };
     let rights = {
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         let policy = table.net_policy();
         if !policy.allows_socket(domain, sock_type) {
             return Some(GuestCqe {
@@ -130,7 +130,7 @@ pub(super) fn ensure_udp_bound_within_policy(
         )
     };
     let (allows_unspec, allows_loopback) = {
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         let pol = table.net_policy();
         (
             pol.allows_ip_bind(false, unspec_ip, 0),
@@ -138,7 +138,7 @@ pub(super) fn ensure_udp_bound_within_policy(
         )
     };
     if allows_unspec {
-        caps.lock().unwrap().mark_socket_bound(handle);
+        lock_unpoisoned(caps).mark_socket_bound(handle);
         return Ok(());
     }
     if !allows_loopback {
@@ -186,7 +186,7 @@ pub(super) fn ensure_udp_bound_within_policy(
             .raw_os_error()
             .unwrap_or(libc::EIO));
     }
-    caps.lock().unwrap().mark_socket_bound(handle);
+    lock_unpoisoned(caps).mark_socket_bound(handle);
     Ok(())
 }
 
@@ -216,7 +216,7 @@ pub(super) fn handle_guest_net_bind(
     };
     let handle = CapHandle::from_raw(sqe.handle);
     let (fd, _unix_parent) = {
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         let (fd, _domain, sock_type, _bound) = match table.get_socket(handle, Rights::NET_BIND) {
             Ok(v) => v,
             Err(e) => {
@@ -258,7 +258,7 @@ pub(super) fn handle_guest_net_bind(
                 .unwrap_or(libc::EIO),
         )
     } else {
-        caps.lock().unwrap().mark_socket_bound(handle);
+        lock_unpoisoned(caps).mark_socket_bound(handle);
         GuestCqe {
             user_data: sqe.user_data,
             status: RING_OK,
@@ -320,7 +320,7 @@ pub(super) fn handle_guest_net_accept(
 ) -> Option<GuestCqe> {
     let handle = CapHandle::from_raw(sqe.handle);
     let (fd, domain, sock_type, _bound) =
-        match caps.lock().unwrap().get_socket(handle, Rights::NET_ACCEPT) {
+        match lock_unpoisoned(caps).get_socket(handle, Rights::NET_ACCEPT) {
             Ok(v) => v,
             Err(e) => {
                 return Some(GuestCqe {
@@ -435,7 +435,7 @@ pub(super) fn handle_guest_net_connect(
     };
     let handle = CapHandle::from_raw(sqe.handle);
     let (fd, domain, sock_type, bound, unix_parent) = {
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         let (fd, domain, sock_type, bound) = match table.get_socket(handle, Rights::NET_CONNECT) {
             Ok(v) => v,
             Err(e) => {
@@ -506,7 +506,7 @@ pub(super) fn handle_guest_net_send(
     let handle = CapHandle::from_raw(sqe.handle);
     let with_addr = (sqe.flags & NET_MSG_ADDR) != 0;
     if !with_addr {
-        let (fd, _, _, _) = match caps.lock().unwrap().get_socket(handle, Rights::NET_SEND) {
+        let (fd, _, _, _) = match lock_unpoisoned(caps).get_socket(handle, Rights::NET_SEND) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Some(GuestCqe {
@@ -531,7 +531,7 @@ pub(super) fn handle_guest_net_send(
                 aux: 0,
             }));
         }
-        let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+        let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
             return Ok(Some(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_ELIMIT,
@@ -617,7 +617,7 @@ pub(super) fn handle_guest_net_send(
             aux: 0,
         }));
     }
-    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(data_len) else {
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(data_len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_ELIMIT,
@@ -640,7 +640,7 @@ pub(super) fn handle_guest_net_send(
         Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
     };
     let (fd, domain, sock_type, bound, unix_parent) = {
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         let (fd, domain, sock_type, bound) = match table.get_socket(handle, Rights::NET_SEND) {
             Ok(v) => v,
             Err(e) => {
@@ -723,7 +723,7 @@ pub(super) fn handle_guest_net_recv(
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let (fd, _, _, _) = match caps.lock().unwrap().get_socket(handle, Rights::NET_RECV) {
+    let (fd, _, _, _) = match lock_unpoisoned(caps).get_socket(handle, Rights::NET_RECV) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {
@@ -751,7 +751,7 @@ pub(super) fn handle_guest_net_recv(
                 aux: 0,
             });
         }
-        let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+        let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
             return Some(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_ELIMIT,
@@ -816,7 +816,7 @@ pub(super) fn handle_guest_net_recv(
             aux: 0,
         });
     }
-    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(data_cap) else {
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(data_cap) else {
         return Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_ELIMIT,
@@ -887,7 +887,7 @@ pub(super) fn handle_guest_net_shutdown(
         }
     };
     let handle = CapHandle::from_raw(sqe.handle);
-    let (fd, _, _, _) = match caps.lock().unwrap().get_socket(handle, Rights::NET_CTL) {
+    let (fd, _, _, _) = match lock_unpoisoned(caps).get_socket(handle, Rights::NET_CTL) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {
@@ -1120,7 +1120,7 @@ pub(super) fn handle_guest_dns_resolve(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
-    if !caps.lock().unwrap().net_policy().allow_dns {
+    if !lock_unpoisoned(caps).net_policy().allow_dns {
         return Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EPERM,
@@ -1173,7 +1173,7 @@ pub(super) fn handle_guest_dns_resolve(
             aux: 0,
         });
     }
-    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(out_len) else {
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(out_len) else {
         return Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_ELIMIT,

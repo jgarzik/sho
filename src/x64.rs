@@ -250,15 +250,6 @@ impl Asm {
         Ok(&self.buf)
     }
 
-    /// Resolves all pending label fixups and returns the assembled machine code.
-    ///
-    /// # Panics
-    /// Panics if a label is unbound or a displacement overflows `i32`.
-    #[cfg(test)]
-    pub fn finish(&mut self) -> &[u8] {
-        self.try_finish().expect("valid x64 label fixups")
-    }
-
     #[inline]
     fn u8(&mut self, b: u8) {
         self.buf.push(b);
@@ -1715,7 +1706,7 @@ mod tests {
         a.pop(Reg::Rbp);
         a.ret();
         assert_eq!(
-            a.finish(),
+            a.try_finish().expect("valid x64 label fixups"),
             &[
                 0x55, // push rbp
                 0x48, 0x89, 0xe5, // mov rbp, rsp
@@ -1738,7 +1729,7 @@ mod tests {
         // mov rax, [rsp + 0] -> needs SIB 0x24: 48 8b 04 24
         a.load64(Reg::Rax, Reg::Rsp, 0);
         assert_eq!(
-            a.finish(),
+            a.try_finish().expect("valid x64 label fixups"),
             &[
                 0x49, 0x8b, 0x04, 0x04, // mov rax, [r12 + rax]
                 0x48, 0x8b, 0x45, 0x00, // mov rax, [rbp + 0]
@@ -1755,7 +1746,7 @@ mod tests {
         a.popcnt32(Reg::Rdx, Reg::Rsi);
         a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Floor);
         assert_eq!(
-            a.finish(),
+            a.try_finish().expect("valid x64 label fixups"),
             &[
                 0xf3, 0x0f, 0xbd, 0xc1, // lzcnt eax, ecx
                 0xf3, 0x4d, 0x0f, 0xbc, 0xc1, // tzcnt r8, r9
@@ -1776,7 +1767,7 @@ mod tests {
         a.jcc(Cc::Ne, top); // backward short -> 2 bytes (75 rel8), disp = -(6 + 2 + 2) = -10
         a.bind(exit);
         a.ret();
-        let code = a.finish();
+        let code = a.try_finish().expect("valid x64 label fixups");
         assert_eq!(&code[0..2], &[0x0f, 0x84]);
         assert_eq!(i32::from_le_bytes(code[2..6].try_into().unwrap()), 4);
         assert_eq!(&code[6..8], &[0xeb, (-8i8) as u8]);
@@ -1796,7 +1787,7 @@ mod tests {
         a.jmp(top);
         let jcc_pos = a.pos();
         a.jcc(Cc::L, top);
-        let code = a.finish();
+        let code = a.try_finish().expect("valid x64 label fixups");
         assert_eq!(code[jmp_pos], 0xe9);
         assert_eq!(
             i32::from_le_bytes(code[jmp_pos + 1..jmp_pos + 5].try_into().unwrap()),
@@ -1817,7 +1808,7 @@ mod tests {
         // setne dil -> 40 0f 95 c7
         a.setcc(Cc::Ne, Reg::Rdi);
         assert_eq!(
-            a.finish(),
+            a.try_finish().expect("valid x64 label fixups"),
             &[
                 0x41, 0x88, 0x34, 0x04, // mov byte ptr [r12 + rax], sil
                 0x40, 0x0f, 0x95, 0xc7, // setne dil
@@ -1843,7 +1834,7 @@ mod tests {
         // vfnmadd231pd xmm2, xmm0, xmm1 -> c4 e2 f9 bc d1
         a.vfnmadd231pd(Xmm::Xmm2, Xmm::Xmm0, Xmm::Xmm1);
         assert_eq!(
-            a.finish(),
+            a.try_finish().expect("valid x64 label fixups"),
             &[
                 0xc4, 0xe2, 0x79, 0x58, 0xc0, // vpbroadcastd xmm0, xmm0
                 0xc4, 0xe2, 0x79, 0xb8, 0xd1, // vfmadd231ps xmm2, xmm0, xmm1
@@ -1864,7 +1855,7 @@ mod tests {
         // mov eax, [r12 + rcx + 16] -> 41 8b 44 0c 10
         a.load32_idx(Reg::Rax, Reg::R12, Reg::Rcx, 16);
         assert_eq!(
-            a.finish(),
+            a.try_finish().expect("valid x64 label fixups"),
             &[
                 0x41, 0x83, 0xc6, 0x01, // add r14d, 1
                 0xc1, 0xe0, 0x02, // shl eax, 2

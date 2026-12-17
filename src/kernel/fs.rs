@@ -15,7 +15,7 @@ where
     F: FnMut(&mut IoUring, &mut IoOpResources, u64) -> Result<(), crate::uring::RingFull>,
 {
     {
-        let rs = ring_state.lock().unwrap();
+        let rs = lock_unpoisoned(ring_state);
         if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
             return Err(GuestCqe {
                 user_data,
@@ -114,7 +114,16 @@ pub(super) fn cancel_worker_io(owner_worker: usize, io_id: u64) {
                     .is_err()
                 {
                     let _ = io_ctx.ring.submit();
-                    let _ = io_ctx.ring.push_async_cancel(io_id, WORKER_CANCEL_TAG);
+                    if io_ctx
+                        .ring
+                        .push_async_cancel(io_id, WORKER_CANCEL_TAG)
+                        .is_err()
+                    {
+                        // SQ remained full even after flushing; re-queue on
+                        // `pending_cancels` so the next worker loop retries it.
+                        ctx.shared.request_io_cancel(owner_worker, io_id);
+                        return;
+                    }
                 }
                 let _ = io_ctx.ring.submit();
             }
@@ -138,7 +147,7 @@ where
     F: FnOnce() -> CompletedIo + Send + 'static,
 {
     let blocking_guard = {
-        let rs = ring_state.lock().unwrap();
+        let rs = lock_unpoisoned(ring_state);
         if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
             return Err(GuestCqe {
                 user_data,
@@ -169,7 +178,7 @@ where
 
     let cancelled = Arc::new(AtomicBool::new(false));
     {
-        let mut rs = ring_state.lock().unwrap();
+        let mut rs = lock_unpoisoned(ring_state);
         rs.pending.push(PendingGuestSqe::BlockingIo {
             user_data,
             target_handle,
@@ -187,7 +196,7 @@ where
         }
         let completed = work();
         let delivered = {
-            let mut rs = rs_clone.lock().unwrap();
+            let mut rs = lock_unpoisoned(&rs_clone);
             if cancel_clone.load(Ordering::SeqCst) {
                 false
             } else {
@@ -205,7 +214,7 @@ where
         }
     }));
     if submitted.is_err() {
-        let mut rs = ring_state.lock().unwrap();
+        let mut rs = lock_unpoisoned(ring_state);
         if let Some(pos) = rs.pending.iter().position(|p| {
             matches!(p, PendingGuestSqe::BlockingIo { cancelled: c, .. } if Arc::ptr_eq(c, &cancelled))
         }) {
@@ -240,7 +249,7 @@ pub(super) fn handle_guest_io_close(
     let CloseFdOutcome {
         handle: fd_handle,
         is_socket,
-    } = match caps.lock().unwrap().take_os_fd_for_close(handle) {
+    } = match lock_unpoisoned(caps).take_os_fd_for_close(handle) {
         Ok(outcome) => outcome,
         Err(e) => return Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
     };
@@ -250,7 +259,7 @@ pub(super) fn handle_guest_io_close(
     // their `Arc<TrackedFd>` references (closing the OS fd and freeing the fd quota).
     let mut to_cancel_io: Vec<(usize, u64)> = Vec::new();
     {
-        let mut rs = ring_state.lock().unwrap();
+        let mut rs = lock_unpoisoned(ring_state);
         let pending = std::mem::take(&mut rs.pending);
         let mut keep = Vec::with_capacity(pending.len());
         for op in pending {
@@ -366,7 +375,7 @@ pub(super) fn handle_guest_fs_openat(
     }
     let dir_handle = CapHandle::from_raw(sqe.handle);
     let (dir_fd, parent_rights, is_host_root) =
-        match caps.lock().unwrap().get_dir_fd(dir_handle, required) {
+        match lock_unpoisoned(caps).get_dir_fd(dir_handle, required) {
             Ok(v) => v,
             Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
         };
@@ -486,7 +495,7 @@ pub(super) fn handle_guest_fs_read(
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let fd = match caps.lock().unwrap().get_stream_fd(handle, Rights::FS_READ) {
+    let fd = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_READ) {
         Ok(fd) => fd,
         Err(e) => {
             return Ok(Some(GuestCqe {
@@ -518,7 +527,7 @@ pub(super) fn handle_guest_fs_read(
             aux: 0,
         }));
     }
-    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_ELIMIT,
@@ -560,7 +569,7 @@ pub(super) fn handle_guest_fs_write(
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let fd = match caps.lock().unwrap().get_stream_fd(handle, Rights::FS_WRITE) {
+    let fd = match lock_unpoisoned(caps).get_stream_fd(handle, Rights::FS_WRITE) {
         Ok(fd) => fd,
         Err(e) => {
             return Ok(Some(GuestCqe {
@@ -585,7 +594,7 @@ pub(super) fn handle_guest_fs_write(
             aux: 0,
         }));
     }
-    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_ELIMIT,
@@ -672,7 +681,7 @@ pub(super) fn handle_guest_fs_stat(
 
     let base_handle = CapHandle::from_raw(sqe.handle);
     let (base_fd, is_dir, is_host_root) =
-        match caps.lock().unwrap().get_fs_fd(base_handle, Rights::FS_STAT) {
+        match lock_unpoisoned(caps).get_fs_fd(base_handle, Rights::FS_STAT) {
             Ok(v) => v,
             Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
         };
@@ -804,7 +813,7 @@ pub(super) fn handle_guest_fs_readdir(
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
     let dir_handle = CapHandle::from_raw(sqe.handle);
-    let (dir_fd, _, _) = match caps.lock().unwrap().get_dir_fd(dir_handle, Rights::FS_READ) {
+    let (dir_fd, _, _) = match lock_unpoisoned(caps).get_dir_fd(dir_handle, Rights::FS_READ) {
         Ok(v) => v,
         Err(e) => return Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
     };
@@ -818,7 +827,7 @@ pub(super) fn handle_guest_fs_readdir(
     if !validate_guest_range(caller, sqe.ptr, len) {
         return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
     }
-    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
         return Some(GuestCqe::err(sqe.user_data, RING_ELIMIT));
     };
     let user_data = sqe.user_data;
@@ -952,7 +961,7 @@ pub(super) fn handle_guest_fs_rename(
     }
 
     let ((old_base, old_is_root), (new_base, new_is_root)) = {
-        let table = caps.lock().unwrap();
+        let table = lock_unpoisoned(caps);
         let old_dir = match table.get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_DELETE) {
             Ok((fd, _, is_root)) => (fd, is_root),
             Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
@@ -1105,7 +1114,7 @@ pub(super) fn handle_guest_fs_fsync(
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let (fd, _, _) = match caps.lock().unwrap().get_fs_fd(handle, Rights::FS_WRITE) {
+    let (fd, _, _) = match lock_unpoisoned(caps).get_fs_fd(handle, Rights::FS_WRITE) {
         Ok(v) => v,
         Err(e) => return Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
     };

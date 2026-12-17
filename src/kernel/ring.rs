@@ -20,7 +20,7 @@ pub(super) fn handle_guest_log(
     logs: &Arc<Mutex<LogBuffer>>,
     sqe: &GuestSqe,
 ) -> Result<GuestCqe, Trap> {
-    if !caps.lock().unwrap().allows_log() {
+    if !lock_unpoisoned(caps).allows_log() {
         return Ok(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EPERM,
@@ -29,7 +29,7 @@ pub(super) fn handle_guest_log(
     }
     let byte_len = sqe.len as usize;
     {
-        let buf = logs.lock().unwrap();
+        let buf = lock_unpoisoned(logs);
         if buf.entry_count >= buf.max_entries
             || byte_len > buf.max_message_bytes
             || buf
@@ -64,7 +64,7 @@ pub(super) fn handle_guest_log(
         }
     };
     let maybe_sink = {
-        let mut buf = logs.lock().unwrap();
+        let mut buf = lock_unpoisoned(logs);
         if buf.entry_count >= buf.max_entries
             || buf
                 .total_bytes
@@ -182,7 +182,7 @@ pub(super) fn register_kernel_abi(
             // Cap unreaped CQEs before accepting new submissions so a guest calling
             // `ring_enter(..., cq_cap=0, min_complete=0)` in a loop cannot OOM the host.
             if sq_len > 0 {
-                let rs = ring_state.lock().unwrap();
+                let rs = lock_unpoisoned(&ring_state);
                 if rs.ready_cqes.len().saturating_add(sq_len.saturating_mul(2))
                     > MAX_READY_GUEST_CQES
                 {
@@ -240,7 +240,7 @@ pub(super) fn register_kernel_abi(
                         && (PROC_INFO_ARGV..=PROC_INFO_STDIO).contains(&sqe.flags))
                     || (sqe.opcode == OP_PROC_SPAWN && (sqe.flags & !PROC_SPAWN_ALL_FLAGS) == 0);
                 if !flags_ok {
-                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                         user_data: sqe.user_data,
                         status: RING_EINVAL,
                         aux: 0,
@@ -253,21 +253,21 @@ pub(super) fn register_kernel_abi(
                             rets[0] = Val::I32(RING_ECLOSED);
                             return Ok(());
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_IPC_SEND => {
                         let handle = CapHandle::from_raw(sqe.handle);
                         let byte_len = sqe.len as usize;
                         // Admission check BEFORE copying guest memory.
                         let ch = {
-                            let table = caps.lock().unwrap();
+                            let table = lock_unpoisoned(&caps);
                             match table.get(handle, Rights::SEND) {
                                 Ok(ep) if !ep.is_closed() => {
                                     let ChannelTransport::InProcess(ch) = ep.transport();
                                     Arc::clone(ch)
                                 }
                                 Ok(_) => {
-                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                         user_data: sqe.user_data,
                                         status: RING_ECLOSED,
                                         aux: 0,
@@ -275,7 +275,7 @@ pub(super) fn register_kernel_abi(
                                     continue;
                                 }
                                 Err(_) => {
-                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                         user_data: sqe.user_data,
                                         status: RING_EPERM,
                                         aux: 0,
@@ -287,7 +287,7 @@ pub(super) fn register_kernel_abi(
                         if byte_len > ch.max_bytes()
                             || !validate_guest_range(caller, sqe.ptr, byte_len)
                         {
-                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                 user_data: sqe.user_data,
                                 status: RING_EFAULT,
                                 aux: 0,
@@ -301,7 +301,7 @@ pub(super) fn register_kernel_abi(
                         }
                         let payload = {
                             let Some(mem) = caller.memory(0) else {
-                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                     user_data: sqe.user_data,
                                     status: RING_EFAULT,
                                     aux: 0,
@@ -312,7 +312,7 @@ pub(super) fn register_kernel_abi(
                             match mem.get(start..start + byte_len) {
                                 Some(slice) => slice.to_vec(),
                                 None => {
-                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                         user_data: sqe.user_data,
                                         status: RING_EFAULT,
                                         aux: 0,
@@ -323,14 +323,14 @@ pub(super) fn register_kernel_abi(
                         };
                         match ch.try_send(payload, None) {
                             Ok(()) => {
-                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                     user_data: sqe.user_data,
                                     status: RING_OK,
                                     aux: 0,
                                 });
                             }
                             Err((ChannelError::Full, payload)) => {
-                                let mut rs = ring_state.lock().unwrap();
+                                let mut rs = lock_unpoisoned(&ring_state);
                                 if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
                                     rs.ready_cqes.push_back(GuestCqe {
                                         user_data: sqe.user_data,
@@ -347,14 +347,14 @@ pub(super) fn register_kernel_abi(
                                 }
                             }
                             Err((ChannelError::Closed, _)) => {
-                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                     user_data: sqe.user_data,
                                     status: RING_ECLOSED,
                                     aux: 0,
                                 });
                             }
                             Err(_) => {
-                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                     user_data: sqe.user_data,
                                     status: RING_EFAULT,
                                     aux: 0,
@@ -365,14 +365,14 @@ pub(super) fn register_kernel_abi(
                     OP_IPC_RECV => {
                         let handle = CapHandle::from_raw(sqe.handle);
                         let ch = {
-                            let table = caps.lock().unwrap();
+                            let table = lock_unpoisoned(&caps);
                             match table.get(handle, Rights::RECV) {
                                 Ok(ep) if !ep.is_closed() => {
                                     let ChannelTransport::InProcess(ch) = ep.transport();
                                     Arc::clone(ch)
                                 }
                                 Ok(_) => {
-                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                         user_data: sqe.user_data,
                                         status: RING_ECLOSED,
                                         aux: 0,
@@ -380,7 +380,7 @@ pub(super) fn register_kernel_abi(
                                     continue;
                                 }
                                 Err(_) => {
-                                    ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                    lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                         user_data: sqe.user_data,
                                         status: RING_EPERM,
                                         aux: 0,
@@ -392,7 +392,7 @@ pub(super) fn register_kernel_abi(
                         if sqe.len > i32::MAX as u32
                             || !validate_guest_range(caller, sqe.ptr, sqe.len as usize)
                         {
-                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                 user_data: sqe.user_data,
                                 status: RING_EFAULT,
                                 aux: 0,
@@ -407,7 +407,7 @@ pub(super) fn register_kernel_abi(
                                     rets[0] = Val::I32(RING_ECLOSED);
                                     return Ok(());
                                 };
-                                ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                             }
                             Err(ChannelError::BufferTooSmall(needed)) => {
                                 let cqe = if needed > i32::MAX as usize {
@@ -423,10 +423,10 @@ pub(super) fn register_kernel_abi(
                                         aux: needed as u32,
                                     }
                                 };
-                                ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                             }
                             Err(ChannelError::Empty) => {
-                                let mut rs = ring_state.lock().unwrap();
+                                let mut rs = lock_unpoisoned(&ring_state);
                                 if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
                                     rs.ready_cqes.push_back(GuestCqe {
                                         user_data: sqe.user_data,
@@ -444,14 +444,14 @@ pub(super) fn register_kernel_abi(
                                 }
                             }
                             Err(ChannelError::Closed) => {
-                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                     user_data: sqe.user_data,
                                     status: RING_ECLOSED,
                                     aux: 0,
                                 });
                             }
                             Err(_) => {
-                                ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                                lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                     user_data: sqe.user_data,
                                     status: RING_EFAULT,
                                     aux: 0,
@@ -461,13 +461,13 @@ pub(super) fn register_kernel_abi(
                     }
                     OP_TIMEOUT => {
                         if sqe.arg == 0 {
-                            ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                                 user_data: sqe.user_data,
                                 status: RING_OK,
                                 aux: 0,
                             });
                         } else {
-                            let mut rs = ring_state.lock().unwrap();
+                            let mut rs = lock_unpoisoned(&ring_state);
                             if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
                                 rs.ready_cqes.push_back(GuestCqe {
                                     user_data: sqe.user_data,
@@ -488,7 +488,7 @@ pub(super) fn register_kernel_abi(
                         let dom_id = current_domain_id();
                         let mut cancel_io: Option<(usize, u64)> = None;
                         {
-                            let mut rs = ring_state.lock().unwrap();
+                            let mut rs = lock_unpoisoned(&ring_state);
                             if let Some(pos) =
                                 rs.pending.iter().position(|p| p.user_data() == target)
                             {
@@ -546,7 +546,7 @@ pub(super) fn register_kernel_abi(
                                     return Ok(());
                                 }
                             };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_INSTANTIATE => {
                         let cqe = match handle_guest_module_instantiate(
@@ -562,7 +562,7 @@ pub(super) fn register_kernel_abi(
                                 return Ok(());
                             }
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_UNLOAD => {
                         let cqe =
@@ -574,7 +574,7 @@ pub(super) fn register_kernel_abi(
                                     return Ok(());
                                 }
                             };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_MODULE_CALL => {
                         let cqe = match handle_guest_module_call(caller, &caps, &dynamic_code, &sqe)
@@ -586,7 +586,7 @@ pub(super) fn register_kernel_abi(
                                 return Ok(());
                             }
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_WASM_CTL => {
                         let cqe = match handle_guest_wasm_ctl(caller, &caps, &dynamic_code, &sqe) {
@@ -597,7 +597,7 @@ pub(super) fn register_kernel_abi(
                                 return Ok(());
                             }
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_CLOCK_NOW => {
                         let cqe = if sqe.len < 8 {
@@ -633,11 +633,11 @@ pub(super) fn register_kernel_abi(
                                 }
                             }
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_RANDOM_BYTES => {
                         let req_len = sqe.len as usize;
-                        let cqe = if !caps.lock().unwrap().allows_random() {
+                        let cqe = if !lock_unpoisoned(&caps).allows_random() {
                             GuestCqe {
                                 user_data: sqe.user_data,
                                 status: RING_EPERM,
@@ -707,18 +707,18 @@ pub(super) fn register_kernel_abi(
                                 }
                             }
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_IO_CLOSE => {
                         if let Some(cqe) = handle_guest_io_close(&caps, &ring_state, &sqe) {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_FS_OPENAT => {
                         match handle_guest_fs_openat(caller, &caps, &ring_state, &sqe) {
-                            Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                             Ok(None) => submitted_uring_ops = true,
                             Err(trap) => {
                                 caller.set_pending_trap(trap.code());
@@ -728,7 +728,7 @@ pub(super) fn register_kernel_abi(
                         }
                     }
                     OP_FS_READ => match handle_guest_fs_read(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
                         Err(trap) => {
                             caller.set_pending_trap(trap.code());
@@ -737,7 +737,7 @@ pub(super) fn register_kernel_abi(
                         }
                     },
                     OP_FS_WRITE => match handle_guest_fs_write(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
                         Err(trap) => {
                             caller.set_pending_trap(trap.code());
@@ -746,7 +746,7 @@ pub(super) fn register_kernel_abi(
                         }
                     },
                     OP_FS_STAT => match handle_guest_fs_stat(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
                         Err(trap) => {
                             caller.set_pending_trap(trap.code());
@@ -757,11 +757,11 @@ pub(super) fn register_kernel_abi(
                     OP_FS_READDIR => {
                         if let Some(cqe) = handle_guest_fs_readdir(caller, &caps, &ring_state, &sqe)
                         {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         }
                     }
                     OP_FS_MKDIR => match handle_guest_fs_mkdir(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
                         Err(trap) => {
                             caller.set_pending_trap(trap.code());
@@ -771,7 +771,7 @@ pub(super) fn register_kernel_abi(
                     },
                     OP_FS_RENAME => {
                         match handle_guest_fs_rename(caller, &caps, &ring_state, &sqe) {
-                            Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                             Ok(None) => submitted_uring_ops = true,
                             Err(trap) => {
                                 caller.set_pending_trap(trap.code());
@@ -782,7 +782,7 @@ pub(super) fn register_kernel_abi(
                     }
                     OP_FS_UNLINK => {
                         match handle_guest_fs_unlink(caller, &caps, &ring_state, &sqe) {
-                            Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                            Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                             Ok(None) => submitted_uring_ops = true,
                             Err(trap) => {
                                 caller.set_pending_trap(trap.code());
@@ -793,30 +793,30 @@ pub(super) fn register_kernel_abi(
                     }
                     OP_FS_FSYNC => {
                         if let Some(cqe) = handle_guest_fs_fsync(&caps, &ring_state, &sqe) {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_NET_SOCKET => {
                         if let Some(cqe) = handle_guest_net_socket(&caps, &ring_state, &sqe) {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_NET_BIND => {
                         let cqe = handle_guest_net_bind(caller, &caps, &sqe);
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_NET_LISTEN => {
                         let cqe = handle_guest_net_listen(&caps, &sqe);
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_NET_ACCEPT => {
                         if let Some(cqe) = handle_guest_net_accept(caller, &caps, &ring_state, &sqe)
                         {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
@@ -825,13 +825,13 @@ pub(super) fn register_kernel_abi(
                         if let Some(cqe) =
                             handle_guest_net_connect(caller, &caps, &ring_state, &sqe)
                         {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_NET_SEND => match handle_guest_net_send(caller, &caps, &ring_state, &sqe) {
-                        Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
                         Err(trap) => {
                             caller.set_pending_trap(trap.code());
@@ -841,31 +841,31 @@ pub(super) fn register_kernel_abi(
                     },
                     OP_NET_RECV => {
                         if let Some(cqe) = handle_guest_net_recv(caller, &caps, &ring_state, &sqe) {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_NET_SHUTDOWN => {
                         if let Some(cqe) = handle_guest_net_shutdown(&caps, &ring_state, &sqe) {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_NET_SOCKOPT => {
                         let cqe = handle_guest_net_sockopt(caller, &caps, &sqe);
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     OP_DNS_RESOLVE => {
                         if let Some(cqe) =
                             handle_guest_dns_resolve(caller, &caps, &ring_state, &sqe)
                         {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         }
                     }
                     OP_PROC_INFO => match handle_guest_proc_info(caller, &caps, &sqe) {
-                        Ok(cqe) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(cqe) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Err(trap) => {
                             caller.set_pending_trap(trap.code());
                             rets[0] = Val::I32(RING_ECLOSED);
@@ -873,7 +873,7 @@ pub(super) fn register_kernel_abi(
                         }
                     },
                     OP_PROC_SPAWN => match handle_guest_proc_spawn(caller, &caps, &sqe) {
-                        Ok(cqe) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(cqe) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Err(trap) => {
                             caller.set_pending_trap(trap.code());
                             rets[0] = Val::I32(RING_ECLOSED);
@@ -882,17 +882,17 @@ pub(super) fn register_kernel_abi(
                     },
                     OP_PROC_WAIT => {
                         if let Some(cqe) = handle_guest_proc_wait(&caps, &ring_state, &sqe) {
-                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                         } else {
                             submitted_uring_ops = true;
                         }
                     }
                     OP_PROC_KILL => {
                         let cqe = handle_guest_proc_kill(&caps, &sqe);
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                     _ => {
-                        ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(GuestCqe {
                             user_data: sqe.user_data,
                             status: RING_EINVAL,
                             aux: 0,
@@ -919,7 +919,7 @@ pub(super) fn register_kernel_abi(
 
                 // Drain any completed async/blocking I/O into guest linear memory before deciding to block.
                 let drained_io: Vec<CompletedIo> = {
-                    let mut rs = ring_state.lock().unwrap();
+                    let mut rs = lock_unpoisoned(&ring_state);
                     rs.completed_io.drain(..).collect()
                 };
                 if !drained_io.is_empty() {
@@ -989,12 +989,12 @@ pub(super) fn register_kernel_abi(
                                 }
                             }
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                 }
 
                 let need_block = {
-                    let rs = ring_state.lock().unwrap();
+                    let rs = lock_unpoisoned(&ring_state);
                     if rs.pending.is_empty() && rs.completed_io.is_empty() {
                         false
                     } else {
@@ -1029,7 +1029,7 @@ pub(super) fn register_kernel_abi(
                 let mut made_progress = false;
                 let now = Instant::now();
                 {
-                    let mut rs = ring_state.lock().unwrap();
+                    let mut rs = lock_unpoisoned(&ring_state);
                     let pending = std::mem::take(&mut rs.pending);
                     let mut still_pending = Vec::with_capacity(pending.len());
                     for op in pending {
@@ -1041,7 +1041,7 @@ pub(super) fn register_kernel_abi(
                                 payload,
                             } => {
                                 let permitted =
-                                    caps.lock().unwrap().get(handle, Rights::SEND).is_ok();
+                                    lock_unpoisoned(&caps).get(handle, Rights::SEND).is_ok();
                                 if !permitted {
                                     rs.ready_cqes.push_back(GuestCqe {
                                         user_data,
@@ -1094,7 +1094,7 @@ pub(super) fn register_kernel_abi(
                                 cap,
                             } => {
                                 let permitted =
-                                    caps.lock().unwrap().get(handle, Rights::RECV).is_ok();
+                                    lock_unpoisoned(&caps).get(handle, Rights::RECV).is_ok();
                                 if !permitted {
                                     rs.ready_cqes.push_back(GuestCqe {
                                         user_data,
@@ -1200,12 +1200,12 @@ pub(super) fn register_kernel_abi(
                             rets[0] = Val::I32(RING_ECLOSED);
                             return Ok(());
                         };
-                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
                     }
                 }
 
                 let (ready_len, pending_empty, completed_empty) = {
-                    let rs = ring_state.lock().unwrap();
+                    let rs = lock_unpoisoned(&ring_state);
                     (
                         rs.ready_cqes.len(),
                         rs.pending.is_empty(),
@@ -1239,7 +1239,7 @@ pub(super) fn register_kernel_abi(
             // 3. Reap up to `cq_cap` ready CQEs into guest linear memory.
             let mut to_write = Vec::new();
             {
-                let mut rs = ring_state.lock().unwrap();
+                let mut rs = lock_unpoisoned(&ring_state);
                 let count = rs.ready_cqes.len().min(cq_cap);
                 to_write.reserve(count);
                 for _ in 0..count {
