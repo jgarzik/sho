@@ -1209,6 +1209,8 @@ pub struct JsObject {
     pub extensible: bool,
     pub sealed_elements: bool,
     pub frozen_elements: bool,
+    /// True once any canonical array-index property has been defined on this object's shape.
+    pub has_index_props: bool,
     pub kind: ObjectKind,
     pub private_slots: Option<Box<PrivateStorage>>,
 }
@@ -1222,6 +1224,7 @@ impl JsObject {
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
+            has_index_props: false,
             kind: ObjectKind::Ordinary,
             private_slots: None,
         }
@@ -1235,6 +1238,7 @@ impl JsObject {
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
+            has_index_props: false,
             kind: ObjectKind::Array(elems),
             private_slots: None,
         }
@@ -1248,6 +1252,7 @@ impl JsObject {
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
+            has_index_props: false,
             kind: ObjectKind::Function(func),
             private_slots: None,
         }
@@ -1457,6 +1462,13 @@ impl Heap {
         self.live_count >= self.gc_threshold || self.bytes_since_gc >= GC_BYTES_THRESHOLD
     }
 
+    /// Charges heap growth (e.g. pushing elements into a live `Array`) toward the
+    /// byte-budget GC trigger so repeated array-building calls reclaim garbage promptly.
+    #[inline]
+    pub fn charge_bytes(&mut self, bytes: usize) {
+        self.bytes_since_gc = self.bytes_since_gc.saturating_add(bytes);
+    }
+
     pub fn alloc(&mut self, obj: HeapObj) -> GcRef {
         match &obj {
             HeapObj::String(s) => {
@@ -1614,7 +1626,7 @@ impl Heap {
 
     /// Executes a complete stop-the-world mark-sweep collection from `roots`,
     /// reclaiming unreachable objects (including arbitrary reference cycles)
-    /// Collects live `HostObjectData` entries remaining in the heap (used on `Runtime::drop`).
+    /// Returns all currently live `HostObjectData` entries in the heap (used on `Runtime::drop`).
     pub fn collect_live_host_objects(&self) -> Vec<crate::ext::HostObjectData> {
         let mut out = Vec::new();
         for slot in self.slots.iter().flatten() {

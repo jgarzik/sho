@@ -2177,27 +2177,28 @@ pub fn call_native(
         }
         NativeFn::ArrayProtoPop => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            if let Some(r) = is_plain_array(rt, obj) {
-                let (frozen, sealed, last_present) = {
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+            {
+                let (frozen, sealed) = {
                     let o = rt.heap.get_object(r);
-                    let present = match &o.kind {
-                        ObjectKind::Array(elems) => elems.last().is_none_or(|v| !v.is_empty()),
-                        _ => false,
-                    };
-                    (o.frozen_elements, o.sealed_elements, present)
+                    (o.frozen_elements, o.sealed_elements)
                 };
-                if last_present {
-                    if frozen {
-                        rt.throw_type_error("Cannot pop from frozen Array");
+                if frozen {
+                    rt.throw_type_error("Cannot pop from frozen Array");
+                    return Err(JsThrow);
+                }
+                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                    if sealed && !elems.is_empty() {
+                        rt.throw_type_error("Cannot delete property of sealed Array");
                         return Err(JsThrow);
                     }
-                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                        if sealed && !elems.is_empty() {
-                            rt.throw_type_error("Cannot delete property of sealed Array");
-                            return Err(JsThrow);
-                        }
-                        return Ok(elems.pop().unwrap_or(JsValue::UNDEFINED));
-                    }
+                    let popped = elems.pop().unwrap_or(JsValue::UNDEFINED);
+                    return Ok(if popped.is_empty() {
+                        JsValue::UNDEFINED
+                    } else {
+                        popped
+                    });
                 }
             }
             let saved_sp = root_value(rt, obj)?;
@@ -2223,30 +2224,31 @@ pub fn call_native(
         }
         NativeFn::ArrayProtoShift => {
             let obj = to_object_for_array_method(rt, this_arg)?;
-            if let Some(r) = is_plain_array(rt, obj) {
-                let (frozen, sealed, is_dense) = {
+            if let Some(r) = is_plain_array(rt, obj)
+                && !proto_chain_has_indexed_or_exotic(rt, r)
+            {
+                let (frozen, sealed) = {
                     let o = rt.heap.get_object(r);
-                    let dense = match &o.kind {
-                        ObjectKind::Array(elems) => elems.iter().all(|v| !v.is_empty()),
-                        _ => false,
-                    };
-                    (o.frozen_elements, o.sealed_elements, dense)
+                    (o.frozen_elements, o.sealed_elements)
                 };
-                if is_dense {
-                    if frozen {
-                        rt.throw_type_error("Cannot shift from frozen Array");
+                if frozen {
+                    rt.throw_type_error("Cannot shift from frozen Array");
+                    return Err(JsThrow);
+                }
+                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                    if elems.is_empty() {
+                        return Ok(JsValue::UNDEFINED);
+                    }
+                    if sealed {
+                        rt.throw_type_error("Cannot delete property of sealed Array");
                         return Err(JsThrow);
                     }
-                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                        if elems.is_empty() {
-                            return Ok(JsValue::UNDEFINED);
-                        }
-                        if sealed {
-                            rt.throw_type_error("Cannot delete property of sealed Array");
-                            return Err(JsThrow);
-                        }
-                        return Ok(elems.remove(0));
-                    }
+                    let first = elems.remove(0);
+                    return Ok(if first.is_empty() {
+                        JsValue::UNDEFINED
+                    } else {
+                        first
+                    });
                 }
             }
             let saved_sp = root_value(rt, obj)?;
@@ -2340,6 +2342,18 @@ pub fn call_native(
                 };
                 let a = normalize_idx(start, len_i);
                 let b = normalize_idx(end, len_i);
+                if let Some(r) = is_plain_array(rt, obj)
+                    && !proto_chain_has_indexed_or_exotic(rt, r)
+                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                    && elems.len() == len
+                {
+                    let out = if a < b {
+                        elems[a..b].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(rt.alloc_array(out));
+                }
                 let out_val = rt.alloc_array(Vec::with_capacity(b.saturating_sub(a)));
                 let out_ref = out_val.as_object_ref().unwrap();
                 if rt.shadow.push(out_val).is_none() {
@@ -2381,18 +2395,18 @@ pub fn call_native(
                 };
                 let inserts = if args.len() > 2 { &args[2..] } else { &[] };
                 let insert_count = inserts.len();
-                if let Some(r) = is_plain_array(rt, obj) {
-                    let (frozen, sealed, extensible, can_fast) = {
+                if let Some(r) = is_plain_array(rt, obj)
+                    && !proto_chain_has_indexed_or_exotic(rt, r)
+                {
+                    let (frozen, sealed, extensible, same_len) = {
                         let o = rt.heap.get_object(r);
-                        let fast = match &o.kind {
-                            ObjectKind::Array(elems) => {
-                                elems.len() == len && elems.iter().all(|v| !v.is_empty())
-                            }
+                        let same = match &o.kind {
+                            ObjectKind::Array(elems) => elems.len() == len,
                             _ => false,
                         };
-                        (o.frozen_elements, o.sealed_elements, o.extensible, fast)
+                        (o.frozen_elements, o.sealed_elements, o.extensible, same)
                     };
-                    if can_fast {
+                    if same_len {
                         if frozen
                             || (sealed && del_count != insert_count)
                             || (!extensible && insert_count > del_count)
@@ -2476,13 +2490,21 @@ pub fn call_native(
                 for item in items {
                     if is_concat_spreadable(rt, item)? {
                         if let Some(r) = is_plain_array(rt, item)
+                            && !proto_chain_has_indexed_or_exotic(rt, r)
                             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
-                            && elems.iter().all(|v| !v.is_empty())
                         {
                             let snapshot = elems.clone();
-                            for e in snapshot {
-                                push_array_elem_bounded(rt, out_ref, e)?;
+                            let new_total = array_len(rt, out_ref).saturating_add(snapshot.len());
+                            if new_total > MAX_ARRAY_ALLOC_LEN {
+                                rt.throw_range_error("Invalid array length");
+                                return Err(JsThrow);
                             }
+                            if let ObjectKind::Array(out_elems) =
+                                &mut rt.heap.get_object_mut(out_ref).kind
+                            {
+                                out_elems.extend_from_slice(&snapshot);
+                            }
+                            rt.heap.charge_bytes(snapshot.len().saturating_mul(8));
                             continue;
                         }
                         let len = length_of_array_like(rt, item)?;
@@ -2560,6 +2582,18 @@ pub fn call_native(
                 } else {
                     0
                 };
+                if let Some(r) = is_plain_array(rt, obj)
+                    && !proto_chain_has_indexed_or_exotic(rt, r)
+                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                {
+                    let end = len.min(elems.len());
+                    for (i, &item) in elems.iter().enumerate().take(end).skip(from) {
+                        if !item.is_empty() && rt.strict_eq(item, needle) {
+                            return Ok(JsValue::from_number(i as f64));
+                        }
+                    }
+                    return Ok(JsValue::from_number(-1.0));
+                }
                 for i in from..len {
                     if array_like_has_index(rt, obj, i)? {
                         let item = array_like_get_index(rt, obj, i)?;
@@ -2596,6 +2630,21 @@ pub fn call_native(
                 } else {
                     len - 1
                 };
+                if let Some(r) = is_plain_array(rt, obj)
+                    && !proto_chain_has_indexed_or_exotic(rt, r)
+                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                {
+                    let end = from.min(elems.len().saturating_sub(1));
+                    if !elems.is_empty() {
+                        for i in (0..=end).rev() {
+                            let item = elems[i];
+                            if !item.is_empty() && rt.strict_eq(item, needle) {
+                                return Ok(JsValue::from_number(i as f64));
+                            }
+                        }
+                    }
+                    return Ok(JsValue::from_number(-1.0));
+                }
                 for i in (0..=from).rev() {
                     if array_like_has_index(rt, obj, i)? {
                         let item = array_like_get_index(rt, obj, i)?;
@@ -2627,6 +2676,22 @@ pub fn call_native(
                 } else {
                     0
                 };
+                if let Some(r) = is_plain_array(rt, obj)
+                    && !proto_chain_has_indexed_or_exotic(rt, r)
+                    && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                {
+                    let end = len.min(elems.len());
+                    for &v in &elems[from.min(end)..end] {
+                        let eff = if v.is_empty() { JsValue::UNDEFINED } else { v };
+                        if rt.same_value_zero(eff, needle) {
+                            return Ok(JsValue::TRUE);
+                        }
+                    }
+                    if end < len && rt.same_value_zero(JsValue::UNDEFINED, needle) {
+                        return Ok(JsValue::TRUE);
+                    }
+                    return Ok(JsValue::FALSE);
+                }
                 for i in from..len {
                     let item = array_like_get_index(rt, obj, i)?;
                     if rt.same_value_zero(item, needle) {
@@ -3119,7 +3184,7 @@ pub fn call_native(
                     rt.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
-                flatten_into_array(rt, out_ref, obj, len, depth, None, 0)?;
+                flatten_into_array(rt, out_ref, obj, len, depth, None)?;
                 Ok(out_val)
             })();
             rt.shadow.pop_to(saved_sp);
@@ -3141,7 +3206,7 @@ pub fn call_native(
                     rt.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
-                flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))), 0)?;
+                flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))))?;
                 Ok(out_val)
             })();
             rt.shadow.pop_to(saved_sp);
@@ -3304,7 +3369,7 @@ pub fn call_native(
                 };
                 let inserts = if args.len() > 2 { &args[2..] } else { &[] };
                 let new_len = len - skip_count + inserts.len();
-                if new_len > MAX_BUILTIN_ALLOC_LEN {
+                if new_len > MAX_ARRAY_ALLOC_LEN {
                     rt.throw_range_error("Invalid array length");
                     return Err(JsThrow);
                 }
@@ -5788,6 +5853,10 @@ fn set_add(rt: &mut Runtime, r: GcRef, mut val: JsValue) {
 }
 
 const MAX_BUILTIN_ALLOC_LEN: usize = 1_000_000;
+/// Memory-safe ceiling on dynamically grown `Array` outputs (16 MiB of 8-byte
+/// `JsValue` slots), keeping >1M real arrays working while bounding OOM bombs
+/// well within the 64 MiB default linear-memory limit.
+const MAX_ARRAY_ALLOC_LEN: usize = 2_097_152;
 const MAX_SAFE_ARRAY_LENGTH: u64 = (1u64 << 53) - 1;
 
 fn bounded_alloc_len(rt: &mut Runtime, len: f64) -> JsResult<usize> {
@@ -5874,12 +5943,69 @@ fn length_of_array_like_u64(rt: &mut Runtime, obj: JsValue) -> JsResult<u64> {
 }
 
 fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
+    if let Some(r) = obj.as_object_ref() {
+        match &rt.heap.get_object(r).kind {
+            ObjectKind::Array(elems) => return Ok(elems.len()),
+            ObjectKind::TypedArray(ta) => return Ok(ta.length),
+            _ => {}
+        }
+    }
     let len = length_of_array_like_u64(rt, obj)?;
-    if len > MAX_BUILTIN_ALLOC_LEN as u64 {
+    if len > MAX_ARRAY_ALLOC_LEN as u64 {
         rt.throw_range_error("Array-like length exceeds maximum supported bound");
         return Err(JsThrow);
     }
     Ok(len as usize)
+}
+
+/// Returns `true` if any prototype of `obj_ref` has numeric index properties or
+/// exotic property interception (`Proxy`, `HostObject`, `TypedArray`, boxed `String`,
+/// or a non-empty `Array`). For normal `Array.prototype -> Object.prototype -> null`
+/// chains this completes in two pointer dereferences with zero allocations.
+#[inline]
+fn proto_chain_has_indexed_or_exotic(rt: &Runtime, obj_ref: GcRef) -> bool {
+    let mut cur = rt.heap.get_object(obj_ref).proto;
+    let mut hops = 0usize;
+    while let Some(r) = cur {
+        if hops > 512 {
+            return true;
+        }
+        hops += 1;
+        let o = rt.heap.get_object(r);
+        if o.has_index_props {
+            return true;
+        }
+        match &o.kind {
+            ObjectKind::Proxy(_) | ObjectKind::HostObject(_) | ObjectKind::TypedArray(_) => {
+                return true;
+            }
+            ObjectKind::Array(elems) if !elems.is_empty() => return true,
+            ObjectKind::BoxedPrimitive(inner) if inner.is_string() => return true,
+            _ => {}
+        }
+        cur = o.proto;
+    }
+    false
+}
+
+/// Returns `true` if any prototype of `obj_ref` is a `Proxy` or `HostObject`
+/// (which could intercept `HasProperty` for keys never yet interned).
+#[inline]
+fn proto_chain_has_proxy_or_host(rt: &Runtime, obj_ref: GcRef) -> bool {
+    let mut cur = rt.heap.get_object(obj_ref).proto;
+    let mut hops = 0usize;
+    while let Some(r) = cur {
+        if hops > 512 {
+            return true;
+        }
+        hops += 1;
+        let o = rt.heap.get_object(r);
+        if matches!(o.kind, ObjectKind::Proxy(_) | ObjectKind::HostObject(_)) {
+            return true;
+        }
+        cur = o.proto;
+    }
+    false
 }
 
 fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<bool> {
@@ -5893,6 +6019,15 @@ fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<
             {
                 return Ok(true);
             }
+            if !proto_chain_has_indexed_or_exotic(rt, obj_ref) {
+                return Ok(false);
+            }
+            if let Some(sym) = rt.interner.lookup_usize(idx) {
+                return crate::proxy::mop_has_property(rt, obj_ref, sym);
+            }
+            if !proto_chain_has_proxy_or_host(rt, obj_ref) {
+                return Ok(false);
+            }
             let sym = rt.interner.intern(&idx.to_string());
             crate::proxy::mop_has_property(rt, obj_ref, sym)
         }
@@ -5902,10 +6037,26 @@ fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<
             if idx < rt.heap.get_string(s_ref).utf16_len() {
                 return Ok(true);
             }
+            if let Some(sym) = rt.interner.lookup_usize(idx) {
+                return crate::proxy::mop_has_property(rt, obj_ref, sym);
+            }
+            if !proto_chain_has_proxy_or_host(rt, obj_ref) {
+                return Ok(false);
+            }
+            let sym = rt.interner.intern(&idx.to_string());
+            crate::proxy::mop_has_property(rt, obj_ref, sym)
+        }
+        ObjectKind::Proxy(_) | ObjectKind::HostObject(_) => {
             let sym = rt.interner.intern(&idx.to_string());
             crate::proxy::mop_has_property(rt, obj_ref, sym)
         }
         _ => {
+            if let Some(sym) = rt.interner.lookup_usize(idx) {
+                return crate::proxy::mop_has_property(rt, obj_ref, sym);
+            }
+            if !proto_chain_has_proxy_or_host(rt, obj_ref) {
+                return Ok(false);
+            }
             let sym = rt.interner.intern(&idx.to_string());
             crate::proxy::mop_has_property(rt, obj_ref, sym)
         }
@@ -5996,15 +6147,21 @@ fn sort_values_stable(rt: &mut Runtime, snap_ref: GcRef, cmp_fn: JsValue) -> JsR
 
 #[inline]
 fn push_array_elem_bounded(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) -> JsResult<()> {
-    if array_len(rt, arr_ref) >= MAX_BUILTIN_ALLOC_LEN {
-        rt.throw_range_error("Invalid array length");
-        return Err(JsThrow);
+    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+        if elems.len() >= MAX_ARRAY_ALLOC_LEN || elems.try_reserve(1).is_err() {
+            rt.throw_range_error("Invalid array length");
+            return Err(JsThrow);
+        }
+        elems.push(val);
+        rt.heap.charge_bytes(std::mem::size_of::<JsValue>());
     }
-    push_array_elem(rt, arr_ref, val);
     Ok(())
 }
 
-/// ECMA-262 `FlattenIntoArray` shared by `Array.prototype.flat` and `flatMap`.
+/// Iterative ECMA-262 `FlattenIntoArray` shared by `Array.prototype.flat` and
+/// `flatMap`. Uses an explicit heap workstack (single GC-rooted `Array` for
+/// live source objects) so arbitrary nesting depths (>128) flatten without
+/// consuming guest call stack while bounding total output against OOM bombs.
 fn flatten_into_array(
     rt: &mut Runtime,
     target_ref: GcRef,
@@ -6012,54 +6169,66 @@ fn flatten_into_array(
     source_len: usize,
     depth: usize,
     mapper: Option<(JsValue, JsValue)>,
-    rec_depth: usize,
 ) -> JsResult<()> {
-    const MAX_FLATTEN_RECURSION: usize = 128;
-    for i in 0..source_len {
-        if !array_like_has_index(rt, source, i)? {
-            continue;
-        }
-        let mut elem = array_like_get_index(rt, source, i)?;
-        if let Some((cb, cb_this)) = mapper {
-            elem = rt.call_value(cb, cb_this, &[elem, JsValue::from_number(i as f64), source])?;
-        }
-        let should_flatten = if depth > 0 {
-            let saved_elem = root_value(rt, elem)?;
-            let is_arr = crate::proxy::is_array_checked(rt, elem);
-            rt.shadow.pop_to(saved_elem);
-            is_arr?
-        } else {
-            false
-        };
-        if should_flatten {
-            if rec_depth >= MAX_FLATTEN_RECURSION {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let saved = root_value(rt, elem)?;
-            let inner_len = match length_of_array_like(rt, elem) {
-                Ok(l) => l,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved);
-                    return Err(JsThrow);
+    let work_sources_val = rt.alloc_array(vec![source]);
+    let work_sources_ref = work_sources_val.as_object_ref().unwrap();
+    let saved_sp = root_value(rt, work_sources_val)?;
+    let mut frames: Vec<(usize, usize, usize, bool)> =
+        vec![(0, source_len, depth, mapper.is_some())];
+    let res = (|| -> JsResult<()> {
+        while let Some((idx, len, cur_depth, use_mapper)) = frames.last_mut() {
+            if *idx >= *len {
+                frames.pop();
+                if let ObjectKind::Array(srcs) = &mut rt.heap.get_object_mut(work_sources_ref).kind
+                {
+                    srcs.pop();
                 }
+                continue;
+            }
+            let i = *idx;
+            *idx += 1;
+            let frame_depth = *cur_depth;
+            let frame_mapper = *use_mapper;
+            let cur_src = array_get(rt, work_sources_ref, frames.len() - 1);
+            if !array_like_has_index(rt, cur_src, i)? {
+                continue;
+            }
+            let mut elem = array_like_get_index(rt, cur_src, i)?;
+            if frame_mapper && let Some((cb, cb_this)) = mapper {
+                elem = rt.call_value(
+                    cb,
+                    cb_this,
+                    &[elem, JsValue::from_number(i as f64), cur_src],
+                )?;
+            }
+            let should_flatten = if frame_depth > 0 {
+                let saved_elem = root_value(rt, elem)?;
+                let is_arr = crate::proxy::is_array_checked(rt, elem);
+                rt.shadow.pop_to(saved_elem);
+                is_arr?
+            } else {
+                false
             };
-            let res = flatten_into_array(
-                rt,
-                target_ref,
-                elem,
-                inner_len,
-                depth - 1,
-                None,
-                rec_depth + 1,
-            );
-            rt.shadow.pop_to(saved);
-            res?;
-        } else {
-            push_array_elem_bounded(rt, target_ref, elem)?;
+            if should_flatten {
+                let saved_elem = root_value(rt, elem)?;
+                let inner_len = match length_of_array_like(rt, elem) {
+                    Ok(l) => l,
+                    Err(JsThrow) => {
+                        rt.shadow.pop_to(saved_elem);
+                        return Err(JsThrow);
+                    }
+                };
+                rt.shadow.pop_to(saved_elem);
+                push_array_elem(rt, work_sources_ref, elem);
+                frames.push((0, inner_len, frame_depth - 1, false));
+            } else {
+                push_array_elem_bounded(rt, target_ref, elem)?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    rt.shadow.pop_to(saved_sp);
+    res
 }
 
 pub(crate) fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(usize, JsValue, GcRef)> {
@@ -6077,6 +6246,7 @@ pub(crate) fn alloc_rooted_empty_array(rt: &mut Runtime) -> JsResult<(usize, JsV
 pub(crate) fn push_array_elem(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) {
     if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
         elems.push(val);
+        rt.heap.charge_bytes(std::mem::size_of::<JsValue>());
     }
 }
 

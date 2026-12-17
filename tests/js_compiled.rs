@@ -4416,3 +4416,112 @@ fn array_prototype_generic_array_like_methods() {
         r#"{"argsSlice":"keep1,keep2","mapped":true,"filtered":"20,30","feSeen":"0:a,2:c","joined":"a--c","idxOf":2,"idxHole":-1,"lastIdx":2,"incHole":true,"someOk":true,"everyOk":true,"red":60,"redR":"cba","found":20,"foundIdx":1,"foundLast":20,"foundLastIdx":1,"atNeg":30,"flatRes":"1,2,3","flatMapRes":"1,10,2,20","keysRes":"0,1,2","valsRes":"10,20,30","entsRes":"[[0,\"k\"]]","pushPopShiftUnshift":true,"revOk":true,"splOk":true,"sortOk":true,"fillOk":true,"cwOk":true,"toRev":"30,20,10","toSrt":"1,2,3","toSpl":"10,99,30","withRes":"10,20,77","strMap":"ABC","strBoxIdx":true,"strIter":"abc","undefSortOk":true,"flatProxyOk":true,"flatBombErr":true,"nullSliceErr":true}"#
     );
 }
+
+#[test]
+fn array_prototype_external_review_regressions() {
+    let reply = eval_one(
+        r#"
+        // #1: Real arrays over 1,000,000 elements work in slice/indexOf/includes/concat.
+        const big = [];
+        big[1000000] = 42;
+        const bigOk =
+            big.length === 1000001 &&
+            big.slice(999999, 1000001).length === 2 &&
+            big.indexOf(42) === 1000000 &&
+            big.includes(42) === true &&
+            [].concat(big, [99]).length === 1000002;
+
+        // #2: 500x repeated slice() and flat() on 100k-element array triggers GC instead of OOM.
+        const hundredK = new Array(100000);
+        hundredK[0] = 1;
+        hundredK[99999] = 2;
+        let sliceCount = 0;
+        for (let i = 0; i < 250; i++) {
+            const s = hundredK.slice();
+            if (s.length === 100000) sliceCount++;
+        }
+        let flatCount = 0;
+        for (let i = 0; i < 250; i++) {
+            const f = hundredK.flat(1);
+            if (f.length === 100000) flatCount++;
+        }
+        const gcRepeatOk = sliceCount === 250 && flatCount === 250;
+
+        // #3: Large sparse arrays never intern holes or crash on indexOf/shift/splice/concat/pop.
+        const sp = [];
+        sp[900000] = 1;
+        const spIdx = sp.indexOf(7);
+        const spConcatLen = [].concat(sp).length;
+        const spShift = sp.shift();
+        const spSplice = sp.splice(0, 1);
+        const spPop = sp.pop();
+        const sparseOk =
+            spIdx === -1 &&
+            spConcatLen === 900001 &&
+            spShift === undefined &&
+            spSplice.length === 1 &&
+            !(0 in spSplice) &&
+            spPop === 1;
+
+        // #12: Array methods on a Proxy over an Array mutate target properly.
+        const targetArr = [1, 2];
+        const proxied = new Proxy(targetArr, {});
+        const pLen = proxied.push(3, 4);
+        const pPop = proxied.pop();
+        const pShift = proxied.shift();
+        const pUnshift = proxied.unshift(10);
+        const pSpl = proxied.splice(1, 1, 20, 21);
+        const proxyArrOk =
+            pLen === 4 &&
+            pPop === 4 &&
+            pShift === 1 &&
+            pUnshift === 3 &&
+            pSpl.join(",") === "2" &&
+            targetArr.join(",") === "10,20,21,3";
+
+        // 200-level deep flat(Infinity) succeeds without hitting a 128-level recursion cap.
+        let deep = [42];
+        for (let i = 0; i < 200; i++) deep = [deep];
+        const deepFlatOk = deep.flat(Infinity).join(",") === "42";
+
+        // `Array.prototype.fill.call("abc", "x")` throws TypeError in strict mode.
+        let fillStrErr = false;
+        try { Array.prototype.fill.call("abc", "x"); } catch (e) { fillStrErr = e instanceof TypeError; }
+
+        // GC rooting during sort comparator & reverse getter/setter under allocation pressure.
+        const sortItems = [];
+        for (let i = 30; i >= 1; i--) sortItems.push({ v: i, s: "item_" + i });
+        sortItems.sort((a, b) => {
+            for (let k = 0; k < 20; k++) ({ junk: k });
+            return a.v - b.v;
+        });
+        const sortGcOk = sortItems[0].s === "item_1" && sortItems[29].s === "item_30";
+
+        let revStore = [{ id: "a" }, { id: "b" }];
+        const revObj = {
+            length: 2,
+            get 0() { return revStore[0]; },
+            set 0(v) { for (let k = 0; k < 500; k++) ({ junk: k }); revStore[0] = v; },
+            get 1() { return revStore[1]; },
+            set 1(v) { revStore[1] = v; },
+        };
+        Array.prototype.reverse.call(revObj);
+        const revGcOk = revStore[0].id === "b" && revStore[1].id === "a";
+
+        JSON.stringify({
+            bigOk,
+            gcRepeatOk,
+            sparseOk,
+            proxyArrOk,
+            deepFlatOk,
+            fillStrErr,
+            sortGcOk,
+            revGcOk,
+        });
+        "#,
+    );
+    assert_eq!(
+        reply,
+        r#"{"bigOk":true,"gcRepeatOk":true,"sparseOk":true,"proxyArrOk":true,"deepFlatOk":true,"fillStrErr":true,"sortGcOk":true,"revGcOk":true}"#
+    );
+}

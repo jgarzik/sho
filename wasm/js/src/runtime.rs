@@ -1411,6 +1411,10 @@ impl Runtime {
         val: JsValue,
         attrs: PropertyAttrs,
     ) {
+        let is_index = self
+            .interner
+            .try_get(key)
+            .is_some_and(|s| parse_array_index_str(s).is_some());
         let shape = self.heap.get_object(obj_ref).shape;
         if let Some(prop) = self.shapes.lookup(shape, key) {
             let new_shape = if prop.attrs == attrs {
@@ -1421,6 +1425,9 @@ impl Runtime {
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
             obj.slots[prop.slot as usize] = val;
+            if is_index {
+                obj.has_index_props = true;
+            }
         } else {
             let (new_shape, slot) = self.shapes.transition_add(shape, key, attrs);
             let obj = self.heap.get_object_mut(obj_ref);
@@ -1429,6 +1436,9 @@ impl Runtime {
                 obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
             obj.slots[slot] = val;
+            if is_index {
+                obj.has_index_props = true;
+            }
         }
     }
 
@@ -1440,6 +1450,10 @@ impl Runtime {
         setter: JsValue,
         attrs: PropertyAttrs,
     ) {
+        let is_index = self
+            .interner
+            .try_get(key)
+            .is_some_and(|s| parse_array_index_str(s).is_some());
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
         let shape = self.heap.get_object(obj_ref).shape;
         if let Some(prop) = self.shapes.lookup(shape, key) {
@@ -1451,7 +1465,11 @@ impl Runtime {
             let existing_acc =
                 self.heap.get_object(obj_ref).slots[prop.slot as usize].as_accessor_ref();
             if let Some(acc_ref) = existing_acc {
-                self.heap.get_object_mut(obj_ref).shape = new_shape;
+                let obj = self.heap.get_object_mut(obj_ref);
+                obj.shape = new_shape;
+                if is_index {
+                    obj.has_index_props = true;
+                }
                 self.heap.set_accessor(acc_ref, getter, setter);
             } else {
                 self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
@@ -1459,6 +1477,9 @@ impl Runtime {
                 let obj = self.heap.get_object_mut(obj_ref);
                 obj.shape = new_shape;
                 obj.slots[prop.slot as usize] = JsValue::from_accessor(acc_ref);
+                if is_index {
+                    obj.has_index_props = true;
+                }
             }
         } else {
             self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
@@ -1470,6 +1491,9 @@ impl Runtime {
                 obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
             obj.slots[slot] = JsValue::from_accessor(acc_ref);
+            if is_index {
+                obj.has_index_props = true;
+            }
         }
     }
 
@@ -1868,6 +1892,28 @@ impl Runtime {
                     return Ok(ok);
                 }
                 HostPropResult::NotHandled => {}
+            }
+        }
+
+        // Boxed String exotic non-writable `length` and character index writes.
+        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind
+            && let Some(s_ref) = inner.as_string_ref()
+        {
+            let is_str_prop = key == SYM_LENGTH
+                || self
+                    .interner
+                    .try_get(key)
+                    .and_then(parse_array_index_str)
+                    .is_some_and(|idx| idx < self.heap.get_string(s_ref).utf16_len());
+            if is_str_prop {
+                if strict {
+                    let k = self.format_key(key);
+                    self.throw_type_error(&format!(
+                        "Cannot assign to read only property '{k}' of String"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(false);
             }
         }
 
@@ -3014,6 +3060,94 @@ impl Runtime {
                 "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
             );
             return Err(JsThrow);
+        }
+
+        // Array exotic `[[DefineOwnProperty]]` for `length` and array indices
+        // (ECMA-262 10.4.2.1; required for `Object.defineProperty(arr, ...)` and
+        // proxied `Array.prototype` writes forwarded via `ordinary_set_on_receiver`).
+        if self.heap.get_object(obj_ref).is_array() && !(has_get || has_set) {
+            if key == SYM_LENGTH {
+                let (frozen_elements, sealed_elements) = {
+                    let o = self.heap.get_object(obj_ref);
+                    (o.frozen_elements, o.sealed_elements)
+                };
+                let has_enum = crate::proxy::mop_has_property(self, desc_ref, SYM_ENUMERABLE)?;
+                if has_enum {
+                    let v = self.get_property_sym(desc, SYM_ENUMERABLE)?;
+                    if self.to_boolean(v) {
+                        return Ok(false);
+                    }
+                }
+                let has_conf = crate::proxy::mop_has_property(self, desc_ref, SYM_CONFIGURABLE)?;
+                if has_conf {
+                    let v = self.get_property_sym(desc, SYM_CONFIGURABLE)?;
+                    if self.to_boolean(v) {
+                        return Ok(false);
+                    }
+                }
+                if has_writable {
+                    let w = self.get_property_sym(desc, SYM_WRITABLE)?;
+                    if frozen_elements && self.to_boolean(w) {
+                        return Ok(false);
+                    }
+                }
+                if has_value {
+                    let val = self.get_property_sym(desc, SYM_VALUE)?;
+                    let n = self.to_number(val)?;
+                    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                        self.throw_range_error("Invalid array length");
+                        return Err(JsThrow);
+                    }
+                    let new_len = n as usize;
+                    if frozen_elements {
+                        let cur_len = match &self.heap.get_object(obj_ref).kind {
+                            ObjectKind::Array(e) => e.len(),
+                            _ => 0,
+                        };
+                        return Ok(new_len == cur_len);
+                    }
+                    if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
+                        if new_len < elems.len() {
+                            if sealed_elements {
+                                return Ok(false);
+                            }
+                            elems.truncate(new_len);
+                        } else if new_len > elems.len() {
+                            let added = new_len - elems.len();
+                            if added > 16_777_216 {
+                                self.throw_range_error("Invalid array length");
+                                return Err(JsThrow);
+                            }
+                            elems.resize(new_len, JsValue::EMPTY);
+                            self.heap.charge_bytes(added * 8);
+                        }
+                    }
+                }
+                if has_writable {
+                    let w = self.get_property_sym(desc, SYM_WRITABLE)?;
+                    if !self.to_boolean(w) {
+                        self.heap.get_object_mut(obj_ref).frozen_elements = true;
+                    }
+                }
+                return Ok(true);
+            }
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+            {
+                let value = if has_value {
+                    self.get_property_sym(desc, SYM_VALUE)?
+                } else {
+                    match &self.heap.get_object(obj_ref).kind {
+                        ObjectKind::Array(elems) => elems
+                            .get(idx)
+                            .copied()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or(JsValue::UNDEFINED),
+                        _ => JsValue::UNDEFINED,
+                    }
+                };
+                return self.set_array_element(obj_ref, idx, value, false);
+            }
         }
 
         let shape = self.heap.get_object(obj_ref).shape;
