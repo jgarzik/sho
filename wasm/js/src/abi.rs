@@ -2539,6 +2539,11 @@ pub extern "C" fn js_rt_restore_exception(rt_ptr: u32, src: u32) {
     });
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_is_exiting(rt_ptr: u32) -> i32 {
+    with_rt(rt_ptr, |rt| i32::from(rt.is_exiting()))
+}
+
 // ---------------------------------------------------------------------------
 // Guest IPC Entrypoint (`eval_ipc`)
 // ---------------------------------------------------------------------------

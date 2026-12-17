@@ -1020,6 +1020,8 @@ pub struct PromiseData {
     pub result: JsValue,
     pub fulfill_reactions: Vec<PromiseReaction>,
     pub reject_reactions: Vec<PromiseReaction>,
+    /// True once a rejection handler (or `.then`) has observed this promise.
+    pub handled: bool,
 }
 
 /// Empty bucket sentinel in [`MapData::buckets`] / [`SetData::buckets`].

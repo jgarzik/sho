@@ -683,7 +683,7 @@ fn link_new_modules_inner(
         }
         let url_sym = rt.interner.intern("url");
         let url_str = if rt.node.is_some() && spec.starts_with('/') {
-            format!("file://{spec}")
+            path_to_file_url_string(spec)
         } else {
             spec.clone()
         };
@@ -902,6 +902,49 @@ pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcR
 /// Evaluates an ES2020 dynamic `import(specifier)` expression, returning a
 /// `Promise` that fulfills with the frozen Module Namespace Object or rejects
 /// with any resolution/parse/link/evaluation error.
+/// Percent-encodes a POSIX absolute path into a `file://` URL string matching
+/// Node.js `url.pathToFileURL` (`%`, `#`, `?`, whitespace, control chars,
+/// non-ASCII UTF-8 bytes, and URL-unsafe characters are percent-encoded).
+pub(crate) fn path_to_file_url_string(path: &str) -> String {
+    let mut out = String::with_capacity("file://".len() + path.len() + 8);
+    out.push_str("file://");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in path.as_bytes() {
+        let safe = matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'!'
+                | b'~'
+                | b'*'
+                | b'\''
+                | b'('
+                | b')'
+                | b'/'
+                | b':'
+                | b'@'
+                | b'&'
+                | b'='
+                | b'+'
+                | b'$'
+                | b','
+                | b';'
+        );
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 pub fn dynamic_import(
     rt: &mut Runtime,
     lexical_referrer: Option<&str>,

@@ -2347,4 +2347,18 @@
   b.setNodeHook('emitExit', () => {
     proc.emit('exit', b.getExitCode() ?? 0);
   });
+  b.setNodeHook('emitUnhandledRejection', (reason, promise) => {
+    if (proc.listenerCount('unhandledRejection') > 0) {
+      proc.emit('unhandledRejection', reason, promise);
+      return true;
+    }
+    return false;
+  });
+  b.setNodeHook('emitUncaughtException', (err) => {
+    if (proc.listenerCount('uncaughtException') > 0) {
+      proc.emit('uncaughtException', err, 'uncaughtException');
+      return true;
+    }
+    return false;
+  });
 });

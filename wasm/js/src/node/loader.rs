@@ -507,7 +507,7 @@ pub fn synthesize_evaluated_module_record(
     let meta_ref = rt.alloc_object_with_proto(None);
     let _ = rt.shadow.push(JsValue::from_object(meta_ref));
     let url_str = if spec.starts_with('/') {
-        format!("file://{spec}")
+        crate::modules::path_to_file_url_string(spec)
     } else {
         spec.to_owned()
     };

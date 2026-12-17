@@ -4861,11 +4861,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(saved_env);
         self.body.local_set(self.l_cur_env);
 
-        // 2. Catch block (if present and `$abrupt == ABRUPT_THROW`)
+        // 2. Catch block (if present, `$abrupt == ABRUPT_THROW`, and not exiting via `process.exit`)
         if let Some((pat, cbody)) = catch {
+            let f_exiting = self.mc.import_fn("js_rt_is_exiting", 1, true);
             self.body.local_get(self.l_abrupt);
             self.body.i32_const(ABRUPT_THROW);
             self.body.i32_eq();
+            self.body.local_get(P_RT);
+            self.body.call(f_exiting);
+            self.body.i32_eqz();
+            self.body.i32_and();
             self.body.if_void();
             self.wasm_depth += 1;
 
@@ -4926,8 +4931,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.wasm_depth -= 1;
         }
 
-        // 3. Finally block
+        // 3. Finally block (skipped when unwinding an uncatchable `process.exit()`)
         if let Some(fbody) = finally {
+            let f_exiting = self.mc.import_fn("js_rt_is_exiting", 1, true);
+            self.body.local_get(self.l_abrupt);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_ne();
+            self.body.local_get(P_RT);
+            self.body.call(f_exiting);
+            self.body.i32_eqz();
+            self.body.i32_or();
+            self.body.if_void();
+            self.wasm_depth += 1;
+
             let l_saved_abrupt = self.add_i32_local();
             let saved_exc_slot = self.alloc_slot();
             self.body.local_get(self.l_abrupt);
@@ -4979,6 +4995,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.call(f_restore);
             self.body.end();
             self.wasm_depth -= 1;
+            self.body.end();
+            self.wasm_depth -= 1;
+
             self.body.end();
             self.wasm_depth -= 1;
         }
@@ -6050,9 +6069,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_gen_restore_env(saved_env_slot);
 
             let catch_run_bb = self.new_gen_block();
+            let f_exiting = self.mc.import_fn("js_rt_is_exiting", 1, true);
             self.emit_slot_i32_get(self.gen_abrupt_slot);
             self.body.i32_const(ABRUPT_THROW);
             self.body.i32_eq();
+            self.body.local_get(P_RT);
+            self.body.call(f_exiting);
+            self.body.i32_eqz();
+            self.body.i32_and();
             self.body.if_void();
             self.wasm_depth += 1;
             self.emit_gen_goto(catch_run_bb);
@@ -6107,10 +6131,28 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_gen_goto(finally_bb);
         }
 
-        // 3. Finally block
+        // 3. Finally block (skipped on uncatchable `process.exit()`)
         self.switch_gen_block(finally_bb);
         self.emit_gen_restore_env(saved_env_slot);
+        let fin_prop_bb = self.new_gen_block();
         if let Some(fbody) = finally {
+            let fin_run_bb = self.new_gen_block();
+            let f_exiting = self.mc.import_fn("js_rt_is_exiting", 1, true);
+            self.emit_slot_i32_get(self.gen_abrupt_slot);
+            self.body.i32_const(ABRUPT_THROW);
+            self.body.i32_eq();
+            self.body.local_get(P_RT);
+            self.body.call(f_exiting);
+            self.body.i32_and();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_gen_goto(fin_prop_bb);
+            self.body.else_op();
+            self.emit_gen_goto(fin_run_bb);
+            self.body.end();
+            self.wasm_depth -= 1;
+
+            self.switch_gen_block(fin_run_bb);
             let saved_abrupt_slot = self.alloc_slot();
             let saved_exc_slot = self.alloc_slot();
             let saved_ret_slot = self.alloc_slot();
@@ -6167,8 +6209,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.wasm_depth -= 1;
             self.body.end();
             self.wasm_depth -= 1;
+            self.emit_gen_goto(fin_prop_bb);
+        } else {
+            self.emit_gen_goto(fin_prop_bb);
         }
 
+        self.switch_gen_block(fin_prop_bb);
         self.emit_gen_propagate_abrupt();
         self.emit_gen_goto(after_bb);
 

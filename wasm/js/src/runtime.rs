@@ -4906,12 +4906,23 @@ impl Runtime {
     // Function Call & Construct
     // -----------------------------------------------------------------------
 
+    /// Returns `true` when Node.js `process.exit()` has been invoked and the
+    /// current execution must unwind without running catch/finally/microtasks.
+    #[inline]
+    pub fn is_exiting(&self) -> bool {
+        self.node.as_ref().is_some_and(|n| n.exited)
+    }
+
     pub fn call_value(
         &mut self,
         callee: JsValue,
         this_arg: JsValue,
         args: &[JsValue],
     ) -> JsResult<JsValue> {
+        if self.is_exiting() {
+            self.pending_exception = JsValue::UNDEFINED;
+            return Err(JsThrow);
+        }
         let Some(fn_ref) = callee.as_object_ref() else {
             self.throw_type_error("Value is not a function");
             return Err(JsThrow);
@@ -6426,6 +6437,9 @@ impl Runtime {
             init_args = &[];
             match call_res {
                 Err(JsThrow) => {
+                    if self.is_exiting() {
+                        break;
+                    }
                     let exc = self.pending_exception;
                     self.pending_exception = JsValue::UNDEFINED;
                     let reject = match &mut self.heap.get_object_mut(frame_ref).kind {
@@ -6719,6 +6733,11 @@ impl Runtime {
         let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
         match self.promise_resolve_ctor(prom_ctor, ret_val) {
             Err(JsThrow) => {
+                if self.is_exiting() {
+                    self.pending_exception = JsValue::UNDEFINED;
+                    self.shadow.pop_to(saved_sp);
+                    return false;
+                }
                 let err = self.pending_exception;
                 self.pending_exception = JsValue::UNDEFINED;
                 let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
@@ -6840,6 +6859,9 @@ impl Runtime {
             self.new_target_stack.pop();
             match call_res {
                 Err(JsThrow) => {
+                    if self.is_exiting() {
+                        break false;
+                    }
                     let exc = self.pending_exception;
                     self.pending_exception = JsValue::UNDEFINED;
                     let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
@@ -7171,6 +7193,11 @@ impl Runtime {
         let result = match step_result {
             Ok(r) => r,
             Err(JsThrow) => {
+                if self.is_exiting() {
+                    self.pending_exception = JsValue::UNDEFINED;
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
                 let err = self.pending_exception;
                 self.pending_exception = JsValue::UNDEFINED;
                 let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
@@ -7195,6 +7222,11 @@ impl Runtime {
         let done_val = match self.get_property_sym(result, SYM_DONE) {
             Ok(v) => v,
             Err(JsThrow) => {
+                if self.is_exiting() {
+                    self.pending_exception = JsValue::UNDEFINED;
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
                 let err = self.pending_exception;
                 self.pending_exception = JsValue::UNDEFINED;
                 let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
@@ -7206,6 +7238,11 @@ impl Runtime {
         let value = match self.get_property_sym(result, SYM_VALUE) {
             Ok(v) => v,
             Err(JsThrow) => {
+                if self.is_exiting() {
+                    self.pending_exception = JsValue::UNDEFINED;
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
                 let err = self.pending_exception;
                 self.pending_exception = JsValue::UNDEFINED;
                 let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
@@ -7219,6 +7256,11 @@ impl Runtime {
         let value_wrapper = match self.promise_resolve_ctor(prom_ctor, value) {
             Ok(p) => p,
             Err(JsThrow) => {
+                if self.is_exiting() {
+                    self.pending_exception = JsValue::UNDEFINED;
+                    self.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
                 let err = self.pending_exception;
                 self.pending_exception = JsValue::UNDEFINED;
                 let _ = self.shadow.push(err);
@@ -7324,6 +7366,7 @@ impl Runtime {
             result: JsValue::UNDEFINED,
             fulfill_reactions: Vec::new(),
             reject_reactions: Vec::new(),
+            handled: false,
         });
         self.heap.alloc_object(obj)
     }
@@ -7423,15 +7466,25 @@ impl Runtime {
 
     /// ECMA-262 `RejectPromise(promise, reason)`.
     pub fn reject_promise(&mut self, promise: GcRef, reason: JsValue) {
-        let reactions = match &mut self.heap.get_object_mut(promise).kind {
+        let (reactions, was_handled) = match &mut self.heap.get_object_mut(promise).kind {
             ObjectKind::Promise(p) if p.state == PromiseState::Pending => {
                 p.state = PromiseState::Rejected;
                 p.result = reason;
                 p.fulfill_reactions.clear();
-                std::mem::take(&mut p.reject_reactions)
+                let rxs = std::mem::take(&mut p.reject_reactions);
+                if !rxs.is_empty() {
+                    p.handled = true;
+                }
+                (rxs, p.handled)
             }
             _ => return,
         };
+        if !was_handled
+            && let Some(node) = self.node.as_mut()
+            && !node.exited
+        {
+            node.unhandled_rejections.push(promise);
+        }
         for reaction in reactions {
             self.microtasks.push_back(Microtask::Reaction {
                 reaction,
@@ -7474,6 +7527,11 @@ impl Runtime {
         let then_res = self.get_property_sym(resolution, SYM_THEN);
         match then_res {
             Err(JsThrow) => {
+                if self.is_exiting() {
+                    self.pending_exception = JsValue::UNDEFINED;
+                    self.shadow.pop_to(saved_sp);
+                    return;
+                }
                 let err = self.pending_exception;
                 self.pending_exception = saved_exc;
                 self.shadow.pop_to(saved_sp);
@@ -7660,12 +7718,21 @@ impl Runtime {
                 PromiseState::Pending => {
                     p.fulfill_reactions.push(ful_rx);
                     p.reject_reactions.push(rej_rx);
+                    p.handled = true;
                     return;
                 }
-                st => (st, p.result),
+                st => {
+                    p.handled = true;
+                    (st, p.result)
+                }
             },
             _ => return,
         };
+        if state == PromiseState::Rejected
+            && let Some(node) = self.node.as_mut()
+        {
+            node.unhandled_rejections.retain(|&r| r != promise_ref);
+        }
         let reaction = if state == PromiseState::Fulfilled {
             ful_rx
         } else {
@@ -7684,6 +7751,10 @@ impl Runtime {
         let mut executed = 0usize;
         loop {
             while let Some(job) = self.microtasks.pop_front() {
+                if self.is_exiting() {
+                    self.microtasks.clear();
+                    return;
+                }
                 if executed >= MAX_MICROTASKS_PER_TURN {
                     self.microtasks.clear();
                     break;
@@ -7721,6 +7792,11 @@ impl Runtime {
                             .call_value(then_fn, thenable, &[res_fn, rej_fn])
                             .is_err()
                         {
+                            if self.is_exiting() {
+                                self.shadow.pop_to(saved_sp);
+                                self.pending_exception = JsValue::UNDEFINED;
+                                return;
+                            }
                             let err = self.pending_exception;
                             self.pending_exception = JsValue::UNDEFINED;
                             let _ = self.call_value(rej_fn, JsValue::UNDEFINED, &[err]);
@@ -7743,6 +7819,11 @@ impl Runtime {
                             {
                                 Ok(v) => (false, v),
                                 Err(JsThrow) => {
+                                    if self.is_exiting() {
+                                        self.shadow.pop_to(saved_sp);
+                                        self.pending_exception = JsValue::UNDEFINED;
+                                        return;
+                                    }
                                     let err = self.pending_exception;
                                     self.pending_exception = JsValue::UNDEFINED;
                                     (true, err)
@@ -7768,7 +7849,20 @@ impl Runtime {
                             self.pending_exception = saved_exc;
                             break;
                         }
-                        let _ = self.call_value(cb, JsValue::UNDEFINED, &[]);
+                        if self.call_value(cb, JsValue::UNDEFINED, &[]).is_err() {
+                            if self.is_exiting() {
+                                self.shadow.pop_to(saved_sp);
+                                self.pending_exception = JsValue::UNDEFINED;
+                                return;
+                            }
+                            let exc = self.pending_exception;
+                            self.pending_exception = JsValue::UNDEFINED;
+                            if let Some(node) = self.node.as_mut()
+                                && node.uncaught_error.is_none()
+                            {
+                                node.uncaught_error = Some(exc);
+                            }
+                        }
                         self.pending_exception = JsValue::UNDEFINED;
                     }
                     Microtask::FinalizationCleanup(fr_ref) => {
@@ -7832,14 +7926,43 @@ impl Runtime {
                 }
                 self.shadow.pop_to(saved_sp);
                 self.pending_exception = saved_exc;
+                if self.is_exiting() {
+                    self.microtasks.clear();
+                    return;
+                }
             }
             if self
                 .node
                 .as_ref()
                 .is_some_and(|n| !n.exited && !n.next_tick_queue.is_empty())
             {
-                let _ = crate::node::drain_next_ticks(self);
-                if self.node.as_ref().is_some_and(|n| n.exited) {
+                let saved_exc = self.pending_exception;
+                let saved_sp = self.shadow.sp();
+                let pushed = self.shadow.push(saved_exc).is_some();
+                self.pending_exception = JsValue::UNDEFINED;
+                if crate::node::drain_next_ticks(self).is_err() {
+                    if !self.is_exiting() {
+                        let exc = self.pending_exception;
+                        self.pending_exception = JsValue::UNDEFINED;
+                        if let Some(node) = self.node.as_mut()
+                            && node.uncaught_error.is_none()
+                        {
+                            node.uncaught_error = Some(exc);
+                        }
+                    } else {
+                        self.pending_exception = JsValue::UNDEFINED;
+                    }
+                    if pushed {
+                        self.shadow.pop_to(saved_sp);
+                    }
+                    self.pending_exception = saved_exc;
+                    break;
+                }
+                if pushed {
+                    self.shadow.pop_to(saved_sp);
+                }
+                self.pending_exception = saved_exc;
+                if self.is_exiting() {
                     return;
                 }
                 if !self.microtasks.is_empty() && executed < MAX_MICROTASKS_PER_TURN {

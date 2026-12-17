@@ -247,6 +247,12 @@ pub struct NodeState {
     /// Lazy stdlib tier registration flags.
     pub tier1_loaded: bool,
     pub tier2_loaded: bool,
+    /// Uncaught exception captured during a nested microtask/`nextTick` drain
+    /// to be surfaced by `drive_node_event_loop`.
+    pub uncaught_error: Option<JsValue>,
+    /// Rejected promises that had no handler when rejected; inspected at the
+    /// end of each microtask checkpoint.
+    pub unhandled_rejections: Vec<GcRef>,
 }
 
 impl NodeState {
@@ -287,6 +293,8 @@ impl NodeState {
             entry_ran: false,
             tier1_loaded: false,
             tier2_loaded: false,
+            uncaught_error: None,
+            unhandled_rejections: Vec::new(),
         }
     }
 
@@ -339,6 +347,12 @@ impl NodeState {
                     out.push(r);
                 }
             }
+        }
+        if let Some(r) = self.uncaught_error.and_then(JsValue::as_gc_ref) {
+            out.push(r);
+        }
+        for &prom_ref in &self.unhandled_rejections {
+            out.push(prom_ref);
         }
     }
 
@@ -834,8 +848,108 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
     Ok(())
 }
 
+/// Invokes a boolean-returning Node lifecycle hook registered via `b.setNodeHook`.
+fn invoke_node_bool_hook(rt: &mut Runtime, name: &str, args: &[JsValue]) -> JsResult<bool> {
+    let hook = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get(&format!("hook:{name}")).copied());
+    let Some(fn_val) = hook else {
+        return Ok(false);
+    };
+    let saved_sp = rt.shadow.sp();
+    let mut ok = rt.shadow.push(fn_val).is_some();
+    if ok {
+        for &a in args {
+            if rt.shadow.push(a).is_none() {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if !ok {
+        rt.shadow.pop_to(saved_sp);
+        return Ok(false);
+    }
+    let res = rt.call_value(fn_val, JsValue::UNDEFINED, args);
+    rt.shadow.pop_to(saved_sp);
+    res.map(|v| rt.to_boolean(v))
+}
+
+/// Drains `process.nextTick`, microtasks, deferred uncaught microtask/`nextTick`
+/// errors, and unhandled promise rejections at a turn checkpoint.
+fn drain_turn_queues(rt: &mut Runtime) -> JsResult<()> {
+    drain_next_ticks(rt)?;
+    rt.drain_microtasks();
+    if rt.is_exiting() {
+        return Ok(());
+    }
+    if let Some(err) = rt.node.as_mut().and_then(|n| n.uncaught_error.take()) {
+        let saved_sp = rt.shadow.sp();
+        let _ = rt.shadow.push(err);
+        let handled = invoke_node_bool_hook(rt, "emitUncaughtException", &[err]);
+        rt.shadow.pop_to(saved_sp);
+        if rt.is_exiting() {
+            return Ok(());
+        }
+        if !handled? {
+            rt.pending_exception = err;
+            return Err(JsThrow);
+        }
+        drain_next_ticks(rt)?;
+        rt.drain_microtasks();
+        if rt.is_exiting() {
+            return Ok(());
+        }
+    }
+    // Check promises rejected without a handler at the end of this microtask checkpoint.
+    loop {
+        let pending = rt
+            .node
+            .as_mut()
+            .map(|n| std::mem::take(&mut n.unhandled_rejections))
+            .unwrap_or_default();
+        if pending.is_empty() {
+            break;
+        }
+        for prom_ref in pending {
+            let reason_opt = match &mut rt.heap.get_object_mut(prom_ref).kind {
+                crate::gc::ObjectKind::Promise(p)
+                    if p.state == crate::gc::PromiseState::Rejected && !p.handled =>
+                {
+                    p.handled = true;
+                    Some(p.result)
+                }
+                _ => None,
+            };
+            let Some(reason) = reason_opt else {
+                continue;
+            };
+            let prom_val = JsValue::from_object(prom_ref);
+            let saved_sp = rt.shadow.sp();
+            let _ = rt.shadow.push(reason);
+            let _ = rt.shadow.push(prom_val);
+            let handled = invoke_node_bool_hook(rt, "emitUnhandledRejection", &[reason, prom_val]);
+            rt.shadow.pop_to(saved_sp);
+            if rt.is_exiting() {
+                return Ok(());
+            }
+            if !handled? {
+                rt.pending_exception = reason;
+                return Err(JsThrow);
+            }
+            drain_next_ticks(rt)?;
+            rt.drain_microtasks();
+            if rt.is_exiting() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Unified Node.js event loop over `sho.ring_enter`:
-/// 1. Drains `process.nextTick` + microtasks.
+/// 1. Drains `process.nextTick` + microtasks + unhandled rejections.
 /// 2. Fires due timers (`setTimeout`/`setInterval`).
 /// 3. Polls non-blocking `sho.ring_enter` completions (plus stashed CQEs).
 /// 4. Fires `setImmediate` callbacks.
@@ -843,22 +957,15 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
 ///    or async I/O operations remain; otherwise parks in `sho.ring_enter` with
 ///    the earliest ref'd timer's `OP_TIMEOUT` armed alongside active I/O.
 pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
-    const MAX_LOOPS: usize = 500_000;
     let mut cqes = [GuestCqe::default(); 64];
     let mut stashed = Vec::new();
-    let mut loops = 0usize;
 
     loop {
         if rt.node.as_ref().is_some_and(|n| n.exited) {
             break;
         }
-        drain_next_ticks(rt)?;
-        rt.drain_microtasks();
+        drain_turn_queues(rt)?;
         if rt.node.as_ref().is_some_and(|n| n.exited) {
-            break;
-        }
-        loops += 1;
-        if loops > MAX_LOOPS {
             break;
         }
 
@@ -880,8 +987,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 });
             }
             invoke_timer_entry(rt, &entry)?;
-            drain_next_ticks(rt)?;
-            rt.drain_microtasks();
+            drain_turn_queues(rt)?;
             if rt.node.as_ref().is_some_and(|n| n.exited) {
                 return Ok(());
             }
@@ -905,8 +1011,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             dispatched_cqe = true;
             for cqe in stashed.drain(..) {
                 dispatch_async_cqe(rt, cqe)?;
-                drain_next_ticks(rt)?;
-                rt.drain_microtasks();
+                drain_turn_queues(rt)?;
                 if rt.node.as_ref().is_some_and(|n| n.exited) {
                     return Ok(());
                 }
@@ -940,8 +1045,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 };
                 rt.shadow.pop_to(saved_sp);
                 res?;
-                drain_next_ticks(rt)?;
-                rt.drain_microtasks();
+                drain_turn_queues(rt)?;
                 if rt.node.as_ref().is_some_and(|n| n.exited) {
                     return Ok(());
                 }
@@ -972,8 +1076,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             let is_repl = rt.node.as_ref().is_some_and(|n| n.boot.mode == "repl");
             if !is_repl {
                 invoke_node_lifecycle_hook(rt, "emitBeforeExit")?;
-                drain_next_ticks(rt)?;
-                rt.drain_microtasks();
+                drain_turn_queues(rt)?;
                 if rt.node.as_ref().is_some_and(|n| n.exited) {
                     break;
                 }
@@ -1037,8 +1140,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 continue;
             }
             dispatch_async_cqe(rt, cqe)?;
-            drain_next_ticks(rt)?;
-            rt.drain_microtasks();
+            drain_turn_queues(rt)?;
             if rt.node.as_ref().is_some_and(|n| n.exited) {
                 return Ok(());
             }

@@ -6119,6 +6119,10 @@ pub fn call_native(
                 .call_value(executor, JsValue::UNDEFINED, &[resolve_fn, reject_fn])
                 .is_err()
             {
+                if rt.is_exiting() {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
                 let exc = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
                 if rt
