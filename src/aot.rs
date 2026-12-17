@@ -904,7 +904,7 @@ pub fn emit_builtin_from_bytes_with_config(
     .unwrap();
     writeln!(
         src,
-        "            .expect(\"compiled-in sho AOT module matches runtime ABI\")"
+        "            .expect(\"compiled-in shoken AOT module matches runtime ABI\")"
     )
     .unwrap();
     writeln!(src, "    }}))").unwrap();

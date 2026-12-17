@@ -2563,7 +2563,7 @@ pub fn runtime_direct_eval_hook(
 ///
 /// Loops reading UTF-8 JavaScript source messages from `in_handle`, compiling
 /// each script directly to WebAssembly, loading it dynamically through
-/// `sho.ring_enter`, executing natively on `sho`'s x86-64-v3 backend, and
+/// `sho.ring_enter`, executing natively on `shoken`'s x86-64-v3 backend, and
 /// replying with the formatted result or `"Error: ..."` on `out_handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {

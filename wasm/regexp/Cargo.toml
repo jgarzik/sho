@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 # On `wasm32-unknown-unknown`, `shomado_regexp.wasm` has zero Cargo dependencies and
 # imports `"unicode"::*` directly from the peer `shomado_unicode.wasm` module via
-# `sho`'s same-`Store` library linking. Native host unit tests delegate to the
+# `shoken`'s same-`Store` library linking. Native host unit tests delegate to the
 # same `shomado-unicode` crate directly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 shomado-unicode = { path = "../unicode" }

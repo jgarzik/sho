@@ -1,7 +1,7 @@
 //! Cross-module WebAssembly ABI bridge to `shomado_unicode.wasm`.
 //!
 //! When compiled for `wasm32-unknown-unknown`, functions are imported directly
-//! from the peer `"unicode"` module linked in the same `sho` `Store`. When
+//! from the peer `"unicode"` module linked in the same `shoken` `Store`. When
 //! compiled natively (for unit tests), this module delegates directly to the
 //! `shomado-unicode` crate's identical `u_*` functions.
 

@@ -7,7 +7,7 @@
 #[path = "common/fuzz_core.rs"]
 mod fuzz_core;
 
-/// Compares `sho`'s x86-64-v3 JIT against the independent reference interpreter
+/// Compares `shoken`'s x86-64-v3 JIT against the independent reference interpreter
 /// oracle across 200 deterministic randomly generated Core 3.0 + WasmGC modules
 /// (covering arithmetic, control flow, multi-value blocks, memory, bulk ops,
 /// tables, direct/indirect/`call_ref`, exceptions, SIMD, and WasmGC ops).

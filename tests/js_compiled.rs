@@ -1,5 +1,5 @@
 //! End-to-end compliance tests for the compiled JS-to-WASM engine (`wasm/js`)
-//! running natively on `sho`'s x86-64-v3 microkernel via capability-gated
+//! running natively on `shoken`'s x86-64-v3 microkernel via capability-gated
 //! dynamic WebAssembly loading (`sho.ring_enter`).
 
 use std::path::PathBuf;

@@ -1,4 +1,4 @@
-//! End-to-end integration tests for the `sho` x86-64-v3 WASM microkernel and
+//! End-to-end integration tests for the `shoken` x86-64-v3 WASM microkernel and
 //! the pure-Rust `wasm/js` JavaScript interpreter component.
 
 use std::path::PathBuf;

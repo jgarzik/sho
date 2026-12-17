@@ -824,7 +824,7 @@ def print_tables(report: dict[str, Any]) -> None:
 
     wasm_rows = report.get("wasm", [])
     if wasm_rows:
-        print("--- Mode: LAYER-A RAW WASM (identical .wasm binary: sho JIT vs Node WebAssembly) ---")
+        print("--- Mode: LAYER-A RAW WASM (identical .wasm binary: shoken JIT vs Node WebAssembly) ---")
         print(
             f"{'kernel':<26} {'paired JS':<20} {'sho ms':>9} {'v8 ms':>9} {'sho/v8':>8} "
             f"{'wasm B':>7} {'x64 B':>7}"

@@ -1,5 +1,5 @@
 //! Zero-dependency reproducible benchmark and Layer-A isolation driver for the
-//! compiled JS-to-WASM engine (`wasm/js`) running on `sho`'s x86-64-v3 backend.
+//! compiled JS-to-WASM engine (`wasm/js`) running on `shoken`'s x86-64-v3 backend.
 //!
 //! Run standalone for a quick human-readable table:
 //! `cargo run --release --example js_bench`
@@ -1052,7 +1052,7 @@ fn main() {
             let min = r.samples_ms.iter().copied().fold(f64::INFINITY, f64::min);
             if json_out {
                 println!(
-                    "{{\"mode\":{},\"name\":{},\"category\":{},\"median_ms\":{:.6},\"min_ms\":{:.6},\"result\":{},\"samples_ms\":{},\"sho_js_wasm_bytes\":{},\"sho_js_x64_bytes\":{},\"fuel_consumed\":{},\"dynamic_compiles\":{},\"dynamic_wasm_bytes\":{},\"dynamic_x64_bytes\":{},\"dynamic_compile_ns\":{},\"dynamic_instantiate_ns\":{},\"dynamic_unload_ns\":{}}}",
+                    "{{\"mode\":{},\"name\":{},\"category\":{},\"median_ms\":{:.6},\"min_ms\":{:.6},\"result\":{},\"samples_ms\":{},\"shomado_js_wasm_bytes\":{},\"shomado_js_x64_bytes\":{},\"fuel_consumed\":{},\"dynamic_compiles\":{},\"dynamic_wasm_bytes\":{},\"dynamic_x64_bytes\":{},\"dynamic_compile_ns\":{},\"dynamic_instantiate_ns\":{},\"dynamic_unload_ns\":{}}}",
                     json_escape(&mode),
                     json_escape(case.name),
                     json_escape(case.category),
@@ -1115,7 +1115,7 @@ fn main() {
             warm.result
         );
     }
-    println!("\nLayer-A raw WebAssembly kernels (sho x86-64-v3 JIT):");
+    println!("\nLayer-A raw WebAssembly kernels (shoken x86-64-v3 JIT):");
     println!(
         "{:<26} {:<20} {:>10} {:>10} {:>8}  result",
         "kernel", "paired JS", "compile", "steady", "x64 B"
