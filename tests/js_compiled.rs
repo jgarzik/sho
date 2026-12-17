@@ -3094,21 +3094,30 @@ fn webassembly_js_api_backed_by_ring_enter() {
         let tblBadElemErr = false;
         try { tbl.set(0, () => 1); } catch (e) { tblBadElemErr = e instanceof TypeError; }
 
-        // externref Table and Global
+        // externref Table and Global (default ref.null extern -> JS `undefined`)
         const extTbl = new WebAssembly.Table({ element: "externref", initial: 2, maximum: 4 });
+        const extTblInitUndef = extTbl.get(0) === undefined;
         const extMarker = { tag: "dom-node" };
         extTbl.set(0, extMarker);
-        extTbl.set(1, undefined);
+        extTbl.set(1, null);
         extTbl.grow(1, "grown");
         const extGlb = new WebAssembly.Global({ value: "externref", mutable: true });
-        const extGlbInitNull = extGlb.value === null;
+        const extGlbInitUndef = extGlb.value === undefined;
         extGlb.value = extMarker;
+        const mutI64 = new WebAssembly.Global({ value: "i64", mutable: true });
+        let i64SetUndefErr = false;
+        try { mutI64.value = undefined; } catch (e) { i64SetUndefErr = e instanceof TypeError; }
+        const mutF64 = new WebAssembly.Global({ value: "f64", mutable: true }, 1.5);
+        mutF64.value = undefined;
         const extObjOk =
+            extTblInitUndef &&
             extTbl.get(0) === extMarker &&
-            extTbl.get(1) === undefined &&
+            extTbl.get(1) === null &&
             extTbl.get(2) === "grown" &&
-            extGlbInitNull &&
-            extGlb.value === extMarker;
+            extGlbInitUndef &&
+            extGlb.value === extMarker &&
+            i64SetUndefErr &&
+            Number.isNaN(mutF64.value);
 
         // Valid module exporting `idRef(externref) -> externref` (0x6F).
         const extRefBytes = new Uint8Array([
@@ -4280,8 +4289,29 @@ fn array_prototype_generic_array_like_methods() {
         const toSpl = Array.prototype.toSpliced.call(denseLike, 1, 1, 99);
         const withRes = Array.prototype.with.call(denseLike, -1, 77);
 
-        // Strings are array-like too (`Array.prototype.map.call("abc", ...)`).
+        // Strings are array-like too (`Array.prototype.map/values.call("abc", ...)`).
         const strMap = Array.prototype.map.call("abc", c => c.toUpperCase()).join("");
+        const strBoxIdx = new String("abc")["0"] === "a";
+        const strIter = Array.from(Array.prototype.values.call("abc")).join("");
+
+        // `sort` / `toSorted` never pass `undefined` to comparator and sort it to end.
+        let cmpSawUndef = false;
+        const undefSorted = [undefined, 3, 1, undefined, 2].sort((a, b) => {
+            if (a === undefined || b === undefined) cmpSawUndef = true;
+            return a - b;
+        });
+        const undefSortOk =
+            !cmpSawUndef &&
+            undefSorted.length === 5 &&
+            undefSorted[0] === 1 && undefSorted[1] === 2 && undefSorted[2] === 3 &&
+            undefSorted[3] === undefined && undefSorted[4] === undefined;
+
+        // `flat` honors Proxy IsArray and rejects exponential OOM bombs with RangeError.
+        const flatProxyOk = Array.prototype.flat.call([new Proxy([1, 2], {}), 3], 1).join(",") === "1,2,3";
+        let bomb = [1, 2];
+        for (let i = 0; i < 22; i++) bomb = [bomb, bomb];
+        let flatBombErr = false;
+        try { bomb.flat(Infinity); } catch (e) { flatBombErr = e instanceof RangeError; }
 
         // Non-nullish primitive/object checks: null/undefined this throws TypeError.
         let nullSliceErr = false;
@@ -4324,12 +4354,17 @@ fn array_prototype_generic_array_like_methods() {
             toSpl: toSpl.join(","),
             withRes: withRes.join(","),
             strMap,
+            strBoxIdx,
+            strIter,
+            undefSortOk,
+            flatProxyOk,
+            flatBombErr,
             nullSliceErr,
         });
         "#,
     );
     assert_eq!(
         reply,
-        r#"{"argsSlice":"keep1,keep2","mapped":true,"filtered":"20,30","feSeen":"0:a,2:c","joined":"a--c","idxOf":2,"idxHole":-1,"lastIdx":2,"incHole":true,"someOk":true,"everyOk":true,"red":60,"redR":"cba","found":20,"foundIdx":1,"foundLast":20,"foundLastIdx":1,"atNeg":30,"flatRes":"1,2,3","flatMapRes":"1,10,2,20","keysRes":"0,1,2","valsRes":"10,20,30","entsRes":"[[0,\"k\"]]","pushPopShiftUnshift":true,"revOk":true,"splOk":true,"sortOk":true,"fillOk":true,"cwOk":true,"toRev":"30,20,10","toSrt":"1,2,3","toSpl":"10,99,30","withRes":"10,20,77","strMap":"ABC","nullSliceErr":true}"#
+        r#"{"argsSlice":"keep1,keep2","mapped":true,"filtered":"20,30","feSeen":"0:a,2:c","joined":"a--c","idxOf":2,"idxHole":-1,"lastIdx":2,"incHole":true,"someOk":true,"everyOk":true,"red":60,"redR":"cba","found":20,"foundIdx":1,"foundLast":20,"foundLastIdx":1,"atNeg":30,"flatRes":"1,2,3","flatMapRes":"1,10,2,20","keysRes":"0,1,2","valsRes":"10,20,30","entsRes":"[[0,\"k\"]]","pushPopShiftUnshift":true,"revOk":true,"splOk":true,"sortOk":true,"fillOk":true,"cwOk":true,"toRev":"30,20,10","toSrt":"1,2,3","toSpl":"10,99,30","withRes":"10,20,77","strMap":"ABC","strBoxIdx":true,"strIter":"abc","undefSortOk":true,"flatProxyOk":true,"flatBombErr":true,"nullSliceErr":true}"#
     );
 }

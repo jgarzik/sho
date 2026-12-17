@@ -387,17 +387,29 @@ mod tests {
         );
         rt.pending_exception = JsValue::UNDEFINED;
 
-        // `has` and `own_enumerable_keys` merge dynamic + expando keys
+        // `has`, `getOwnPropertyDescriptor`, and ECMA-262 index-first `own_enumerable_keys`
         assert!(crate::proxy::mop_has_property(&mut rt, host_ref, sym_zero).unwrap());
         assert!(crate::proxy::mop_has_property(&mut rt, host_ref, sym_dyn).unwrap());
         assert!(crate::proxy::mop_has_property(&mut rt, host_ref, sym_exp).unwrap());
+        let desc0 =
+            crate::proxy::mop_get_own_property_descriptor(&mut rt, host_ref, sym_zero).unwrap();
+        let sym_value = rt.interner.intern("value");
+        assert_eq!(
+            rt.get_property_sym(desc0, sym_value).unwrap().as_number(),
+            Some(70.0)
+        );
+        let sym_two = rt.interner.intern("2");
+        assert!(
+            rt.set_property_sym(host_val, sym_two, JsValue::from_number(200.0), true)
+                .unwrap()
+        );
         let keys: Vec<String> = rt
             .own_enumerable_keys(host_ref)
             .unwrap()
             .into_iter()
             .map(|s| s.to_rust_string_lossy())
             .collect();
-        assert_eq!(keys, vec!["0", "dyn_color", "expando"]);
+        assert_eq!(keys, vec!["0", "2", "dyn_color", "expando"]);
 
         // `delete`: dynamic deletable succeeds, `0` rejects in strict mode
         assert!(rt.delete_property_sym(host_val, sym_dyn, true).unwrap());

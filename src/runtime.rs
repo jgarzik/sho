@@ -3849,6 +3849,8 @@ impl Store {
         for (i, &v) in args.iter().enumerate() {
             let slot = self.val_to_slot_checked(v).map_err(|e| {
                 self.active_temp_roots.truncate(temp_root_base);
+                self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
+                self.store_rt.gc_safepoint_pc = prev_sp_pc;
                 Trap::HostError(e.to_string())
             })?;
             self.call_args[i] = slot;

@@ -2178,25 +2178,26 @@ pub fn call_native(
         NativeFn::ArrayProtoPop => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             if let Some(r) = is_plain_array(rt, obj) {
-                let (frozen, sealed) = {
+                let (frozen, sealed, last_present) = {
                     let o = rt.heap.get_object(r);
-                    (o.frozen_elements, o.sealed_elements)
+                    let present = match &o.kind {
+                        ObjectKind::Array(elems) => elems.last().is_none_or(|v| !v.is_empty()),
+                        _ => false,
+                    };
+                    (o.frozen_elements, o.sealed_elements, present)
                 };
-                if frozen {
-                    rt.throw_type_error("Cannot pop from frozen Array");
-                    return Err(JsThrow);
-                }
-                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                    if sealed && !elems.is_empty() {
-                        rt.throw_type_error("Cannot delete property of sealed Array");
+                if last_present {
+                    if frozen {
+                        rt.throw_type_error("Cannot pop from frozen Array");
                         return Err(JsThrow);
                     }
-                    let popped = elems.pop().unwrap_or(JsValue::UNDEFINED);
-                    return Ok(if popped.is_empty() {
-                        JsValue::UNDEFINED
-                    } else {
-                        popped
-                    });
+                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                        if sealed && !elems.is_empty() {
+                            rt.throw_type_error("Cannot delete property of sealed Array");
+                            return Err(JsThrow);
+                        }
+                        return Ok(elems.pop().unwrap_or(JsValue::UNDEFINED));
+                    }
                 }
             }
             let saved_sp = root_value(rt, obj)?;
@@ -2223,28 +2224,29 @@ pub fn call_native(
         NativeFn::ArrayProtoShift => {
             let obj = to_object_for_array_method(rt, this_arg)?;
             if let Some(r) = is_plain_array(rt, obj) {
-                let (frozen, sealed) = {
+                let (frozen, sealed, is_dense) = {
                     let o = rt.heap.get_object(r);
-                    (o.frozen_elements, o.sealed_elements)
+                    let dense = match &o.kind {
+                        ObjectKind::Array(elems) => elems.iter().all(|v| !v.is_empty()),
+                        _ => false,
+                    };
+                    (o.frozen_elements, o.sealed_elements, dense)
                 };
-                if frozen {
-                    rt.throw_type_error("Cannot shift from frozen Array");
-                    return Err(JsThrow);
-                }
-                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                    if elems.is_empty() {
-                        return Ok(JsValue::UNDEFINED);
-                    }
-                    if sealed {
-                        rt.throw_type_error("Cannot delete property of sealed Array");
+                if is_dense {
+                    if frozen {
+                        rt.throw_type_error("Cannot shift from frozen Array");
                         return Err(JsThrow);
                     }
-                    let first = elems.remove(0);
-                    return Ok(if first.is_empty() {
-                        JsValue::UNDEFINED
-                    } else {
-                        first
-                    });
+                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                        if elems.is_empty() {
+                            return Ok(JsValue::UNDEFINED);
+                        }
+                        if sealed {
+                            rt.throw_type_error("Cannot delete property of sealed Array");
+                            return Err(JsThrow);
+                        }
+                        return Ok(elems.remove(0));
+                    }
                 }
             }
             let saved_sp = root_value(rt, obj)?;
@@ -2380,26 +2382,32 @@ pub fn call_native(
                 let inserts = if args.len() > 2 { &args[2..] } else { &[] };
                 let insert_count = inserts.len();
                 if let Some(r) = is_plain_array(rt, obj) {
-                    let (frozen, sealed, extensible) = {
+                    let (frozen, sealed, extensible, can_fast) = {
                         let o = rt.heap.get_object(r);
-                        (o.frozen_elements, o.sealed_elements, o.extensible)
+                        let fast = match &o.kind {
+                            ObjectKind::Array(elems) => {
+                                elems.len() == len && elems.iter().all(|v| !v.is_empty())
+                            }
+                            _ => false,
+                        };
+                        (o.frozen_elements, o.sealed_elements, o.extensible, fast)
                     };
-                    if frozen
-                        || (sealed && del_count != insert_count)
-                        || (!extensible && insert_count > del_count)
-                    {
-                        rt.throw_type_error(
-                            "Cannot splice frozen, sealed, or non-extensible Array",
-                        );
-                        return Err(JsThrow);
-                    }
-                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
-                        let actual_end = (start + del_count).min(elems.len());
-                        let actual_start = start.min(elems.len());
-                        let removed: Vec<JsValue> = elems
-                            .splice(actual_start..actual_end, inserts.iter().copied())
-                            .collect();
-                        return Ok(rt.alloc_array(removed));
+                    if can_fast {
+                        if frozen
+                            || (sealed && del_count != insert_count)
+                            || (!extensible && insert_count > del_count)
+                        {
+                            rt.throw_type_error(
+                                "Cannot splice frozen, sealed, or non-extensible Array",
+                            );
+                            return Err(JsThrow);
+                        }
+                        if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind {
+                            let removed: Vec<JsValue> = elems
+                                .splice(start..start + del_count, inserts.iter().copied())
+                                .collect();
+                            return Ok(rt.alloc_array(removed));
+                        }
                     }
                 }
                 let out_val = rt.alloc_array(Vec::with_capacity(del_count));
@@ -2469,10 +2477,11 @@ pub fn call_native(
                     if is_concat_spreadable(rt, item)? {
                         if let Some(r) = is_plain_array(rt, item)
                             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+                            && elems.iter().all(|v| !v.is_empty())
                         {
                             let snapshot = elems.clone();
                             for e in snapshot {
-                                push_array_elem(rt, out_ref, e);
+                                push_array_elem_bounded(rt, out_ref, e)?;
                             }
                             continue;
                         }
@@ -2480,13 +2489,13 @@ pub fn call_native(
                         for i in 0..len {
                             if array_like_has_index(rt, item, i)? {
                                 let elem = array_like_get_index(rt, item, i)?;
-                                push_array_elem(rt, out_ref, elem);
+                                push_array_elem_bounded(rt, out_ref, elem)?;
                             } else {
-                                push_array_elem(rt, out_ref, JsValue::EMPTY);
+                                push_array_elem_bounded(rt, out_ref, JsValue::EMPTY)?;
                             }
                         }
                     } else {
-                        push_array_elem(rt, out_ref, item);
+                        push_array_elem_bounded(rt, out_ref, item)?;
                     }
                 }
                 Ok(out_val)
@@ -2646,6 +2655,14 @@ pub fn call_native(
             let res = (|| -> JsResult<JsValue> {
                 let len = length_of_array_like(rt, obj)?;
                 let middle = len / 2;
+                let Some(lower_slot) = rt.shadow.push(JsValue::UNDEFINED) else {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                };
+                let Some(upper_slot) = rt.shadow.push(JsValue::UNDEFINED) else {
+                    rt.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                };
                 for lower in 0..middle {
                     let upper = len - lower - 1;
                     let lower_exists = array_like_has_index(rt, obj, lower)?;
@@ -2654,12 +2671,14 @@ pub fn call_native(
                     } else {
                         JsValue::UNDEFINED
                     };
+                    rt.shadow.set(lower_slot, lower_val);
                     let upper_exists = array_like_has_index(rt, obj, upper)?;
                     let upper_val = if upper_exists {
                         array_like_get_index(rt, obj, upper)?
                     } else {
                         JsValue::UNDEFINED
                     };
+                    rt.shadow.set(upper_slot, upper_val);
                     match (lower_exists, upper_exists) {
                         (true, true) => {
                             array_like_set_index(rt, obj, lower, upper_val)?;
@@ -3085,7 +3104,14 @@ pub fn call_native(
                 let depth = if arg(0).is_undefined() {
                     1usize
                 } else {
-                    to_integer_or_infinity(rt.to_number(arg(0))?).clamp(0.0, 64.0) as usize
+                    let n = to_integer_or_infinity(rt.to_number(arg(0))?);
+                    if n <= 0.0 || n.is_nan() {
+                        0
+                    } else if n.is_infinite() {
+                        usize::MAX
+                    } else {
+                        n.min(usize::MAX as f64) as usize
+                    }
                 };
                 let out_val = rt.alloc_array(Vec::new());
                 let out_ref = out_val.as_object_ref().unwrap();
@@ -3093,7 +3119,7 @@ pub fn call_native(
                     rt.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
-                flatten_into_array(rt, out_ref, obj, len, depth, None)?;
+                flatten_into_array(rt, out_ref, obj, len, depth, None, 0)?;
                 Ok(out_val)
             })();
             rt.shadow.pop_to(saved_sp);
@@ -3115,7 +3141,7 @@ pub fn call_native(
                     rt.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
-                flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))))?;
+                flatten_into_array(rt, out_ref, obj, len, 1, Some((cb, arg(1))), 0)?;
                 Ok(out_val)
             })();
             rt.shadow.pop_to(saved_sp);
@@ -5917,21 +5943,31 @@ fn array_like_set_length(rt: &mut Runtime, obj: JsValue, len: usize) -> JsResult
 }
 
 /// Stable insertion sort over a GC-rooted `ObjectKind::Array` snapshot.
+///
+/// Roots `key` across every shift and comparison, and enforces ECMA-262
+/// `CompareArrayElements` (`undefined` elements always sort to the end and
+/// are never passed to `cmp_fn`).
 fn sort_values_stable(rt: &mut Runtime, snap_ref: GcRef, cmp_fn: JsValue) -> JsResult<()> {
     let len = array_len(rt, snap_ref);
-    for i in 1..len {
-        let key = array_get(rt, snap_ref, i);
-        let mut j = i;
-        while j > 0 {
-            let prev = array_get(rt, snap_ref, j - 1);
-            let ord = if cmp_fn.is_undefined() {
-                if prev.is_undefined() && key.is_undefined() {
+    let saved_sp = rt.shadow.sp();
+    let Some(key_slot) = rt.shadow.push(JsValue::UNDEFINED) else {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    };
+    let res = (|| -> JsResult<()> {
+        for i in 1..len {
+            let key = array_get(rt, snap_ref, i);
+            rt.shadow.set(key_slot, key);
+            let mut j = i;
+            while j > 0 {
+                let prev = array_get(rt, snap_ref, j - 1);
+                let ord = if prev.is_undefined() && key.is_undefined() {
                     0.0
                 } else if prev.is_undefined() {
                     1.0
                 } else if key.is_undefined() {
                     -1.0
-                } else {
+                } else if cmp_fn.is_undefined() {
                     let sa = rt.to_string_rust(prev)?;
                     let sb = rt.to_string_rust(key)?;
                     match sa.cmp(&sb) {
@@ -5939,20 +5975,32 @@ fn sort_values_stable(rt: &mut Runtime, snap_ref: GcRef, cmp_fn: JsValue) -> JsR
                         std::cmp::Ordering::Equal => 0.0,
                         std::cmp::Ordering::Greater => 1.0,
                     }
+                } else {
+                    let c = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])?;
+                    rt.to_number(c)?
+                };
+                if ord > 0.0 {
+                    array_set(rt, snap_ref, j, prev);
+                    j -= 1;
+                } else {
+                    break;
                 }
-            } else {
-                let c = rt.call_value(cmp_fn, JsValue::UNDEFINED, &[prev, key])?;
-                rt.to_number(c)?
-            };
-            if ord > 0.0 {
-                array_set(rt, snap_ref, j, prev);
-                j -= 1;
-            } else {
-                break;
             }
+            array_set(rt, snap_ref, j, key);
         }
-        array_set(rt, snap_ref, j, key);
+        Ok(())
+    })();
+    rt.shadow.pop_to(saved_sp);
+    res
+}
+
+#[inline]
+fn push_array_elem_bounded(rt: &mut Runtime, arr_ref: GcRef, val: JsValue) -> JsResult<()> {
+    if array_len(rt, arr_ref) >= MAX_BUILTIN_ALLOC_LEN {
+        rt.throw_range_error("Invalid array length");
+        return Err(JsThrow);
     }
+    push_array_elem(rt, arr_ref, val);
     Ok(())
 }
 
@@ -5964,7 +6012,9 @@ fn flatten_into_array(
     source_len: usize,
     depth: usize,
     mapper: Option<(JsValue, JsValue)>,
+    rec_depth: usize,
 ) -> JsResult<()> {
+    const MAX_FLATTEN_RECURSION: usize = 128;
     for i in 0..source_len {
         if !array_like_has_index(rt, source, i)? {
             continue;
@@ -5973,11 +6023,19 @@ fn flatten_into_array(
         if let Some((cb, cb_this)) = mapper {
             elem = rt.call_value(cb, cb_this, &[elem, JsValue::from_number(i as f64), source])?;
         }
-        let should_flatten = depth > 0
-            && elem
-                .as_object_ref()
-                .is_some_and(|r| matches!(rt.heap.get_object(r).kind, ObjectKind::Array(_)));
+        let should_flatten = if depth > 0 {
+            let saved_elem = root_value(rt, elem)?;
+            let is_arr = crate::proxy::is_array_checked(rt, elem);
+            rt.shadow.pop_to(saved_elem);
+            is_arr?
+        } else {
+            false
+        };
         if should_flatten {
+            if rec_depth >= MAX_FLATTEN_RECURSION {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let saved = root_value(rt, elem)?;
             let inner_len = match length_of_array_like(rt, elem) {
                 Ok(l) => l,
@@ -5986,11 +6044,19 @@ fn flatten_into_array(
                     return Err(JsThrow);
                 }
             };
-            let res = flatten_into_array(rt, target_ref, elem, inner_len, depth - 1, None);
+            let res = flatten_into_array(
+                rt,
+                target_ref,
+                elem,
+                inner_len,
+                depth - 1,
+                None,
+                rec_depth + 1,
+            );
             rt.shadow.pop_to(saved);
             res?;
         } else {
-            push_array_elem(rt, target_ref, elem);
+            push_array_elem_bounded(rt, target_ref, elem)?;
         }
     }
     Ok(())
@@ -6104,28 +6170,8 @@ fn format_int_radix(n: i64, radix: u32) -> String {
 }
 
 fn create_array_iterator(rt: &mut Runtime, this_arg: JsValue, kind: IterKind) -> JsResult<JsValue> {
-    if this_arg.is_nullish() {
-        rt.throw_type_error("Cannot convert undefined or null to object");
-        return Err(JsThrow);
-    }
-    let target = if let Some(r) = this_arg.as_object_ref() {
-        r
-    } else {
-        let proto = if this_arg.is_number() {
-            rt.intrinsics.number_proto
-        } else if this_arg.is_string() {
-            rt.intrinsics.string_proto
-        } else if this_arg.is_bool() {
-            rt.intrinsics.boolean_proto
-        } else if this_arg.is_symbol() {
-            rt.intrinsics.symbol_proto
-        } else {
-            rt.intrinsics.object_proto
-        };
-        let mut boxed = JsObject::new_ordinary(Some(proto));
-        boxed.kind = ObjectKind::BoxedPrimitive(this_arg);
-        rt.heap.alloc_object(boxed)
-    };
+    let target_val = to_object_for_array_method(rt, this_arg)?;
+    let target = target_val.as_object_ref().unwrap();
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_iterator_proto));
     obj.kind = ObjectKind::BuiltinIterator(BuiltinIterator {
         target: Some(target),

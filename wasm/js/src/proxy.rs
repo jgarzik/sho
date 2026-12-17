@@ -474,6 +474,11 @@ pub fn mop_get_own_property_descriptor(
     key: SymId,
 ) -> JsResult<JsValue> {
     if !matches!(rt.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+        if let ObjectKind::HostObject(data) = rt.heap.get_object(obj_ref).kind
+            && let Some(desc) = rt.host_own_property_descriptor(obj_ref, data, key)?
+        {
+            return Ok(desc);
+        }
         return Ok(rt.get_own_property_descriptor(obj_ref, key));
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
@@ -690,7 +695,11 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
         if let ObjectKind::HostObject(data) = rt.heap.get_object(obj_ref).kind
             && let Some(has_fn) = rt.host_class_ops(data.class_id).and_then(|c| c.has)
         {
-            match has_fn(rt, obj_ref, data.payload, key)? {
+            let saved = rt.shadow.sp();
+            root_push(rt, JsValue::from_object(obj_ref))?;
+            let res = has_fn(rt, obj_ref, data.payload, key);
+            rt.shadow.pop_to(saved);
+            match res? {
                 crate::ext::HostPropResult::Handled(b) => return Ok(b),
                 crate::ext::HostPropResult::NotHandled => {}
             }

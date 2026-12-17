@@ -1122,7 +1122,8 @@ fn coerce_wasm_ref_val(
     val: Option<JsValue>,
 ) -> JsResult<JsValue> {
     match (vt, val) {
-        (WasmValType::ExternRef, None) => Ok(JsValue::NULL),
+        // Per WebAssembly JS Interface spec: DefaultValue(externref) is `ref.null extern` (`undefined`).
+        (WasmValType::ExternRef, None) => Ok(JsValue::UNDEFINED),
         (WasmValType::ExternRef, Some(v)) => Ok(v),
         (WasmValType::FuncRef, None) => Ok(JsValue::NULL),
         (WasmValType::FuncRef, Some(v)) if v.is_null() => Ok(JsValue::NULL),
@@ -1291,14 +1292,12 @@ fn coerce_wasm_global_val(
         WasmValType::I32 => {
             let n = match val {
                 None => 0,
-                Some(v) if v.is_undefined() => 0,
                 Some(v) => to_int32(rt.to_number(v)?),
             };
             Ok(JsValue::from_number(f64::from(n)))
         }
         WasmValType::I64 => match val {
             None => Ok(rt.alloc_bigint(crate::bigint::JsBigInt::zero())),
-            Some(v) if v.is_undefined() => Ok(rt.alloc_bigint(crate::bigint::JsBigInt::zero())),
             Some(v) => {
                 let bi = rt.to_bigint(v)?;
                 let v = match bi.as_int_n(64) {
@@ -1314,7 +1313,6 @@ fn coerce_wasm_global_val(
         WasmValType::F32 => {
             let n = match val {
                 None => 0.0,
-                Some(v) if v.is_undefined() => 0.0,
                 Some(v) => rt.to_number(v)? as f32 as f64,
             };
             Ok(JsValue::from_number(n))
@@ -1322,7 +1320,6 @@ fn coerce_wasm_global_val(
         WasmValType::F64 => {
             let n = match val {
                 None => 0.0,
-                Some(v) if v.is_undefined() => 0.0,
                 Some(v) => rt.to_number(v)?,
             };
             Ok(JsValue::from_number(n))
@@ -1366,7 +1363,7 @@ pub fn wasm_global_ctor(
     let sym_mut = rt.interner.intern("mutable");
     let mut_v = rt.get_property_sym(desc, sym_mut)?;
     let mutable = rt.to_boolean(mut_v);
-    let coerced = coerce_wasm_global_val(rt, val_type, init_val)?;
+    let coerced = coerce_wasm_global_val(rt, val_type, init_val.filter(|v| !v.is_undefined()))?;
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
     obj.kind = ObjectKind::WasmGlobal(WasmGlobalData {
         val_type,
@@ -1425,10 +1422,11 @@ fn unmarshal_wasm_val(rt: &mut Runtime, val: HostModuleVal) -> JsValue {
         HostModuleVal::I64(v) => rt.alloc_bigint(crate::bigint::JsBigInt::from_i64(v)),
         HostModuleVal::F32(v) => JsValue::from_number(f64::from(v)),
         HostModuleVal::F64(v) => JsValue::from_number(v),
-        HostModuleVal::ExternRef(None) => JsValue::NULL,
-        HostModuleVal::ExternRef(Some(handle)) => {
-            rt.lookup_wasm_externref(handle).unwrap_or(JsValue::NULL)
-        }
+        // Per WebAssembly JS Interface spec: `ToJSValue(ref.null extern)` is `undefined`.
+        HostModuleVal::ExternRef(None) => JsValue::UNDEFINED,
+        HostModuleVal::ExternRef(Some(handle)) => rt
+            .lookup_wasm_externref(handle)
+            .unwrap_or(JsValue::UNDEFINED),
         HostModuleVal::FuncRef(None) => JsValue::NULL,
         HostModuleVal::FuncRef(Some(slot)) => rt
             .wasm_funcref_wrappers
@@ -1470,7 +1468,8 @@ pub fn call_wasm_export_fn(
             WasmValType::F32 => HostModuleVal::F32(rt.to_number(a)? as f32),
             WasmValType::F64 => HostModuleVal::F64(rt.to_number(a)?),
             WasmValType::ExternRef => {
-                if a.is_null() {
+                // Per WebAssembly JS Interface spec: `ToWebAssemblyValue(undefined, externref)` is `ref.null extern`.
+                if a.is_undefined() {
                     HostModuleVal::ExternRef(None)
                 } else {
                     HostModuleVal::ExternRef(Some(rt.intern_wasm_externref(a)?))
@@ -1483,7 +1482,11 @@ pub fn call_wasm_export_fn(
                     && let ObjectKind::Function(JsFunction::WasmExportFn { table_slot, .. }) =
                         &rt.heap.get_object(r).kind
                 {
-                    HostModuleVal::FuncRef(Some(*table_slot))
+                    let slot = *table_slot;
+                    // Root any exported function passed into Wasm so it stays alive while
+                    // Wasm may retain the funcref across GC cycles.
+                    let _ = rt.intern_wasm_externref(a)?;
+                    HostModuleVal::FuncRef(Some(slot))
                 } else {
                     rt.throw_type_error(
                         "WebAssembly funcref argument must be null or an exported function",

@@ -743,7 +743,11 @@ impl Runtime {
         payload: u64,
         proto: Option<GcRef>,
     ) -> GcRef {
-        self.maybe_gc();
+        if let Some(p) = proto {
+            self.maybe_gc_with_extra(&[], &[p]);
+        } else {
+            self.maybe_gc();
+        }
         let mut obj = JsObject::new_ordinary(proto);
         obj.kind = ObjectKind::HostObject(HostObjectData { class_id, payload });
         self.heap.alloc_object(obj)
@@ -784,7 +788,9 @@ impl Runtime {
         arity: u32,
         is_constructor: bool,
     ) -> GcRef {
-        self.maybe_gc();
+        // Allocate `name_val` BEFORE `heap.alloc_object` so `maybe_gc()` cannot
+        // sweep the newly allocated function object while it is unrooted.
+        let name_val = self.alloc_string(name);
         let name_sym = self.interner.intern(name);
         let obj = JsObject::new_function(
             Some(self.intrinsics.function_proto),
@@ -802,7 +808,6 @@ impl Runtime {
             JsValue::from_number(f64::from(arity)),
             PropertyAttrs::new(false, false, true),
         );
-        let name_val = self.alloc_string(name);
         self.define_own_data_property(
             r,
             SYM_NAME,
@@ -810,6 +815,83 @@ impl Runtime {
             PropertyAttrs::new(false, false, true),
         );
         r
+    }
+
+    /// Queries a `HostObject`'s dynamic `has` + `get` hooks to synthesize an
+    /// own property descriptor for `Object.hasOwn`, `hasOwnProperty`, and
+    /// `Object.getOwnPropertyDescriptor` when `key` is not in the ordinary shape.
+    pub fn host_own_property_descriptor(
+        &mut self,
+        obj_ref: GcRef,
+        data: HostObjectData,
+        key: SymId,
+    ) -> JsResult<Option<JsValue>> {
+        let shape = self.heap.get_object(obj_ref).shape;
+        if self.shapes.lookup(shape, key).is_some() {
+            return Ok(None);
+        }
+        let Some(has_fn) = self
+            .host_classes
+            .get(data.class_id.0 as usize)
+            .and_then(|c| c.has)
+        else {
+            return Ok(None);
+        };
+        let obj_val = JsValue::from_object(obj_ref);
+        let saved = self.shadow.sp();
+        if self.shadow.push(obj_val).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = (|| -> JsResult<Option<JsValue>> {
+            let present = match has_fn(self, obj_ref, data.payload, key)? {
+                HostPropResult::Handled(b) => b,
+                HostPropResult::NotHandled => false,
+            };
+            if !present {
+                return Ok(None);
+            }
+            let val = if let Some(get_fn) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.get)
+            {
+                match get_fn(self, obj_ref, data.payload, key, obj_val)? {
+                    HostPropResult::Handled(v) => v,
+                    HostPropResult::NotHandled => JsValue::UNDEFINED,
+                }
+            } else {
+                JsValue::UNDEFINED
+            };
+            if self.shadow.push(val).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let d = self.alloc_ordinary_object();
+            let dr = d.as_object_ref().unwrap();
+            self.define_own_data_property(dr, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+            self.define_own_data_property(
+                dr,
+                SYM_WRITABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                dr,
+                SYM_ENUMERABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                dr,
+                SYM_CONFIGURABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            Ok(Some(d))
+        })();
+        self.shadow.pop_to(saved);
+        res
     }
 
     /// Installs runtime-wide external GC and script checkpoint hooks.
@@ -1527,6 +1609,21 @@ impl Runtime {
                         ));
                     }
                 }
+                ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                    if let Some(key_str) = self.interner.try_get(key)
+                        && let Some(idx) = parse_array_index_str(key_str)
+                    {
+                        let s_ref = inner.as_string_ref().unwrap();
+                        let ch = self
+                            .heap
+                            .get_string(s_ref)
+                            .code_unit_at(idx)
+                            .map(crate::js_string::JsString::from_code_unit);
+                        if let Some(ch_s) = ch {
+                            return Ok(self.alloc_string(ch_s));
+                        }
+                    }
+                }
                 ObjectKind::HostObject(data) => {
                     let data = *data;
                     if let Some(get_fn) = self
@@ -1534,7 +1631,15 @@ impl Runtime {
                         .get(data.class_id.0 as usize)
                         .and_then(|c| c.get)
                     {
-                        match get_fn(self, obj_ref, data.payload, key, receiver)? {
+                        let saved = self.shadow.sp();
+                        if self.shadow.push(val).is_none() || self.shadow.push(receiver).is_none() {
+                            self.shadow.pop_to(saved);
+                            self.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        let hook_res = get_fn(self, obj_ref, data.payload, key, receiver);
+                        self.shadow.pop_to(saved);
+                        match hook_res? {
                             HostPropResult::Handled(v) => return Ok(v),
                             HostPropResult::NotHandled => {}
                         }
@@ -1562,7 +1667,17 @@ impl Runtime {
                     .get(data.class_id.0 as usize)
                     .and_then(|c| c.get)
             {
-                match get_fn(self, obj_ref, data.payload, key, receiver)? {
+                let saved = self.shadow.sp();
+                if self.shadow.push(JsValue::from_object(obj_ref)).is_none()
+                    || self.shadow.push(receiver).is_none()
+                {
+                    self.shadow.pop_to(saved);
+                    self.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let hook_res = get_fn(self, obj_ref, data.payload, key, receiver);
+                self.shadow.pop_to(saved);
+                match hook_res? {
                     HostPropResult::Handled(v) => return Ok(v),
                     HostPropResult::NotHandled => {}
                 }
@@ -1732,7 +1847,18 @@ impl Runtime {
                 .get(data.class_id.0 as usize)
                 .and_then(|c| c.set)
         {
-            match set_fn(self, obj_ref, data.payload, key, new_val, receiver, strict)? {
+            let saved = self.shadow.sp();
+            if self.shadow.push(val).is_none()
+                || self.shadow.push(new_val).is_none()
+                || self.shadow.push(receiver).is_none()
+            {
+                self.shadow.pop_to(saved);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let hook_res = set_fn(self, obj_ref, data.payload, key, new_val, receiver, strict);
+            self.shadow.pop_to(saved);
+            match hook_res? {
                 HostPropResult::Handled(ok) => {
                     if !ok && strict {
                         let k = self.format_key(key);
@@ -2112,7 +2238,14 @@ impl Runtime {
                 .get(data.class_id.0 as usize)
                 .and_then(|c| c.delete)
         {
-            match del_fn(self, obj_ref, data.payload, key, strict)? {
+            let saved = self.shadow.sp();
+            if self.shadow.push(val).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let hook_res = del_fn(self, obj_ref, data.payload, key, strict);
+            self.shadow.pop_to(saved);
+            match hook_res? {
                 HostPropResult::Handled(ok) => {
                     if !ok && strict {
                         let k = self.format_key(key);
@@ -2575,7 +2708,14 @@ impl Runtime {
                     .get(data.class_id.0 as usize)
                     .and_then(|c| c.own_keys)
                 {
-                    host_own_keys = own_keys_fn(self, obj_ref, data.payload)?;
+                    let saved = self.shadow.sp();
+                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let res = own_keys_fn(self, obj_ref, data.payload);
+                    self.shadow.pop_to(saved);
+                    host_own_keys = res?;
                 }
             }
             _ => {}
@@ -2654,19 +2794,20 @@ impl Runtime {
             }
             return Ok(out);
         }
-        let mut keys = Vec::new();
+        let mut idx_keys: Vec<(usize, JsString)> = Vec::new();
+        let mut str_keys: Vec<JsString> = Vec::new();
         let mut host_syms = Vec::new();
         match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
                 for (i, v) in elems.iter().enumerate() {
                     if !v.is_empty() {
-                        keys.push(JsString::from(i.to_string()));
+                        idx_keys.push((i, JsString::from(i.to_string())));
                     }
                 }
             }
             ObjectKind::TypedArray(ta) => {
                 for i in 0..ta.length {
-                    keys.push(JsString::from(i.to_string()));
+                    idx_keys.push((i, JsString::from(i.to_string())));
                 }
             }
             ObjectKind::HostObject(data) => {
@@ -2676,17 +2817,31 @@ impl Runtime {
                     .get(data.class_id.0 as usize)
                     .and_then(|c| c.own_keys)
                 {
-                    host_syms = own_keys_fn(self, obj_ref, data.payload)?;
+                    let saved = self.shadow.sp();
+                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let res = own_keys_fn(self, obj_ref, data.payload);
+                    self.shadow.pop_to(saved);
+                    host_syms = res?;
                 }
             }
             _ => {}
         }
         for sym in host_syms {
-            if !sym.is_symbol() {
-                let js_s = self.interner.get_js_string(sym);
-                if !keys.contains(&js_s) {
-                    keys.push(js_s);
+            if sym.is_symbol() {
+                continue;
+            }
+            let js_s = self.interner.get_js_string(sym);
+            if let Some(s) = self.interner.try_get(sym)
+                && let Some(idx) = parse_array_index_str(s)
+            {
+                if !idx_keys.iter().any(|&(i, _)| i == idx) {
+                    idx_keys.push((idx, js_s));
                 }
+            } else if !str_keys.contains(&js_s) {
+                str_keys.push(js_s);
             }
         }
         let obj = self.heap.get_object(obj_ref);
@@ -2700,11 +2855,21 @@ impl Runtime {
                     .is_some_and(|v| !v.is_empty())
             {
                 let js_s = self.interner.get_js_string(p.key);
-                if !keys.contains(&js_s) {
-                    keys.push(js_s);
+                if let Some(s) = self.interner.try_get(p.key)
+                    && let Some(idx) = parse_array_index_str(s)
+                {
+                    if !idx_keys.iter().any(|&(i, _)| i == idx) {
+                        idx_keys.push((idx, js_s));
+                    }
+                } else if !str_keys.contains(&js_s) {
+                    str_keys.push(js_s);
                 }
             }
         }
+        idx_keys.sort_by_key(|&(i, _)| i);
+        let mut keys = Vec::with_capacity(idx_keys.len() + str_keys.len());
+        keys.extend(idx_keys.into_iter().map(|(_, s)| s));
+        keys.extend(str_keys);
         Ok(keys)
     }
 
@@ -6904,9 +7069,24 @@ impl Runtime {
             self.shadow.pop_to(saved_sp);
             self.pending_exception = saved_exc;
         }
-        // ECMA-262 ClearKeptObjects at end of execution turn / job drain.
+        // ECMA-262 ClearKeptObjects at end of execution turn / job drain,
+        // then run host checkpoint hook (draining any newly queued microtasks
+        // within the same turn budget and preserving `pending_exception`).
         self.kept_objects.clear();
-        let _ = self.run_checkpoint();
+        if self.host_hooks.on_checkpoint.is_some() && !self.in_checkpoint {
+            let saved_sp = self.shadow.sp();
+            let saved_exc = self.pending_exception;
+            if self.shadow.push(saved_exc).is_some() {
+                self.pending_exception = JsValue::UNDEFINED;
+                let _ = self.run_checkpoint();
+                self.pending_exception = JsValue::UNDEFINED;
+                if !self.microtasks.is_empty() && executed < MAX_MICROTASKS_PER_TURN {
+                    self.drain_microtasks();
+                }
+                self.pending_exception = saved_exc;
+            }
+            self.shadow.pop_to(saved_sp);
+        }
     }
 
     #[inline]
