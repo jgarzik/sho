@@ -1299,7 +1299,7 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
             if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
                 if i + 1 < count {
-                    host_stash_cqes(&cqes[i + 1..count]);
+                    host_unstash_cqes_front(&cqes[i + 1..count]);
                 }
                 if let Some(ud) = armed_ud
                     && !saw_timer
@@ -1540,4 +1540,61 @@ pub fn arm_ipc_recv(
     on_complete: AsyncIoCallback,
 ) -> u64 {
     arm_ipc_recv_with_size(rt, ipc_handle, refed, 64 * 1024, on_complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop_callback(
+        _rt: &mut Runtime,
+        _ud: u64,
+        _cqe: GuestCqe,
+        _op: &mut PendingAsyncOp,
+    ) -> JsResult<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn submit_async_op_stashes_synthetic_error_cqe_on_negative_ring_enter() {
+        // Drain any leftover stashed CQEs from prior tests on this thread.
+        let mut drained = Vec::new();
+        host_drain_stashed_cqes(&mut drained);
+
+        let mut rt = Runtime::new();
+        rt.node = Some(Box::new(NodeState::from_boot(NodeBootConfig::default())));
+
+        let op = PendingAsyncOp {
+            user_data: 0,
+            refed: true,
+            multishot: false,
+            buf: Box::new([]),
+            aux_buf: Box::new([]),
+            desc: Box::new([]),
+            js_cb: JsValue::UNDEFINED,
+            js_aux: JsValue::UNDEFINED,
+            js_extra: JsValue::UNDEFINED,
+            tag: 0,
+            on_complete: noop_callback,
+        };
+
+        // On non-wasm32 host tests, `host_ring_enter` returns `RING_ECLOSED` (< 0).
+        let ud = submit_async_op(&mut rt, GuestSqe::default(), op);
+        assert_ne!(ud, 0, "submit_async_op must return the allocated user_data");
+        assert!(
+            rt.node
+                .as_ref()
+                .expect("node state present")
+                .async_ops
+                .contains_key(&ud),
+            "pending op must remain registered so the synthetic error CQE can dispatch it"
+        );
+
+        let mut stashed = Vec::new();
+        host_drain_stashed_cqes(&mut stashed);
+        assert_eq!(stashed.len(), 1);
+        assert_eq!(stashed[0].user_data, ud);
+        assert_eq!(stashed[0].status, RING_ECLOSED);
+        assert_eq!(stashed[0].aux, 0);
+    }
 }

@@ -544,9 +544,7 @@ pub(super) fn handle_guest_proc_kill(caps: &Arc<Mutex<CapTable>>, sqe: &GuestSqe
             aux: 0,
         };
     }
-    let (pidfd, _pid, _reaped) = match caps
-        .lock()
-        .unwrap()
+    let (pidfd, _pid, _reaped) = match lock_unpoisoned(caps)
         .get_process(CapHandle::from_raw(sqe.handle), Rights::PROC_KILL)
     {
         Ok(v) => v,

@@ -662,10 +662,7 @@ impl WorkerIoCtx {
                 } else {
                     // SAFETY: `IORING_OP_SOCKET` succeeded and returned a fresh socket fd.
                     let owned = unsafe { OwnedFd::from_raw_fd(cqe.res) };
-                    match entry
-                        .caps
-                        .lock()
-                        .unwrap()
+                    match lock_unpoisoned(&entry.caps)
                         .insert_socket_fd(owned, domain, sock_type, rights)
                     {
                         Ok(h) => {

@@ -1455,6 +1455,41 @@ assert.strictEqual(invokeWithChildFn((childCb) => childCb(41)), 42);
 // Deeper nested re-entrancy: parent -> child -> parent -> child -> parent.
 const deep = sr.evaluate('(p) => p((c) => p(() => c + 10))');
 assert.strictEqual(deep((f) => f(5)), 15);
+// Re-entrant length/name getter on child callable arg and nested returned fn (no aliasing UB).
+let getterCalls = 0;
+const getterReentry = sr.evaluate(`(p, ping) => {
+  const g = (x) => x * 2;
+  Object.defineProperty(g, 'length', { get() { ping(1); return 1; } });
+  Object.defineProperty(g, 'name', { get() { ping(2); return 'g'; } });
+  return p(g);
+}`);
+assert.strictEqual(
+  getterReentry(
+    (childFn) => childFn(21),
+    (n) => { getterCalls += n; },
+  ),
+  42,
+);
+assert.strictEqual(getterCalls, 3);
+const nestedReturnGetter = sr.evaluate(`(p, ping) => p(() => {
+  const inner = (x) => x + 7;
+  Object.defineProperty(inner, 'length', { get() { ping(10); return 1; } });
+  return inner;
+})`);
+const wrappedInner = nestedReturnGetter(
+  (makeInner) => makeInner(),
+  (n) => { getterCalls += n; },
+);
+assert.strictEqual(wrappedInner(5), 12);
+
+// assert.throws edge cases: non-matching ES6 Error subclass and null-prototype predicate.
+class CustomError extends Error {}
+assert.throws(() => {
+  assert.throws(() => { throw new TypeError('wrong'); }, CustomError);
+}, assert.AssertionError);
+function nullProtoPred(err) { return err.message === 'ok'; }
+nullProtoPred.prototype = null;
+assert.throws(() => { throw new Error('ok'); }, nullProtoPred);
 
 // Finding #2: single TLS write > 4 MiB (5 MiB POST upload) succeeds cleanly.
 (async () => {

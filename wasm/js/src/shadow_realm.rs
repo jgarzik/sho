@@ -117,6 +117,7 @@ fn wrapped_fn_meta(rt: &mut Runtime, target: GcRef) -> (f64, String) {
         .and_then(|v| v.as_number())
         .filter(|n| n.is_finite() && *n >= 0.0)
         .map_or(0.0, f64::trunc);
+    rt.pending_exception = JsValue::UNDEFINED;
     let name = rt
         .get_property_sym(target_val, SYM_NAME)
         .ok()
@@ -165,7 +166,13 @@ fn wrap_from_child(
         && let Some(target_ref) = val.as_object_ref()
     {
         let export_slot = child_rt.alloc_realm_export(target_ref);
+        // Clear `parent_realm_ptr` across `wrapped_fn_meta` so a child getter on
+        // `length`/`name` cannot re-enter `call_wrapped_parent_fn` and form a
+        // second simultaneous `&mut Runtime` to `parent_rt` while `parent_rt`
+        // is already exclusively borrowed here.
+        let saved_parent = std::mem::replace(&mut child_rt.parent_realm_ptr, std::ptr::null_mut());
         let (len, name) = wrapped_fn_meta(child_rt, target_ref);
+        child_rt.parent_realm_ptr = saved_parent;
         let saved = parent_rt.shadow.sp();
         if parent_rt
             .shadow
@@ -617,9 +624,47 @@ pub fn call_wrapped_parent_fn(
         return Err(JsThrow);
     }
     let parent_ptr = child_rt.parent_realm_ptr;
+    let active_ctx = child_rt.active_realm_ctx;
+
+    // Pre-pass arguments purely inside `child_rt` BEFORE creating any
+    // `&mut Runtime` borrow of `parent_ptr`: `wrapped_fn_meta` executes JS
+    // getters (`length`/`name`) on callable child arguments, which may
+    // legitimately re-enter `call_wrapped_parent_fn`. Doing the pre-pass first
+    // ensures zero live `&mut Runtime` aliases to `parent` during getter execution.
+    enum PreparedArg {
+        Primitive(JsValue),
+        ChildCallable {
+            target_ref: GcRef,
+            len: f64,
+            name: String,
+        },
+    }
+    let mut prepared_args = Vec::with_capacity(args.len());
+    for &a in args {
+        if !a.is_object() {
+            prepared_args.push(PreparedArg::Primitive(a));
+        } else if child_rt.is_callable(a)
+            && let Some(target_ref) = a.as_object_ref()
+            && active_ctx.is_some()
+        {
+            let (len, name) = wrapped_fn_meta(child_rt, target_ref);
+            prepared_args.push(PreparedArg::ChildCallable {
+                target_ref,
+                len,
+                name,
+            });
+        } else {
+            child_rt.throw_type_error(
+                "WrappedFunction cannot transfer non-callable object to parent realm",
+            );
+            return Err(JsThrow);
+        }
+    }
+
     // SAFETY: `child_rt` was taken out of `parent.shadow_realms` before entering
-    // child execution, and no other `&mut Runtime` to `parent` is live while the
-    // child is running. `parent` and `child_rt` are strictly disjoint allocations.
+    // child execution, all child-side JS execution (including `wrapped_fn_meta`)
+    // has finished above, and no other `&mut Runtime` to `parent` is live while
+    // the child is running. `parent` and `child_rt` are strictly disjoint allocations.
     let parent = unsafe { &mut *parent_ptr };
     let Some(target_in_parent) = parent
         .realm_exports
@@ -634,55 +679,63 @@ pub fn call_wrapped_parent_fn(
     // Push each transferred argument onto `parent.shadow` via an RAII scope
     // so GC triggered by a later argument cannot sweep an earlier one and any
     // early error return automatically restores `parent.shadow`.
-    let active_ctx = child_rt.active_realm_ctx;
     let call_res: Result<JsValue, String> = {
         let mut parent_scope = parent.shadow_scope();
-        let mut wrapped_args = Vec::with_capacity(args.len());
-        for &a in args {
-            let transferred = match transfer_primitive(child_rt, &mut parent_scope, a) {
-                Ok(Some(p)) => p,
-                Ok(None) => {
-                    if child_rt.is_callable(a)
-                        && let Some(target_ref) = a.as_object_ref()
-                        && let Some((realm_obj, realm_id)) = active_ctx
-                    {
-                        let child_slot = child_rt.alloc_realm_export(target_ref);
-                        let (len, name) = wrapped_fn_meta(child_rt, target_ref);
-                        if parent_scope.root(JsValue::from_object(realm_obj)).is_err() {
-                            child_rt.free_realm_export(child_slot);
-                            parent_scope.pending_exception = JsValue::UNDEFINED;
-                            child_rt.throw_range_error("Maximum call stack size exceeded");
+        let mut wrapped_args = Vec::with_capacity(prepared_args.len());
+        for arg in prepared_args {
+            let transferred = match arg {
+                PreparedArg::Primitive(a) => {
+                    match transfer_primitive(child_rt, &mut parent_scope, a) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => {
+                            child_rt.throw_type_error(
+                            "WrappedFunction cannot transfer non-callable object to parent realm",
+                        );
                             return Err(JsThrow);
                         }
-                        alloc_wrapped_fn(
-                            &mut parent_scope,
-                            JsFunction::WrappedRealmFn {
-                                realm_obj,
-                                realm_id,
-                                export_slot: child_slot,
-                            },
-                            len,
-                            &name,
-                        )
-                    } else {
+                        Err(JsThrow) => {
+                            let exc = parent_scope.pending_exception;
+                            parent_scope.pending_exception = JsValue::UNDEFINED;
+                            let msg = parent_scope.format_display(exc);
+                            if msg.starts_with("RangeError") {
+                                child_rt.throw_range_error(&msg);
+                            } else {
+                                child_rt.throw_type_error(&format!(
+                                    "WrappedFunction argument transfer failed: {msg}"
+                                ));
+                            }
+                            return Err(JsThrow);
+                        }
+                    }
+                }
+                PreparedArg::ChildCallable {
+                    target_ref,
+                    len,
+                    name,
+                } => {
+                    let Some((realm_obj, realm_id)) = active_ctx else {
                         child_rt.throw_type_error(
                             "WrappedFunction cannot transfer non-callable object to parent realm",
                         );
                         return Err(JsThrow);
+                    };
+                    let child_slot = child_rt.alloc_realm_export(target_ref);
+                    if parent_scope.root(JsValue::from_object(realm_obj)).is_err() {
+                        child_rt.free_realm_export(child_slot);
+                        parent_scope.pending_exception = JsValue::UNDEFINED;
+                        child_rt.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
                     }
-                }
-                Err(JsThrow) => {
-                    let exc = parent_scope.pending_exception;
-                    parent_scope.pending_exception = JsValue::UNDEFINED;
-                    let msg = parent_scope.format_display(exc);
-                    if msg.starts_with("RangeError") {
-                        child_rt.throw_range_error(&msg);
-                    } else {
-                        child_rt.throw_type_error(&format!(
-                            "WrappedFunction argument transfer failed: {msg}"
-                        ));
-                    }
-                    return Err(JsThrow);
+                    alloc_wrapped_fn(
+                        &mut parent_scope,
+                        JsFunction::WrappedRealmFn {
+                            realm_obj,
+                            realm_id,
+                            export_slot: child_slot,
+                        },
+                        len,
+                        &name,
+                    )
                 }
             };
             if parent_scope.root(transferred).is_err() {

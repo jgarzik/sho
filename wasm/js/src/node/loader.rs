@@ -143,79 +143,53 @@ fn try_file(rt: &Runtime, base: &str, is_esm: bool) -> Option<String> {
     None
 }
 
-fn try_directory(
-    rt: &mut Runtime,
-    dir: &str,
-    conds: &[String],
-    is_esm: bool,
-    respect_exports: bool,
-) -> Option<String> {
-    let norm = normalize_posix_path(dir);
-    let pkg_json_path = if norm == "/" {
-        "/package.json".to_owned()
-    } else {
-        format!("{norm}/package.json")
-    };
-    if let Some(text) = read_text_file(rt, &pkg_json_path) {
-        match resolve_pkg_json_target(rt, &text, ".", conds, respect_exports) {
-            PkgTarget::ExportsMatch(target) => {
-                let rel = target.strip_prefix("./").unwrap_or(&target);
-                let joined = normalize_posix_path(&format!("{norm}/{rel}"));
-                if !is_within_dir(&norm, &joined) {
-                    return None;
-                }
-                if let Some(hit) = try_file(rt, &joined, is_esm) {
-                    return Some(hit);
-                }
-                let idx = format!("{joined}/index");
-                if is_within_dir(&norm, &idx)
-                    && let Some(hit) = try_file(rt, &idx, is_esm)
-                {
-                    return Some(hit);
-                }
-                return None;
-            }
-            PkgTarget::NotExported => {
-                // Enforce `package.json` `"exports"` encapsulation: never fall
-                // through to `main` or `index.*` when `"exports"` is active.
-                return None;
-            }
-            PkgTarget::Main(target) => {
-                // Node.js DEP0128: if `"main"` points at a missing file (and
-                // `"exports"` is not active), fall through to `index.*`.
-                let rel = target.strip_prefix("./").unwrap_or(&target);
-                let joined = normalize_posix_path(&format!("{norm}/{rel}"));
-                if is_within_dir(&norm, &joined) {
-                    if let Some(hit) = try_file(rt, &joined, is_esm) {
-                        return Some(hit);
-                    }
-                    let idx = format!("{joined}/index");
-                    if is_within_dir(&norm, &idx)
-                        && let Some(hit) = try_file(rt, &idx, is_esm)
-                    {
-                        return Some(hit);
-                    }
-                }
-            }
-            PkgTarget::None => {}
-        }
-    }
+fn try_directory_index(rt: &mut Runtime, norm_dir: &str, is_esm: bool) -> Option<String> {
     let indices: &[&str] = if is_esm {
         &["index.mjs", "index.js", "index.cjs", "index.json"]
     } else {
         &["index.js", "index.cjs", "index.json", "index.wasm"]
     };
     for idx in indices {
-        let cand = if norm == "/" {
+        let cand = if norm_dir == "/" {
             format!("/{idx}")
         } else {
-            format!("{norm}/{idx}")
+            format!("{norm_dir}/{idx}")
         };
         if path_is_file(rt, &cand) {
             return Some(canonicalize_resolved(rt, cand));
         }
     }
     None
+}
+
+fn try_directory(rt: &mut Runtime, dir: &str, conds: &[String], is_esm: bool) -> Option<String> {
+    let norm = normalize_posix_path(dir);
+    let pkg_json_path = if norm == "/" {
+        "/package.json".to_owned()
+    } else {
+        format!("{norm}/package.json")
+    };
+    if let Some(text) = read_text_file(rt, &pkg_json_path)
+        && let PkgTarget::Main(target) = resolve_pkg_json_target(rt, &text, ".", conds, false)
+    {
+        // Relative/absolute directory loads (`LOAD_AS_DIRECTORY`) ignore
+        // `"exports"` and consult `"main"`, falling through to `index.*`
+        // if `"main"` points to a missing file (matching Node.js DEP0128).
+        let rel = target.strip_prefix("./").unwrap_or(&target);
+        let joined = normalize_posix_path(&format!("{norm}/{rel}"));
+        if is_within_dir(&norm, &joined) {
+            if let Some(hit) = try_file(rt, &joined, is_esm) {
+                return Some(hit);
+            }
+            let idx = format!("{joined}/index");
+            if is_within_dir(&norm, &idx)
+                && let Some(hit) = try_file(rt, &idx, is_esm)
+            {
+                return Some(hit);
+            }
+        }
+    }
+    try_directory_index(rt, &norm, is_esm)
 }
 
 fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
@@ -451,16 +425,17 @@ fn resolve_package_entry(
         }
     }
     if subpath == "." {
+        // `pkg_dir/package.json` ("exports" and "main") was already checked above;
+        // fall directly through to `pkg_dir` file/index lookup without re-parsing.
         Ok(try_file(rt, pkg_dir, is_esm)
-            .or_else(|| try_directory(rt, pkg_dir, conds, is_esm, false)))
+            .or_else(|| try_directory_index(rt, &normalize_posix_path(pkg_dir), is_esm)))
     } else {
         let rel = subpath.strip_prefix("./").unwrap_or(subpath);
         let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
         if !is_within_dir(pkg_dir, &joined) {
             return Ok(None);
         }
-        Ok(try_file(rt, &joined, is_esm)
-            .or_else(|| try_directory(rt, &joined, conds, is_esm, false)))
+        Ok(try_file(rt, &joined, is_esm).or_else(|| try_directory(rt, &joined, conds, is_esm)))
     }
 }
 
@@ -754,8 +729,8 @@ fn resolve_module_inner(
         } else {
             normalize_posix_path(&format!("{base_dir}/{spec}"))
         };
-        if let Some(hit) = try_file(rt, &joined, is_esm)
-            .or_else(|| try_directory(rt, &joined, &conds, is_esm, false))
+        if let Some(hit) =
+            try_file(rt, &joined, is_esm).or_else(|| try_directory(rt, &joined, &conds, is_esm))
         {
             return Ok(hit);
         }

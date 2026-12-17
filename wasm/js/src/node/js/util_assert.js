@@ -158,8 +158,14 @@
     if (expected === undefined || expected === null) return true;
     if (expected instanceof RegExp) return expected.test(String(err && err.message !== undefined ? err.message : err));
     if (typeof expected === 'function') {
-      if (expected.prototype !== undefined && err instanceof expected) return true;
-      return Boolean(expected(err));
+      const proto = expected.prototype;
+      if (proto !== null && (typeof proto === 'object' || typeof proto === 'function') && err instanceof expected) {
+        return true;
+      }
+      if (expected === Error || Object.prototype.isPrototypeOf.call(Error, expected)) {
+        return false;
+      }
+      return expected.call({}, err) === true;
     }
     if (typeof expected === 'object') {
       for (const k of Object.keys(expected)) {

@@ -268,9 +268,7 @@ pub(super) fn handle_guest_net_bind(
 }
 
 pub(super) fn handle_guest_net_listen(caps: &Arc<Mutex<CapTable>>, sqe: &GuestSqe) -> GuestCqe {
-    let (fd, bound) = match caps
-        .lock()
-        .unwrap()
+    let (fd, bound) = match lock_unpoisoned(caps)
         .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_ACCEPT)
     {
         Ok((fd, _, _, bound)) => (fd, bound),
@@ -929,20 +927,17 @@ pub(super) fn handle_guest_net_sockopt(
     caps: &Arc<Mutex<CapTable>>,
     sqe: &GuestSqe,
 ) -> GuestCqe {
-    let (fd, _, _, _) = match caps
-        .lock()
-        .unwrap()
-        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_CTL)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return GuestCqe {
-                user_data: sqe.user_data,
-                status: cap_err_to_status(e),
-                aux: 0,
-            };
-        }
-    };
+    let (fd, _, _, _) =
+        match lock_unpoisoned(caps).get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_CTL) {
+            Ok(v) => v,
+            Err(e) => {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: cap_err_to_status(e),
+                    aux: 0,
+                };
+            }
+        };
     match sqe.flags {
         NET_SOCKOPT_SET => {
             let Some((level, optname)) = map_net_sockopt(sqe.arg) else {

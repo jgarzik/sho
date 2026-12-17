@@ -841,9 +841,7 @@ pub(super) fn handle_guest_wasm_ctl(
             let Some((table_addr, params, results)) = caller.table_func_sig(sqe.handle) else {
                 return err(RING_ENOENT, 0);
             };
-            let owning_mod_id = dynamic_code
-                .lock()
-                .unwrap()
+            let owning_mod_id = lock_unpoisoned(dynamic_code)
                 .slot_owner
                 .get(&(table_addr, sqe.handle))
                 .copied()

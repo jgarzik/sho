@@ -67,9 +67,7 @@ where
                 aux: 0,
             });
         }
-        ring_state
-            .lock()
-            .unwrap()
+        lock_unpoisoned(ring_state)
             .pending
             .push(PendingGuestSqe::AsyncIo {
                 user_data,
@@ -869,9 +867,7 @@ pub(super) fn handle_guest_fs_mkdir(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
-    let (base_fd, _, is_host_root) = match caps
-        .lock()
-        .unwrap()
+    let (base_fd, _, is_host_root) = match lock_unpoisoned(caps)
         .get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_CREATE)
     {
         Ok(v) => v,
@@ -1049,9 +1045,7 @@ pub(super) fn handle_guest_fs_unlink(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
-    let (base_fd, _, is_host_root) = match caps
-        .lock()
-        .unwrap()
+    let (base_fd, _, is_host_root) = match lock_unpoisoned(caps)
         .get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_DELETE)
     {
         Ok(v) => v,
