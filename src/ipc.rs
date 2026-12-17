@@ -1299,6 +1299,23 @@ impl CapTable {
         }
     }
 
+    /// Clones the `Arc<OwnedFd>` and `(domain, sock_type)` of a live socket capability.
+    pub(crate) fn get_socket(
+        &self,
+        handle: CapHandle,
+        required: Rights,
+    ) -> Result<(Arc<OwnedFd>, i32, i32), CapError> {
+        let slot = self.validate_slot(handle, required)?;
+        match slot.resource.as_ref().expect("checked present") {
+            CapResource::Socket {
+                fd,
+                domain,
+                sock_type,
+            } => Ok((Arc::clone(fd), *domain, *sock_type)),
+            _ => Err(CapError::WrongResourceType),
+        }
+    }
+
     /// Removes and returns an OS descriptor resource for explicit `OP_IO_CLOSE`.
     pub(crate) fn take_os_fd_for_close(
         &mut self,

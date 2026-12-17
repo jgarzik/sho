@@ -3,9 +3,12 @@
 
 use std::ffi::CString;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::ipc::NetPolicy;
 
 /// Linux x86-64 `openat2(2)` syscall number (`asm/unistd_64.h`).
 pub(crate) const SYS_OPENAT2: libc::c_long = 437;
@@ -315,6 +318,271 @@ pub(crate) fn read_dir_entries(
             seen += 1;
             count = count.saturating_add(1);
         }
+    }
+    Ok((out, count))
+}
+
+/// Decoded OS socket address with policy metadata.
+pub(crate) struct DecodedSockAddr {
+    pub storage: libc::sockaddr_storage,
+    pub len: libc::socklen_t,
+    pub target: SockTarget,
+}
+
+pub(crate) enum SockTarget {
+    Ip(IpAddr, u16),
+    Unix(PathBuf),
+}
+
+impl DecodedSockAddr {
+    pub fn check_connect(&self, policy: &NetPolicy, is_tcp: bool) -> bool {
+        match &self.target {
+            SockTarget::Ip(ip, port) => policy.allows_ip_connect(is_tcp, *ip, *port),
+            SockTarget::Unix(path) => policy.allows_unix_path(path),
+        }
+    }
+
+    pub fn check_bind(&self, policy: &NetPolicy, is_tcp: bool) -> bool {
+        match &self.target {
+            SockTarget::Ip(ip, port) => policy.allows_ip_bind(is_tcp, *ip, *port),
+            SockTarget::Unix(path) => policy.allows_unix_path(path),
+        }
+    }
+}
+
+/// Decodes `shoken`'s compact little-endian `SockAddrWire`:
+/// - `family = 1` (IPv4): `[1, 0, port_u16_le, ip0, ip1, ip2, ip3]` (8 bytes)
+/// - `family = 2` (IPv6): `[2, 0, port_u16_le, ip[16], (optional flowinfo_u32_le, scope_id_u32_le)]` (20 or 28 bytes)
+/// - `family = 3` (Unix): `[3, 0, path_len_u16_le, path_bytes...]` (4 + `path_len`, `1..=107` bytes, no NUL)
+pub(crate) fn decode_sockaddr_wire(bytes: &[u8]) -> Result<DecodedSockAddr, i32> {
+    if bytes.len() < 4 {
+        return Err(libc::EINVAL);
+    }
+    // SAFETY: `sockaddr_storage` is POD.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    match bytes[0] {
+        1 => {
+            if bytes.len() != 8 {
+                return Err(libc::EINVAL);
+            }
+            let port = u16::from_le_bytes([bytes[2], bytes[3]]);
+            let octets = [bytes[4], bytes[5], bytes[6], bytes[7]];
+            let sa = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: port.to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(octets),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `sockaddr_in` fits inside `sockaddr_storage`.
+            unsafe {
+                (&raw mut storage).cast::<libc::sockaddr_in>().write(sa);
+            }
+            Ok(DecodedSockAddr {
+                storage,
+                len: std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                target: SockTarget::Ip(IpAddr::V4(Ipv4Addr::from(octets)), port),
+            })
+        }
+        2 => {
+            if bytes.len() != 20 && bytes.len() != 28 {
+                return Err(libc::EINVAL);
+            }
+            let port = u16::from_le_bytes([bytes[2], bytes[3]]);
+            let ip_bytes: [u8; 16] = bytes[4..20].try_into().unwrap();
+            let (flowinfo, scope_id) = if bytes.len() == 28 {
+                (
+                    u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+                )
+            } else {
+                (0, 0)
+            };
+            let sa = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: port.to_be(),
+                sin6_flowinfo: flowinfo,
+                sin6_addr: libc::in6_addr { s6_addr: ip_bytes },
+                sin6_scope_id: scope_id,
+            };
+            // SAFETY: `sockaddr_in6` fits inside `sockaddr_storage`.
+            unsafe {
+                (&raw mut storage).cast::<libc::sockaddr_in6>().write(sa);
+            }
+            Ok(DecodedSockAddr {
+                storage,
+                len: std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                target: SockTarget::Ip(IpAddr::V6(Ipv6Addr::from(ip_bytes)), port),
+            })
+        }
+        3 => {
+            let path_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+            if path_len == 0 || path_len > 107 || bytes.len() != 4 + path_len {
+                return Err(libc::EINVAL);
+            }
+            let path_bytes = &bytes[4..4 + path_len];
+            if path_bytes.contains(&0) {
+                return Err(libc::EINVAL);
+            }
+            let path_str = std::str::from_utf8(path_bytes).map_err(|_| libc::EINVAL)?;
+            // SAFETY: `sockaddr_un` is POD.
+            let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (i, &b) in path_bytes.iter().enumerate() {
+                sa.sun_path[i] = b as libc::c_char;
+            }
+            let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_len + 1)
+                as libc::socklen_t;
+            // SAFETY: `sockaddr_un` fits inside `sockaddr_storage`.
+            unsafe {
+                (&raw mut storage).cast::<libc::sockaddr_un>().write(sa);
+            }
+            Ok(DecodedSockAddr {
+                storage,
+                len,
+                target: SockTarget::Unix(PathBuf::from(path_str)),
+            })
+        }
+        _ => Err(libc::EAFNOSUPPORT),
+    }
+}
+
+/// Encodes a Linux `sockaddr_storage` into `shoken`'s compact little-endian `SockAddrWire`.
+pub(crate) fn encode_sockaddr_wire(
+    storage: &libc::sockaddr_storage,
+    len: libc::socklen_t,
+) -> Vec<u8> {
+    match i32::from(storage.ss_family) {
+        libc::AF_INET if (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() => {
+            // SAFETY: Verified `ss_family == AF_INET` and `len >= sizeof(sockaddr_in)`.
+            let sa =
+                unsafe { *(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            let port = u16::from_be(sa.sin_port);
+            let octets = sa.sin_addr.s_addr.to_ne_bytes();
+            let mut out = Vec::with_capacity(8);
+            out.push(1u8);
+            out.push(0u8);
+            out.extend_from_slice(&port.to_le_bytes());
+            out.extend_from_slice(&octets);
+            out
+        }
+        libc::AF_INET6 if (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: Verified `ss_family == AF_INET6` and `len >= sizeof(sockaddr_in6)`.
+            let sa =
+                unsafe { *(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
+            let port = u16::from_be(sa.sin6_port);
+            let mut out = Vec::with_capacity(28);
+            out.push(2u8);
+            out.push(0u8);
+            out.extend_from_slice(&port.to_le_bytes());
+            out.extend_from_slice(&sa.sin6_addr.s6_addr);
+            out.extend_from_slice(&sa.sin6_flowinfo.to_le_bytes());
+            out.extend_from_slice(&sa.sin6_scope_id.to_le_bytes());
+            out
+        }
+        libc::AF_UNIX => {
+            let sun_off = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+            let raw_len = (len as usize).saturating_sub(sun_off);
+            // SAFETY: Verified `ss_family == AF_UNIX`.
+            let sa =
+                unsafe { *(storage as *const libc::sockaddr_storage).cast::<libc::sockaddr_un>() };
+            let max_scan = raw_len.min(sa.sun_path.len());
+            let mut bytes = Vec::with_capacity(max_scan);
+            for &c in &sa.sun_path[..max_scan] {
+                if c == 0 {
+                    break;
+                }
+                bytes.push(c as u8);
+            }
+            let mut out = Vec::with_capacity(4 + bytes.len());
+            out.push(3u8);
+            out.push(0u8);
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&bytes);
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Resolves `host` via `libc::getaddrinfo(3)` (honoring `/etc/nsswitch.conf`,
+/// `/etc/hosts`, `systemd-resolved`, and RFC 6724 ordering), encoding resolved
+/// addresses as concatenated `SockAddrWire` records up to `max_bytes`.
+pub(crate) fn resolve_dns_blocking(
+    host: &str,
+    port: u16,
+    family_hint: u16,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, u32), i32> {
+    let chost = CString::new(host).map_err(|_| libc::EINVAL)?;
+    // SAFETY: `addrinfo` is POD.
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_family = match family_hint {
+        1 => libc::AF_INET,
+        2 => libc::AF_INET6,
+        _ => libc::AF_UNSPEC,
+    };
+    hints.ai_socktype = libc::SOCK_STREAM;
+    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: Valid NUL-terminated `chost`, `hints`, and output pointer `res`.
+    let rc = unsafe { libc::getaddrinfo(chost.as_ptr(), std::ptr::null(), &hints, &mut res) };
+    if rc != 0 {
+        let errno = match rc {
+            libc::EAI_AGAIN => libc::EAGAIN,
+            libc::EAI_MEMORY => libc::ENOMEM,
+            libc::EAI_FAMILY => libc::EAFNOSUPPORT,
+            libc::EAI_NONAME | libc::EAI_NODATA => libc::ENOENT,
+            libc::EAI_SYSTEM => io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO),
+            _ => libc::EIO,
+        };
+        return Err(errno);
+    }
+    struct AddrInfoGuard(*mut libc::addrinfo);
+    impl Drop for AddrInfoGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Pointer returned by `getaddrinfo`.
+                unsafe { libc::freeaddrinfo(self.0) };
+            }
+        }
+    }
+    let _guard = AddrInfoGuard(res);
+    let mut out = Vec::new();
+    let mut count = 0u32;
+    let mut cur = res;
+    while !cur.is_null() {
+        // SAFETY: Linked list returned by `getaddrinfo`.
+        let ai = unsafe { &*cur };
+        if !ai.ai_addr.is_null() {
+            // SAFETY: Copy `ai_addrlen` bytes into zeroed `sockaddr_storage`.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let copy_len =
+                (ai.ai_addrlen as usize).min(std::mem::size_of::<libc::sockaddr_storage>());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ai.ai_addr.cast::<u8>(),
+                    (&raw mut storage).cast::<u8>(),
+                    copy_len,
+                );
+            }
+            // Stamp requested port into encoded record.
+            let mut enc = encode_sockaddr_wire(&storage, ai.ai_addrlen);
+            if enc.len() >= 4 {
+                enc[2..4].copy_from_slice(&port.to_le_bytes());
+                if out.len().saturating_add(enc.len()) > max_bytes {
+                    if count == 0 {
+                        return Err(-(enc.len() as i32));
+                    }
+                    break;
+                }
+                out.extend_from_slice(&enc);
+                count = count.saturating_add(1);
+            }
+        }
+        cur = ai.ai_next;
     }
     Ok((out, count))
 }

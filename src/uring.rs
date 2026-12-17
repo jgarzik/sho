@@ -46,20 +46,32 @@ const IORING_OP_NOP: u8 = 0;
 const IORING_OP_FSYNC: u8 = 3;
 #[cfg(test)]
 const IORING_OP_POLL_ADD: u8 = 6;
+const IORING_OP_SENDMSG: u8 = 9;
+const IORING_OP_RECVMSG: u8 = 10;
 const IORING_OP_TIMEOUT: u8 = 11;
+const IORING_OP_ACCEPT: u8 = 13;
 const IORING_OP_ASYNC_CANCEL: u8 = 14;
+const IORING_OP_CONNECT: u8 = 16;
 const IORING_OP_CLOSE: u8 = 19;
 const IORING_OP_STATX: u8 = 21;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
+const IORING_OP_SEND: u8 = 26;
+const IORING_OP_RECV: u8 = 27;
 const IORING_OP_OPENAT2: u8 = 28;
+const IORING_OP_SHUTDOWN: u8 = 34;
 const IORING_OP_RENAMEAT: u8 = 35;
 const IORING_OP_UNLINKAT: u8 = 36;
 const IORING_OP_MKDIRAT: u8 = 37;
 const IORING_OP_MSG_RING: u8 = 40;
+const IORING_OP_SOCKET: u8 = 45;
 
 /// `IORING_OP_FSYNC` flag for `fdatasync(2)`.
 pub(crate) const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
+/// `IoUringCqe.flags`: multishot SQE remains armed and will emit more CQEs.
+pub(crate) const IORING_CQE_F_MORE: u32 = 1 << 1;
+/// `IORING_OP_ACCEPT` `ioprio` flag: multishot accept.
+const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
 
 // `IORING_OP_MSG_RING` command type (`sqe.addr`).
 const IORING_MSG_DATA: u64 = 0;
@@ -685,6 +697,178 @@ impl IoUring {
         self.push_sqe(IoUringSqe {
             opcode: IORING_OP_CLOSE,
             fd,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_SOCKET` creating a socket `(domain, sock_type, protocol)`.
+    pub fn push_socket(
+        &mut self,
+        domain: i32,
+        sock_type: i32,
+        protocol: i32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_SOCKET,
+            fd: domain,
+            off_or_addr2: sock_type as u32 as u64,
+            len: protocol as u32,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_ACCEPT` (single-shot or `multishot`).
+    ///
+    /// # Safety
+    /// When `multishot == false` and `addr` is non-null, `addr` and `addr_len`
+    /// must remain valid at stable addresses until the CQE is reaped.
+    pub unsafe fn push_accept(
+        &mut self,
+        fd: RawFd,
+        addr: *mut libc::sockaddr,
+        addr_len: *mut libc::socklen_t,
+        accept_flags: u32,
+        multishot: bool,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_ACCEPT,
+            ioprio: if multishot {
+                IORING_ACCEPT_MULTISHOT
+            } else {
+                0
+            },
+            fd,
+            addr: if multishot { 0 } else { addr as u64 },
+            off_or_addr2: if multishot { 0 } else { addr_len as u64 },
+            op_flags: accept_flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_CONNECT` on `fd`.
+    ///
+    /// # Safety
+    /// `addr` must remain valid for `addr_len` bytes until the CQE is reaped.
+    pub unsafe fn push_connect(
+        &mut self,
+        fd: RawFd,
+        addr: *const libc::sockaddr,
+        addr_len: libc::socklen_t,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_CONNECT,
+            fd,
+            addr: addr as u64,
+            off_or_addr2: u64::from(addr_len),
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_SEND` on `fd`.
+    ///
+    /// # Safety
+    /// `buf` must remain valid readable memory for `len` bytes until the CQE is reaped.
+    pub unsafe fn push_send(
+        &mut self,
+        fd: RawFd,
+        buf: *const u8,
+        len: u32,
+        msg_flags: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_SEND,
+            fd,
+            addr: buf as u64,
+            len,
+            op_flags: msg_flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_RECV` on `fd`.
+    ///
+    /// # Safety
+    /// `buf` must remain valid writable memory for `len` bytes until the CQE is reaped.
+    pub unsafe fn push_recv(
+        &mut self,
+        fd: RawFd,
+        buf: *mut u8,
+        len: u32,
+        msg_flags: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_RECV,
+            fd,
+            addr: buf as u64,
+            len,
+            op_flags: msg_flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_SENDMSG` on `fd`.
+    ///
+    /// # Safety
+    /// `msg` and all pointers referenced inside it (`msg_name`, `msg_iov`, `iov_base`)
+    /// must remain valid at stable addresses until the CQE is reaped.
+    pub unsafe fn push_sendmsg(
+        &mut self,
+        fd: RawFd,
+        msg: *const libc::msghdr,
+        msg_flags: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_SENDMSG,
+            fd,
+            addr: msg as u64,
+            len: 1,
+            op_flags: msg_flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_RECVMSG` on `fd`.
+    ///
+    /// # Safety
+    /// `msg` and all buffers referenced inside it must remain valid at stable addresses
+    /// until the CQE is reaped.
+    pub unsafe fn push_recvmsg(
+        &mut self,
+        fd: RawFd,
+        msg: *mut libc::msghdr,
+        msg_flags: u32,
+        user_data: u64,
+    ) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_RECVMSG,
+            fd,
+            addr: msg as u64,
+            len: 1,
+            op_flags: msg_flags,
+            user_data,
+            ..IoUringSqe::default()
+        })
+    }
+
+    /// Enqueues an `IORING_OP_SHUTDOWN` on `fd` with `how` (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`).
+    pub fn push_shutdown(&mut self, fd: RawFd, how: i32, user_data: u64) -> Result<(), RingFull> {
+        self.push_sqe(IoUringSqe {
+            opcode: IORING_OP_SHUTDOWN,
+            fd,
+            len: how as u32,
             user_data,
             ..IoUringSqe::default()
         })

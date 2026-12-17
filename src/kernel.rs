@@ -25,7 +25,8 @@ use crate::compile::{CompileConfig, CompileError, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::io::{
     FS_STAT_RECORD_BYTES, OpenHow, RESOLVE_BENEATH, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS,
-    encode_statx_record, read_dir_entries, resolve_parent_beneath, validate_guest_rel_path,
+    decode_sockaddr_wire, encode_sockaddr_wire, encode_statx_record, read_dir_entries,
+    resolve_dns_blocking, resolve_parent_beneath, validate_guest_rel_path,
 };
 use crate::ipc::{
     CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId,
@@ -39,7 +40,8 @@ use crate::trap::{
     Trap, TrapCode, TrapFrame, TrapFrameGuard, ensure_thread_alt_stack, install_signal_handler,
 };
 use crate::uring::{
-    IORING_FSYNC_DATASYNC, IoUring, IoUringCqe, IoUringFd, KernelTimespec, send_msg_ring_wakeup,
+    IORING_CQE_F_MORE, IORING_FSYNC_DATASYNC, IoUring, IoUringCqe, IoUringFd, KernelTimespec,
+    send_msg_ring_wakeup,
 };
 
 /// Default maximum byte length of one `OP_LOG` message (64 KiB).
@@ -159,6 +161,60 @@ pub const OP_FS_RENAME: u16 = 20;
 pub const OP_FS_UNLINK: u16 = 21;
 /// `GuestSqe.opcode`: async `io_uring` `fsync`/`fdatasync` on file/dir `handle` (`flags = FS_FSYNC_DATA` for fdatasync).
 pub const OP_FS_FSYNC: u16 = 22;
+/// `GuestSqe.opcode`: async `io_uring` `socket(2)` (`flags = family | (sock_type << 8)`).
+pub const OP_NET_SOCKET: u16 = 23;
+/// `GuestSqe.opcode`: `bind(2)` socket `handle` to `SockAddrWire` at `(ptr, len)`.
+pub const OP_NET_BIND: u16 = 24;
+/// `GuestSqe.opcode`: `listen(2)` on socket `handle` with backlog `arg`.
+pub const OP_NET_LISTEN: u16 = 25;
+/// `GuestSqe.opcode`: async `io_uring` `accept(2)` (`flags = NET_ACCEPT_MULTISHOT` for multishot accept).
+pub const OP_NET_ACCEPT: u16 = 26;
+/// `GuestSqe.opcode`: async `io_uring` `connect(2)` socket `handle` to `SockAddrWire` at `(ptr, len)`.
+pub const OP_NET_CONNECT: u16 = 27;
+/// `GuestSqe.opcode`: async `io_uring` `send`/`sendmsg` (`flags = NET_MSG_ADDR` for 16-byte `[addr_ptr, addr_len, data_ptr, data_len]` descriptor).
+pub const OP_NET_SEND: u16 = 28;
+/// `GuestSqe.opcode`: async `io_uring` `recv`/`recvmsg` (`flags = NET_MSG_ADDR` for 16-byte `[addr_ptr, addr_cap, data_ptr, data_cap]` descriptor).
+pub const OP_NET_RECV: u16 = 29;
+/// `GuestSqe.opcode`: async `io_uring` `shutdown(2)` (`flags = NET_SHUT_{RD,WR,RDWR}`).
+pub const OP_NET_SHUTDOWN: u16 = 30;
+/// `GuestSqe.opcode`: socket options and address queries (`flags = NET_SOCKOPT_{SET,GET,LOCAL_ADDR,PEER_ADDR}`).
+pub const OP_NET_SOCKOPT: u16 = 31;
+/// `GuestSqe.opcode`: async DNS resolution (`ptr`/`len` = 16-byte `[host_ptr, host_len, out_ptr, out_len]`, `arg` = port, `flags` = family hint).
+pub const OP_DNS_RESOLVE: u16 = 32;
+
+/// `OP_NET_SOCKET` / `OP_DNS_RESOLVE` address family constants.
+pub const NET_AF_INET: u16 = 1;
+pub const NET_AF_INET6: u16 = 2;
+pub const NET_AF_UNIX: u16 = 3;
+/// `OP_NET_SOCKET` socket type constants (shifted into high byte of `flags`).
+pub const NET_SOCK_STREAM: u16 = 1 << 8;
+pub const NET_SOCK_DGRAM: u16 = 2 << 8;
+/// `OP_NET_ACCEPT` flag: keep SQE armed in Linux `io_uring` (`IORING_ACCEPT_MULTISHOT`);
+/// continuing CQEs report `status = RING_MORE (1)`.
+pub const NET_ACCEPT_MULTISHOT: u16 = 1 << 0;
+/// `OP_NET_SEND` / `OP_NET_RECV` flag: pass a 16-byte `[addr_ptr, addr_len, data_ptr, data_len]` descriptor.
+pub const NET_MSG_ADDR: u16 = 1 << 0;
+/// `OP_NET_SHUTDOWN` flags.
+pub const NET_SHUT_RD: u16 = 0;
+pub const NET_SHUT_WR: u16 = 1;
+pub const NET_SHUT_RDWR: u16 = 2;
+/// `OP_NET_SOCKOPT` sub-operations (`flags`).
+pub const NET_SOCKOPT_SET: u16 = 1;
+pub const NET_SOCKOPT_GET: u16 = 2;
+pub const NET_SOCKOPT_LOCAL_ADDR: u16 = 3;
+pub const NET_SOCKOPT_PEER_ADDR: u16 = 4;
+/// `OP_NET_SOCKOPT` option IDs (`arg`).
+pub const NET_OPT_REUSEADDR: u64 = 1;
+pub const NET_OPT_NODELAY: u64 = 2;
+pub const NET_OPT_KEEPALIVE: u64 = 3;
+pub const NET_OPT_REUSEPORT: u64 = 4;
+pub const NET_OPT_RCVBUF: u64 = 5;
+pub const NET_OPT_SNDBUF: u64 = 6;
+pub const NET_OPT_IPV6_V6ONLY: u64 = 7;
+pub const NET_OPT_BROADCAST: u64 = 8;
+
+/// `GuestCqe.status` for a continuing multishot operation (`IORING_CQE_F_MORE` set).
+pub const RING_MORE: i32 = 1;
 
 /// `OP_FS_OPENAT` flags bitmask.
 pub const FS_OPEN_READ: u16 = 1 << 0;
@@ -703,6 +759,16 @@ enum CompletedIo {
         status: i32,
         aux: u32,
     },
+    /// Copy two buffers (`first` -> `first_ptr`, `second` -> `second_ptr`), then emit `GuestCqe`.
+    CopyTwo {
+        user_data: u64,
+        first_ptr: u32,
+        first: Vec<u8>,
+        second_ptr: u32,
+        second: Vec<u8>,
+        status: i32,
+        aux: u32,
+    },
 }
 
 #[derive(Default)]
@@ -788,6 +854,58 @@ enum IoOpResources {
         _fd: Arc<OwnedFd>,
     },
     Close,
+    Socket {
+        domain: i32,
+        sock_type: i32,
+        rights: Rights,
+    },
+    Accept {
+        _fd: Arc<OwnedFd>,
+        domain: i32,
+        sock_type: i32,
+        addr: Box<libc::sockaddr_storage>,
+        addr_len: Box<libc::socklen_t>,
+        dst_addr_ptr: u32,
+        dst_addr_cap: u32,
+    },
+    MultishotAccept {
+        _fd: Arc<OwnedFd>,
+        domain: i32,
+        sock_type: i32,
+    },
+    Connect {
+        _fd: Arc<OwnedFd>,
+        _addr: Box<libc::sockaddr_storage>,
+    },
+    Send {
+        _fd: Arc<OwnedFd>,
+        _buf: Box<[u8]>,
+    },
+    Recv {
+        _fd: Arc<OwnedFd>,
+        buf: Box<[u8]>,
+        dst_ptr: u32,
+    },
+    SendMsg {
+        _fd: Arc<OwnedFd>,
+        _addr: Box<libc::sockaddr_storage>,
+        _buf: Box<[u8]>,
+        _iov: Box<libc::iovec>,
+        _msg: Box<libc::msghdr>,
+    },
+    RecvMsg {
+        _fd: Arc<OwnedFd>,
+        addr: Box<libc::sockaddr_storage>,
+        buf: Box<[u8]>,
+        _iov: Box<libc::iovec>,
+        msg: Box<libc::msghdr>,
+        dst_addr_ptr: u32,
+        dst_addr_cap: u32,
+        dst_data_ptr: u32,
+    },
+    Shutdown {
+        _fd: Arc<OwnedFd>,
+    },
 }
 
 struct InFlightIo {
@@ -867,12 +985,78 @@ impl WorkerIoCtx {
             return;
         }
         let io_id = cqe.user_data;
+        let more = (cqe.flags & IORING_CQE_F_MORE) != 0;
+
+        // Multishot accept with `IORING_CQE_F_MORE` keeps the entry in `in_flight`
+        // and keeps the pending SQE armed in `ring_state.pending`.
+        if more {
+            let Some(entry) = self.in_flight.get(&io_id) else {
+                return;
+            };
+            if entry.cancelled.load(Ordering::SeqCst) {
+                if cqe.res >= 0 {
+                    // SAFETY: Kernel returned a fresh accepted fd; drop cleanly on cancel.
+                    let _ = unsafe { OwnedFd::from_raw_fd(cqe.res) };
+                }
+                return;
+            }
+            let IoOpResources::MultishotAccept {
+                domain, sock_type, ..
+            } = entry.resources
+            else {
+                return;
+            };
+            let completed = if cqe.res < 0 {
+                CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
+            } else {
+                // SAFETY: `IORING_OP_ACCEPT` returned a fresh valid client fd.
+                let owned = unsafe { OwnedFd::from_raw_fd(cqe.res) };
+                let client_rights = Rights::NET_SEND
+                    .union(Rights::NET_RECV)
+                    .union(Rights::NET_CTL);
+                match entry.caps.lock().unwrap().insert_socket_fd(
+                    owned,
+                    domain,
+                    sock_type,
+                    client_rights,
+                ) {
+                    Ok(h) => CompletedIo::Cqe(GuestCqe {
+                        user_data: entry.user_data,
+                        status: RING_MORE,
+                        aux: h.raw(),
+                    }),
+                    Err(e) => CompletedIo::Cqe(GuestCqe {
+                        user_data: entry.user_data,
+                        status: cap_err_to_status(e),
+                        aux: 0,
+                    }),
+                }
+            };
+            entry
+                .ring_state
+                .lock()
+                .unwrap()
+                .completed_io
+                .push_back(completed);
+            if let Some(slot) = entry.domain_slot.upgrade() {
+                shared.wake_domain(&slot);
+            }
+            return;
+        }
+
         let Some(entry) = self.in_flight.remove(&io_id) else {
             return;
         };
         if entry.cancelled.load(Ordering::SeqCst) {
-            // Drop any newly-created fd cleanly if OPENAT2 raced with cancellation.
-            if matches!(entry.resources, IoOpResources::OpenAt2 { .. }) && cqe.res >= 0 {
+            // Drop any newly-created fd cleanly if OPENAT2/SOCKET/ACCEPT raced with cancellation.
+            if matches!(
+                entry.resources,
+                IoOpResources::OpenAt2 { .. }
+                    | IoOpResources::Socket { .. }
+                    | IoOpResources::Accept { .. }
+                    | IoOpResources::MultishotAccept { .. }
+            ) && cqe.res >= 0
+            {
                 // SAFETY: Kernel returned a fresh valid fd; close it immediately.
                 let _ = unsafe { OwnedFd::from_raw_fd(cqe.res) };
             }
@@ -909,7 +1093,7 @@ impl WorkerIoCtx {
                     }
                 }
             }
-            IoOpResources::Read { buf, dst_ptr, .. } => {
+            IoOpResources::Read { buf, dst_ptr, .. } | IoOpResources::Recv { buf, dst_ptr, .. } => {
                 if cqe.res < 0 {
                     CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
                 } else {
@@ -924,7 +1108,9 @@ impl WorkerIoCtx {
                     }
                 }
             }
-            IoOpResources::Write { .. } => {
+            IoOpResources::Write { .. }
+            | IoOpResources::Send { .. }
+            | IoOpResources::SendMsg { .. } => {
                 if cqe.res < 0 {
                     CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
                 } else {
@@ -949,11 +1135,150 @@ impl WorkerIoCtx {
                     }
                 }
             }
+            IoOpResources::Socket {
+                domain,
+                sock_type,
+                rights,
+            } => {
+                if cqe.res < 0 {
+                    CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
+                } else {
+                    // SAFETY: `IORING_OP_SOCKET` succeeded and returned a fresh socket fd.
+                    let owned = unsafe { OwnedFd::from_raw_fd(cqe.res) };
+                    match entry
+                        .caps
+                        .lock()
+                        .unwrap()
+                        .insert_socket_fd(owned, domain, sock_type, rights)
+                    {
+                        Ok(h) => CompletedIo::Cqe(GuestCqe {
+                            user_data: entry.user_data,
+                            status: RING_OK,
+                            aux: h.raw(),
+                        }),
+                        Err(e) => CompletedIo::Cqe(GuestCqe {
+                            user_data: entry.user_data,
+                            status: cap_err_to_status(e),
+                            aux: 0,
+                        }),
+                    }
+                }
+            }
+            IoOpResources::Accept {
+                domain,
+                sock_type,
+                addr,
+                addr_len,
+                dst_addr_ptr,
+                dst_addr_cap,
+                ..
+            } => {
+                if cqe.res < 0 {
+                    CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
+                } else {
+                    // SAFETY: `IORING_OP_ACCEPT` returned a fresh valid client fd.
+                    let owned = unsafe { OwnedFd::from_raw_fd(cqe.res) };
+                    let client_rights = Rights::NET_SEND
+                        .union(Rights::NET_RECV)
+                        .union(Rights::NET_CTL);
+                    match entry.caps.lock().unwrap().insert_socket_fd(
+                        owned,
+                        domain,
+                        sock_type,
+                        client_rights,
+                    ) {
+                        Ok(h) => {
+                            if dst_addr_cap > 0 {
+                                let mut wire = encode_sockaddr_wire(&addr, *addr_len);
+                                wire.truncate(dst_addr_cap as usize);
+                                CompletedIo::CopyBytes {
+                                    user_data: entry.user_data,
+                                    dst_ptr: dst_addr_ptr,
+                                    data: wire,
+                                    status: RING_OK,
+                                    aux: h.raw(),
+                                }
+                            } else {
+                                CompletedIo::Cqe(GuestCqe {
+                                    user_data: entry.user_data,
+                                    status: RING_OK,
+                                    aux: h.raw(),
+                                })
+                            }
+                        }
+                        Err(e) => CompletedIo::Cqe(GuestCqe {
+                            user_data: entry.user_data,
+                            status: cap_err_to_status(e),
+                            aux: 0,
+                        }),
+                    }
+                }
+            }
+            IoOpResources::MultishotAccept {
+                domain, sock_type, ..
+            } => {
+                if cqe.res < 0 {
+                    CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
+                } else {
+                    // SAFETY: Final CQE of multishot accept returned a valid client fd.
+                    let owned = unsafe { OwnedFd::from_raw_fd(cqe.res) };
+                    let client_rights = Rights::NET_SEND
+                        .union(Rights::NET_RECV)
+                        .union(Rights::NET_CTL);
+                    match entry.caps.lock().unwrap().insert_socket_fd(
+                        owned,
+                        domain,
+                        sock_type,
+                        client_rights,
+                    ) {
+                        Ok(h) => CompletedIo::Cqe(GuestCqe {
+                            user_data: entry.user_data,
+                            status: RING_OK,
+                            aux: h.raw(),
+                        }),
+                        Err(e) => CompletedIo::Cqe(GuestCqe {
+                            user_data: entry.user_data,
+                            status: cap_err_to_status(e),
+                            aux: 0,
+                        }),
+                    }
+                }
+            }
+            IoOpResources::RecvMsg {
+                addr,
+                buf,
+                msg,
+                dst_addr_ptr,
+                dst_addr_cap,
+                dst_data_ptr,
+                ..
+            } => {
+                if cqe.res < 0 {
+                    CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
+                } else {
+                    let n = cqe.res as usize;
+                    let data = buf[..n].to_vec();
+                    let mut wire = encode_sockaddr_wire(&addr, msg.msg_namelen);
+                    wire.truncate(dst_addr_cap as usize);
+                    let wire_len = wire.len() as u32;
+                    CompletedIo::CopyTwo {
+                        user_data: entry.user_data,
+                        first_ptr: dst_addr_ptr,
+                        first: wire,
+                        second_ptr: dst_data_ptr,
+                        second: data,
+                        status: cqe.res,
+                        aux: wire_len,
+                    }
+                }
+            }
             IoOpResources::MkdirAt { .. }
             | IoOpResources::RenameAt { .. }
             | IoOpResources::UnlinkAt { .. }
             | IoOpResources::Fsync { .. }
-            | IoOpResources::Close => {
+            | IoOpResources::Close
+            | IoOpResources::Connect { .. }
+            | IoOpResources::Shutdown { .. } => {
                 if cqe.res < 0 {
                     CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
                 } else {
@@ -4793,6 +5118,990 @@ fn handle_guest_fs_fsync(
     .err()
 }
 
+fn handle_guest_net_socket(
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Option<GuestCqe> {
+    let family_code = sqe.flags & 0xff;
+    let type_code = sqe.flags & 0xff00;
+    let domain = match family_code {
+        NET_AF_INET => libc::AF_INET,
+        NET_AF_INET6 => libc::AF_INET6,
+        NET_AF_UNIX => libc::AF_UNIX,
+        _ => {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EINVAL,
+                aux: 0,
+            });
+        }
+    };
+    let sock_type = match type_code {
+        NET_SOCK_STREAM => libc::SOCK_STREAM,
+        NET_SOCK_DGRAM => libc::SOCK_DGRAM,
+        _ => {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EINVAL,
+                aux: 0,
+            });
+        }
+    };
+    let rights = {
+        let table = caps.lock().unwrap();
+        let policy = table.net_policy();
+        if !policy.allows_socket(domain, sock_type) {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EPERM,
+                aux: 0,
+            });
+        }
+        let mut r = Rights::NET_SEND
+            .union(Rights::NET_RECV)
+            .union(Rights::NET_CTL);
+        match (domain, sock_type) {
+            (libc::AF_INET | libc::AF_INET6, libc::SOCK_STREAM) => {
+                if policy.allow_tcp_listen {
+                    r = r.union(Rights::NET_BIND).union(Rights::NET_ACCEPT);
+                }
+                if policy.allow_tcp_connect {
+                    r = r.union(Rights::NET_CONNECT);
+                }
+            }
+            (libc::AF_INET | libc::AF_INET6, libc::SOCK_DGRAM) => {
+                r = r.union(Rights::NET_BIND).union(Rights::NET_CONNECT);
+            }
+            (libc::AF_UNIX, _) => {
+                r = r
+                    .union(Rights::NET_BIND)
+                    .union(Rights::NET_ACCEPT)
+                    .union(Rights::NET_CONNECT);
+            }
+            _ => {}
+        }
+        r
+    };
+    let protocol = sqe.arg as i32;
+    // Keep sockets blocking (`SOCK_CLOEXEC` only, no `SOCK_NONBLOCK`) so Linux
+    // `io_uring` internally arms poll and completes `CONNECT`/`ACCEPT`/`SEND`/`RECV`
+    // asynchronously instead of immediately returning `-EAGAIN`/`-EINPROGRESS`.
+    let os_type = sock_type | libc::SOCK_CLOEXEC;
+    let resources = IoOpResources::Socket {
+        domain,
+        sock_type,
+        rights,
+    };
+    submit_worker_io(
+        ring_state,
+        caps,
+        sqe.user_data,
+        resources,
+        |ring, _, io_id| ring.push_socket(domain, os_type, protocol, io_id),
+    )
+    .err()
+}
+
+fn handle_guest_net_bind(
+    caller: &HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    sqe: &GuestSqe,
+) -> GuestCqe {
+    let Some(addr_bytes) = read_guest_bytes_checked(caller, sqe.ptr, sqe.len as usize) else {
+        return GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        };
+    };
+    let decoded = match decode_sockaddr_wire(&addr_bytes) {
+        Ok(d) => d,
+        Err(errno) => return os_errno_to_cqe(sqe.user_data, errno),
+    };
+    let fd = {
+        let table = caps.lock().unwrap();
+        let (fd, _domain, sock_type) =
+            match table.get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_BIND) {
+                Ok(v) => v,
+                Err(e) => {
+                    return GuestCqe {
+                        user_data: sqe.user_data,
+                        status: cap_err_to_status(e),
+                        aux: 0,
+                    };
+                }
+            };
+        if !decoded.check_bind(table.net_policy(), sock_type == libc::SOCK_STREAM) {
+            return GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EPERM,
+                aux: 0,
+            };
+        }
+        fd
+    };
+    // SAFETY: Valid owned socket fd and initialized `sockaddr_storage` of length `decoded.len`.
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const decoded.storage).cast::<libc::sockaddr>(),
+            decoded.len,
+        )
+    };
+    if rc < 0 {
+        os_errno_to_cqe(
+            sqe.user_data,
+            io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO),
+        )
+    } else {
+        GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_OK,
+            aux: 0,
+        }
+    }
+}
+
+fn handle_guest_net_listen(caps: &Arc<Mutex<CapTable>>, sqe: &GuestSqe) -> GuestCqe {
+    let fd = match caps
+        .lock()
+        .unwrap()
+        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_ACCEPT)
+    {
+        Ok((fd, _, _)) => fd,
+        Err(e) => {
+            return GuestCqe {
+                user_data: sqe.user_data,
+                status: cap_err_to_status(e),
+                aux: 0,
+            };
+        }
+    };
+    let backlog = if sqe.arg == 0 {
+        128
+    } else {
+        (sqe.arg.min(4096)) as i32
+    };
+    // SAFETY: Valid owned socket fd.
+    let rc = unsafe { libc::listen(fd.as_raw_fd(), backlog) };
+    if rc < 0 {
+        os_errno_to_cqe(
+            sqe.user_data,
+            io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO),
+        )
+    } else {
+        GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_OK,
+            aux: 0,
+        }
+    }
+}
+
+fn handle_guest_net_accept(
+    caller: &HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Option<GuestCqe> {
+    let (fd, domain, sock_type) = match caps
+        .lock()
+        .unwrap()
+        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_ACCEPT)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: cap_err_to_status(e),
+                aux: 0,
+            });
+        }
+    };
+    let raw_fd = fd.as_raw_fd();
+    let accept_flags = libc::SOCK_CLOEXEC as u32;
+    let multishot = (sqe.flags & NET_ACCEPT_MULTISHOT) != 0;
+    if multishot {
+        let resources = IoOpResources::MultishotAccept {
+            _fd: fd,
+            domain,
+            sock_type,
+        };
+        return submit_worker_io(
+            ring_state,
+            caps,
+            sqe.user_data,
+            resources,
+            |ring, _, io_id| {
+                // SAFETY: Multishot accept passes null addr/addrlen and `_fd` stays pinned.
+                unsafe {
+                    ring.push_accept(
+                        raw_fd,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        accept_flags,
+                        true,
+                        io_id,
+                    )
+                }
+            },
+        )
+        .err();
+    }
+    if sqe.len > 0 && !validate_guest_range(caller, sqe.ptr, sqe.len as usize) {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    }
+    // SAFETY: `sockaddr_storage` is POD.
+    let addr = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
+    let addr_len = Box::new(std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t);
+    let resources = IoOpResources::Accept {
+        _fd: fd,
+        domain,
+        sock_type,
+        addr,
+        addr_len,
+        dst_addr_ptr: sqe.ptr,
+        dst_addr_cap: sqe.len,
+    };
+    submit_worker_io(
+        ring_state,
+        caps,
+        sqe.user_data,
+        resources,
+        |ring, res, io_id| {
+            let IoOpResources::Accept { addr, addr_len, .. } = res else {
+                unreachable!()
+            };
+            // SAFETY: `addr`, `addr_len`, and `_fd` remain pinned in `in_flight` until CQE.
+            unsafe {
+                ring.push_accept(
+                    raw_fd,
+                    (&raw mut **addr).cast::<libc::sockaddr>(),
+                    &raw mut **addr_len,
+                    accept_flags,
+                    false,
+                    io_id,
+                )
+            }
+        },
+    )
+    .err()
+}
+
+fn handle_guest_net_connect(
+    caller: &HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Option<GuestCqe> {
+    let Some(addr_bytes) = read_guest_bytes_checked(caller, sqe.ptr, sqe.len as usize) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    };
+    let decoded = match decode_sockaddr_wire(&addr_bytes) {
+        Ok(d) => d,
+        Err(errno) => return Some(os_errno_to_cqe(sqe.user_data, errno)),
+    };
+    let fd = {
+        let table = caps.lock().unwrap();
+        let (fd, _domain, sock_type) =
+            match table.get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_CONNECT) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Some(GuestCqe {
+                        user_data: sqe.user_data,
+                        status: cap_err_to_status(e),
+                        aux: 0,
+                    });
+                }
+            };
+        if !decoded.check_connect(table.net_policy(), sock_type == libc::SOCK_STREAM) {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EPERM,
+                aux: 0,
+            });
+        }
+        fd
+    };
+    let raw_fd = fd.as_raw_fd();
+    let addr_len = decoded.len;
+    let resources = IoOpResources::Connect {
+        _fd: fd,
+        _addr: Box::new(decoded.storage),
+    };
+    submit_worker_io(
+        ring_state,
+        caps,
+        sqe.user_data,
+        resources,
+        |ring, res, io_id| {
+            let IoOpResources::Connect { _addr, .. } = res else {
+                unreachable!()
+            };
+            // SAFETY: `_addr` and `_fd` remain pinned in `in_flight` until CQE.
+            unsafe {
+                ring.push_connect(
+                    raw_fd,
+                    (&raw const **_addr).cast::<libc::sockaddr>(),
+                    addr_len,
+                    io_id,
+                )
+            }
+        },
+    )
+    .err()
+}
+
+fn handle_guest_net_send(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Result<Option<GuestCqe>, Trap> {
+    let with_addr = (sqe.flags & NET_MSG_ADDR) != 0;
+    if !with_addr {
+        let (fd, _, _) = match caps
+            .lock()
+            .unwrap()
+            .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_SEND)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(Some(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: cap_err_to_status(e),
+                    aux: 0,
+                }));
+            }
+        };
+        let len = sqe.len as usize;
+        if len > MAX_IO_CHUNK_BYTES {
+            return Ok(Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            }));
+        }
+        let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, len) else {
+            return Ok(Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            }));
+        };
+        caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+        let raw_fd = fd.as_raw_fd();
+        let buf = bytes.into_boxed_slice();
+        let resources = IoOpResources::Send { _fd: fd, _buf: buf };
+        return Ok(submit_worker_io(
+            ring_state,
+            caps,
+            sqe.user_data,
+            resources,
+            |ring, res, io_id| {
+                let IoOpResources::Send { _buf, .. } = res else {
+                    unreachable!()
+                };
+                // SAFETY: `_buf` and `_fd` remain pinned in `in_flight` until CQE.
+                unsafe {
+                    ring.push_send(
+                        raw_fd,
+                        _buf.as_ptr(),
+                        len as u32,
+                        libc::MSG_NOSIGNAL as u32,
+                        io_id,
+                    )
+                }
+            },
+        )
+        .err());
+    }
+
+    // Unconnected `sendto` via 16-byte `[addr_ptr, addr_len, data_ptr, data_len]` descriptor.
+    if sqe.len != 16 {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        }));
+    }
+    let Some(desc) = read_guest_bytes_checked(caller, sqe.ptr, 16) else {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        }));
+    };
+    let addr_ptr = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+    let addr_len_b = u32::from_le_bytes(desc[4..8].try_into().unwrap()) as usize;
+    let data_ptr = u32::from_le_bytes(desc[8..12].try_into().unwrap());
+    let data_len = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as usize;
+    if data_len > MAX_IO_CHUNK_BYTES {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        }));
+    }
+    let (Some(addr_bytes), Some(data_bytes)) = (
+        read_guest_bytes_checked(caller, addr_ptr, addr_len_b),
+        read_guest_bytes_checked(caller, data_ptr, data_len),
+    ) else {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        }));
+    };
+    let decoded = match decode_sockaddr_wire(&addr_bytes) {
+        Ok(d) => d,
+        Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
+    };
+    let fd = {
+        let table = caps.lock().unwrap();
+        let (fd, _, sock_type) =
+            match table.get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_SEND) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(Some(GuestCqe {
+                        user_data: sqe.user_data,
+                        status: cap_err_to_status(e),
+                        aux: 0,
+                    }));
+                }
+            };
+        if !decoded.check_connect(table.net_policy(), sock_type == libc::SOCK_STREAM) {
+            return Ok(Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EPERM,
+                aux: 0,
+            }));
+        }
+        fd
+    };
+    caller.consume_fuel(data_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
+    let raw_fd = fd.as_raw_fd();
+    let sa_len = decoded.len;
+    // SAFETY: `iovec` and `msghdr` are POD and wired to stable heap allocations in `push_fn`.
+    let iov = Box::new(unsafe { std::mem::zeroed::<libc::iovec>() });
+    let msg = Box::new(unsafe { std::mem::zeroed::<libc::msghdr>() });
+    let resources = IoOpResources::SendMsg {
+        _fd: fd,
+        _addr: Box::new(decoded.storage),
+        _buf: data_bytes.into_boxed_slice(),
+        _iov: iov,
+        _msg: msg,
+    };
+    Ok(submit_worker_io(
+        ring_state,
+        caps,
+        sqe.user_data,
+        resources,
+        |ring, res, io_id| {
+            let IoOpResources::SendMsg {
+                _addr,
+                _buf,
+                _iov,
+                _msg,
+                ..
+            } = res
+            else {
+                unreachable!()
+            };
+            _iov.iov_base = _buf.as_mut_ptr().cast::<libc::c_void>();
+            _iov.iov_len = _buf.len();
+            _msg.msg_name = (&raw mut **_addr).cast::<libc::c_void>();
+            _msg.msg_namelen = sa_len;
+            _msg.msg_iov = &raw mut **_iov;
+            _msg.msg_iovlen = 1;
+            // SAFETY: All inner allocations are heap-pinned in `in_flight` until CQE.
+            unsafe {
+                ring.push_sendmsg(raw_fd, &raw const **_msg, libc::MSG_NOSIGNAL as u32, io_id)
+            }
+        },
+    )
+    .err())
+}
+
+fn handle_guest_net_recv(
+    caller: &HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Option<GuestCqe> {
+    let (fd, _, _) = match caps
+        .lock()
+        .unwrap()
+        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_RECV)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: cap_err_to_status(e),
+                aux: 0,
+            });
+        }
+    };
+    let raw_fd = fd.as_raw_fd();
+    let with_addr = (sqe.flags & NET_MSG_ADDR) != 0;
+    if !with_addr {
+        let len = sqe.len as usize;
+        if len > MAX_IO_CHUNK_BYTES {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        }
+        if !validate_guest_range(caller, sqe.ptr, len) {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            });
+        }
+        let buf = vec![0u8; len].into_boxed_slice();
+        let resources = IoOpResources::Recv {
+            _fd: fd,
+            buf,
+            dst_ptr: sqe.ptr,
+        };
+        return submit_worker_io(
+            ring_state,
+            caps,
+            sqe.user_data,
+            resources,
+            |ring, res, io_id| {
+                let IoOpResources::Recv { buf, .. } = res else {
+                    unreachable!()
+                };
+                // SAFETY: `buf` and `_fd` remain pinned in `in_flight` until CQE.
+                unsafe { ring.push_recv(raw_fd, buf.as_mut_ptr(), len as u32, 0, io_id) }
+            },
+        )
+        .err();
+    }
+
+    if sqe.len != 16 {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    }
+    let Some(desc) = read_guest_bytes_checked(caller, sqe.ptr, 16) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    };
+    let addr_ptr = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+    let addr_cap = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+    let data_ptr = u32::from_le_bytes(desc[8..12].try_into().unwrap());
+    let data_cap = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as usize;
+    if data_cap > MAX_IO_CHUNK_BYTES {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        });
+    }
+    if !validate_guest_range(caller, addr_ptr, addr_cap as usize)
+        || !validate_guest_range(caller, data_ptr, data_cap)
+    {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    }
+    // SAFETY: `sockaddr_storage`, `iovec`, `msghdr` are POD.
+    let addr = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
+    let iov = Box::new(unsafe { std::mem::zeroed::<libc::iovec>() });
+    let msg = Box::new(unsafe { std::mem::zeroed::<libc::msghdr>() });
+    let buf = vec![0u8; data_cap].into_boxed_slice();
+    let resources = IoOpResources::RecvMsg {
+        _fd: fd,
+        addr,
+        buf,
+        _iov: iov,
+        msg,
+        dst_addr_ptr: addr_ptr,
+        dst_addr_cap: addr_cap,
+        dst_data_ptr: data_ptr,
+    };
+    submit_worker_io(
+        ring_state,
+        caps,
+        sqe.user_data,
+        resources,
+        |ring, res, io_id| {
+            let IoOpResources::RecvMsg {
+                addr,
+                buf,
+                _iov,
+                msg,
+                ..
+            } = res
+            else {
+                unreachable!()
+            };
+            _iov.iov_base = buf.as_mut_ptr().cast::<libc::c_void>();
+            _iov.iov_len = buf.len();
+            msg.msg_name = (&raw mut **addr).cast::<libc::c_void>();
+            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_iov = &raw mut **_iov;
+            msg.msg_iovlen = 1;
+            // SAFETY: All buffers remain heap-pinned in `in_flight` until CQE.
+            unsafe { ring.push_recvmsg(raw_fd, &raw mut **msg, 0, io_id) }
+        },
+    )
+    .err()
+}
+
+fn handle_guest_net_shutdown(
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Option<GuestCqe> {
+    let how = match sqe.flags {
+        NET_SHUT_RD => libc::SHUT_RD,
+        NET_SHUT_WR => libc::SHUT_WR,
+        NET_SHUT_RDWR => libc::SHUT_RDWR,
+        _ => {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EINVAL,
+                aux: 0,
+            });
+        }
+    };
+    let (fd, _, _) = match caps
+        .lock()
+        .unwrap()
+        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_CTL)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: cap_err_to_status(e),
+                aux: 0,
+            });
+        }
+    };
+    let raw_fd = fd.as_raw_fd();
+    submit_worker_io(
+        ring_state,
+        caps,
+        sqe.user_data,
+        IoOpResources::Shutdown { _fd: fd },
+        |ring, _, io_id| ring.push_shutdown(raw_fd, how, io_id),
+    )
+    .err()
+}
+
+fn map_net_sockopt(opt_id: u64) -> Option<(i32, i32)> {
+    match opt_id {
+        NET_OPT_REUSEADDR => Some((libc::SOL_SOCKET, libc::SO_REUSEADDR)),
+        NET_OPT_NODELAY => Some((libc::IPPROTO_TCP, libc::TCP_NODELAY)),
+        NET_OPT_KEEPALIVE => Some((libc::SOL_SOCKET, libc::SO_KEEPALIVE)),
+        NET_OPT_REUSEPORT => Some((libc::SOL_SOCKET, libc::SO_REUSEPORT)),
+        NET_OPT_RCVBUF => Some((libc::SOL_SOCKET, libc::SO_RCVBUF)),
+        NET_OPT_SNDBUF => Some((libc::SOL_SOCKET, libc::SO_SNDBUF)),
+        NET_OPT_IPV6_V6ONLY => Some((libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)),
+        NET_OPT_BROADCAST => Some((libc::SOL_SOCKET, libc::SO_BROADCAST)),
+        _ => None,
+    }
+}
+
+fn handle_guest_net_sockopt(
+    caller: &mut HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    sqe: &GuestSqe,
+) -> GuestCqe {
+    let (fd, _, _) = match caps
+        .lock()
+        .unwrap()
+        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_CTL)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return GuestCqe {
+                user_data: sqe.user_data,
+                status: cap_err_to_status(e),
+                aux: 0,
+            };
+        }
+    };
+    match sqe.flags {
+        NET_SOCKOPT_SET => {
+            let Some((level, optname)) = map_net_sockopt(sqe.arg) else {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                };
+            };
+            if sqe.len != 4 {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                };
+            }
+            let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, 4) else {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                };
+            };
+            let val = i32::from_le_bytes(bytes.try_into().unwrap());
+            // SAFETY: Valid socket fd and 4-byte `i32` option value.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    level,
+                    optname,
+                    (&raw const val).cast::<libc::c_void>(),
+                    std::mem::size_of::<i32>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                os_errno_to_cqe(
+                    sqe.user_data,
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                )
+            } else {
+                GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_OK,
+                    aux: 0,
+                }
+            }
+        }
+        NET_SOCKOPT_GET => {
+            let Some((level, optname)) = map_net_sockopt(sqe.arg) else {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                };
+            };
+            if sqe.len != 4 {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                };
+            }
+            if !validate_guest_range(caller, sqe.ptr, 4) {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                };
+            }
+            let mut val: i32 = 0;
+            let mut optlen = std::mem::size_of::<i32>() as libc::socklen_t;
+            // SAFETY: Valid socket fd and writable `i32` buffer.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    level,
+                    optname,
+                    (&raw mut val).cast::<libc::c_void>(),
+                    &raw mut optlen,
+                )
+            };
+            if rc < 0 {
+                os_errno_to_cqe(
+                    sqe.user_data,
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                )
+            } else if caller.write_bytes(sqe.ptr, &val.to_le_bytes()).is_err() {
+                GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                }
+            } else {
+                GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_OK,
+                    aux: 4,
+                }
+            }
+        }
+        NET_SOCKOPT_LOCAL_ADDR | NET_SOCKOPT_PEER_ADDR => {
+            if !validate_guest_range(caller, sqe.ptr, sqe.len as usize) {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                };
+            }
+            // SAFETY: `sockaddr_storage` is POD.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            let rc = if sqe.flags == NET_SOCKOPT_LOCAL_ADDR {
+                // SAFETY: Valid socket fd and writable `sockaddr_storage`.
+                unsafe {
+                    libc::getsockname(
+                        fd.as_raw_fd(),
+                        (&raw mut storage).cast::<libc::sockaddr>(),
+                        &raw mut slen,
+                    )
+                }
+            } else {
+                // SAFETY: Valid socket fd and writable `sockaddr_storage`.
+                unsafe {
+                    libc::getpeername(
+                        fd.as_raw_fd(),
+                        (&raw mut storage).cast::<libc::sockaddr>(),
+                        &raw mut slen,
+                    )
+                }
+            };
+            if rc < 0 {
+                return os_errno_to_cqe(
+                    sqe.user_data,
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                );
+            }
+            let wire = encode_sockaddr_wire(&storage, slen);
+            if wire.len() > sqe.len as usize {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EBUFFER_TOO_SMALL,
+                    aux: wire.len() as u32,
+                };
+            }
+            if caller.write_bytes(sqe.ptr, &wire).is_err() {
+                return GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EFAULT,
+                    aux: 0,
+                };
+            }
+            GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_OK,
+                aux: wire.len() as u32,
+            }
+        }
+        _ => GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        },
+    }
+}
+
+fn handle_guest_dns_resolve(
+    caller: &HostCaller<'_>,
+    caps: &Arc<Mutex<CapTable>>,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    sqe: &GuestSqe,
+) -> Option<GuestCqe> {
+    if !caps.lock().unwrap().net_policy().allow_dns {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EPERM,
+            aux: 0,
+        });
+    }
+    if sqe.len != 16 {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    }
+    let Some(desc) = read_guest_bytes_checked(caller, sqe.ptr, 16) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    };
+    let host_ptr = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+    let host_len = u32::from_le_bytes(desc[4..8].try_into().unwrap()) as usize;
+    let out_ptr = u32::from_le_bytes(desc[8..12].try_into().unwrap());
+    let out_len = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as usize;
+    if host_len == 0 || host_len > 255 || out_len == 0 || out_len > 65_536 {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    }
+    let Some(host_bytes) = read_guest_bytes_checked(caller, host_ptr, host_len) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    };
+    let Ok(host_str) = String::from_utf8(host_bytes) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EINVAL,
+            aux: 0,
+        });
+    };
+    if !validate_guest_range(caller, out_ptr, out_len) {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        });
+    }
+    let user_data = sqe.user_data;
+    let port = sqe.arg as u16;
+    let family_hint = sqe.flags;
+    submit_blocking_io(ring_state, user_data, move || {
+        match resolve_dns_blocking(&host_str, port, family_hint, out_len) {
+            Ok((data, count)) => CompletedIo::CopyBytes {
+                user_data,
+                dst_ptr: out_ptr,
+                status: data.len() as i32,
+                data,
+                aux: count,
+            },
+            Err(neg_needed) if neg_needed < 0 => CompletedIo::Cqe(GuestCqe {
+                user_data,
+                status: RING_EBUFFER_TOO_SMALL,
+                aux: (-neg_needed) as u32,
+            }),
+            Err(errno) => CompletedIo::Cqe(os_errno_to_cqe(user_data, errno)),
+        }
+    })
+    .err()
+}
+
 /// Registers the sole default-deny `"sho"` kernel capability ABI import:
 /// `sho.ring_enter(sq_ptr, sq_len, cq_ptr, cq_cap, min_complete) -> i32`.
 fn register_kernel_abi(
@@ -4902,7 +6211,15 @@ fn register_kernel_abi(
                     || (sqe.opcode == OP_FS_OPENAT && (sqe.flags & !FS_OPEN_ALL_FLAGS) == 0)
                     || (sqe.opcode == OP_FS_STAT && (sqe.flags & !FS_STAT_NOFOLLOW) == 0)
                     || (sqe.opcode == OP_FS_UNLINK && (sqe.flags & !FS_UNLINK_DIR) == 0)
-                    || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0);
+                    || (sqe.opcode == OP_FS_FSYNC && (sqe.flags & !FS_FSYNC_DATA) == 0)
+                    || sqe.opcode == OP_NET_SOCKET
+                    || (sqe.opcode == OP_NET_ACCEPT && (sqe.flags & !NET_ACCEPT_MULTISHOT) == 0)
+                    || ((sqe.opcode == OP_NET_SEND || sqe.opcode == OP_NET_RECV)
+                        && (sqe.flags & !NET_MSG_ADDR) == 0)
+                    || (sqe.opcode == OP_NET_SHUTDOWN && sqe.flags <= NET_SHUT_RDWR)
+                    || (sqe.opcode == OP_NET_SOCKOPT
+                        && (NET_SOCKOPT_SET..=NET_SOCKOPT_PEER_ADDR).contains(&sqe.flags))
+                    || (sqe.opcode == OP_DNS_RESOLVE && sqe.flags <= NET_AF_INET6);
                 if !flags_ok {
                     ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
                         user_data: sqe.user_data,
@@ -5444,6 +6761,72 @@ fn register_kernel_abi(
                             submitted_uring_ops = true;
                         }
                     }
+                    OP_NET_SOCKET => {
+                        if let Some(cqe) = handle_guest_net_socket(&caps, &ring_state, &sqe) {
+                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        } else {
+                            submitted_uring_ops = true;
+                        }
+                    }
+                    OP_NET_BIND => {
+                        let cqe = handle_guest_net_bind(caller, &caps, &sqe);
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_NET_LISTEN => {
+                        let cqe = handle_guest_net_listen(&caps, &sqe);
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_NET_ACCEPT => {
+                        if let Some(cqe) = handle_guest_net_accept(caller, &caps, &ring_state, &sqe)
+                        {
+                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        } else {
+                            submitted_uring_ops = true;
+                        }
+                    }
+                    OP_NET_CONNECT => {
+                        if let Some(cqe) =
+                            handle_guest_net_connect(caller, &caps, &ring_state, &sqe)
+                        {
+                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        } else {
+                            submitted_uring_ops = true;
+                        }
+                    }
+                    OP_NET_SEND => match handle_guest_net_send(caller, &caps, &ring_state, &sqe) {
+                        Ok(Some(cqe)) => ring_state.lock().unwrap().ready_cqes.push_back(cqe),
+                        Ok(None) => submitted_uring_ops = true,
+                        Err(trap) => {
+                            caller.set_pending_trap(trap.code());
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
+                        }
+                    },
+                    OP_NET_RECV => {
+                        if let Some(cqe) = handle_guest_net_recv(caller, &caps, &ring_state, &sqe) {
+                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        } else {
+                            submitted_uring_ops = true;
+                        }
+                    }
+                    OP_NET_SHUTDOWN => {
+                        if let Some(cqe) = handle_guest_net_shutdown(&caps, &ring_state, &sqe) {
+                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        } else {
+                            submitted_uring_ops = true;
+                        }
+                    }
+                    OP_NET_SOCKOPT => {
+                        let cqe = handle_guest_net_sockopt(caller, &caps, &sqe);
+                        ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                    }
+                    OP_DNS_RESOLVE => {
+                        if let Some(cqe) =
+                            handle_guest_dns_resolve(caller, &caps, &ring_state, &sqe)
+                        {
+                            ring_state.lock().unwrap().ready_cqes.push_back(cqe);
+                        }
+                    }
                     _ => {
                         ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
                             user_data: sqe.user_data,
@@ -5494,6 +6877,38 @@ fn register_kernel_abi(
                                     return Ok(());
                                 }
                                 if caller.write_bytes(dst_ptr, &data).is_err() {
+                                    GuestCqe {
+                                        user_data,
+                                        status: RING_EFAULT,
+                                        aux: 0,
+                                    }
+                                } else {
+                                    GuestCqe {
+                                        user_data,
+                                        status,
+                                        aux,
+                                    }
+                                }
+                            }
+                            CompletedIo::CopyTwo {
+                                user_data,
+                                first_ptr,
+                                first,
+                                second_ptr,
+                                second,
+                                status,
+                                aux,
+                            } => {
+                                let total = first.len().saturating_add(second.len());
+                                let fuel_units = total.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                                if let Err(trap) = caller.consume_fuel(fuel_units) {
+                                    caller.set_pending_trap(trap.code());
+                                    rets[0] = Val::I32(RING_ECLOSED);
+                                    return Ok(());
+                                }
+                                if caller.write_bytes(first_ptr, &first).is_err()
+                                    || caller.write_bytes(second_ptr, &second).is_err()
+                                {
                                     GuestCqe {
                                         user_data,
                                         status: RING_EFAULT,
