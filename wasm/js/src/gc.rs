@@ -708,8 +708,55 @@ pub enum NativeFn {
     TypedArrayProtoEntries,
     // ECMA-402 Intl
     Intl(crate::intl::IntlFn),
+    // Global URI functions (ECMA-262 19.2.6)
+    EncodeURI,
+    EncodeURIComponent,
+    DecodeURI,
+    DecodeURIComponent,
+    // Object.prototype extras & %ThrowTypeError%
+    ObjectProtoToLocaleString,
+    ObjectProtoDefineGetter,
+    ObjectProtoDefineSetter,
+    ObjectProtoLookupGetter,
+    ObjectProtoLookupSetter,
+    ThrowTypeError,
+    FunctionProtoNoop,
+    // Map/Set size getters
+    MapProtoGetSize,
+    SetProtoGetSize,
+    // Array/String/Number prototype additions
+    ArrayProtoToLocaleString,
+    StringProtoAt,
+    StringProtoIsWellFormed,
+    StringProtoToWellFormed,
+    StringProtoLocaleCompare,
+    NumberProtoToExponential,
+    NumberProtoToPrecision,
+    NumberProtoToLocaleString,
+    // ES6 Math methods
+    MathAcos,
+    MathAcosh,
+    MathAsin,
+    MathAsinh,
+    MathAtan,
+    MathAtan2,
+    MathAtanh,
+    MathCbrt,
+    MathCosh,
+    MathExpm1,
+    MathHypot,
+    MathLog1p,
+    MathLog10,
+    MathLog2,
+    MathRandom,
+    MathSinh,
+    MathTanh,
     // ES2026 Temporal
     Temporal(crate::temporal::TemporalFn),
+    // Opt-in Test262 `$262` host hooks (installed only via `\0TEST262_HOST\n`)
+    Test262EvalScript,
+    Test262DetachArrayBuffer,
+    Test262Gc,
 }
 
 /// Callable function backing stored inside [`ObjectKind::Function`].
@@ -1312,6 +1359,8 @@ pub enum ObjectKind {
     Intl(Box<crate::intl::IntlObject>),
     /// ES2026 `Temporal` date/time/duration objects.
     Temporal(Box<crate::temporal::TemporalObject>),
+    /// Function `arguments` exotic object (`[[ParameterMap]]` / `"[object Arguments]"`).
+    Arguments,
     /// Opaque host extension object with dynamic class hooks and GC tracing/finalization.
     HostObject(crate::ext::HostObjectData),
 }
@@ -1822,7 +1871,9 @@ impl Heap {
                                 }
                             }
                             match &obj.kind {
-                                ObjectKind::Ordinary | ObjectKind::Error { .. } => {}
+                                ObjectKind::Ordinary
+                                | ObjectKind::Arguments
+                                | ObjectKind::Error { .. } => {}
                                 ObjectKind::Array(elems) => {
                                     for &v in elems {
                                         if let Some(c) = v.as_gc_ref() {

@@ -18,7 +18,7 @@ use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
     FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_DONE, SYM_ENUMERABLE,
     SYM_GET, SYM_LAST_INDEX, SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_NEXT, SYM_PROTO, SYM_PROTOTYPE,
-    SYM_RETURN, SYM_SET, SYM_SIZE, SYM_THEN, SYM_THROW, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
+    SYM_RETURN, SYM_SET, SYM_THEN, SYM_THROW, SYM_TO_STRING, SYM_VALUE, SYM_VALUE_OF,
     SYM_WK_ASYNC_ITERATOR, SYM_WK_HAS_INSTANCE, SYM_WK_ITERATOR, SYM_WK_MATCH, SYM_WK_SPECIES,
     SYM_WK_TO_PRIMITIVE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
 };
@@ -431,10 +431,15 @@ pub struct Runtime {
     host_hooks: HostRuntimeHooks,
     /// Re-entrancy guard preventing recursive checkpoint dispatch.
     in_checkpoint: bool,
+    /// PRNG state for `Math.random()`.
+    pub rng_state: u64,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        for script in self.scripts.drain(..).flatten() {
+            let _ = crate::host::host_module_unload(script.mod_id);
+        }
         if self.host_classes.is_empty() {
             return;
         }
@@ -472,17 +477,25 @@ impl Runtime {
         let function_proto = heap.alloc_object(JsObject::new_function(
             Some(object_proto),
             JsFunction::Native {
-                func: NativeFn::ObjectProtoValueOf,
+                func: NativeFn::FunctionProtoNoop,
                 arity: 0,
                 is_constructor: false,
                 name: crate::intern::SYM_EMPTY,
             },
         ));
         let array_proto = heap.alloc_object(JsObject::new_array(Some(object_proto), Vec::new()));
-        let string_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
-        let number_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let empty_str_val =
+            JsValue::from_string(heap.alloc_string(crate::js_string::JsString::empty()));
+        let mut str_proto_obj = JsObject::new_ordinary(Some(object_proto));
+        str_proto_obj.kind = ObjectKind::BoxedPrimitive(empty_str_val);
+        let string_proto = heap.alloc_object(str_proto_obj);
+        let mut num_proto_obj = JsObject::new_ordinary(Some(object_proto));
+        num_proto_obj.kind = ObjectKind::BoxedPrimitive(JsValue::from_number(0.0));
+        let number_proto = heap.alloc_object(num_proto_obj);
         let bigint_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
-        let boolean_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
+        let mut bool_proto_obj = JsObject::new_ordinary(Some(object_proto));
+        bool_proto_obj.kind = ObjectKind::BoxedPrimitive(JsValue::FALSE);
+        let boolean_proto = heap.alloc_object(bool_proto_obj);
         let symbol_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let error_proto = heap.alloc_object(JsObject::new_ordinary(Some(object_proto)));
         let type_error_proto = heap.alloc_object(JsObject::new_ordinary(Some(error_proto)));
@@ -704,7 +717,27 @@ impl Runtime {
             host_fns: Vec::new(),
             host_hooks: HostRuntimeHooks::default(),
             in_checkpoint: false,
+            rng_state: (crate::host::host_clock_now_ms() as u64) ^ 0x9e37_79b9_7f4a_7c15,
         };
+        rt.define_own_data_property(
+            rt.intrinsics.string_proto,
+            SYM_LENGTH,
+            JsValue::from_number(0.0),
+            PropertyAttrs::CONST_HIDDEN,
+        );
+        rt.define_own_data_property(
+            rt.intrinsics.function_proto,
+            SYM_LENGTH,
+            JsValue::from_number(0.0),
+            PropertyAttrs::new(false, false, true),
+        );
+        let empty_fn_name = rt.alloc_string(String::new());
+        rt.define_own_data_property(
+            rt.intrinsics.function_proto,
+            SYM_NAME,
+            empty_fn_name,
+            PropertyAttrs::new(false, false, true),
+        );
         builtins::install_realm_builtins(&mut rt);
         rt
     }
@@ -1715,12 +1748,6 @@ impl Runtime {
                         return Ok(elem);
                     }
                 }
-                ObjectKind::Map(m) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(m.live_len as f64));
-                }
-                ObjectKind::Set(s) if key == SYM_SIZE => {
-                    return Ok(JsValue::from_number(s.live_len as f64));
-                }
                 ObjectKind::TypedArray(_) => {
                     if let Some(key_str) = self.interner.try_get(key)
                         && let Some(idx) = parse_array_index_str(key_str)
@@ -1780,6 +1807,47 @@ impl Runtime {
             hops += 1;
             if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
                 return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
+            if hops > 1 {
+                match &self.heap.get_object(obj_ref).kind {
+                    ObjectKind::Array(elems) => {
+                        if key == SYM_LENGTH {
+                            return Ok(JsValue::from_number(elems.len() as f64));
+                        }
+                        if let Some(key_str) = self.interner.try_get(key)
+                            && let Some(idx) = parse_array_index_str(key_str)
+                            && let Some(&elem) = elems.get(idx)
+                            && !elem.is_empty()
+                        {
+                            return Ok(elem);
+                        }
+                    }
+                    ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                        if let Some(key_str) = self.interner.try_get(key)
+                            && let Some(idx) = parse_array_index_str(key_str)
+                        {
+                            let s_ref = inner.as_string_ref().unwrap();
+                            if let Some(ch_s) = self
+                                .heap
+                                .get_string(s_ref)
+                                .code_unit_at(idx)
+                                .map(crate::js_string::JsString::from_code_unit)
+                            {
+                                return Ok(self.alloc_string(ch_s));
+                            }
+                        }
+                    }
+                    ObjectKind::TypedArray(_) => {
+                        if let Some(key_str) = self.interner.try_get(key)
+                            && let Some(idx) = parse_array_index_str(key_str)
+                        {
+                            return Ok(crate::typed_array::read_typed_array_elem(
+                                self, obj_ref, idx,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
             if hops > 1
                 && let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
@@ -2522,6 +2590,14 @@ impl Runtime {
             && let Some(key_str) = self.interner.try_get(key)
             && let Some(idx) = parse_array_index_str(key_str)
             && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
+        {
+            return true;
+        }
+        if let ObjectKind::BoxedPrimitive(inner) = obj.kind
+            && let Some(s_ref) = inner.as_string_ref()
+            && let Some(key_str) = self.interner.try_get(key)
+            && let Some(idx) = parse_array_index_str(key_str)
+            && idx < self.heap.get_string(s_ref).utf16_len()
         {
             return true;
         }

@@ -2357,6 +2357,7 @@ pub extern "C" fn js_rt_make_arguments(rt_ptr: u32, args_base: u32, argc: u32, d
     with_rt(rt_ptr, |rt| {
         let obj = rt.alloc_ordinary_object();
         let obj_ref = obj.as_object_ref().unwrap();
+        rt.heap.get_object_mut(obj_ref).kind = ObjectKind::Arguments;
         rt.shadow.set(dst as usize, obj);
         for i in 0..argc {
             let val = rt.shadow.get((args_base + i) as usize);
@@ -2466,8 +2467,29 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
             }
         };
 
-        // Control envelope: `\0MOD\n<specifier>\n<source>` registers an ES module source,
-        // `\0RUN_MOD\n<specifier>` links and evaluates an ES module entrypoint.
+        // Control envelopes:
+        // - `\0RESET\n` / `\0RESET_TEST262\n`: drop & recreate a clean `Runtime`
+        //   inside this worker domain (unloading prior dynamic modules).
+        // - `\0TEST262_HOST\n`: install the opt-in `$262` host object.
+        // - `\0MOD\n<specifier>\n<source>`: register an ES module source.
+        // - `\0RUN_MOD\n<specifier>`: link and evaluate an ES module entrypoint.
+        if script == "\0RESET\n" || script == "\0RESET_TEST262\n" {
+            let install_262 = script == "\0RESET_TEST262\n";
+            drop(rt);
+            rt = Box::new(Runtime::new());
+            rt.eval_compiler = Some(runtime_eval_hook);
+            rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
+            if install_262 {
+                crate::builtins::install_test262_host(&mut rt);
+            }
+            let _ = host_ipc_send(out_handle, b"ok");
+            continue;
+        }
+        if script == "\0TEST262_HOST\n" {
+            crate::builtins::install_test262_host(&mut rt);
+            let _ = host_ipc_send(out_handle, b"ok");
+            continue;
+        }
         if let Some(rest) = script.strip_prefix("\0MOD\n") {
             let reply = if let Some((spec, src)) = rest.split_once('\n') {
                 rt.module_sources.insert(spec.to_owned(), src.to_owned());
