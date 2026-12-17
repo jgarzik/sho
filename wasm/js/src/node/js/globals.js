@@ -4,6 +4,17 @@
   const g = globalThis;
   const boot = b.bootConfig();
 
+  const TIER1_MODULES = new Set([
+    'assert', 'assert/strict', 'events', 'fs', 'fs/promises', 'os', 'path',
+    'path/posix', 'path/win32', 'querystring', 'stream', 'stream/consumers',
+    'stream/promises', 'stream/web', 'string_decoder', 'timers', 'timers/promises',
+    'url', 'util', 'util/types',
+  ]);
+  const TIER2_MODULES = new Set([
+    'child_process', 'crypto', 'dns', 'dns/promises', 'http', 'https', 'net',
+    'test', 'tls', 'vm', 'worker_threads', 'zlib',
+  ]);
+
   // Internal shared registry for lazy Tier 1 / Tier 2 built-in modules.
   const builtinFactories = Object.create(null);
   const builtinCache = Object.create(null);
@@ -18,6 +29,11 @@
     if (Object.prototype.hasOwnProperty.call(builtinCache, bare)) {
       return builtinCache[bare];
     }
+    if (TIER1_MODULES.has(bare)) b.ensureTierLoaded(1);
+    if (TIER2_MODULES.has(bare)) {
+      b.ensureTierLoaded(1);
+      b.ensureTierLoaded(2);
+    }
     const factory = builtinFactories[bare];
     if (!factory) {
       const err = new Error(`No such built-in module: node:${bare}`);
@@ -30,10 +46,13 @@
   };
   internal.hasBuiltin = function hasBuiltin(name) {
     const bare = name.startsWith('node:') ? name.slice(5) : name;
-    return Object.prototype.hasOwnProperty.call(builtinFactories, bare);
+    return Object.prototype.hasOwnProperty.call(builtinFactories, bare)
+      || TIER1_MODULES.has(bare)
+      || TIER2_MODULES.has(bare);
   };
   internal.builtinNames = function builtinNames() {
-    return Object.keys(builtinFactories).sort();
+    const all = new Set([...Object.keys(builtinFactories), ...TIER1_MODULES, ...TIER2_MODULES]);
+    return Array.from(all).sort();
   };
 
   // -------------------------------------------------------------------------

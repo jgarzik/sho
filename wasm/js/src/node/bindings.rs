@@ -174,6 +174,7 @@ fn write_into_js_bytes(
 
 pub(crate) fn ring_status_to_code(status: i32) -> (&'static str, &'static str) {
     match status {
+        // Negative `sho.ring_enter` status codes
         RING_ENOENT => ("ENOENT", "no such file or directory"),
         RING_EPERM => ("EACCES", "permission denied"),
         RING_EINVAL => ("EINVAL", "invalid argument"),
@@ -183,7 +184,23 @@ pub(crate) fn ring_status_to_code(status: i32) -> (&'static str, &'static str) {
         RING_EFAULT => ("EFAULT", "bad address"),
         RING_EBUFFER_TOO_SMALL => ("ERANGE", "buffer too small"),
         RING_EIO => ("EIO", "i/o error"),
-        _ => ("EIO", "host operation failed"),
+        // Positive Linux errnos returned by `cqe_to_errno` / `NodeState::fs_*`
+        1 => ("EPERM", "operation not permitted"),
+        2 => ("ENOENT", "no such file or directory"),
+        9 => ("EBADF", "bad file descriptor"),
+        11 => ("EAGAIN", "resource temporarily unavailable"),
+        12 => ("ENOMEM", "not enough memory"),
+        13 => ("EACCES", "permission denied"),
+        17 => ("EEXIST", "file already exists"),
+        18 => ("EXDEV", "cross-device link not permitted"),
+        20 => ("ENOTDIR", "not a directory"),
+        21 => ("EISDIR", "illegal operation on a directory"),
+        22 => ("EINVAL", "invalid argument"),
+        24 => ("EMFILE", "too many open files"),
+        32 => ("EPIPE", "broken pipe"),
+        39 => ("ENOTEMPTY", "directory not empty"),
+        111 => ("ECONNREFUSED", "connection refused"),
+        _ => ("EIO", "i/o error"),
     }
 }
 
@@ -3314,6 +3331,17 @@ fn b_eval_script_with_binding(
     crate::compiler::eval_script_source(rt, &src, false)
 }
 
+fn b_ensure_tier_loaded(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let tier = arg_u32(rt, args, 0, 1)?;
+    crate::node::ensure_tier_loaded(rt, tier)?;
+    Ok(JsValue::UNDEFINED)
+}
+
 // ---------------------------------------------------------------------------
 // Binding Object Construction
 // ---------------------------------------------------------------------------
@@ -3444,6 +3472,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "vmRunInContext", b_vm_run_in_context, 3);
     register_binding_fn(rt, r, "evalModuleEntry", b_eval_js_module_source, 1);
     register_binding_fn(rt, r, "evalScript", b_eval_script_with_binding, 1);
+    register_binding_fn(rt, r, "ensureTierLoaded", b_ensure_tier_loaded, 1);
 
     rt.shadow.pop_to(saved);
     Ok(obj)

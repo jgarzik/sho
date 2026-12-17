@@ -518,3 +518,157 @@ fn node_globals_cjs_esm_json_preloads_and_web_apis() {
     assert_eq!(out.status.code(), Some(7));
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "before\n");
 }
+
+#[test]
+fn node_tier1_core_modules_and_fs_sandbox() {
+    let tmp = TempDir::new("tier1");
+    let script = tmp.path().join("tier1.mjs");
+    fs::write(
+        &script,
+        r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import url from 'node:url';
+import qs from 'node:querystring';
+import { StringDecoder } from 'node:string_decoder';
+import events, { EventEmitter } from 'node:events';
+import util from 'node:util';
+import timersP from 'node:timers/promises';
+import mod from 'node:module';
+import { Readable, Transform, Writable } from 'node:stream';
+import streamP from 'node:stream/promises';
+import consumers from 'node:stream/consumers';
+
+async function main() {
+const workDir = process.argv[2];
+
+// path (posix + win32)
+assert.strictEqual(path.join('/a', 'b', '..', 'c.txt'), '/a/c.txt');
+assert.strictEqual(path.extname('/dir/file.tar.gz'), '.gz');
+assert.strictEqual(path.relative('/a/b/c', '/a/d/e'), '../../d/e');
+assert.deepStrictEqual(path.parse('/dir/foo.js'), { root: '/', dir: '/dir', base: 'foo.js', ext: '.js', name: 'foo' });
+assert.strictEqual(path.win32.join('C:\\foo', 'bar\\..\\baz'), 'C:\\foo\\baz');
+
+// os
+assert.strictEqual(os.platform(), 'linux');
+assert.strictEqual(os.arch(), 'x64');
+assert.strictEqual(os.EOL, '\n');
+assert.ok(os.cpus().length >= 1);
+assert.ok(os.hostname().length > 0);
+
+// url + querystring
+const fileUrl = url.pathToFileURL(path.join(workDir, 'hello world.txt'));
+assert.strictEqual(url.fileURLToPath(fileUrl), path.join(workDir, 'hello world.txt'));
+assert.deepStrictEqual(Object.assign({}, qs.parse('a=1&b=two&a=3')), { a: ['1', '3'], b: 'two' });
+assert.strictEqual(qs.stringify({ x: '1', y: 'hello world' }), 'x=1&y=hello%20world');
+
+// string_decoder (split multi-byte UTF-8 euro sign 0xE2 0x82 0xAC across chunks)
+const sd = new StringDecoder('utf8');
+assert.strictEqual(sd.write(Buffer.from([0xe2, 0x82])), '');
+assert.strictEqual(sd.write(Buffer.from([0xac])) + sd.end(), '€');
+
+// events (once)
+const ee = new EventEmitter();
+setImmediate(() => ee.emit('ping', 10, 20));
+const [p1, p2] = await events.once(ee, 'ping');
+assert.deepStrictEqual([p1, p2], [10, 20]);
+
+// util + assert
+assert.strictEqual(util.format('%s=%d', 'n', 42), 'n=42');
+assert.strictEqual(util.isDeepStrictEqual({ a: [1, 2] }, { a: [1, 2] }), true);
+assert.strictEqual(util.types.isUint8Array(Buffer.from('hi')), true);
+const pf = util.promisify((x, cb) => setImmediate(() => cb(null, x * 2)));
+assert.strictEqual(await pf(21), 42);
+assert.throws(() => assert.strictEqual(1, 2), { code: 'ERR_ASSERTION' });
+await assert.rejects(async () => { throw new RangeError('boom'); }, RangeError);
+
+// timers/promises + module
+assert.strictEqual(await timersP.setTimeout(1, 'slept'), 'slept');
+assert.strictEqual(await timersP.setImmediate('now'), 'now');
+assert.strictEqual(mod.isBuiltin('node:fs'), true);
+assert.ok(mod.builtinModules.includes('fs'));
+
+// stream + stream/promises + stream/consumers
+const upper = new Transform({
+  transform(chunk, _enc, cb) { cb(null, Buffer.from(chunk.toString().toUpperCase())); },
+});
+const collected = [];
+const sink = new Writable({
+  write(chunk, _enc, cb) { collected.push(chunk.toString()); cb(); },
+});
+await streamP.pipeline(Readable.from(['hello ', 'shojs']), upper, sink);
+assert.strictEqual(collected.join(''), 'HELLO SHOJS');
+assert.strictEqual(await consumers.text(Readable.from(['abc', 'def'])), 'abcdef');
+
+// fs sync + promises + createReadStream / createWriteStream
+const sub = path.join(workDir, 'nested', 'dir');
+fs.mkdirSync(sub, { recursive: true });
+const f1 = path.join(sub, 'a.txt');
+const f2 = path.join(sub, 'b.txt');
+fs.writeFileSync(f1, 'hello ');
+fs.appendFileSync(f1, 'world');
+assert.strictEqual(fs.readFileSync(f1, 'utf8'), 'hello world');
+assert.strictEqual(fs.statSync(f1).isFile(), true);
+assert.strictEqual(fs.statSync(f1).size, 11);
+
+const asyncText = await fsp.readFile(f1, 'utf8');
+assert.strictEqual(asyncText, 'hello world');
+const stAsync = await fsp.stat(f1);
+assert.strictEqual(stAsync.size, 11);
+
+// Streaming file copy through async OP_FS_READ / OP_FS_WRITE
+await streamP.pipeline(fs.createReadStream(f1), fs.createWriteStream(f2));
+assert.strictEqual(fs.readFileSync(f2, 'utf8'), 'hello world');
+
+const dirEntries = fs.readdirSync(sub, { withFileTypes: true }).map((d) => [d.name, d.isFile()]);
+assert.deepStrictEqual(dirEntries, [['a.txt', true], ['b.txt', true]]);
+
+const f3 = path.join(sub, 'c.txt');
+fs.renameSync(f2, f3);
+assert.strictEqual(fs.existsSync(f2), false);
+assert.strictEqual(fs.readFileSync(f3, 'utf8'), 'hello world');
+
+const fh = await fsp.open(f3, 'r');
+assert.strictEqual(await fh.readFile('utf8'), 'hello world');
+await fh.close();
+
+fs.rmSync(path.join(workDir, 'nested'), { recursive: true, force: true });
+assert.strictEqual(fs.existsSync(sub), false);
+
+console.log('TIER1_OK');
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(
+        &[script.to_str().unwrap(), tmp.path().to_str().unwrap()],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "TIER1_OK\n");
+
+    // Verify `--deny-fs` blocks `fs.readFileSync` cleanly with EACCES.
+    let denied = run_shojs(
+        &[
+            "--deny-fs",
+            "-e",
+            "const fs = require('node:fs'); try { fs.readFileSync('/etc/hostname'); console.log('LEAK'); } catch (e) { console.log(e.code); }",
+        ],
+        None,
+    );
+    assert!(
+        denied.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert_eq!(String::from_utf8(denied.stdout).unwrap(), "EPERM\n");
+}

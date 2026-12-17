@@ -255,6 +255,9 @@ pub struct NodeState {
     pub vm_lex_envs: HashMap<u32, Vec<(crate::value::SymId, JsValue, bool)>>,
     /// Set once the entry CommonJS file has been executed (so REPL/subsequent calls run normally).
     pub entry_ran: bool,
+    /// Lazy stdlib tier registration flags.
+    pub tier1_loaded: bool,
+    pub tier2_loaded: bool,
 }
 
 impl NodeState {
@@ -299,6 +302,8 @@ impl NodeState {
             parent_port_refed: false,
             vm_lex_envs: HashMap::new(),
             entry_ran: false,
+            tier1_loaded: false,
+            tier2_loaded: false,
         }
     }
 
@@ -721,6 +726,56 @@ fn query_proc_info_stdio() -> (u32, u32, u32) {
 }
 
 const GLOBALS_JS: &str = include_str!("js/globals.js");
+const TIER1_JS: &str = include_str!("js/tier1.js");
+
+/// Lazily compiles and registers Tier 1 (or Tier 2) built-in `node:*` modules
+/// on first `require()` / `import` so startup stays minimal for scripts that do
+/// not import them.
+pub fn ensure_tier_loaded(rt: &mut Runtime, tier: u32) -> JsResult<()> {
+    let already = match tier {
+        1 => rt.node.as_ref().is_none_or(|n| n.tier1_loaded),
+        2 => rt.node.as_ref().is_none_or(|n| n.tier2_loaded),
+        _ => true,
+    };
+    if already {
+        return Ok(());
+    }
+    let src = match tier {
+        1 => TIER1_JS,
+        _ => return Ok(()),
+    };
+    if let Some(node) = rt.node.as_mut() {
+        if tier == 1 {
+            node.tier1_loaded = true;
+        } else if tier == 2 {
+            node.tier2_loaded = true;
+        }
+    }
+    let (binding, internal) = match rt.node.as_ref() {
+        Some(n) => (
+            n.roots
+                .get("binding")
+                .copied()
+                .unwrap_or(JsValue::UNDEFINED),
+            n.roots
+                .get("internal")
+                .copied()
+                .unwrap_or(JsValue::UNDEFINED),
+        ),
+        None => return Ok(()),
+    };
+    let saved = rt.shadow.sp();
+    let _ = rt.shadow.push(binding);
+    let _ = rt.shadow.push(internal);
+    let res = (|| -> JsResult<()> {
+        let init_fn = crate::compiler::eval_script_source(rt, src, false)?;
+        let _ = rt.shadow.push(init_fn);
+        rt.call_value(init_fn, JsValue::UNDEFINED, &[binding, internal])?;
+        Ok(())
+    })();
+    rt.shadow.pop_to(saved);
+    res
+}
 
 /// Installs the opt-in Node.js runtime state, globals, and CJS/ESM hooks on `rt`
 /// (invoked on `\0NODE_HOST\n`).
