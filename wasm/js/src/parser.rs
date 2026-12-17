@@ -2800,12 +2800,25 @@ fn expr_to_assign_target(expr: Expr) -> Result<AssignTarget, String> {
 fn expr_to_pattern(expr: Expr) -> Result<Pattern, String> {
     match expr {
         Expr::Ident(name) => Ok(Pattern::Ident(name)),
+        Expr::Member {
+            obj,
+            prop,
+            optional: false,
+        } => Ok(Pattern::Member { obj, prop }),
         Expr::Assign {
             op: AssignOp::Assign,
             left: AssignTarget::Ident(name),
             right,
         } => Ok(Pattern::Default {
             pat: Box::new(Pattern::Ident(name)),
+            default: right,
+        }),
+        Expr::Assign {
+            op: AssignOp::Assign,
+            left: AssignTarget::Member { obj, prop },
+            right,
+        } => Ok(Pattern::Default {
+            pat: Box::new(Pattern::Member { obj, prop }),
             default: right,
         }),
         Expr::Assign {
@@ -2914,6 +2927,7 @@ fn is_reserved_word(s: &str) -> bool {
 fn collect_bound_names_pat(pat: &Pattern, out: &mut Vec<String>) {
     match pat {
         Pattern::Ident(n) => out.push(n.clone()),
+        Pattern::Member { .. } => {}
         Pattern::Default { pat, .. } => collect_bound_names_pat(pat, out),
         Pattern::Array { elems, rest } => {
             for e in elems.iter().flatten() {
@@ -3126,6 +3140,10 @@ fn class_contains_bare_arguments(c: &ClassNode) -> bool {
 fn pat_contains_bare_arguments(p: &Pattern) -> bool {
     match p {
         Pattern::Ident(_) => false,
+        Pattern::Member { obj, prop } => {
+            expr_contains_bare_arguments(obj)
+                || matches!(prop, MemberProp::Computed(e) if expr_contains_bare_arguments(e))
+        }
         Pattern::Array { elems, rest } => {
             elems.iter().flatten().any(pat_contains_bare_arguments)
                 || rest.as_deref().is_some_and(pat_contains_bare_arguments)
@@ -3422,6 +3440,21 @@ fn check_private_name_in_scope(name: &str, scopes: &[Vec<String>]) -> Result<(),
 fn validate_pat_private_names(p: &Pattern, scopes: &[Vec<String>]) -> Result<(), String> {
     match p {
         Pattern::Ident(_) => Ok(()),
+        Pattern::Member { obj, prop } => {
+            validate_expr_private_names(obj, scopes)?;
+            match prop {
+                MemberProp::Computed(e) => validate_expr_private_names(e, scopes),
+                MemberProp::Private(name) => {
+                    if !scopes.iter().any(|s| s.iter().any(|n| n == name)) {
+                        return Err(format!(
+                            "SyntaxError: private field '#{name}' must be declared in an enclosing class"
+                        ));
+                    }
+                    Ok(())
+                }
+                MemberProp::Named(_) => Ok(()),
+            }
+        }
         Pattern::Array { elems, rest } => {
             for e in elems.iter().flatten() {
                 validate_pat_private_names(e, scopes)?;

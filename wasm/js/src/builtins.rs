@@ -1971,21 +1971,43 @@ pub fn call_native(
             Ok(out_val)
         }
         NativeFn::ObjectAssign => {
-            let target = arg(0);
-            if target.is_nullish() {
-                rt.throw_type_error("Cannot convert undefined or null to object");
-                return Err(JsThrow);
-            }
-            for &src in args.iter().skip(1) {
-                if let Some(src_ref) = src.as_object_ref() {
-                    let keys = rt.own_enumerable_property_keys(src_ref)?;
-                    for sym in keys {
-                        let val = rt.get_property_sym(src, sym)?;
-                        rt.set_property_sym(target, sym, val, true)?;
+            let target = to_object_for_array_method(rt, arg(0))?;
+            let saved = root_value(rt, target)?;
+            let res = (|| -> JsResult<JsValue> {
+                for &raw_src in args.iter().skip(1) {
+                    if raw_src.is_nullish() {
+                        continue;
                     }
+                    let src = to_object_for_array_method(rt, raw_src)?;
+                    let src_ref = src.as_object_ref().unwrap();
+                    let s_sp = root_value(rt, src)?;
+                    let keys_res = rt.own_enumerable_property_keys(src_ref);
+                    let keys = match keys_res {
+                        Ok(k) => k,
+                        Err(e) => {
+                            rt.shadow.pop_to(s_sp);
+                            return Err(e);
+                        }
+                    };
+                    for sym in keys {
+                        let val = match rt.get_property_sym(src, sym) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                rt.shadow.pop_to(s_sp);
+                                return Err(e);
+                            }
+                        };
+                        if let Err(e) = rt.set_property_sym(target, sym, val, true) {
+                            rt.shadow.pop_to(s_sp);
+                            return Err(e);
+                        }
+                    }
+                    rt.shadow.pop_to(s_sp);
                 }
-            }
-            Ok(target)
+                Ok(target)
+            })();
+            rt.shadow.pop_to(saved);
+            res
         }
         NativeFn::ObjectFreeze => {
             let v = arg(0);

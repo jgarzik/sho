@@ -149,8 +149,11 @@ const ZERO_FAILURE_SUBDIRS: &[&str] = &[
     "test/built-ins/WeakSet",
 ];
 
-/// Monotonic minimum pass count across the standard Test262 corpus.
-const MIN_PASS_FLOOR: usize = 16_000;
+/// Monotonic minimum pass count across the full standard Test262 corpus.
+const MIN_PASS_FLOOR: usize = 39_000;
+
+/// Minimum required pass percentage (`90%`) across the full standard Test262 corpus.
+const MIN_PASS_RATE_PCT: usize = 90;
 
 /// Maximum tests executed on one pooled worker domain before respawning to keep
 /// cumulative dynamic instantiation and linear-memory watermarks bounded.
@@ -691,6 +694,13 @@ fn execute_test_messages(
             return Err(format!("module fixture register failed ({spec}): {reply}"));
         }
     }
+    if !is_module && !t.module_fixtures.is_empty() {
+        let base_msg = format!("\0BASE\n/{}\n", t.rel);
+        let reply = dom.round_trip(base_msg.as_bytes())?;
+        if reply != "ok" {
+            return Err(format!("script base register failed: {reply}"));
+        }
+    }
 
     let test_reply = if is_module {
         let entry_spec = format!("/{}", t.rel);
@@ -973,6 +983,11 @@ fn test262_curated_ecmascript_compliance() {
         assert!(
             passed_count >= MIN_PASS_FLOOR,
             "Test262 pass floor regression: {passed_count} < {MIN_PASS_FLOOR}"
+        );
+        assert!(
+            executed > 0
+                && passed_count.saturating_mul(100) >= executed.saturating_mul(MIN_PASS_RATE_PCT),
+            "Test262 compliance gate regression: {passed_count}/{executed} ({pass_pct:.2}%) < {MIN_PASS_RATE_PCT}%"
         );
     }
 }

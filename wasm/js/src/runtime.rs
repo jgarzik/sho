@@ -388,6 +388,8 @@ pub struct Runtime {
     pub module_records: HashMap<String, ModuleRecord>,
     /// Stack of currently executing ES module specifiers (for relative `import()`).
     pub module_stack: Vec<String>,
+    /// Optional fallback base specifier for relative dynamic `import()` from scripts.
+    pub script_base_spec: Option<String>,
     /// Isolated child `ShadowRealm` instances owned by this realm.
     pub shadow_realms: Vec<Option<Box<Runtime>>>,
     /// Free-list of reusable `shadow_realms` slot indices after GC collection.
@@ -696,6 +698,7 @@ impl Runtime {
             module_sources: HashMap::new(),
             module_records: HashMap::new(),
             module_stack: Vec::new(),
+            script_base_spec: None,
             shadow_realms: Vec::new(),
             shadow_realm_free: Vec::new(),
             realm_exports: Vec::new(),
@@ -3207,6 +3210,10 @@ impl Runtime {
                 .collect(),
             ObjectKind::TypedArray(ta) => {
                 (0..crate::typed_array::typed_array_effective_len(&self.heap, *ta)).collect()
+            }
+            ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                let s_ref = inner.as_string_ref().unwrap();
+                (0..self.heap.get_string(s_ref).utf16_len()).collect()
             }
             ObjectKind::HostObject(data) => {
                 let data = *data;
@@ -8072,6 +8079,9 @@ mod tests {
         let back_sym = rt.interner.intern("back");
         let wm_set = rt.get_property_sym(wm, set_sym).unwrap();
         let ws_add = rt.get_property_sym(ws, add_sym).unwrap();
+        // Stabilize GC threshold after intrinsic initialization so all 64
+        // ephemeron cycles are collected in the explicit `gc_collect()` below.
+        rt.gc_collect();
         for _ in 0..64 {
             let k = rt.alloc_ordinary_object();
             let v = rt.alloc_ordinary_object();
