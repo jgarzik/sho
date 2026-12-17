@@ -59,55 +59,63 @@
   const internal = Object.create(null);
   internal.binding = b;
   internal.boot = boot;
+  const RING_ERRNO_MAP = Object.assign(Object.create(null), {
+    [-1]: ['EACCES', 'permission denied'],
+    [-2]: ['EBADF', 'bad file descriptor'],
+    [-3]: ['EFAULT', 'bad address'],
+    [-4]: ['EMFILE', 'resource limit exceeded'],
+    [-5]: ['ERANGE', 'buffer too small'],
+    [-6]: ['EINVAL', 'invalid argument'],
+    [-7]: ['ECANCELED', 'operation canceled'],
+    [-8]: ['ENOENT', 'no such file or directory'],
+    [-10]: ['EIO', 'i/o error'],
+    1: ['EPERM', 'operation not permitted'],
+    2: ['ENOENT', 'no such file or directory'],
+    4: ['EINTR', 'interrupted system call'],
+    5: ['EIO', 'i/o error'],
+    9: ['EBADF', 'bad file descriptor'],
+    11: ['EAGAIN', 'resource temporarily unavailable'],
+    12: ['ENOMEM', 'not enough memory'],
+    13: ['EACCES', 'permission denied'],
+    14: ['EFAULT', 'bad address'],
+    17: ['EEXIST', 'file already exists'],
+    18: ['EXDEV', 'cross-device link not permitted'],
+    20: ['ENOTDIR', 'not a directory'],
+    21: ['EISDIR', 'illegal operation on a directory'],
+    22: ['EINVAL', 'invalid argument'],
+    24: ['EMFILE', 'too many open files'],
+    28: ['ENOSPC', 'no space left on device'],
+    32: ['EPIPE', 'broken pipe'],
+    36: ['ENAMETOOLONG', 'name too long'],
+    39: ['ENOTEMPTY', 'directory not empty'],
+    40: ['ELOOP', 'too many symbolic links encountered'],
+    98: ['EADDRINUSE', 'address already in use'],
+    99: ['EADDRNOTAVAIL', 'address not available'],
+    103: ['ECONNABORTED', 'software caused connection abort'],
+    104: ['ECONNRESET', 'connection reset by peer'],
+    107: ['ENOTCONN', 'socket is not connected'],
+    110: ['ETIMEDOUT', 'connection timed out'],
+    111: ['ECONNREFUSED', 'connection refused'],
+    113: ['EHOSTUNREACH', 'host is unreachable'],
+    125: ['ECANCELED', 'operation canceled'],
+  });
   internal.makeRingError = function makeRingError(status, syscall, osErrno) {
-    const map = {
-      [-1]: ['EACCES', 'permission denied'],
-      [-2]: ['EBADF', 'bad file descriptor'],
-      [-3]: ['EFAULT', 'bad address'],
-      [-4]: ['EMFILE', 'resource limit exceeded'],
-      [-5]: ['ERANGE', 'buffer too small'],
-      [-6]: ['EINVAL', 'invalid argument'],
-      [-7]: ['ECANCELED', 'operation canceled'],
-      [-8]: ['ENOENT', 'no such file or directory'],
-      [-10]: ['EIO', 'i/o error'],
-      1: ['EPERM', 'operation not permitted'],
-      2: ['ENOENT', 'no such file or directory'],
-      4: ['EINTR', 'interrupted system call'],
-      5: ['EIO', 'i/o error'],
-      9: ['EBADF', 'bad file descriptor'],
-      11: ['EAGAIN', 'resource temporarily unavailable'],
-      12: ['ENOMEM', 'not enough memory'],
-      13: ['EACCES', 'permission denied'],
-      14: ['EFAULT', 'bad address'],
-      17: ['EEXIST', 'file already exists'],
-      18: ['EXDEV', 'cross-device link not permitted'],
-      20: ['ENOTDIR', 'not a directory'],
-      21: ['EISDIR', 'illegal operation on a directory'],
-      22: ['EINVAL', 'invalid argument'],
-      24: ['EMFILE', 'too many open files'],
-      28: ['ENOSPC', 'no space left on device'],
-      32: ['EPIPE', 'broken pipe'],
-      36: ['ENAMETOOLONG', 'name too long'],
-      39: ['ENOTEMPTY', 'directory not empty'],
-      40: ['ELOOP', 'too many symbolic links encountered'],
-      98: ['EADDRINUSE', 'address already in use'],
-      99: ['EADDRNOTAVAIL', 'address not available'],
-      103: ['ECONNABORTED', 'software caused connection abort'],
-      104: ['ECONNRESET', 'connection reset by peer'],
-      107: ['ENOTCONN', 'socket is not connected'],
-      110: ['ETIMEDOUT', 'connection timed out'],
-      111: ['ECONNREFUSED', 'connection refused'],
-      113: ['EHOSTUNREACH', 'host is unreachable'],
-      125: ['ECANCELED', 'operation canceled'],
-    };
     const key = typeof osErrno === 'number' && osErrno > 0 ? osErrno : status;
-    const [code, desc] = map[key] || map[status] || ['EIO', 'i/o error'];
+    const [code, desc] = RING_ERRNO_MAP[key] || RING_ERRNO_MAP[status] || ['EIO', 'i/o error'];
     const err = new Error(`${code}: ${desc}, ${syscall}`);
     err.code = code;
     err.errno = key;
     err.syscall = syscall;
     return err;
   };
+  internal.SIGNAL_TO_NUM = Object.freeze({
+    SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+    SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
+    SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17,
+    SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
+    SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27,
+    SIGWINCH: 28, SIGIO: 29, SIGPWR: 30, SIGSYS: 31,
+  });
   internal.registerBuiltin = function registerBuiltin(name, factory) {
     builtinFactories[name] = factory;
   };
@@ -134,7 +142,7 @@
       || MODULE_BUNDLES[bare] !== undefined;
   };
   internal.builtinNames = function builtinNames() {
-    const all = new Set([...Object.keys(builtinFactories), ...Object.keys(MODULE_BUNDLES)]);
+    const all = new Set([...b.builtinModules(), ...Object.keys(builtinFactories), ...Object.keys(MODULE_BUNDLES)]);
     return Array.from(all).sort();
   };
 
@@ -623,6 +631,18 @@
   Buffer.prototype.writeBigUint64LE = Buffer.prototype.writeBigUInt64LE;
   Buffer.prototype.writeBigUint64BE = Buffer.prototype.writeBigUInt64BE;
   g.Buffer = Buffer;
+  internal.toBuf = function toBuf(data, enc) {
+    if (Buffer.isBuffer(data)) return data;
+    if (typeof data === 'string') return Buffer.from(data, enc || 'utf8');
+    if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    if (data instanceof ArrayBuffer) return Buffer.from(data);
+    throw new TypeError('Data must be string, Buffer, TypedArray, or ArrayBuffer');
+  };
+  internal.wrapBuf = function wrapBuf(u8) {
+    if (Buffer.isBuffer(u8)) return u8;
+    if (u8 instanceof Uint8Array) return new Buffer(u8.buffer, u8.byteOffset, u8.byteLength);
+    return Buffer.from(u8);
+  };
 
   // -------------------------------------------------------------------------
   // process global (backed by HostObject env proxy + shoken capabilities)
@@ -681,7 +701,7 @@
     s._pipes = [];
 
     const formatChunk = (raw) => {
-      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      const buf = internal.wrapBuf(raw);
       return s._encoding ? buf.toString(s._encoding) : buf;
     };
 
@@ -717,14 +737,13 @@
         return;
       }
       s._reading = true;
-      s._readUd = b.fsReadAsync(handle, 65536, null, (status, data) => {
+      s._readUd = b.fsReadAsync(handle, 65536, null, (status, data, osErrno) => {
         s._reading = false;
         s._readUd = 0;
         if (s.destroyed) return;
         if (status < 0) {
           if (status === -7) return; // canceled
-          const err = new Error(`EIO: stdin read error (${status})`);
-          err.code = 'EIO';
+          const err = internal.makeRingError(status, 'read', osErrno);
           s.emit('error', err);
           s._ended = true;
           emitEnd();
@@ -917,6 +936,7 @@
   }
 
   const kPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
+  internal.kPromisifyCustom = kPromisifyCustom;
   g.setTimeout = function setTimeout(cb, delay, ...args) {
     const ms = Number(delay) || 0;
     const id = b.setTimer(cb, ms, false, args);
@@ -1122,9 +1142,16 @@
     }
   };
   function defineLazyGlobal(name, bundleId) {
+    let loading = false;
     const getter = function lazyGlobalGet() {
-      b.ensureBundleLoaded(bundleId);
-      return g[name];
+      if (loading) return undefined;
+      loading = true;
+      try {
+        b.ensureBundleLoaded(bundleId);
+        return g[name];
+      } finally {
+        loading = false;
+      }
     };
     lazyGlobalGetters[name] = getter;
     Object.defineProperty(g, name, {
@@ -1158,7 +1185,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // CommonJS Module Loader (`require`, `Module`, `package.json`, `node_modules`)
+  // CommonJS Module Loader (`require`, `Module`, backed by Rust `node/loader.rs`)
   // -------------------------------------------------------------------------
   function posixNormalize(p) {
     const abs = p.startsWith('/');
@@ -1179,202 +1206,8 @@
     if (idx === -1) return '.';
     return idx === 0 ? '/' : p.slice(0, idx);
   }
-  function statIsFile(p) {
-    try {
-      const st = b.fsStatSync(p, false);
-      return (st.mode & 0o170000) === 0o100000;
-    } catch (_) {
-      return false;
-    }
-  }
-  function readJsonFile(p) {
-    try {
-      const bytes = b.fsReadFileSync(p);
-      return JSON.parse(b.decodeBytes(bytes, 0, bytes.length, 'utf8'));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function matchCondition(val, conds) {
-    if (typeof val === 'string') return val;
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        const hit = matchCondition(item, conds);
-        if (hit) return hit;
-      }
-      return null;
-    }
-    if (val && typeof val === 'object') {
-      for (const k of Object.keys(val)) {
-        if (conds.includes(k)) {
-          const hit = matchCondition(val[k], conds);
-          if (hit) return hit;
-        }
-      }
-    }
-    return null;
-  }
-
-  function isWithinDir(dir, cand) {
-    const nd = posixNormalize(dir);
-    const nc = posixNormalize(cand);
-    if (nd === '/') return nc.startsWith('/');
-    return nc === nd || nc.startsWith(nd + '/');
-  }
-
-  function matchPkgExports(exportsField, subpath, conds) {
-    if (typeof exportsField === 'string') return subpath === '.' ? exportsField : null;
-    if (!exportsField || typeof exportsField !== 'object') return null;
-    const keys = Object.keys(exportsField);
-    const hasSubpaths = keys.some((k) => k.startsWith('.') || k.startsWith('#'));
-    if (hasSubpaths) {
-      if (Object.prototype.hasOwnProperty.call(exportsField, subpath)) {
-        return matchCondition(exportsField[subpath], conds);
-      }
-      // Wildcard pattern match (`./*`): prefer longest prefix before `*`
-      // (tie-breaking by longest key, matching Node.js `PATTERN_KEY_COMPARE`).
-      const matches = [];
-      for (const k of keys) {
-        const starIdx = k.indexOf('*');
-        if (starIdx === -1) continue;
-        const pre = k.slice(0, starIdx);
-        const suf = k.slice(starIdx + 1);
-        if (subpath.startsWith(pre) && subpath.endsWith(suf) && subpath.length >= pre.length + suf.length) {
-          const star = subpath.slice(pre.length, subpath.length - suf.length);
-          matches.push({ k, preLen: pre.length, keyLen: k.length, star });
-        }
-      }
-      matches.sort((a, b2) => (b2.preLen - a.preLen) || (b2.keyLen - a.keyLen));
-      for (const m of matches) {
-        const hit = matchCondition(exportsField[m.k], conds);
-        if (hit) return hit.replace('*', m.star);
-      }
-      return null;
-    }
-    return subpath === '.' ? matchCondition(exportsField, conds) : null;
-  }
-
-  function realpathOrKeep(p) {
-    try { return b.fsRealpathSync(p); } catch (_) { return p; }
-  }
-
-  function tryFile(base) {
-    const norm = posixNormalize(base);
-    if (statIsFile(norm)) return realpathOrKeep(norm);
-    for (const ext of ['.js', '.cjs', '.json', '.wasm', '.mjs']) {
-      if (statIsFile(norm + ext)) return realpathOrKeep(norm + ext);
-    }
-    return null;
-  }
-
-  function tryDirectory(dir, conds) {
-    const norm = posixNormalize(dir);
-    const pkg = readJsonFile(norm + '/package.json');
-    if (pkg) {
-      if (pkg.exports !== undefined) {
-        const target = matchPkgExports(pkg.exports, '.', conds);
-        if (target) {
-          const hit = tryFile(norm + '/' + target.replace(/^\.\//, ''));
-          if (hit) return hit;
-        }
-      }
-      if (typeof pkg.main === 'string') {
-        const hit = tryFile(norm + '/' + pkg.main.replace(/^\.\//, ''));
-        if (hit) return hit;
-        const idxHit = tryFile(norm + '/' + pkg.main.replace(/^\.\//, '') + '/index');
-        if (idxHit) return idxHit;
-      }
-    }
-    for (const idx of ['index.js', 'index.cjs', 'index.json', 'index.wasm']) {
-      const cand = norm === '/' ? '/' + idx : norm + '/' + idx;
-      if (statIsFile(cand)) return realpathOrKeep(cand);
-    }
-    return null;
-  }
-
   function resolveCjsFilename(request, parentDir) {
-    if (request.startsWith('node:') || internal.hasBuiltin(request)) {
-      return request.startsWith('node:') ? request : 'node:' + request;
-    }
-    const conds = ['node', 'require', ...boot.conditions, 'default'];
-    const baseDir = parentDir || b.cwd();
-
-    // Package `#imports`
-    if (request.startsWith('#')) {
-      let cur = baseDir;
-      for (let i = 0; i < 64; i++) {
-        const pkg = readJsonFile(cur + '/package.json');
-        if (pkg && pkg.imports) {
-          const target = matchPkgExports(pkg.imports, request, conds) || matchCondition(pkg.imports[request], conds);
-          if (target) {
-            const hit = tryFile(cur + '/' + target.replace(/^\.\//, ''));
-            if (hit) return hit;
-          }
-          break;
-        }
-        if (cur === '/' || cur === '.') break;
-        cur = posixDirname(cur);
-      }
-    }
-
-    if (request === '.' || request === '..' || request.startsWith('/') || request.startsWith('./') || request.startsWith('../')) {
-      const full = request.startsWith('/') ? request : baseDir + '/' + request;
-      const f = tryFile(full) || tryDirectory(full, conds);
-      if (f) return f;
-      const err = new Error(`Cannot find module '${request}'`);
-      err.code = 'MODULE_NOT_FOUND';
-      throw err;
-    }
-
-    // Bare specifier -> node_modules walk
-    let pkgName = request;
-    let subpath = '.';
-    if (request.startsWith('@')) {
-      const s1 = request.indexOf('/');
-      const s2 = s1 !== -1 ? request.indexOf('/', s1 + 1) : -1;
-      if (s2 !== -1) { pkgName = request.slice(0, s2); subpath = '.' + request.slice(s2); }
-    } else {
-      const s1 = request.indexOf('/');
-      if (s1 !== -1) { pkgName = request.slice(0, s1); subpath = '.' + request.slice(s1); }
-    }
-
-    let cur = baseDir;
-    for (let i = 0; i < 64; i++) {
-      const pkgDir = (cur === '/' ? '' : cur) + '/node_modules/' + pkgName;
-      const pkg = readJsonFile(pkgDir + '/package.json');
-      if (pkg && pkg.exports !== undefined) {
-        const target = matchPkgExports(pkg.exports, subpath, conds);
-        if (!target) {
-          const err = new Error(`Package subpath '${subpath}' is not defined by "exports" in ${pkgDir}/package.json`);
-          err.code = 'ERR_PACKAGE_PATH_NOT_EXPORTED';
-          throw err;
-        }
-        const cand = pkgDir + '/' + target.replace(/^\.\//, '');
-        if (!isWithinDir(pkgDir, cand)) {
-          const err = new Error(`Invalid package target '${target}'`);
-          err.code = 'ERR_INVALID_PACKAGE_TARGET';
-          throw err;
-        }
-        const hit = tryFile(cand);
-        if (hit) return hit;
-      } else if (subpath === '.') {
-        const hit = tryFile(pkgDir) || tryDirectory(pkgDir, conds);
-        if (hit) return hit;
-      } else {
-        const target = pkgDir + '/' + subpath.slice(2);
-        if (isWithinDir(pkgDir, target)) {
-          const hit = tryFile(target) || tryDirectory(target, conds);
-          if (hit) return hit;
-        }
-      }
-      if (cur === '/' || cur === '.') break;
-      cur = posixDirname(cur);
-    }
-
-    const err = new Error(`Cannot find module '${request}'`);
-    err.code = 'MODULE_NOT_FOUND';
-    throw err;
+    return b.resolveModule(String(request), parentDir || b.cwd(), false);
   }
 
   class CjsModule {

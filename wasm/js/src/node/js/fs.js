@@ -339,7 +339,7 @@
           return;
         }
         pos += status;
-        stream.push(Buffer.from(data));
+        stream.push(internal.wrapBuf(data));
         if (!stream._paused && !stream.destroyed && !stream._ended) {
           stream._read();
         }
@@ -481,10 +481,10 @@
       try {
         while (true) {
           const chunk = await new Promise((resolve, reject) => {
-            b.fsReadAsync(fd, 65536, null, (status, data) => {
-              if (status < 0) reject(new Error(`EIO: read error (${status})`));
+            b.fsReadAsync(fd, 65536, null, (status, data, osErrno) => {
+              if (status < 0) reject(internal.makeRingError(status, 'read', osErrno));
               else if (status === 0) resolve(null);
-              else resolve(Buffer.from(data));
+              else resolve(internal.wrapBuf(data));
             }, true);
           });
           if (chunk === null) break;
@@ -499,22 +499,18 @@
     writeFile: async (p, data, opts) => { writeFileSync(p, data, opts); },
     appendFile: async (p, data, opts) => { appendFileSync(p, data, opts); },
     stat: (p) => new Promise((resolve, reject) => {
-      b.fsStatAsync(toPathStr(p), false, (status, raw) => {
+      b.fsStatAsync(toPathStr(p), false, (status, raw, osErrno) => {
         if (status < 0) {
-          const err = new Error(`ENOENT: stat failed (${status})`);
-          err.code = status === -8 ? 'ENOENT' : status === -1 ? 'EACCES' : 'EIO';
-          reject(err);
+          reject(internal.makeRingError(status, 'stat', osErrno));
         } else {
           resolve(new Stats(raw));
         }
       });
     }),
     lstat: (p) => new Promise((resolve, reject) => {
-      b.fsStatAsync(toPathStr(p), true, (status, raw) => {
+      b.fsStatAsync(toPathStr(p), true, (status, raw, osErrno) => {
         if (status < 0) {
-          const err = new Error(`ENOENT: lstat failed (${status})`);
-          err.code = status === -8 ? 'ENOENT' : status === -1 ? 'EACCES' : 'EIO';
-          reject(err);
+          reject(internal.makeRingError(status, 'lstat', osErrno));
         } else {
           resolve(new Stats(raw));
         }

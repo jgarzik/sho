@@ -164,7 +164,6 @@
     class StringDecoder {
       constructor(encoding = 'utf8') {
         this.encoding = String(encoding).toLowerCase().replace('-', '');
-        if (this.encoding === 'utf8') this.encoding = 'utf8';
         this._pending = Buffer.alloc(0);
       }
       write(buf) {

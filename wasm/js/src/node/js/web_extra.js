@@ -122,6 +122,7 @@
       if (name === 'AES-GCM') {
         const cipherName = bits === 128 ? 'aes-128-gcm' : 'aes-256-gcm';
         const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        if (bytes.length < 16) throw new Error('OperationError: ciphertext shorter than authentication tag');
         const ct = bytes.subarray(0, bytes.length - 16);
         const tag = bytes.subarray(bytes.length - 16);
         const res = b.cryptoCipher(false, cipherName, key._raw, algorithm.iv, algorithm.additionalData || null, tag, ct);

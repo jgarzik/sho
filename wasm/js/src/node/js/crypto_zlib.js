@@ -6,21 +6,11 @@
   // -------------------------------------------------------------------------
   // node:crypto (backed by pure-Rust HostServiceBroker + OP_RANDOM_BYTES)
   // -------------------------------------------------------------------------
-  function toBuf(data, enc) {
-    if (Buffer.isBuffer(data)) return data;
-    if (typeof data === 'string') return Buffer.from(data, enc || 'utf8');
-    if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    if (data instanceof ArrayBuffer) return Buffer.from(data);
-    throw new TypeError('Data must be string, Buffer, TypedArray, or ArrayBuffer');
-  }
+  const { toBuf, wrapBuf } = internal;
 
   function toBufCopy(data, enc) {
     if (typeof data === 'string') return Buffer.from(data, enc || 'utf8');
     return Buffer.from(toBuf(data, enc));
-  }
-
-  function wrapBuf(u8) {
-    return new Buffer(u8.buffer, u8.byteOffset, u8.byteLength);
   }
 
   class Hash {
@@ -129,11 +119,21 @@
     randomInt(min, max, cb) {
       if (typeof max === 'function') { cb = max; max = min; min = 0; }
       else if (max === undefined) { max = min; min = 0; }
+      if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max)) {
+        throw new RangeError('min and max must be safe integers');
+      }
       const range = max - min;
-      if (range <= 0) throw new RangeError('max must be greater than min');
-      const r = b.randomBytes(6);
-      const val = ((r[0] * 0x10000000000) + (r[1] * 0x100000000) + (r[2] * 0x1000000) + (r[3] * 0x10000) + (r[4] * 0x100) + r[5]) % range;
-      const out = min + val;
+      if (range <= 0 || range > 0x1000000000000) {
+        throw new RangeError('max - min must be in (0, 2^48]');
+      }
+      const maxVal = 0x1000000000000;
+      const limit = maxVal - (maxVal % range);
+      let sample;
+      do {
+        const r = b.randomBytes(6);
+        sample = (r[0] * 0x10000000000) + (r[1] * 0x100000000) + (r[2] * 0x1000000) + (r[3] * 0x10000) + (r[4] * 0x100) + r[5];
+      } while (sample >= limit);
+      const out = min + (sample % range);
       if (typeof cb === 'function') { g.process.nextTick(() => cb(null, out)); return undefined; }
       return out;
     },

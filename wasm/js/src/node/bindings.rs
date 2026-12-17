@@ -27,13 +27,13 @@ use crate::host::{
     host_next_sync_ud, host_random_bytes, host_ring_enter, host_ring_submit_one, host_stash_cqes,
 };
 use crate::node::{
-    EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, ImmediateEntry, PendingAsyncOp, SVC_CHDIR,
-    SVC_CRYPTO_CIPHER, SVC_CRYPTO_DH, SVC_CRYPTO_HASH, SVC_CRYPTO_HKDF, SVC_CRYPTO_HMAC,
+    EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, ImmediateEntry, PendingAsyncOp, RingFd,
+    SVC_CHDIR, SVC_CRYPTO_CIPHER, SVC_CRYPTO_DH, SVC_CRYPTO_HASH, SVC_CRYPTO_HKDF, SVC_CRYPTO_HMAC,
     SVC_CRYPTO_KEYGEN, SVC_CRYPTO_PBKDF2, SVC_CRYPTO_SCRYPT, SVC_CRYPTO_SIGN, SVC_CRYPTO_VERIFY,
     SVC_OS_INFO, SVC_REALPATH, SVC_TLS_CLIENT_NEW, SVC_TLS_CLOSE, SVC_TLS_FEED, SVC_TLS_SERVER_NEW,
     SVC_WORKER_POST, SVC_WORKER_SPAWN, SVC_WORKER_TERMINATE, SVC_ZLIB_CLOSE, SVC_ZLIB_FEED,
-    SVC_ZLIB_OP, SVC_ZLIB_OPEN, StatRecord, arm_ipc_recv, arm_ipc_recv_with_size,
-    normalize_posix_path, submit_async_op,
+    SVC_ZLIB_OP, SVC_ZLIB_OPEN, StatRecord, WireReader, WireWriter, arm_ipc_recv,
+    arm_ipc_recv_with_size, normalize_posix_path, submit_async_op,
 };
 use crate::runtime::{Runtime, TimerEntry};
 use crate::typed_array::typed_array_live_len;
@@ -397,12 +397,7 @@ fn env_hook_get(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_ref().and_then(|n| {
-        n.env
-            .iter()
-            .find(|(ek, _)| ek == &k)
-            .map(|(_, v)| v.clone())
-    });
+    let val = rt.node.as_ref().and_then(|n| n.env.get(&k).cloned());
     match val {
         Some(v) => Ok(HostPropResult::Handled(rt.alloc_string(v))),
         None => Ok(HostPropResult::NotHandled),
@@ -423,11 +418,7 @@ fn env_hook_set(
     };
     let v = rt.to_string_rust(value)?;
     if let Some(node) = rt.node.as_mut() {
-        if let Some((_, slot)) = node.env.iter_mut().find(|(ek, _)| ek == &k) {
-            *slot = v;
-        } else {
-            node.env.push((k, v));
-        }
+        node.env.insert(k, v);
     }
     Ok(HostPropResult::Handled(true))
 }
@@ -441,10 +432,7 @@ fn env_hook_has(
     let Some(k) = rt.interner.try_get(key) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let present = rt
-        .node
-        .as_ref()
-        .is_some_and(|n| n.env.iter().any(|(ek, _)| ek == k));
+    let present = rt.node.as_ref().is_some_and(|n| n.env.contains_key(k));
     if present {
         Ok(HostPropResult::Handled(true))
     } else {
@@ -463,7 +451,7 @@ fn env_hook_delete(
         return Ok(HostPropResult::NotHandled);
     };
     if let Some(node) = rt.node.as_mut() {
-        node.env.retain(|(ek, _)| ek != &k);
+        node.env.remove(&k);
     }
     Ok(HostPropResult::Handled(true))
 }
@@ -477,12 +465,7 @@ fn env_hook_get_own_property(
     let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
         return Ok(HostPropResult::NotHandled);
     };
-    let val = rt.node.as_ref().and_then(|n| {
-        n.env
-            .iter()
-            .find(|(ek, _)| ek == &k)
-            .map(|(_, v)| v.clone())
-    });
+    let val = rt.node.as_ref().and_then(|n| n.env.get(&k).cloned());
     match val {
         Some(v) => {
             let s = rt.alloc_string(v);
@@ -501,7 +484,7 @@ fn env_hook_own_keys(rt: &mut Runtime, _obj: GcRef, _payload: u64) -> JsResult<V
     let keys: Vec<String> = rt
         .node
         .as_ref()
-        .map(|n| n.env.iter().map(|(k, _)| k.clone()).collect())
+        .map(|n| n.env.keys().cloned().collect())
         .unwrap_or_default();
     Ok(keys.iter().map(|k| rt.interner.intern(k)).collect())
 }
@@ -1644,10 +1627,15 @@ fn b_fs_read_sync(
     } else {
         rt.to_number(pos_v)?.max(0.0) as u64
     };
-    if len == 0 {
+    let Some(cap) = target_js_byte_len(rt, target) else {
+        rt.throw_type_error("Expected Uint8Array or Buffer");
+        return Err(JsThrow);
+    };
+    if len == 0 || offset >= cap {
         return Ok(JsValue::from_i32(0));
     }
-    let mut tmp = vec![0u8; len];
+    let read_len = len.min(cap - offset);
+    let mut tmp = vec![0u8; read_len];
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_FS_READ,
         handle: fd,
@@ -1757,36 +1745,26 @@ fn b_fs_write_file_sync(
     if open_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(open_cqe), "open", Some(&raw)));
     }
-    let fd = open_cqe.aux;
+    let fd = RingFd::new(open_cqe.aux);
     let mut off = 0usize;
-    let mut err_code = None;
     while off < data.len() {
         let chunk = (data.len() - off).min(MAX_IO_CHUNK_BYTES);
         let cqe = host_ring_submit_one(GuestSqe {
             opcode: OP_FS_WRITE,
-            handle: fd,
+            handle: fd.raw(),
             ptr: data[off..].as_ptr() as u32,
             len: chunk as u32,
             arg: u64::MAX,
             ..GuestSqe::default()
         });
         if cqe.status < 0 {
-            err_code = Some(cqe_err(cqe));
-            break;
+            return Err(throw_sys_error(rt, cqe_err(cqe), "write", Some(&raw)));
         }
         let n = cqe.status as usize;
         if n == 0 {
             break;
         }
         off += n;
-    }
-    let _ = host_ring_submit_one(GuestSqe {
-        opcode: OP_IO_CLOSE,
-        handle: fd,
-        ..GuestSqe::default()
-    });
-    if let Some(code) = err_code {
-        return Err(throw_sys_error(rt, code, "write", Some(&raw)));
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1864,23 +1842,21 @@ fn b_fs_readdir_sync(
             Some(&raw),
         ));
     }
-    let fd = open_cqe.aux;
+    let fd = RingFd::new(open_cqe.aux);
     let mut entries: Vec<(String, u8)> = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut cookie: u64 = 0;
-    let mut err_code = None;
     loop {
         let cqe = host_ring_submit_one(GuestSqe {
             opcode: OP_FS_READDIR,
-            handle: fd,
+            handle: fd.raw(),
             ptr: buf.as_mut_ptr() as u32,
             len: buf.len() as u32,
             arg: cookie,
             ..GuestSqe::default()
         });
         if cqe.status < 0 {
-            err_code = Some(cqe_err(cqe));
-            break;
+            return Err(throw_sys_error(rt, cqe_err(cqe), "scandir", Some(&raw)));
         }
         let n = (cqe.status as usize).min(buf.len());
         if n == 0 || cqe.aux == 0 {
@@ -1906,32 +1882,19 @@ fn b_fs_readdir_sync(
         }
         cookie = last_off;
     }
-    let _ = host_ring_submit_one(GuestSqe {
-        opcode: OP_IO_CLOSE,
-        handle: fd,
-        ..GuestSqe::default()
-    });
-    if let Some(code) = err_code {
-        return Err(throw_sys_error(rt, code, "scandir", Some(&raw)));
-    }
-    let saved = rt.shadow.sp();
+    drop(fd);
+    let mut rt = rt.shadow_scope();
     let mut vals = Vec::with_capacity(entries.len());
     for (name, d_type) in entries {
-        let o = rt.alloc_ordinary_object();
-        let o_ref = o.as_object_ref().unwrap();
-        if rt.shadow.push(o).is_none() {
-            rt.shadow.pop_to(saved);
-            rt.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        let o_ref = rt.alloc_ordinary_ref();
+        let o = JsValue::from_object(o_ref);
+        rt.root(o)?;
         let ns = rt.alloc_string(name);
-        set_prop(rt, o_ref, "name", ns);
-        set_prop(rt, o_ref, "type", JsValue::from_i32(i32::from(d_type)));
+        set_prop(&mut rt, o_ref, "name", ns);
+        set_prop(&mut rt, o_ref, "type", JsValue::from_i32(i32::from(d_type)));
         vals.push(o);
     }
-    let arr = rt.alloc_array(vals);
-    rt.shadow.pop_to(saved);
-    Ok(arr)
+    Ok(rt.alloc_array(vals))
 }
 
 fn b_fs_mkdir_sync(
@@ -2134,10 +2097,20 @@ fn b_fs_stat_async(
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "stat")?;
     let mut out = vec![0u8; FS_STAT_RECORD_SIZE].into_boxed_slice();
-    let path_box = rel.into_bytes().into_boxed_slice();
+    let is_dot = rel == ".";
+    let path_box = if is_dot {
+        Box::new([])
+    } else {
+        rel.into_bytes().into_boxed_slice()
+    };
     let mut desc = vec![0u8; 16].into_boxed_slice();
-    desc[0..4].copy_from_slice(&(path_box.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(path_box.len() as u32).to_le_bytes());
+    if is_dot {
+        desc[0..4].copy_from_slice(&0u32.to_le_bytes());
+        desc[4..8].copy_from_slice(&0u32.to_le_bytes());
+    } else {
+        desc[0..4].copy_from_slice(&(path_box.as_ptr() as u32).to_le_bytes());
+        desc[4..8].copy_from_slice(&(path_box.len() as u32).to_le_bytes());
+    }
     desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
     desc[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
     let desc_ptr = desc.as_ptr() as u32;
@@ -2221,7 +2194,7 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
     if sock_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
     }
-    let fd = sock_cqe.aux;
+    let fd = RingFd::new(sock_cqe.aux);
 
     // Enable SO_REUSEADDR on TCP listeners.
     if family == NET_AF_INET || family == NET_AF_INET6 {
@@ -2229,7 +2202,7 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
         let _ = host_ring_submit_one(GuestSqe {
             opcode: OP_NET_SOCKOPT,
             flags: NET_SOCKOPT_SET,
-            handle: fd,
+            handle: fd.raw(),
             ptr: one.as_ptr() as u32,
             len: 4,
             arg: NET_OPT_REUSEADDR,
@@ -2239,35 +2212,25 @@ fn b_net_listen(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
 
     let bind_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_BIND,
-        handle: fd,
+        handle: fd.raw(),
         ptr: addr_wire.as_ptr() as u32,
         len: addr_wire.len() as u32,
         ..GuestSqe::default()
     });
     if bind_cqe.status != RING_OK {
-        let _ = host_ring_submit_one(GuestSqe {
-            opcode: OP_IO_CLOSE,
-            handle: fd,
-            ..GuestSqe::default()
-        });
         return Err(throw_sys_error(rt, cqe_err(bind_cqe), "bind", None));
     }
 
     let listen_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_NET_LISTEN,
-        handle: fd,
+        handle: fd.raw(),
         arg: backlog,
         ..GuestSqe::default()
     });
     if listen_cqe.status != RING_OK {
-        let _ = host_ring_submit_one(GuestSqe {
-            opcode: OP_IO_CLOSE,
-            handle: fd,
-            ..GuestSqe::default()
-        });
         return Err(throw_sys_error(rt, cqe_err(listen_cqe), "listen", None));
     }
-    Ok(JsValue::from_number(f64::from(fd)))
+    Ok(JsValue::from_number(f64::from(fd.into_raw())))
 }
 
 fn b_net_addr(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
@@ -2708,6 +2671,7 @@ fn b_proc_spawn(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
     desc[32..36].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
     desc[36..40].copy_from_slice(&20u32.to_le_bytes());
 
+    let _cwd_guard = opened_cwd.then(|| RingFd::new(cwd_handle));
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_PROC_SPAWN,
         flags,
@@ -2716,13 +2680,7 @@ fn b_proc_spawn(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
         len: 40,
         ..GuestSqe::default()
     });
-    if opened_cwd {
-        let _ = host_ring_submit_one(GuestSqe {
-            opcode: OP_IO_CLOSE,
-            handle: cwd_handle,
-            ..GuestSqe::default()
-        });
-    }
+    drop(_cwd_guard);
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "spawn", Some(&prog)));
     }
@@ -2900,6 +2858,7 @@ fn b_proc_run_sync(
     desc[32..36].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
     desc[36..40].copy_from_slice(&20u32.to_le_bytes());
 
+    let _cwd_guard = opened_cwd.then(|| RingFd::new(cwd_handle));
     let spawn_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_PROC_SPAWN,
         flags,
@@ -2908,13 +2867,7 @@ fn b_proc_run_sync(
         len: 40,
         ..GuestSqe::default()
     });
-    if opened_cwd {
-        let _ = host_ring_submit_one(GuestSqe {
-            opcode: OP_IO_CLOSE,
-            handle: cwd_handle,
-            ..GuestSqe::default()
-        });
-    }
+    drop(_cwd_guard);
     if spawn_cqe.status != RING_OK {
         return Err(throw_sys_error(
             rt,
@@ -2923,7 +2876,8 @@ fn b_proc_run_sync(
             Some(&prog),
         ));
     }
-    let proc_h = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let proc_guard = RingFd::new(u32::from_le_bytes(out[0..4].try_into().unwrap()));
+    let proc_h = proc_guard.raw();
     let pid = u32::from_le_bytes(out[4..8].try_into().unwrap());
     let mut stdin_fd = u32::from_le_bytes(out[8..12].try_into().unwrap());
     let mut stdout_fd = u32::from_le_bytes(out[12..16].try_into().unwrap());
@@ -3027,7 +2981,7 @@ fn b_proc_run_sync(
     {
         let rc = host_ring_enter(&pending_sqes, &mut cqes, 1);
         pending_sqes.clear();
-        if rc < 0 {
+        if rc <= 0 {
             break;
         }
         let cnt = (rc as usize).min(cqes.len());
@@ -3047,7 +3001,7 @@ fn b_proc_run_sync(
                         pending_sqes.push(GuestSqe {
                             opcode: OP_FS_WRITE,
                             handle: stdin_fd,
-                            ptr: unsafe { input_bytes.as_ptr().add(in_off) } as u32,
+                            ptr: input_bytes[in_off..].as_ptr() as u32,
                             len: n as u32,
                             arg: u64::MAX,
                             user_data: ud,
@@ -3110,37 +3064,26 @@ fn b_proc_run_sync(
         }
     }
     for fd in [stdin_fd, stdout_fd, stderr_fd] {
-        if fd != 0 {
-            let _ = host_ring_submit_one(GuestSqe {
-                opcode: OP_IO_CLOSE,
-                handle: fd,
-                ..GuestSqe::default()
-            });
-        }
+        drop(RingFd::new(fd));
     }
-    let _ = host_ring_submit_one(GuestSqe {
-        opcode: OP_IO_CLOSE,
-        handle: proc_h,
-        ..GuestSqe::default()
-    });
+    drop(proc_guard);
 
-    let obj = rt.alloc_ordinary_object();
-    let r = obj.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(obj);
-    set_prop(rt, r, "pid", JsValue::from_number(f64::from(pid)));
+    let mut rt = rt.shadow_scope();
+    let r = rt.alloc_ordinary_ref();
+    let obj = JsValue::from_object(r);
+    rt.root(obj)?;
+    set_prop(&mut rt, r, "pid", JsValue::from_number(f64::from(pid)));
     set_prop(
-        rt,
+        &mut rt,
         r,
         "status",
         JsValue::from_number(f64::from(wait_status)),
     );
-    let out_arr = alloc_uint8_array(rt, stdout_acc)?;
-    let _ = rt.shadow.push(out_arr);
-    set_prop(rt, r, "stdout", out_arr);
-    let err_arr = alloc_uint8_array(rt, stderr_acc)?;
-    set_prop(rt, r, "stderr", err_arr);
-    rt.shadow.pop_to(saved);
+    let out_arr = alloc_uint8_array(&mut rt, stdout_acc)?;
+    rt.root(out_arr)?;
+    set_prop(&mut rt, r, "stdout", out_arr);
+    let err_arr = alloc_uint8_array(&mut rt, stderr_acc)?;
+    set_prop(&mut rt, r, "stderr", err_arr);
     Ok(obj)
 }
 
@@ -3392,33 +3335,25 @@ fn b_crypto_keygen(
 ) -> JsResult<JsValue> {
     let kind = arg_u32(rt, args, 0, 0)? as u8; // 0=ed25519, 1=x25519
     let out = call_svc(rt, SVC_CRYPTO_KEYGEN, &[kind])?;
-    if out.len() < 8 {
-        return Err(throw_msg_error(rt, "malformed keygen response"));
-    }
-    let priv_len = u32::from_le_bytes(out[0..4].try_into().unwrap()) as usize;
-    if 8 + priv_len > out.len() {
-        return Err(throw_msg_error(rt, "truncated keygen response"));
-    }
-    let priv_bytes = out[4..4 + priv_len].to_vec();
-    let pub_len = u32::from_le_bytes(out[4 + priv_len..8 + priv_len].try_into().unwrap()) as usize;
-    if 8 + priv_len + pub_len > out.len() {
-        return Err(throw_msg_error(rt, "truncated keygen response"));
-    }
-    let pub_bytes = out[8 + priv_len..8 + priv_len + pub_len].to_vec();
-    let obj = rt.alloc_ordinary_object();
-    let r = obj.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(obj);
-    let res = (|| -> JsResult<JsValue> {
-        let pub_u8 = alloc_uint8_array(rt, pub_bytes)?;
-        let _ = rt.shadow.push(pub_u8);
-        let priv_u8 = alloc_uint8_array(rt, priv_bytes)?;
-        set_prop(rt, r, "publicKey", pub_u8);
-        set_prop(rt, r, "privateKey", priv_u8);
-        Ok(obj)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    let mut rd = WireReader::new(&out);
+    let priv_bytes = rd
+        .read_len32_bytes()
+        .ok_or_else(|| throw_msg_error(rt, "truncated keygen response"))?
+        .to_vec();
+    let pub_bytes = rd
+        .read_len32_bytes()
+        .ok_or_else(|| throw_msg_error(rt, "truncated keygen response"))?
+        .to_vec();
+    let mut rt = rt.shadow_scope();
+    let r = rt.alloc_ordinary_ref();
+    let obj = JsValue::from_object(r);
+    rt.root(obj)?;
+    let pub_u8 = alloc_uint8_array(&mut rt, pub_bytes)?;
+    rt.root(pub_u8)?;
+    let priv_u8 = alloc_uint8_array(&mut rt, priv_bytes)?;
+    set_prop(&mut rt, r, "publicKey", pub_u8);
+    set_prop(&mut rt, r, "privateKey", priv_u8);
+    Ok(obj)
 }
 
 fn b_crypto_sign(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
@@ -3483,18 +3418,15 @@ fn b_tls_client_new(
     } else {
         extract_bytes(rt, args[3])?
     };
-    let mut body = Vec::new();
-    body.push(u8::from(reject_unauth));
-    body.extend_from_slice(&(server_name.len() as u16).to_le_bytes());
-    body.extend_from_slice(server_name.as_bytes());
-    push_len32(&mut body, &ca_pem);
-    body.extend_from_slice(&(alpn.len() as u16).to_le_bytes());
-    body.extend_from_slice(alpn.as_bytes());
-    let out = call_svc(rt, SVC_TLS_CLIENT_NEW, &body)?;
-    if out.len() < 4 {
-        return Err(throw_msg_error(rt, "invalid TLS client response"));
-    }
-    let id = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let mut wr = WireWriter::new();
+    wr.push_u8(u8::from(reject_unauth));
+    wr.push_len16_str(&server_name);
+    wr.push_len32_bytes(&ca_pem);
+    wr.push_len16_str(&alpn);
+    let out = call_svc(rt, SVC_TLS_CLIENT_NEW, wr.as_slice())?;
+    let id = WireReader::new(&out)
+        .read_u32()
+        .ok_or_else(|| throw_msg_error(rt, "invalid TLS client response"))?;
     Ok(JsValue::from_number(f64::from(id)))
 }
 
@@ -3511,16 +3443,14 @@ fn b_tls_server_new(
     } else {
         arg_str(rt, args, 2)?
     };
-    let mut body = Vec::new();
-    push_len32(&mut body, &cert_pem);
-    push_len32(&mut body, &key_pem);
-    body.extend_from_slice(&(alpn.len() as u16).to_le_bytes());
-    body.extend_from_slice(alpn.as_bytes());
-    let out = call_svc(rt, SVC_TLS_SERVER_NEW, &body)?;
-    if out.len() < 4 {
-        return Err(throw_msg_error(rt, "invalid TLS server response"));
-    }
-    let id = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let mut wr = WireWriter::new();
+    wr.push_len32_bytes(&cert_pem);
+    wr.push_len32_bytes(&key_pem);
+    wr.push_len16_str(&alpn);
+    let out = call_svc(rt, SVC_TLS_SERVER_NEW, wr.as_slice())?;
+    let id = WireReader::new(&out)
+        .read_u32()
+        .ok_or_else(|| throw_msg_error(rt, "invalid TLS server response"))?;
     Ok(JsValue::from_number(f64::from(id)))
 }
 
@@ -3536,42 +3466,45 @@ fn b_tls_feed(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> Js
     } else {
         extract_bytes(rt, args[2])?
     };
-    let mut body = Vec::with_capacity(12 + net_in.len() + app_in.len());
-    body.extend_from_slice(&id.to_le_bytes());
-    push_len32(&mut body, &app_in);
-    push_len32(&mut body, &net_in);
-    let out = call_svc(rt, SVC_TLS_FEED, &body)?;
-    if out.len() < 10 {
-        return Err(throw_msg_error(rt, "malformed TLS feed response"));
-    }
-    let handshake_done = out[0] != 0;
-    let peer_eof = out[1] != 0;
-    let app_len = u32::from_le_bytes(out[2..6].try_into().unwrap()) as usize;
-    if 10 + app_len > out.len() {
-        return Err(throw_msg_error(rt, "truncated TLS feed response"));
-    }
-    let app_out = out[6..6 + app_len].to_vec();
-    let net_len = u32::from_le_bytes(out[6 + app_len..10 + app_len].try_into().unwrap()) as usize;
-    if 10 + app_len + net_len > out.len() {
-        return Err(throw_msg_error(rt, "truncated TLS feed net response"));
-    }
-    let net_out = out[10 + app_len..10 + app_len + net_len].to_vec();
-    let obj = rt.alloc_ordinary_object();
-    let r = obj.as_object_ref().unwrap();
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(obj);
-    let res = (|| -> JsResult<JsValue> {
-        let net_u8 = alloc_uint8_array(rt, net_out)?;
-        let _ = rt.shadow.push(net_u8);
-        let app_u8 = alloc_uint8_array(rt, app_out)?;
-        set_prop(rt, r, "handshakeDone", JsValue::from_bool(handshake_done));
-        set_prop(rt, r, "eof", JsValue::from_bool(peer_eof));
-        set_prop(rt, r, "netOut", net_u8);
-        set_prop(rt, r, "appOut", app_u8);
-        Ok(obj)
-    })();
-    rt.shadow.pop_to(saved);
-    res
+    let mut wr = WireWriter::with_capacity(12 + net_in.len() + app_in.len());
+    wr.push_u32(id);
+    wr.push_len32_bytes(&app_in);
+    wr.push_len32_bytes(&net_in);
+    let out = call_svc(rt, SVC_TLS_FEED, wr.as_slice())?;
+    let mut rd = WireReader::new(&out);
+    let handshake_done = rd
+        .read_u8()
+        .ok_or_else(|| throw_msg_error(rt, "malformed TLS feed response"))?
+        != 0;
+    let peer_eof = rd
+        .read_u8()
+        .ok_or_else(|| throw_msg_error(rt, "malformed TLS feed response"))?
+        != 0;
+    let app_out = rd
+        .read_len32_bytes()
+        .ok_or_else(|| throw_msg_error(rt, "truncated TLS feed response"))?
+        .to_vec();
+    let net_out = rd
+        .read_len32_bytes()
+        .ok_or_else(|| throw_msg_error(rt, "truncated TLS feed net response"))?
+        .to_vec();
+    let mut rt = rt.shadow_scope();
+    let r = rt.alloc_ordinary_ref();
+    let obj = JsValue::from_object(r);
+    rt.root(obj)?;
+    let net_u8 = alloc_uint8_array(&mut rt, net_out)?;
+    rt.root(net_u8)?;
+    let app_u8 = alloc_uint8_array(&mut rt, app_out)?;
+    set_prop(
+        &mut rt,
+        r,
+        "handshakeDone",
+        JsValue::from_bool(handshake_done),
+    );
+    set_prop(&mut rt, r, "eof", JsValue::from_bool(peer_eof));
+    set_prop(&mut rt, r, "netOut", net_u8);
+    set_prop(&mut rt, r, "appOut", app_u8);
+    Ok(obj)
 }
 
 fn b_tls_close(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
@@ -3594,16 +3527,15 @@ fn b_worker_spawn(
         arg_str(rt, args, 2)?
     };
     let worker_cwd = rt.node.as_ref().map(|n| n.cwd.clone()).unwrap_or_default();
-    let mut body = Vec::new();
-    body.push(u8::from(is_eval));
-    push_len32(&mut body, code_or_path.as_bytes());
-    push_len32(&mut body, wd_json.as_bytes());
-    push_len32(&mut body, worker_cwd.as_bytes());
-    let out = call_svc(rt, SVC_WORKER_SPAWN, &body)?;
-    if out.len() < 4 {
-        return Err(throw_msg_error(rt, "invalid worker spawn response"));
-    }
-    let wid = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let mut wr = WireWriter::new();
+    wr.push_u8(u8::from(is_eval));
+    wr.push_len32_bytes(code_or_path.as_bytes());
+    wr.push_len32_bytes(wd_json.as_bytes());
+    wr.push_len32_bytes(worker_cwd.as_bytes());
+    let out = call_svc(rt, SVC_WORKER_SPAWN, wr.as_slice())?;
+    let wid = WireReader::new(&out)
+        .read_u32()
+        .ok_or_else(|| throw_msg_error(rt, "invalid worker spawn response"))?;
     // Ensure evt_rx async IPC reader is armed and refed.
     let (evt_rx, already_armed) = rt
         .node
@@ -3788,33 +3720,41 @@ fn b_vm_run_in_context(
         return Err(JsThrow);
     };
 
-    // Build a temporary realm-global wrapper object whose prototype delegates
-    // to standard JS built-ins while own lookups/writes target `sandbox_ref`.
+    let mut rt = rt.shadow_scope();
     let saved_global = rt.global_obj;
-    let saved_lex = std::mem::take(&mut rt.global_lex);
-    let saved_sp = rt.shadow.sp();
-    let _ = rt.shadow.push(sandbox_val);
-    // Root `saved_global` and every value inside `saved_lex` across GC while
-    // `rt.global_obj` / `rt.global_lex` are temporarily swapped.
-    let _ = rt.shadow.push(JsValue::from_object(saved_global));
-    for &(v, _) in saved_lex.values() {
-        if v.as_gc_root().is_some() {
-            let _ = rt.shadow.push(v);
-        }
+    let orig_proto = rt.heap.get_object(sandbox_ref).proto;
+    // Root `sandbox_val`, `saved_global`, `orig_proto`, and every GC-managed
+    // binding in both `saved_lex` and `ctx_lex` BEFORE any allocation or swap
+    // so GC cannot collect them while `global_obj`/`global_lex`/`proto` change.
+    rt.root(sandbox_val)?;
+    rt.root(JsValue::from_object(saved_global))?;
+    if let Some(p) = orig_proto {
+        rt.root(JsValue::from_object(p))?;
+    }
+    let saved_lex_vals: Vec<JsValue> = rt
+        .global_lex
+        .values()
+        .filter_map(|&(v, _)| v.as_gc_root().map(|_| v))
+        .collect();
+    for v in saved_lex_vals {
+        rt.root(v)?;
+    }
+    let ctx_lex_vals: Vec<JsValue> = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.vm_lex_envs.get(&sandbox_ref))
+        .map(|m| {
+            m.values()
+                .filter_map(|&(v, _)| v.as_gc_root().map(|_| v))
+                .collect()
+        })
+        .unwrap_or_default();
+    for v in ctx_lex_vals {
+        rt.root(v)?;
     }
 
-    // Load per-context persistent lexical bindings stored in `rt.node.vm_lex_envs`.
-    let ctx_lex = rt
-        .node
-        .as_mut()
-        .and_then(|n| n.vm_lex_envs.remove(&sandbox_ref))
-        .unwrap_or_default();
-
-    // Temporarily link `sandbox_ref`'s prototype chain through standard globals
-    // only if `sandbox_ref` currently inherits directly from `Object.prototype`.
-    let orig_proto = rt.heap.get_object(sandbox_ref).proto;
     let bridge = rt.alloc_object_with_proto(orig_proto);
-    let _ = rt.shadow.push(JsValue::from_object(bridge));
+    rt.root(JsValue::from_object(bridge))?;
     // Copy standard ECMA-262 intrinsic references (non-enumerable) onto `bridge`
     // so `Math`, `JSON`, `Array`, `Object`, `Error`, `Promise`, `console`, etc.
     // work inside the VM context without exposing host globals as own keys of `sandbox`.
@@ -3885,18 +3825,69 @@ fn b_vm_run_in_context(
         }
     }
 
+    let saved_lex = std::mem::take(&mut rt.global_lex);
+    let ctx_lex = rt
+        .node
+        .as_mut()
+        .and_then(|n| n.vm_lex_envs.remove(&sandbox_ref))
+        .unwrap_or_default();
+
     rt.heap.get_object_mut(sandbox_ref).proto = Some(bridge);
     rt.global_obj = sandbox_ref;
     rt.global_lex = ctx_lex;
-    let res = crate::compiler::eval_script_source(rt, &src, false);
+    let res = crate::compiler::eval_script_source(&mut rt, &src, false);
     let updated_lex = std::mem::replace(&mut rt.global_lex, saved_lex);
     rt.global_obj = saved_global;
     rt.heap.get_object_mut(sandbox_ref).proto = orig_proto;
     if let Some(node) = rt.node.as_mut() {
         node.vm_lex_envs.insert(sandbox_ref, updated_lex);
     }
-    rt.shadow.pop_to(saved_sp);
     res
+}
+
+fn b_resolve_module(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let request = arg_str(rt, args, 0)?;
+    let parent_dir = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() && !v.is_null() => rt.to_string_rust(v)?,
+        _ => String::new(),
+    };
+    let is_esm = arg_bool(rt, args, 2);
+    match crate::node::loader::resolve_module(rt, &request, &parent_dir, is_esm) {
+        Ok(resolved) => Ok(rt.alloc_string(resolved)),
+        Err(err) => {
+            let mut rt = rt.shadow_scope();
+            let proto = rt.intrinsics.error_proto;
+            let err_val = rt.alloc_error(proto, "Error", &err.message);
+            rt.root(err_val)?;
+            let code_val = rt.alloc_string(err.code);
+            if let Some(er) = err_val.as_object_ref() {
+                set_prop(&mut rt, er, "code", code_val);
+            }
+            rt.pending_exception = err_val;
+            Err(JsThrow)
+        }
+    }
+}
+
+fn b_builtin_modules(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let mut rt = rt.shadow_scope();
+    let mut vals = Vec::with_capacity(crate::node::loader::BUILTIN_MODULES.len());
+    for &name in crate::node::loader::BUILTIN_MODULES {
+        let s = rt.alloc_string(name);
+        rt.root(s)?;
+        vals.push(s);
+    }
+    Ok(rt.alloc_array(vals))
 }
 
 fn b_ensure_bundle_loaded(
@@ -4040,6 +4031,8 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "workerSetHandler", b_worker_set_handler, 1);
 
     // Loader / VM
+    register_binding_fn(rt, r, "resolveModule", b_resolve_module, 3);
+    register_binding_fn(rt, r, "builtinModules", b_builtin_modules, 0);
     register_binding_fn(rt, r, "compileCjsWrapper", b_compile_cjs_wrapper, 2);
     register_binding_fn(rt, r, "setNodeHook", b_set_node_hooks, 2);
     register_binding_fn(rt, r, "vmRunInThisContext", b_vm_run_in_this_context, 2);

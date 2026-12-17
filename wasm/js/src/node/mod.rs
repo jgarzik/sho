@@ -223,11 +223,140 @@ impl StatRecord {
     }
 }
 
+/// RAII guard for a host ring capability descriptor (`fd`, socket, or process
+/// handle) that automatically issues `OP_IO_CLOSE` on drop unless disarmed via
+/// [`RingFd::into_raw`].
+pub struct RingFd(u32);
+
+impl RingFd {
+    #[inline]
+    pub const fn new(handle: u32) -> Self {
+        Self(handle)
+    }
+
+    #[inline]
+    pub const fn raw(&self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub fn into_raw(mut self) -> u32 {
+        let h = self.0;
+        self.0 = 0;
+        h
+    }
+}
+
+impl Drop for RingFd {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let h = self.0;
+            self.0 = 0;
+            let _ = host_ring_submit_one(GuestSqe {
+                opcode: OP_IO_CLOSE,
+                handle: h,
+                ..GuestSqe::default()
+            });
+        }
+    }
+}
+
+/// Little-endian binary request encoder for `shojs` `SVC_*` IPC frames.
+#[derive(Default)]
+pub struct WireWriter {
+    buf: Vec<u8>,
+}
+
+impl WireWriter {
+    #[inline]
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    pub fn push_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    pub fn push_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn push_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn push_len16_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let len = bytes.len().min(u16::MAX as usize);
+        self.push_u16(len as u16);
+        self.buf.extend_from_slice(&bytes[..len]);
+    }
+
+    #[inline]
+    pub fn push_len32_bytes(&mut self, data: &[u8]) {
+        self.push_u32(data.len() as u32);
+        self.buf.extend_from_slice(data);
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+/// Little-endian binary response reader for `shojs` `SVC_*` IPC frames.
+pub struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    #[inline]
+    pub const fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    #[inline]
+    pub fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    #[inline]
+    pub fn read_u32(&mut self) -> Option<u32> {
+        let end = self.pos.checked_add(4)?;
+        let bytes: [u8; 4] = self.data.get(self.pos..end)?.try_into().ok()?;
+        self.pos = end;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    pub fn read_len32_bytes(&mut self) -> Option<&'a [u8]> {
+        let len = self.read_u32()? as usize;
+        let end = self.pos.checked_add(len)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+}
+
 /// Active Node.js host state owned by `Runtime::node` when booted by `shojs`.
 pub struct NodeState {
     pub boot: NodeBootConfig,
     pub argv: Vec<String>,
-    pub env: Vec<(String, String)>,
+    pub env: FxHashMap<String, String>,
     pub cwd: String,
     pub stdin_handle: u32,
     pub stdout_handle: u32,
@@ -272,10 +401,10 @@ impl NodeState {
     pub fn from_boot(boot: NodeBootConfig) -> Self {
         let argv = query_proc_info_nul_list(PROC_INFO_ARGV).unwrap_or_default();
         let env_raw = query_proc_info_nul_list(PROC_INFO_ENV).unwrap_or_default();
-        let mut env = Vec::with_capacity(env_raw.len());
+        let mut env = FxHashMap::with_capacity_and_hasher(env_raw.len(), Default::default());
         for item in env_raw {
             if let Some((k, v)) = item.split_once('=') {
-                env.push((k.to_owned(), v.to_owned()));
+                env.insert(k.to_owned(), v.to_owned());
             }
         }
         let cwd = query_proc_info_cwd().unwrap_or_else(|| "/".to_owned());
@@ -450,24 +579,22 @@ impl NodeState {
         if cqe.status != RING_OK {
             return Err(cqe_to_errno(cqe));
         }
-        let fd_h = cqe.aux;
+        let fd = RingFd::new(cqe.aux);
         let mut out = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
         let mut off = 0u64;
-        let mut read_err = None;
         loop {
             let rcqe = host_ring_submit_one(GuestSqe {
                 opcode: OP_FS_READ,
                 flags: 0,
-                handle: fd_h,
+                handle: fd.raw(),
                 ptr: chunk.as_mut_ptr() as u32,
                 len: chunk.len().min(MAX_IO_CHUNK_BYTES) as u32,
                 arg: off,
                 user_data: 0,
             });
             if rcqe.status < 0 {
-                read_err = Some(cqe_to_errno(rcqe));
-                break;
+                return Err(cqe_to_errno(rcqe));
             }
             let n = rcqe.status as usize;
             if n == 0 {
@@ -476,16 +603,7 @@ impl NodeState {
             out.extend_from_slice(&chunk[..n]);
             off += n as u64;
         }
-        let _ = host_ring_submit_one(GuestSqe {
-            opcode: OP_IO_CLOSE,
-            handle: fd_h,
-            ..GuestSqe::default()
-        });
-        if let Some(e) = read_err {
-            Err(e)
-        } else {
-            Ok(out)
-        }
+        Ok(out)
     }
 
     /// Synchronously stats a path via `OP_FS_STAT`.
@@ -740,16 +858,15 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         ),
         None => return Ok(()),
     };
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(binding);
-    let _ = rt.shadow.push(internal);
-    let res = (|| -> JsResult<()> {
-        let init_fn = crate::compiler::eval_script_source(rt, src, false)?;
-        let _ = rt.shadow.push(init_fn);
+    let res = {
+        let mut rt = rt.shadow_scope();
+        rt.root(binding)?;
+        rt.root(internal)?;
+        let init_fn = crate::compiler::eval_script_source(&mut rt, src, false)?;
+        rt.root(init_fn)?;
         rt.call_value(init_fn, JsValue::UNDEFINED, &[binding, internal])?;
         Ok(())
-    })();
-    rt.shadow.pop_to(saved);
+    };
     if res.is_err()
         && let Some(node) = rt.node.as_mut()
     {
@@ -765,32 +882,24 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     rt.node = Some(Box::new(state));
 
     let binding = bindings::create_internal_binding_object(rt)?;
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(binding).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
+    let mut rt = rt.shadow_scope();
+    rt.root(binding)?;
+    let init_fn = crate::compiler::eval_script_source(&mut rt, GLOBALS_JS, false)?;
+    rt.root(init_fn)?;
+    rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
+    if let Some(node) = rt.node.as_mut() {
+        node.roots.insert("binding".to_owned(), binding);
     }
-
-    let bootstrap_res = (|| -> JsResult<()> {
-        let init_fn = crate::compiler::eval_script_source(rt, GLOBALS_JS, false)?;
-        let _ = rt.shadow.push(init_fn);
-        rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
-        if let Some(node) = rt.node.as_mut() {
-            node.roots.insert("binding".to_owned(), binding);
-        }
-        // Run `-r` / `--require` preload modules before main entry.
-        let run_preloads = rt
-            .node
-            .as_ref()
-            .and_then(|n| n.roots.get("runPreloads").copied())
-            .unwrap_or(JsValue::UNDEFINED);
-        if rt.is_callable(run_preloads) {
-            rt.call_value(run_preloads, JsValue::UNDEFINED, &[])?;
-        }
-        Ok(())
-    })();
-    rt.shadow.pop_to(saved);
-    bootstrap_res
+    // Run `-r` / `--require` preload modules before main entry.
+    let run_preloads = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("runPreloads").copied())
+        .unwrap_or(JsValue::UNDEFINED);
+    if rt.is_callable(run_preloads) {
+        rt.call_value(run_preloads, JsValue::UNDEFINED, &[])?;
+    }
+    Ok(())
 }
 
 /// Evaluates an entry script in CommonJS file mode when `boot.mode` is
@@ -820,14 +929,13 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     if !rt.is_callable(run_fn) {
         return Ok(None);
     }
-    let saved = rt.shadow.sp();
+    let mut rt = rt.shadow_scope();
     let p_val = rt.alloc_string(entry_path);
-    let _ = rt.shadow.push(p_val);
+    rt.root(p_val)?;
     let s_val = rt.alloc_string(src.to_owned());
-    let _ = rt.shadow.push(s_val);
-    let res = rt.call_value(run_fn, JsValue::UNDEFINED, &[p_val, s_val]);
-    rt.shadow.pop_to(saved);
-    res.map(Some)
+    rt.root(s_val)?;
+    rt.call_value(run_fn, JsValue::UNDEFINED, &[p_val, s_val])
+        .map(Some)
 }
 
 /// Invokes a zero-arg Node lifecycle hook (`emitBeforeExit` / `emitExit`).
@@ -1049,14 +1157,19 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         let mut dispatched_cqe = false;
         if !stashed.is_empty() {
             dispatched_cqe = true;
-            for cqe in stashed.drain(..) {
+            for i in 0..stashed.len() {
+                let cqe = stashed[i];
                 let res = dispatch_async_cqe(rt, cqe);
-                capture_callback_result(rt, res)?;
-                drain_turn_queues(rt)?;
-                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
+                if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
+                    if i + 1 < stashed.len() {
+                        host_stash_cqes(&stashed[i + 1..]);
+                    }
+                    step?;
                     return Ok(());
                 }
             }
+            stashed.clear();
         }
 
         // 3. Fire one batch of `setImmediate` callbacks, popping one entry at a
@@ -1172,18 +1285,37 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         }
         let count = (n as usize).min(cqes.len());
         let mut saw_timer = false;
-        for &cqe in &cqes[..count] {
+        for (i, &cqe) in cqes[..count].iter().enumerate() {
             if armed_ud == Some(cqe.user_data) {
                 saw_timer = true;
-                if let Some(node) = rt.node.as_mut() {
+                if let Some(node) = rt.node.as_mut()
+                    && node.armed_timer_ud == armed_ud
+                {
                     node.armed_timer_ud = None;
                 }
                 continue;
             }
             let res = dispatch_async_cqe(rt, cqe);
-            capture_callback_result(rt, res)?;
-            drain_turn_queues(rt)?;
-            if rt.node.as_ref().is_some_and(|n| n.exited) {
+            let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
+            if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
+                if i + 1 < count {
+                    host_stash_cqes(&cqes[i + 1..count]);
+                }
+                if let Some(ud) = armed_ud
+                    && !saw_timer
+                {
+                    if let Some(node) = rt.node.as_mut()
+                        && node.armed_timer_ud == Some(ud)
+                    {
+                        node.armed_timer_ud = None;
+                    }
+                    let _ = host_ring_submit_one(GuestSqe {
+                        opcode: OP_CANCEL,
+                        arg: ud,
+                        ..GuestSqe::default()
+                    });
+                }
+                step?;
                 return Ok(());
             }
         }
@@ -1191,7 +1323,9 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
         if let Some(ud) = armed_ud
             && !saw_timer
         {
-            if let Some(node) = rt.node.as_mut() {
+            if let Some(node) = rt.node.as_mut()
+                && node.armed_timer_ud == Some(ud)
+            {
                 node.armed_timer_ud = None;
             }
             let _ = host_ring_submit_one(GuestSqe {
@@ -1300,12 +1434,13 @@ fn dispatch_async_cqe(rt: &mut Runtime, cqe: GuestCqe) -> JsResult<()> {
     // Root all JS references owned by `op` across allocations inside `cb` so
     // GC triggered by `cb` cannot sweep `js_cb`/`js_aux`/`js_extra` before
     // invocation or multishot re-insertion.
-    let saved_sp = rt.shadow.sp();
-    let _ = rt.shadow.push(op.js_cb);
-    let _ = rt.shadow.push(op.js_aux);
-    let _ = rt.shadow.push(op.js_extra);
-    let res = cb(rt, cqe.user_data, cqe, &mut op);
-    rt.shadow.pop_to(saved_sp);
+    let res = {
+        let mut rt = rt.shadow_scope();
+        rt.root(op.js_cb)?;
+        rt.root(op.js_aux)?;
+        rt.root(op.js_extra)?;
+        cb(&mut rt, cqe.user_data, cqe, &mut op)
+    };
     if keep && let Some(node) = rt.node.as_mut() {
         node.async_ops.insert(cqe.user_data, op);
     }
@@ -1325,17 +1460,24 @@ pub fn strip_shebang(src: &str) -> &str {
 }
 
 /// Submits an async `sho.ring_enter` SQE and registers `op` in `NodeState::async_ops`.
+/// Returns `0` and rolls back the registration if the node host is inactive or
+/// the ring submission fails.
 pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsyncOp) -> u64 {
-    let ud = rt.node.as_mut().expect("node host active").alloc_async_ud();
+    let Some(node) = rt.node.as_mut() else {
+        return 0;
+    };
+    let ud = node.alloc_async_ud();
     sqe.user_data = ud;
     op.user_data = ud;
-    rt.node
-        .as_mut()
-        .expect("node host active")
-        .async_ops
-        .insert(ud, op);
+    node.async_ops.insert(ud, op);
     let mut cqes = [GuestCqe::default(); 8];
     let n = host_ring_enter(&[sqe], &mut cqes, 0);
+    if n < 0 {
+        if let Some(node) = rt.node.as_mut() {
+            node.async_ops.remove(&ud);
+        }
+        return 0;
+    }
     if n > 0 {
         host_stash_cqes(&cqes[..(n as usize).min(cqes.len())]);
     }

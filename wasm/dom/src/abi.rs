@@ -54,7 +54,8 @@ pub extern "C" fn dom_stage_reset(slot: i32, cap: i32) -> i64 {
         if want > MAX_BYTES {
             return Err(DomError::Limit);
         }
-        let buf = g.input.get_mut(slot as usize).ok_or(DomError::Invalid)?;
+        let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
+        let buf = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
         buf.clear();
         if want > 0 && buf.capacity() < want {
             buf.try_reserve(want - buf.len())
@@ -73,7 +74,8 @@ pub extern "C" fn dom_push_u64(slot: i32, word: i64, len: i32) -> i64 {
         }
         let bytes = word.to_le_bytes();
         let chunk = &bytes[..len as usize];
-        let input = g.input.get_mut(slot as usize).ok_or(DomError::Invalid)?;
+        let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
+        let input = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
         if input
             .len()
             .checked_add(chunk.len())
@@ -90,7 +92,8 @@ pub extern "C" fn dom_push_u64(slot: i32, word: i64, len: i32) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_stage(slot: i32, byte: i32) -> i64 {
     run(|g| {
-        let buf = g.input.get_mut(slot as usize).ok_or(DomError::Invalid)?;
+        let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
+        let buf = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
         if byte == -1 {
             buf.clear();
             return Ok(0);
@@ -125,7 +128,8 @@ pub extern "C" fn dom_pull_u64(offset: i32) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_byte(index: i32) -> i64 {
     run(|g| {
-        let b = *g.output.get(index as usize).ok_or(DomError::Invalid)?;
+        let idx = usize::try_from(index).map_err(|_| DomError::Invalid)?;
+        let b = *g.output.get(idx).ok_or(DomError::Invalid)?;
         Ok(i64::from(b))
     })
 }
@@ -373,16 +377,14 @@ pub extern "C" fn dom_record(node: NodeId, key: i32, index: i32) -> i64 {
             RecordKey::NextSibling => Ok(rec.next),
             RecordKey::AddedCount => Ok(rec.added.len() as i64),
             RecordKey::RemovedCount => Ok(rec.removed.len() as i64),
-            RecordKey::AddedAt => rec
-                .added
-                .get(index as usize)
-                .copied()
-                .ok_or(DomError::Missing),
-            RecordKey::RemovedAt => rec
-                .removed
-                .get(index as usize)
-                .copied()
-                .ok_or(DomError::Missing),
+            RecordKey::AddedAt => {
+                let idx = usize::try_from(index).map_err(|_| DomError::Invalid)?;
+                rec.added.get(idx).copied().ok_or(DomError::Missing)
+            }
+            RecordKey::RemovedAt => {
+                let idx = usize::try_from(index).map_err(|_| DomError::Invalid)?;
+                rec.removed.get(idx).copied().ok_or(DomError::Missing)
+            }
             RecordKey::AttributeName | RecordKey::OldValue => {
                 let field = if key == RecordKey::AttributeName {
                     &rec.attribute
@@ -475,10 +477,8 @@ pub extern "C" fn dom_flat(node: NodeId, index: i32) -> i64 {
         if index == -1 {
             return Ok(children.len() as i64);
         }
-        children
-            .get(index as usize)
-            .copied()
-            .ok_or(DomError::Missing)
+        let idx = usize::try_from(index).map_err(|_| DomError::Invalid)?;
+        children.get(idx).copied().ok_or(DomError::Missing)
     })
 }
 
@@ -490,7 +490,8 @@ pub extern "C" fn dom_event(node: NodeId, composed: i32, index: i32, retarget: i
         if index == -1 {
             return Ok(path.len() as i64);
         }
-        let &(current, target) = path.get(index as usize).ok_or(DomError::Missing)?;
+        let idx = usize::try_from(index).map_err(|_| DomError::Invalid)?;
+        let &(current, target) = path.get(idx).ok_or(DomError::Missing)?;
         Ok(if retarget == 0 { current } else { target })
     })
 }
@@ -498,13 +499,7 @@ pub extern "C" fn dom_event(node: NodeId, composed: i32, index: i32, retarget: i
 /// Drains one coalesced slot-change notification (`0` when empty).
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_slot_change() -> NodeId {
-    run(|g| {
-        if g.dom.slot_changes.is_empty() {
-            Ok(0)
-        } else {
-            Ok(g.dom.slot_changes.remove(0))
-        }
-    })
+    run(|g| Ok(g.dom.slot_changes.pop_front().unwrap_or(0)))
 }
 
 /// Peeks (`pop == 0`) the element or pops (`pop != 0`) the payload of the next custom reaction.
@@ -527,7 +522,8 @@ pub extern "C" fn dom_reaction(pop: i32) -> NodeId {
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_decode_utf16(slot: i32) -> i64 {
     run(|g| {
-        let input = g.input.get_mut(slot as usize).ok_or(DomError::Invalid)?;
+        let slot_idx = usize::try_from(slot).map_err(|_| DomError::Invalid)?;
+        let input = g.input.get_mut(slot_idx).ok_or(DomError::Invalid)?;
         if !input.len().is_multiple_of(2) {
             return Err(DomError::Invalid);
         }

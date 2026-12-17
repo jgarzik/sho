@@ -1,6 +1,6 @@
 (function registerProcBuiltins(b, internal) {
   'use strict';
-  const { EventEmitter, makeRingError } = internal;
+  const { EventEmitter, makeRingError, SIGNAL_TO_NUM, toBuf, wrapBuf } = internal;
   const g = globalThis;
   const Buffer = g.Buffer;
 
@@ -21,14 +21,6 @@
     return file;
   }
 
-  const SIGNAL_TO_NUM = {
-    SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
-    SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
-    SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17,
-    SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
-    SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27,
-    SIGWINCH: 28, SIGIO: 29, SIGPWR: 30, SIGSYS: 31,
-  };
   const NUM_TO_SIGNAL = Object.create(null);
   for (const [name, num] of Object.entries(SIGNAL_TO_NUM)) NUM_TO_SIGNAL[num] = name;
 
@@ -80,7 +72,7 @@
           if (onEof) onEof(r);
           return;
         }
-        r.push(Buffer.from(data));
+        r.push(wrapBuf(data));
         if (active) pump();
       }, true);
     };
@@ -189,14 +181,6 @@
     child.unref = () => { if (child._waitUd) b.ioSetRef(child._waitUd, false); return child; };
     g.process.nextTick(() => child.emit('spawn'));
     return child;
-  }
-
-  function toBuf(data, enc) {
-    if (Buffer.isBuffer(data)) return data;
-    if (typeof data === 'string') return Buffer.from(data, enc || 'utf8');
-    if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    if (data instanceof ArrayBuffer) return Buffer.from(data);
-    throw new TypeError('Data must be string, Buffer, TypedArray, or ArrayBuffer');
   }
 
   function spawnSync(command, args = [], opts = {}) {
