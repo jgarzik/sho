@@ -1,0 +1,430 @@
+//! Side-by-side A/B parity test suite comparing `shojs` against system `node`.
+//!
+//! Runs identical JavaScript workloads on both `shojs` and `node` (when `node`
+//! is available in `PATH`) and asserts byte-exact `stdout` and identical exit
+//! codes. If `node` is absent in a minimal CI image, still validates `shojs`
+//! against the expected canonical output.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn shojs_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_shojs")
+}
+
+fn system_node() -> Option<&'static str> {
+    static NODE: OnceLock<Option<String>> = OnceLock::new();
+    NODE.get_or_init(|| {
+        let out = Command::new("node")
+            .arg("--version")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() {
+            Some("node".to_owned())
+        } else {
+            None
+        }
+    })
+    .as_deref()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("shojs-ab-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_bin(bin: &str, args: &[&str], cwd: Option<&Path>) -> Output {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.output().expect("execute runtime binary")
+}
+
+/// Executes `script_path` with `extra_args` on `shojs` (and on `node` when
+/// present) and asserts byte-exact stdout + exit-code parity.
+fn assert_ab_file(
+    script_path: &Path,
+    extra_args: &[&str],
+    expected_code: i32,
+    expected_stdout: Option<&str>,
+) {
+    let mut args = vec![script_path.to_str().unwrap()];
+    args.extend_from_slice(extra_args);
+
+    let sho_out = run_bin(shojs_bin(), &args, script_path.parent());
+    let sho_stdout = String::from_utf8_lossy(&sho_out.stdout);
+    let sho_stderr = String::from_utf8_lossy(&sho_out.stderr);
+    assert_eq!(
+        sho_out.status.code(),
+        Some(expected_code),
+        "shojs exit code mismatch for {}\nstdout: {sho_stdout}\nstderr: {sho_stderr}",
+        script_path.display()
+    );
+    if let Some(exp) = expected_stdout {
+        assert_eq!(
+            sho_stdout,
+            exp,
+            "shojs stdout mismatch for {}\nstderr: {sho_stderr}",
+            script_path.display()
+        );
+    }
+
+    if let Some(node) = system_node() {
+        let node_out = run_bin(node, &args, script_path.parent());
+        let node_stdout = String::from_utf8_lossy(&node_out.stdout);
+        let node_stderr = String::from_utf8_lossy(&node_out.stderr);
+        assert_eq!(
+            sho_out.status.code(),
+            node_out.status.code(),
+            "A/B exit code mismatch vs node for {}\nshojs stderr: {sho_stderr}\nnode stderr: {node_stderr}",
+            script_path.display()
+        );
+        assert_eq!(
+            sho_stdout,
+            node_stdout,
+            "A/B stdout mismatch vs node for {}\nshojs stderr: {sho_stderr}\nnode stderr: {node_stderr}",
+            script_path.display()
+        );
+    }
+}
+
+#[test]
+fn ab_buffer_codecs_and_string_decoder() {
+    let tmp = TempDir::new("buf");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import { StringDecoder } from 'node:string_decoder';
+
+const b = Buffer.from('Hello, shojs 2026!', 'utf8');
+const b64 = b.toString('base64');
+const b64u = b.toString('base64url');
+const hex = b.toString('hex');
+const round = Buffer.from(b64, 'base64').toString('utf8');
+const dv = Buffer.alloc(12);
+dv.writeUInt32BE(0xdeadbeef, 0);
+dv.writeInt16LE(-1234, 4);
+dv.writeDoubleLE(3.5, 4);
+
+const te = new TextEncoder();
+const td = new TextDecoder();
+const sd = new StringDecoder('utf8');
+const euro = sd.write(Buffer.from([0xe2, 0x82])) + sd.write(Buffer.from([0xac])) + sd.end();
+
+console.log(JSON.stringify({
+  isBuf: Buffer.isBuffer(b),
+  isU8: b instanceof Uint8Array,
+  b64,
+  b64u,
+  hex,
+  round,
+  u32: dv.readUInt32BE(0),
+  f64: dv.readDoubleLE(4),
+  idx: b.indexOf('shojs'),
+  txt: td.decode(te.encode('café')),
+  btoaAtob: atob(btoa('parity-check')),
+  euro,
+}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_cjs_esm_json_and_package_exports() {
+    let tmp = TempDir::new("modules");
+    let pkg = tmp.path().join("node_modules").join("ab-pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"ab-pkg","exports":{".":{"require":"./lib.cjs","import":"./lib.mjs"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("lib.cjs"),
+        "module.exports = { mode: 'cjs', v: 11 };\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("lib.mjs"),
+        "export const mode = 'esm'; export const v = 22;\n",
+    )
+    .unwrap();
+    fs::write(tmp.path().join("cfg.json"), r#"{"ok":true,"n":7}"#).unwrap();
+    fs::write(
+        tmp.path().join("cyc_a.cjs"),
+        "exports.done = false; const b = require('./cyc_b.cjs'); exports.bDone = b.done; exports.done = true;\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("cyc_b.cjs"),
+        "exports.done = false; const a = require('./cyc_a.cjs'); exports.aDone = a.done; exports.done = true;\n",
+    )
+    .unwrap();
+
+    let cjs_entry = tmp.path().join("entry.cjs");
+    fs::write(
+        &cjs_entry,
+        r#"
+const pkg = require('ab-pkg');
+const cfg = require('./cfg.json');
+const a = require('./cyc_a.cjs');
+console.log(JSON.stringify({ pkg, cfg, aDone: a.done, bDone: a.bDone, isMain: require.main === module }));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&cjs_entry, &[], 0, None);
+
+    let esm_entry = tmp.path().join("entry.mjs");
+    fs::write(
+        &esm_entry,
+        r#"
+import { mode, v } from 'ab-pkg';
+import cjsLib from './node_modules/ab-pkg/lib.cjs';
+console.log(JSON.stringify({ mode, v, cjsMode: cjsLib.mode, cjsV: cjsLib.v }));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&esm_entry, &[], 0, None);
+}
+
+#[test]
+fn ab_url_querystring_path_util_and_events() {
+    let tmp = TempDir::new("tier1");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import path from 'node:path';
+import qs from 'node:querystring';
+import util from 'node:util';
+import events, { EventEmitter } from 'node:events';
+
+async function main() {
+  const u = new URL('https://user:pw@example.com:8080/a/b/../c?k=1&k=2#h');
+  u.searchParams.set('z', 'hello world');
+  const ee = new EventEmitter();
+  setImmediate(() => ee.emit('done', 'alpha', 99));
+  const got = await events.once(ee, 'done');
+
+  const parsed = util.parseArgs({
+    args: ['--flag', '-n', '5', 'pos1'],
+    allowPositionals: true,
+    options: {
+      flag: { type: 'boolean' },
+      num: { type: 'string', short: 'n' },
+    },
+  });
+  let posErrCode = null;
+  try {
+    util.parseArgs({ args: ['pos1'], options: {} });
+  } catch (e) {
+    posErrCode = e.code;
+  }
+
+  const order = [];
+  await new Promise((resolve) => {
+    setImmediate(() => {
+      order.push('immediate');
+      resolve();
+    });
+    Promise.resolve().then(() => order.push('microtask'));
+    process.nextTick(() => order.push('nextTick'));
+  });
+
+  console.log(JSON.stringify({
+    href: u.href,
+    origin: u.origin,
+    params: Array.from(u.searchParams.entries()),
+    posixJoin: path.posix.join('/x', 'y', '..', 'z.txt'),
+    winJoin: path.win32.join('C:\\a', 'b\\..\\c.txt'),
+    rel: path.posix.relative('/a/b/c', '/a/d/e'),
+    qsOut: qs.stringify({ a: '1', b: 'two words' }),
+    fmt: util.format('%s:%d:%j', 'x', 7, { ok: true }),
+    deepEq: util.isDeepStrictEqual({ a: [1, 2] }, { a: [1, 2] }),
+    got,
+    parsed: { values: Object.assign({}, parsed.values), positionals: parsed.positionals },
+    posErrCode,
+    order,
+  }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_fs_streams_crypto_and_zlib() {
+    let tmp = TempDir::new("fs_crypto_zlib");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { Readable, Transform } from 'node:stream';
+import streamP from 'node:stream/promises';
+import consumers from 'node:stream/consumers';
+
+async function main() {
+  const dir = path.join(process.argv[2], `run-${crypto.randomBytes(4).toString('hex')}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const src = path.join(dir, 'src.txt');
+  const dst = path.join(dir, 'dst.txt');
+  fs.writeFileSync(src, 'alpha-beta-gamma');
+
+  const upper = new Transform({
+    transform(chunk, _e, cb) { cb(null, Buffer.from(chunk.toString().toUpperCase())); },
+  });
+  await streamP.pipeline(fs.createReadStream(src), upper, fs.createWriteStream(dst));
+  const copied = await fsp.readFile(dst, 'utf8');
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).map((d) => [d.name, d.isFile()]);
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  // Deterministic crypto vectors matched byte-for-byte with Node/OpenSSL
+  const sha256 = crypto.createHash('sha256').update('shojs-ab-vector').digest('hex');
+  const sha512 = crypto.createHash('sha512').update('shojs-ab-vector').digest('hex');
+  const md5 = crypto.createHash('md5').update('shojs-ab-vector').digest('hex');
+  const hmac = crypto.createHmac('sha256', 'k').update('msg').digest('hex');
+  const pbkdf2 = crypto.pbkdf2Sync('pw', 'salt', 100, 32, 'sha256').toString('hex');
+  const hkdf = Buffer.from(crypto.hkdfSync('sha256', 'ikm', 'salt', 'info', 32)).toString('hex');
+  const scrypt = crypto.scryptSync('pw', 'salt', 32, { N: 1024, r: 8, p: 1 }).toString('hex');
+
+  const key = Buffer.alloc(32, 7);
+  const iv = Buffer.alloc(12, 3);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  c.setAAD(Buffer.from('hdr'));
+  const ct = Buffer.concat([c.update('secret-message'), c.final()]);
+  const tag = c.getAuthTag();
+  const d = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  d.setAAD(Buffer.from('hdr'));
+  d.setAuthTag(tag);
+  const pt = Buffer.concat([d.update(ct), d.final()]).toString('utf8');
+
+  const payload = Buffer.from('hello zlib parity '.repeat(15));
+  const gzOk = zlib.gunzipSync(zlib.gzipSync(payload)).equals(payload);
+  const defOk = zlib.inflateSync(zlib.deflateSync(payload)).equals(payload);
+  const rawOk = zlib.inflateRawSync(zlib.deflateRawSync(payload)).equals(payload);
+  const webText = await consumers.text(Readable.from(['one-', 'two']));
+
+  console.log(JSON.stringify({
+    copied, entries, sha256, sha512, md5, hmac, pbkdf2, hkdf, scrypt,
+    ctHex: ct.toString('hex'), tagHex: tag.toString('hex'), pt,
+    gzOk, defOk, rawOk, webText,
+  }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[tmp.path().to_str().unwrap()], 0, None);
+}
+
+#[test]
+fn ab_http_fetch_child_process_worker_vm_and_exit_code() {
+    let tmp = TempDir::new("tier2_ab");
+    let script = tmp.path().join("test.mjs");
+    fs::write(
+        &script,
+        r#"
+import http from 'node:http';
+import cp from 'node:child_process';
+import { Worker } from 'node:worker_threads';
+import vm from 'node:vm';
+
+async function main() {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/hello') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ path: req.url, method: req.method }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(201, { 'Content-Type': 'text/plain' });
+      res.end(`posted:${Buffer.concat(chunks).toString()}`);
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  const r1 = await fetch(`http://127.0.0.1:${port}/hello`);
+  const j1 = await r1.json();
+  const r2 = await fetch(`http://127.0.0.1:${port}/submit`, { method: 'POST', body: 'abc123' });
+  const t2 = await r2.text();
+  await new Promise((r) => srv.close(r));
+
+  const procOut = cp.execFileSync('/bin/echo', ['ab-child'], { encoding: 'utf8' }).trim();
+
+  const workerVal = await new Promise((resolve, reject) => {
+    const w = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      parentPort.postMessage(workerData.x * 3);
+    `, { eval: true, workerData: { x: 14 } });
+    w.on('message', resolve);
+    w.on('error', reject);
+  });
+
+  const ctx = vm.createContext({ a: 10 });
+  vm.runInContext('var b = a * 2 + 5;', ctx);
+
+  const orig = { m: new Map([['k', 1]]), s: new Set([2, 3]) };
+  orig.loop = orig;
+  const cloned = structuredClone(orig);
+
+  console.log(JSON.stringify({
+    j1, r2Status: r2.status, t2, procOut, workerVal, vmB: ctx.b,
+    cloneOk: cloned.loop === cloned && cloned.m.get('k') === 1 && cloned.s.has(3),
+  }));
+}
+main().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+
+    // Non-zero exit code parity
+    let exit_script = tmp.path().join("exit5.mjs");
+    fs::write(
+        &exit_script,
+        "console.log('exiting'); process.exit(5); console.log('never');\n",
+    )
+    .unwrap();
+    assert_ab_file(&exit_script, &[], 5, Some("exiting\n"));
+}

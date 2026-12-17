@@ -25,9 +25,9 @@ runtime overhead:
    to separate Layer A (`shoken` WASM -> x64 JIT) from Layer B (`wasm/js`
    compiler, ABI, runtime, and GC).
 
-As `shojs` adds native `io_uring` filesystem and networking support (see
-[roadmap.md](roadmap.md)), the A/B harness extends to matched Node.js HTTP
-server and streaming file I/O workloads.
+`scripts/bench_vs_node.py` runs matched Node.js workloads (cold startup, JS
+compute + JSON, filesystem I/O, crypto + zlib, and HTTP/1.1 loopback server +
+`fetch`) on both `shojs` and `node` with byte-exact output checks.
 
 Passing `--perf` collects Linux `perf stat` counters (`cycles`, `instructions`,
 IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
@@ -37,6 +37,9 @@ IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
 ## Running benchmarks
 
 ```bash
+# Node.js workload A/B benchmark (startup, compute, FS, crypto/zlib, HTTP)
+python3 scripts/bench_vs_node.py --runs 5
+
 # Full 4-mode A/B run with hardware perf counters
 tools/bench-js --runs 5 --perf --json-out bench-results.json
 

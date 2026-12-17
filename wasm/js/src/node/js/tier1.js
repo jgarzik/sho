@@ -742,6 +742,11 @@
           values[name] = def.multiple ? (values[name] || []).concat([val]) : val;
         }
       } else {
+        if (!config.allowPositionals && config.strict !== false) {
+          const err = new TypeError(`Unexpected argument '${a}'. This command does not take positional arguments`);
+          err.code = 'ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL';
+          throw err;
+        }
         positionals.push(a);
       }
     }

@@ -428,7 +428,7 @@ fn node_globals_cjs_esm_json_preloads_and_web_apis() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         stdout.trim(),
-        r#"{"bufOk":true,"envOk":true,"envDelOk":true,"urlOk":true,"txtOk":true,"cloneOk":true,"abortOk":true,"cryptoOk":true,"streamOk":true,"order":["tick","micro","imm"]}"#
+        r#"{"bufOk":true,"envOk":true,"envDelOk":true,"urlOk":true,"txtOk":true,"cloneOk":true,"abortOk":true,"cryptoOk":true,"streamOk":true,"order":["micro","tick","imm"]}"#
     );
 
     // 2. CommonJS require, package.json exports + node_modules, JSON, -r preload, shebang,

@@ -17,9 +17,10 @@ The repository builds four deliverables:
 - **`shomado` (`wasm/`):** Modular pure-Rust `.wasm` browser and runtime
   components (`shomado-js`, `shomado-regexp`, `shomado-unicode`, `shomado-dom`,
   `shomado-html`, `shomado-css`, and planned browser subsystems).
-- **`shojs` (`shojs/`, binary `shojs`):** Node.js-like CLI runtime targeting
-  >80% Node.js core parity for drop-in execution, A/B compatibility testing,
-  and benchmarking against Node.js/V8.
+- **`shojs` (`shojs/`, binary `shojs`):** Node.js-compatible CLI runtime with
+  CommonJS/ESM loaders, `node:*` core modules, Web globals, capability
+  sandboxing (`--deny-*`/`--allow-*`), and A/B parity and benchmark suites
+  against Node.js/V8.
 - **`websho` (planned app):** Headless web browser assembled from `shoken` and
   `shomado`, controlled over high-speed WebSockets and Protocol Buffers.
 

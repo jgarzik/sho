@@ -280,12 +280,17 @@ Workspace layout avoids hyper-splitting while isolating guest components:
 - `shoken` (root library crate): curated top-level WasmKit embedding facade,
   `shoken::aot`, `binary`, `types`, and `validate`; low-level engine and kernel
   modules remain `pub(crate)`.
-- `shojs`: thin Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
-  depending on `shoken` in `[dependencies]` and `[build-dependencies]`,
-  compiling `wasm/unicode`, `wasm/regexp`, and `wasm/js` into ELF
-  `.text`/`.rodata` at build time with `--no-builtins` / `--no-builtin` /
-  `--builtin` controls, raw `.wasm` and `.mjs` / `--input-type module`
-  detection, stdin execution, and a persistent TTY REPL.
+- `shojs`: Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
+  depending on `shoken` plus audited pure-Rust crypto/TLS/zlib crates (zero
+  C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`, and
+  `wasm/js` into ELF `.text`/`.rodata` at build time, runs a pure-Rust
+  `HostServiceBroker` (`shojs/src/service.rs`) over bounded IPC for TLS
+  1.2/1.3, RustCrypto, `flate2`, OS metadata, and `node:worker_threads` SMP
+  domains, and maps `--deny-*`/`--allow-*`/`--env-file`/`--fuel` flags onto
+  `shoken`'s default-deny `CapTable`. Supports CommonJS (`require`,
+  `package.json` `exports`/`main`/`type`, `node_modules`), ESM (`node:*`,
+  `.json`, `.wasm`, CJS interop), `-r`/`--require`, `--conditions`, shebangs,
+  raw `.wasm`, and an interactive REPL.
 - `wasm/unicode`: standalone `wasm32-unknown-unknown` zero-dependency
   pure-Rust Unicode 17.0.0 property and simple case-folding component exposing
   Core 1.0 scalar `u_*` exports covering all ECMA-262 binary code-point
@@ -326,12 +331,17 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     fixed linear-memory shadow root stack, and an arena mark-sweep GC with
     ephemeron `WeakMap`/`WeakSet` collection, `WeakRef`/`FinalizationRegistry`,
     and byte-budget triggers.
-  - **Host extension interface (`wasm/js/src/ext.rs`):** exposes domain-agnostic
-    opaque host objects (`HostClassId` + `u64` payload), host functions and
-    constructors, dynamic indexed/named property hooks (`get`, `set`, `has`,
-    `delete`, `own_keys` with expando/prototype fallthrough), cross-graph GC
-    tracing and finalization hooks, and microtask/script checkpoints for `shojs`
-    and embedding `shomado` modules.
+  - **Host extension interface (`wasm/js/src/ext.rs`) and opt-in Node host
+    (`wasm/js/src/node/`):** exposes domain-agnostic opaque host objects
+    (`HostClassId` + `u64` payload), host functions and constructors, dynamic
+    indexed/named property hooks (`get`, `set`, `has`, `delete`,
+    `get_own_property`, `own_keys` with expando/prototype fallthrough),
+    cross-graph GC tracing and finalization hooks, and microtask/script
+    checkpoints for `shojs` and embedding `shomado` modules. When booted with
+    `shojs`'s `\0NODE_HOST\n` envelope, installs Node/Web globals, CJS/ESM
+    loaders, unified `sho.ring_enter` event loop, and lazily compiled `node:*`
+    Tier 1/2 modules while remaining completely inactive for pure ECMA-262
+    embedders.
   - **Compilation and async runtime:** compiles scripts, ES modules (live
     bindings, cycles, dynamic `import()`), direct `eval`, ES6
     `NamedEvaluation`, state-machine generators, and `async`/`await` + async

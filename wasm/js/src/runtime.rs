@@ -7679,20 +7679,7 @@ impl Runtime {
     pub fn drain_microtasks(&mut self) {
         let mut executed = 0usize;
         loop {
-            loop {
-                if self
-                    .node
-                    .as_ref()
-                    .is_some_and(|n| !n.exited && !n.next_tick_queue.is_empty())
-                {
-                    let _ = crate::node::drain_next_ticks(self);
-                    if self.node.as_ref().is_some_and(|n| n.exited) {
-                        return;
-                    }
-                }
-                let Some(job) = self.microtasks.pop_front() else {
-                    break;
-                };
+            while let Some(job) = self.microtasks.pop_front() {
                 if executed >= MAX_MICROTASKS_PER_TURN {
                     self.microtasks.clear();
                     break;
@@ -7841,6 +7828,19 @@ impl Runtime {
                 }
                 self.shadow.pop_to(saved_sp);
                 self.pending_exception = saved_exc;
+            }
+            if self
+                .node
+                .as_ref()
+                .is_some_and(|n| !n.exited && !n.next_tick_queue.is_empty())
+            {
+                let _ = crate::node::drain_next_ticks(self);
+                if self.node.as_ref().is_some_and(|n| n.exited) {
+                    return;
+                }
+                if !self.microtasks.is_empty() && executed < MAX_MICROTASKS_PER_TURN {
+                    continue;
+                }
             }
             if executed >= MAX_MICROTASKS_PER_TURN
                 || self.host_hooks.on_checkpoint.is_none()
