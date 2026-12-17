@@ -394,6 +394,12 @@ pub struct Runtime {
     pub kept_objects: Vec<WeakKey>,
     /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
     pub async_waiters: Vec<AsyncWaiter>,
+    /// Rooted JS values exposed as 1-based WebAssembly `externref` handles.
+    pub wasm_externrefs: Vec<JsValue>,
+    /// Deduplication map from `JsValue::to_bits()` to 1-based `externref` handle.
+    pub wasm_externref_index: HashMap<u64, u64>,
+    /// Weak map from `__indirect_function_table` slot to exported JS `WasmExportFn` object.
+    pub wasm_funcref_wrappers: HashMap<u32, GcRef>,
 }
 
 const _: () = {
@@ -630,6 +636,9 @@ impl Runtime {
             next_private_brand: 1,
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
+            wasm_externrefs: Vec::new(),
+            wasm_externref_index: HashMap::new(),
+            wasm_funcref_wrappers: HashMap::new(),
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -651,6 +660,30 @@ impl Runtime {
         if self.heap.should_collect() {
             self.gc_collect_with_extra(extra_vals, extra_refs);
         }
+    }
+
+    /// Interns a non-null JS value into the GC-rooted WebAssembly `externref`
+    /// table, returning its 1-based handle (`1..=65536`, never `u64::MAX`).
+    pub fn intern_wasm_externref(&mut self, val: JsValue) -> JsResult<u64> {
+        const MAX_WASM_EXTERNREFS: usize = 65_536;
+        let bits = val.to_bits();
+        if let Some(&id) = self.wasm_externref_index.get(&bits) {
+            return Ok(id);
+        }
+        if self.wasm_externrefs.len() >= MAX_WASM_EXTERNREFS {
+            self.throw_range_error("WebAssembly externref handle table capacity exceeded");
+            return Err(JsThrow);
+        }
+        let id = (self.wasm_externrefs.len() as u64) + 1;
+        self.wasm_externrefs.push(val);
+        self.wasm_externref_index.insert(bits, id);
+        Ok(id)
+    }
+
+    /// Resolves a 1-based WebAssembly `externref` handle back to its JS value.
+    pub fn lookup_wasm_externref(&self, handle: u64) -> Option<JsValue> {
+        let idx = handle.checked_sub(1)? as usize;
+        self.wasm_externrefs.get(idx).copied()
     }
 
     pub fn alloc_realm_export(&mut self, target: GcRef) -> u32 {
@@ -751,6 +784,11 @@ impl Runtime {
         }
         for r in self.realm_exports.iter().flatten() {
             roots.push(*r);
+        }
+        for &v in &self.wasm_externrefs {
+            if let Some(r) = v.as_gc_ref() {
+                roots.push(r);
+            }
         }
         for job in &self.microtasks {
             match job {
@@ -864,6 +902,8 @@ impl Runtime {
                 self.shadow_realm_free.push(realm_id);
             }
         }
+        self.wasm_funcref_wrappers
+            .retain(|_, &mut r| self.heap.is_live(r));
         self.unload_dead_scripts();
         freed
     }

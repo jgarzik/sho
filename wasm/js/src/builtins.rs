@@ -1315,18 +1315,18 @@ pub fn call_native(
         NativeFn::WasmMemoryProtoGetBuffer => crate::wasm_api::wasm_memory_get_buffer(rt, this_arg),
         NativeFn::WasmMemoryProtoGrow => crate::wasm_api::wasm_memory_grow(rt, this_arg, arg(0)),
         NativeFn::WasmTableCtor => {
-            crate::wasm_api::wasm_table_ctor(rt, is_construct, arg(0), arg(1))
+            crate::wasm_api::wasm_table_ctor(rt, is_construct, arg(0), args.get(1).copied())
         }
         NativeFn::WasmTableProtoGetLength => crate::wasm_api::wasm_table_get_length(rt, this_arg),
         NativeFn::WasmTableProtoGet => crate::wasm_api::wasm_table_get(rt, this_arg, arg(0)),
         NativeFn::WasmTableProtoSet => {
-            crate::wasm_api::wasm_table_set(rt, this_arg, arg(0), arg(1))
+            crate::wasm_api::wasm_table_set(rt, this_arg, arg(0), args.get(1).copied())
         }
         NativeFn::WasmTableProtoGrow => {
-            crate::wasm_api::wasm_table_grow(rt, this_arg, arg(0), arg(1))
+            crate::wasm_api::wasm_table_grow(rt, this_arg, arg(0), args.get(1).copied())
         }
         NativeFn::WasmGlobalCtor => {
-            crate::wasm_api::wasm_global_ctor(rt, is_construct, arg(0), arg(1))
+            crate::wasm_api::wasm_global_ctor(rt, is_construct, arg(0), args.get(1).copied())
         }
         NativeFn::WasmGlobalProtoGetValue => crate::wasm_api::wasm_global_get_value(rt, this_arg),
         NativeFn::WasmGlobalProtoSetValue => {

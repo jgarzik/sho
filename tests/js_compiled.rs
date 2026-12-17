@@ -3084,13 +3084,31 @@ fn webassembly_js_api_backed_by_ring_enter() {
             g.value === 55 && +g === 55 && gi64.value === 99n && immutErr &&
             Object.prototype.toString.call(WebAssembly) === "[object WebAssembly]";
 
-        // 4. Table bounds checks + unsupported externref signature throws TypeError (no trap)
+        // 4. Table bounds checks + externref / funcref / multi-value / catchable traps + v128 TypeError
         let tblHugeErr = false;
         try { new WebAssembly.Table({ initial: 4e9, element: "anyfunc" }); } catch (e) { tblHugeErr = e instanceof RangeError; }
         let tblNegGrowErr = false;
         try { tbl.grow(-1); } catch (e) { tblNegGrowErr = e instanceof RangeError; }
         let tblHugeGrowErr = false;
         try { tbl.grow(4e9); } catch (e) { tblHugeGrowErr = e instanceof RangeError; }
+        let tblBadElemErr = false;
+        try { tbl.set(0, () => 1); } catch (e) { tblBadElemErr = e instanceof TypeError; }
+
+        // externref Table and Global
+        const extTbl = new WebAssembly.Table({ element: "externref", initial: 2, maximum: 4 });
+        const extMarker = { tag: "dom-node" };
+        extTbl.set(0, extMarker);
+        extTbl.set(1, undefined);
+        extTbl.grow(1, "grown");
+        const extGlb = new WebAssembly.Global({ value: "externref", mutable: true });
+        const extGlbInitNull = extGlb.value === null;
+        extGlb.value = extMarker;
+        const extObjOk =
+            extTbl.get(0) === extMarker &&
+            extTbl.get(1) === undefined &&
+            extTbl.get(2) === "grown" &&
+            extGlbInitNull &&
+            extGlb.value === extMarker;
 
         // Valid module exporting `idRef(externref) -> externref` (0x6F).
         const extRefBytes = new Uint8Array([
@@ -3101,9 +3119,64 @@ fn webassembly_js_api_backed_by_ring_enter() {
             0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
         ]);
         const extInst = new WebAssembly.Instance(new WebAssembly.Module(extRefBytes));
-        let extTypeErr = false;
-        try { extInst.exports.idRef({}); } catch (e) { extTypeErr = e instanceof TypeError; }
-        const boundsOk = tblHugeErr && tblNegGrowErr && tblHugeGrowErr && extInst.exports.idRef.length === 1 && extTypeErr;
+        const extRoundTripOk =
+            extInst.exports.idRef.length === 1 &&
+            extInst.exports.idRef(extMarker) === extMarker &&
+            extInst.exports.idRef(null) === null &&
+            extInst.exports.idRef(undefined) === undefined &&
+            extInst.exports.idRef("hello") === "hello";
+
+        // Valid module exporting `idFn(funcref) -> funcref` (0x70).
+        const fnRefBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x06, 0x01, 0x60, 0x01, 0x70, 0x01, 0x70,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x08, 0x01, 0x04, 0x69, 0x64, 0x46, 0x6e, 0x00, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
+        ]);
+        const fnInst = new WebAssembly.Instance(new WebAssembly.Module(fnRefBytes));
+        let fnBadArgErr = false;
+        try { fnInst.exports.idFn(() => 1); } catch (e) { fnBadArgErr = e instanceof TypeError; }
+        const fnRoundTripOk =
+            fnInst.exports.idFn(inst.exports.add) === inst.exports.add &&
+            fnInst.exports.idFn(null) === null &&
+            fnBadArgErr;
+
+        // Multi-value return `(i32, externref) -> (externref, i32)` + catchable `unreachable` trap.
+        const mvTrapBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x0b, 0x02,
+              0x60, 0x02, 0x7f, 0x6f, 0x02, 0x6f, 0x7f,
+              0x60, 0x00, 0x00,
+            0x03, 0x03, 0x02, 0x00, 0x01,
+            0x07, 0x0f, 0x02,
+              0x04, 0x73, 0x77, 0x61, 0x70, 0x00, 0x00,
+              0x04, 0x62, 0x6f, 0x6f, 0x6d, 0x00, 0x01,
+            0x0a, 0x0c, 0x02,
+              0x06, 0x00, 0x20, 0x01, 0x20, 0x00, 0x0b,
+              0x03, 0x00, 0x00, 0x0b,
+        ]);
+        const mvInst = new WebAssembly.Instance(new WebAssembly.Module(mvTrapBytes));
+        const mvOut = mvInst.exports.swap(77, extMarker);
+        let trapCaught = false;
+        try { mvInst.exports.boom(); } catch (e) { trapCaught = e instanceof WebAssembly.RuntimeError; }
+        const mvTrapOk = Array.isArray(mvOut) && mvOut.length === 2 && mvOut[0] === extMarker && mvOut[1] === 77 && trapCaught;
+
+        // Unsupported v128 (0x7B) signature still throws TypeError explicitly.
+        const v128Bytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x06, 0x01, 0x60, 0x01, 0x7b, 0x01, 0x7b,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x08, 0x01, 0x04, 0x69, 0x64, 0x31, 0x32, 0x00, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
+        ]);
+        const v128Inst = new WebAssembly.Instance(new WebAssembly.Module(v128Bytes));
+        let v128TypeErr = false;
+        try { v128Inst.exports.id12(0); } catch (e) { v128TypeErr = e instanceof TypeError; }
+
+        const boundsOk =
+            tblHugeErr && tblNegGrowErr && tblHugeGrowErr && tblBadElemErr &&
+            extObjOk && extRoundTripOk && fnRoundTripOk && mvTrapOk && v128TypeErr;
 
         // 5. GC reclamation of unreachable WebAssembly.Module handles via OP_MODULE_UNLOAD
         //    (DEFAULT_MAX_DYNAMIC_MODULES = 256; allocating 300 ephemeral modules forces GC
