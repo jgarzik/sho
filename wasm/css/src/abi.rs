@@ -336,6 +336,7 @@ pub extern "C" fn css_clear_cache(handle: NodeId) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn css_unsupported(handle: NodeId) -> i64 {
     run("css_unsupported failed", |g| {
+        g.refresh(handle)?;
         Ok(g.sheet_mut(handle)?.unsupported as i64)
     })
 }

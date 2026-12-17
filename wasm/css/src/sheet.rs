@@ -717,38 +717,56 @@ impl Sheet {
             }
         }
 
-        // Apply custom properties in cascade order (validating registered syntax
-        // AFTER resolving `var()`, falling back to prior cascade winners if invalid).
-        for (_, decl) in matched.iter().filter(|(_, d)| d.key.starts_with("--")) {
-            if let Some(reg) = self.registered.get(&decl.key) {
-                if decl.value.eq_ignore_ascii_case("inherit")
-                    || (decl.value.eq_ignore_ascii_case("unset") && reg.inherits)
-                {
-                    let inherited = parent.get(&decl.key).unwrap_or(&reg.initial).clone();
-                    values.insert(decl.key.clone(), inherited);
-                    continue;
-                }
-                if decl.value.eq_ignore_ascii_case("initial")
-                    || decl.value.eq_ignore_ascii_case("unset")
-                {
-                    values.insert(decl.key.clone(), reg.initial.clone());
-                    continue;
-                }
-                let mut steps = MAX_VAR_STEPS;
-                let resolved = resolve_vars(&decl.value, &values, &mut Vec::new(), &mut steps);
-                if let Some(val) = resolved
-                    && accepts_syntax(&reg.syntax, &val)
-                {
-                    values.insert(decl.key.clone(), val);
-                }
-                continue;
-            }
+        // Pass 1: apply unregistered custom properties in cascade order so
+        // registered `@property` declarations on the same element can resolve
+        // `var()` references regardless of declaration order.
+        for (_, decl) in matched
+            .iter()
+            .filter(|(_, d)| d.key.starts_with("--") && !self.registered.contains_key(&d.key))
+        {
             if decl.value.eq_ignore_ascii_case("initial") {
                 values.remove(&decl.key);
-            } else if !decl.value.eq_ignore_ascii_case("inherit")
-                && !decl.value.eq_ignore_ascii_case("unset")
+            } else if decl.value.eq_ignore_ascii_case("inherit")
+                || decl.value.eq_ignore_ascii_case("unset")
             {
+                if let Some(pv) = parent.get(&decl.key) {
+                    values.insert(decl.key.clone(), pv.clone());
+                } else {
+                    values.remove(&decl.key);
+                }
+            } else {
                 values.insert(decl.key.clone(), decl.value.clone());
+            }
+        }
+
+        // Pass 2: apply registered `@property` declarations in cascade order
+        // (validating syntax AFTER resolving `var()`, keeping prior winners on invalid).
+        for (_, decl) in matched
+            .iter()
+            .filter(|(_, d)| d.key.starts_with("--") && self.registered.contains_key(&d.key))
+        {
+            let Some(reg) = self.registered.get(&decl.key) else {
+                continue;
+            };
+            if decl.value.eq_ignore_ascii_case("inherit")
+                || (decl.value.eq_ignore_ascii_case("unset") && reg.inherits)
+            {
+                let inherited = parent.get(&decl.key).unwrap_or(&reg.initial).clone();
+                values.insert(decl.key.clone(), inherited);
+                continue;
+            }
+            if decl.value.eq_ignore_ascii_case("initial")
+                || decl.value.eq_ignore_ascii_case("unset")
+            {
+                values.insert(decl.key.clone(), reg.initial.clone());
+                continue;
+            }
+            let mut steps = MAX_VAR_STEPS;
+            let resolved = resolve_vars(&decl.value, &values, &mut Vec::new(), &mut steps);
+            if let Some(val) = resolved
+                && accepts_syntax(&reg.syntax, &val)
+            {
+                values.insert(decl.key.clone(), val);
             }
         }
 
@@ -874,7 +892,7 @@ impl Sheet {
         let mut root_font_size = self
             .cache
             .get(&root_node)
-            .and_then(|vals| parse_px(vals.get("font-size")));
+            .map(|vals| parse_px(vals.get("font-size")).unwrap_or(16.0));
 
         // Find the lowest already-cached ancestor along `chain`.
         let mut uncached_len = 0usize;
@@ -1097,12 +1115,14 @@ fn resolve_vars(
         if stack.contains(&key) {
             return None;
         }
-        stack.push(key.clone());
-        let resolved = vars
-            .get(&key)
-            .and_then(|s| resolve_vars(s, vars, stack, steps))
-            .or_else(|| fallback.and_then(|s| resolve_vars(s, vars, stack, steps)));
-        stack.pop();
+        let resolved = if let Some(raw_val) = vars.get(&key) {
+            stack.push(key);
+            let res = resolve_vars(raw_val, vars, stack, steps);
+            stack.pop();
+            res.or_else(|| fallback.and_then(|s| resolve_vars(s, vars, stack, steps)))
+        } else {
+            fallback.and_then(|s| resolve_vars(s, vars, stack, steps))
+        };
         out.push_str(&resolved?);
         if out.len() > MAX_SHEET_BYTES {
             return None;

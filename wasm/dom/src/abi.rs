@@ -50,25 +50,29 @@ fn run(f: impl FnOnce(&mut Guest) -> Result<i64>) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_stage_reset(slot: i32, cap: i32) -> i64 {
     run(|g| {
+        let want = usize::try_from(cap).map_err(|_| DomError::Invalid)?;
+        if want > MAX_BYTES {
+            return Err(DomError::Limit);
+        }
         let buf = g.input.get_mut(slot as usize).ok_or(DomError::Invalid)?;
         buf.clear();
-        if cap > 0 {
-            let want = (cap as usize).min(MAX_BYTES);
-            if buf.capacity() < want {
-                buf.try_reserve(want - buf.len())
-                    .map_err(|_| DomError::Limit)?;
-            }
+        if want > 0 && buf.capacity() < want {
+            buf.try_reserve(want - buf.len())
+                .map_err(|_| DomError::Limit)?;
         }
         Ok(0)
     })
 }
 
-/// Appends up to 8 little-endian bytes (`len` in `0..=8`) from `word` to staging `slot`.
+/// Appends `len` little-endian bytes (`1..=8`) from `word` to staging `slot`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_push_u64(slot: i32, word: i64, len: i32) -> i64 {
     run(|g| {
+        if !(1..=8).contains(&len) {
+            return Err(DomError::Invalid);
+        }
         let bytes = word.to_le_bytes();
-        let chunk = bytes.get(..len as usize).ok_or(DomError::Invalid)?;
+        let chunk = &bytes[..len as usize];
         let input = g.input.get_mut(slot as usize).ok_or(DomError::Invalid)?;
         if input
             .len()
@@ -144,14 +148,14 @@ pub extern "C" fn dom_last_error_len() -> i64 {
     GUEST.with_borrow(|g| g.last_error.len() as i64)
 }
 
-/// Reads byte `index` of the last error diagnostic message, or `-5` if out of range.
+/// Reads byte `index` of the last error diagnostic message, or `-1` if out of range.
 #[unsafe(no_mangle)]
 pub extern "C" fn dom_last_error_byte(index: i32) -> i64 {
     GUEST.with_borrow(|g| {
-        g.last_error
-            .as_bytes()
-            .get(index as usize)
-            .map_or(DomError::Invalid as i64, |&b| i64::from(b))
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| g.last_error.as_bytes().get(i))
+            .map_or(-1, |&b| i64::from(b))
     })
 }
 

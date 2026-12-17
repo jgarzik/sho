@@ -231,4 +231,49 @@ mod tests {
         let out = dom.serialize(parser.doc, false).unwrap();
         assert_eq!(out, "<head><title>t</title></head><body><p>body</p></body>");
     }
+
+    #[test]
+    fn template_barrier_prevents_heading_or_table_open_stack_corruption() {
+        let mut dom = Dom::default();
+        let mut parser = Parser::new(&mut dom, "", parser_flags::NO_SNIFF).expect("parser");
+        parser
+            .input
+            .extend_from_slice(b"<h1><template></h2><td><html a=1></body><!--ok-->");
+        parser.eof = true;
+        assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::Done));
+    }
+
+    #[test]
+    fn filter_self_closing_foreign_root_preserves_following_markup() {
+        let mut dom = Dom::default();
+        let mut parser = Parser::new(&mut dom, "div", 0).expect("fragment");
+        parser.filter("svg", false).unwrap();
+        parser.input.extend_from_slice(b"<svg/><p>after</p>");
+        parser.eof = true;
+        assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::Done));
+        assert_eq!(dom.serialize(parser.doc, false).unwrap(), "<p>after</p>");
+    }
+
+    #[test]
+    fn document_write_plain_text_runs_synchronously_before_eof() {
+        let mut dom = Dom::default();
+        let mut parser = Parser::new(&mut dom, "", parser_flags::NO_SNIFF).expect("parser");
+        parser.input.extend_from_slice(b"<p>");
+        assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::NeedMore));
+        parser.input.splice(..0, b"hello".iter().copied());
+        assert_eq!(parser.run(&mut dom, true), Ok(FeedStatus::NeedMore));
+        assert_eq!(dom.text_content(parser.doc).unwrap(), "hello");
+    }
+
+    #[test]
+    fn no_sniff_and_fragment_do_not_trigger_utf16_bom_transcode() {
+        let mut dom = Dom::default();
+        let mut parser = Parser::new(&mut dom, "", parser_flags::NO_SNIFF).expect("parser");
+        parser
+            .input
+            .extend_from_slice(&[0xFF, 0xFE, b'<', b'p', b'>']);
+        parser.eof = true;
+        assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::Done));
+        assert!(parser.encoding.is_empty());
+    }
 }

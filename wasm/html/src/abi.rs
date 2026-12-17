@@ -115,14 +115,14 @@ pub extern "C" fn html_stage(b: i32) -> i64 {
     })
 }
 
-/// Single-byte output read convenience export (`-1` if out of bounds).
+/// Single-byte output read convenience export (`-5` if out of bounds).
 #[unsafe(no_mangle)]
 pub extern "C" fn html_byte(index: i32) -> i64 {
     GUEST.with_borrow(|g| {
         usize::try_from(index)
             .ok()
             .and_then(|i| g.output.get(i))
-            .map_or(-1, |&x| i64::from(x))
+            .map_or(DomError::Invalid as i64, |&x| i64::from(x))
     })
 }
 

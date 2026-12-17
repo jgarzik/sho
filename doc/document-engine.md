@@ -29,9 +29,11 @@ Every guest exchanges UTF-8 payloads through bounded module-local staging
 buffers (never raw pointers across linear memories):
 
 - **Word staging (fast path):** `*_stage_reset` reserves capacity and clears
-  the input buffer, `*_push_u64(word, len)` appends 1–8 little-endian bytes,
-  and `*_pull_u64(offset)` reads 8 little-endian bytes from the output buffer
-  (`*_read_len()` reports the output byte length).
+  the input buffer (`dom_stage_reset(slot, cap)`, `html_stage_reset(cap)`,
+  `css_stage_reset(cap)`), `*_push_u64` appends 1–8 little-endian bytes
+  (`dom_push_u64(slot, word, len)`, `html_push_u64(word, len)`,
+  `css_push_u64(word, len)`), and `*_pull_u64(offset)` reads 8 little-endian
+  bytes from the output buffer (`*_read_len()` reports the output byte length).
 - **Byte convenience:** `*_stage` (passing `-1` to clear) and `*_byte(idx)`
   stage or read one byte at a time.
 - **Error codes and diagnostics:** Negative `i64` returns report errors: `-1`
@@ -56,7 +58,8 @@ with `dom_free`. Element names and attributes share a reference-counted
   with UTF-16 offsets at range boundaries.
 - **Tree and data operations:** `dom_create(kind, ns)`, `dom_attach(host,
   mode)` (`0` template content, `1` open shadow root, `2` closed shadow root),
-  `dom_insert(parent, child, before)`, `dom_remove(node)`, `dom_free(node)`,
+  `dom_insert(parent, child, before)`, `dom_replace(parent, child, old)`,
+  `dom_remove(node)`, `dom_adopt(doc, node)`, `dom_free(node)`,
   `dom_clone(node, deep)`, `dom_set_data(node)`, `dom_append_data(node)`
   (O(chunk) append for streaming text merges), `dom_set_attr(node, remove)`,
   `dom_set_state(node, mask)`, and `dom_live_count()`.

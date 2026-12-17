@@ -224,4 +224,36 @@ mod tests {
         assert_eq!(sheet.get(&dom, div, "opacity")?, "1");
         Ok(())
     }
+
+    #[test]
+    fn cached_root_rem_custom_prop_inherit_and_var_fallback_ordering() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let doc = dom.create(NodeKind::Document, Namespace::None, "")?;
+        let html = dom.create(NodeKind::Element, Namespace::Html, "html")?;
+        let body = dom.create(NodeKind::Element, Namespace::Html, "body")?;
+        let div = dom.create(NodeKind::Element, Namespace::Html, "div")?;
+        dom.insert(doc, html, 0)?;
+        dom.insert(html, body, 0)?;
+        dom.insert(body, div, 0)?;
+
+        let mut sheet = Sheet::parse(
+            "body { font-size: 32px; --x: red; } \
+             div { width: 2rem; --x: blue; --a: var(--b); --b: 24px; \
+                   background-color: var(--missing, var(--missing, blue)); } \
+             body > div { --x: inherit; color: var(--x); height: var(--a); }",
+        )?;
+        sheet.register_property("--a", "<length>", false, "10px")?;
+
+        // Query `html` first so `:root` is cached with default (unspecified) `font-size`.
+        assert_eq!(sheet.get(&dom, html, "font-size")?, "16px");
+        // `2rem` must still use `:root`'s 16px (`32px`), NOT `body`'s 32px (`64px`).
+        assert_eq!(sheet.get(&dom, div, "width")?, "32px");
+        // `--x: inherit` restores `body`'s `red`, overriding lower-specificity `--x: blue`.
+        assert_eq!(sheet.get(&dom, div, "color")?, "rgb(255, 0, 0)");
+        // Repeated undefined `--missing` in fallback does not falsely trip cycle detection.
+        assert_eq!(sheet.get(&dom, div, "background-color")?, "rgb(0, 0, 255)");
+        // Registered `--a: var(--b)` resolves `--b: 24px` declared later on the same element.
+        assert_eq!(sheet.get(&dom, div, "height")?, "24px");
+        Ok(())
+    }
 }

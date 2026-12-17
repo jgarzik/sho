@@ -12,10 +12,12 @@
 //!   node counts, tree depth, attribute counts, ranges, and iterators enforce
 //!   hard resource caps so untrusted input can never OOM or panic the guest.
 
+#[cfg(target_arch = "wasm32")]
 mod abi;
 pub mod peer;
 pub mod pool;
 
+#[cfg(target_arch = "wasm32")]
 pub use abi::*;
 pub use peer::{
     AttachMode, BoundaryKey, DomMut, DomRead, GetKey, Namespace, NodeKind, PeerResult, ReadKey,
@@ -410,9 +412,10 @@ impl Dom {
         let Some(age) = self.revision.checked_sub(rev) else {
             return 0;
         };
-        self.changes
-            .len()
-            .checked_sub((age as usize).saturating_add(1))
+        usize::try_from(age)
+            .ok()
+            .and_then(|a| a.checked_add(1))
+            .and_then(|offset| self.changes.len().checked_sub(offset))
             .and_then(|i| self.changes.get(i))
             .copied()
             .unwrap_or(0)
@@ -1366,11 +1369,17 @@ impl Dom {
                         }
                         out.push_str("=\"");
                         if test_tree {
+                            if out.len().saturating_add(v.len()) > MAX_BYTES {
+                                return Err(DomError::Limit);
+                            }
                             out.push_str(v);
                         } else {
-                            push_escaped_attr(&mut out, v);
+                            push_escaped_attr(&mut out, v)?;
                         }
                         out.push('"');
+                        if out.len() > MAX_BYTES {
+                            return Err(DomError::Limit);
+                        }
                     }
                     if !test_tree {
                         out.push('>');
@@ -1382,13 +1391,19 @@ impl Dom {
                 }
                 NodeKind::Text | NodeKind::Cdata => {
                     if test_tree {
+                        if out.len().saturating_add(n.data.len()) + 2 > MAX_BYTES {
+                            return Err(DomError::Limit);
+                        }
                         let _ = write!(out, "\"{}\"", n.data);
                     } else if self.get(n.parent).is_ok_and(|p| {
                         p.ns == Namespace::Html && is_html_raw_text_parent(self.pool.get(p.name))
                     }) {
+                        if out.len().saturating_add(n.data.len()) > MAX_BYTES {
+                            return Err(DomError::Limit);
+                        }
                         out.push_str(&n.data);
                     } else {
-                        push_escaped_text(&mut out, &n.data);
+                        push_escaped_text(&mut out, &n.data)?;
                     }
                 }
                 NodeKind::Comment => {
@@ -1501,27 +1516,49 @@ fn is_html_raw_text_parent(name: &str) -> bool {
     )
 }
 
-fn push_escaped_attr(out: &mut String, s: &str) {
+fn push_escaped_attr(out: &mut String, s: &str) -> Result<()> {
     for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '\u{00A0}' => out.push_str("&nbsp;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
+        let add = match ch {
+            '&' => "&amp;",
+            '\u{00A0}' => "&nbsp;",
+            '"' => "&quot;",
+            _ => {
+                if out.len().saturating_add(ch.len_utf8()) > MAX_BYTES {
+                    return Err(DomError::Limit);
+                }
+                out.push(ch);
+                continue;
+            }
+        };
+        if out.len().saturating_add(add.len()) > MAX_BYTES {
+            return Err(DomError::Limit);
         }
+        out.push_str(add);
     }
+    Ok(())
 }
 
-fn push_escaped_text(out: &mut String, s: &str) {
+fn push_escaped_text(out: &mut String, s: &str) -> Result<()> {
     for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '\u{00A0}' => out.push_str("&nbsp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
+        let add = match ch {
+            '&' => "&amp;",
+            '\u{00A0}' => "&nbsp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => {
+                if out.len().saturating_add(ch.len_utf8()) > MAX_BYTES {
+                    return Err(DomError::Limit);
+                }
+                out.push(ch);
+                continue;
+            }
+        };
+        if out.len().saturating_add(add.len()) > MAX_BYTES {
+            return Err(DomError::Limit);
         }
+        out.push_str(add);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1668,6 +1705,28 @@ mod tests {
             d.serialize(doc, true)?
                 .starts_with("| <!DOCTYPE html \"-//W3C//DTD HTML 4.01//EN\" \"\">\n")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_caps_interned_atom_and_entity_amplification() -> Result<()> {
+        let mut d = Dom::default();
+        let el = d.create(NodeKind::Element, Namespace::Html, "div")?;
+        // One 64 KiB interned atom reused across 300 attributes (~19 MiB serialized > MAX_BYTES).
+        let big = "\"".repeat(64 * 1024);
+        for i in 0..300 {
+            d.attr(el, &format!("a{i}"), Some(&big))?;
+        }
+        assert_eq!(d.serialize(el, false), Err(DomError::Limit));
+        assert_eq!(d.serialize(el, true), Err(DomError::Limit));
+
+        // Entity expansion inside a single text node also stops at MAX_BYTES.
+        let t = d.create(
+            NodeKind::Text,
+            Namespace::None,
+            &"&".repeat(3 * 1024 * 1024),
+        )?;
+        assert_eq!(d.serialize(t, false), Err(DomError::Limit));
         Ok(())
     }
 }

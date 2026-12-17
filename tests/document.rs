@@ -666,6 +666,28 @@ fn document_engine_hardening_regressions() {
     assert_eq!(call(&mut s, h, "html_info", &[I64(999_999), I32(0)]), -1);
     assert!(!read_last_error(&mut s, h, "html").is_empty());
 
+    // `<template>` barrier must prevent heading/table end tags from popping `<html>`.
+    stage_words(&mut s, h, "html", b"");
+    let doc = call(&mut s, h, "html_begin", &[I32(4)]);
+    stage_words(
+        &mut s,
+        h,
+        "html",
+        b"<h1><template></h2><td><html a=1></body><!--ok-->",
+    );
+    assert_eq!(call(&mut s, h, "html_feed", &[I64(doc), I32(1)]), 1);
+    assert_eq!(call(&mut s, h, "html_free", &[I64(doc)]), 0);
+    assert_eq!(call(&mut s, d, "dom_free", &[I64(doc)]), 0);
+
+    // Unified ABI boundary checks across dom/html/css.
+    assert_eq!(call(&mut s, d, "dom_stage_reset", &[I32(0), I32(-1)]), -5);
+    assert_eq!(
+        call(&mut s, d, "dom_push_u64", &[I32(0), I64(0), I32(0)]),
+        -5
+    );
+    assert_eq!(call(&mut s, d, "dom_last_error_byte", &[I32(9999)]), -1);
+    assert_eq!(call(&mut s, h, "html_byte", &[I32(9999)]), -5);
+
     // 3. CSS `var()` billion-laughs DoS cap, comment token boundary, top-level
     // shorthand splitting, `rem` from `:root`, `@supports` value validation, and `NaN` opacity.
     stage_words(&mut s, h, "html", b"");

@@ -547,8 +547,10 @@ impl Parser {
         if let Token::Start(name, attrs, _) = token
             && name == "html"
         {
-            if !self.fragment {
-                Self::merge_missing_attrs(dom, self.open[1].handle, attrs)?;
+            if !self.fragment
+                && let Some(html_entry) = self.open.get(1)
+            {
+                Self::merge_missing_attrs(dom, html_entry.handle, attrs)?;
             }
             return Ok(true);
         }
@@ -658,7 +660,7 @@ impl Parser {
         let parent = if self.after_body == AfterBodyState::AfterAfterBody || self.fragment {
             self.doc
         } else {
-            self.open[1].handle
+            self.open.get(1).map_or(self.doc, |e| e.handle)
         };
         match token {
             Token::Comment(s) => {
@@ -1006,7 +1008,7 @@ impl Parser {
         if matches!(name.as_str(), "html" | "body") {
             if !self.fragment && self.find_open(|n| n == "template").is_none() {
                 let target = if name == "html" {
-                    self.open[1].handle
+                    self.open.get(1).map_or(0, |e| e.handle)
                 } else {
                     self.body
                 };
@@ -1083,7 +1085,8 @@ impl Parser {
             {
                 return Ok(());
             }
-            while self.open.len() > 1 {
+            let min_open = if self.fragment { 1 } else { 2 };
+            while self.open.len() > min_open {
                 let top = self.top_name();
                 let allowed = match name.as_str() {
                     "td" | "th" => matches!(
@@ -1357,15 +1360,19 @@ impl Parser {
         }
 
         if is_heading_tag(&name) {
-            self.close_open(is_heading_tag);
+            self.close_scoped(is_heading_tag, |_| false);
+        } else if name == "template" {
+            if self.close_open(|n| n == "template") {
+                self.template_modes.pop();
+                while self.active.pop().is_some_and(|e| e.handle != 0) {}
+            }
         } else if matches!(
             name.as_str(),
-            "template" | "applet" | "marquee" | "object" | "caption" | "td" | "th"
+            "applet" | "marquee" | "object" | "caption" | "td" | "th"
         ) {
-            if self.close_open(|n| n == name) {
-                if name == "template" {
-                    self.template_modes.pop();
-                }
+            if self.find_open(|n| n == name) > self.find_open(|n| n == "template")
+                && self.close_open(|n| n == name)
+            {
                 while self.active.pop().is_some_and(|e| e.handle != 0) {}
             }
         } else if is_block_tag(&name) {
@@ -1512,9 +1519,11 @@ impl Parser {
                     "math" => Namespace::MathMl,
                     _ => current_ns,
                 };
-                if !is_void_tag(name) && (!*self_closing || current_ns == Namespace::Html) {
-                    self.mode = raw_text_mode(name, self.scripting);
-                    self.last_start_tag = name.clone();
+                if !is_void_tag(name) && (!*self_closing || next_ns == Namespace::Html) {
+                    if next_ns == Namespace::Html {
+                        self.mode = raw_text_mode(name, self.scripting);
+                        self.last_start_tag = name.clone();
+                    }
                     self.skip_stack.push((name.clone(), next_ns));
                 }
                 return Ok(());
@@ -1544,8 +1553,8 @@ impl Parser {
             return Ok(FeedStatus::Transcode);
         }
         // Detect UTF-16 BOM before waiting for a `>` boundary so streaming
-        // UTF-16 input signals transcode immediately.
-        if !self.started && self.input.len() >= 2 {
+        // UTF-16 input signals transcode immediately when sniffing is enabled.
+        if self.sniff && !self.started && self.input.len() >= 2 {
             if self.input.starts_with(&[0xFF, 0xFE]) {
                 self.started = true;
                 self.encoding = "utf-16le".to_owned();
@@ -1578,6 +1587,7 @@ impl Parser {
             let (tok, tail) = token::next(rest, &mut self.mode, &self.last_start_tag, in_foreign);
             if !self.eof
                 && tail.is_empty()
+                && !(immediate && matches!(tok, Some(Token::Text(_))))
                 && !matches!(
                     tok,
                     Some(Token::End(_) | Token::Start(..) | Token::Doctype(..) | Token::Pi(..))
@@ -1587,10 +1597,6 @@ impl Parser {
                 break;
             }
             let consumed = prev_len.saturating_sub(tail.len());
-            self.bytes_scanned = self.bytes_scanned.saturating_add(consumed);
-            if self.bytes_scanned > PRESCAN_BYTE_LIMIT {
-                self.sniff = false;
-            }
             rest = tail;
 
             if let Some(tok) = tok {
@@ -1607,6 +1613,10 @@ impl Parser {
                     }
                 }
                 self.process_filtered(dom, tok)?;
+            }
+            self.bytes_scanned = self.bytes_scanned.saturating_add(consumed);
+            if self.bytes_scanned > PRESCAN_BYTE_LIMIT {
+                self.sniff = false;
             }
             if self.pause != 0 {
                 self.input = rest.as_bytes().to_vec();

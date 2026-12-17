@@ -27,7 +27,7 @@ def download_with_retry(url: str, name: str) -> bytes:
 
 def main() -> None:
     prefix = sys.argv[1]
-    root = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache")) / "sho/document"
+    root = Path(os.getenv("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "sho/document"
     for line in Path(__file__).with_name("manifest").read_text().splitlines():
         if not line.strip():
             continue
