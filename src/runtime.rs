@@ -595,15 +595,18 @@ impl<'a> HostCaller<'a> {
         self.store.pending_trap = Some(code);
     }
 
-    /// Instantiates `compiled` inside the calling domain's [`Store`], linking
-    /// strictly against the calling instance's own exports under `"env"` (zero
-    /// ambient authority) and registering all exported functions of the new
-    /// instance into the caller's exported `funcref` table (`__indirect_function_table`
-    /// or first exported `funcref` table).
+    /// Instantiates `compiled` inside the calling domain's [`Store`], optionally
+    /// linking against the calling instance's own exports under `"env"` (when
+    /// `link_caller_env` is true; empty imports when false) and registering all
+    /// exported functions of the new instance into the caller's exported
+    /// `funcref` table (`__indirect_function_table` or first exported `funcref`
+    /// table).
     pub(crate) fn instantiate_linked_to_caller(
         &mut self,
         compiled: Arc<CompiledModule>,
+        link_caller_env: bool,
         free_slots: &mut Vec<(u32, u32)>,
+        funcref_slot_cache: &mut HashMap<(u32, u32), u32>,
     ) -> Result<DynamicInstResult, LinkError> {
         let Some(caller_idx) = self.caller_inst_id else {
             return Err(LinkError::ExportNotFound("caller instance".to_owned()));
@@ -613,9 +616,13 @@ impl<'a> HostCaller<'a> {
             id: caller_idx as u32,
         };
 
-        // Build strictly scoped imports containing ONLY the caller's own exports under "env".
+        // Build strictly scoped imports: either caller's own exports under "env"
+        // (for trusted self-hosted compiler output) or completely empty imports
+        // (`MODULE_INSTANTIATE_NO_ENV`, isolating untrusted user WebAssembly).
         let mut imports = Imports::new();
-        imports.add_instance("env", self.store, caller_inst);
+        if link_caller_env {
+            imports.add_instance("env", self.store, caller_inst);
+        }
 
         // Locate the caller's exported `funcref` table if the dynamic module exports functions.
         let num_exported_funcs = compiled.exported_func_count();
@@ -681,16 +688,21 @@ impl<'a> HostCaller<'a> {
             }
             let tab = &mut self.store.tables[table_addr as usize];
             for func_addr in exported_funcs {
-                if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
-                    let (_, slot_idx) = free_slots.swap_remove(pos);
-                    tab.elems[slot_idx as usize] = RawVal(u64::from(func_addr));
-                    slots.push(slot_idx);
-                } else {
-                    let slot_idx = tab.elems.len() as u32;
-                    tab.elems.push(RawVal(u64::from(func_addr)));
-                    self.store.total_table_elements += 1;
-                    slots.push(slot_idx);
-                }
+                let slot_idx =
+                    if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
+                        let (_, slot_idx) = free_slots.swap_remove(pos);
+                        tab.elems[slot_idx as usize] = RawVal(u64::from(func_addr));
+                        slot_idx
+                    } else {
+                        let slot_idx = tab.elems.len() as u32;
+                        tab.elems.push(RawVal(u64::from(func_addr)));
+                        self.store.total_table_elements += 1;
+                        slot_idx
+                    };
+                funcref_slot_cache
+                    .entry((table_addr, func_addr))
+                    .or_insert(slot_idx);
+                slots.push(slot_idx);
             }
             tab.sync_view();
         }
@@ -704,11 +716,21 @@ impl<'a> HostCaller<'a> {
 
     /// Overwrites dynamically registered table slots back to `NULL_REF` on
     /// `OP_MODULE_UNLOAD` so stale indirect calls trap with `UninitializedElement`.
-    pub(crate) fn clear_dynamic_table_slots(&mut self, slots: &[(u32, u32)]) {
+    pub(crate) fn clear_dynamic_table_slots(
+        &mut self,
+        slots: &[(u32, u32)],
+        funcref_slot_cache: &mut HashMap<(u32, u32), u32>,
+    ) {
         for &(table_addr, slot_idx) in slots {
             if let Some(tab) = self.store.tables.get_mut(table_addr as usize)
                 && let Some(elem) = tab.elems.get_mut(slot_idx as usize)
             {
+                if *elem != RawVal::NULL_REF {
+                    let func_addr = elem.0 as u32;
+                    if funcref_slot_cache.get(&(table_addr, func_addr)) == Some(&slot_idx) {
+                        funcref_slot_cache.remove(&(table_addr, func_addr));
+                    }
+                }
                 *elem = RawVal::NULL_REF;
             }
         }
@@ -741,12 +763,13 @@ impl<'a> HostCaller<'a> {
     }
 
     /// Returns a slot in the caller's exported `funcref` table holding `func_addr`,
-    /// reusing an existing slot when present or registering into a recycled /
-    /// newly grown slot within table limits.
+    /// using an O(1) cache lookup or registering into a recycled / newly grown
+    /// slot within table limits.
     pub(crate) fn register_caller_funcref(
         &mut self,
         func_addr: u32,
         free_slots: &mut Vec<(u32, u32)>,
+        funcref_slot_cache: &mut HashMap<(u32, u32), u32>,
     ) -> Result<u32, LinkError> {
         if (func_addr as usize) >= self.store.funcs.len() {
             return Err(LinkError::InvalidFuncIndex(func_addr));
@@ -761,18 +784,20 @@ impl<'a> HostCaller<'a> {
         let table_addr = find_caller_funcref_table(self.store, caller_inst)
             .ok_or_else(|| LinkError::ExportNotFound("__indirect_function_table".to_owned()))?;
         let target_raw = RawVal(u64::from(func_addr));
-        if let Some(pos) = self.store.tables[table_addr as usize]
-            .elems
-            .iter()
-            .position(|&e| e == target_raw)
+        if let Some(&cached_slot) = funcref_slot_cache.get(&(table_addr, func_addr))
+            && self.store.tables[table_addr as usize]
+                .elems
+                .get(cached_slot as usize)
+                == Some(&target_raw)
         {
-            return u32::try_from(pos).map_err(|_| LinkError::Memory(MemoryError::LimitExceeded));
+            return Ok(cached_slot);
         }
         if let Some(pos) = free_slots.iter().rposition(|&(t, _)| t == table_addr) {
             let (_, slot_idx) = free_slots.swap_remove(pos);
             let tab = &mut self.store.tables[table_addr as usize];
             tab.elems[slot_idx as usize] = target_raw;
             tab.sync_view();
+            funcref_slot_cache.insert((table_addr, func_addr), slot_idx);
             return Ok(slot_idx);
         }
         let tab = &mut self.store.tables[table_addr as usize];
@@ -803,6 +828,7 @@ impl<'a> HostCaller<'a> {
         self.store.total_table_elements += 1;
         tab.sync_view();
         self.store.sync_runtime_pointers();
+        funcref_slot_cache.insert((table_addr, func_addr), slot_idx);
         Ok(slot_idx)
     }
 

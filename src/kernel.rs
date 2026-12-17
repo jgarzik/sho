@@ -103,6 +103,11 @@ pub const OP_CANCEL: u16 = 5;
 /// `GuestSqe.opcode`: validate and W^X-compile a `.wasm` binary (`ptr`, `len`),
 /// returning `module_id` in `GuestCqe.aux` (requires `CapTable::allows_code_load()`).
 pub const OP_MODULE_COMPILE: u16 = 6;
+/// `OP_MODULE_INSTANTIATE` `GuestSqe.flags` bit: instantiate with empty imports
+/// (no `"env"` access to the caller's memory or exports), isolating untrusted
+/// guest-loaded WebAssembly modules.
+pub const MODULE_INSTANTIATE_NO_ENV: u16 = 1;
+
 /// `GuestSqe.opcode`: instantiate `handle = module_id` inside the caller's store
 /// linked solely against the caller's own exports under `"env"`, registering
 /// exported functions into the caller's exported `funcref` table and writing
@@ -338,6 +343,7 @@ struct DomainDynamicCodeState {
     next_id: u32,
     modules: HashMap<u32, DynamicModuleEntry>,
     free_table_slots: Vec<(u32, u32)>,
+    funcref_slot_cache: HashMap<(u32, u32), u32>,
     total_code_bytes: usize,
     total_instances: usize,
     total_instance_bytes: usize,
@@ -368,6 +374,7 @@ impl DomainDynamicCodeState {
             next_id: 1,
             modules: HashMap::new(),
             free_table_slots: Vec::new(),
+            funcref_slot_cache: HashMap::new(),
             total_code_bytes: 0,
             total_instances: 0,
             total_instance_bytes: 0,
@@ -1688,13 +1695,26 @@ fn handle_guest_module_instantiate(
         .saturating_add(footprint_bytes.div_ceil(FUEL_BYTES_PER_UNIT) as u64);
     caller.consume_fuel(inst_fuel)?;
 
+    let link_caller_env = (sqe.flags & MODULE_INSTANTIATE_NO_ENV) == 0;
     let t0 = Instant::now();
-    let mut free_slots = std::mem::take(&mut dynamic_code.lock().unwrap().free_table_slots);
-    let inst_res = caller.instantiate_linked_to_caller(compiled, &mut free_slots);
+    let (mut free_slots, mut funcref_cache) = {
+        let mut dc = dynamic_code.lock().unwrap();
+        (
+            std::mem::take(&mut dc.free_table_slots),
+            std::mem::take(&mut dc.funcref_slot_cache),
+        )
+    };
+    let inst_res = caller.instantiate_linked_to_caller(
+        compiled,
+        link_caller_env,
+        &mut free_slots,
+        &mut funcref_cache,
+    );
     let inst_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     {
         let mut dc = dynamic_code.lock().unwrap();
         dc.free_table_slots.extend(free_slots);
+        dc.funcref_slot_cache.extend(funcref_cache);
         if inst_res.is_ok() {
             dc.instantiate_count = dc.instantiate_count.saturating_add(1);
             dc.instantiate_ns = dc.instantiate_ns.saturating_add(inst_elapsed_ns);
@@ -1735,8 +1755,12 @@ fn handle_guest_module_instantiate(
         if caller.write_bytes(sqe.ptr, &raw).is_err() {
             if let Some(table_addr) = inst.table_addr {
                 let pairs: Vec<(u32, u32)> = inst.slots.iter().map(|&s| (table_addr, s)).collect();
-                caller.clear_dynamic_table_slots(&pairs);
-                dynamic_code.lock().unwrap().free_table_slots.extend(pairs);
+                let mut cache =
+                    std::mem::take(&mut dynamic_code.lock().unwrap().funcref_slot_cache);
+                caller.clear_dynamic_table_slots(&pairs, &mut cache);
+                let mut dc = dynamic_code.lock().unwrap();
+                dc.funcref_slot_cache.extend(cache);
+                dc.free_table_slots.extend(pairs);
             }
             return Ok(GuestCqe {
                 user_data: sqe.user_data,
@@ -1756,9 +1780,12 @@ fn handle_guest_module_instantiate(
             // `start` unloaded its own `mod_id` re-entrantly: clear and recycle
             // the newly registered table slots so they never leak.
             let pairs: Vec<(u32, u32)> = inst.slots.iter().map(|&s| (table_addr, s)).collect();
+            let mut cache = std::mem::take(&mut dc.funcref_slot_cache);
             drop(dc);
-            caller.clear_dynamic_table_slots(&pairs);
-            dynamic_code.lock().unwrap().free_table_slots.extend(pairs);
+            caller.clear_dynamic_table_slots(&pairs, &mut cache);
+            let mut dc = dynamic_code.lock().unwrap();
+            dc.funcref_slot_cache.extend(cache);
+            dc.free_table_slots.extend(pairs);
             return Ok(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_ENOENT,
@@ -1813,7 +1840,13 @@ fn handle_guest_module_unload(
         });
     };
     if !entry.allocated_slots.is_empty() {
-        caller.clear_dynamic_table_slots(&entry.allocated_slots);
+        let mut cache = std::mem::take(&mut dynamic_code.lock().unwrap().funcref_slot_cache);
+        caller.clear_dynamic_table_slots(&entry.allocated_slots, &mut cache);
+        dynamic_code
+            .lock()
+            .unwrap()
+            .funcref_slot_cache
+            .extend(cache);
     }
     let unload_elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     {
@@ -2069,14 +2102,19 @@ fn handle_guest_module_call(
                 slot[1] = 0;
             }
             Val::FuncRef(Some(fh)) => {
-                let mut free_slots =
-                    std::mem::take(&mut dynamic_code.lock().unwrap().free_table_slots);
-                let reg_res = caller.register_caller_funcref(fh, &mut free_slots);
-                dynamic_code
-                    .lock()
-                    .unwrap()
-                    .free_table_slots
-                    .extend(free_slots);
+                let (mut free_slots, mut cache) = {
+                    let mut dc = dynamic_code.lock().unwrap();
+                    (
+                        std::mem::take(&mut dc.free_table_slots),
+                        std::mem::take(&mut dc.funcref_slot_cache),
+                    )
+                };
+                let reg_res = caller.register_caller_funcref(fh, &mut free_slots, &mut cache);
+                {
+                    let mut dc = dynamic_code.lock().unwrap();
+                    dc.free_table_slots.extend(free_slots);
+                    dc.funcref_slot_cache.extend(cache);
+                }
                 let slot_idx = match reg_res {
                     Ok(idx) => idx,
                     Err(LinkError::Memory(_)) => {
@@ -2224,7 +2262,10 @@ fn register_kernel_abi(
                     rets[0] = Val::I32(RING_ECLOSED);
                     return Ok(());
                 }
-                if sqe.flags != 0 {
+                let flags_ok = sqe.flags == 0
+                    || (sqe.opcode == OP_MODULE_INSTANTIATE
+                        && sqe.flags == MODULE_INSTANTIATE_NO_ENV);
+                if !flags_ok {
                     ring_state.lock().unwrap().ready_cqes.push_back(GuestCqe {
                         user_data: sqe.user_data,
                         status: RING_EINVAL,
@@ -6437,6 +6478,176 @@ mod tests {
         assert_eq!(
             kernel.spawn(s2).unwrap().join().result,
             Err(Trap::OutOfFuel)
+        );
+    }
+
+    #[test]
+    fn op_module_instantiate_no_env_isolates_untrusted_wasm_and_funcref_cache_is_o1() {
+        let kernel = Kernel::new(1);
+        let evil_wasm = wat_bytes(
+            r#"(module
+              (import "env" "memory" (memory 1))
+              (func (export "peek") (result i32) (i32.load (i32.const 0)))
+            )"#,
+        );
+        let evil_len = evil_wasm.len() as i32;
+        let evil_hex: String = evil_wasm.iter().map(|b| format!("\\{b:02x}")).collect();
+
+        let fnret_wasm = wat_bytes(
+            r#"(module
+              (func $inner (result i32) (i32.const 7))
+              (elem declare func $inner)
+              (func (export "get_fn") (result funcref) (ref.func $inner))
+            )"#,
+        );
+        let fnret_len = fnret_wasm.len() as i32;
+        let fnret_hex: String = fnret_wasm.iter().map(|b| format!("\\{b:02x}")).collect();
+
+        let host_wat = format!(
+            r#"(module
+              (import "sho" "ring_enter" (func $ring (param i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (table (export "__indirect_function_table") 0 16 funcref)
+              (data (i32.const 0x2000) "{evil_hex}")
+              (data (i32.const 0x3000) "{fnret_hex}")
+
+              (func $submit (param $op i32) (param $flags i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+                (i32.store16 (i32.const 0x100) (local.get $op))
+                (i32.store16 (i32.const 0x102) (local.get $flags))
+                (i32.store (i32.const 0x104) (local.get $handle))
+                (i32.store (i32.const 0x108) (local.get $ptr))
+                (i32.store (i32.const 0x10c) (local.get $len))
+                (i64.store (i32.const 0x110) (i64.const 0))
+                (i64.store (i32.const 0x118) (i64.const 1))
+                (drop (call $ring (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+                (i32.load (i32.const 0x208))
+              )
+
+              (func (export "run") (result i32)
+                (local $mod_evil i32)
+                (local $mod_fn i32)
+                (local $slot_get_fn i32)
+                (local $first_slot i64)
+                (local $i i32)
+                (local $st i32)
+
+                ;; 1) Evil module importing env.memory fails under MODULE_INSTANTIATE_NO_ENV
+                (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x2000) (i32.const {evil_len})))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+                (local.set $mod_evil (i32.load (i32.const 0x20c)))
+                (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const {MODULE_INSTANTIATE_NO_ENV}) (local.get $mod_evil) (i32.const 0x300) (i32.const 4)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EINVAL})) (then (return (i32.const -2))))
+
+                ;; Unknown flags still rejected with RING_EINVAL
+                (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 2) (local.get $mod_evil) (i32.const 0x300) (i32.const 4)))
+                (if (i32.ne (local.get $st) (i32.const {RING_EINVAL})) (then (return (i32.const -3))))
+
+                ;; 2) Self-contained module succeeds under MODULE_INSTANTIATE_NO_ENV and
+                ;;    returning an internal funcref 500x reuses the same O(1) cached slot
+                ;;    without exceeding table max (16).
+                (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0) (i32.const 0x3000) (i32.const {fnret_len})))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -4))))
+                (local.set $mod_fn (i32.load (i32.const 0x20c)))
+                (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const {MODULE_INSTANTIATE_NO_ENV}) (local.get $mod_fn) (i32.const 0x300) (i32.const 4)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -5))))
+                (local.set $slot_get_fn (i32.load (i32.const 0x300)))
+
+                (loop $lp
+                  (i32.store (i32.const 0x400) (i32.const 0))
+                  (i32.store (i32.const 0x404) (i32.const 0))
+                  (local.set $st (call $submit (i32.const {OP_MODULE_CALL}) (i32.const 0) (local.get $slot_get_fn) (i32.const 0x400) (i32.const 24)))
+                  (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -6))))
+                  (if (i32.eqz (local.get $i))
+                    (then (local.set $first_slot (i64.load (i32.const 0x410))))
+                    (else
+                      (if (i64.ne (i64.load (i32.const 0x410)) (local.get $first_slot))
+                        (then (return (i32.const -7)))
+                      )
+                    )
+                  )
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $lp (i32.lt_u (local.get $i) (i32.const 500)))
+                )
+                (i32.const 99)
+              )
+            )"#
+        );
+        let compiled = CompiledModule::from_bytes(&wat_bytes(&host_wat)).unwrap();
+        let mut spec = DomainSpec::new(compiled, "run");
+        spec.caps.set_allow_code_load(true);
+        assert_eq!(
+            kernel.spawn(spec).unwrap().join().result.unwrap(),
+            vec![Val::I32(99)]
+        );
+    }
+
+    #[test]
+    fn op_module_call_gc_quota_arg_boxing_error_restores_safepoints() {
+        let kernel = Kernel::new(1);
+        let child_wasm = wat_bytes(
+            r#"(module
+              (func (export "id") (param externref) (result externref) (local.get 0))
+            )"#,
+        );
+        let child_len = child_wasm.len() as i32;
+        let child_hex: String = child_wasm.iter().map(|b| format!("\\{b:02x}")).collect();
+
+        // Caller holds a live WasmGC struct across an OP_MODULE_CALL whose externref
+        // arg-boxing hits `max_gc_objects = 1`, verifying safepoints are restored and
+        // the caller's live GC struct remains intact after the caught RING_ETRAP.
+        let host_wat = format!(
+            r#"(module
+              (type $box (struct (field i32)))
+              (import "sho" "ring_enter" (func $ring (param i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (table (export "__indirect_function_table") 0 8 funcref)
+              (data (i32.const 0x2000) "{child_hex}")
+
+              (func $submit (param $op i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+                (i32.store (i32.const 0x100) (local.get $op))
+                (i32.store (i32.const 0x104) (local.get $handle))
+                (i32.store (i32.const 0x108) (local.get $ptr))
+                (i32.store (i32.const 0x10c) (local.get $len))
+                (i64.store (i32.const 0x110) (i64.const 0))
+                (i64.store (i32.const 0x118) (i64.const 1))
+                (drop (call $ring (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+                (i32.load (i32.const 0x208))
+              )
+
+              (func (export "run") (result i32)
+                (local $live (ref $box))
+                (local $mod_id i32)
+                (local $slot i32)
+                (local $st i32)
+                ;; Allocate the single allowed GC object in caller's live frame
+                (local.set $live (struct.new $box (i32.const 777)))
+                (local.set $st (call $submit (i32.const {OP_MODULE_COMPILE}) (i32.const 0) (i32.const 0x2000) (i32.const {child_len})))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -1))))
+                (local.set $mod_id (i32.load (i32.const 0x20c)))
+                (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (local.get $mod_id) (i32.const 0x300) (i32.const 4)))
+                (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -2))))
+                (local.set $slot (i32.load (i32.const 0x300)))
+
+                ;; Pass non-null externref -> boxing fails max_gc_objects=1 -> RING_ETRAP
+                (i32.store (i32.const 0x400) (i32.const 1))
+                (i32.store (i32.const 0x404) (i32.const 0))
+                (i64.store (i32.const 0x408) (i64.const 0x0104))
+                (i64.store (i32.const 0x410) (i64.const 123))
+                (local.set $st (call $submit (i32.const {OP_MODULE_CALL}) (local.get $slot) (i32.const 0x400) (i32.const 24)))
+                (if (i32.ne (local.get $st) (i32.const {RING_ETRAP})) (then (return (i32.const -3))))
+
+                ;; Caller's live GC struct survived intact!
+                (struct.get $box 0 (local.get $live))
+              )
+            )"#
+        );
+        let compiled = CompiledModule::from_bytes(&wat_bytes(&host_wat)).unwrap();
+        let mut spec = DomainSpec::new(compiled, "run");
+        spec.caps.set_allow_code_load(true);
+        spec.config.max_gc_objects = 1;
+        assert_eq!(
+            kernel.spawn(spec).unwrap().join().result.unwrap(),
+            vec![Val::I32(777)]
         );
     }
 }
