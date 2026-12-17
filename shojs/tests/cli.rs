@@ -1164,3 +1164,593 @@ run().catch((e) => { console.error(e); process.exit(1); });
         "DUAL_STACK_OK\n"
     );
 }
+
+#[test]
+fn external_review_24_findings_regressions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("ext-review-24");
+
+    // #1: TLS/HTTPS writes > 64 KiB (128 KiB request + 128 KiB response).
+    let tls_big_script = tmp.path().join("tls_big.cjs");
+    fs::write(
+        &tls_big_script,
+        r#"
+const assert = require('node:assert/strict');
+const https = require('node:https');
+const TEST_CA = `-----BEGIN CERTIFICATE-----
+MIIBjTCCATOgAwIBAgIUMF7CsE9ZbWeWQlXaekMpwMlDrjAwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJU2hvVGVzdENBMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEV0onoVwTr1T7wt3qD1v+phBE7KEWVFMs2sQPfBWptKaV1WwaEWWRnJte
+sTZHsmL8JMRYKAs+fFpxqSriwUpLEqNjMGEwHQYDVR0OBBYEFHWWOv097MLYNcvs
+iu5zfk0aNSnjMB8GA1UdIwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMA8GA1Ud
+EwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gAMEUCIGx3
+S/W8F/H5T4PR6aJ3jn2qva8dxa1dfs0psQb88JCKAiEAulJEn/z6XAcBpC/yJ47y
+XCyH+77dqdO847SwamOOvAE=
+-----END CERTIFICATE-----`;
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBvDCCAWOgAwIBAgIUGRVsNCfoE2+SUUsqPHQrI8+j1kgwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJU2hvVGVzdENBMB4XDTI2MTIxNzExMTExNFoXDTM2MTIxNDEx
+MTExNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEiEotJ0DBLuGh8nl8Y+nFfKgLFaRfM1onnL/mTvwGm6B4HKLsAXkqYzus
+gkj5KY0+3It2DJpXo55wResIzDlzlKOBkjCBjzAMBgNVHRMBAf8EAjAAMA4GA1Ud
+DwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFEqgLX2pNDCTga1dK0TA8F3uzCpqMB8GA1Ud
+IwQYMBaAFHWWOv097MLYNcvsiu5zfk0aNSnjMAoGCCqGSM49BAMCA0cAMEQCID2L
+Q1Ur/Kbyh+fsiM4kHvwe+spqSARlclMtItZrO+RFAiBHk0+XaSt/L428OYDPIE4C
+qREolDAzWDO3ADk+YNLNaA==
+-----END CERTIFICATE-----`;
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgNOIpTCrjAubTZQYT
+AENxkNaPhGvbk5dIkZqU5y0IjcGhRANCAASISi0nQMEu4aHyeXxj6cV8qAsVpF8z
+Wiecv+ZO/AaboHgcouwBeSpjO6yCSPkpjT7ci3YMmlejnnBF6wjMOXOU
+-----END PRIVATE KEY-----`;
+(async () => {
+  const payload = 'A'.repeat(131072);
+  const srv = https.createServer({ cert: TEST_CERT, key: TEST_KEY }, (req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const got = Buffer.concat(chunks);
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(got);
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const resp = await fetch(`https://localhost:${port}/big`, {
+    method: 'POST',
+    body: payload,
+    ca: TEST_CA,
+  });
+  assert.strictEqual(resp.status, 200);
+  const echoed = await resp.text();
+  assert.strictEqual(echoed.length, 131072);
+  assert.strictEqual(echoed, payload);
+  await new Promise((r) => srv.close(r));
+  console.log('TLS_BIG_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+    let out = run_shojs(&[tls_big_script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "TLS >64 KiB failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "TLS_BIG_OK\n");
+
+    // #3: Uncatchable `process.exit()` across try/catch, finally, and Promise.catch.
+    let exit_out = run_shojs(
+        &[
+            "-e",
+            r#"
+try {
+  try {
+    process.exit(0);
+    console.log('AFTER_EXIT');
+  } catch (e) {
+    console.log('CAUGHT', e);
+    process.exit(1);
+  } finally {
+    console.log('FINALLY');
+  }
+} catch (_) {
+  console.log('OUTER_CATCH');
+}
+console.log('AFTER_TRY');
+"#,
+        ],
+        None,
+    );
+    assert!(
+        exit_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exit_out.stderr)
+    );
+    assert_eq!(String::from_utf8(exit_out.stdout).unwrap(), "");
+
+    // #4: Exception thrown by `process.nextTick` inside a Promise microtask exits non-zero.
+    let tick_throw = run_shojs(
+        &[
+            "-e",
+            "Promise.resolve().then(() => process.nextTick(() => { throw new Error('tick-boom'); }));",
+        ],
+        None,
+    );
+    assert!(
+        !tick_throw.status.success(),
+        "expected non-zero exit for nextTick throw"
+    );
+    assert!(
+        String::from_utf8_lossy(&tick_throw.stderr).contains("tick-boom"),
+        "stderr: {}",
+        String::from_utf8_lossy(&tick_throw.stderr)
+    );
+
+    // #5: Unhandled promise rejection exits non-zero; listener intercepts cleanly.
+    let rej_out = run_shojs(
+        &[
+            "-e",
+            "async function boom() { throw new Error('rej-boom'); } boom();",
+        ],
+        None,
+    );
+    assert!(
+        !rej_out.status.success(),
+        "expected non-zero exit for unhandled rejection"
+    );
+    assert!(
+        String::from_utf8_lossy(&rej_out.stderr).contains("rej-boom"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rej_out.stderr)
+    );
+    let rej_handled = run_shojs(
+        &[
+            "-e",
+            "process.on('unhandledRejection', (r) => console.log('HANDLED:' + r.message)); Promise.reject(new Error('soft'));",
+        ],
+        None,
+    );
+    assert!(
+        rej_handled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rej_handled.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(rej_handled.stdout).unwrap(),
+        "HANDLED:soft\n"
+    );
+
+    // #7: `-r ./preload.cjs sub/entry.cjs` resolves relative to cwd, not entry's directory.
+    let preload_dir = tmp.path().join("preload_proj");
+    let sub_dir = preload_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(
+        preload_dir.join("preload.cjs"),
+        "globalThis.__PRELOADED = 'FROM_CWD';\n",
+    )
+    .unwrap();
+    fs::write(
+        sub_dir.join("entry.cjs"),
+        "console.log(globalThis.__PRELOADED);\n",
+    )
+    .unwrap();
+    let pre_out = Command::new(shojs_bin())
+        .current_dir(&preload_dir)
+        .args(["-r", "./preload.cjs", "sub/entry.cjs"])
+        .output()
+        .expect("spawn shojs -r");
+    assert!(
+        pre_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pre_out.stderr)
+    );
+    assert_eq!(String::from_utf8(pre_out.stdout).unwrap(), "FROM_CWD\n");
+
+    // #8: `package.json` with nested `"repository": {"type": "git"}` before top-level `"type": "module"`.
+    let esm_dir = tmp.path().join("nested_type_esm");
+    fs::create_dir_all(&esm_dir).unwrap();
+    fs::write(
+        esm_dir.join("package.json"),
+        r#"{ "name": "t", "repository": { "type": "git", "url": "x" }, "type": "module" }"#,
+    )
+    .unwrap();
+    fs::write(esm_dir.join("dep.js"), "export const val = 42;\n").unwrap();
+    fs::write(
+        esm_dir.join("index.js"),
+        "import { val } from './dep.js'; console.log('ESM:' + val);\n",
+    )
+    .unwrap();
+    let esm_out = run_shojs(&[esm_dir.join("index.js").to_str().unwrap()], None);
+    assert!(
+        esm_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&esm_out.stderr)
+    );
+    assert_eq!(String::from_utf8(esm_out.stdout).unwrap(), "ESM:42\n");
+
+    // #9: `--deny-all --allow-net 10.0.0.5:443` grants connect to 10.0.0.5:443 ONLY (no DNS, no listen).
+    let net_scope = run_shojs(
+        &[
+            "--deny-all",
+            "--allow-net",
+            "10.0.0.5:443",
+            "-e",
+            r#"
+const dns = require('node:dns/promises');
+const net = require('node:net');
+(async () => {
+  let dnsCode = 'OK';
+  try { await dns.lookup('localhost'); } catch (e) { dnsCode = e.code; }
+  const listenCode = await new Promise((res) => {
+    const s = net.createServer();
+    s.on('error', (e) => res(e.code));
+    s.listen(443, '127.0.0.1', () => { s.close(); res('OK'); });
+  });
+  console.log(dnsCode, listenCode);
+})();
+"#,
+        ],
+        None,
+    );
+    assert!(
+        net_scope.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&net_scope.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(net_scope.stdout).unwrap(),
+        "EACCES EACCES\n"
+    );
+
+    // #15: `process.stdin` async `'data'`/`'end'` and `for await`.
+    let stdin_ev = run_shojs(
+        &[
+            "-e",
+            "const chunks = []; process.stdin.on('data', (c) => chunks.push(c)); process.stdin.on('end', () => console.log('EV:' + Buffer.concat(chunks).toString().trim()));",
+        ],
+        Some(b"hello-from-pipe\n"),
+    );
+    assert!(
+        stdin_ev.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stdin_ev.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(stdin_ev.stdout).unwrap(),
+        "EV:hello-from-pipe\n"
+    );
+    let stdin_iter = run_shojs(
+        &[
+            "-e",
+            "(async () => { const chunks = []; for await (const c of process.stdin) chunks.push(c); console.log('ITER:' + Buffer.concat(chunks).toString().trim()); })();",
+        ],
+        Some(b"async-iter-stdin\n"),
+    );
+    assert!(
+        stdin_iter.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stdin_iter.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(stdin_iter.stdout).unwrap(),
+        "ITER:async-iter-stdin\n"
+    );
+
+    // #17: Symlinked entry script resolves `__dirname` and relative `require` from real target.
+    let sym_root = tmp.path().join("sym_pkg");
+    let pkg_bin = sym_root.join("pkg").join("bin");
+    let pkg_lib = sym_root.join("pkg").join("lib");
+    let nm_bin = sym_root.join("node_modules").join(".bin");
+    fs::create_dir_all(&pkg_bin).unwrap();
+    fs::create_dir_all(&pkg_lib).unwrap();
+    fs::create_dir_all(&nm_bin).unwrap();
+    fs::write(pkg_lib.join("helper.js"), "module.exports = 'REAL_LIB';\n").unwrap();
+    fs::write(
+        pkg_bin.join("cli.js"),
+        "console.log(require('../lib/helper'));\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(pkg_bin.join("cli.js"), nm_bin.join("tool")).unwrap();
+    let sym_out = run_shojs(&[nm_bin.join("tool").to_str().unwrap()], None);
+    assert!(
+        sym_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sym_out.stderr)
+    );
+    assert_eq!(String::from_utf8(sym_out.stdout).unwrap(), "REAL_LIB\n");
+
+    // #22: `import.meta.url` percent-encodes `#` and `%` in path.
+    let hash_dir = tmp.path().join("C#100%");
+    fs::create_dir_all(&hash_dir).unwrap();
+    let hash_mod = hash_dir.join("app.mjs");
+    fs::write(
+        &hash_mod,
+        "import { fileURLToPath } from 'node:url'; console.log(import.meta.url.includes('%23') && import.meta.url.includes('%25'), fileURLToPath(import.meta.url).endsWith('C#100%/app.mjs'));\n",
+    )
+    .unwrap();
+    let meta_out = run_shojs(&[hash_mod.to_str().unwrap()], None);
+    assert!(
+        meta_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&meta_out.stderr)
+    );
+    assert_eq!(String::from_utf8(meta_out.stdout).unwrap(), "true true\n");
+
+    // #24: `fs.accessSync` respects `--allow-read` capability rights for W_OK.
+    let ro_dir = tmp.path().join("ro_cap");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let ro_cap_file = ro_dir.join("data.txt");
+    fs::write(&ro_cap_file, "abc").unwrap();
+    let cap_access = run_shojs(
+        &[
+            "--deny-all",
+            "--allow-read",
+            ro_dir.to_str().unwrap(),
+            "-e",
+            &format!(
+                "const fs = require('node:fs'); fs.accessSync({:?}, fs.constants.R_OK); try {{ fs.accessSync({:?}, fs.constants.W_OK); console.log('BAD'); }} catch (e) {{ console.log(e.code); }}",
+                ro_cap_file.to_str().unwrap(),
+                ro_cap_file.to_str().unwrap(),
+            ),
+        ],
+        None,
+    );
+    assert!(
+        cap_access.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cap_access.stderr)
+    );
+    assert_eq!(String::from_utf8(cap_access.stdout).unwrap(), "EACCES\n");
+
+    // Read-only file (0o444) and non-executable file (0o644) for #24.
+    let ro_file = tmp.path().join("readonly_mode.txt");
+    fs::write(&ro_file, "ro").unwrap();
+    fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+    // ESM worker file for extra candidate (worker cwd + ESM).
+    let worker_sub = tmp.path().join("wsub");
+    fs::create_dir_all(&worker_sub).unwrap();
+    fs::write(
+        worker_sub.join("esm_worker.mjs"),
+        r#"
+import { parentPort, workerData } from 'node:worker_threads';
+parentPort.postMessage({
+  gotMap: workerData.m instanceof Map ? workerData.m.get('k') : null,
+  gotBig: workerData.bi,
+  gotBuf: Buffer.isBuffer(workerData.b) ? workerData.b.toString() : null,
+  cwdEnd: process.cwd().endsWith('wsub'),
+});
+parentPort.close();
+"#,
+    )
+    .unwrap();
+
+    // Combined in-process suite for #6, #10, #11, #12, #13, #14, #16, #17, #18, #19, #20, #21, #23, #24.
+    let mega_script = tmp.path().join("mega_review.cjs");
+    fs::write(
+        &mega_script,
+        format!(
+            r#"
+const assert = require('node:assert/strict');
+const cp = require('node:child_process');
+const dns = require('node:dns');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const {{ Readable, Writable }} = require('node:stream');
+const streamP = require('node:stream/promises');
+const util = require('node:util');
+const {{ Worker }} = require('node:worker_threads');
+const zlib = require('node:zlib');
+
+const WORK = {work:?};
+const RO_FILE = {ro_file:?};
+const SYM_TARGET = {sym_target:?};
+const SYM_LINK = {sym_link:?};
+const WORKER_SUB = {worker_sub:?};
+
+async function main() {{
+  // #6: `spawnSync` with >100 KiB stdin AND >100 KiB stderr never deadlocks.
+  const bigIn = 'Z'.repeat(120 * 1024);
+  const catRes = cp.spawnSync('/bin/cat', [], {{ input: bigIn, encoding: 'utf8' }});
+  assert.strictEqual(catRes.status, 0);
+  assert.strictEqual(catRes.stdout.length, 120 * 1024);
+  const errRes = cp.spawnSync('/bin/sh', ['-c', 'head -c 100000 /dev/zero | tr -c a E >&2; echo OUT_OK'], {{ encoding: 'utf8' }});
+  assert.strictEqual(errRes.status, 0);
+  assert.strictEqual(errRes.stdout.trim(), 'OUT_OK');
+  assert.strictEqual(errRes.stderr.length, 100000);
+
+  // #10: `child.kill('SIGUSR1')` + `decodeWaitStatus` signal name + `ERR_UNKNOWN_SIGNAL`.
+  const sigRes = await new Promise((resolve, reject) => {{
+    const child = cp.spawn('/bin/sleep', ['10']);
+    assert.throws(() => child.kill('SIGBOGUS'), {{ code: 'ERR_UNKNOWN_SIGNAL' }});
+    child.on('exit', (code, signal) => resolve({{ code, signal }}));
+    child.on('error', reject);
+    setTimeout(() => child.kill('SIGUSR1'), 30);
+  }});
+  assert.strictEqual(sigRes.code, null);
+  assert.strictEqual(sigRes.signal, 'SIGUSR1');
+
+  // #11 + #12 + #13: Worker >64 queued messages, >100 KiB message, structured clone, and ESM+chdir.
+  const wRes = await new Promise((resolve, reject) => {{
+    const w = new Worker(`
+      const {{ parentPort }} = require('node:worker_threads');
+      let count = 0;
+      parentPort.on('message', (msg) => {{
+        if (msg && msg.type === 'batch') {{
+          count++;
+          if (count === 80) parentPort.postMessage({{ type: 'batch_done', count }});
+        }} else if (msg && msg.type === 'big') {{
+          parentPort.postMessage({{
+            type: 'big_reply',
+            len: msg.data.length,
+            m: msg.m,
+            s: msg.s,
+            d: msg.d,
+            bi: msg.bi,
+            u: msg.u,
+            buf: msg.buf,
+            ta: msg.ta,
+            cyc: msg.cyc,
+          }});
+          parentPort.close();
+        }}
+      }});
+    `, {{ eval: true }});
+    const out = {{}};
+    w.on('message', (m) => {{
+      if (m.type === 'batch_done') {{
+        out.count = m.count;
+        const cyc = {{ name: 'root' }};
+        cyc.self = cyc;
+        w.postMessage({{
+          type: 'big',
+          data: 'Q'.repeat(120 * 1024),
+          m: new Map([['a', 1], ['b', 2]]),
+          s: new Set([10, 20]),
+          d: new Date(1700000000000),
+          bi: 12345678901234567890n,
+          u: undefined,
+          buf: Buffer.from('hello-buf'),
+          ta: new Uint16Array([500, 1000]),
+          cyc,
+        }});
+      }} else if (m.type === 'big_reply') {{
+        out.reply = m;
+        resolve(out);
+      }}
+    }});
+    w.on('error', reject);
+    for (let i = 0; i < 80; i++) w.postMessage({{ type: 'batch', i }});
+  }});
+  assert.strictEqual(wRes.count, 80);
+  assert.strictEqual(wRes.reply.len, 120 * 1024);
+  assert.ok(wRes.reply.m instanceof Map);
+  assert.strictEqual(wRes.reply.m.get('b'), 2);
+  assert.ok(wRes.reply.s instanceof Set && wRes.reply.s.has(20));
+  assert.ok(wRes.reply.d instanceof Date && wRes.reply.d.getTime() === 1700000000000);
+  assert.strictEqual(wRes.reply.bi, 12345678901234567890n);
+  assert.strictEqual('u' in wRes.reply && wRes.reply.u === undefined, true);
+  assert.ok(Buffer.isBuffer(wRes.reply.buf) && wRes.reply.buf.toString() === 'hello-buf');
+  assert.ok(wRes.reply.ta instanceof Uint16Array && wRes.reply.ta[1] === 1000);
+  assert.strictEqual(wRes.reply.cyc.self, wRes.reply.cyc);
+
+  // ESM worker + chdir + structured-clone workerData.
+  const prevCwd = process.cwd();
+  process.chdir(WORKER_SUB);
+  const esmW = await new Promise((resolve, reject) => {{
+    const w = new Worker('./esm_worker.mjs', {{
+      workerData: {{ m: new Map([['k', 'v']]), bi: 99n, b: Buffer.from('wd') }},
+    }});
+    w.on('message', resolve);
+    w.on('error', reject);
+  }});
+  process.chdir(prevCwd);
+  assert.deepStrictEqual(esmW, {{ gotMap: 'v', gotBig: 99n, gotBuf: 'wd', cwdEnd: true }});
+
+  // #14: `util.promisify` first-value + custom variants (`setTimeout`, `setImmediate`, `exec`, `dns.lookup`).
+  const sleep = util.promisify(setTimeout);
+  assert.strictEqual(await sleep(5, 'slept'), 'slept');
+  const imm = util.promisify(setImmediate);
+  assert.strictEqual(await imm('imm-ok'), 'imm-ok');
+  const execP = util.promisify(cp.exec);
+  const {{ stdout: exOut }} = await execP('echo prom-exec');
+  assert.strictEqual(exOut.trim(), 'prom-exec');
+  const lookupP = util.promisify(dns.lookup);
+  const lk = await lookupP('localhost');
+  assert.ok(lk && (lk.address === '127.0.0.1' || lk.address === '::1') && (lk.family === 4 || lk.family === 6));
+  const multiCb = util.promisify((cb) => cb(null, 'first', 'second'));
+  assert.strictEqual(await multiCb(), 'first');
+
+  // #16: `TextDecoder` streaming across split multi-byte UTF-8 emoji.
+  const emojiBytes = new TextEncoder().encode('hi \u{{1F680}} end');
+  const td = new TextDecoder('utf-8', {{ fatal: true }});
+  const p1 = td.decode(emojiBytes.subarray(0, 5), {{ stream: true }});
+  const p2 = td.decode(emojiBytes.subarray(5), {{ stream: false }});
+  assert.strictEqual(p1 + p2, 'hi \u{{1F680}} end');
+
+  // #17: `fs.realpathSync` resolves symlinks.
+  assert.strictEqual(fs.realpathSync(SYM_LINK), fs.realpathSync(SYM_TARGET));
+
+  // #18: Streaming chunked `zlib.createGzip()` / `zlib.createGunzip()`.
+  const zChunks = [];
+  for (let i = 0; i < 8; i++) zChunks.push(Buffer.from(('chunk-' + i + '-').repeat(4096)));
+  const zExpected = Buffer.concat(zChunks);
+  const zOut = [];
+  await streamP.pipeline(
+    Readable.from(zChunks),
+    zlib.createGzip(),
+    zlib.createGunzip(),
+    new Writable({{ write(c, _e, cb) {{ zOut.push(c); cb(); }} }}),
+  );
+  assert.ok(Buffer.concat(zOut).equals(zExpected));
+
+  // #19: `fs.createWriteStream` eager `'open'`/`'ready'` and empty `.end()` creates file.
+  const emptyWsPath = path.join(WORK, 'empty_ws.txt');
+  let sawOpen = false, sawReady = false;
+  await new Promise((resolve, reject) => {{
+    const ws = fs.createWriteStream(emptyWsPath);
+    ws.on('open', () => {{ sawOpen = true; }});
+    ws.on('ready', () => {{ sawReady = true; }});
+    ws.on('finish', resolve);
+    ws.on('error', reject);
+    ws.end();
+  }});
+  assert.strictEqual(sawOpen, true);
+  assert.strictEqual(sawReady, true);
+  assert.strictEqual(fs.existsSync(emptyWsPath), true);
+
+  // #20: `dns.promises.resolve` rejects unsupported rrtype with `ENOTIMP`.
+  await assert.rejects(() => dns.promises.resolve('localhost', 'MX'), {{ code: 'ENOTIMP' }});
+
+  // #21: IPv6 bracket stripping in `fetch` / `http.request` (`Host` header preserves brackets).
+  const srv6 = http.createServer((req, res) => {{
+    res.writeHead(200);
+    res.end(req.headers.host);
+  }});
+  await new Promise((r) => srv6.listen(0, '::1', r));
+  const p6 = srv6.address().port;
+  const v6Resp = await fetch(`http://[::1]:${{p6}}/`);
+  assert.strictEqual(v6Resp.status, 200);
+  assert.strictEqual(await v6Resp.text(), `[::1]:${{p6}}`);
+  await new Promise((r) => srv6.close(r));
+
+  // #23: WHATWG `URL` percent-encodes pathname and query spaces.
+  const u = new URL('http://example.com/a b/c?q=x y');
+  assert.strictEqual(u.pathname, '/a%20b/c');
+  assert.strictEqual(u.search, '?q=x%20y');
+  assert.strictEqual(u.href, 'http://example.com/a%20b/c?q=x%20y');
+
+  // #24: `fs.accessSync` checks `X_OK` (and `W_OK` for non-root).
+  fs.accessSync(RO_FILE, fs.constants.R_OK);
+  assert.throws(() => fs.accessSync(RO_FILE, fs.constants.X_OK), {{ code: 'EACCES' }});
+  if (process.getuid && process.getuid() !== 0) {{
+    assert.throws(() => fs.accessSync(RO_FILE, fs.constants.W_OK), {{ code: 'EACCES' }});
+  }}
+
+  console.log('ALL_24_OK');
+}}
+
+main().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+            work = tmp.path().to_str().unwrap(),
+            ro_file = ro_file.to_str().unwrap(),
+            sym_target = pkg_bin.join("cli.js").to_str().unwrap(),
+            sym_link = nm_bin.join("tool").to_str().unwrap(),
+            worker_sub = worker_sub.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let mega_out = run_shojs(&[mega_script.to_str().unwrap()], None);
+    assert!(
+        mega_out.status.success(),
+        "mega review test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&mega_out.stdout),
+        String::from_utf8_lossy(&mega_out.stderr)
+    );
+    assert_eq!(String::from_utf8(mega_out.stdout).unwrap(), "ALL_24_OK\n");
+}

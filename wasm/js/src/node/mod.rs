@@ -861,10 +861,7 @@ pub fn drain_next_ticks(rt: &mut Runtime) -> JsResult<()> {
 
 /// Invokes a boolean-returning Node lifecycle hook registered via `b.setNodeHook`.
 fn invoke_node_bool_hook(rt: &mut Runtime, name: &str, args: &[JsValue]) -> JsResult<bool> {
-    let hook = rt
-        .node
-        .as_ref()
-        .and_then(|n| n.roots.get(&format!("hook:{name}")).copied());
+    let hook = rt.node.as_ref().and_then(|n| n.roots.get(name).copied());
     let Some(fn_val) = hook else {
         return Ok(false);
     };

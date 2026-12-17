@@ -585,15 +585,152 @@
     s.fd = 0;
     s.isTTY = false;
     s.readable = true;
+    s.readableEnded = false;
+    s.destroyed = false;
     s._encoding = null;
+    s._paused = true;
+    s._reading = false;
+    s._readUd = 0;
+    s._refed = false;
+    s._buf = [];
+    s._ended = false;
+    s._pipes = [];
+
+    const formatChunk = (raw) => {
+      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      return s._encoding ? buf.toString(s._encoding) : buf;
+    };
+
+    const emitEnd = () => {
+      if (s.readableEnded) return;
+      s.readableEnded = true;
+      s.readable = false;
+      for (const dest of s._pipes) {
+        if (typeof dest.end === 'function') dest.end();
+      }
+      s.emit('end');
+    };
+
+    const flushBuf = () => {
+      while (!s._paused && s._buf.length > 0) {
+        const chunk = s._buf.shift();
+        for (const dest of s._pipes) {
+          if (typeof dest.write === 'function') dest.write(chunk);
+        }
+        s.emit('data', chunk);
+      }
+      if (s._ended && s._buf.length === 0 && !s._paused) {
+        emitEnd();
+      }
+    };
+
+    const pump = () => {
+      if (s._reading || s._ended || s.destroyed || s._paused) return;
+      const handle = boot.stdinHandle || 0;
+      if (!handle) {
+        s._ended = true;
+        g.process.nextTick(emitEnd);
+        return;
+      }
+      s._reading = true;
+      s._readUd = b.fsReadAsync(handle, 65536, null, (status, data) => {
+        s._reading = false;
+        s._readUd = 0;
+        if (s.destroyed) return;
+        if (status < 0) {
+          if (status === -7) return; // canceled
+          const err = new Error(`EIO: stdin read error (${status})`);
+          err.code = 'EIO';
+          s.emit('error', err);
+          s._ended = true;
+          emitEnd();
+          return;
+        }
+        if (status === 0) {
+          s._ended = true;
+          flushBuf();
+          return;
+        }
+        s._buf.push(formatChunk(data));
+        flushBuf();
+        if (!s._paused && !s._ended && !s.destroyed) pump();
+      }, s._refed);
+    };
+
     s.setEncoding = function setEncoding(enc) { s._encoding = enc; return s; };
-    s.resume = function resume() { return s; };
-    s.pause = function pause() { return s; };
+    s.ref = function ref() {
+      s._refed = true;
+      if (s._readUd) b.ioSetRef(s._readUd, true);
+      return s;
+    };
+    s.unref = function unref() {
+      s._refed = false;
+      if (s._readUd) b.ioSetRef(s._readUd, false);
+      return s;
+    };
+    s.resume = function resume() {
+      s._paused = false;
+      s._refed = true;
+      if (s._readUd) b.ioSetRef(s._readUd, true);
+      g.process.nextTick(() => { flushBuf(); pump(); });
+      return s;
+    };
+    s.pause = function pause() {
+      s._paused = true;
+      if (s._readUd) b.ioSetRef(s._readUd, false);
+      return s;
+    };
+    s.pipe = function pipe(dest) {
+      s._pipes.push(dest);
+      s.resume();
+      return dest;
+    };
+    s.destroy = function destroy(err) {
+      if (s.destroyed) return s;
+      s.destroyed = true;
+      s.readable = false;
+      if (s._readUd) { const ud = s._readUd; s._readUd = 0; b.ioCancel(ud); }
+      if (err) g.process.nextTick(() => s.emit('error', err));
+      g.process.nextTick(() => s.emit('close'));
+      return s;
+    };
     s.read = function read(size) {
+      if (s._buf.length > 0) return s._buf.shift();
       const chunk = b.readStdinSync(size || 65536);
       if (!chunk || chunk.length === 0) return null;
-      const buf = Buffer.from(chunk);
-      return s._encoding ? buf.toString(s._encoding) : buf;
+      return formatChunk(chunk);
+    };
+    const origAddListener = EventEmitter.prototype.addListener.bind(s);
+    s.addListener = function addListener(type, listener) {
+      origAddListener(type, listener);
+      if (type === 'data') s.resume();
+      return s;
+    };
+    s.on = s.addListener;
+    s[Symbol.asyncIterator] = async function* stdinAsyncIterator() {
+      const queue = [];
+      let done = false;
+      let err = null;
+      let notify = null;
+      const wake = () => { if (notify) { const fn = notify; notify = null; fn(); } };
+      const onData = (chunk) => { queue.push(chunk); wake(); };
+      const onEnd = () => { done = true; wake(); };
+      const onErr = (e) => { err = e; done = true; wake(); };
+      s.on('data', onData);
+      s.once('end', onEnd);
+      s.once('error', onErr);
+      try {
+        while (true) {
+          if (queue.length > 0) { yield queue.shift(); continue; }
+          if (err) throw err;
+          if (done) return;
+          await new Promise((res) => { notify = res; });
+        }
+      } finally {
+        s.off('data', onData);
+        s.off('end', onEnd);
+        s.off('error', onErr);
+      }
     };
     return s;
   }
@@ -695,11 +832,15 @@
     [Symbol.toPrimitive]() { return this._id; }
   }
 
+  const kPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
   g.setTimeout = function setTimeout(cb, delay, ...args) {
     const ms = Number(delay) || 0;
     const id = b.setTimer(cb, ms, false, args);
     return new Timeout(id, cb, ms, false, args);
   };
+  g.setTimeout[kPromisifyCustom] = (delay, value) => new Promise((resolve) => {
+    g.setTimeout(() => resolve(value), delay);
+  });
   g.setInterval = function setInterval(cb, delay, ...args) {
     const ms = Number(delay) || 1;
     const id = b.setTimer(cb, ms, true, args);
@@ -715,6 +856,9 @@
     const id = b.setImmediate(cb, args);
     return new Immediate(id);
   };
+  g.setImmediate[kPromisifyCustom] = (value) => new Promise((resolve) => {
+    g.setImmediate(() => resolve(value));
+  });
   g.clearImmediate = function clearImmediate(handle) {
     if (handle == null) return;
     const id = typeof handle === 'object' ? handle._id : Number(handle);
@@ -943,49 +1087,111 @@
       else throw new RangeError(`The encoding label provided ('${label}') is invalid.`);
       this.fatal = Boolean(options && options.fatal);
       this.ignoreBOM = Boolean(options && options.ignoreBOM);
+      this._pending = new Uint8Array(0);
+      this._bomSeen = false;
     }
-    decode(input) {
-      if (input === undefined || input === null) return '';
-      const bytes = input instanceof ArrayBuffer
-        ? new Uint8Array(input)
-        : ArrayBuffer.isView(input)
-          ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
-          : new Uint8Array(input);
+    decode(input, options) {
+      const stream = Boolean(options && options.stream);
+      let raw;
+      if (input === undefined || input === null) {
+        raw = new Uint8Array(0);
+      } else if (input instanceof ArrayBuffer) {
+        raw = new Uint8Array(input);
+      } else if (ArrayBuffer.isView(input)) {
+        raw = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      } else {
+        raw = new Uint8Array(input);
+      }
+      let bytes;
+      if (this._pending.length > 0) {
+        bytes = new Uint8Array(this._pending.length + raw.length);
+        bytes.set(this._pending, 0);
+        bytes.set(raw, this._pending.length);
+        this._pending = new Uint8Array(0);
+      } else {
+        bytes = raw;
+      }
+      if (!stream && bytes.length === 0) {
+        this._bomSeen = false;
+        return '';
+      }
+
       let start = 0;
+      let end = bytes.length;
       if (this.encoding === 'utf-8') {
-        if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-          start = 3;
+        if (stream && end > 0) {
+          // Hold back any incomplete trailing UTF-8 sequence (1..3 bytes).
+          let tailStart = end;
+          for (let back = 1; back <= 3 && back <= end; back++) {
+            const c = bytes[end - back];
+            if ((c & 0xc0) === 0x80) continue; // continuation byte
+            let need = 1;
+            if ((c & 0xe0) === 0xc0) need = 2;
+            else if ((c & 0xf0) === 0xe0) need = 3;
+            else if ((c & 0xf8) === 0xf0) need = 4;
+            if (back < need) tailStart = end - back;
+            break;
+          }
+          if (tailStart < end) {
+            this._pending = bytes.slice(tailStart, end);
+            end = tailStart;
+          }
+        }
+        if (!this._bomSeen && end >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+          if (!this.ignoreBOM) start = 3;
+          this._bomSeen = true;
+        } else if (end > 0) {
+          this._bomSeen = true;
         }
         if (this.fatal) {
           let i = start;
-          while (i < bytes.length) {
+          while (i < end) {
             const c = bytes[i];
             if (c <= 0x7f) { i++; continue; }
-            if (c >= 0xc2 && c <= 0xdf && i + 1 < bytes.length && (bytes[i + 1] & 0xc0) === 0x80) { i += 2; continue; }
-            if (c >= 0xe0 && c <= 0xef && i + 2 < bytes.length && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
+            if (c >= 0xc2 && c <= 0xdf && i + 1 < end && (bytes[i + 1] & 0xc0) === 0x80) { i += 2; continue; }
+            if (c >= 0xe0 && c <= 0xef && i + 2 < end && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
               const cp = ((c & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
               if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) { i += 3; continue; }
             }
-            if (c >= 0xf0 && c <= 0xf4 && i + 3 < bytes.length && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
+            if (c >= 0xf0 && c <= 0xf4 && i + 3 < end && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
               const cp = ((c & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
               if (cp >= 0x10000 && cp <= 0x10ffff) { i += 4; continue; }
             }
+            if (!stream) this._bomSeen = false;
             throw new TypeError('The encoded data was not valid for encoding utf-8');
           }
         }
-        return b.decodeBytes(bytes, start, bytes.length, 'utf8');
+        if (!stream) this._bomSeen = false;
+        return end > start ? b.decodeBytes(bytes, start, end, 'utf8') : '';
       }
       if (this.encoding === 'windows-1252') {
-        return b.decodeBytes(bytes, 0, bytes.length, 'latin1');
+        if (!stream) this._bomSeen = false;
+        return end > 0 ? b.decodeBytes(bytes, 0, end, 'latin1') : '';
+      }
+      if (stream && (end & 1) === 1) {
+        this._pending = bytes.slice(end - 1, end);
+        end -= 1;
       }
       if (this.encoding === 'utf-16le') {
-        if (!this.ignoreBOM && bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) start = 2;
-        return b.decodeBytes(bytes, start, bytes.length, 'utf16le');
+        if (!this._bomSeen && end >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+          if (!this.ignoreBOM) start = 2;
+          this._bomSeen = true;
+        } else if (end >= 2) {
+          this._bomSeen = true;
+        }
+        if (!stream) this._bomSeen = false;
+        return end > start ? b.decodeBytes(bytes, start, end, 'utf16le') : '';
       }
       // utf-16be
-      if (!this.ignoreBOM && bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) start = 2;
+      if (!this._bomSeen && end >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+        if (!this.ignoreBOM) start = 2;
+        this._bomSeen = true;
+      } else if (end >= 2) {
+        this._bomSeen = true;
+      }
+      if (!stream) this._bomSeen = false;
       let out = '';
-      for (let i = start; i + 1 < bytes.length; i += 2) {
+      for (let i = start; i + 1 < end; i += 2) {
         out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
       }
       return out;
@@ -1090,6 +1296,43 @@
 
   const DEFAULT_PORTS = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443', 'ftp:': '21' };
 
+  const URL_HEX = '0123456789ABCDEF';
+  function percentEncodeBytes(str, isUnsafeByte) {
+    // Fast scan: avoid allocation if already clean ASCII.
+    let needs = false;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      if (c > 0x7f || isUnsafeByte(c)) { needs = true; break; }
+    }
+    if (!needs) return str;
+    const bytes = b.encodeString(str, 'utf8');
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      const ch = bytes[i];
+      if (ch <= 0x7f && !isUnsafeByte(ch)) {
+        out += String.fromCharCode(ch);
+      } else {
+        out += '%' + URL_HEX[ch >> 4] + URL_HEX[ch & 0x0f];
+      }
+    }
+    return out;
+  }
+  // WHATWG URL path percent-encode set (C0 controls, space, ", #, <, >, ?, `, {, }, >=0x7f).
+  function isUnsafePathByte(c) {
+    return c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x23 || c === 0x3c || c === 0x3e || c === 0x3f || c === 0x60 || c === 0x7b || c === 0x7d;
+  }
+  // WHATWG URL query percent-encode set (C0 controls, space, ", #, <, >, >=0x7f; plus ' for special schemes).
+  function isUnsafeQueryByte(c) {
+    return c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x23 || c === 0x3c || c === 0x3e;
+  }
+  function encodeUrlPath(path) {
+    return percentEncodeBytes(path, isUnsafePathByte);
+  }
+  function encodeUrlQuery(search) {
+    if (!search || search === '?') return search;
+    return '?' + percentEncodeBytes(search.slice(1), isUnsafeQueryByte);
+  }
+
   function normalizeUrlPath(path) {
     const out = [];
     const leadingSlash = path.startsWith('/');
@@ -1099,7 +1342,7 @@
       const seg = segs[i];
       if (seg === '' || seg === '.') continue;
       if (seg === '..') { if (out.length > 0) out.pop(); }
-      else out.push(seg);
+      else out.push(encodeUrlPath(seg));
     }
     let res = (leadingSlash ? '/' : '') + out.join('/');
     if (trailingSlash && !res.endsWith('/')) res += '/';
@@ -1185,8 +1428,9 @@
       if (port && DEFAULT_PORTS[protocol] === port) port = '';
       if (pathname) pathname = normalizeUrlPath(pathname);
     } else {
-      pathname = rest;
+      pathname = encodeUrlPath(rest);
     }
+    if (search) search = encodeUrlQuery(search);
 
     return { protocol, username, password, hostname, port, pathname, search, hash };
   }
@@ -2081,11 +2325,15 @@
     return subpath === '.' ? matchCondition(exportsField, conds) : null;
   }
 
+  function realpathOrKeep(p) {
+    try { return b.fsRealpathSync(p); } catch (_) { return p; }
+  }
+
   function tryFile(base) {
     const norm = posixNormalize(base);
-    if (statIsFile(norm)) return norm;
+    if (statIsFile(norm)) return realpathOrKeep(norm);
     for (const ext of ['.js', '.cjs', '.json', '.wasm', '.mjs']) {
-      if (statIsFile(norm + ext)) return norm + ext;
+      if (statIsFile(norm + ext)) return realpathOrKeep(norm + ext);
     }
     return null;
   }
@@ -2110,7 +2358,7 @@
     }
     for (const idx of ['index.js', 'index.cjs', 'index.json', 'index.wasm']) {
       const cand = norm === '/' ? '/' + idx : norm + '/' + idx;
-      if (statIsFile(cand)) return cand;
+      if (statIsFile(cand)) return realpathOrKeep(cand);
     }
     return null;
   }
@@ -2325,8 +2573,9 @@
   b.setNodeHook('loadBuiltin', internal.loadBuiltin);
   b.setNodeHook('requireFromEsm', (absPath) => loadCjsModule(absPath, null, false));
   b.setNodeHook('runPreloads', () => {
+    const preloadMod = new CjsModule(b.cwd() + '/[preload]', null);
     for (const pre of boot.preloads) {
-      loadCjsModule(pre, rootMod, false);
+      loadCjsModule(pre, preloadMod, false);
     }
   });
   b.setNodeHook('runCjsFile', (absPath, src) => {

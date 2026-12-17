@@ -223,12 +223,13 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
     }
     i += 1;
     let mut depth = 1usize;
+    let mut expect_key = true;
     loop {
         skip_ws(&mut i);
         if i >= bytes.len() {
             return None;
         }
-        if depth == 1 && bytes[i] == b'"' {
+        if depth == 1 && expect_key && bytes[i] == b'"' {
             let k = read_str(&mut i)?;
             skip_ws(&mut i);
             if bytes.get(i) != Some(&b':') {
@@ -236,6 +237,7 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
             }
             i += 1;
             skip_ws(&mut i);
+            expect_key = false;
             if k == key && bytes.get(i) == Some(&b'"') {
                 return read_str(&mut i);
             }
@@ -244,6 +246,10 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
         match bytes[i] {
             b'"' => {
                 let _ = read_str(&mut i)?;
+            }
+            b',' if depth == 1 => {
+                expect_key = true;
+                i += 1;
             }
             b'{' | b'[' => {
                 depth += 1;

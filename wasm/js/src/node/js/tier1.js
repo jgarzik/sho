@@ -201,7 +201,14 @@
         lo: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
       }),
       constants: {
-        signals: { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGUSR1: 10, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 },
+        signals: {
+          SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+          SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
+          SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17,
+          SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
+          SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27,
+          SIGWINCH: 28, SIGIO: 29, SIGPWR: 30, SIGSYS: 31,
+        },
         errno: { EPERM: 1, ENOENT: 2, EINTR: 4, EIO: 5, EBADF: 9, EAGAIN: 11, ENOMEM: 12, EACCES: 13, EEXIST: 17, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, EPIPE: 32 },
       },
     };
@@ -665,9 +672,9 @@
     if (fn[kPromisifyCustom]) return fn[kPromisifyCustom];
     return function promisified(...args) {
       return new Promise((resolve, reject) => {
-        fn.call(this, ...args, (err, ...values) => {
+        fn.call(this, ...args, (err, value) => {
           if (err) reject(err);
-          else resolve(values.length <= 1 ? values[0] : values);
+          else resolve(value);
         });
       });
     };
@@ -1332,8 +1339,44 @@
     try { b.fsStatSync(toPathStr(p), false); return true; } catch (_) { return false; }
   }
 
-  function accessSync(p) {
-    b.fsStatSync(toPathStr(p), false);
+  function accessSync(p, mode = fsConstants.F_OK) {
+    const target = toPathStr(p);
+    const st = b.fsStatSync(target, false);
+    const req = mode | 0;
+    if (req === 0) return;
+    if ((req & fsConstants.W_OK) !== 0 && !b.fsIsDirWritable(target)) {
+      const err = new Error(`EACCES: permission denied, access '${target}'`);
+      err.code = 'EACCES';
+      err.syscall = 'access';
+      err.path = target;
+      throw err;
+    }
+    const info = b.osInfo();
+    const uid = info && typeof info.uid === 'number' ? info.uid : -1;
+    const gid = info && typeof info.gid === 'number' ? info.gid : -1;
+    const perms = st.mode & 0o777;
+    let effective;
+    if (uid === 0) {
+      // Root has read/write access (subject to capability rights checked above)
+      // and execute access if any execute bit is set (or on directories).
+      const isDir = (st.mode & 0o170000) === 0o040000;
+      effective = 6 | (isDir || (perms & 0o111) !== 0 ? 1 : 0);
+    } else if (st.uid === uid) {
+      effective = (perms >> 6) & 7;
+    } else if (st.gid === gid) {
+      effective = (perms >> 3) & 7;
+    } else {
+      effective = perms & 7;
+    }
+    if ((req & fsConstants.R_OK) && !(effective & 4)
+      || (req & fsConstants.W_OK) && !(effective & 2)
+      || (req & fsConstants.X_OK) && !(effective & 1)) {
+      const err = new Error(`EACCES: permission denied, access '${target}'`);
+      err.code = 'EACCES';
+      err.syscall = 'access';
+      err.path = target;
+      throw err;
+    }
   }
 
   function mkdirSync(p, opts) {
@@ -1458,9 +1501,7 @@
     return dir;
   }
   function realpathSync(p) {
-    const abs = pathPosix.resolve(toPathStr(p));
-    b.fsStatSync(abs, false);
-    return abs;
+    return b.fsRealpathSync(toPathStr(p));
   }
   function openSync(p, flags = 'r', mode = 0o666) { return b.fsOpenSync(toPathStr(p), flags, mode); }
   function closeSync(fd) { b.fsCloseSync(fd); }
@@ -1533,47 +1574,79 @@
     const flags = (opts && opts.flags) || 'w';
     const mode = (opts && opts.mode) || 0o666;
     let fd = null;
+    let openState = 'opening'; // 'opening' | 'open' | 'failed' | 'closed'
+    let openErr = null;
+    const waitOpen = [];
+
+    const ensureOpen = (fn) => {
+      if (openState === 'open') { fn(null); return; }
+      if (openState === 'failed') { fn(openErr); return; }
+      if (openState === 'closed') { fn(new Error('Write stream closed')); return; }
+      waitOpen.push(fn);
+    };
+
+    const closeFd = () => {
+      if (fd !== null) {
+        const toClose = fd;
+        fd = null;
+        openState = 'closed';
+        try { b.fsCloseSync(toClose); } catch (_) {}
+      }
+    };
+
     const stream = new Writable({
       write(chunk, _enc, cb) {
-        if (fd === null) {
-          try { fd = b.fsOpenSync(stream.path, flags, mode); stream.emit('open', fd); }
-          catch (err) { cb(err); return; }
-        }
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        let off = 0;
-        const writeNext = () => {
-          if (off >= buf.length) { cb(); return; }
-          const slice = off === 0 ? buf : buf.subarray(off);
-          b.fsWriteAsync(fd, slice, null, (status) => {
-            if (status < 0) {
-              const err = new Error(`EIO: write error (${status})`);
-              err.code = 'EIO';
-              cb(err);
-              return;
-            }
-            if (status === 0) { cb(); return; }
-            off += status;
-            writeNext();
-          });
-        };
-        writeNext();
+        ensureOpen((err) => {
+          if (err) { cb(err); return; }
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          let off = 0;
+          const writeNext = () => {
+            if (off >= buf.length) { cb(); return; }
+            const slice = off === 0 ? buf : buf.subarray(off);
+            b.fsWriteAsync(fd, slice, null, (status) => {
+              if (status < 0) {
+                const werr = new Error(`EIO: write error (${status})`);
+                werr.code = 'EIO';
+                cb(werr);
+                return;
+              }
+              if (status === 0) { cb(); return; }
+              off += status;
+              writeNext();
+            });
+          };
+          writeNext();
+        });
       },
       final(cb) {
-        if (fd !== null) {
-          const toClose = fd; fd = null;
-          try { b.fsCloseSync(toClose); } catch (_) {}
-        }
-        cb();
+        ensureOpen((err) => {
+          closeFd();
+          cb(err || undefined);
+        });
       },
       destroy(err, cb) {
-        if (fd !== null) {
-          const toClose = fd; fd = null;
-          try { b.fsCloseSync(toClose); } catch (_) {}
-        }
+        closeFd();
         cb(err);
       },
     });
     stream.path = toPathStr(p);
+    g.process.nextTick(() => {
+      if (stream.destroyed || openState !== 'opening') return;
+      try {
+        fd = b.fsOpenSync(stream.path, flags, mode);
+        openState = 'open';
+        const q = waitOpen.splice(0, waitOpen.length);
+        stream.emit('open', fd);
+        stream.emit('ready');
+        for (const fn of q) fn(null);
+      } catch (err) {
+        openState = 'failed';
+        openErr = err;
+        const q = waitOpen.splice(0, waitOpen.length);
+        for (const fn of q) fn(err);
+        if (q.length === 0) stream.destroy(err);
+      }
+    });
     return stream;
   }
 
@@ -1663,7 +1736,7 @@
         }
       });
     }),
-    access: async (p) => { accessSync(p); },
+    access: async (p, mode) => { accessSync(p, mode); },
     readdir: async (p, opts) => readdirSync(p, opts),
     mkdir: async (p, opts) => mkdirSync(p, opts),
     rmdir: async (p, opts) => rmdirSync(p, opts),

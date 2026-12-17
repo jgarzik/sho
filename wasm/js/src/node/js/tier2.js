@@ -81,8 +81,14 @@
       return list.map((x) => x.address);
     },
     async resolve(hostname, rrtype = 'A') {
-      if (rrtype === 'AAAA') return dnsPromises.resolve6(hostname);
-      return dnsPromises.resolve4(hostname);
+      const rt = String(rrtype).toUpperCase();
+      if (rt === 'A') return dnsPromises.resolve4(hostname);
+      if (rt === 'AAAA') return dnsPromises.resolve6(hostname);
+      const err = new Error(`query${rt} ENOTIMP ${hostname}`);
+      err.code = 'ENOTIMP';
+      err.hostname = String(hostname);
+      err.syscall = `query${rt}`;
+      throw err;
     },
   };
 
@@ -107,6 +113,8 @@
       dnsPromises.resolve(hostname, rrtype).then((r) => cb(null, r), (e) => cb(e));
     },
   };
+  const kPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
+  dnsModule.lookup[kPromisifyCustom] = (hostname, opts) => dnsLookupPromise(hostname, opts);
   internal.registerBuiltin('dns', () => dnsModule);
   internal.registerBuiltin('dns/promises', () => dnsPromises);
 
@@ -958,11 +966,14 @@
       head += '\r\n';
       const payload = body.length > 0 ? Buffer.concat([Buffer.from(head, 'latin1'), body]) : Buffer.from(head, 'latin1');
 
+      const connectHost = this.host.startsWith('[') && this.host.endsWith(']')
+        ? this.host.slice(1, -1)
+        : this.host;
       const sock = this._isHttps
         ? tlsModule.connect({
-            host: this.host,
+            host: connectHost,
             port: this.port,
-            servername: this._opts.servername || this.host,
+            servername: this._opts.servername || connectHost,
             rejectUnauthorized: this._opts.rejectUnauthorized !== false,
             ca: this._opts.ca,
             family: this._opts.family,
@@ -970,7 +981,7 @@
             lookup: this._opts.lookup,
           })
         : netModule.connect({
-            host: this.host,
+            host: connectHost,
             port: this.port,
             family: this._opts.family,
             autoSelectFamily: this._opts.autoSelectFamily,
@@ -1392,19 +1403,48 @@
   // -------------------------------------------------------------------------
   function makeZlibStream(mode, opts = {}) {
     const level = opts.level !== undefined ? opts.level : 6;
-    const chunks = [];
+    let sessId = b.zlibOpen(mode, level);
+    const closeSess = () => {
+      if (sessId !== 0) {
+        const id = sessId;
+        sessId = 0;
+        try { b.zlibClose(id); } catch (_) {}
+      }
+    };
     return new Transform({
       transform(chunk, _enc, cb) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        cb();
+        try {
+          if (sessId === 0) { cb(new Error('zlib stream closed')); return; }
+          const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          // Feed in <= 1 MiB slices so single-chunk inflation never overflows IPC frames.
+          const SLICE = 1024 * 1024;
+          for (let off = 0; off < input.length; off += SLICE) {
+            const part = off === 0 && input.length <= SLICE ? input : input.subarray(off, off + SLICE);
+            const out = b.zlibFeed(sessId, false, part);
+            if (out && out.length > 0) this.push(Buffer.from(out));
+          }
+          cb();
+        } catch (err) {
+          closeSess();
+          cb(err);
+        }
       },
       flush(cb) {
         try {
-          const out = Buffer.from(b.zlibOp(mode, level, Buffer.concat(chunks)));
-          cb(null, out);
+          if (sessId === 0) { cb(); return; }
+          const id = sessId;
+          sessId = 0;
+          const out = b.zlibFeed(id, true, null);
+          if (out && out.length > 0) this.push(Buffer.from(out));
+          cb();
         } catch (err) {
+          closeSess();
           cb(err);
         }
+      },
+      destroy(err, cb) {
+        closeSess();
+        cb(err);
       },
     });
   }
@@ -1452,9 +1492,40 @@
     return file;
   }
 
+  const SIGNAL_TO_NUM = {
+    SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGTRAP: 5, SIGABRT: 6,
+    SIGBUS: 7, SIGFPE: 8, SIGKILL: 9, SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12,
+    SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15, SIGSTKFLT: 16, SIGCHLD: 17,
+    SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGTTIN: 21, SIGTTOU: 22,
+    SIGURG: 23, SIGXCPU: 24, SIGXFSZ: 25, SIGVTALRM: 26, SIGPROF: 27,
+    SIGWINCH: 28, SIGIO: 29, SIGPWR: 30, SIGSYS: 31,
+  };
+  const NUM_TO_SIGNAL = Object.create(null);
+  for (const [name, num] of Object.entries(SIGNAL_TO_NUM)) NUM_TO_SIGNAL[num] = name;
+
+  function resolveSignalNumber(sig) {
+    if (sig === undefined || sig === null) return 15;
+    if (typeof sig === 'number') {
+      if (!Number.isInteger(sig) || sig < 0 || sig > 64) {
+        const err = new TypeError(`Unknown signal: ${sig}`);
+        err.code = 'ERR_UNKNOWN_SIGNAL';
+        throw err;
+      }
+      return sig;
+    }
+    const name = String(sig).toUpperCase();
+    if (Object.prototype.hasOwnProperty.call(SIGNAL_TO_NUM, name)) {
+      return SIGNAL_TO_NUM[name];
+    }
+    const err = new TypeError(`Unknown signal: ${sig}`);
+    err.code = 'ERR_UNKNOWN_SIGNAL';
+    throw err;
+  }
+
   function decodeWaitStatus(ws) {
-    if ((ws & 0x7f) === 0) return { exitCode: (ws >> 8) & 0xff, signal: null };
-    return { exitCode: null, signal: `SIG${ws & 0x7f}` };
+    const sig = ws & 0x7f;
+    if (sig === 0) return { exitCode: (ws >> 8) & 0xff, signal: null };
+    return { exitCode: null, signal: NUM_TO_SIGNAL[sig] || `SIG${sig}` };
   }
 
   function encodeEnvArray(envObj) {
@@ -1578,7 +1649,7 @@
     }, true);
 
     child.kill = (sig = 'SIGTERM') => {
-      const sigNum = typeof sig === 'number' ? sig : (sig === 'SIGKILL' ? 9 : sig === 'SIGINT' ? 2 : 15);
+      const sigNum = resolveSignalNumber(sig);
       child.killed = true;
       return b.procKill(child._handle, sigNum);
     };
@@ -1586,20 +1657,6 @@
     child.unref = () => { if (child._waitUd) b.ioSetRef(child._waitUd, false); return child; };
     g.process.nextTick(() => child.emit('spawn'));
     return child;
-  }
-
-  function drainFdSync(fd) {
-    if (!fd) return Buffer.alloc(0);
-    const chunks = [];
-    const tmp = Buffer.alloc(65536);
-    while (true) {
-      let n = 0;
-      try { n = b.fsReadSync(fd, tmp, 0, tmp.length, null); } catch (_) { break; }
-      if (n <= 0) break;
-      chunks.push(Buffer.from(tmp.subarray(0, n)));
-    }
-    try { b.fsCloseSync(fd); } catch (_) {}
-    return Buffer.concat(chunks);
   }
 
   function spawnSync(command, args = [], opts = {}) {
@@ -1612,28 +1669,20 @@
       prog = resolveProgram(String(command));
       argv = args.map(String);
     }
-    let info;
+    const inp = opts.input !== undefined && opts.input !== null ? toBuf(opts.input) : null;
+    let res;
     try {
-      info = b.procSpawn(prog, argv, encodeEnvArray(opts.env), opts.cwd || null, true, true, true);
+      res = b.procRunSync(prog, argv, encodeEnvArray(opts.env), opts.cwd || null, inp);
     } catch (err) {
       return { pid: 0, output: [null, null, null], stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), status: null, signal: null, error: err };
     }
-    if (info.stdinFd) {
-      if (opts.input !== undefined && opts.input !== null) {
-        const inp = toBuf(opts.input);
-        if (inp.length > 0) b.fsWriteSync(info.stdinFd, inp, 0, inp.length, null);
-      }
-      try { b.fsCloseSync(info.stdinFd); } catch (_) {}
-    }
-    const stdoutBuf = drainFdSync(info.stdoutFd);
-    const stderrBuf = drainFdSync(info.stderrFd);
-    const ws = b.procWaitSync(info.handle);
-    try { b.fsCloseSync(info.handle); } catch (_) {}
-    const dec = decodeWaitStatus(ws);
+    const stdoutBuf = Buffer.from(res.stdout);
+    const stderrBuf = Buffer.from(res.stderr);
+    const dec = decodeWaitStatus(res.status);
     const enc = opts.encoding && opts.encoding !== 'buffer' ? opts.encoding : null;
     const stdout = enc ? stdoutBuf.toString(enc) : stdoutBuf;
     const stderr = enc ? stderrBuf.toString(enc) : stderrBuf;
-    return { pid: info.pid, output: [null, stdout, stderr], stdout, stderr, status: dec.exitCode, signal: dec.signal, error: undefined };
+    return { pid: res.pid, output: [null, stdout, stderr], stdout, stderr, status: dec.exitCode, signal: dec.signal, error: undefined };
   }
 
   function execFile(file, args, opts, cb) {
@@ -1685,6 +1734,19 @@
     if (typeof opts === 'function') { cb = opts; opts = {}; }
     return execFile('/bin/sh', ['-c', String(cmd)], opts || {}, cb);
   }
+  exec[kPromisifyCustom] = (cmd, opts) => new Promise((resolve, reject) => {
+    exec(cmd, opts || {}, (err, stdout, stderr) => {
+      if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); }
+      else resolve({ stdout, stderr });
+    });
+  });
+  execFile[kPromisifyCustom] = (file, args, opts) => new Promise((resolve, reject) => {
+    if (!Array.isArray(args)) { opts = args; args = []; }
+    execFile(file, args || [], opts || {}, (err, stdout, stderr) => {
+      if (err) { err.stdout = stdout; err.stderr = stderr; reject(err); }
+      else resolve({ stdout, stderr });
+    });
+  });
   function execSync(cmd, opts) {
     return execFileSync('/bin/sh', ['-c', String(cmd)], opts || {});
   }
@@ -1694,6 +1756,186 @@
   }));
 
   // -------------------------------------------------------------------------
+  // Structured-clone wire codec for node:worker_threads (preserves undefined,
+  // BigInt, NaN/Infinity/-0, Date, RegExp, Error, Map, Set, Buffer,
+  // TypedArrays, ArrayBuffer, DataView, and shared/cyclic object graphs).
+  // -------------------------------------------------------------------------
+  const SC_MAGIC = '__SHO_SC1__:';
+  const TYPED_ARRAY_CTORS = {
+    Uint8Array: g.Uint8Array,
+    Int8Array: g.Int8Array,
+    Uint8ClampedArray: g.Uint8ClampedArray,
+    Uint16Array: g.Uint16Array,
+    Int16Array: g.Int16Array,
+    Uint32Array: g.Uint32Array,
+    Int32Array: g.Int32Array,
+    Float32Array: g.Float32Array,
+    Float64Array: g.Float64Array,
+    BigInt64Array: g.BigInt64Array,
+    BigUint64Array: g.BigUint64Array,
+  };
+
+  function serializeStructured(root) {
+    const seen = new Map();
+    const nodes = [];
+    const encode = (val) => {
+      if (val === undefined) return { $t: 'u' };
+      if (val === null || typeof val === 'boolean' || typeof val === 'string') return val;
+      if (typeof val === 'number') {
+        if (Number.isNaN(val)) return { $t: 'n', v: 'NaN' };
+        if (val === Infinity) return { $t: 'n', v: 'Inf' };
+        if (val === -Infinity) return { $t: 'n', v: '-Inf' };
+        if (Object.is(val, -0)) return { $t: 'n', v: '-0' };
+        return val;
+      }
+      if (typeof val === 'bigint') return { $t: 'bi', v: val.toString() };
+      if (typeof val === 'function' || typeof val === 'symbol') {
+        throw new TypeError(`Cannot clone ${typeof val} across worker_threads`);
+      }
+      if (seen.has(val)) return { $t: 'ref', id: seen.get(val) };
+      const id = nodes.length;
+      seen.set(val, id);
+      nodes.push(null);
+      let node;
+      if (val instanceof Date) {
+        node = { $t: 'date', v: val.getTime() };
+      } else if (val instanceof RegExp) {
+        node = { $t: 're', s: val.source, f: val.flags };
+      } else if (val instanceof Error) {
+        node = { $t: 'err', name: val.name, message: val.message, stack: val.stack };
+      } else if (Buffer.isBuffer(val)) {
+        node = { $t: 'buf', b64: val.toString('base64') };
+      } else if (val instanceof ArrayBuffer) {
+        node = { $t: 'ab', b64: Buffer.from(new Uint8Array(val)).toString('base64') };
+      } else if (val instanceof DataView) {
+        const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+        node = { $t: 'dv', b64: Buffer.from(bytes).toString('base64') };
+      } else if (ArrayBuffer.isView(val)) {
+        const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+        const ctorName = val.constructor && val.constructor.name ? val.constructor.name : 'Uint8Array';
+        node = { $t: 'ta', c: ctorName, b64: Buffer.from(bytes).toString('base64') };
+      } else if (val instanceof Map) {
+        const entries = [];
+        for (const [k, v] of val.entries()) entries.push([encode(k), encode(v)]);
+        node = { $t: 'map', e: entries };
+      } else if (val instanceof Set) {
+        const items = [];
+        for (const v of val.values()) items.push(encode(v));
+        node = { $t: 'set', v: items };
+      } else if (Array.isArray(val)) {
+        const items = new Array(val.length);
+        for (let i = 0; i < val.length; i++) items[i] = encode(val[i]);
+        node = { $t: 'arr', v: items };
+      } else {
+        const entries = [];
+        for (const k of Object.keys(val)) entries.push([k, encode(val[k])]);
+        node = { $t: 'obj', e: entries };
+      }
+      nodes[id] = node;
+      return { $t: 'ref', id };
+    };
+    const rootRef = encode(root);
+    return SC_MAGIC + JSON.stringify({ r: rootRef, n: nodes });
+  }
+
+  function deserializeStructured(payload) {
+    if (typeof payload !== 'string' || !payload.startsWith(SC_MAGIC)) {
+      try { return JSON.parse(payload); } catch (_) { return payload; }
+    }
+    const parsed = JSON.parse(payload.slice(SC_MAGIC.length));
+    const nodes = parsed.n || [];
+    const cache = new Array(nodes.length);
+    const hasCache = new Array(nodes.length).fill(false);
+
+    const decode = (v) => {
+      if (v === null || typeof v !== 'object') return v;
+      switch (v.$t) {
+        case 'u': return undefined;
+        case 'n':
+          if (v.v === 'NaN') return NaN;
+          if (v.v === 'Inf') return Infinity;
+          if (v.v === '-Inf') return -Infinity;
+          if (v.v === '-0') return -0;
+          return Number(v.v);
+        case 'bi': return BigInt(v.v);
+        case 'ref': return decodeNode(v.id);
+        default: return v;
+      }
+    };
+
+    const decodeNode = (id) => {
+      if (hasCache[id]) return cache[id];
+      const n = nodes[id];
+      if (!n) return undefined;
+      hasCache[id] = true;
+      switch (n.$t) {
+        case 'date': { const d = new Date(n.v); cache[id] = d; return d; }
+        case 're': { const r = new RegExp(n.s, n.f); cache[id] = r; return r; }
+        case 'err': {
+          const e = new Error(n.message);
+          if (n.name) e.name = n.name;
+          if (n.stack) e.stack = n.stack;
+          cache[id] = e;
+          return e;
+        }
+        case 'buf': { const buf = Buffer.from(n.b64, 'base64'); cache[id] = buf; return buf; }
+        case 'ab': {
+          const buf = Buffer.from(n.b64, 'base64');
+          const ab = new ArrayBuffer(buf.length);
+          new Uint8Array(ab).set(buf);
+          cache[id] = ab;
+          return ab;
+        }
+        case 'dv': {
+          const buf = Buffer.from(n.b64, 'base64');
+          const ab = new ArrayBuffer(buf.length);
+          new Uint8Array(ab).set(buf);
+          const dv = new DataView(ab);
+          cache[id] = dv;
+          return dv;
+        }
+        case 'ta': {
+          const buf = Buffer.from(n.b64, 'base64');
+          const ab = new ArrayBuffer(buf.length);
+          new Uint8Array(ab).set(buf);
+          const Ctor = TYPED_ARRAY_CTORS[n.c] || g.Uint8Array;
+          const ta = new Ctor(ab);
+          cache[id] = ta;
+          return ta;
+        }
+        case 'map': {
+          const m = new Map();
+          cache[id] = m;
+          for (const [k, v] of n.e) m.set(decode(k), decode(v));
+          return m;
+        }
+        case 'set': {
+          const s = new Set();
+          cache[id] = s;
+          for (const item of n.v) s.add(decode(item));
+          return s;
+        }
+        case 'arr': {
+          const a = new Array(n.v.length);
+          cache[id] = a;
+          for (let i = 0; i < n.v.length; i++) a[i] = decode(n.v[i]);
+          return a;
+        }
+        case 'obj': {
+          const o = {};
+          cache[id] = o;
+          for (const [k, v] of n.e) o[k] = decode(v);
+          return o;
+        }
+        default:
+          cache[id] = n;
+          return n;
+      }
+    };
+    return decode(parsed.r);
+  }
+
+  // -------------------------------------------------------------------------
   // node:worker_threads (SMP domains over HostServiceBroker + IPC)
   // -------------------------------------------------------------------------
   const workersById = new Map();
@@ -1701,14 +1943,14 @@
   const threadId = boot.workerId;
   let workerData = undefined;
   if (boot.workerDataJson !== null && boot.workerDataJson !== undefined) {
-    try { workerData = JSON.parse(boot.workerDataJson); } catch (_) { workerData = boot.workerDataJson; }
+    try { workerData = deserializeStructured(boot.workerDataJson); } catch (_) { workerData = boot.workerDataJson; }
   }
 
   let parentPort = null;
   if (!isMainThread) {
     parentPort = new EventEmitter();
     parentPort.postMessage = (val) => {
-      b.workerParentPost(JSON.stringify(val === undefined ? null : val));
+      b.workerParentPost(serializeStructured(val));
     };
     parentPort.close = () => {
       b.workerSetRef(true, 0);
@@ -1727,7 +1969,7 @@
   b.workerSetHandler((tag, wid, payload) => {
     if (tag === 0 && parentPort) {
       let msg;
-      try { msg = JSON.parse(payload); } catch (_) { msg = payload; }
+      try { msg = deserializeStructured(payload); } catch (_) { msg = payload; }
       parentPort.emit('message', msg);
       return;
     }
@@ -1735,7 +1977,7 @@
     if (!w) return;
     if (tag === 1) {
       let msg;
-      try { msg = JSON.parse(payload); } catch (_) { msg = payload; }
+      try { msg = deserializeStructured(payload); } catch (_) { msg = payload; }
       w.emit('message', msg);
     } else if (tag === 2) {
       workersById.delete(wid);
@@ -1752,13 +1994,13 @@
       this._refed = true;
       const isEval = Boolean(opts.eval);
       const codeOrPath = isEval ? String(filename) : (filename instanceof g.URL ? internal.loadBuiltin('url').fileURLToPath(filename) : String(filename));
-      const wdJson = JSON.stringify(opts.workerData === undefined ? null : opts.workerData);
-      this.threadId = b.workerSpawn(isEval, codeOrPath, wdJson);
+      const wdWire = opts.workerData === undefined ? 'null' : serializeStructured(opts.workerData);
+      this.threadId = b.workerSpawn(isEval, codeOrPath, wdWire);
       workersById.set(this.threadId, this);
       g.process.nextTick(() => this.emit('online'));
     }
     postMessage(val) {
-      b.workerPost(this.threadId, JSON.stringify(val === undefined ? null : val));
+      b.workerPost(this.threadId, serializeStructured(val));
     }
     async terminate() {
       b.workerTerminate(this.threadId);

@@ -1034,6 +1034,13 @@ fn b_boot_config(
         JsValue::from_bool(boot.worker_id == 0),
     );
     set_prop(rt, r, "printResult", JsValue::from_bool(boot.print_result));
+    let stdin_h = rt.node.as_ref().map_or(0, |n| n.stdin_handle);
+    set_prop(
+        rt,
+        r,
+        "stdinHandle",
+        JsValue::from_number(f64::from(stdin_h)),
+    );
     let wd_v = match boot.worker_data_json {
         Some(s) => rt.alloc_string(s),
         None => JsValue::NULL,
@@ -2905,7 +2912,28 @@ fn b_proc_run_sync(
 
     let mut cqes = [GuestCqe::default(); 16];
     let mut unrelated = Vec::new();
-    while ud_in.is_some() || ud_out.is_some() || ud_err.is_some() || !wait_done {
+    let mut close_uds: Vec<u64> = Vec::new();
+    let queue_close = |fd: &mut u32, pending: &mut Vec<GuestSqe>, close_uds: &mut Vec<u64>| {
+        if *fd != 0 {
+            let h = *fd;
+            *fd = 0;
+            let ud = host_next_sync_ud();
+            close_uds.push(ud);
+            pending.push(GuestSqe {
+                opcode: OP_IO_CLOSE,
+                handle: h,
+                user_data: ud,
+                ..GuestSqe::default()
+            });
+        }
+    };
+
+    while ud_in.is_some()
+        || ud_out.is_some()
+        || ud_err.is_some()
+        || !wait_done
+        || !close_uds.is_empty()
+    {
         let rc = host_ring_enter(&pending_sqes, &mut cqes, 1);
         pending_sqes.clear();
         if rc < 0 {
@@ -2914,7 +2942,9 @@ fn b_proc_run_sync(
         let cnt = (rc as usize).min(cqes.len());
         unrelated.clear();
         for &cqe in &cqes[..cnt] {
-            if ud_in == Some(cqe.user_data) {
+            if let Some(pos) = close_uds.iter().position(|&u| u == cqe.user_data) {
+                close_uds.swap_remove(pos);
+            } else if ud_in == Some(cqe.user_data) {
                 ud_in = None;
                 if cqe.status > 0 {
                     in_off += cqe.status as usize;
@@ -2935,14 +2965,7 @@ fn b_proc_run_sync(
                         continue;
                     }
                 }
-                if stdin_fd != 0 {
-                    let _ = host_ring_submit_one(GuestSqe {
-                        opcode: OP_IO_CLOSE,
-                        handle: stdin_fd,
-                        ..GuestSqe::default()
-                    });
-                    stdin_fd = 0;
-                }
+                queue_close(&mut stdin_fd, &mut pending_sqes, &mut close_uds);
             } else if ud_out == Some(cqe.user_data) {
                 ud_out = None;
                 if cqe.status > 0 {
@@ -2959,13 +2982,8 @@ fn b_proc_run_sync(
                         user_data: ud,
                         ..GuestSqe::default()
                     });
-                } else if stdout_fd != 0 {
-                    let _ = host_ring_submit_one(GuestSqe {
-                        opcode: OP_IO_CLOSE,
-                        handle: stdout_fd,
-                        ..GuestSqe::default()
-                    });
-                    stdout_fd = 0;
+                } else {
+                    queue_close(&mut stdout_fd, &mut pending_sqes, &mut close_uds);
                 }
             } else if ud_err == Some(cqe.user_data) {
                 ud_err = None;
@@ -2983,13 +3001,8 @@ fn b_proc_run_sync(
                         user_data: ud,
                         ..GuestSqe::default()
                     });
-                } else if stderr_fd != 0 {
-                    let _ = host_ring_submit_one(GuestSqe {
-                        opcode: OP_IO_CLOSE,
-                        handle: stderr_fd,
-                        ..GuestSqe::default()
-                    });
-                    stderr_fd = 0;
+                } else {
+                    queue_close(&mut stderr_fd, &mut pending_sqes, &mut close_uds);
                 }
             } else if ud_wait == Some(cqe.user_data) {
                 ud_wait = None;
