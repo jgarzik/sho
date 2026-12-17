@@ -2,7 +2,7 @@
 //! multi-value, tail-call) to Cranelift IR translator targeting `shoken`'s
 //! `VmCtx` / 8 GiB guard-page / in-memory fuel ABI (`CallConv::Tail`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem::{offset_of, size_of};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -274,17 +274,13 @@ pub(super) fn build_import_stub_ir(
     let store_rt = builder
         .ins()
         .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
+    // Load `call_args` with `mf.trusted` (not `mf.readonly`) because re-entrant
+    // calls/instantiations can reallocate `Store::call_args` and `Store::call_rets`.
     let call_args_ptr = builder.ins().load(
         I64,
-        mf.readonly,
+        mf.trusted,
         store_rt,
         offset_of!(StoreRuntime, call_args) as i32,
-    );
-    let call_rets_ptr = builder.ins().load(
-        I64,
-        mf.readonly,
-        store_rt,
-        offset_of!(StoreRuntime, call_rets) as i32,
     );
     for (i, (&val, &ty)) in wasm_args.iter().zip(ft.params.iter()).enumerate() {
         store_val_slot(&mut builder, mf, call_args_ptr, i, val, ty);
@@ -310,11 +306,17 @@ pub(super) fn build_import_stub_ir(
     builder
         .ins()
         .call(clif_to_t1_ref, &[callee_vmctx, callee_entry, callee_mem0]);
+    let t1_rets_ptr = builder.ins().load(
+        I64,
+        mf.trusted,
+        store_rt,
+        offset_of!(StoreRuntime, call_rets) as i32,
+    );
     let t1_rets: Vec<Value> = ft
         .results
         .iter()
         .enumerate()
-        .map(|(i, &ty)| load_val_slot(&mut builder, mf, call_rets_ptr, i, ty))
+        .map(|(i, &ty)| load_val_slot(&mut builder, mf, t1_rets_ptr, i, ty))
         .collect();
     builder.ins().return_(&t1_rets);
 
@@ -337,16 +339,25 @@ pub(super) fn build_import_stub_ir(
         offset_of!(RuntimeHelpers, call_host) as i32,
     );
     let fp = builder.ins().get_frame_pointer(I64);
+    let prev_fp = builder.ins().load(I64, mf.trusted, fp, 0);
     let ra = builder.ins().get_return_address(I64);
     let one = builder.ins().iconst(I32, 1);
-    builder
-        .ins()
-        .call_indirect(host_sig_ref, call_host_fn, &[vmctx, func_addr, fp, ra, one]);
+    builder.ins().call_indirect(
+        host_sig_ref,
+        call_host_fn,
+        &[vmctx, func_addr, prev_fp, ra, one],
+    );
+    let host_rets_ptr = builder.ins().load(
+        I64,
+        mf.trusted,
+        store_rt,
+        offset_of!(StoreRuntime, call_rets) as i32,
+    );
     let host_rets: Vec<Value> = ft
         .results
         .iter()
         .enumerate()
-        .map(|(i, &ty)| load_val_slot(&mut builder, mf, call_rets_ptr, i, ty))
+        .map(|(i, &ty)| load_val_slot(&mut builder, mf, host_rets_ptr, i, ty))
         .collect();
     builder.ins().return_(&host_rets);
 
@@ -354,9 +365,9 @@ pub(super) fn build_import_stub_ir(
     func
 }
 
-/// Builds a `CallConv::SystemV` general bridge `extern "C" fn(vmctx, call_args, call_rets)`
-/// calling `target_func_idx` in Cranelift's native `CallConv::Tail` ABI. Used for
-/// functions with >5 int params, >8 float params, or multi-value returns.
+/// Builds a `CallConv::SystemV` general bridge `extern "C" fn(vmctx, call_args)`
+/// calling `target_func_idx` in Cranelift's native `CallConv::Tail` ABI, then
+/// reloading `store_rt.call_rets` AFTER the call to store multi-value results.
 pub(super) fn build_general_t1_bridge_ir(
     target_func_idx: u32,
     ft: &FuncType,
@@ -364,11 +375,14 @@ pub(super) fn build_general_t1_bridge_ir(
     frontend_config: TargetFrontendConfig,
 ) -> Function {
     let mut bridge_sig = Signature::new(CallConv::SystemV);
-    bridge_sig.params.push(AbiParam::new(I64)); // vmctx
+    bridge_sig.params.push(AbiParam::special(
+        I64,
+        cranelift_codegen::ir::ArgumentPurpose::VMContext,
+    )); // vmctx
     bridge_sig.params.push(AbiParam::new(I64)); // call_args
-    bridge_sig.params.push(AbiParam::new(I64)); // call_rets
     let mut func = Function::with_name_signature(UserFuncName::default(), bridge_sig);
     let mf = Mf::new();
+    attach_stack_limit(&mut func, mf);
 
     let target_name =
         func.declare_imported_user_function(UserExternalName::new(NS_WASM_FUNC, target_func_idx));
@@ -388,7 +402,6 @@ pub(super) fn build_general_t1_bridge_ir(
 
     let vmctx = builder.block_params(entry)[0];
     let args_ptr = builder.block_params(entry)[1];
-    let rets_ptr = builder.block_params(entry)[2];
 
     let mut call_args = Vec::with_capacity(ft.params.len() + 1);
     call_args.push(vmctx);
@@ -397,8 +410,20 @@ pub(super) fn build_general_t1_bridge_ir(
     }
     let call_inst = builder.ins().call(target_ref, &call_args);
     let results: Vec<Value> = builder.inst_results(call_inst).to_vec();
-    for (i, (&val, &ty)) in results.iter().zip(ft.results.iter()).enumerate() {
-        store_val_slot(&mut builder, mf, rets_ptr, i, val, ty);
+    if !results.is_empty() {
+        let store_rt =
+            builder
+                .ins()
+                .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
+        let rets_ptr = builder.ins().load(
+            I64,
+            mf.trusted,
+            store_rt,
+            offset_of!(StoreRuntime, call_rets) as i32,
+        );
+        for (i, (&val, &ty)) in results.iter().zip(ft.results.iter()).enumerate() {
+            store_val_slot(&mut builder, mf, rets_ptr, i, val, ty);
+        }
     }
     builder.ins().return_(&[]);
     builder.finalize(frontend_config);
@@ -1022,15 +1047,9 @@ impl<'a> Translator<'a> {
         self.builder.seal_block(slow_other_blk);
         let call_args_ptr = self.builder.ins().load(
             I64,
-            self.mf.readonly,
+            self.mf.trusted,
             self.store_rt,
             offset_of!(StoreRuntime, call_args) as i32,
-        );
-        let call_rets_ptr = self.builder.ins().load(
-            I64,
-            self.mf.readonly,
-            self.store_rt,
-            offset_of!(StoreRuntime, call_rets) as i32,
         );
         for (i, (&val, &ty)) in wasm_args.iter().zip(ft.params.iter()).enumerate() {
             store_val_slot(&mut self.builder, self.mf, call_args_ptr, i, val, ty);
@@ -1057,11 +1076,17 @@ impl<'a> Translator<'a> {
         self.builder
             .ins()
             .call(self.clif_to_t1, &[res_vmctx, res_entry, res_mem0]);
+        let t1_rets_ptr = self.builder.ins().load(
+            I64,
+            self.mf.trusted,
+            self.store_rt,
+            offset_of!(StoreRuntime, call_rets) as i32,
+        );
         let t1_rets: Vec<Value> = ft
             .results
             .iter()
             .enumerate()
-            .map(|(i, &ty)| load_val_slot(&mut self.builder, self.mf, call_rets_ptr, i, ty))
+            .map(|(i, &ty)| load_val_slot(&mut self.builder, self.mf, t1_rets_ptr, i, ty))
             .collect();
         if is_tail {
             self.builder.ins().return_(&t1_rets);
@@ -1079,19 +1104,26 @@ impl<'a> Translator<'a> {
             it_off + offset_of!(ResolvedFunc, func_addr) as i32,
         );
         let fp = self.builder.ins().get_frame_pointer(I64);
+        let prev_fp = self.builder.ins().load(I64, self.mf.trusted, fp, 0);
         let ra = self.builder.ins().get_return_address(I64);
         let one = self.builder.ins().iconst(I32, 1);
         self.call_runtime_helper(
             offset_of!(RuntimeHelpers, call_host),
             &[I64, I32, I64, I64, I32],
             &[I64],
-            &[self.vmctx, res_faddr, fp, ra, one],
+            &[self.vmctx, res_faddr, prev_fp, ra, one],
+        );
+        let host_rets_ptr = self.builder.ins().load(
+            I64,
+            self.mf.trusted,
+            self.store_rt,
+            offset_of!(StoreRuntime, call_rets) as i32,
         );
         let host_rets: Vec<Value> = ft
             .results
             .iter()
             .enumerate()
-            .map(|(i, &ty)| load_val_slot(&mut self.builder, self.mf, call_rets_ptr, i, ty))
+            .map(|(i, &ty)| load_val_slot(&mut self.builder, self.mf, host_rets_ptr, i, ty))
             .collect();
         if is_tail {
             self.builder.ins().return_(&host_rets);
@@ -1327,7 +1359,7 @@ impl<'a> Translator<'a> {
                 let args = self.pop_n(arity);
                 let bargs: Vec<BlockArg> = args.iter().copied().map(BlockArg::Value).collect();
 
-                let mut depth_blocks: HashMap<u32, Block> = HashMap::new();
+                let mut depth_blocks: BTreeMap<u32, Block> = BTreeMap::new();
                 let mut resolve_depth = |this: &mut Self, d: u32| -> BlockCall {
                     let target_idx = this.ctrls.len() - 1 - (d as usize);
                     let is_loop = this.ctrls[target_idx].kind == CtrlKind::Loop;

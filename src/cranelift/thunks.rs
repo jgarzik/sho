@@ -369,14 +369,11 @@ pub(super) fn emit_t1_to_clif_general_thunk(ft: &FuncType) -> (Vec<u8>, usize) {
         asm.store64(Reg::R11, (i as i32) * 16, r);
     }
 
-    // Call `clif_general_bridge(rdi = vmctx, rsi = call_args, rdx = call_rets)`.
+    // Call `clif_general_bridge(rdi = vmctx, rsi = call_args)`.
+    // The bridge reloads `store_rt.call_rets` after the call returns so any
+    // re-entrant `Store::call_rets` growth never causes a stale-pointer write.
     asm.mov_rr64(Reg::Rdi, VMCTX);
     asm.mov_rr64(Reg::Rsi, Reg::R11);
-    asm.load64(
-        Reg::Rdx,
-        Reg::R10,
-        offset_of!(StoreRuntime, call_rets) as i32,
-    );
     let patch_off = asm.call_rel32_placeholder();
 
     // Reload `rax = call_rets[0]` (if any results) and `FUEL = store_rt.fuel_remaining`.

@@ -181,20 +181,32 @@ fn emit_perfmap_for_module(module: &CompiledModule) {
         }
     }
 
+    let clif_deltas = module.clif_deltas();
+    let mut regions: Vec<(usize, String)> = Vec::with_capacity(ptrs.len() * 2);
     for (i, &ptr) in ptrs.iter().enumerate() {
-        let start = ptr as usize;
-        let end = ptrs
-            .get(i + 1)
-            .map_or(code_end, |&next_ptr| next_ptr as usize);
-        let len = end.saturating_sub(start);
-        if len == 0 {
-            continue;
-        }
-        let label = match names.get(&(i as u32)) {
+        let base_label = match names.get(&(i as u32)) {
             Some(n) => format!("{prefix}#{seq}::{n}"),
             None => format!("{prefix}#{seq}::fn_{i}"),
         };
-        let line = format_perfmap_line(start, len, &label);
+        let delta = clif_deltas.get(i).copied().unwrap_or(0);
+        if delta != 0 {
+            let body_addr = ptr.wrapping_offset(delta as isize) as usize;
+            regions.push((body_addr, base_label.clone()));
+            regions.push((ptr as usize, format!("{base_label}::t1_thunk")));
+        } else {
+            regions.push((ptr as usize, base_label));
+        }
+    }
+    regions.sort_unstable_by_key(|(addr, _)| *addr);
+    for (idx, (start, label)) in regions.iter().enumerate() {
+        let end = regions
+            .get(idx + 1)
+            .map_or(code_end, |(next_addr, _)| *next_addr);
+        let len = end.saturating_sub(*start);
+        if len == 0 {
+            continue;
+        }
+        let line = format_perfmap_line(*start, len, label);
         let _ = writer.file.write_all(line.as_bytes());
     }
     let _ = writer.file.flush();

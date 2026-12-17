@@ -18,7 +18,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, FinalizedRelocTarget};
 use cranelift_frontend::FunctionBuilderContext;
 
-use crate::binary::{CompositeType, Instr, ValType};
+use crate::binary::{BlockType, CompositeType, Instr, ValType};
 use crate::compile::{
     CompileConfig, CompileError, CompiledBacking, CompiledModule, DynamicCompiledData,
     PicCompilation,
@@ -55,6 +55,7 @@ fn instr_supported(instr: &Instr) -> bool {
         | Instr::RefNull(_)
         | Instr::RefIsNull
         | Instr::RefFunc(_)
+        | Instr::RefEq
         | Instr::RefAsNonNull
         | Instr::BrOnNull(_)
         | Instr::BrOnNonNull(_)
@@ -68,6 +69,9 @@ fn instr_supported(instr: &Instr) -> bool {
         | Instr::ElemDrop(_)
         | Instr::Simd(_)
         | Instr::Gc(_) => false,
+        Instr::Block(bt) | Instr::Loop(bt) | Instr::If(bt) => {
+            !matches!(bt, BlockType::Val(vt) if !val_type_supported(*vt))
+        }
         Instr::Select(opt_ty) => opt_ty.is_none_or(val_type_supported),
         _ => true,
     }
@@ -81,7 +85,7 @@ fn instr_supported(instr: &Instr) -> bool {
 /// reference/table opcodes return `false` and fall back cleanly to baseline T1.
 pub(crate) fn can_compile_with_cranelift(validated: &ValidatedModule) -> bool {
     let m = validated.module();
-    if !m.tags.is_empty() {
+    if !validated.tags().is_empty() {
         return false;
     }
     if validated.memories().iter().any(|mt| mt.limits.is_64) {
@@ -119,7 +123,8 @@ pub(crate) fn can_compile_with_cranelift(validated: &ValidatedModule) -> bool {
 }
 
 /// Constructs an x86-64-v3 Cranelift ISA configured for 100% PIC `opt_level=speed`
-/// emission with preserved frame pointers, `ud2` div-traps, and no `probestack`.
+/// emission with preserved frame pointers and no `probestack` (`SIGILL`/`SIGFPE`
+/// traps recover via sorted `TrapSite` tables).
 fn build_isa() -> Result<OwnedTargetIsa, CompileError> {
     let mut flag_builder = settings::builder();
     for (k, v) in [
@@ -197,6 +202,9 @@ pub(crate) fn compile_to_pic_cranelift(
     let clif_to_t1_off = code.len();
     code.extend_from_slice(&emit_clif_to_t1_tramp());
     align_code(&mut code, 16);
+    if code.len() > config.max_code_bytes {
+        return Err(CompileError::LimitExceeded("emitted code size"));
+    }
 
     // 2. Compile Cranelift `CallConv::Tail` bodies for all functions:
     //    - `0..num_imported`: Cranelift import dispatchers
@@ -675,5 +683,91 @@ mod tests {
             Err(LinkError::Trap(Trap::OutOfFuel))
         );
         assert!(matches!(add_one, ExternVal::Func(_)));
+    }
+
+    #[test]
+    fn cranelift_reloads_reallocated_call_buffers_and_rejects_non_scalar_block_types() {
+        // 1. Non-scalar `BlockType::Val(funcref)` must cleanly fall back to T1 (no panic).
+        let ref_block_wat = r#"
+        (module
+          (func (export "f") (block (result funcref) (unreachable)) (drop)))
+        "#;
+        let v_ref = validate_module(decode_module(&wat_bytes(ref_block_wat)).unwrap()).unwrap();
+        assert!(!can_compile_with_cranelift(&v_ref));
+        let compiled_ref =
+            CompiledModule::compile_optimized_with_config(v_ref, CompileConfig::default()).unwrap();
+        assert!(compiled_ref.fuel_in_r13());
+
+        // 2. Host callback that instantiates a wider module (growing `Store::call_args`
+        //    and `Store::call_rets` on the heap) must NOT cause a stale-pointer read/write
+        //    in either `build_import_stub_ir` or `build_general_t1_bridge_ir`.
+        let wide_wat = r#"
+        (module
+          (func (export "wide")
+            (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)
+            (result i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)
+            (local.get 0) (local.get 1) (local.get 2) (local.get 3)
+            (local.get 4) (local.get 5) (local.get 6) (local.get 7)
+            (local.get 8) (local.get 9) (local.get 10) (local.get 11)
+            (local.get 12) (local.get 13) (local.get 14) (local.get 15)))
+        "#;
+        let wide_mod = CompiledModule::compile(
+            validate_module(decode_module(&wat_bytes(wide_wat)).unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        let caller_wat = r#"
+        (module
+          (import "env" "grow" (func $grow (param i32) (result i32 i32)))
+          (func (export "run_wide_bridge")
+            (param i32 i32 i32 i32 i32 i32) (result i32 i32)
+            (local $a i32)
+            (local $b i32)
+            (call $grow (local.get 0))
+            (local.set $b)
+            (local.set $a)
+            (i32.add (local.get $a) (local.get 5))
+            (i32.add (local.get $b) (local.get 1))))
+        "#;
+        let caller_val = validate_module(decode_module(&wat_bytes(caller_wat)).unwrap()).unwrap();
+        let caller_mod =
+            CompiledModule::compile_optimized_with_config(caller_val, CompileConfig::default())
+                .unwrap();
+
+        let mut store = Store::new(InstanceConfig::default());
+        let mut imps = Imports::new();
+        let wide_clone = Arc::clone(&wide_mod);
+        imps.add_func(
+            "env",
+            "grow",
+            vec![ValType::I32],
+            vec![ValType::I32, ValType::I32],
+            move |caller, args, rets| {
+                // Force `Store::call_args` and `Store::call_rets` reallocation to 16+ slots!
+                let _ = caller
+                    .store_mut()
+                    .instantiate(Arc::clone(&wide_clone), &Imports::new());
+                let Val::I32(x) = args[0] else { unreachable!() };
+                rets[0] = Val::I32(x + 100);
+                rets[1] = Val::I32(x + 200);
+                Ok(())
+            },
+        );
+        let inst = store.instantiate(caller_mod, &imps).unwrap();
+        let res = store
+            .call(
+                inst,
+                "run_wide_bridge",
+                &[
+                    Val::I32(1),
+                    Val::I32(2),
+                    Val::I32(3),
+                    Val::I32(4),
+                    Val::I32(5),
+                    Val::I32(6),
+                ],
+            )
+            .unwrap();
+        assert_eq!(res, vec![Val::I32(107), Val::I32(203)]);
     }
 }

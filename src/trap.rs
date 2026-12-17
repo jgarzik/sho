@@ -458,15 +458,14 @@ impl Drop for TrapFrameGuard {
     }
 }
 
-/// Installs the process-wide `SIGSEGV` trap handler once and ensures the calling
-/// Installs the process-wide `SIGSEGV` and `SIGILL` trap handlers (once) and
-/// ensures the current thread has an alternate signal stack.
+/// Installs the process-wide `SIGSEGV`, `SIGILL`, and `SIGFPE` trap handlers
+/// (once) and ensures the current thread has an alternate signal stack.
 pub fn install_signal_handler() -> Result<(), MemoryError> {
     static INSTALLED: OnceLock<Result<(), i32>> = OnceLock::new();
     let res = *INSTALLED.get_or_init(|| {
-        // SAFETY: Query and publish prior `SIGSEGV`/`SIGILL` actions BEFORE
+        // SAFETY: Query and publish prior `SIGSEGV`/`SIGILL`/`SIGFPE` actions BEFORE
         // installing our handlers so concurrent faults on sibling threads never
-        // race on `PREV_SIGACTION` / `PREV_SIGILL_ACTION`.
+        // race on `PREV_SIG*_ACTION`.
         unsafe {
             let mut prev_segv: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(libc::SIGSEGV, ptr::null(), &mut prev_segv) != 0 {
@@ -647,21 +646,15 @@ unsafe fn try_recover_table_trap(uctx: *mut libc::c_void) -> bool {
         if active != 0 {
             let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
             let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as u64;
-            if let Some(range) = unsafe { find_code_range(frame_ptr, rip) } {
-                let rel_pc = (rip - range.start) as u32;
-                if let Some(code) =
+            if let Some(range) = unsafe { find_code_range(frame_ptr, rip) }
+                && let Ok(rel_pc) = u32::try_from(rip - range.start)
+                && let Some(code) =
                     unsafe { lookup_trap_site(range.trap_table, range.trap_count, rel_pc) }
-                {
-                    unsafe {
-                        redirect_to_trap_frame(
-                            frame_ptr,
-                            uc,
-                            u64::from(code),
-                            range.fuel_in_r13 != 0,
-                        );
-                    }
-                    return true;
+            {
+                unsafe {
+                    redirect_to_trap_frame(frame_ptr, uc, u64::from(code), range.fuel_in_r13 != 0);
                 }
+                return true;
             }
         }
     }
