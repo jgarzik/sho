@@ -213,12 +213,29 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   submitting 32-byte `GuestSqe`s and reaping 16-byte `GuestCqe`s (`OP_LOG`,
   `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`,
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
-  `OP_CLOCK_NOW`, `OP_MODULE_CALL`, `OP_WASM_CTL`). Pending SQEs persist across
-  calls with kernel-owned transfer buffers (guest memory pointers are never
-  handed to Linux `io_uring`), and unreaped CQEs are bounded
-  (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages queued
-  atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required
-  byte length in `GuestCqe.aux`.
+  `OP_CLOCK_NOW`, `OP_MODULE_CALL`, `OP_WASM_CTL`, `OP_RANDOM_BYTES`,
+  `OP_IO_CLOSE`, `OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`).
+  Pending SQEs persist across calls with kernel-owned pinned buffers (guest
+  memory pointers are never handed to Linux `io_uring`), and unreaped CQEs are
+  bounded (`MAX_READY_GUEST_CQES`). `OP_IPC_RECV` keeps oversized messages
+  queued atomically, returning `RING_EBUFFER_TOO_SMALL` (`-5`) with exact
+  required byte length in `GuestCqe.aux`; OS syscall failures map to `RING_*`
+  / `RING_EIO` (`-10`) with the exact positive Linux `errno` in
+  `GuestCqe.aux`.
+- **Capability-gated async host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`,
+  `OP_PROC_*`).** Native Linux 6.1+ filesystem (`OPENAT2` with
+  `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, `READ`, `WRITE`, `STATX`,
+  `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `CLOSE`), TCP/UDP/Unix sockets
+  (`SOCKET`, `BIND`, `LISTEN`, single-shot and `IORING_ACCEPT_MULTISHOT`
+  `ACCEPT` emitting `RING_MORE`, `CONNECT`, `SEND`/`SENDMSG`, `RECV`/`RECVMSG`,
+  `SHUTDOWN`, `SOCKOPT`), and async `pidfd` child waits (`POLL_ADD`) execute
+  directly on each worker's single-issuer `io_uring` ring, with cross-worker
+  cancellation routed via `IORING_OP_MSG_RING` + `IORING_OP_ASYNC_CANCEL`.
+  Non-`io_uring` blocking libc/NSS calls (`getdents64` readdir and
+  `getaddrinfo` DNS) run on a lazy bounded helper pool (zero threads until
+  first use). `OP_RANDOM_BYTES` (up to 64 KiB via `getrandom(2)`),
+  `OP_PROC_INFO` (`argv`/`env`/`cwd`/`stdio`), and `OP_PROC_SPAWN` are
+  strictly default-deny on `CapTable::new()`.
 - **Capability-gated dynamic WASM loading and JS API control plane.** Domains
   granted `Rights::CODE_LOAD` (default-deny) compile validated `.wasm` binaries
   inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked against the
@@ -245,9 +262,12 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
 ## Capabilities and workspace layout
 
 Domains hold zero ambient authority. Capabilities live in a per-domain
-`CapTable` with O(1) free-list slot reuse, rights bits (`SEND`, `RECV`,
-`LOG`, `CODE_LOAD`), and non-aliasing 15-bit generation counters (retiring
-exhausted slots permanently and rejecting handles with bit 31 set).
+`CapTable` with O(1) free-list slot reuse, granular rights bits (`SEND`,
+`RECV`, `LOG`, `CODE_LOAD`, `FS_*`, `NET_*`, `PROC_*`), `Arc<OwnedFd>` OS
+resources (`Dir`, `File`, `Pipe`, `Socket`, `Process`), per-domain open-fd and
+child-process quotas, default-deny `NetPolicy`/`ProcPolicy`/`allow_random`
+controls, and non-aliasing 15-bit generation counters (retiring exhausted
+slots permanently and rejecting handles with bit 31 set).
 
 Workspace layout avoids hyper-splitting while isolating guest components:
 

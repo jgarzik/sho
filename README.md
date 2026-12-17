@@ -46,13 +46,15 @@ and kernel primitives directly:
 - Shared-nothing WASM domains multiplexed onto per-core work-stealing SMP
   workers using x86-64 fibers, fuel-slice preemption, and per-worker Linux
   6.1+ `io_uring` rings woken locklessly via `IORING_OP_MSG_RING`.
-- Default-deny capability handles, an embedder-facing `io_uring`-backed
-  `CompletionRing` (`as_raw_fd()` for external event loops), and one
+- Default-deny capability handles (`CapTable`), an embedder-facing `io_uring`-
+  backed `CompletionRing` (`as_raw_fd()` for external event loops), and one
   persistent guest kernel ABI (`sho.ring_enter`) covering logging, bounded
   IPC, monotonic timers, UTC wall-clock time (`OP_CLOCK_NOW`), cancellation,
-  and capability-gated dynamic WebAssembly compilation, linking, invocation,
-  resource management, and unloading (`OP_MODULE_COMPILE`,
-  `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`, `OP_MODULE_CALL`,
+  capability-gated async Linux `io_uring` filesystem (`OP_FS_*` with
+  `openat2(RESOLVE_BENEATH)`), TCP/UDP/Unix networking and multishot accept
+  (`OP_NET_*`), async DNS (`OP_DNS_RESOLVE`), stdio/argv/env/cwd/child-process
+  `pidfd` control (`OP_PROC_*`), CSPRNG (`OP_RANDOM_BYTES`), and dynamic
+  WebAssembly compilation, linking, invocation, and unloading (`OP_MODULE_*`,
   `OP_WASM_CTL`).
 - Complete WebAssembly Core 3.0 binary execution (including WasmGC and typed
   function references, exceeding the >90% Wasm 3.0 milestone) verified against

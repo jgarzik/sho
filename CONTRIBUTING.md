@@ -65,9 +65,11 @@ nice cargo build --workspace --release --locked
   fuzzing (`tests/fuzz_diff.rs`; run
   `cargo run --release --locked --example fuzz_runner` for continuous
   multi-threaded runs).
-- End-to-end integration, compiled JS-to-WASM compliance, and SMP
-  `io_uring`/`CompletionRing` stress tests (`tests/integration.rs`,
-  `tests/js_compiled.rs`), plus `shojs` binary CLI tests (`shojs/tests/cli.rs`).
+- End-to-end integration, compiled JS-to-WASM compliance, capability-gated
+  async host I/O (`OP_FS_*`, `OP_NET_*`, `OP_DNS_RESOLVE`, `OP_PROC_*`,
+  `OP_RANDOM_BYTES`), and SMP `io_uring`/`CompletionRing` stress tests
+  (`tests/integration.rs`, `tests/host_io.rs`, `tests/js_compiled.rs`), plus
+  `shojs` binary CLI tests (`shojs/tests/cli.rs`).
 - Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
   set `SHO_OFFLINE=1` to require a warm cache).
