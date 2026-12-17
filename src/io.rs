@@ -1097,4 +1097,49 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn dir_resolve_flag_allows_absolute_symlinks_only_for_host_root() {
+        let base = std::env::temp_dir().join(format!("shoken-root-flag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        let target = base.join("target.txt");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(&target, b"root-link-ok").unwrap();
+        let abs_target = fs::canonicalize(&target).unwrap();
+        let link_in_sub = sub.join("abs_link");
+        symlink(&abs_target, &link_in_sub).unwrap();
+
+        // Host root `/` gets `RESOLVE_IN_ROOT`, allowing traversal through an
+        // absolute symlink target when combined with `RESOLVE_NO_MAGICLINKS`.
+        let root_fd = open_dir_fd(Path::new("/")).expect("open /");
+        let root_flag = dir_resolve_flag(root_fd.as_raw_fd());
+        assert_eq!(root_flag, RESOLVE_IN_ROOT);
+        let rel_from_root = link_in_sub.to_str().unwrap().trim_start_matches('/');
+        let rel_c = CString::new(rel_from_root).unwrap();
+        let root_how = OpenHow {
+            flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: root_flag | RESOLVE_NO_MAGICLINKS,
+        };
+        assert!(openat2_raw(root_fd.as_raw_fd(), &rel_c, &root_how).is_ok());
+
+        // Subdirectory capability keeps strict `RESOLVE_BENEATH` and still
+        // rejects absolute symlinks with EXDEV.
+        let sub_fd = open_dir_fd(&sub).expect("open sub");
+        let sub_flag = dir_resolve_flag(sub_fd.as_raw_fd());
+        assert_eq!(sub_flag, RESOLVE_BENEATH);
+        let link_c = CString::new("abs_link").unwrap();
+        let sub_how = OpenHow {
+            flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: sub_flag | RESOLVE_NO_MAGICLINKS,
+        };
+        assert_eq!(
+            openat2_raw(sub_fd.as_raw_fd(), &link_c, &sub_how).unwrap_err(),
+            libc::EXDEV
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

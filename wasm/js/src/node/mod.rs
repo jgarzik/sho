@@ -36,6 +36,9 @@ pub const SVC_CRYPTO_KEYGEN: u16 = 8;
 pub const SVC_CRYPTO_SIGN: u16 = 9;
 pub const SVC_CRYPTO_VERIFY: u16 = 10;
 pub const SVC_CRYPTO_DH: u16 = 11;
+pub const SVC_ZLIB_OPEN: u16 = 12;
+pub const SVC_ZLIB_FEED: u16 = 13;
+pub const SVC_ZLIB_CLOSE: u16 = 14;
 pub const SVC_TLS_CLIENT_NEW: u16 = 20;
 pub const SVC_TLS_SERVER_NEW: u16 = 21;
 pub const SVC_TLS_FEED: u16 = 22;
@@ -45,6 +48,7 @@ pub const SVC_WORKER_POST: u16 = 31;
 pub const SVC_WORKER_TERMINATE: u16 = 32;
 pub const SVC_OS_INFO: u16 = 40;
 pub const SVC_CHDIR: u16 = 41;
+pub const SVC_REALPATH: u16 = 42;
 
 // Async worker event tags matching `shojs/src/service.rs`.
 pub const EVT_WORKER_MSG: u8 = 1;
@@ -63,6 +67,8 @@ pub struct NodeBootConfig {
     pub worker_data_json: Option<String>,
     /// Preopened directory capabilities: `(cap_handle, canonical_mount_path)`.
     pub dirs: Vec<(u32, String)>,
+    /// Handles from `dirs` opened read-only (`--allow-read` without `--allow-write`).
+    pub ro_dirs: Vec<u32>,
     pub conditions: Vec<String>,
     pub preloads: Vec<String>,
     pub entry_path: Option<String>,
@@ -90,6 +96,11 @@ impl NodeBootConfig {
                         && let Ok(h) = h_str.parse::<u32>()
                     {
                         cfg.dirs.push((h, normalize_posix_path(path)));
+                    }
+                }
+                "ro_dir" => {
+                    if let Ok(h) = v.parse::<u32>() {
+                        cfg.ro_dirs.push(h);
                     }
                 }
                 "cond" => cfg.conditions.push(v.to_owned()),
@@ -1286,14 +1297,24 @@ pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsync
     ud
 }
 
-/// Arms an async `OP_IPC_RECV` on `ipc_handle` if not already armed.
-pub fn arm_ipc_recv(
+/// Resolves symlinks for `abs_path` via the host broker's `SVC_REALPATH`
+/// (confined to allowed read roots). Returns `None` if unavailable or denied.
+pub fn realpath_via_service(rt: &Runtime, abs_path: &str) -> Option<String> {
+    let node = rt.node.as_ref()?;
+    let bytes = node.service_call(SVC_REALPATH, abs_path.as_bytes()).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Arms an async `OP_IPC_RECV` on `ipc_handle` with a configurable initial buffer size.
+pub fn arm_ipc_recv_with_size(
     rt: &mut Runtime,
     ipc_handle: u32,
     refed: bool,
+    buf_size: usize,
     on_complete: AsyncIoCallback,
 ) -> u64 {
-    let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
+    let cap = buf_size.clamp(4096, 16 * 1024 * 1024);
+    let mut buf = vec![0u8; cap].into_boxed_slice();
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
     let op = PendingAsyncOp {
@@ -1320,4 +1341,14 @@ pub fn arm_ipc_recv(
         },
         op,
     )
+}
+
+/// Arms an async `OP_IPC_RECV` on `ipc_handle` with the default 64 KiB buffer.
+pub fn arm_ipc_recv(
+    rt: &mut Runtime,
+    ipc_handle: u32,
+    refed: bool,
+    on_complete: AsyncIoCallback,
+) -> u64 {
+    arm_ipc_recv_with_size(rt, ipc_handle, refed, 64 * 1024, on_complete)
 }

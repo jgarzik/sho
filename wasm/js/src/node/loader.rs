@@ -111,15 +111,19 @@ fn read_text_file(rt: &Runtime, abs_path: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn canonicalize_resolved(rt: &Runtime, path: String) -> String {
+    crate::node::realpath_via_service(rt, &path).unwrap_or(path)
+}
+
 fn resolve_file_candidate(rt: &Runtime, base: &str) -> Option<String> {
     let norm = normalize_posix_path(base);
     if path_is_file(rt, &norm) {
-        return Some(norm);
+        return Some(canonicalize_resolved(rt, norm));
     }
     for ext in [".mjs", ".js", ".cjs", ".json", ".wasm"] {
         let cand = format!("{norm}{ext}");
         if path_is_file(rt, &cand) {
-            return Some(cand);
+            return Some(canonicalize_resolved(rt, cand));
         }
     }
     for idx in ["index.mjs", "index.js", "index.cjs", "index.json"] {
@@ -129,13 +133,13 @@ fn resolve_file_candidate(rt: &Runtime, base: &str) -> Option<String> {
             format!("{norm}/{idx}")
         };
         if path_is_file(rt, &cand) {
-            return Some(cand);
+            return Some(canonicalize_resolved(rt, cand));
         }
     }
     None
 }
 
-/// Checks whether the nearest ancestor `package.json` sets `"type": "module"`.
+/// Checks whether the nearest ancestor `package.json` sets top-level `"type": "module"`.
 pub fn nearest_package_is_esm(rt: &Runtime, file_path: &str) -> bool {
     let mut dir = dirname_posix(file_path).to_owned();
     for _ in 0..64 {
@@ -158,15 +162,103 @@ pub fn nearest_package_is_esm(rt: &Runtime, file_path: &str) -> bool {
     false
 }
 
-/// Minimal zero-alloc-risk extraction of a top-level string property from `package.json`.
+/// Depth-aware extraction of a top-level string property from `package.json`
+/// so nested keys like `"repository": { "type": "git" }` are never matched.
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let after = json[pos + needle.len()..].trim_start();
-    let after = after.strip_prefix(':')?.trim_start();
-    let rest = after.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    let read_str = |i: &mut usize| -> Option<String> {
+        if bytes.get(*i) != Some(&b'"') {
+            return None;
+        }
+        *i += 1;
+        let mut out = String::new();
+        while *i < bytes.len() {
+            let b = bytes[*i];
+            *i += 1;
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' {
+                let esc = *bytes.get(*i)?;
+                *i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(bytes.get(*i..*i + 4)?).ok()?;
+                        *i += 4;
+                        let cp = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    }
+                    other => out.push(other as char),
+                }
+            } else if b < 0x80 {
+                out.push(b as char);
+            } else {
+                let start = *i - 1;
+                let rest = std::str::from_utf8(&bytes[start..]).ok()?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                *i = start + ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if depth == 1 && bytes[i] == b'"' {
+            let k = read_str(&mut i)?;
+            skip_ws(&mut i);
+            if bytes.get(i) != Some(&b':') {
+                return None;
+            }
+            i += 1;
+            skip_ws(&mut i);
+            if k == key && bytes.get(i) == Some(&b'"') {
+                return read_str(&mut i);
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                let _ = read_str(&mut i)?;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            _ => i += 1,
+        }
+    }
 }
 
 fn is_within_dir(dir: &str, candidate: &str) -> bool {

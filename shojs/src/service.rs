@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 use std::io::{self, Cursor, Read, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher};
@@ -54,8 +54,13 @@ const MAX_KDF_KEYLEN: usize = 1024;
 const MAX_SCRYPT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum concurrent TLS sessions per domain.
 const MAX_TLS_SESSIONS: usize = 512;
+/// Maximum concurrent streaming zlib sessions per domain.
+const MAX_ZLIB_SESSIONS: usize = 256;
 /// Maximum concurrent worker threads across the entire process tree.
 const MAX_WORKERS: usize = 32;
+/// Default rustls plaintext buffer cap (4 MiB) so pre-handshake writes >64 KiB
+/// succeed while bounding host memory per session.
+const TLS_BUFFER_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 
 // Service request opcodes (u16 LE header).
 pub const SVC_ZLIB_OP: u16 = 1;
@@ -69,6 +74,9 @@ pub const SVC_CRYPTO_KEYGEN: u16 = 8;
 pub const SVC_CRYPTO_SIGN: u16 = 9;
 pub const SVC_CRYPTO_VERIFY: u16 = 10;
 pub const SVC_CRYPTO_DH: u16 = 11;
+pub const SVC_ZLIB_OPEN: u16 = 12;
+pub const SVC_ZLIB_FEED: u16 = 13;
+pub const SVC_ZLIB_CLOSE: u16 = 14;
 pub const SVC_TLS_CLIENT_NEW: u16 = 20;
 pub const SVC_TLS_SERVER_NEW: u16 = 21;
 pub const SVC_TLS_FEED: u16 = 22;
@@ -78,6 +86,7 @@ pub const SVC_WORKER_POST: u16 = 31;
 pub const SVC_WORKER_TERMINATE: u16 = 32;
 pub const SVC_OS_INFO: u16 = 40;
 pub const SVC_CHDIR: u16 = 41;
+pub const SVC_REALPATH: u16 = 42;
 
 // Async event tags emitted on the parent domain's `evt_tx` channel.
 pub const EVT_WORKER_MSG: u8 = 1;
@@ -163,10 +172,17 @@ impl TlsSession {
         }
     }
 
-    fn write_plain(&mut self, data: &[u8]) -> io::Result<()> {
+    fn write_plain_some(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Client(c) => c.writer().write_all(data),
-            Self::Server(s) => s.writer().write_all(data),
+            Self::Client(c) => c.writer().write(data),
+            Self::Server(s) => s.writer().write(data),
+        }
+    }
+
+    fn set_buffer_limit(&mut self, limit: Option<usize>) {
+        match self {
+            Self::Client(c) => c.set_buffer_limit(limit),
+            Self::Server(s) => s.set_buffer_limit(limit),
         }
     }
 
@@ -209,8 +225,165 @@ impl TlsSession {
     }
 }
 
+/// Bounded `Vec<u8>` sink preventing single-call decompression bombs in streaming zlib.
+struct BoundedSink {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedSink {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+}
+
+impl Write for BoundedSink {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(io::Error::other(
+                "zlib stream chunk exceeds 15 MiB safety limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum ZlibStreamSession {
+    GzEnc(Box<GzEncoder<BoundedSink>>),
+    GzDec(Box<flate2::write::GzDecoder<BoundedSink>>),
+    ZlibEnc(Box<ZlibEncoder<BoundedSink>>),
+    ZlibDec(Box<flate2::write::ZlibDecoder<BoundedSink>>),
+    DeflateEnc(Box<DeflateEncoder<BoundedSink>>),
+    DeflateDec(Box<flate2::write::DeflateDecoder<BoundedSink>>),
+}
+
+impl ZlibStreamSession {
+    fn open(mode: u8, level: Compression) -> Result<Self, String> {
+        let sink = BoundedSink::new(MAX_ZLIB_OUTPUT_BYTES);
+        match mode {
+            0 => Ok(Self::GzEnc(Box::new(GzEncoder::new(sink, level)))),
+            1 => Ok(Self::GzDec(Box::new(flate2::write::GzDecoder::new(sink)))),
+            2 => Ok(Self::ZlibEnc(Box::new(ZlibEncoder::new(sink, level)))),
+            3 => Ok(Self::ZlibDec(Box::new(flate2::write::ZlibDecoder::new(
+                sink,
+            )))),
+            4 => Ok(Self::DeflateEnc(Box::new(DeflateEncoder::new(sink, level)))),
+            5 => Ok(Self::DeflateDec(Box::new(
+                flate2::write::DeflateDecoder::new(sink),
+            ))),
+            _ => Err(format!("unsupported zlib mode {mode}")),
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::GzEnc(s) => {
+                s.write_all(chunk)
+                    .map_err(|e| format!("zlib write error: {e}"))?;
+                Ok(s.get_mut().take())
+            }
+            Self::GzDec(s) => {
+                s.write_all(chunk)
+                    .map_err(|e| format!("zlib decompress error: {e}"))?;
+                Ok(s.get_mut().take())
+            }
+            Self::ZlibEnc(s) => {
+                s.write_all(chunk)
+                    .map_err(|e| format!("zlib write error: {e}"))?;
+                Ok(s.get_mut().take())
+            }
+            Self::ZlibDec(s) => {
+                s.write_all(chunk)
+                    .map_err(|e| format!("zlib decompress error: {e}"))?;
+                Ok(s.get_mut().take())
+            }
+            Self::DeflateEnc(s) => {
+                s.write_all(chunk)
+                    .map_err(|e| format!("zlib write error: {e}"))?;
+                Ok(s.get_mut().take())
+            }
+            Self::DeflateDec(s) => {
+                s.write_all(chunk)
+                    .map_err(|e| format!("zlib decompress error: {e}"))?;
+                Ok(s.get_mut().take())
+            }
+        }
+    }
+
+    fn finish(self, tail: &[u8]) -> Result<Vec<u8>, String> {
+        match self {
+            Self::GzEnc(mut s) => {
+                if !tail.is_empty() {
+                    s.write_all(tail)
+                        .map_err(|e| format!("zlib write error: {e}"))?;
+                }
+                s.finish()
+                    .map(|sink| sink.buf)
+                    .map_err(|e| format!("zlib finish error: {e}"))
+            }
+            Self::GzDec(mut s) => {
+                if !tail.is_empty() {
+                    s.write_all(tail)
+                        .map_err(|e| format!("zlib decompress error: {e}"))?;
+                }
+                s.finish()
+                    .map(|sink| sink.buf)
+                    .map_err(|e| format!("zlib finish error: {e}"))
+            }
+            Self::ZlibEnc(mut s) => {
+                if !tail.is_empty() {
+                    s.write_all(tail)
+                        .map_err(|e| format!("zlib write error: {e}"))?;
+                }
+                s.finish()
+                    .map(|sink| sink.buf)
+                    .map_err(|e| format!("zlib finish error: {e}"))
+            }
+            Self::ZlibDec(mut s) => {
+                if !tail.is_empty() {
+                    s.write_all(tail)
+                        .map_err(|e| format!("zlib decompress error: {e}"))?;
+                }
+                s.finish()
+                    .map(|sink| sink.buf)
+                    .map_err(|e| format!("zlib finish error: {e}"))
+            }
+            Self::DeflateEnc(mut s) => {
+                if !tail.is_empty() {
+                    s.write_all(tail)
+                        .map_err(|e| format!("zlib write error: {e}"))?;
+                }
+                s.finish()
+                    .map(|sink| sink.buf)
+                    .map_err(|e| format!("zlib finish error: {e}"))
+            }
+            Self::DeflateDec(mut s) => {
+                if !tail.is_empty() {
+                    s.write_all(tail)
+                        .map_err(|e| format!("zlib decompress error: {e}"))?;
+                }
+                s.finish()
+                    .map(|sink| sink.buf)
+                    .map_err(|e| format!("zlib finish error: {e}"))
+            }
+        }
+    }
+}
+
 struct SpawnedWorker {
-    to_worker_tx: ChannelEndpoint,
+    to_worker_queue: mpsc::Sender<Vec<u8>>,
     handle: Option<DomainHandle>,
     finished: Arc<AtomicBool>,
 }
@@ -237,6 +410,8 @@ pub struct HostServiceBroker {
     provider: Arc<CryptoProvider>,
     tls_sessions: HashMap<u32, TlsSession>,
     next_tls_id: u32,
+    zlib_sessions: HashMap<u32, ZlibStreamSession>,
+    next_zlib_id: u32,
     workers: HashMap<u32, SpawnedWorker>,
     next_worker_id: u32,
     spawn_ctx: Option<WorkerSpawnCtx>,
@@ -256,6 +431,8 @@ impl HostServiceBroker {
             provider: Arc::new(oxitls_rustcrypto_provider::provider()),
             tls_sessions: HashMap::new(),
             next_tls_id: 1,
+            zlib_sessions: HashMap::new(),
+            next_zlib_id: 1,
             workers: HashMap::new(),
             next_worker_id: 1,
             spawn_ctx,
@@ -278,7 +455,7 @@ impl HostServiceBroker {
         }
         // Clean up any lingering worker threads on domain shutdown.
         for (_, mut w) in self.workers.drain() {
-            drop(w.to_worker_tx);
+            drop(w.to_worker_queue);
             if let Some(h) = w.handle.take() {
                 h.cancel();
                 let _ = h.join_timeout(Duration::from_secs(2));
@@ -294,6 +471,9 @@ impl HostServiceBroker {
         let body = &req[2..];
         let res = match op {
             SVC_ZLIB_OP => handle_zlib(body),
+            SVC_ZLIB_OPEN => self.handle_zlib_open(body),
+            SVC_ZLIB_FEED => self.handle_zlib_feed(body),
+            SVC_ZLIB_CLOSE => self.handle_zlib_close(body),
             SVC_CRYPTO_HASH => handle_crypto_hash(body),
             SVC_CRYPTO_HMAC => handle_crypto_hmac(body),
             SVC_CRYPTO_PBKDF2 => handle_crypto_pbkdf2(body),
@@ -313,6 +493,7 @@ impl HostServiceBroker {
             SVC_WORKER_TERMINATE => self.handle_worker_terminate(body),
             SVC_OS_INFO => Ok(self.handle_os_info()),
             SVC_CHDIR => self.handle_chdir(body),
+            SVC_REALPATH => self.handle_realpath(body),
             _ => Err(format!("unknown host service opcode {op}")),
         };
         match res {
@@ -374,10 +555,11 @@ impl HostServiceBroker {
             ServerName::try_from(sni_str).map_err(|_| "invalid TLS servername/SNI".to_owned())?;
         let conn = ClientConnection::new(Arc::new(config), server_name)
             .map_err(|e| format!("tls client init failed: {e}"))?;
+        let mut sess = TlsSession::Client(Box::new(conn));
+        sess.set_buffer_limit(Some(TLS_BUFFER_LIMIT_BYTES));
         let id = self.next_tls_id;
         self.next_tls_id = self.next_tls_id.wrapping_add(1).max(1);
-        self.tls_sessions
-            .insert(id, TlsSession::Client(Box::new(conn)));
+        self.tls_sessions.insert(id, sess);
         Ok(id.to_le_bytes().to_vec())
     }
 
@@ -417,10 +599,11 @@ impl HostServiceBroker {
         }
         let conn = ServerConnection::new(Arc::new(config))
             .map_err(|e| format!("tls server init failed: {e}"))?;
+        let mut sess = TlsSession::Server(Box::new(conn));
+        sess.set_buffer_limit(Some(TLS_BUFFER_LIMIT_BYTES));
         let id = self.next_tls_id;
         self.next_tls_id = self.next_tls_id.wrapping_add(1).max(1);
-        self.tls_sessions
-            .insert(id, TlsSession::Server(Box::new(conn)));
+        self.tls_sessions.insert(id, sess);
         Ok(id.to_le_bytes().to_vec())
     }
 
@@ -456,11 +639,35 @@ impl HostServiceBroker {
                 }
             }
         }
-        if !plain_in.is_empty() {
-            sess.write_plain(plain_in)
-                .map_err(|e| format!("tls plain write error: {e}"))?;
-        }
         let mut cipher_out = Vec::new();
+        while sess.wants_write() {
+            let n = sess
+                .write_tls(&mut cipher_out)
+                .map_err(|e| format!("tls write_tls error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+        }
+        if !plain_in.is_empty() {
+            let mut off = 0usize;
+            while off < plain_in.len() {
+                let written = sess
+                    .write_plain_some(&plain_in[off..])
+                    .map_err(|e| format!("tls plain write error: {e}"))?;
+                off += written;
+                while sess.wants_write() {
+                    let n = sess
+                        .write_tls(&mut cipher_out)
+                        .map_err(|e| format!("tls write_tls error: {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                if written == 0 {
+                    return Err("tls plain write error: buffer limit exceeded".to_owned());
+                }
+            }
+        }
         while sess.wants_write() {
             let n = sess
                 .write_tls(&mut cipher_out)
@@ -503,12 +710,54 @@ impl HostServiceBroker {
             .collect();
         for id in done_ids {
             if let Some(mut w) = self.workers.remove(&id) {
-                drop(w.to_worker_tx);
+                drop(w.to_worker_queue);
                 if let Some(h) = w.handle.take() {
                     let _ = h.join_timeout(Duration::from_millis(50));
                 }
             }
         }
+    }
+
+    fn handle_zlib_open(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        if self.zlib_sessions.len() >= MAX_ZLIB_SESSIONS {
+            return Err("too many concurrent zlib streams".to_owned());
+        }
+        let mut r = SliceReader::new(body);
+        let mode = r.read_u8()?;
+        let level_u8 = r.read_u8()?;
+        let level = Compression::new(u32::from(level_u8.min(9)));
+        let sess = ZlibStreamSession::open(mode, level)?;
+        let id = self.next_zlib_id;
+        self.next_zlib_id = self.next_zlib_id.wrapping_add(1).max(1);
+        self.zlib_sessions.insert(id, sess);
+        Ok(id.to_le_bytes().to_vec())
+    }
+
+    fn handle_zlib_feed(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        let mut r = SliceReader::new(body);
+        let id = r.read_u32()?;
+        let finish = r.read_u8()? != 0;
+        let chunk = r.read_rest();
+        if finish {
+            let sess = self
+                .zlib_sessions
+                .remove(&id)
+                .ok_or_else(|| format!("unknown zlib session {id}"))?;
+            sess.finish(chunk)
+        } else {
+            let sess = self
+                .zlib_sessions
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown zlib session {id}"))?;
+            sess.feed(chunk)
+        }
+    }
+
+    fn handle_zlib_close(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+        let mut r = SliceReader::new(body);
+        let id = r.read_u32()?;
+        self.zlib_sessions.remove(&id);
+        Ok(Vec::new())
     }
 
     fn handle_worker_spawn(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -544,12 +793,26 @@ impl HostServiceBroker {
         let worker_data_json = std::str::from_utf8(r.read_len32_bytes()?)
             .map_err(|_| "invalid UTF-8 workerData")?
             .to_owned();
+        let worker_cwd = if r.pos < r.buf.len() {
+            let cwd_bytes = r.read_len32_bytes()?;
+            if cwd_bytes.is_empty() {
+                None
+            } else {
+                Some(
+                    std::str::from_utf8(cwd_bytes)
+                        .map_err(|_| "invalid UTF-8 worker cwd")?
+                        .to_owned(),
+                )
+            }
+        } else {
+            None
+        };
 
         let worker_id = self.next_worker_id;
         self.next_worker_id = self.next_worker_id.wrapping_add(1).max(1);
 
-        let (to_worker_tx, from_parent_rx) = ctx.kernel.create_channel(64, 4 * 1024 * 1024);
-        let (from_worker_tx, from_worker_rx) = ctx.kernel.create_channel(64, 4 * 1024 * 1024);
+        let (to_worker_tx, from_parent_rx) = ctx.kernel.create_channel(64, 16 * 1024 * 1024);
+        let (from_worker_tx, from_worker_rx) = ctx.kernel.create_channel(64, 16 * 1024 * 1024);
 
         let active_counter = Arc::clone(&ctx.active_workers);
         let domain_handle = crate::spawn_worker_domain(
@@ -558,9 +821,25 @@ impl HostServiceBroker {
             is_eval,
             code_or_path,
             worker_data_json,
+            worker_cwd,
             from_parent_rx,
             from_worker_tx,
         )?;
+
+        // Dedicated host-side outbound message pump so `worker.postMessage` can
+        // queue >64 messages before a booting worker drains them without blocking
+        // the broker thread or throwing `ChannelError::Full`.
+        let (to_worker_queue, to_worker_rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name(format!("shojs-worker-tx-{worker_id}"))
+            .spawn(move || {
+                while let Ok(msg) = to_worker_rx.recv() {
+                    if to_worker_tx.send_blocking(msg).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn worker sender: {e}"))?;
 
         // Forward worker->parent messages into the parent's unified event channel
         // so the parent's `sho.ring_enter` wakes immediately with zero polling.
@@ -603,7 +882,7 @@ impl HostServiceBroker {
         self.workers.insert(
             worker_id,
             SpawnedWorker {
-                to_worker_tx,
+                to_worker_queue,
                 handle: Some(domain_handle),
                 finished,
             },
@@ -620,10 +899,9 @@ impl HostServiceBroker {
             .workers
             .get(&worker_id)
             .ok_or_else(|| format!("unknown worker id {worker_id}"))?;
-        // Non-blocking send so a stalled worker can never deadlock the parent broker.
-        w.to_worker_tx
-            .send_host(msg.to_vec())
-            .map_err(|e| format!("worker postMessage failed: {e:?}"))?;
+        w.to_worker_queue
+            .send(msg.to_vec())
+            .map_err(|_| "worker postMessage failed: worker channel closed".to_owned())?;
         Ok(Vec::new())
     }
 
@@ -631,7 +909,7 @@ impl HostServiceBroker {
         let mut r = SliceReader::new(body);
         let worker_id = r.read_u32()?;
         if let Some(mut w) = self.workers.remove(&worker_id) {
-            drop(w.to_worker_tx);
+            drop(w.to_worker_queue);
             if let Some(h) = w.handle.take() {
                 h.cancel();
                 let _ = h.join_timeout(Duration::from_secs(2));
@@ -700,6 +978,37 @@ impl HostServiceBroker {
                 .any(|root| canon.starts_with(root))
         {
             return Err("EPERM: directory outside allowed read roots".to_owned());
+        }
+        Ok(canon.to_string_lossy().into_owned().into_bytes())
+    }
+
+    fn handle_realpath(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        if self.policy.deny_fs {
+            return Err("EACCES: filesystem access denied by sandbox policy".to_owned());
+        }
+        let target = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 realpath target")?;
+        let p = std::path::Path::new(target);
+        if !self.policy.allow_read.is_empty() {
+            let lex = crate::normalize_lexical_path(p);
+            if !self
+                .policy
+                .allow_read
+                .iter()
+                .any(|root| lex.starts_with(root))
+            {
+                return Err("EACCES: path outside allowed read roots".to_owned());
+            }
+        }
+        let canon =
+            std::fs::canonicalize(p).map_err(|e| format!("ENOENT: realpath failed: {e}"))?;
+        if !self.policy.allow_read.is_empty()
+            && !self
+                .policy
+                .allow_read
+                .iter()
+                .any(|root| canon.starts_with(root))
+        {
+            return Err("EACCES: resolved symlink escapes allowed read roots".to_owned());
         }
         Ok(canon.to_string_lossy().into_owned().into_bytes())
     }
@@ -820,7 +1129,7 @@ fn read_bounded<R: Read>(mut reader: R) -> Result<Vec<u8>, String> {
             return Ok(out);
         }
         if out.len().saturating_add(n) > MAX_ZLIB_OUTPUT_BYTES {
-            return Err("zlib output exceeds 64 MiB safety limit".to_owned());
+            return Err("zlib output exceeds 15 MiB safety limit".to_owned());
         }
         out.extend_from_slice(&chunk[..n]);
     }

@@ -171,8 +171,14 @@ struct Cli {
     #[arg(long = "allow-write", value_name = "DIR", action = ArgAction::Append)]
     allow_write: Vec<PathBuf>,
 
-    /// Allow network access to IP/CIDR[:PORT] or `loopback` (repeatable)
-    #[arg(long = "allow-net", value_name = "RULE", action = ArgAction::Append)]
+    /// Allow network access (`IP[:PORT]`, `CIDR`, `loopback`, `/unix`, `dns`, `udp`, `listen[:PORT]`, or bare for all)
+    #[arg(
+        long = "allow-net",
+        value_name = "RULE",
+        num_args = 0..=1,
+        default_missing_value = "all",
+        action = ArgAction::Append
+    )]
     allow_net: Vec<String>,
 
     /// Allow spawning an absolute executable path (repeatable)
@@ -278,7 +284,7 @@ impl SandboxPolicy {
         caps: &mut CapTable,
         argv: Vec<String>,
         attach_stdio: bool,
-    ) -> Result<Vec<(u32, String)>, String> {
+    ) -> Result<Vec<(u32, String, bool)>, String> {
         caps.set_allow_log(true);
         caps.set_allow_code_load(true);
         caps.set_allow_random(true);
@@ -310,22 +316,22 @@ impl SandboxPolicy {
             caps.set_env(env_map);
         }
 
-        // 2. Filesystem directory capabilities.
-        let mut preopened_dirs: Vec<(u32, String)> = Vec::new();
+        // 2. Filesystem directory capabilities: `(handle, path, writable)`.
+        let mut preopened_dirs: Vec<(u32, String, bool)> = Vec::new();
         if !self.deny_fs {
             if self.allow_read.is_empty() && self.allow_write.is_empty() {
                 let h = caps
                     .insert_dir("/", Rights::FS_ALL)
                     .map_err(|e| format!("failed to preopen `/`: {e}"))?
                     .map_err(|e| e.to_string())?;
-                preopened_dirs.push((h.raw(), "/".to_owned()));
+                preopened_dirs.push((h.raw(), "/".to_owned(), true));
             } else {
                 for dir in &self.allow_write {
                     let h = caps
                         .insert_dir(dir, Rights::FS_ALL)
                         .map_err(|e| format!("failed to preopen `{}`: {e}", dir.display()))?
                         .map_err(|e| e.to_string())?;
-                    preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned()));
+                    preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned(), true));
                 }
                 for dir in &self.allow_read {
                     if self.allow_write.contains(dir) {
@@ -335,7 +341,7 @@ impl SandboxPolicy {
                         .insert_dir(dir, Rights::FS_READ_ONLY)
                         .map_err(|e| format!("failed to preopen `{}`: {e}", dir.display()))?
                         .map_err(|e| e.to_string())?;
-                    preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned()));
+                    preopened_dirs.push((h.raw(), dir.to_string_lossy().into_owned(), false));
                 }
             }
         }
@@ -414,11 +420,39 @@ fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy, String> {
     let mut pol = NetPolicy::deny_all();
     for raw in rules {
         let s = raw.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("all") || s == "*" {
+            return Ok(NetPolicy::allow_all());
+        }
+        if s.eq_ignore_ascii_case("dns") {
+            pol.allow_dns = true;
+            continue;
+        }
+        if s.eq_ignore_ascii_case("udp") {
+            pol.allow_udp = true;
+            continue;
+        }
+        if s.eq_ignore_ascii_case("listen") {
+            pol.allow_tcp_listen = true;
+            continue;
+        }
+        if let Some(port_raw) = s
+            .strip_prefix("listen:")
+            .or_else(|| s.strip_prefix("LISTEN:"))
+        {
+            let port: u16 = port_raw
+                .parse()
+                .map_err(|_| format!("invalid --allow-net listen port `{s}`"))?;
+            pol.allow_tcp_listen = true;
+            if !pol.allowed_bind_ports.contains(&port) {
+                pol.allowed_bind_ports.push(port);
+            }
+            continue;
+        }
         if s.eq_ignore_ascii_case("loopback") || s.eq_ignore_ascii_case("localhost") {
             pol.allow_tcp_connect = true;
-            pol.allow_tcp_listen = true;
-            pol.allow_udp = true;
-            pol.allow_dns = true;
+            if s.eq_ignore_ascii_case("localhost") {
+                pol.allow_dns = true;
+            }
             pol.allowed_connect_addrs.push(NetAddrRule::cidr(
                 IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0)),
                 8,
@@ -443,9 +477,6 @@ fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy, String> {
                 .parse()
                 .map_err(|_| format!("invalid --allow-net prefix `{s}`"))?;
             pol.allow_tcp_connect = true;
-            pol.allow_tcp_listen = true;
-            pol.allow_udp = true;
-            pol.allow_dns = true;
             pol.allowed_connect_addrs
                 .push(NetAddrRule::cidr(ip, prefix, None));
             continue;
@@ -455,24 +486,16 @@ fn build_net_policy_from_rules(rules: &[String]) -> Result<NetPolicy, String> {
             && let Ok(ip) = ip_part.trim_matches(['[', ']']).parse::<IpAddr>()
         {
             pol.allow_tcp_connect = true;
-            pol.allow_tcp_listen = true;
-            pol.allow_udp = true;
-            pol.allow_dns = true;
             pol.allowed_connect_addrs
                 .push(NetAddrRule::exact(ip, Some(port)));
-            if !pol.allowed_bind_ports.contains(&port) {
-                pol.allowed_bind_ports.push(port);
-            }
             continue;
         }
-        let ip: IpAddr = s
-            .trim_matches(['[', ']'])
-            .parse()
-            .map_err(|_| format!("invalid --allow-net rule `{s}` (use IP, CIDR, IP:PORT, `loopback`, or `/unix/prefix`)"))?;
+        let ip: IpAddr = s.trim_matches(['[', ']']).parse().map_err(|_| {
+            format!(
+                "invalid --allow-net rule `{s}` (use IP, CIDR, IP:PORT, `loopback`, `localhost`, `dns`, `udp`, `listen[:PORT]`, `all`, or `/unix/prefix`)"
+            )
+        })?;
         pol.allow_tcp_connect = true;
-        pol.allow_tcp_listen = true;
-        pol.allow_udp = true;
-        pol.allow_dns = true;
         pol.allowed_connect_addrs.push(NetAddrRule::exact(ip, None));
     }
     Ok(pol)
@@ -524,24 +547,117 @@ impl BuiltinRegistry {
     }
 }
 
-/// Checks nearest ancestor `package.json` for `"type": "module"`.
+/// Extracts a top-level string property from a JSON object without matching
+/// identically named keys inside nested objects or arrays (e.g., `repository.type`).
+fn extract_top_level_json_string(raw: &str, target_key: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    let read_str = |i: &mut usize| -> Option<String> {
+        if bytes.get(*i) != Some(&b'"') {
+            return None;
+        }
+        *i += 1;
+        let mut out = String::new();
+        while *i < bytes.len() {
+            let b = bytes[*i];
+            *i += 1;
+            if b == b'"' {
+                return Some(out);
+            }
+            if b == b'\\' {
+                let esc = *bytes.get(*i)?;
+                *i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(bytes.get(*i..*i + 4)?).ok()?;
+                        *i += 4;
+                        let cp = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    }
+                    other => out.push(other as char),
+                }
+            } else if b < 0x80 {
+                out.push(b as char);
+            } else {
+                // Multi-byte UTF-8 sequence starting at `*i - 1`.
+                let start = *i - 1;
+                let rest = std::str::from_utf8(&bytes[start..]).ok()?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                *i = start + ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if depth == 1 && bytes[i] == b'"' {
+            let key = read_str(&mut i)?;
+            skip_ws(&mut i);
+            if bytes.get(i) != Some(&b':') {
+                return None;
+            }
+            i += 1;
+            skip_ws(&mut i);
+            if key == target_key && bytes.get(i) == Some(&b'"') {
+                return read_str(&mut i);
+            }
+            // Fall through to skip the value cleanly.
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                let _ = read_str(&mut i)?;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Checks nearest ancestor `package.json` for top-level `"type": "module"`.
 fn nearest_package_is_esm(path: &Path) -> bool {
     let mut cur = path.parent();
     while let Some(dir) = cur {
         let pkg = dir.join("package.json");
         if pkg.is_file() {
             if let Ok(raw) = fs::read_to_string(&pkg)
-                && let Some(pos) = raw.find("\"type\"")
+                && let Some(ty) = extract_top_level_json_string(&raw, "type")
             {
-                let after = raw[pos + "\"type\"".len()..].trim_start();
-                if let Some(after) = after.strip_prefix(':') {
-                    let val = after.trim_start();
-                    if let Some(rest) = val.strip_prefix('"')
-                        && let Some(end) = rest.find('"')
-                    {
-                        return &rest[..end] == "module";
-                    }
-                }
+                return ty == "module";
             }
             return false;
         }
@@ -602,7 +718,7 @@ fn format_node_boot_envelope(
     parent_tx: u32,
     worker_id: u32,
     worker_data: Option<&str>,
-    dirs: &[(u32, String)],
+    dirs: &[(u32, String, bool)],
     conditions: &[String],
     preloads: &[String],
     entry_path: Option<&str>,
@@ -620,9 +736,12 @@ fn format_node_boot_envelope(
         let safe = sanitize_boot_line_value(wd);
         s.push_str(&format!("worker_data={safe}\n"));
     }
-    for (h, path) in dirs {
+    for (h, path, writable) in dirs {
         let safe = sanitize_boot_line_value(path);
         s.push_str(&format!("dir={h}:{safe}\n"));
+        if !writable {
+            s.push_str(&format!("ro_dir={h}\n"));
+        }
     }
     for c in conditions {
         let safe = sanitize_boot_line_value(c);
@@ -642,24 +761,35 @@ fn format_node_boot_envelope(
 }
 
 /// Spawns a child `node:worker_threads` domain on the same `Kernel`.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_worker_domain(
     ctx: WorkerSpawnCtx,
     worker_id: u32,
     is_eval: bool,
     code_or_path: String,
     worker_data_json: String,
+    worker_cwd: Option<String>,
     from_parent_rx: ChannelEndpoint,
     from_worker_tx: ChannelEndpoint,
 ) -> Result<DomainHandle, String> {
     // Validate & read file-backed worker entrypoints BEFORE spawning any
-    // domain or service thread, strictly honoring `ctx.policy` FS confinement.
-    let (script_body, entry_path) = if is_eval {
-        (code_or_path.clone(), None)
+    // domain or service thread, strictly honoring `ctx.policy` FS confinement
+    // and the parent domain's `process.chdir()` working directory.
+    let (script_body, entry_path, is_esm) = if is_eval {
+        (code_or_path.clone(), None, false)
     } else {
         if ctx.policy.deny_fs {
             return Err("EACCES: filesystem access denied by sandbox policy".to_owned());
         }
-        let lex = normalize_lexical_path(Path::new(&code_or_path));
+        let raw_path = Path::new(&code_or_path);
+        let joined = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else if let Some(ref cwd) = worker_cwd {
+            Path::new(cwd).join(raw_path)
+        } else {
+            raw_path.to_path_buf()
+        };
+        let lex = normalize_lexical_path(&joined);
         if !ctx.policy.allow_read.is_empty()
             && !ctx.policy.allow_read.iter().any(|r| lex.starts_with(r))
         {
@@ -674,25 +804,32 @@ pub fn spawn_worker_domain(
         }
         let body = fs::read_to_string(&canon)
             .map_err(|e| format!("failed to read worker script `{code_or_path}`: {e}"))?;
-        (body, Some(canon.to_string_lossy().into_owned()))
+        let esm = matches!(
+            detect_input_type(None, Some(&canon), body.as_bytes()),
+            InputType::Module
+        );
+        (body, Some(canon.to_string_lossy().into_owned()), esm)
     };
 
-    let (in_tx, in_rx) = ctx.kernel.create_channel(8, 4 * 1024 * 1024);
-    let (out_tx, out_rx) = ctx.kernel.create_channel(8, 4 * 1024 * 1024);
+    let (in_tx, in_rx) = ctx.kernel.create_channel(8, 16 * 1024 * 1024);
+    let (out_tx, out_rx) = ctx.kernel.create_channel(8, 16 * 1024 * 1024);
     let (svc_req_tx, svc_req_rx) = ctx.kernel.create_channel(16, 16 * 1024 * 1024);
     let (svc_rep_tx, svc_rep_rx) = ctx.kernel.create_channel(16, 16 * 1024 * 1024);
-    let (evt_tx, evt_rx) = ctx.kernel.create_channel(64, 4 * 1024 * 1024);
+    let (evt_tx, evt_rx) = ctx.kernel.create_channel(64, 16 * 1024 * 1024);
 
     let mut caps = CapTable::new();
     let argv = build_node_argv(
         if is_eval {
             "[worker eval]"
         } else {
-            &code_or_path
+            entry_path.as_deref().unwrap_or(&code_or_path)
         },
         &[],
     );
     let dirs = ctx.policy.apply_to_caps(&mut caps, argv, true)?;
+    if let Some(ref cwd) = worker_cwd {
+        caps.set_cwd(cwd.clone());
+    }
     let h_in = caps.insert(in_rx).map_err(|e| e.to_string())?;
     let h_out = caps.insert(out_tx).map_err(|e| e.to_string())?;
     let h_svc_req = caps.insert(svc_req_tx).map_err(|e| e.to_string())?;
@@ -730,6 +867,13 @@ pub fn spawn_worker_domain(
     };
 
     let domain_handle = ctx.kernel.spawn(spec).map_err(|e| e.to_string())?;
+    let mode = if is_esm {
+        "module"
+    } else if entry_path.is_some() {
+        "commonjs"
+    } else {
+        "script"
+    };
     let boot = format_node_boot_envelope(
         h_svc_req.raw(),
         h_svc_rep.raw(),
@@ -742,21 +886,29 @@ pub fn spawn_worker_domain(
         &ctx.conditions,
         &[],
         entry_path.as_deref(),
-        if entry_path.is_some() {
-            "commonjs"
-        } else {
-            "script"
-        },
+        mode,
         false,
     );
 
     // Drive worker boot & exit notification on a tiny monitor thread so parent returns immediately.
+    let worker_entry_spec = entry_path.clone();
     std::thread::Builder::new()
         .name(format!("shojs-worker-run-{worker_id}"))
         .spawn(move || {
             let _ = in_tx.send_blocking(boot);
             let _ = out_rx.recv_blocking();
-            let _ = in_tx.send_blocking(script_body.into_bytes());
+            if is_esm && let Some(ref ep) = worker_entry_spec {
+                let mut reg = Vec::with_capacity(6 + ep.len() + script_body.len());
+                reg.extend_from_slice(b"\0MOD\n");
+                reg.extend_from_slice(ep.as_bytes());
+                reg.push(b'\n');
+                reg.extend_from_slice(script_body.as_bytes());
+                let _ = in_tx.send_blocking(reg);
+                let _ = out_rx.recv_blocking();
+                let _ = in_tx.send_blocking(format!("\0RUN_MOD\n{ep}").into_bytes());
+            } else {
+                let _ = in_tx.send_blocking(script_body.into_bytes());
+            }
             drop(in_tx);
             match out_rx.recv_blocking() {
                 Ok(reply) => {
@@ -864,8 +1016,8 @@ fn run(cli: Cli) -> Result<u8, String> {
             );
         }
         let path = Path::new(entry);
-        let abs_entry = normalize_lexical_path(path);
         let bytes = fs::read(path).map_err(|e| format!("failed to read `{entry}`: {e}"))?;
+        let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
         let argv = build_node_argv(&abs_entry.to_string_lossy(), forwarded);
         return run_bytes(
             &builtins,
@@ -1049,7 +1201,7 @@ fn run_js_script(
     let (out_tx, out_rx) = kernel.create_channel(8, 4 * 1024 * 1024);
     let (svc_req_tx, svc_req_rx) = kernel.create_channel(16, 16 * 1024 * 1024);
     let (svc_rep_tx, svc_rep_rx) = kernel.create_channel(16, 16 * 1024 * 1024);
-    let (evt_tx, evt_rx) = kernel.create_channel(64, 4 * 1024 * 1024);
+    let (evt_tx, evt_rx) = kernel.create_channel(64, 16 * 1024 * 1024);
 
     let mut caps = CapTable::new();
     let dirs = policy.apply_to_caps(&mut caps, argv, true)?;
@@ -1194,7 +1346,7 @@ fn run_js_module(
     let (out_tx, out_rx) = kernel.create_channel(bundle.len() + 8, 4 * 1024 * 1024);
     let (svc_req_tx, svc_req_rx) = kernel.create_channel(16, 16 * 1024 * 1024);
     let (svc_rep_tx, svc_rep_rx) = kernel.create_channel(16, 16 * 1024 * 1024);
-    let (evt_tx, evt_rx) = kernel.create_channel(64, 4 * 1024 * 1024);
+    let (evt_tx, evt_rx) = kernel.create_channel(64, 16 * 1024 * 1024);
 
     let mut caps = CapTable::new();
     let dirs = policy.apply_to_caps(&mut caps, argv, true)?;
@@ -1334,7 +1486,7 @@ fn run_repl_io<R: BufRead, W: Write + Send + 'static, E: Write>(
     let (out_tx, out_rx) = kernel.create_channel(8, 4 * 1024 * 1024);
     let (svc_req_tx, svc_req_rx) = kernel.create_channel(16, 16 * 1024 * 1024);
     let (svc_rep_tx, svc_rep_rx) = kernel.create_channel(16, 16 * 1024 * 1024);
-    let (evt_tx, evt_rx) = kernel.create_channel(64, 4 * 1024 * 1024);
+    let (evt_tx, evt_rx) = kernel.create_channel(64, 16 * 1024 * 1024);
 
     let mut caps = CapTable::new();
     let dirs = policy.apply_to_caps(&mut caps, build_node_argv("", &[]), false)?;

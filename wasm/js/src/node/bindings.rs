@@ -24,14 +24,15 @@ use crate::host::{
     PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_PIPE_STDERR, PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT,
     RING_EBUFFER_TOO_SMALL, RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO,
     RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_MORE, RING_OK, host_clock_now_ms, host_ipc_send,
-    host_random_bytes, host_ring_submit_one,
+    host_next_sync_ud, host_random_bytes, host_ring_enter, host_ring_submit_one, host_stash_cqes,
 };
 use crate::node::{
     EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, ImmediateEntry, PendingAsyncOp, SVC_CHDIR,
     SVC_CRYPTO_CIPHER, SVC_CRYPTO_DH, SVC_CRYPTO_HASH, SVC_CRYPTO_HKDF, SVC_CRYPTO_HMAC,
     SVC_CRYPTO_KEYGEN, SVC_CRYPTO_PBKDF2, SVC_CRYPTO_SCRYPT, SVC_CRYPTO_SIGN, SVC_CRYPTO_VERIFY,
-    SVC_OS_INFO, SVC_TLS_CLIENT_NEW, SVC_TLS_CLOSE, SVC_TLS_FEED, SVC_TLS_SERVER_NEW,
-    SVC_WORKER_POST, SVC_WORKER_SPAWN, SVC_WORKER_TERMINATE, SVC_ZLIB_OP, StatRecord, arm_ipc_recv,
+    SVC_OS_INFO, SVC_REALPATH, SVC_TLS_CLIENT_NEW, SVC_TLS_CLOSE, SVC_TLS_FEED, SVC_TLS_SERVER_NEW,
+    SVC_WORKER_POST, SVC_WORKER_SPAWN, SVC_WORKER_TERMINATE, SVC_ZLIB_CLOSE, SVC_ZLIB_FEED,
+    SVC_ZLIB_OP, SVC_ZLIB_OPEN, StatRecord, arm_ipc_recv, arm_ipc_recv_with_size,
     normalize_posix_path, submit_async_op,
 };
 use crate::runtime::{Runtime, TimerEntry};
@@ -892,30 +893,45 @@ fn on_worker_evt_ipc(
         n.evt_rx_ud = None;
     }
 
+    let rearm = |rt: &mut Runtime, buf_size: usize| {
+        if let Some(node) = rt.node.as_ref() {
+            let keep_refed = if is_parent_rx {
+                node.parent_port_refed
+            } else {
+                node.active_refed_workers > 0
+            };
+            if keep_refed || !is_parent_rx {
+                let new_ud =
+                    arm_ipc_recv_with_size(rt, handle, keep_refed, buf_size, on_worker_evt_ipc);
+                if let Some(node) = rt.node.as_mut() {
+                    if is_parent_rx {
+                        node.parent_rx_ud = Some(new_ud);
+                    } else {
+                        node.evt_rx_ud = Some(new_ud);
+                    }
+                }
+            }
+        }
+    };
+
+    if cqe.status == RING_EBUFFER_TOO_SMALL {
+        let needed = (cqe.aux as usize)
+            .max(op.buf.len().saturating_mul(2))
+            .min(16 * 1024 * 1024);
+        rearm(rt, needed);
+        return Ok(());
+    }
     if cqe.status < 0 {
+        if cqe.status != RING_ECLOSED && cqe.status != RING_ECANCELED {
+            rearm(rt, 64 * 1024);
+        }
         return Ok(());
     }
     let n = (cqe.status as usize).min(op.buf.len());
     let payload = op.buf[..n].to_vec();
 
     // Re-arm BEFORE dispatching so nested worker calls stay live.
-    if let Some(node) = rt.node.as_ref() {
-        let keep_refed = if is_parent_rx {
-            node.parent_port_refed
-        } else {
-            node.active_refed_workers > 0
-        };
-        if keep_refed || !is_parent_rx {
-            let new_ud = arm_ipc_recv(rt, handle, keep_refed, on_worker_evt_ipc);
-            if let Some(node) = rt.node.as_mut() {
-                if is_parent_rx {
-                    node.parent_rx_ud = Some(new_ud);
-                } else {
-                    node.evt_rx_ud = Some(new_ud);
-                }
-            }
-        }
-    }
+    rearm(rt, 64 * 1024);
 
     let handler = rt
         .node
@@ -2527,26 +2543,40 @@ fn b_proc_spawn(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> 
         encode_nul_string_array(rt, env_val)?
     };
     let cwd_val = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
-    let cwd_handle = if cwd_val.is_undefined() || cwd_val.is_null() {
-        0u32
+    let cwd_str_opt = if cwd_val.is_undefined() || cwd_val.is_null() {
+        rt.node.as_ref().map(|n| n.cwd.clone())
     } else {
-        let cwd_str = rt.to_string_rust(cwd_val)?;
-        let (dir_h, rel, _) = resolve_cap_for_js(rt, &cwd_str, "spawn")?;
-        if rel == "." {
-            dir_h
-        } else {
-            let cqe = host_ring_submit_one(GuestSqe {
-                opcode: OP_FS_OPENAT,
-                flags: FS_OPEN_READ | FS_OPEN_DIRECTORY,
-                handle: dir_h,
-                ptr: rel.as_ptr() as u32,
-                len: rel.len() as u32,
-                ..GuestSqe::default()
-            });
-            if cqe.status != RING_OK {
-                return Err(throw_sys_error(rt, cqe.status, "spawn", Some(&cwd_str)));
+        Some(rt.to_string_rust(cwd_val)?)
+    };
+    let cwd_handle = match cwd_str_opt {
+        None => 0u32,
+        Some(ref cwd_str) if cwd_str.is_empty() => 0u32,
+        Some(ref cwd_str) => {
+            if let Ok((dir_h, rel, _)) = resolve_cap_for_js(rt, cwd_str, "spawn") {
+                if rel == "." {
+                    dir_h
+                } else {
+                    let cqe = host_ring_submit_one(GuestSqe {
+                        opcode: OP_FS_OPENAT,
+                        flags: FS_OPEN_READ | FS_OPEN_DIRECTORY,
+                        handle: dir_h,
+                        ptr: rel.as_ptr() as u32,
+                        len: rel.len() as u32,
+                        ..GuestSqe::default()
+                    });
+                    if cqe.status != RING_OK {
+                        return Err(throw_sys_error(rt, cqe.status, "spawn", Some(cwd_str)));
+                    }
+                    cqe.aux
+                }
+            } else if cwd_val.is_undefined() || cwd_val.is_null() {
+                // Under `--deny-fs` / restricted read roots, keep default handle 0
+                // when the caller did not explicitly specify `opts.cwd`.
+                rt.pending_exception = JsValue::UNDEFINED;
+                0u32
+            } else {
+                return Err(JsThrow);
             }
-            cqe.aux
         }
     };
     let opened_cwd = cwd_handle != 0
@@ -2694,6 +2724,322 @@ fn b_proc_kill(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> J
     Ok(JsValue::from_bool(cqe.status == RING_OK))
 }
 
+/// Deadlock-free synchronous child process runner (`spawnSync` / `execSync` /
+/// `execFileSync`): concurrently drives stdin writes, stdout reads, stderr
+/// reads, and `OP_PROC_WAIT` on `sho.ring_enter` so large stderr/stdin pipes
+/// (>64 KiB) never deadlock.
+fn b_proc_run_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let prog = arg_str(rt, args, 0)?;
+    let argv_bytes =
+        encode_nul_string_array(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let (env_bytes, inherit_env) = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() && !v.is_null() => (encode_nul_string_array(rt, v)?, false),
+        _ => (Vec::new(), true),
+    };
+    let explicit_cwd = matches!(args.get(3).copied(), Some(v) if !v.is_undefined() && !v.is_null());
+    let cwd_opt = match args.get(3).copied() {
+        Some(v) if !v.is_undefined() && !v.is_null() => Some(rt.to_string_rust(v)?),
+        _ => rt.node.as_ref().map(|n| n.cwd.clone()),
+    };
+    let input_bytes = match args.get(4).copied() {
+        Some(v) if !v.is_undefined() && !v.is_null() => extract_bytes(rt, v)?,
+        _ => Vec::new(),
+    };
+
+    let cwd_handle = match cwd_opt {
+        None => 0u32,
+        Some(ref cwd_str) if cwd_str.is_empty() => 0u32,
+        Some(ref cwd_str) => {
+            if let Ok((dir_h, rel, _)) = resolve_cap_for_js(rt, cwd_str, "spawn") {
+                if rel == "." {
+                    dir_h
+                } else {
+                    let cqe = host_ring_submit_one(GuestSqe {
+                        opcode: OP_FS_OPENAT,
+                        flags: FS_OPEN_READ | FS_OPEN_DIRECTORY,
+                        handle: dir_h,
+                        ptr: rel.as_ptr() as u32,
+                        len: rel.len() as u32,
+                        ..GuestSqe::default()
+                    });
+                    if cqe.status != RING_OK {
+                        return Err(throw_sys_error(rt, cqe.status, "spawn", Some(cwd_str)));
+                    }
+                    cqe.aux
+                }
+            } else if !explicit_cwd {
+                rt.pending_exception = JsValue::UNDEFINED;
+                0u32
+            } else {
+                return Err(JsThrow);
+            }
+        }
+    };
+    let opened_cwd = cwd_handle != 0
+        && rt
+            .node
+            .as_ref()
+            .is_none_or(|n| !n.boot.dirs.iter().any(|(h, _)| *h == cwd_handle));
+
+    let mut flags: u16 = PROC_SPAWN_PIPE_STDOUT | PROC_SPAWN_PIPE_STDERR;
+    if !input_bytes.is_empty() {
+        flags |= PROC_SPAWN_PIPE_STDIN;
+    }
+    if inherit_env {
+        flags |= PROC_SPAWN_INHERIT_ENV;
+    }
+
+    let mut out = [0u8; 20];
+    let mut desc = [0u8; 40];
+    desc[0..4].copy_from_slice(&(prog.as_ptr() as u32).to_le_bytes());
+    desc[4..8].copy_from_slice(&(prog.len() as u32).to_le_bytes());
+    desc[8..12].copy_from_slice(&(argv_bytes.as_ptr() as u32).to_le_bytes());
+    desc[12..16].copy_from_slice(&(argv_bytes.len() as u32).to_le_bytes());
+    desc[16..20].copy_from_slice(&(env_bytes.as_ptr() as u32).to_le_bytes());
+    desc[20..24].copy_from_slice(&(env_bytes.len() as u32).to_le_bytes());
+    desc[24..28].copy_from_slice(&0u32.to_le_bytes());
+    desc[28..32].copy_from_slice(&0u32.to_le_bytes());
+    desc[32..36].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
+    desc[36..40].copy_from_slice(&20u32.to_le_bytes());
+
+    let spawn_cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_PROC_SPAWN,
+        flags,
+        handle: cwd_handle,
+        ptr: desc.as_ptr() as u32,
+        len: 40,
+        ..GuestSqe::default()
+    });
+    if opened_cwd {
+        let _ = host_ring_submit_one(GuestSqe {
+            opcode: OP_IO_CLOSE,
+            handle: cwd_handle,
+            ..GuestSqe::default()
+        });
+    }
+    if spawn_cqe.status != RING_OK {
+        return Err(throw_sys_error(rt, spawn_cqe.status, "spawn", Some(&prog)));
+    }
+    let proc_h = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let pid = u32::from_le_bytes(out[4..8].try_into().unwrap());
+    let mut stdin_fd = u32::from_le_bytes(out[8..12].try_into().unwrap());
+    let mut stdout_fd = u32::from_le_bytes(out[12..16].try_into().unwrap());
+    let mut stderr_fd = u32::from_le_bytes(out[16..20].try_into().unwrap());
+
+    let mut out_chunk = vec![0u8; 64 * 1024];
+    let mut err_chunk = vec![0u8; 64 * 1024];
+    let mut stdout_acc: Vec<u8> = Vec::new();
+    let mut stderr_acc: Vec<u8> = Vec::new();
+
+    let mut in_off = 0usize;
+    let mut ud_in: Option<u64> = None;
+    let mut ud_out: Option<u64> = None;
+    let mut ud_err: Option<u64> = None;
+    let mut ud_wait = Some(host_next_sync_ud());
+    let mut wait_status = 0u32;
+    let mut wait_done = false;
+
+    let mut pending_sqes: Vec<GuestSqe> = Vec::with_capacity(4);
+    if stdin_fd != 0 {
+        if input_bytes.is_empty() {
+            let _ = host_ring_submit_one(GuestSqe {
+                opcode: OP_IO_CLOSE,
+                handle: stdin_fd,
+                ..GuestSqe::default()
+            });
+            stdin_fd = 0;
+        } else {
+            let ud = host_next_sync_ud();
+            ud_in = Some(ud);
+            let n = input_bytes.len().min(MAX_IO_CHUNK_BYTES);
+            pending_sqes.push(GuestSqe {
+                opcode: OP_FS_WRITE,
+                handle: stdin_fd,
+                ptr: input_bytes.as_ptr() as u32,
+                len: n as u32,
+                arg: u64::MAX,
+                user_data: ud,
+                ..GuestSqe::default()
+            });
+        }
+    }
+    if stdout_fd != 0 {
+        let ud = host_next_sync_ud();
+        ud_out = Some(ud);
+        pending_sqes.push(GuestSqe {
+            opcode: OP_FS_READ,
+            handle: stdout_fd,
+            ptr: out_chunk.as_mut_ptr() as u32,
+            len: out_chunk.len() as u32,
+            arg: u64::MAX,
+            user_data: ud,
+            ..GuestSqe::default()
+        });
+    }
+    if stderr_fd != 0 {
+        let ud = host_next_sync_ud();
+        ud_err = Some(ud);
+        pending_sqes.push(GuestSqe {
+            opcode: OP_FS_READ,
+            handle: stderr_fd,
+            ptr: err_chunk.as_mut_ptr() as u32,
+            len: err_chunk.len() as u32,
+            arg: u64::MAX,
+            user_data: ud,
+            ..GuestSqe::default()
+        });
+    }
+    if let Some(ud) = ud_wait {
+        pending_sqes.push(GuestSqe {
+            opcode: OP_PROC_WAIT,
+            handle: proc_h,
+            user_data: ud,
+            ..GuestSqe::default()
+        });
+    }
+
+    let mut cqes = [GuestCqe::default(); 16];
+    let mut unrelated = Vec::new();
+    while ud_in.is_some() || ud_out.is_some() || ud_err.is_some() || !wait_done {
+        let rc = host_ring_enter(&pending_sqes, &mut cqes, 1);
+        pending_sqes.clear();
+        if rc < 0 {
+            break;
+        }
+        let cnt = (rc as usize).min(cqes.len());
+        unrelated.clear();
+        for &cqe in &cqes[..cnt] {
+            if ud_in == Some(cqe.user_data) {
+                ud_in = None;
+                if cqe.status > 0 {
+                    in_off += cqe.status as usize;
+                    if in_off < input_bytes.len() && stdin_fd != 0 {
+                        let ud = host_next_sync_ud();
+                        ud_in = Some(ud);
+                        let rem = input_bytes.len() - in_off;
+                        let n = rem.min(MAX_IO_CHUNK_BYTES);
+                        pending_sqes.push(GuestSqe {
+                            opcode: OP_FS_WRITE,
+                            handle: stdin_fd,
+                            ptr: unsafe { input_bytes.as_ptr().add(in_off) } as u32,
+                            len: n as u32,
+                            arg: u64::MAX,
+                            user_data: ud,
+                            ..GuestSqe::default()
+                        });
+                        continue;
+                    }
+                }
+                if stdin_fd != 0 {
+                    let _ = host_ring_submit_one(GuestSqe {
+                        opcode: OP_IO_CLOSE,
+                        handle: stdin_fd,
+                        ..GuestSqe::default()
+                    });
+                    stdin_fd = 0;
+                }
+            } else if ud_out == Some(cqe.user_data) {
+                ud_out = None;
+                if cqe.status > 0 {
+                    let n = (cqe.status as usize).min(out_chunk.len());
+                    stdout_acc.extend_from_slice(&out_chunk[..n]);
+                    let ud = host_next_sync_ud();
+                    ud_out = Some(ud);
+                    pending_sqes.push(GuestSqe {
+                        opcode: OP_FS_READ,
+                        handle: stdout_fd,
+                        ptr: out_chunk.as_mut_ptr() as u32,
+                        len: out_chunk.len() as u32,
+                        arg: u64::MAX,
+                        user_data: ud,
+                        ..GuestSqe::default()
+                    });
+                } else if stdout_fd != 0 {
+                    let _ = host_ring_submit_one(GuestSqe {
+                        opcode: OP_IO_CLOSE,
+                        handle: stdout_fd,
+                        ..GuestSqe::default()
+                    });
+                    stdout_fd = 0;
+                }
+            } else if ud_err == Some(cqe.user_data) {
+                ud_err = None;
+                if cqe.status > 0 {
+                    let n = (cqe.status as usize).min(err_chunk.len());
+                    stderr_acc.extend_from_slice(&err_chunk[..n]);
+                    let ud = host_next_sync_ud();
+                    ud_err = Some(ud);
+                    pending_sqes.push(GuestSqe {
+                        opcode: OP_FS_READ,
+                        handle: stderr_fd,
+                        ptr: err_chunk.as_mut_ptr() as u32,
+                        len: err_chunk.len() as u32,
+                        arg: u64::MAX,
+                        user_data: ud,
+                        ..GuestSqe::default()
+                    });
+                } else if stderr_fd != 0 {
+                    let _ = host_ring_submit_one(GuestSqe {
+                        opcode: OP_IO_CLOSE,
+                        handle: stderr_fd,
+                        ..GuestSqe::default()
+                    });
+                    stderr_fd = 0;
+                }
+            } else if ud_wait == Some(cqe.user_data) {
+                ud_wait = None;
+                wait_done = true;
+                if cqe.status == RING_OK {
+                    wait_status = cqe.aux;
+                }
+            } else {
+                unrelated.push(cqe);
+            }
+        }
+        if !unrelated.is_empty() {
+            host_stash_cqes(&unrelated);
+        }
+    }
+    for fd in [stdin_fd, stdout_fd, stderr_fd] {
+        if fd != 0 {
+            let _ = host_ring_submit_one(GuestSqe {
+                opcode: OP_IO_CLOSE,
+                handle: fd,
+                ..GuestSqe::default()
+            });
+        }
+    }
+    let _ = host_ring_submit_one(GuestSqe {
+        opcode: OP_IO_CLOSE,
+        handle: proc_h,
+        ..GuestSqe::default()
+    });
+
+    let obj = rt.alloc_ordinary_object();
+    let r = obj.as_object_ref().unwrap();
+    let saved = rt.shadow.sp();
+    let _ = rt.shadow.push(obj);
+    set_prop(rt, r, "pid", JsValue::from_number(f64::from(pid)));
+    set_prop(
+        rt,
+        r,
+        "status",
+        JsValue::from_number(f64::from(wait_status)),
+    );
+    let out_arr = alloc_uint8_array(rt, stdout_acc)?;
+    let _ = rt.shadow.push(out_arr);
+    set_prop(rt, r, "stdout", out_arr);
+    let err_arr = alloc_uint8_array(rt, stderr_acc)?;
+    set_prop(rt, r, "stderr", err_arr);
+    rt.shadow.pop_to(saved);
+    Ok(obj)
+}
+
 // ---------------------------------------------------------------------------
 // Service Broker Bindings (`SVC_*`: zlib, crypto, tls, os, worker_threads)
 // ---------------------------------------------------------------------------
@@ -2727,6 +3073,90 @@ fn b_zlib_op(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsR
     body.extend_from_slice(&data);
     let out = call_svc(rt, SVC_ZLIB_OP, &body)?;
     alloc_uint8_array(rt, out)
+}
+
+fn b_zlib_open(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let op_kind = arg_u32(rt, args, 0, 0)? as u8;
+    let level = arg_f64(rt, args, 1, 6.0)? as i8;
+    let out = call_svc(rt, SVC_ZLIB_OPEN, &[op_kind, level as u8])?;
+    if out.len() < 4 {
+        return Err(throw_msg_error(rt, "invalid zlib open response"));
+    }
+    Ok(JsValue::from_number(f64::from(u32::from_le_bytes(
+        out[0..4].try_into().unwrap(),
+    ))))
+}
+
+fn b_zlib_feed(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let id = arg_u32(rt, args, 0, 0)?;
+    let finish = u8::from(arg_bool(rt, args, 1));
+    let chunk = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() && !v.is_null() => extract_bytes(rt, v)?,
+        _ => Vec::new(),
+    };
+    let mut body = Vec::with_capacity(5 + chunk.len());
+    body.extend_from_slice(&id.to_le_bytes());
+    body.push(finish);
+    body.extend_from_slice(&chunk);
+    let out = call_svc(rt, SVC_ZLIB_FEED, &body)?;
+    alloc_uint8_array(rt, out)
+}
+
+fn b_zlib_close(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let id = arg_u32(rt, args, 0, 0)?;
+    let _ = call_svc(rt, SVC_ZLIB_CLOSE, &id.to_le_bytes());
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_fs_realpath_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let raw = arg_str(rt, args, 0)?;
+    let abs = if raw.starts_with('/') {
+        normalize_posix_path(&raw)
+    } else {
+        let cwd = rt.node.as_ref().map(|n| n.cwd.as_str()).unwrap_or("/");
+        let joined = if cwd == "/" {
+            format!("/{raw}")
+        } else {
+            format!("{cwd}/{raw}")
+        };
+        normalize_posix_path(&joined)
+    };
+    let out = call_svc(rt, SVC_REALPATH, abs.as_bytes()).map_err(|_| {
+        let msg = rt
+            .to_string_rust(rt.pending_exception)
+            .unwrap_or_else(|_| "ENOENT: realpath failed".to_owned());
+        let status = if msg.contains("EACCES") || msg.contains("EPERM") {
+            RING_EPERM
+        } else {
+            RING_ENOENT
+        };
+        throw_sys_error(rt, status, "realpath", Some(&raw))
+    })?;
+    let s = String::from_utf8_lossy(&out).into_owned();
+    Ok(rt.alloc_string(s))
+}
+
+fn b_fs_is_dir_writable(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let raw = arg_str(rt, args, 0)?;
+    let Ok((dir_h, _, _)) = resolve_cap_for_js(rt, &raw, "access") else {
+        rt.pending_exception = JsValue::UNDEFINED;
+        return Ok(JsValue::from_bool(false));
+    };
+    let ro = rt
+        .node
+        .as_ref()
+        .is_some_and(|n| n.boot.ro_dirs.contains(&dir_h));
+    Ok(JsValue::from_bool(!ro))
 }
 
 fn push_len8_str(out: &mut Vec<u8>, s: &str) {
@@ -3059,10 +3489,12 @@ fn b_worker_spawn(
     } else {
         arg_str(rt, args, 2)?
     };
+    let worker_cwd = rt.node.as_ref().map(|n| n.cwd.clone()).unwrap_or_default();
     let mut body = Vec::new();
     body.push(u8::from(is_eval));
     push_len32(&mut body, code_or_path.as_bytes());
     push_len32(&mut body, wd_json.as_bytes());
+    push_len32(&mut body, worker_cwd.as_bytes());
     let out = call_svc(rt, SVC_WORKER_SPAWN, &body)?;
     if out.len() < 4 {
         return Err(throw_msg_error(rt, "invalid worker spawn response"));
@@ -3450,6 +3882,8 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "fsUnlinkSync", b_fs_unlink_sync, 2);
     register_binding_fn(rt, r, "fsRenameSync", b_fs_rename_sync, 2);
     register_binding_fn(rt, r, "fsFsyncSync", b_fs_fsync_sync, 2);
+    register_binding_fn(rt, r, "fsRealpathSync", b_fs_realpath_sync, 1);
+    register_binding_fn(rt, r, "fsIsDirWritable", b_fs_is_dir_writable, 1);
     register_binding_fn(rt, r, "fsReadAsync", b_fs_read_async, 5);
     register_binding_fn(rt, r, "fsWriteAsync", b_fs_write_async, 4);
     register_binding_fn(rt, r, "fsStatAsync", b_fs_stat_async, 3);
@@ -3472,10 +3906,14 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "procWaitAsync", b_proc_wait_async, 3);
     register_binding_fn(rt, r, "procWaitSync", b_proc_wait_sync, 1);
     register_binding_fn(rt, r, "procKill", b_proc_kill, 2);
+    register_binding_fn(rt, r, "procRunSync", b_proc_run_sync, 5);
 
     // Service Broker: OS / Zlib / Crypto / TLS / Workers
     register_binding_fn(rt, r, "osInfo", b_os_info, 0);
     register_binding_fn(rt, r, "zlibOp", b_zlib_op, 3);
+    register_binding_fn(rt, r, "zlibOpen", b_zlib_open, 2);
+    register_binding_fn(rt, r, "zlibFeed", b_zlib_feed, 3);
+    register_binding_fn(rt, r, "zlibClose", b_zlib_close, 1);
     register_binding_fn(rt, r, "cryptoHash", b_crypto_hash, 2);
     register_binding_fn(rt, r, "cryptoHmac", b_crypto_hmac, 3);
     register_binding_fn(rt, r, "cryptoPbkdf2", b_crypto_pbkdf2, 5);

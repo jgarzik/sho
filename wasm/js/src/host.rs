@@ -257,15 +257,21 @@ pub fn host_drain_stashed_cqes(out: &mut Vec<GuestCqe>) {
     });
 }
 
+/// Allocates a unique synchronous `user_data` tag (with `SYNC_USER_DATA_BIT` set)
+/// guaranteed not to collide with async event-loop `user_data` IDs.
+pub fn host_next_sync_ud() -> u64 {
+    NEXT_SYNC_UD.with(|c| {
+        let n = c.get();
+        c.set(n.wrapping_add(1).max(1));
+        SYNC_USER_DATA_BIT | n
+    })
+}
+
 /// Submits a single synchronous `GuestSqe` with a unique tagged `user_data`
 /// and waits until its matching CQE arrives, stashing any unrelated async CQEs
 /// for the event loop so concurrent sockets/timers/FS ops never lose events.
 pub fn host_ring_submit_one(mut sqe: GuestSqe) -> GuestCqe {
-    let ud = NEXT_SYNC_UD.with(|c| {
-        let n = c.get();
-        c.set(n.wrapping_add(1).max(1));
-        SYNC_USER_DATA_BIT | n
-    });
+    let ud = host_next_sync_ud();
     sqe.user_data = ud;
     let mut cqes = [GuestCqe::default(); 16];
     let mut submitted = false;
