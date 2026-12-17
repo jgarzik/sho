@@ -1,0 +1,475 @@
+//! Generic host extension interface for embedding `wasm/js` as an `rlib`.
+//!
+//! Keeps `wasm/js` strictly agnostic of host domains (CLI runtimes, Node.js
+//! builtins, or future `sho-kit` modules) while giving embedders first-class
+//! opaque host objects, host functions/constructors, dynamic indexed and named
+//! property hooks, cross-graph GC tracing and finalization, and microtask /
+//! script checkpoints.
+
+use crate::runtime::Runtime;
+use crate::value::{GcRef, JsResult, JsValue, SymId};
+
+/// Registered host object class identifier returned by [`Runtime::register_host_class`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostClassId(pub u32);
+
+/// Registered host function identifier returned by [`Runtime::register_host_fn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostFnId(pub u32);
+
+/// Opaque payload stored inside [`crate::gc::ObjectKind::HostObject`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostObjectData {
+    pub class_id: HostClassId,
+    pub payload: u64,
+}
+
+/// Callback signature for registered host functions and constructors.
+///
+/// Receives `(rt, this_arg, args, is_construct)`.
+pub type HostFnCallback = fn(&mut Runtime, JsValue, &[JsValue], bool) -> JsResult<JsValue>;
+
+/// Return value of dynamic host property hooks (`get`, `set`, `has`, `delete`).
+///
+/// Returning [`HostPropResult::NotHandled`] falls through to ordinary JS own
+/// properties and prototype chain lookup so host objects support expandos and
+/// inherited methods seamlessly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPropResult<T> {
+    Handled(T),
+    NotHandled,
+}
+
+/// Tracing sink passed to [`HostClassOps::trace`] and [`HostRuntimeHooks::on_gc_trace`]
+/// during the mark phase of garbage collection.
+pub struct HostTracer<'a> {
+    out: &'a mut Vec<GcRef>,
+}
+
+impl<'a> HostTracer<'a> {
+    #[inline]
+    pub(crate) fn new(out: &'a mut Vec<GcRef>) -> Self {
+        Self { out }
+    }
+
+    /// Marks a heap [`GcRef`] as reachable from an external host graph.
+    #[inline]
+    pub fn mark_ref(&mut self, r: GcRef) {
+        self.out.push(r);
+    }
+
+    /// Marks any GC-managed reference carried inside `val`.
+    #[inline]
+    pub fn mark_value(&mut self, v: JsValue) {
+        if let Some(r) = v.as_gc_ref() {
+            self.out.push(r);
+        }
+    }
+}
+
+/// Property get hook: `(rt, obj_ref, payload, key, receiver)`.
+pub type HostGetHook =
+    fn(&mut Runtime, GcRef, u64, SymId, JsValue) -> JsResult<HostPropResult<JsValue>>;
+
+/// Property set hook: `(rt, obj_ref, payload, key, value, receiver, strict)`.
+/// Returning `Handled(true)` succeeds; `Handled(false)` rejects (throwing
+/// `TypeError` in strict mode).
+pub type HostSetHook =
+    fn(&mut Runtime, GcRef, u64, SymId, JsValue, JsValue, bool) -> JsResult<HostPropResult<bool>>;
+
+/// Property existence (`key in obj` / `[[HasProperty]]`) hook: `(rt, obj_ref, payload, key)`.
+pub type HostHasHook = fn(&mut Runtime, GcRef, u64, SymId) -> JsResult<HostPropResult<bool>>;
+
+/// Property deletion (`delete obj[key]`) hook: `(rt, obj_ref, payload, key, strict)`.
+pub type HostDeleteHook =
+    fn(&mut Runtime, GcRef, u64, SymId, bool) -> JsResult<HostPropResult<bool>>;
+
+/// Dynamic enumerable own property keys hook: `(rt, obj_ref, payload)`.
+pub type HostOwnKeysHook = fn(&mut Runtime, GcRef, u64) -> JsResult<Vec<SymId>>;
+
+/// Per-object GC mark hook invoked when a live `HostObject` is visited during marking.
+pub type HostTraceHook = fn(GcRef, u64, &mut HostTracer<'_>);
+
+/// Per-object GC finalizer invoked after sweeping an unreachable `HostObject`.
+pub type HostFinalizeHook = fn(HostClassId, u64);
+
+/// Per-class hook table registered via [`Runtime::register_host_class`].
+#[derive(Clone, Copy, Default)]
+pub struct HostClassOps {
+    pub get: Option<HostGetHook>,
+    pub set: Option<HostSetHook>,
+    pub has: Option<HostHasHook>,
+    pub delete: Option<HostDeleteHook>,
+    pub own_keys: Option<HostOwnKeysHook>,
+    pub trace: Option<HostTraceHook>,
+    pub finalize: Option<HostFinalizeHook>,
+}
+
+/// Runtime-wide external GC and checkpoint hooks installed via [`Runtime::set_host_hooks`].
+#[derive(Clone, Copy, Default)]
+pub struct HostRuntimeHooks {
+    /// Called during GC root gathering to mark external roots held outside the JS heap.
+    pub on_gc_trace: Option<fn(&mut HostTracer<'_>)>,
+    /// Called after GC sweep and per-object host finalizers complete.
+    pub on_gc_sweep_done: Option<fn()>,
+    /// Called at microtask / script checkpoints (end of `drain_microtasks` and `run_checkpoint`).
+    pub on_checkpoint: Option<fn(&mut Runtime) -> JsResult<()>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::gc::PropertyAttrs;
+
+    #[derive(Default)]
+    struct TestHostState {
+        /// External graph: payload -> (dynamic props, held JS callback/value)
+        objects: HashMap<u64, (HashMap<String, i32>, Vec<JsValue>)>,
+        /// External roots pinned outside the JS heap (e.g. active parser / open handle).
+        external_roots: Vec<GcRef>,
+        /// Finalized payloads recorded by `finalize`.
+        finalized: Vec<u64>,
+        sweep_done_count: usize,
+        checkpoint_count: usize,
+    }
+
+    thread_local! {
+        static HOST_STATE: RefCell<TestHostState> = RefCell::new(TestHostState::default());
+    }
+
+    fn hook_get(
+        rt: &mut Runtime,
+        _obj: GcRef,
+        payload: u64,
+        key: SymId,
+        _receiver: JsValue,
+    ) -> JsResult<HostPropResult<JsValue>> {
+        let Some(k) = rt.interner.try_get(key) else {
+            return Ok(HostPropResult::NotHandled);
+        };
+        if k == "0" {
+            return Ok(HostPropResult::Handled(JsValue::from_number(
+                (payload * 10) as f64,
+            )));
+        }
+        let val = HOST_STATE.with(|s| {
+            s.borrow()
+                .objects
+                .get(&payload)
+                .and_then(|(props, _)| props.get(k).copied())
+        });
+        match val {
+            Some(n) => Ok(HostPropResult::Handled(JsValue::from_number(f64::from(n)))),
+            None => Ok(HostPropResult::NotHandled),
+        }
+    }
+
+    fn hook_set(
+        rt: &mut Runtime,
+        _obj: GcRef,
+        payload: u64,
+        key: SymId,
+        value: JsValue,
+        _receiver: JsValue,
+        _strict: bool,
+    ) -> JsResult<HostPropResult<bool>> {
+        let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
+            return Ok(HostPropResult::NotHandled);
+        };
+        if k == "readonly_slot" {
+            return Ok(HostPropResult::Handled(false));
+        }
+        if k.starts_with("dyn_") {
+            let n = rt.to_number(value)? as i32;
+            HOST_STATE.with(|s| {
+                if let Some((props, _)) = s.borrow_mut().objects.get_mut(&payload) {
+                    props.insert(k, n);
+                }
+            });
+            return Ok(HostPropResult::Handled(true));
+        }
+        Ok(HostPropResult::NotHandled)
+    }
+
+    fn hook_has(
+        rt: &mut Runtime,
+        _obj: GcRef,
+        payload: u64,
+        key: SymId,
+    ) -> JsResult<HostPropResult<bool>> {
+        let Some(k) = rt.interner.try_get(key) else {
+            return Ok(HostPropResult::NotHandled);
+        };
+        if k == "0" {
+            return Ok(HostPropResult::Handled(true));
+        }
+        let present = HOST_STATE.with(|s| {
+            s.borrow()
+                .objects
+                .get(&payload)
+                .is_some_and(|(props, _)| props.contains_key(k))
+        });
+        if present {
+            Ok(HostPropResult::Handled(true))
+        } else {
+            Ok(HostPropResult::NotHandled)
+        }
+    }
+
+    fn hook_delete(
+        rt: &mut Runtime,
+        _obj: GcRef,
+        payload: u64,
+        key: SymId,
+        _strict: bool,
+    ) -> JsResult<HostPropResult<bool>> {
+        let Some(k) = rt.interner.try_get(key) else {
+            return Ok(HostPropResult::NotHandled);
+        };
+        if k == "0" {
+            return Ok(HostPropResult::Handled(false));
+        }
+        let removed = HOST_STATE.with(|s| {
+            s.borrow_mut()
+                .objects
+                .get_mut(&payload)
+                .and_then(|(props, _)| props.remove(k))
+                .is_some()
+        });
+        if removed {
+            Ok(HostPropResult::Handled(true))
+        } else {
+            Ok(HostPropResult::NotHandled)
+        }
+    }
+
+    fn hook_own_keys(rt: &mut Runtime, _obj: GcRef, payload: u64) -> JsResult<Vec<SymId>> {
+        let mut names = vec!["0".to_owned()];
+        HOST_STATE.with(|s| {
+            if let Some((props, _)) = s.borrow().objects.get(&payload) {
+                let mut ks: Vec<String> = props.keys().cloned().collect();
+                ks.sort();
+                names.extend(ks);
+            }
+        });
+        Ok(names.iter().map(|n| rt.interner.intern(n)).collect())
+    }
+
+    fn hook_trace(_obj: GcRef, payload: u64, tracer: &mut HostTracer<'_>) {
+        HOST_STATE.with(|s| {
+            if let Some((_, refs)) = s.borrow().objects.get(&payload) {
+                for &v in refs {
+                    tracer.mark_value(v);
+                }
+            }
+        });
+    }
+
+    fn hook_finalize(_class_id: HostClassId, payload: u64) {
+        HOST_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.objects.remove(&payload);
+            st.finalized.push(payload);
+        });
+    }
+
+    fn host_add_fn(
+        rt: &mut Runtime,
+        this_arg: JsValue,
+        args: &[JsValue],
+        is_construct: bool,
+    ) -> JsResult<JsValue> {
+        let a = rt.to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+        let b = rt.to_number(args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+        if is_construct {
+            let obj = rt.alloc_ordinary_object();
+            let obj_ref = obj.as_object_ref().unwrap();
+            let sym_sum = rt.interner.intern("sum");
+            rt.define_own_data_property(
+                obj_ref,
+                sym_sum,
+                JsValue::from_number(a + b),
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            Ok(obj)
+        } else {
+            let bias = this_arg
+                .as_object_ref()
+                .and_then(|r| rt.host_object_data(r))
+                .map_or(0.0, |d| d.payload as f64);
+            Ok(JsValue::from_number(a + b + bias))
+        }
+    }
+
+    #[test]
+    fn host_extension_objects_property_hooks_functions_gc_cycles_and_checkpoints() {
+        HOST_STATE.with(|s| *s.borrow_mut() = TestHostState::default());
+
+        let mut rt = Runtime::new();
+        let class_id = rt.register_host_class(HostClassOps {
+            get: Some(hook_get),
+            set: Some(hook_set),
+            has: Some(hook_has),
+            delete: Some(hook_delete),
+            own_keys: Some(hook_own_keys),
+            trace: Some(hook_trace),
+            finalize: Some(hook_finalize),
+        });
+        rt.set_host_hooks(HostRuntimeHooks {
+            on_gc_trace: Some(|tracer| {
+                HOST_STATE.with(|s| {
+                    for &r in &s.borrow().external_roots {
+                        tracer.mark_ref(r);
+                    }
+                });
+            }),
+            on_gc_sweep_done: Some(|| {
+                HOST_STATE.with(|s| s.borrow_mut().sweep_done_count += 1);
+            }),
+            on_checkpoint: Some(|rt| {
+                HOST_STATE.with(|s| s.borrow_mut().checkpoint_count += 1);
+                // Re-entrant checkpoint call must be a no-op.
+                rt.run_checkpoint()
+            }),
+        });
+
+        // 1. Host object with indexed/named hooks + expando fallback + `in`/`delete`/`ownKeys`
+        HOST_STATE.with(|s| {
+            s.borrow_mut()
+                .objects
+                .insert(7, (HashMap::new(), Vec::new()));
+        });
+        let proto = rt.intrinsics.object_proto;
+        let host_ref = rt.alloc_host_object(class_id, 7, Some(proto));
+        let host_val = JsValue::from_object(host_ref);
+        assert_eq!(
+            rt.host_object_data(host_ref),
+            Some(HostObjectData {
+                class_id,
+                payload: 7
+            })
+        );
+
+        // Indexed read `host[0]` -> 70
+        let v0 = rt
+            .get_property_val(host_val, JsValue::from_number(0.0))
+            .unwrap();
+        assert_eq!(v0.as_number(), Some(70.0));
+
+        // Dynamic write `host.dyn_color = 42`, read back, and expando write `host.expando = 99`
+        let sym_dyn = rt.interner.intern("dyn_color");
+        let sym_exp = rt.interner.intern("expando");
+        let sym_ro = rt.interner.intern("readonly_slot");
+        let sym_zero = rt.interner.intern("0");
+        assert!(
+            rt.set_property_sym(host_val, sym_dyn, JsValue::from_number(42.0), true)
+                .unwrap()
+        );
+        assert_eq!(
+            rt.get_property_sym(host_val, sym_dyn).unwrap().as_number(),
+            Some(42.0)
+        );
+        assert!(
+            rt.set_property_sym(host_val, sym_exp, JsValue::from_number(99.0), true)
+                .unwrap()
+        );
+        assert_eq!(
+            rt.get_property_sym(host_val, sym_exp).unwrap().as_number(),
+            Some(99.0)
+        );
+        // Readonly hook rejects in strict mode
+        assert!(
+            rt.set_property_sym(host_val, sym_ro, JsValue::from_number(1.0), true)
+                .is_err()
+        );
+        rt.pending_exception = JsValue::UNDEFINED;
+
+        // `has` and `own_enumerable_keys` merge dynamic + expando keys
+        assert!(crate::proxy::mop_has_property(&mut rt, host_ref, sym_zero).unwrap());
+        assert!(crate::proxy::mop_has_property(&mut rt, host_ref, sym_dyn).unwrap());
+        assert!(crate::proxy::mop_has_property(&mut rt, host_ref, sym_exp).unwrap());
+        let keys: Vec<String> = rt
+            .own_enumerable_keys(host_ref)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_rust_string_lossy())
+            .collect();
+        assert_eq!(keys, vec!["0", "dyn_color", "expando"]);
+
+        // `delete`: dynamic deletable succeeds, `0` rejects in strict mode
+        assert!(rt.delete_property_sym(host_val, sym_dyn, true).unwrap());
+        assert!(!crate::proxy::mop_has_property(&mut rt, host_ref, sym_dyn).unwrap());
+        assert!(rt.delete_property_sym(host_val, sym_zero, true).is_err());
+        rt.pending_exception = JsValue::UNDEFINED;
+
+        // 2. Host function (callable with `this` host object + constructible with `new`)
+        let fn_id = rt.register_host_fn(host_add_fn);
+        let fn_ref = rt.alloc_host_fn("hostAdd", fn_id, 2, true);
+        let fn_val = JsValue::from_object(fn_ref);
+        assert!(rt.is_callable(fn_val));
+        assert!(rt.is_constructor(fn_val));
+        let sum = rt
+            .call_value(
+                fn_val,
+                host_val,
+                &[JsValue::from_number(3.0), JsValue::from_number(4.0)],
+            )
+            .unwrap();
+        assert_eq!(sum.as_number(), Some(14.0)); // 3 + 4 + payload(7)
+        let inst = rt
+            .construct_value(
+                fn_val,
+                &[JsValue::from_number(10.0), JsValue::from_number(20.0)],
+            )
+            .unwrap();
+        let sym_sum = rt.interner.intern("sum");
+        assert_eq!(
+            rt.get_property_sym(inst, sym_sum).unwrap().as_number(),
+            Some(30.0)
+        );
+
+        // 3. Cross-graph GC liveness + cycle collection + finalization
+        // Create a cycle: host_obj(payload=100) -> (via host trace) js_listener -> (via property) host_obj(100)
+        let cyc_host = rt.alloc_host_object(class_id, 100, Some(proto));
+        let js_listener = rt.alloc_ordinary_object();
+        let js_listener_ref = js_listener.as_object_ref().unwrap();
+        let sym_target = rt.interner.intern("target");
+        rt.define_own_data_property(
+            js_listener_ref,
+            sym_target,
+            JsValue::from_object(cyc_host),
+            PropertyAttrs::DATA_DEFAULT,
+        );
+        HOST_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.objects.insert(100, (HashMap::new(), vec![js_listener]));
+            // Pin externally via on_gc_trace
+            st.external_roots.push(cyc_host);
+        });
+
+        // While externally pinned, both cyc_host and js_listener survive GC
+        rt.gc_collect();
+        assert!(rt.heap.is_live(cyc_host));
+        assert!(rt.heap.is_live(js_listener_ref));
+        assert!(HOST_STATE.with(|s| !s.borrow().finalized.contains(&100)));
+        assert!(HOST_STATE.with(|s| s.borrow().sweep_done_count >= 1));
+
+        // Drop external root: the HostObject <-> JS cycle is now collected and finalized!
+        HOST_STATE.with(|s| s.borrow_mut().external_roots.clear());
+        rt.gc_collect();
+        assert!(!rt.heap.is_live(cyc_host));
+        assert!(!rt.heap.is_live(js_listener_ref));
+        assert!(HOST_STATE.with(|s| s.borrow().finalized.contains(&100)));
+
+        // 4. Microtask / script checkpoint hook (with re-entrancy guard)
+        let before_cp = HOST_STATE.with(|s| s.borrow().checkpoint_count);
+        rt.drain_microtasks();
+        assert_eq!(
+            HOST_STATE.with(|s| s.borrow().checkpoint_count),
+            before_cp + 1
+        );
+    }
+}

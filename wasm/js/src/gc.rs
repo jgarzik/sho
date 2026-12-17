@@ -743,6 +743,13 @@ pub enum JsFunction {
         table_slot: u32,
         sig: Box<crate::wasm_api::WasmFuncSig>,
     },
+    /// Host extension function/constructor registered via `Runtime::register_host_fn`.
+    HostExt {
+        fn_id: crate::ext::HostFnId,
+        arity: u32,
+        is_constructor: bool,
+        name: SymId,
+    },
 }
 
 /// Iteration kind for built-in ES6 collection iterators.
@@ -1186,6 +1193,8 @@ pub enum ObjectKind {
     Intl(Box<crate::intl::IntlObject>),
     /// ES2026 `Temporal` date/time/duration objects.
     Temporal(Box<crate::temporal::TemporalObject>),
+    /// Opaque host extension object with dynamic class hooks and GC tracing/finalization.
+    HostObject(crate::ext::HostObjectData),
 }
 
 /// GC-managed ECMAScript object with hidden-class shape, prototype link,
@@ -1410,6 +1419,8 @@ pub struct Heap {
     pub dead_wrapped_parent_fns: Vec<u32>,
     /// Live `FinalizationRegistry` objects that had one or more cells cleared during GC.
     pub pending_finalization_registries: Vec<GcRef>,
+    /// Unreachable `HostObject`s swept during GC, awaiting class finalizers.
+    pub dead_host_objects: Vec<crate::ext::HostObjectData>,
 }
 
 impl Default for Heap {
@@ -1432,6 +1443,7 @@ impl Heap {
             dead_wrapped_child_fns: Vec::new(),
             dead_wrapped_parent_fns: Vec::new(),
             pending_finalization_registries: Vec::new(),
+            dead_host_objects: Vec::new(),
         }
     }
 
@@ -1602,8 +1614,23 @@ impl Heap {
 
     /// Executes a complete stop-the-world mark-sweep collection from `roots`,
     /// reclaiming unreachable objects (including arbitrary reference cycles)
-    /// and returning the number of freed heap slots.
-    pub fn collect(&mut self, roots: &[GcRef]) -> usize {
+    /// Collects live `HostObjectData` entries remaining in the heap (used on `Runtime::drop`).
+    pub fn collect_live_host_objects(&self) -> Vec<crate::ext::HostObjectData> {
+        let mut out = Vec::new();
+        for slot in self.slots.iter().flatten() {
+            if let HeapObj::Object(obj) = &slot.obj
+                && let ObjectKind::HostObject(data) = obj.kind
+            {
+                out.push(data);
+            }
+        }
+        out
+    }
+
+    /// Runs a precise mark-sweep collection starting from `roots`, invoking
+    /// per-class host trace hooks during marking and recording swept host objects,
+    /// returning the number of freed heap slots.
+    pub fn collect(&mut self, roots: &[GcRef], host_classes: &[crate::ext::HostClassOps]) -> usize {
         let mut worklist: Vec<GcRef> = Vec::with_capacity(roots.len() * 2);
         let mut pinned_collections: Vec<u32> = Vec::new();
         let mut live_weak_maps: Vec<GcRef> = Vec::new();
@@ -1680,7 +1707,8 @@ impl Heap {
                                 ObjectKind::Function(JsFunction::Compiled {
                                     env: None, ..
                                 })
-                                | ObjectKind::Function(JsFunction::Native { .. }) => {}
+                                | ObjectKind::Function(JsFunction::Native { .. })
+                                | ObjectKind::Function(JsFunction::HostExt { .. }) => {}
                                 ObjectKind::Function(JsFunction::Bound {
                                     target,
                                     bound_this,
@@ -1937,6 +1965,15 @@ impl Heap {
                                 ObjectKind::Intl(intl) => {
                                     if let Some(bf) = intl.bound_fn_ref() {
                                         children.push(bf);
+                                    }
+                                }
+                                ObjectKind::HostObject(data) => {
+                                    if let Some(trace_fn) = host_classes
+                                        .get(data.class_id.0 as usize)
+                                        .and_then(|c| c.trace)
+                                    {
+                                        let mut tracer = crate::ext::HostTracer::new(&mut children);
+                                        trace_fn(r, data.payload, &mut tracer);
                                     }
                                 }
                                 ObjectKind::PrivateName(pn) => {
@@ -2220,6 +2257,9 @@ impl Heap {
                             }
                             ObjectKind::Function(JsFunction::ParentRealmFn { export_slot }) => {
                                 self.dead_wrapped_parent_fns.push(*export_slot);
+                            }
+                            ObjectKind::HostObject(data) => {
+                                self.dead_host_objects.push(*data);
                             }
                             _ => {}
                         }

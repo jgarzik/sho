@@ -4,6 +4,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::builtins;
+use crate::ext::{
+    HostClassId, HostClassOps, HostFnCallback, HostFnId, HostObjectData, HostPropResult,
+    HostRuntimeHooks, HostTracer,
+};
 use crate::gc::{
     AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData,
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
@@ -400,6 +404,31 @@ pub struct Runtime {
     pub wasm_externref_index: HashMap<u64, u64>,
     /// Weak map from `__indirect_function_table` slot to exported JS `WasmExportFn` object.
     pub wasm_funcref_wrappers: HashMap<u32, GcRef>,
+    /// Registered host object class hook tables indexed by [`HostClassId`].
+    host_classes: Vec<HostClassOps>,
+    /// Registered host extension function callbacks indexed by [`HostFnId`].
+    host_fns: Vec<HostFnCallback>,
+    /// Runtime-wide external GC and script checkpoint hooks.
+    host_hooks: HostRuntimeHooks,
+    /// Re-entrancy guard preventing recursive checkpoint dispatch.
+    in_checkpoint: bool,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if self.host_classes.is_empty() {
+            return;
+        }
+        for data in self.heap.collect_live_host_objects() {
+            if let Some(finalize) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.finalize)
+            {
+                finalize(data.class_id, data.payload);
+            }
+        }
+    }
 }
 
 const _: () = {
@@ -639,6 +668,10 @@ impl Runtime {
             wasm_externrefs: Vec::new(),
             wasm_externref_index: HashMap::new(),
             wasm_funcref_wrappers: HashMap::new(),
+            host_classes: Vec::new(),
+            host_fns: Vec::new(),
+            host_hooks: HostRuntimeHooks::default(),
+            in_checkpoint: false,
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -684,6 +717,118 @@ impl Runtime {
     pub fn lookup_wasm_externref(&self, handle: u64) -> Option<JsValue> {
         let idx = handle.checked_sub(1)? as usize;
         self.wasm_externrefs.get(idx).copied()
+    }
+
+    // -----------------------------------------------------------------------
+    // Generic host extension API (`crate::ext`)
+    // -----------------------------------------------------------------------
+
+    /// Registers a host object class hook table and returns its [`HostClassId`].
+    pub fn register_host_class(&mut self, ops: HostClassOps) -> HostClassId {
+        let id = HostClassId(self.host_classes.len() as u32);
+        self.host_classes.push(ops);
+        id
+    }
+
+    /// Returns the registered [`HostClassOps`] for `class_id`, if valid.
+    #[inline]
+    pub fn host_class_ops(&self, class_id: HostClassId) -> Option<&HostClassOps> {
+        self.host_classes.get(class_id.0 as usize)
+    }
+
+    /// Allocates an opaque [`ObjectKind::HostObject`] with `class_id`, `payload`, and `proto`.
+    pub fn alloc_host_object(
+        &mut self,
+        class_id: HostClassId,
+        payload: u64,
+        proto: Option<GcRef>,
+    ) -> GcRef {
+        self.maybe_gc();
+        let mut obj = JsObject::new_ordinary(proto);
+        obj.kind = ObjectKind::HostObject(HostObjectData { class_id, payload });
+        self.heap.alloc_object(obj)
+    }
+
+    /// Returns the [`HostObjectData`] for `r` if it is a host object.
+    #[inline]
+    pub fn host_object_data(&self, r: GcRef) -> Option<HostObjectData> {
+        match self.heap.get_object(r).kind {
+            ObjectKind::HostObject(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Updates the opaque `u64` payload stored on an existing `HostObject`.
+    #[inline]
+    pub fn set_host_object_payload(&mut self, r: GcRef, payload: u64) -> bool {
+        if let ObjectKind::HostObject(data) = &mut self.heap.get_object_mut(r).kind {
+            data.payload = payload;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Registers a host extension function callback and returns its [`HostFnId`].
+    pub fn register_host_fn(&mut self, cb: HostFnCallback) -> HostFnId {
+        let id = HostFnId(self.host_fns.len() as u32);
+        self.host_fns.push(cb);
+        id
+    }
+
+    /// Allocates a JS function object invoking registered host function `fn_id`.
+    pub fn alloc_host_fn(
+        &mut self,
+        name: &str,
+        fn_id: HostFnId,
+        arity: u32,
+        is_constructor: bool,
+    ) -> GcRef {
+        self.maybe_gc();
+        let name_sym = self.interner.intern(name);
+        let obj = JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::HostExt {
+                fn_id,
+                arity,
+                is_constructor,
+                name: name_sym,
+            },
+        );
+        let r = self.heap.alloc_object(obj);
+        self.define_own_data_property(
+            r,
+            SYM_LENGTH,
+            JsValue::from_number(f64::from(arity)),
+            PropertyAttrs::new(false, false, true),
+        );
+        let name_val = self.alloc_string(name);
+        self.define_own_data_property(
+            r,
+            SYM_NAME,
+            name_val,
+            PropertyAttrs::new(false, false, true),
+        );
+        r
+    }
+
+    /// Installs runtime-wide external GC and script checkpoint hooks.
+    pub fn set_host_hooks(&mut self, hooks: HostRuntimeHooks) {
+        self.host_hooks = hooks;
+    }
+
+    /// Runs the registered host checkpoint hook (non-re-entrantly).
+    pub fn run_checkpoint(&mut self) -> JsResult<()> {
+        if self.in_checkpoint {
+            return Ok(());
+        }
+        let Some(cb) = self.host_hooks.on_checkpoint else {
+            return Ok(());
+        };
+        self.in_checkpoint = true;
+        let res = cb(self);
+        self.in_checkpoint = false;
+        res
     }
 
     pub fn alloc_realm_export(&mut self, target: GcRef) -> u32 {
@@ -856,7 +1001,24 @@ impl Runtime {
             }
         }
         roots.extend_from_slice(extra_refs);
-        let freed = self.heap.collect(&roots);
+        if let Some(on_gc_trace) = self.host_hooks.on_gc_trace {
+            let mut tracer = HostTracer::new(&mut roots);
+            on_gc_trace(&mut tracer);
+        }
+        let freed = self.heap.collect(&roots, &self.host_classes);
+        let dead_hosts = std::mem::take(&mut self.heap.dead_host_objects);
+        for data in dead_hosts {
+            if let Some(finalize) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.finalize)
+            {
+                finalize(data.class_id, data.payload);
+            }
+        }
+        if let Some(on_sweep_done) = self.host_hooks.on_gc_sweep_done {
+            on_sweep_done();
+        }
         let pending_frs: Vec<GcRef> =
             std::mem::take(&mut self.heap.pending_finalization_registries);
         for fr_ref in pending_frs {
@@ -1365,6 +1527,19 @@ impl Runtime {
                         ));
                     }
                 }
+                ObjectKind::HostObject(data) => {
+                    let data = *data;
+                    if let Some(get_fn) = self
+                        .host_classes
+                        .get(data.class_id.0 as usize)
+                        .and_then(|c| c.get)
+                    {
+                        match get_fn(self, obj_ref, data.payload, key, receiver)? {
+                            HostPropResult::Handled(v) => return Ok(v),
+                            HostPropResult::NotHandled => {}
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1379,6 +1554,18 @@ impl Runtime {
             hops += 1;
             if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
                 return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
+            if hops > 1
+                && let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
+                && let Some(get_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.get)
+            {
+                match get_fn(self, obj_ref, data.payload, key, receiver)? {
+                    HostPropResult::Handled(v) => return Ok(v),
+                    HostPropResult::NotHandled => {}
+                }
             }
             let (shape, proto) = {
                 let o = self.heap.get_object(obj_ref);
@@ -1536,6 +1723,26 @@ impl Runtime {
                 self.heap.get_object_mut(obj_ref).proto = new_proto;
             }
             return Ok(true);
+        }
+
+        // Host extension dynamic property write hook.
+        if let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
+            && let Some(set_fn) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.set)
+        {
+            match set_fn(self, obj_ref, data.payload, key, new_val, receiver, strict)? {
+                HostPropResult::Handled(ok) => {
+                    if !ok && strict {
+                        let k = self.format_key(key);
+                        self.throw_type_error(&format!("Cannot set property '{k}' on host object"));
+                        return Err(JsThrow);
+                    }
+                    return Ok(ok);
+                }
+                HostPropResult::NotHandled => {}
+            }
         }
 
         // TypedArray integer-indexed exotic writes.
@@ -1898,6 +2105,26 @@ impl Runtime {
                 return Err(JsThrow);
             }
             return Ok(ok);
+        }
+        if let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
+            && let Some(del_fn) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.delete)
+        {
+            match del_fn(self, obj_ref, data.payload, key, strict)? {
+                HostPropResult::Handled(ok) => {
+                    if !ok && strict {
+                        let k = self.format_key(key);
+                        self.throw_type_error(&format!(
+                            "Cannot delete property '{k}' of host object"
+                        ));
+                        return Err(JsThrow);
+                    }
+                    return Ok(ok);
+                }
+                HostPropResult::NotHandled => {}
+            }
         }
         if self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
@@ -2322,10 +2549,11 @@ impl Runtime {
 
     /// Collects all own property keys (array indices, string keys, then Symbol
     /// keys) of an ordinary object in ECMA-262 `OrdinaryOwnPropertyKeys` order.
-    pub fn ordinary_own_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
+    pub fn ordinary_own_property_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<SymId>> {
         let mut keys = Vec::new();
         let mut array_indices: Vec<usize> = Vec::new();
         let mut is_array = false;
+        let mut host_own_keys = Vec::new();
         match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
                 is_array = true;
@@ -2340,6 +2568,16 @@ impl Runtime {
                     array_indices.push(i);
                 }
             }
+            ObjectKind::HostObject(data) => {
+                let data = *data;
+                if let Some(own_keys_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.own_keys)
+                {
+                    host_own_keys = own_keys_fn(self, obj_ref, data.payload)?;
+                }
+            }
             _ => {}
         }
         for i in array_indices {
@@ -2349,6 +2587,19 @@ impl Runtime {
         let mut idx_props: Vec<(usize, SymId)> = Vec::new();
         let mut str_props: Vec<SymId> = Vec::new();
         let mut sym_props: Vec<SymId> = Vec::new();
+        for sym in host_own_keys {
+            if sym.is_symbol() {
+                if !sym_props.contains(&sym) {
+                    sym_props.push(sym);
+                }
+            } else if let Some(s) = self.interner.try_get(sym)
+                && let Some(idx) = parse_array_index_str(s)
+            {
+                idx_props.push((idx, sym));
+            } else if !str_props.contains(&sym) {
+                str_props.push(sym);
+            }
+        }
         let obj = self.heap.get_object(obj_ref);
         let shape = self.shapes.get(obj.shape);
         for p in &shape.props {
@@ -2358,12 +2609,14 @@ impl Runtime {
                 .is_some_and(|v| !v.is_empty())
             {
                 if p.key.is_symbol() {
-                    sym_props.push(p.key);
+                    if !sym_props.contains(&p.key) {
+                        sym_props.push(p.key);
+                    }
                 } else if let Some(s) = self.interner.try_get(p.key)
                     && let Some(idx) = parse_array_index_str(s)
                 {
                     idx_props.push((idx, p.key));
-                } else {
+                } else if !str_props.contains(&p.key) {
                     str_props.push(p.key);
                 }
             }
@@ -2379,10 +2632,10 @@ impl Runtime {
         }
         keys.extend(str_props);
         keys.extend(sym_props);
-        keys
+        Ok(keys)
     }
 
-    /// Collects own enumerable string keys (honoring Proxy `ownKeys` and `getOwnPropertyDescriptor`).
+    /// Collects own enumerable string keys (honoring Proxy `ownKeys` and host class hooks).
     pub fn own_enumerable_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<JsString>> {
         if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
             let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
@@ -2402,8 +2655,8 @@ impl Runtime {
             return Ok(out);
         }
         let mut keys = Vec::new();
-        let obj = self.heap.get_object(obj_ref);
-        match &obj.kind {
+        let mut host_syms = Vec::new();
+        match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
                 for (i, v) in elems.iter().enumerate() {
                     if !v.is_empty() {
@@ -2416,8 +2669,27 @@ impl Runtime {
                     keys.push(JsString::from(i.to_string()));
                 }
             }
+            ObjectKind::HostObject(data) => {
+                let data = *data;
+                if let Some(own_keys_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.own_keys)
+                {
+                    host_syms = own_keys_fn(self, obj_ref, data.payload)?;
+                }
+            }
             _ => {}
         }
+        for sym in host_syms {
+            if !sym.is_symbol() {
+                let js_s = self.interner.get_js_string(sym);
+                if !keys.contains(&js_s) {
+                    keys.push(js_s);
+                }
+            }
+        }
+        let obj = self.heap.get_object(obj_ref);
         let shape = self.shapes.get(obj.shape);
         for p in &shape.props {
             if p.attrs.enumerable()
@@ -2427,7 +2699,10 @@ impl Runtime {
                     .get(p.slot as usize)
                     .is_some_and(|v| !v.is_empty())
             {
-                keys.push(self.interner.get_js_string(p.key));
+                let js_s = self.interner.get_js_string(p.key);
+                if !keys.contains(&js_s) {
+                    keys.push(js_s);
+                }
             }
         }
         Ok(keys)
@@ -2967,7 +3242,8 @@ impl Runtime {
         };
         match &self.heap.get_object(r).kind {
             ObjectKind::Function(JsFunction::Compiled { is_constructor, .. })
-            | ObjectKind::Function(JsFunction::Native { is_constructor, .. }) => *is_constructor,
+            | ObjectKind::Function(JsFunction::Native { is_constructor, .. })
+            | ObjectKind::Function(JsFunction::HostExt { is_constructor, .. }) => *is_constructor,
             ObjectKind::Function(JsFunction::Bound { target, .. }) => {
                 self.is_constructor(JsValue::from_object(*target))
             }
@@ -3823,6 +4099,14 @@ impl Runtime {
             JsFunction::Native { func, .. } => {
                 builtins::call_native(self, func, this_arg, args, false)
             }
+            JsFunction::HostExt { fn_id, .. } => {
+                if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
+                    cb(self, this_arg, args, false)
+                } else {
+                    self.throw_type_error("Invalid host extension function");
+                    Err(JsThrow)
+                }
+            }
             JsFunction::Bound {
                 target,
                 bound_this,
@@ -4297,6 +4581,50 @@ impl Runtime {
                     } else {
                         res
                     }
+                }
+            }
+            JsFunction::HostExt {
+                fn_id,
+                is_constructor,
+                ..
+            } => {
+                if !is_constructor {
+                    self.throw_type_error("Host function is not a constructor");
+                    Err(JsThrow)
+                } else if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
+                    let pushed_nt = new_target.to_bits() != callee.to_bits();
+                    if pushed_nt {
+                        self.new_target_stack.push(new_target);
+                    }
+                    let res = cb(self, JsValue::UNDEFINED, args, true);
+                    if pushed_nt {
+                        self.new_target_stack.pop();
+                    }
+                    if let Ok(v) = res {
+                        if pushed_nt && let Some(obj_ref) = v.as_object_ref() {
+                            if self.shadow.push(v).is_none() {
+                                self.throw_range_error("Maximum call stack size exceeded");
+                                Err(JsThrow)
+                            } else {
+                                match self.get_property_sym(new_target, SYM_PROTOTYPE) {
+                                    Ok(nt_proto) => {
+                                        if let Some(p_ref) = nt_proto.as_object_ref() {
+                                            self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                                        }
+                                        Ok(v)
+                                    }
+                                    Err(JsThrow) => Err(JsThrow),
+                                }
+                            }
+                        } else {
+                            Ok(v)
+                        }
+                    } else {
+                        res
+                    }
+                } else {
+                    self.throw_type_error("Invalid host extension constructor");
+                    Err(JsThrow)
                 }
             }
             JsFunction::Bound {
@@ -6578,6 +6906,7 @@ impl Runtime {
         }
         // ECMA-262 ClearKeptObjects at end of execution turn / job drain.
         self.kept_objects.clear();
+        let _ = self.run_checkpoint();
     }
 
     #[inline]

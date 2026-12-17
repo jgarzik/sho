@@ -687,6 +687,14 @@ pub fn mop_define_own_property(
 /// `O.[[HasProperty]](P)`
 pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResult<bool> {
     if !matches!(rt.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
+        if let ObjectKind::HostObject(data) = rt.heap.get_object(obj_ref).kind
+            && let Some(has_fn) = rt.host_class_ops(data.class_id).and_then(|c| c.has)
+        {
+            match has_fn(rt, obj_ref, data.payload, key)? {
+                crate::ext::HostPropResult::Handled(b) => return Ok(b),
+                crate::ext::HostPropResult::NotHandled => {}
+            }
+        }
         if rt.has_own_property(obj_ref, key) {
             return Ok(true);
         }
@@ -880,7 +888,7 @@ pub fn proxy_delete(rt: &mut Runtime, proxy_ref: GcRef, key: SymId) -> JsResult<
 /// `O.[[OwnPropertyKeys]]()` (ECMA-262 10.5.11 + OrdinaryOwnPropertyKeys).
 pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<SymId>> {
     if !matches!(rt.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
-        return Ok(rt.ordinary_own_property_keys(obj_ref));
+        return rt.ordinary_own_property_keys(obj_ref);
     }
     let (target, handler) = proxy_target_handler(rt, obj_ref)?;
     let saved = rt.shadow.sp();
