@@ -3,7 +3,7 @@
 //! Runs alongside a `shojs` guest domain over a dedicated bounded IPC channel
 //! pair (`svc_req` / `svc_rep`), providing audited pure-Rust compression
 //! (`flate2` `rust_backend`), cryptography (RustCrypto), TLS 1.2/1.3
-//! (`rustls` + `oxitls-rustcrypto-provider` + `webpki-roots`), host OS stats,
+//! (`rustls` + in-repo pure-Rust `tls_provider` + `webpki-roots`), host OS stats,
 //! and `node:worker_threads` SMP domain spawning without adding any C/`*-sys`
 //! crates or ambient guest authority.
 
@@ -430,7 +430,7 @@ impl HostServiceBroker {
     ) -> Self {
         Self {
             start,
-            provider: Arc::new(oxitls_rustcrypto_provider::provider()),
+            provider: Arc::new(crate::tls_provider::provider()),
             tls_sessions: HashMap::new(),
             next_tls_id: 1,
             zlib_sessions: HashMap::new(),

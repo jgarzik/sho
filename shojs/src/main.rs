@@ -1,4 +1,5 @@
 mod service;
+mod tls_provider;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
