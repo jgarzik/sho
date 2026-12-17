@@ -11,8 +11,8 @@
 
 use crate::builtins::{map_get, map_set, set_add, set_delete, set_has};
 use crate::gc::{
-    IteratorHelperData, IteratorHelperKind, IteratorHelperState, JsFunction, JsObject, MapData,
-    ObjectKind, PromiseCombinatorMode, PropertyAttrs, SetData,
+    IteratorHelperData, IteratorHelperKind, IteratorHelperState, JsFunction, JsObject, ObjectKind,
+    PromiseCombinatorMode, PropertyAttrs,
 };
 use crate::intern::{
     SYM_CONSTRUCTOR, SYM_MESSAGE, SYM_NEXT, SYM_THEN, SYM_WK_ITERATOR, SYM_WK_TO_STRING_TAG,
@@ -276,7 +276,7 @@ pub fn map_group_by(rt: &mut Runtime, items: JsValue, callbackfn: JsValue) -> Js
             return Err(JsThrow);
         }
         let mut map_obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
-        map_obj.kind = ObjectKind::Map(MapData::default());
+        map_obj.kind = ObjectKind::Map(Box::default());
         let map_ref = rt.heap.alloc_object(map_obj);
         let map_val = JsValue::from_object(map_ref);
         if rt.shadow.push(map_val).is_none() {
@@ -517,39 +517,39 @@ pub fn promise_combinator(
             CombinatorKind::AllSettled => {
                 let on_ful = rt.heap.alloc_object(JsObject::new_function(
                     Some(rt.intrinsics.function_proto),
-                    JsFunction::PromiseAllElement {
+                    JsFunction::PromiseAllElement(Box::new(crate::gc::PromiseAllElementData {
                         values: values_ref,
                         remaining_cell,
                         index,
                         resolve,
                         already_called,
                         mode: PromiseCombinatorMode::AllSettledFulfill,
-                    },
+                    })),
                 ));
                 let on_rej = rt.heap.alloc_object(JsObject::new_function(
                     Some(rt.intrinsics.function_proto),
-                    JsFunction::PromiseAllElement {
+                    JsFunction::PromiseAllElement(Box::new(crate::gc::PromiseAllElementData {
                         values: values_ref,
                         remaining_cell,
                         index,
                         resolve,
                         already_called,
                         mode: PromiseCombinatorMode::AllSettledReject,
-                    },
+                    })),
                 ));
                 (JsValue::from_object(on_ful), JsValue::from_object(on_rej))
             }
             CombinatorKind::Any => {
                 let on_rej = rt.heap.alloc_object(JsObject::new_function(
                     Some(rt.intrinsics.function_proto),
-                    JsFunction::PromiseAllElement {
+                    JsFunction::PromiseAllElement(Box::new(crate::gc::PromiseAllElementData {
                         values: values_ref,
                         remaining_cell,
                         index,
                         resolve: reject,
                         already_called,
                         mode: PromiseCombinatorMode::AnyReject,
-                    },
+                    })),
                 ));
                 (resolve, JsValue::from_object(on_rej))
             }
@@ -721,7 +721,7 @@ fn get_keys_iterator(rt: &mut Runtime, rec: &SetRecord) -> JsResult<(JsValue, Js
 
 fn alloc_empty_set(rt: &mut Runtime) -> GcRef {
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
-    obj.kind = ObjectKind::Set(SetData::default());
+    obj.kind = ObjectKind::Set(Box::default());
     rt.heap.alloc_object(obj)
 }
 

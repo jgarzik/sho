@@ -6,7 +6,7 @@
 //! (`Proxy.revocable`), callable/constructable proxies, and all 13 `Reflect.*`
 //! static operations.
 
-use std::collections::HashSet;
+use crate::fxhash::FxHashSet as HashSet;
 
 use crate::builtins::{
     alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, push_array_elem,
@@ -907,7 +907,8 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
         rt.root_push(trap_res)?;
         let raw_list = create_list_from_array_like(rt, trap_res)?;
         let mut trap_keys = Vec::with_capacity(raw_list.len());
-        let mut seen: HashSet<SymId> = HashSet::with_capacity(raw_list.len());
+        let mut seen: HashSet<SymId> =
+            HashSet::with_capacity_and_hasher(raw_list.len(), Default::default());
         for item in raw_list {
             let sym = if item.is_string() {
                 let s = rt.heap.get_string(item.as_string_ref().unwrap()).clone();

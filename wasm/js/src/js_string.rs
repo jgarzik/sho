@@ -553,6 +553,27 @@ impl Ord for JsString {
     }
 }
 
+impl std::hash::Hash for JsString {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Hash length + UTF-16 code units identically across Ascii and Utf16
+        // so `a == b => hash(a) == hash(b)` holds unconditionally.
+        self.utf16_len().hash(state);
+        match self {
+            Self::Ascii(s) => {
+                for &b in s.as_bytes() {
+                    u16::from(b).hash(state);
+                }
+            }
+            Self::Utf16(units) => {
+                for &u in units {
+                    u.hash(state);
+                }
+            }
+        }
+    }
+}
+
 impl From<String> for JsString {
     #[inline]
     fn from(s: String) -> Self {

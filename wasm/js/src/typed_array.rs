@@ -609,7 +609,7 @@ fn encode_num_to_bytes(kind: TypedArrayKind, n: f64) -> [u8; 8] {
 /// Reads element `index` of a `TypedArray` as a `JsValue` (returns `UNDEFINED` if OOB/detached).
 pub fn read_typed_array_elem(rt: &mut Runtime, ta_ref: GcRef, index: usize) -> JsValue {
     let ta = match &rt.heap.get_object(ta_ref).kind {
-        ObjectKind::TypedArray(d) => *d,
+        ObjectKind::TypedArray(d) => **d,
         _ => return JsValue::UNDEFINED,
     };
     let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
@@ -668,7 +668,7 @@ pub fn write_typed_array_elem(
     val: JsValue,
 ) -> JsResult<()> {
     let ta = match &rt.heap.get_object(ta_ref).kind {
-        ObjectKind::TypedArray(d) => *d,
+        ObjectKind::TypedArray(d) => **d,
         _ => return Ok(()),
     };
     let size = ta.kind.elem_size();
@@ -777,11 +777,11 @@ fn alloc_shared_array_buffer(
     }
     data.resize(byte_len, 0);
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.shared_array_buffer_proto));
-    obj.kind = ObjectKind::SharedArrayBuffer(SharedArrayBufferData {
+    obj.kind = ObjectKind::SharedArrayBuffer(Box::new(SharedArrayBufferData {
         data,
         max_byte_length: max_byte_len,
         growable,
-    });
+    }));
     Ok(rt.heap.alloc_object(obj))
 }
 
@@ -810,13 +810,13 @@ fn alloc_array_buffer_with_max(
     }
     data.resize(byte_len, 0);
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-    obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+    obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
         data,
         max_byte_length: max_byte_len,
         resizable,
         detached: false,
         wasm_memory: None,
-    });
+    }));
     Ok(rt.heap.alloc_object(obj))
 }
 
@@ -834,13 +834,13 @@ fn alloc_typed_array_ex(
 ) -> GcRef {
     let proto = rt.intrinsics.typed_array_protos[kind.intrinsic_index()];
     let mut obj = JsObject::new_ordinary(Some(proto));
-    obj.kind = ObjectKind::TypedArray(TypedArrayData {
+    obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
         buffer,
         kind,
         byte_offset,
         length,
         auto_length,
-    });
+    }));
     rt.heap.alloc_object(obj)
 }
 
@@ -909,9 +909,9 @@ fn require_any_buffer(rt: &mut Runtime, v: JsValue) -> JsResult<GcRef> {
 
 fn require_data_view(rt: &mut Runtime, v: JsValue) -> JsResult<DataViewData> {
     if let Some(r) = v.as_object_ref()
-        && let ObjectKind::DataView(dv) = rt.heap.get_object(r).kind
+        && let ObjectKind::DataView(dv) = &rt.heap.get_object(r).kind
     {
-        return Ok(dv);
+        return Ok(**dv);
     }
     rt.throw_type_error("Method called on incompatible DataView receiver");
     Err(JsThrow)
@@ -919,9 +919,9 @@ fn require_data_view(rt: &mut Runtime, v: JsValue) -> JsResult<DataViewData> {
 
 fn require_typed_array_raw(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef, TypedArrayData)> {
     if let Some(r) = v.as_object_ref()
-        && let ObjectKind::TypedArray(ta) = rt.heap.get_object(r).kind
+        && let ObjectKind::TypedArray(ta) = &rt.heap.get_object(r).kind
     {
-        return Ok((r, ta));
+        return Ok((r, **ta));
     }
     rt.throw_type_error("this is not a TypedArray");
     Err(JsThrow)
@@ -1081,7 +1081,8 @@ fn construct_typed_array(
     }
 
     // Case B: `new TypedArray(typedArray)`
-    if let ObjectKind::TypedArray(src_ta) = rt.heap.get_object(first_ref).kind {
+    if let ObjectKind::TypedArray(src_ta_box) = &rt.heap.get_object(first_ref).kind {
+        let src_ta = **src_ta_box;
         let Some(len) = typed_array_live_len(&rt.heap, src_ta) else {
             rt.throw_type_error("Source TypedArray is detached or out of bounds");
             return Err(JsThrow);
@@ -1323,13 +1324,13 @@ pub fn call_typed_array_native(
                 };
             data.resize(new_len, 0);
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-            obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+            obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
                 data,
                 max_byte_length: new_max,
                 resizable: new_resizable,
                 detached: false,
                 wasm_memory: None,
-            });
+            }));
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
         NativeFn::ArrayBufferProtoSlice => {
@@ -1417,12 +1418,12 @@ pub fn call_typed_array_native(
                 (ab_len - offset, is_res)
             };
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.data_view_proto));
-            obj.kind = ObjectKind::DataView(DataViewData {
+            obj.kind = ObjectKind::DataView(Box::new(DataViewData {
                 buffer: ab_ref,
                 byte_offset: offset,
                 byte_length: view_len,
                 auto_length,
-            });
+            }));
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
         NativeFn::DataViewProtoBuffer => {
@@ -1725,7 +1726,7 @@ pub fn call_typed_array_native(
         }
         NativeFn::TypedArrayProtoToStringTag => {
             if let Some(r) = this_arg.as_object_ref()
-                && let ObjectKind::TypedArray(ta) = rt.heap.get_object(r).kind
+                && let ObjectKind::TypedArray(ta) = &rt.heap.get_object(r).kind
             {
                 return Ok(rt.alloc_string(ta.kind.name().to_owned()));
             }
@@ -1751,8 +1752,9 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             if let Some(src_ref) = src.as_object_ref()
-                && let ObjectKind::TypedArray(mut src_ta) = rt.heap.get_object(src_ref).kind
+                && let ObjectKind::TypedArray(src_ta_box) = &rt.heap.get_object(src_ref).kind
             {
+                let mut src_ta = **src_ta_box;
                 let Some(src_live) = typed_array_live_len(&rt.heap, src_ta) else {
                     rt.throw_type_error("Source ArrayBuffer is detached or out of bounds");
                     return Err(JsThrow);
@@ -2928,10 +2930,11 @@ fn validate_waitable_typed_array(
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
     };
-    let ObjectKind::TypedArray(ta) = rt.heap.get_object(r).kind else {
+    let ObjectKind::TypedArray(ta) = &rt.heap.get_object(r).kind else {
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
     };
+    let ta = **ta;
     if !matches!(ta.kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
         rt.throw_type_error("Atomics wait/notify requires Int32Array or BigInt64Array");
         return Err(JsThrow);
@@ -2957,10 +2960,11 @@ fn validate_integer_typed_array(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
     };
-    let ObjectKind::TypedArray(ta) = rt.heap.get_object(r).kind else {
+    let ObjectKind::TypedArray(ta) = &rt.heap.get_object(r).kind else {
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
     };
+    let ta = **ta;
     if matches!(
         ta.kind,
         TypedArrayKind::Uint8Clamped

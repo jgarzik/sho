@@ -46,13 +46,13 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
     let len = data.len();
     let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-    ab_obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+    ab_obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
         data,
         max_byte_length: len,
         resizable: false,
         detached: false,
         wasm_memory: None,
-    });
+    }));
     let ab_ref = rt.heap.alloc_object(ab_obj);
     let saved = rt.shadow.sp();
     if rt.shadow.push(JsValue::from_object(ab_ref)).is_none() {
@@ -61,13 +61,13 @@ pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsV
     }
     let proto = rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()];
     let mut ta_obj = JsObject::new_ordinary(Some(proto));
-    ta_obj.kind = ObjectKind::TypedArray(TypedArrayData {
+    ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
         buffer: ab_ref,
         kind: TypedArrayKind::Uint8,
         byte_offset: 0,
         length: len,
         auto_length: false,
-    });
+    }));
     let ta_ref = rt.heap.alloc_object(ta_obj);
     rt.shadow.pop_to(saved);
     Ok(JsValue::from_object(ta_ref))
@@ -79,7 +79,7 @@ pub(crate) fn extract_bytes(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>>
     if let Some(r) = val.as_object_ref() {
         match &rt.heap.get_object(r).kind {
             ObjectKind::TypedArray(ta) => {
-                let ta = *ta;
+                let ta = **ta;
                 let Some(len) = typed_array_live_len(&rt.heap, ta) else {
                     return Ok(Vec::new());
                 };
@@ -98,7 +98,7 @@ pub(crate) fn extract_bytes(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>>
                 return Ok(bytes);
             }
             ObjectKind::DataView(dv) => {
-                let dv = *dv;
+                let dv = **dv;
                 let bytes = match &rt.heap.get_object(dv.buffer).kind {
                     ObjectKind::ArrayBuffer(ab) if !ab.detached => {
                         let end = if dv.auto_length {
@@ -145,7 +145,7 @@ fn write_into_js_bytes(
     };
     let (buf_ref, base, cap) = match &rt.heap.get_object(r).kind {
         ObjectKind::TypedArray(ta) => {
-            let ta = *ta;
+            let ta = **ta;
             let len = typed_array_live_len(&rt.heap, ta).unwrap_or(0);
             (ta.buffer, ta.byte_offset, len * ta.kind.elem_size())
         }
@@ -1518,7 +1518,7 @@ fn target_js_byte_len(rt: &Runtime, target: JsValue) -> Option<usize> {
     let r = target.as_object_ref()?;
     match &rt.heap.get_object(r).kind {
         ObjectKind::TypedArray(ta) => {
-            let ta = *ta;
+            let ta = **ta;
             Some(typed_array_live_len(&rt.heap, ta).unwrap_or(0) * ta.kind.elem_size())
         }
         ObjectKind::ArrayBuffer(ab) if !ab.detached => Some(ab.data.len()),
@@ -3797,8 +3797,8 @@ fn b_vm_run_in_context(
     // Root `saved_global` and every value inside `saved_lex` across GC while
     // `rt.global_obj` / `rt.global_lex` are temporarily swapped.
     let _ = rt.shadow.push(JsValue::from_object(saved_global));
-    for &(_, v, _) in &saved_lex {
-        if v.as_gc_ref().is_some() {
+    for &(v, _) in saved_lex.values() {
+        if v.as_gc_root().is_some() {
             let _ = rt.shadow.push(v);
         }
     }

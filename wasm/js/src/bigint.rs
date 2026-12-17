@@ -12,7 +12,7 @@ pub const MAX_BIGINT_BITS: u64 = 1_048_576;
 /// little-endian base-`2^32` limbs.
 ///
 /// Invariant: no trailing zero limbs; zero has `neg == false && limbs.is_empty()`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JsBigInt {
     neg: bool,
     limbs: Vec<u32>,

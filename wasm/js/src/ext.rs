@@ -7,7 +7,7 @@
 //! script checkpoints.
 
 use crate::runtime::Runtime;
-use crate::value::{GcRef, JsResult, JsValue, SymId};
+use crate::value::{GcRef, GcRoot, JsResult, JsValue, SymId};
 
 /// Registered host object class identifier returned by [`Runtime::register_host_class`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,25 +43,25 @@ pub enum HostPropResult<T> {
 /// Tracing sink passed to [`HostClassOps::trace`] and [`HostRuntimeHooks::on_gc_trace`]
 /// during the mark phase of garbage collection.
 pub struct HostTracer<'a> {
-    out: &'a mut Vec<GcRef>,
+    out: &'a mut Vec<GcRoot>,
 }
 
 impl<'a> HostTracer<'a> {
     #[inline]
-    pub(crate) fn new(out: &'a mut Vec<GcRef>) -> Self {
+    pub(crate) fn new(out: &'a mut Vec<GcRoot>) -> Self {
         Self { out }
     }
 
-    /// Marks a heap [`GcRef`] as reachable from an external host graph.
+    /// Marks an object heap [`GcRef`] as reachable from an external host graph.
     #[inline]
     pub fn mark_ref(&mut self, r: GcRef) {
-        self.out.push(r);
+        self.out.push(GcRoot::Object(r));
     }
 
     /// Marks any GC-managed reference carried inside `val`.
     #[inline]
     pub fn mark_value(&mut self, v: JsValue) {
-        if let Some(r) = v.as_gc_ref() {
+        if let Some(r) = v.as_gc_root() {
             self.out.push(r);
         }
     }
@@ -481,16 +481,16 @@ mod tests {
 
         // While externally pinned, both cyc_host and js_listener survive GC
         rt.gc_collect();
-        assert!(rt.heap.is_live(cyc_host));
-        assert!(rt.heap.is_live(js_listener_ref));
+        assert!(rt.heap.is_object_live(cyc_host));
+        assert!(rt.heap.is_object_live(js_listener_ref));
         assert!(HOST_STATE.with(|s| !s.borrow().finalized.contains(&100)));
         assert!(HOST_STATE.with(|s| s.borrow().sweep_done_count >= 1));
 
         // Drop external root: the HostObject <-> JS cycle is now collected and finalized!
         HOST_STATE.with(|s| s.borrow_mut().external_roots.clear());
         rt.gc_collect();
-        assert!(!rt.heap.is_live(cyc_host));
-        assert!(!rt.heap.is_live(js_listener_ref));
+        assert!(!rt.heap.is_object_live(cyc_host));
+        assert!(!rt.heap.is_object_live(js_listener_ref));
         assert!(HOST_STATE.with(|s| s.borrow().finalized.contains(&100)));
 
         // 4. Microtask / script checkpoint hook (with re-entrancy guard)

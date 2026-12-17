@@ -1,18 +1,20 @@
 //! Core ECMAScript runtime: realm intrinsics, tracing GC root management,
 //! prototype/descriptor property semantics, coercions, operators, and calls.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::builtins;
 use crate::ext::{
     HostClassId, HostClassOps, HostFnCallback, HostFnId, HostObjectData, HostPropResult,
     HostRuntimeHooks, HostTracer,
 };
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{
     AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData,
-    GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
-    ObjectKind, PrivateKind, PrivateNameData, PrivateStorage, PromiseData, PromiseReaction,
-    PromiseState, PropertyAttrs, RegExpData, ShadowStack, ShapeTable, SuspendKind, WeakKey,
+    DICT_MODE_THRESHOLD, GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction,
+    JsObject, NativeFn, ObjectKind, PrivateKind, PrivateNameData, PrivateStorage, PromiseData,
+    PromiseFinallyThunkData, PromiseReaction, PromiseState, PropertyAttrs, RegExpData, ShadowStack,
+    ShapeTable, SuspendKind, WeakKey,
 };
 use crate::host::{call_compiled_js, host_module_unload};
 use crate::intern::{
@@ -24,7 +26,7 @@ use crate::intern::{
 };
 use crate::js_string::JsString;
 use crate::value::{
-    GcRef, JsResult, JsThrow, JsValue, SymId, TAG_BIGINT, TAG_BOOL, TAG_EMPTY, TAG_NULL,
+    GcRef, GcRoot, JsResult, JsThrow, JsValue, SymId, TAG_BIGINT, TAG_BOOL, TAG_EMPTY, TAG_NULL,
     TAG_OBJECT, TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED, format_number, number_to_array_index,
     parse_array_index_str, string_to_number, to_int32, to_uint32,
 };
@@ -260,8 +262,8 @@ pub struct Intrinsics {
 }
 
 impl Intrinsics {
-    fn all_roots(&self) -> Vec<GcRef> {
-        let mut out = vec![
+    fn trace_roots(&self, out: &mut Vec<GcRoot>) {
+        let refs = [
             self.object_proto,
             self.function_proto,
             self.array_proto,
@@ -340,9 +342,9 @@ impl Intrinsics {
             self.temporal_plain_month_day_proto,
             self.temporal_zoned_date_time_proto,
         ];
-        out.extend_from_slice(&self.typed_array_protos);
-        out.extend_from_slice(&self.typed_array_ctors);
-        out
+        out.extend(refs.into_iter().map(GcRoot::Object));
+        out.extend(self.typed_array_protos.into_iter().map(GcRoot::Object));
+        out.extend(self.typed_array_ctors.into_iter().map(GcRoot::Object));
     }
 }
 
@@ -366,7 +368,7 @@ pub struct Runtime {
     pub symbol_registry_rev: HashMap<u32, String>,
     /// Global lexical bindings (`let` / `const` / `class` declared at top-level
     /// script scope, distinct from `var` properties on `globalThis`).
-    pub global_lex: Vec<(SymId, JsValue, bool)>,
+    pub global_lex: HashMap<SymId, (JsValue, bool)>,
     /// FIFO ECMAScript Promise microtask job queue.
     pub microtasks: VecDeque<Microtask>,
     /// Active macrotask timers scheduled by `setTimeout` / `setInterval` (GC-rooted).
@@ -788,9 +790,9 @@ impl Runtime {
             call_depth: 0,
             next_symbol_id: FIRST_USER_SYMBOL_ID,
             symbol_descriptions,
-            symbol_registry: HashMap::new(),
-            symbol_registry_rev: HashMap::new(),
-            global_lex: Vec::new(),
+            symbol_registry: HashMap::default(),
+            symbol_registry_rev: HashMap::default(),
+            global_lex: HashMap::default(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
             next_timer_id: 1,
@@ -799,8 +801,8 @@ impl Runtime {
             scripts: Vec::new(),
             active_scripts: Vec::new(),
             new_target_stack: Vec::new(),
-            module_sources: HashMap::new(),
-            module_records: HashMap::new(),
+            module_sources: HashMap::default(),
+            module_records: HashMap::default(),
             module_stack: Vec::new(),
             script_base_spec: None,
             shadow_realms: Vec::new(),
@@ -815,16 +817,16 @@ impl Runtime {
             async_waiters: Vec::new(),
             wasm_externrefs: Vec::new(),
             wasm_externref_free: Vec::new(),
-            wasm_externref_index: HashMap::new(),
+            wasm_externref_index: HashMap::default(),
             wasm_externref_pins: Vec::new(),
             wasm_import_threw: false,
-            wasm_funcref_wrappers: HashMap::new(),
-            wasm_modules: HashMap::new(),
-            wasm_import_callbacks: HashMap::new(),
+            wasm_funcref_wrappers: HashMap::default(),
+            wasm_modules: HashMap::default(),
+            wasm_import_callbacks: HashMap::default(),
             next_wasm_cb_id: 1,
-            wasm_host_memories: HashMap::new(),
-            wasm_host_tables: HashMap::new(),
-            wasm_host_globals: HashMap::new(),
+            wasm_host_memories: HashMap::default(),
+            wasm_host_tables: HashMap::default(),
+            wasm_host_globals: HashMap::default(),
             host_classes: Vec::new(),
             host_fns: Vec::new(),
             host_hooks: HostRuntimeHooks::default(),
@@ -867,7 +869,7 @@ impl Runtime {
     }
 
     #[inline]
-    fn maybe_gc_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRef]) {
+    fn maybe_gc_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRoot]) {
         if self.gc_inhibit == 0 && self.heap.should_collect() {
             self.gc_collect_with_extra(extra_vals, extra_refs);
         }
@@ -969,7 +971,7 @@ impl Runtime {
         proto: Option<GcRef>,
     ) -> GcRef {
         if let Some(p) = proto {
-            self.maybe_gc_with_extra(&[], &[p]);
+            self.maybe_gc_with_extra(&[], &[GcRoot::Object(p)]);
         } else {
             self.maybe_gc();
         }
@@ -1051,8 +1053,12 @@ impl Runtime {
         data: HostObjectData,
         key: SymId,
     ) -> JsResult<Option<JsValue>> {
-        let shape = self.heap.get_object(obj_ref).shape;
-        if self.shapes.lookup(shape, key).is_some() {
+        if self
+            .heap
+            .get_object(obj_ref)
+            .lookup_prop(&self.shapes, key)
+            .is_some()
+        {
             return Ok(None);
         }
         let ops = match self.host_classes.get(data.class_id.0 as usize) {
@@ -1211,76 +1217,76 @@ impl Runtime {
         self.gc_collect_with_extra(&[], &[])
     }
 
-    fn gc_collect_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRef]) -> usize {
+    fn gc_collect_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRoot]) -> usize {
         let mut roots = Vec::with_capacity(
-            self.shadow.sp() + self.global_lex.len() + extra_vals.len() + extra_refs.len() + 32,
+            self.shadow.sp() + self.global_lex.len() + extra_vals.len() + extra_refs.len() + 128,
         );
-        roots.push(self.global_obj);
-        roots.extend_from_slice(&self.intrinsics.all_roots());
-        if let Some(r) = self.pending_exception.as_gc_ref() {
+        roots.push(GcRoot::Object(self.global_obj));
+        self.intrinsics.trace_roots(&mut roots);
+        if let Some(r) = self.pending_exception.as_gc_root() {
             roots.push(r);
         }
         self.shadow.for_each_active(|v| {
-            if let Some(r) = v.as_gc_ref() {
+            if let Some(r) = v.as_gc_root() {
                 roots.push(r);
             }
         });
-        for &(_, v, _) in &self.global_lex {
-            if let Some(r) = v.as_gc_ref() {
+        for &(v, _) in self.global_lex.values() {
+            if let Some(r) = v.as_gc_root() {
                 roots.push(r);
             }
         }
         for script in self.scripts.iter().flatten() {
-            roots.extend_from_slice(&script.const_strings);
-            roots.extend_from_slice(&script.const_bigints);
+            roots.extend(script.const_strings.iter().copied().map(GcRoot::String));
+            roots.extend(script.const_bigints.iter().copied().map(GcRoot::BigInt));
             for (cooked, raw, cached) in &script.template_sites {
-                for r in cooked.iter().flatten() {
-                    roots.push(*r);
+                for &r in cooked.iter().flatten() {
+                    roots.push(GcRoot::String(r));
                 }
-                roots.extend_from_slice(raw);
-                if let Some(c) = cached {
-                    roots.push(*c);
+                roots.extend(raw.iter().copied().map(GcRoot::String));
+                if let Some(c) = *cached {
+                    roots.push(GcRoot::Object(c));
                 }
             }
             for &(env_r, _) in &script.import_cells {
-                roots.push(env_r);
+                roots.push(GcRoot::Env(env_r));
             }
-            roots.extend_from_slice(&script.import_namespaces);
+            roots.extend(script.import_namespaces.iter().copied().map(GcRoot::Object));
             if let Some(m) = script.module_meta {
-                roots.push(m);
+                roots.push(GcRoot::Object(m));
             }
         }
         for rec in self.module_records.values() {
             if let Some(e) = rec.env {
-                roots.push(e);
+                roots.push(GcRoot::Env(e));
             }
             if let Some(ns) = rec.namespace_obj {
-                roots.push(ns);
+                roots.push(GcRoot::Object(ns));
             }
             if let Some(m) = rec.meta_obj {
-                roots.push(m);
+                roots.push(GcRoot::Object(m));
             }
-            if let Some(err) = rec.error.as_gc_ref() {
+            if let Some(err) = rec.error.as_gc_root() {
                 roots.push(err);
             }
         }
         for &nt in &self.new_target_stack {
-            if let Some(r) = nt.as_gc_ref() {
+            if let Some(r) = nt.as_gc_root() {
                 roots.push(r);
             }
         }
-        for r in self.realm_exports.iter().flatten() {
-            roots.push(*r);
+        for &r in self.realm_exports.iter().flatten() {
+            roots.push(GcRoot::Object(r));
         }
         if !self.wasm_externrefs.is_empty() {
             if let Ok(live_ids) = crate::host::host_wasm_externref_live_ids() {
-                let mut live_set: std::collections::HashSet<u64> = live_ids.into_iter().collect();
+                let mut live_set: HashSet<u64> = live_ids.into_iter().collect();
                 live_set.extend(self.wasm_externref_pins.iter().copied());
                 for (idx, slot) in self.wasm_externrefs.iter_mut().enumerate() {
                     if let Some(v) = *slot {
                         let id = (idx as u64) + 1;
                         if live_set.contains(&id) {
-                            if let Some(r) = v.as_gc_ref() {
+                            if let Some(r) = v.as_gc_root() {
                                 roots.push(r);
                             }
                         } else {
@@ -1292,7 +1298,7 @@ impl Runtime {
                 }
             } else {
                 for v in self.wasm_externrefs.iter().flatten() {
-                    if let Some(r) = v.as_gc_ref() {
+                    if let Some(r) = v.as_gc_root() {
                         roots.push(r);
                     }
                 }
@@ -1301,16 +1307,16 @@ impl Runtime {
         for job in &self.microtasks {
             match job {
                 Microtask::Reaction { reaction, argument } => {
-                    if let Some(r) = reaction.resolve.as_gc_ref() {
+                    if let Some(r) = reaction.resolve.as_gc_root() {
                         roots.push(r);
                     }
-                    if let Some(r) = reaction.reject.as_gc_ref() {
+                    if let Some(r) = reaction.reject.as_gc_root() {
                         roots.push(r);
                     }
-                    if let Some(r) = reaction.handler.as_gc_ref() {
+                    if let Some(r) = reaction.handler.as_gc_root() {
                         roots.push(r);
                     }
-                    if let Some(r) = argument.as_gc_ref() {
+                    if let Some(r) = argument.as_gc_root() {
                         roots.push(r);
                     }
                 }
@@ -1319,47 +1325,47 @@ impl Runtime {
                     thenable,
                     then_fn,
                 } => {
-                    roots.push(*promise);
-                    if let Some(r) = thenable.as_gc_ref() {
+                    roots.push(GcRoot::Object(*promise));
+                    if let Some(r) = thenable.as_gc_root() {
                         roots.push(r);
                     }
-                    if let Some(r) = then_fn.as_gc_ref() {
+                    if let Some(r) = then_fn.as_gc_root() {
                         roots.push(r);
                     }
                 }
                 Microtask::Callback(cb) => {
-                    if let Some(r) = cb.as_gc_ref() {
+                    if let Some(r) = cb.as_gc_root() {
                         roots.push(r);
                     }
                 }
                 Microtask::FinalizationCleanup(fr) => {
-                    roots.push(*fr);
+                    roots.push(GcRoot::Object(*fr));
                 }
             }
         }
         for &wk in &self.kept_objects {
             if let WeakKey::Object(r) = wk {
-                roots.push(r);
+                roots.push(GcRoot::Object(r));
             }
         }
         for w in &self.async_waiters {
-            roots.push(w.buffer);
-            if let Some(r) = w.resolve_fn.as_gc_ref() {
+            roots.push(GcRoot::Object(w.buffer));
+            if let Some(r) = w.resolve_fn.as_gc_root() {
                 roots.push(r);
             }
         }
         for t in &self.timers {
-            if let Some(r) = t.callback.as_gc_ref() {
+            if let Some(r) = t.callback.as_gc_root() {
                 roots.push(r);
             }
             for &a in &t.args {
-                if let Some(r) = a.as_gc_ref() {
+                if let Some(r) = a.as_gc_root() {
                     roots.push(r);
                 }
             }
         }
         for &v in extra_vals {
-            if let Some(r) = v.as_gc_ref() {
+            if let Some(r) = v.as_gc_root() {
                 roots.push(r);
             }
         }
@@ -1435,17 +1441,18 @@ impl Runtime {
             self.wasm_import_callbacks.remove(&cb_id);
         }
         self.wasm_funcref_wrappers
-            .retain(|_, &mut r| self.heap.is_live(r));
-        self.wasm_modules.retain(|_, &mut r| self.heap.is_live(r));
+            .retain(|_, &mut r| self.heap.is_object_live(r));
+        self.wasm_modules
+            .retain(|_, &mut r| self.heap.is_object_live(r));
         self.wasm_host_memories
-            .retain(|_, &mut r| self.heap.is_live(r));
+            .retain(|_, &mut r| self.heap.is_object_live(r));
         self.wasm_host_tables
-            .retain(|_, &mut r| self.heap.is_live(r));
+            .retain(|_, &mut r| self.heap.is_object_live(r));
         self.wasm_host_globals
-            .retain(|_, &mut r| self.heap.is_live(r));
+            .retain(|_, &mut r| self.heap.is_object_live(r));
         if let Some(node) = self.node.as_mut() {
             node.vm_lex_envs
-                .retain(|&sandbox_ref, _| self.heap.is_live(sandbox_ref));
+                .retain(|&sandbox_ref, _| self.heap.is_object_live(sandbox_ref));
         }
         self.unload_dead_scripts();
         freed
@@ -1494,7 +1501,7 @@ impl Runtime {
 
     pub fn alloc_object_with_proto(&mut self, proto: Option<GcRef>) -> GcRef {
         if let Some(p) = proto {
-            self.maybe_gc_with_extra(&[], &[p]);
+            self.maybe_gc_with_extra(&[], &[GcRoot::Object(p)]);
         } else {
             self.maybe_gc();
         }
@@ -1512,7 +1519,7 @@ impl Runtime {
 
     pub fn alloc_env(&mut self, parent: Option<GcRef>, count: usize) -> GcRef {
         if let Some(p) = parent {
-            self.maybe_gc_with_extra(&[], &[p]);
+            self.maybe_gc_with_extra(&[], &[GcRoot::Env(p)]);
         } else {
             self.maybe_gc();
         }
@@ -1572,7 +1579,7 @@ impl Runtime {
         name: &str,
     ) -> GcRef {
         if let Some(e) = env {
-            self.maybe_gc_with_extra(&[], &[e]);
+            self.maybe_gc_with_extra(&[], &[GcRoot::Env(e)]);
         } else {
             self.maybe_gc();
         }
@@ -1730,7 +1737,30 @@ impl Runtime {
             .interner
             .try_get(key)
             .is_some_and(|s| parse_array_index_str(s).is_some());
-        let shape = self.heap.get_object(obj_ref).shape;
+        let (is_dict, shape) = {
+            let obj = self.heap.get_object(obj_ref);
+            (obj.is_dict(), obj.shape)
+        };
+        if is_dict {
+            let obj = self.heap.get_object_mut(obj_ref);
+            let dict = obj.dict.as_deref_mut().expect("dict mode");
+            if let Some(prop) = dict.lookup(key) {
+                if prop.attrs != attrs {
+                    dict.reconfigure(key, attrs);
+                }
+                obj.slots[prop.slot as usize] = val;
+            } else {
+                let slot = dict.add(key, attrs);
+                if slot >= obj.slots.len() {
+                    obj.slots.resize(slot + 1, JsValue::EMPTY);
+                }
+                obj.slots[slot] = val;
+            }
+            if is_index {
+                obj.has_index_props = true;
+            }
+            return;
+        }
         if let Some(prop) = self.shapes.lookup(shape, key) {
             let new_shape = if prop.attrs == attrs {
                 shape
@@ -1740,6 +1770,16 @@ impl Runtime {
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
             obj.slots[prop.slot as usize] = val;
+            if is_index {
+                obj.has_index_props = true;
+            }
+        } else if self.shapes.get(shape).props.len() >= DICT_MODE_THRESHOLD {
+            let obj = self.heap.get_object_mut(obj_ref);
+            let slot = obj.to_dict_mode(&self.shapes).add(key, attrs);
+            if slot >= obj.slots.len() {
+                obj.slots.resize(slot + 1, JsValue::EMPTY);
+            }
+            obj.slots[slot] = val;
             if is_index {
                 obj.has_index_props = true;
             }
@@ -1770,7 +1810,61 @@ impl Runtime {
             .try_get(key)
             .is_some_and(|s| parse_array_index_str(s).is_some());
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
-        let shape = self.heap.get_object(obj_ref).shape;
+        let (is_dict, shape) = {
+            let obj = self.heap.get_object(obj_ref);
+            (obj.is_dict(), obj.shape)
+        };
+        if is_dict {
+            let existing = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, key);
+            if let Some(prop) = existing {
+                let existing_acc =
+                    self.heap.get_object(obj_ref).slots[prop.slot as usize].as_accessor_ref();
+                if let Some(acc_ref) = existing_acc {
+                    let obj = self.heap.get_object_mut(obj_ref);
+                    if prop.attrs != acc_attrs {
+                        obj.dict
+                            .as_deref_mut()
+                            .expect("dict mode")
+                            .reconfigure(key, acc_attrs);
+                    }
+                    if is_index {
+                        obj.has_index_props = true;
+                    }
+                    self.heap.set_accessor(acc_ref, getter, setter);
+                } else {
+                    self.maybe_gc_with_extra(&[getter, setter], &[GcRoot::Object(obj_ref)]);
+                    let acc_ref = self.heap.alloc_accessor(getter, setter);
+                    let obj = self.heap.get_object_mut(obj_ref);
+                    if prop.attrs != acc_attrs {
+                        obj.dict
+                            .as_deref_mut()
+                            .expect("dict mode")
+                            .reconfigure(key, acc_attrs);
+                    }
+                    obj.slots[prop.slot as usize] = JsValue::from_accessor(acc_ref);
+                    if is_index {
+                        obj.has_index_props = true;
+                    }
+                }
+            } else {
+                self.maybe_gc_with_extra(&[getter, setter], &[GcRoot::Object(obj_ref)]);
+                let acc_ref = self.heap.alloc_accessor(getter, setter);
+                let obj = self.heap.get_object_mut(obj_ref);
+                let slot = obj
+                    .dict
+                    .as_deref_mut()
+                    .expect("dict mode")
+                    .add(key, acc_attrs);
+                if slot >= obj.slots.len() {
+                    obj.slots.resize(slot + 1, JsValue::EMPTY);
+                }
+                obj.slots[slot] = JsValue::from_accessor(acc_ref);
+                if is_index {
+                    obj.has_index_props = true;
+                }
+            }
+            return;
+        }
         if let Some(prop) = self.shapes.lookup(shape, key) {
             let new_shape = if prop.attrs == acc_attrs {
                 shape
@@ -1787,7 +1881,7 @@ impl Runtime {
                 }
                 self.heap.set_accessor(acc_ref, getter, setter);
             } else {
-                self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
+                self.maybe_gc_with_extra(&[getter, setter], &[GcRoot::Object(obj_ref)]);
                 let acc_ref = self.heap.alloc_accessor(getter, setter);
                 let obj = self.heap.get_object_mut(obj_ref);
                 obj.shape = new_shape;
@@ -1796,8 +1890,20 @@ impl Runtime {
                     obj.has_index_props = true;
                 }
             }
+        } else if self.shapes.get(shape).props.len() >= DICT_MODE_THRESHOLD {
+            self.maybe_gc_with_extra(&[getter, setter], &[GcRoot::Object(obj_ref)]);
+            let acc_ref = self.heap.alloc_accessor(getter, setter);
+            let obj = self.heap.get_object_mut(obj_ref);
+            let slot = obj.to_dict_mode(&self.shapes).add(key, acc_attrs);
+            if slot >= obj.slots.len() {
+                obj.slots.resize(slot + 1, JsValue::EMPTY);
+            }
+            obj.slots[slot] = JsValue::from_accessor(acc_ref);
+            if is_index {
+                obj.has_index_props = true;
+            }
         } else {
-            self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
+            self.maybe_gc_with_extra(&[getter, setter], &[GcRoot::Object(obj_ref)]);
             let acc_ref = self.heap.alloc_accessor(getter, setter);
             let (new_shape, slot) = self.shapes.transition_add(shape, key, acc_attrs);
             let obj = self.heap.get_object_mut(obj_ref);
@@ -2056,11 +2162,11 @@ impl Runtime {
                     HostPropResult::NotHandled => {}
                 }
             }
-            let (shape, proto) = {
+            let (prop_opt, proto) = {
                 let o = self.heap.get_object(obj_ref);
-                (o.shape, o.proto)
+                (o.lookup_prop(&self.shapes, key), o.proto)
             };
-            if let Some(prop) = self.shapes.lookup(shape, key) {
+            if let Some(prop) = prop_opt {
                 let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
                 if !slot.is_special_slot() {
                     return Ok(slot);
@@ -2340,8 +2446,7 @@ impl Runtime {
         }
 
         // Check own property first.
-        let own_shape = self.heap.get_object(obj_ref).shape;
-        if let Some(prop) = self.shapes.lookup(own_shape, key) {
+        if let Some(prop) = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, key) {
             let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
             if !slot.is_special_slot() {
                 if !prop.attrs.writable() {
@@ -2435,11 +2540,11 @@ impl Runtime {
                     HostPropResult::NotHandled => {}
                 }
             }
-            let (shape, next_proto) = {
+            let (prop_opt, next_proto) = {
                 let o = self.heap.get_object(proto_ref);
-                (o.shape, o.proto)
+                (o.lookup_prop(&self.shapes, key), o.proto)
             };
-            if let Some(prop) = self.shapes.lookup(shape, key) {
+            if let Some(prop) = prop_opt {
                 let slot = self.heap.get_object(proto_ref).slots[prop.slot as usize];
                 if !slot.is_special_slot() {
                     if !prop.attrs.writable() {
@@ -2532,8 +2637,11 @@ impl Runtime {
             }
             return crate::proxy::mop_define_own_property(&mut rt, recv_ref, key, desc);
         }
-        let shape = self.heap.get_object(recv_ref).shape;
-        if let Some(prop) = self.shapes.lookup(shape, key) {
+        if let Some(prop) = self
+            .heap
+            .get_object(recv_ref)
+            .lookup_prop(&self.shapes, key)
+        {
             let slot = self.heap.get_object(recv_ref).slots[prop.slot as usize];
             if slot.as_accessor_ref().is_some() || !prop.attrs.writable() {
                 if strict {
@@ -2717,8 +2825,7 @@ impl Runtime {
                 return Ok(true);
             }
         }
-        let shape = self.heap.get_object(obj_ref).shape;
-        let Some(prop) = self.shapes.lookup(shape, key) else {
+        let Some(prop) = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, key) else {
             return Ok(true);
         };
         if !prop.attrs.configurable() {
@@ -2729,9 +2836,8 @@ impl Runtime {
             }
             return Ok(false);
         }
-        let (new_shape, deleted_slot) = self.shapes.transition_delete(shape, key);
         let obj = self.heap.get_object_mut(obj_ref);
-        obj.shape = new_shape;
+        let deleted_slot = obj.to_dict_mode(&self.shapes).delete(key);
         if let Some(s) = deleted_slot {
             obj.slots[s] = JsValue::EMPTY;
         }
@@ -2761,10 +2867,10 @@ impl Runtime {
                 return true;
             }
         }
-        if let ObjectKind::TypedArray(ta) = obj.kind
+        if let ObjectKind::TypedArray(ta) = &obj.kind
             && let Some(key_str) = self.interner.try_get(key)
             && let Some(idx) = parse_array_index_str(key_str)
-            && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
+            && idx < crate::typed_array::typed_array_effective_len(&self.heap, **ta)
         {
             return true;
         }
@@ -2776,7 +2882,7 @@ impl Runtime {
         {
             return true;
         }
-        self.shapes.lookup(obj.shape, key).is_some()
+        obj.lookup_prop(&self.shapes, key).is_some()
     }
 
     pub fn has_property_sym(&self, obj_ref: GcRef, key: SymId) -> bool {
@@ -3021,9 +3127,8 @@ impl Runtime {
             return Ok(false);
         }
         // Unwrap bound functions per ECMA-262 7.3.19 step 2.
-        if let ObjectKind::Function(JsFunction::Bound { target, .. }) =
-            self.heap.get_object(ctor_ref).kind
-        {
+        if let ObjectKind::Function(JsFunction::Bound(b)) = &self.heap.get_object(ctor_ref).kind {
+            let target = b.target;
             return self.instanceof_op(lhs, JsValue::from_object(target));
         }
         let Some(lhs_ref) = lhs.as_object_ref() else {
@@ -3130,7 +3235,7 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, **ta);
                 for i in 0..len {
                     array_indices.push(i);
                 }
@@ -3172,10 +3277,10 @@ impl Runtime {
         let obj = self.heap.get_object(obj_ref);
         let check_idx = obj.has_index_props;
         let need_dedup = !host_own_keys.is_empty() || (!idx_props.is_empty() && check_idx);
-        let mut seen: std::collections::HashSet<SymId> = if need_dedup {
+        let mut seen: HashSet<SymId> = if need_dedup {
             idx_props.iter().map(|&(_, sym)| sym).collect()
         } else {
-            std::collections::HashSet::new()
+            HashSet::default()
         };
         let mut str_props: Vec<SymId> = Vec::new();
         let mut sym_props: Vec<SymId> = Vec::new();
@@ -3196,16 +3301,15 @@ impl Runtime {
             }
         }
         let obj = self.heap.get_object(obj_ref);
-        let shape = self.shapes.get(obj.shape);
         let mut has_length_prop = need_dedup && seen.contains(&SYM_LENGTH);
-        for p in &shape.props {
+        obj.for_each_own_prop(&self.shapes, |p| {
             if obj
                 .slots
                 .get(p.slot as usize)
                 .is_some_and(|v| !v.is_empty())
             {
                 if need_dedup && !seen.insert(p.key) {
-                    continue;
+                    return;
                 }
                 if p.key == SYM_LENGTH {
                     has_length_prop = true;
@@ -3222,7 +3326,7 @@ impl Runtime {
                     str_props.push(p.key);
                 }
             }
-        }
+        });
         if idx_unsorted {
             idx_props.sort_by_key(|&(i, _)| i);
         }
@@ -3266,7 +3370,7 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, **ta);
                 for i in 0..len {
                     idx_keys.push((i, JsString::from(i.to_string())));
                 }
@@ -3300,13 +3404,12 @@ impl Runtime {
         }
 
         // Fast O(N) path for standard objects without dynamic host keys or numeric shape keys:
-        // `Shape::props` has unique keys by construction, so zero HashSet or sorting is needed.
+        // own properties have unique keys by construction, so zero HashSet or sorting is needed.
         let obj = self.heap.get_object(obj_ref);
         if host_syms.is_empty() && !obj.has_index_props {
-            let shape = self.shapes.get(obj.shape);
-            let mut keys = Vec::with_capacity(idx_keys.len() + shape.props.len());
+            let mut keys = Vec::with_capacity(idx_keys.len() + obj.prop_count(&self.shapes));
             keys.extend(idx_keys.into_iter().map(|(_, s)| s));
-            for p in &shape.props {
+            obj.for_each_own_prop(&self.shapes, |p| {
                 if p.attrs.enumerable()
                     && !p.key.is_symbol()
                     && obj
@@ -3316,14 +3419,13 @@ impl Runtime {
                 {
                     keys.push(self.interner.get_js_string(p.key));
                 }
-            }
+            });
             return Ok(keys);
         }
 
         // O(N) merge path when numeric shape keys or dynamic host keys are present.
-        let mut seen_idx: std::collections::HashSet<usize> =
-            idx_keys.iter().map(|&(i, _)| i).collect();
-        let mut seen_sym: std::collections::HashSet<SymId> = std::collections::HashSet::new();
+        let mut seen_idx: HashSet<usize> = idx_keys.iter().map(|&(i, _)| i).collect();
+        let mut seen_sym: HashSet<SymId> = HashSet::default();
         let mut str_keys: Vec<JsString> = Vec::new();
         for sym in host_syms {
             if sym.is_symbol() || !seen_sym.insert(sym) {
@@ -3339,9 +3441,8 @@ impl Runtime {
                 str_keys.push(self.interner.get_js_string(sym));
             }
         }
-        let shape = self.shapes.get(obj.shape);
         let check_idx = obj.has_index_props;
-        for p in &shape.props {
+        obj.for_each_own_prop(&self.shapes, |p| {
             if p.attrs.enumerable()
                 && !p.key.is_symbol()
                 && obj
@@ -3350,7 +3451,7 @@ impl Runtime {
                     .is_some_and(|v| !v.is_empty())
             {
                 if !seen_sym.insert(p.key) {
-                    continue;
+                    return;
                 }
                 if check_idx
                     && let Some(s) = self.interner.try_get(p.key)
@@ -3363,7 +3464,7 @@ impl Runtime {
                     str_keys.push(self.interner.get_js_string(p.key));
                 }
             }
-        }
+        });
         idx_keys.sort_by_key(|&(i, _)| i);
         let mut keys = Vec::with_capacity(idx_keys.len() + str_keys.len());
         keys.extend(idx_keys.into_iter().map(|(_, s)| s));
@@ -3398,7 +3499,7 @@ impl Runtime {
                 .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
                 .collect(),
             ObjectKind::TypedArray(ta) => {
-                (0..crate::typed_array::typed_array_effective_len(&self.heap, *ta)).collect()
+                (0..crate::typed_array::typed_array_effective_len(&self.heap, **ta)).collect()
             }
             ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
                 let s_ref = inner.as_string_ref().unwrap();
@@ -3430,11 +3531,10 @@ impl Runtime {
         }
         let obj = self.heap.get_object(obj_ref);
         if host_syms.is_empty() && !obj.has_index_props {
-            let shape = self.shapes.get(obj.shape);
-            let mut keys = Vec::with_capacity(idx_keys.len() + shape.props.len());
+            let mut keys = Vec::with_capacity(idx_keys.len() + obj.prop_count(&self.shapes));
             keys.extend(idx_keys.into_iter().map(|(_, sym)| sym));
             let mut sym_keys = Vec::new();
-            for p in &shape.props {
+            obj.for_each_own_prop(&self.shapes, |p| {
                 if p.attrs.enumerable()
                     && obj
                         .slots
@@ -3447,14 +3547,13 @@ impl Runtime {
                         keys.push(p.key);
                     }
                 }
-            }
+            });
             keys.extend(sym_keys);
             return Ok(keys);
         }
 
-        let mut seen_idx: std::collections::HashSet<usize> =
-            idx_keys.iter().map(|&(i, _)| i).collect();
-        let mut seen_sym: std::collections::HashSet<SymId> = std::collections::HashSet::new();
+        let mut seen_idx: HashSet<usize> = idx_keys.iter().map(|&(i, _)| i).collect();
+        let mut seen_sym: HashSet<SymId> = HashSet::default();
         let mut str_keys: Vec<SymId> = Vec::new();
         let mut sym_keys: Vec<SymId> = Vec::new();
         for sym in host_syms {
@@ -3473,9 +3572,8 @@ impl Runtime {
                 str_keys.push(sym);
             }
         }
-        let shape = self.shapes.get(obj.shape);
         let check_idx = obj.has_index_props;
-        for p in &shape.props {
+        obj.for_each_own_prop(&self.shapes, |p| {
             if p.attrs.enumerable()
                 && obj
                     .slots
@@ -3483,7 +3581,7 @@ impl Runtime {
                     .is_some_and(|v| !v.is_empty())
             {
                 if !seen_sym.insert(p.key) {
-                    continue;
+                    return;
                 }
                 if p.key.is_symbol() {
                     sym_keys.push(p.key);
@@ -3498,7 +3596,7 @@ impl Runtime {
                     str_keys.push(p.key);
                 }
             }
-        }
+        });
         idx_keys.sort_by_key(|&(i, _)| i);
         let mut keys = Vec::with_capacity(idx_keys.len() + str_keys.len() + sym_keys.len());
         keys.extend(idx_keys.into_iter().map(|(_, sym)| sym));
@@ -3510,9 +3608,8 @@ impl Runtime {
     /// Collects all own Symbol property keys (enumerable and non-enumerable) in insertion order.
     pub fn own_symbol_keys(&self, obj_ref: GcRef) -> Vec<u32> {
         let obj = self.heap.get_object(obj_ref);
-        let shape = self.shapes.get(obj.shape);
         let mut out = Vec::new();
-        for p in &shape.props {
+        obj.for_each_own_prop(&self.shapes, |p| {
             if let Some(sym_id) = p.key.as_js_symbol()
                 && obj
                     .slots
@@ -3521,7 +3618,7 @@ impl Runtime {
             {
                 out.push(sym_id);
             }
-        }
+        });
         out
     }
 
@@ -3530,7 +3627,7 @@ impl Runtime {
         if val.is_nullish() {
             return Ok(Vec::new());
         }
-        let mut seen: std::collections::HashSet<SymId> = std::collections::HashSet::new();
+        let mut seen: HashSet<SymId> = HashSet::default();
         let mut out = Vec::new();
         if let Some(s_ref) = val.as_string_ref() {
             let len = self.heap.get_string(s_ref).utf16_len();
@@ -3686,8 +3783,7 @@ impl Runtime {
             }
         }
 
-        let shape = self.heap.get_object(obj_ref).shape;
-        let existing = self.shapes.lookup(shape, key);
+        let existing = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, key);
 
         if existing.is_none() && !self.heap.get_object(obj_ref).extensible {
             return Ok(false);
@@ -3827,8 +3923,7 @@ impl Runtime {
 
     /// Implements `Object.getOwnPropertyDescriptor(obj, key)`.
     pub fn get_own_property_descriptor(&mut self, obj_ref: GcRef, key: SymId) -> JsValue {
-        let shape = self.heap.get_object(obj_ref).shape;
-        let Some(prop) = self.shapes.lookup(shape, key) else {
+        let Some(prop) = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, key) else {
             // Array length / numeric index descriptors.
             let (frozen_elems, sealed_elems) = {
                 let o = self.heap.get_object(obj_ref);
@@ -3894,10 +3989,10 @@ impl Runtime {
                     return d;
                 }
             }
-            if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
+            if let ObjectKind::TypedArray(ta) = &self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, **ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();
@@ -3990,10 +4085,10 @@ impl Runtime {
         };
         let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
         if slot.is_empty() {
-            if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
+            if let ObjectKind::TypedArray(ta) = &self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, **ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();
@@ -4124,16 +4219,11 @@ impl Runtime {
     // -----------------------------------------------------------------------
 
     pub fn define_global_lex(&mut self, name: SymId, val: JsValue, is_const: bool) {
-        if let Some(entry) = self.global_lex.iter_mut().find(|(k, _, _)| *k == name) {
-            entry.1 = val;
-            entry.2 = is_const;
-        } else {
-            self.global_lex.push((name, val, is_const));
-        }
+        self.global_lex.insert(name, (val, is_const));
     }
 
     pub fn get_global_binding(&mut self, name: SymId) -> JsResult<JsValue> {
-        if let Some(&(_, val, _)) = self.global_lex.iter().find(|(k, _, _)| *k == name) {
+        if let Some(&(val, _)) = self.global_lex.get(&name) {
             if val.is_empty() {
                 let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
@@ -4150,18 +4240,18 @@ impl Runtime {
     }
 
     pub fn set_global_binding(&mut self, name: SymId, val: JsValue, strict: bool) -> JsResult<()> {
-        if let Some(entry) = self.global_lex.iter_mut().find(|(k, _, _)| *k == name) {
-            if entry.1.is_empty() {
+        if let Some(entry) = self.global_lex.get_mut(&name) {
+            if entry.0.is_empty() {
                 let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
                 return Err(JsThrow);
             }
-            if entry.2 {
+            if entry.1 {
                 let s = self.interner.get(name).into_owned();
                 self.throw_type_error(&format!("Assignment to constant variable '{s}'"));
                 return Err(JsThrow);
             }
-            entry.1 = val;
+            entry.0 = val;
             return Ok(());
         }
         if strict && !self.has_property_sym(self.global_obj, name) {
@@ -4205,8 +4295,8 @@ impl Runtime {
             ObjectKind::Function(JsFunction::Compiled { is_constructor, .. })
             | ObjectKind::Function(JsFunction::Native { is_constructor, .. })
             | ObjectKind::Function(JsFunction::HostExt { is_constructor, .. }) => *is_constructor,
-            ObjectKind::Function(JsFunction::Bound { target, .. }) => {
-                self.is_constructor(JsValue::from_object(*target))
+            ObjectKind::Function(JsFunction::Bound(b)) => {
+                self.is_constructor(JsValue::from_object(b.target))
             }
             ObjectKind::Proxy(p) => p.is_constructor,
             _ => false,
@@ -5079,15 +5169,11 @@ impl Runtime {
                     Err(JsThrow)
                 }
             }
-            JsFunction::Bound {
-                target,
-                bound_this,
-                bound_args,
-            } => {
-                let mut combined = Vec::with_capacity(bound_args.len() + args.len());
-                combined.extend_from_slice(&bound_args);
+            JsFunction::Bound(b) => {
+                let mut combined = Vec::with_capacity(b.bound_args.len() + args.len());
+                combined.extend_from_slice(&b.bound_args);
                 combined.extend_from_slice(args);
-                self.call_value(JsValue::from_object(target), bound_this, &combined)
+                self.call_value(JsValue::from_object(b.target), b.bound_this, &combined)
             }
             JsFunction::Compiled {
                 script_id,
@@ -5187,7 +5273,7 @@ impl Runtime {
                                     .as_object_ref()
                                     .unwrap_or(self.intrinsics.generator_proto);
                                 let mut obj = JsObject::new_ordinary(Some(gen_proto));
-                                obj.kind = ObjectKind::Generator(GeneratorData {
+                                obj.kind = ObjectKind::Generator(Box::new(GeneratorData {
                                     script_id,
                                     table_slot,
                                     status: GenStatus::Executing,
@@ -5202,7 +5288,7 @@ impl Runtime {
                                     yield_val: JsValue::UNDEFINED,
                                     did_yield: false,
                                     suspend_kind: SuspendKind::InitialStart,
-                                });
+                                }));
                                 let gen_ref = self.heap.alloc_object(obj);
                                 let gen_val = JsValue::from_object(gen_ref);
                                 if self.shadow.push(gen_val).is_none() {
@@ -5270,14 +5356,15 @@ impl Runtime {
                 }
                 Ok(JsValue::UNDEFINED)
             }
-            JsFunction::PromiseAllElement {
-                values,
-                remaining_cell,
-                index,
-                resolve,
-                already_called,
-                mode,
-            } => {
+            JsFunction::PromiseAllElement(d) => {
+                let crate::gc::PromiseAllElementData {
+                    values,
+                    remaining_cell,
+                    index,
+                    resolve,
+                    already_called,
+                    mode,
+                } = *d;
                 let called = match self.heap.get_object(already_called).kind {
                     ObjectKind::BoolCell(b) => b,
                     _ => true,
@@ -5366,11 +5453,12 @@ impl Runtime {
                     }
                 }
             }
-            JsFunction::PromiseFinallyThunk {
-                on_finally,
-                ctor,
-                is_throw,
-            } => {
+            JsFunction::PromiseFinallyThunk(d) => {
+                let PromiseFinallyThunkData {
+                    on_finally,
+                    ctor,
+                    is_throw,
+                } = *d;
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 if self.shadow.push(on_finally).is_none() || self.shadow.push(ctor).is_none() {
                     self.throw_range_error("Maximum call stack size exceeded");
@@ -5501,9 +5589,9 @@ impl Runtime {
             JsFunction::ParentRealmFn { export_slot } => {
                 crate::shadow_realm::call_wrapped_parent_fn(self, export_slot, args)
             }
-            JsFunction::WasmExportFn {
-                table_slot, sig, ..
-            } => crate::wasm_api::call_wasm_export_fn(self, table_slot, &sig, args),
+            JsFunction::WasmExportFn(w) => {
+                crate::wasm_api::call_wasm_export_fn(self, w.table_slot, &w.sig, args)
+            }
         };
         self.shadow.pop_to(call_saved_sp);
         self.call_depth -= 1;
@@ -5646,13 +5734,11 @@ impl Runtime {
                     Err(JsThrow)
                 }
             }
-            JsFunction::Bound {
-                target, bound_args, ..
-            } => {
-                let mut combined = Vec::with_capacity(bound_args.len() + args.len());
-                combined.extend_from_slice(&bound_args);
+            JsFunction::Bound(b) => {
+                let mut combined = Vec::with_capacity(b.bound_args.len() + args.len());
+                combined.extend_from_slice(&b.bound_args);
                 combined.extend_from_slice(args);
-                let target_val = JsValue::from_object(target);
+                let target_val = JsValue::from_object(b.target);
                 let next_nt = if new_target.to_bits() == callee.to_bits() {
                     target_val
                 } else {
@@ -5675,8 +5761,8 @@ impl Runtime {
                 args,
             ),
             JsFunction::PromiseResolve { .. }
-            | JsFunction::PromiseAllElement { .. }
-            | JsFunction::PromiseFinallyThunk { .. }
+            | JsFunction::PromiseAllElement(_)
+            | JsFunction::PromiseFinallyThunk(_)
             | JsFunction::PromiseValueThunk { .. }
             | JsFunction::PromiseCapabilityExecutor { .. }
             | JsFunction::AsyncResume { .. }
@@ -5688,7 +5774,7 @@ impl Runtime {
             | JsFunction::ModuleGetter { .. }
             | JsFunction::WrappedRealmFn { .. }
             | JsFunction::ParentRealmFn { .. }
-            | JsFunction::WasmExportFn { .. } => {
+            | JsFunction::WasmExportFn(_) => {
                 self.throw_type_error("Function is not a constructor");
                 Err(JsThrow)
             }
@@ -5781,12 +5867,12 @@ impl Runtime {
         kind: PrivateKind,
     ) -> JsValue {
         let mut obj = JsObject::new_ordinary(None);
-        obj.kind = ObjectKind::PrivateName(PrivateNameData {
+        obj.kind = ObjectKind::PrivateName(Box::new(PrivateNameData {
             brand_id,
             is_static,
             owner_ctor,
             kind,
-        });
+        }));
         JsValue::from_object(self.heap.alloc_object(obj))
     }
 
@@ -6064,8 +6150,7 @@ impl Runtime {
             }
             return Ok(());
         }
-        let shape = self.heap.get_object(obj_ref).shape;
-        if let Some(ex) = self.shapes.lookup(shape, sym) {
+        if let Some(ex) = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, sym) {
             if !ex.attrs.configurable() {
                 self.throw_type_error("Cannot redefine non-configurable property");
                 return Err(JsThrow);
@@ -6090,8 +6175,7 @@ impl Runtime {
             return Err(JsThrow);
         };
         let sym = self.to_property_key(key_val)?;
-        let shape = self.heap.get_object(obj_ref).shape;
-        if let Some(ex) = self.shapes.lookup(shape, sym) {
+        if let Some(ex) = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, sym) {
             if !ex.attrs.configurable() {
                 self.throw_type_error("Cannot redefine non-configurable property");
                 return Err(JsThrow);
@@ -7390,12 +7474,12 @@ impl Runtime {
         proto: Option<GcRef>,
     ) -> JsResult<GcRef> {
         let proto_ref = proto.unwrap_or(self.intrinsics.regexp_proto);
-        self.maybe_gc_with_extra(&[], &[proto_ref]);
+        self.maybe_gc_with_extra(&[], &[GcRoot::Object(proto_ref)]);
         let compiled = match self.heap.regexp.compile(pattern, flags) {
             Ok(c) => c,
             Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(_)) => {
                 // Reclaim unreachable JS RegExp objects before failing on the handle cap.
-                self.gc_collect_with_extra(&[], &[proto_ref]);
+                self.gc_collect_with_extra(&[], &[GcRoot::Object(proto_ref)]);
                 match self.heap.regexp.compile(pattern, flags) {
                     Ok(c) => c,
                     Err(crate::regexp_bridge::RegExpBridgeError::LimitExceeded(msg)) => {
@@ -7459,15 +7543,15 @@ impl Runtime {
     // -----------------------------------------------------------------------
 
     pub fn alloc_promise(&mut self, proto: GcRef) -> GcRef {
-        self.maybe_gc_with_extra(&[], &[proto]);
+        self.maybe_gc_with_extra(&[], &[GcRoot::Object(proto)]);
         let mut obj = JsObject::new_ordinary(Some(proto));
-        obj.kind = ObjectKind::Promise(PromiseData {
+        obj.kind = ObjectKind::Promise(Box::new(PromiseData {
             state: PromiseState::Pending,
             result: JsValue::UNDEFINED,
             fulfill_reactions: Vec::new(),
             reject_reactions: Vec::new(),
             handled: false,
-        });
+        }));
         self.heap.alloc_object(obj)
     }
 
@@ -7500,11 +7584,11 @@ impl Runtime {
         self.maybe_gc_with_extra(&[on_finally, ctor], &[]);
         self.heap.alloc_object(JsObject::new_function(
             Some(self.intrinsics.function_proto),
-            JsFunction::PromiseFinallyThunk {
+            JsFunction::PromiseFinallyThunk(Box::new(PromiseFinallyThunkData {
                 on_finally,
                 ctor,
                 is_throw,
-            },
+            })),
         ))
     }
 
@@ -8292,13 +8376,13 @@ mod tests {
             freed >= 4,
             "unreachable cycle must be reclaimed, freed={freed}"
         );
-        assert!(!rt.heap.is_live(a.as_object_ref().unwrap()));
-        assert!(!rt.heap.is_live(b.as_object_ref().unwrap()));
-        assert!(!rt.heap.is_live(env_ref));
-        assert!(!rt.heap.is_live(fn_ref));
+        assert!(!rt.heap.is_object_live(a.as_object_ref().unwrap()));
+        assert!(!rt.heap.is_object_live(b.as_object_ref().unwrap()));
+        assert!(!rt.heap.is_env_live(env_ref));
+        assert!(!rt.heap.is_object_live(fn_ref));
 
         // Rooted object and its string property survived intact.
-        assert!(rt.heap.is_live(rooted.as_object_ref().unwrap()));
+        assert!(rt.heap.is_object_live(rooted.as_object_ref().unwrap()));
         let got = rt.get_property_sym(rooted, sym_next).unwrap();
         assert_eq!(rt.to_string_rust(got).unwrap(), "alive");
 
@@ -8389,23 +8473,23 @@ mod tests {
             .as_accessor_ref()
             .expect("dead accessor slot holds HeapObj::Accessor ref");
 
-        // GC must keep host, its HeapObj::Accessor, getter, setter, env, and captured string alive,
+        // GC must keep host, its accessor, getter, setter, env, and captured string alive,
         // while reclaiming the dead accessor cycle (object + accessor + getter + name + env).
         let freed = rt.gc_collect();
         assert_eq!(freed, 5);
-        assert!(rt.heap.is_live(host_ref));
-        assert!(rt.heap.is_live(acc_ref));
-        assert!(rt.heap.is_live(getter_ref));
-        assert!(rt.heap.is_live(setter_ref));
-        assert!(rt.heap.is_live(env_ref));
-        assert!(rt.heap.is_live(secret.as_string_ref().unwrap()));
-        assert!(!rt.heap.is_live(dead_ref));
-        assert!(!rt.heap.is_live(dead_acc_ref));
-        assert!(!rt.heap.is_live(dead_get));
-        assert!(!rt.heap.is_live(dead_env));
+        assert!(rt.heap.is_object_live(host_ref));
+        assert!(rt.heap.is_accessor_live(acc_ref));
+        assert!(rt.heap.is_object_live(getter_ref));
+        assert!(rt.heap.is_object_live(setter_ref));
+        assert!(rt.heap.is_env_live(env_ref));
+        assert!(rt.heap.is_string_live(secret.as_string_ref().unwrap()));
+        assert!(!rt.heap.is_object_live(dead_ref));
+        assert!(!rt.heap.is_accessor_live(dead_acc_ref));
+        assert!(!rt.heap.is_object_live(dead_get));
+        assert!(!rt.heap.is_env_live(dead_env));
 
         // Redefining an existing accessor with matching attributes must update in place
-        // without leaking new `HeapObj::Accessor` entries or shapes.
+        // without leaking new accessor arena entries or shapes.
         let live_before = rt.heap.live_count();
         let shape_before = rt.heap.get_object(host_ref).shape;
         for _ in 0..16 {
@@ -8685,5 +8769,135 @@ mod tests {
         let src_val = rt.alloc_string("ignored");
         let out = crate::shadow_realm::shadow_realm_evaluate(&mut rt, sr_val, src_val).unwrap();
         assert_eq!(rt.to_string_rust(out).unwrap(), "survived-microtask-gc");
+    }
+
+    #[test]
+    fn dict_mode_threshold_delete_order_and_single_pass_freeze_seal() {
+        let mut rt = Runtime::new();
+        let saved = rt.shadow.sp();
+
+        // 1. Adding > DICT_MODE_THRESHOLD keys migrates to dictionary mode in O(1) per key
+        //    and preserves exact ES2015 insertion order.
+        let big = rt.alloc_ordinary_object();
+        let big_ref = big.as_object_ref().unwrap();
+        rt.shadow.push(big).unwrap();
+        let total = DICT_MODE_THRESHOLD + 40;
+        for i in 0..total {
+            let sym = rt.interner.intern(&format!("k{i}"));
+            rt.set_property_sym(big, sym, JsValue::from_i32(i as i32), true)
+                .unwrap();
+        }
+        assert!(rt.heap.get_object(big_ref).is_dict());
+        assert_eq!(rt.heap.get_object(big_ref).shape, ShapeTable::DICT);
+        let keys = rt.own_enumerable_keys(big_ref).unwrap();
+        assert_eq!(keys.len(), total);
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(k.to_rust_string_lossy(), format!("k{i}"));
+        }
+
+        // 2. Deleting a property on a shape-mode object transitions it to dictionary mode;
+        //    re-adding the deleted key appends it at the end and reuses the freed slot.
+        let small = rt.alloc_ordinary_object();
+        let small_ref = small.as_object_ref().unwrap();
+        rt.shadow.push(small).unwrap();
+        let ka = rt.interner.intern("a");
+        let kb = rt.interner.intern("b");
+        let kc = rt.interner.intern("c");
+        rt.set_property_sym(small, ka, JsValue::from_i32(1), true)
+            .unwrap();
+        rt.set_property_sym(small, kb, JsValue::from_i32(2), true)
+            .unwrap();
+        rt.set_property_sym(small, kc, JsValue::from_i32(3), true)
+            .unwrap();
+        assert!(!rt.heap.get_object(small_ref).is_dict());
+        assert!(rt.delete_property_sym(small, kb, true).unwrap());
+        assert!(rt.heap.get_object(small_ref).is_dict());
+        let slots_len_before = rt.heap.get_object(small_ref).slots.len();
+        rt.set_property_sym(small, kb, JsValue::from_i32(22), true)
+            .unwrap();
+        assert_eq!(
+            rt.heap.get_object(small_ref).slots.len(),
+            slots_len_before,
+            "dict mode must reuse freed property slots"
+        );
+        let small_keys: Vec<String> = rt
+            .own_enumerable_keys(small_ref)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.to_rust_string_lossy())
+            .collect();
+        assert_eq!(small_keys, vec!["a", "c", "b"]);
+        assert_eq!(
+            rt.get_property_sym(small, kb).unwrap().as_number(),
+            Some(22.0)
+        );
+
+        // 3. Single-pass Object.freeze / Object.seal work on both shape-mode and dict-mode objects.
+        let sym_object = rt.interner.intern("Object");
+        let sym_freeze = rt.interner.intern("freeze");
+        let sym_is_frozen = rt.interner.intern("isFrozen");
+        let sym_seal = rt.interner.intern("seal");
+        let sym_is_sealed = rt.interner.intern("isSealed");
+        let sym_p0 = rt.interner.intern("p0");
+        let sym_k0 = rt.interner.intern("k0");
+        let obj_ctor = rt.get_global_binding(sym_object).unwrap();
+        let freeze_fn = rt.get_property_sym(obj_ctor, sym_freeze).unwrap();
+        let is_frozen_fn = rt.get_property_sym(obj_ctor, sym_is_frozen).unwrap();
+        let seal_fn = rt.get_property_sym(obj_ctor, sym_seal).unwrap();
+        let is_sealed_fn = rt.get_property_sym(obj_ctor, sym_is_sealed).unwrap();
+
+        let shaped = rt.alloc_ordinary_object();
+        let shaped_ref = shaped.as_object_ref().unwrap();
+        rt.shadow.push(shaped).unwrap();
+        for i in 0..16 {
+            let sym = rt.interner.intern(&format!("p{i}"));
+            rt.set_property_sym(shaped, sym, JsValue::from_i32(i), true)
+                .unwrap();
+        }
+        assert!(!rt.heap.get_object(shaped_ref).is_dict());
+        rt.call_value(freeze_fn, obj_ctor, &[shaped]).unwrap();
+        assert_eq!(
+            rt.call_value(is_frozen_fn, obj_ctor, &[shaped])
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+        assert!(
+            rt.set_property_sym(shaped, sym_p0, JsValue::from_i32(99), true)
+                .is_err()
+        );
+
+        rt.call_value(seal_fn, obj_ctor, &[big]).unwrap();
+        assert_eq!(
+            rt.call_value(is_sealed_fn, obj_ctor, &[big])
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+        assert!(rt.delete_property_sym(big, sym_k0, true).is_err());
+        rt.call_value(freeze_fn, obj_ctor, &[big]).unwrap();
+        assert_eq!(
+            rt.call_value(is_frozen_fn, obj_ctor, &[big])
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+
+        // 4. All 5 typed GC arenas reclaim unreachable allocations cleanly.
+        rt.gc_collect();
+        let base_live = rt.heap.live_count();
+        let tmp_obj = rt.alloc_ordinary_object();
+        let tmp_str = rt.alloc_string("ephemeral-str");
+        let tmp_env = rt.alloc_env(None, 1);
+        let tmp_bi = rt.alloc_bigint(crate::bigint::JsBigInt::from_i64(42));
+        let tmp_acc = rt
+            .heap
+            .alloc_accessor(JsValue::UNDEFINED, JsValue::UNDEFINED);
+        let _ = (tmp_obj, tmp_str, tmp_env, tmp_bi, tmp_acc);
+        assert_eq!(rt.heap.live_count(), base_live + 5);
+        assert_eq!(rt.gc_collect(), 5);
+        assert_eq!(rt.heap.live_count(), base_live);
+
+        rt.shadow.pop_to(saved);
     }
 }

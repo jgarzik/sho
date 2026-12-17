@@ -464,7 +464,9 @@ struct ModuleCompiler<'a> {
     js_fn_type: u32,
     funcs: Vec<PendingFuncMeta>,
     const_strings: Vec<JsString>,
+    const_strings_map: crate::fxhash::FxHashMap<JsString, u32>,
     const_bigints: Vec<crate::bigint::JsBigInt>,
+    const_bigints_map: crate::fxhash::FxHashMap<crate::bigint::JsBigInt, u32>,
     template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     env_metas: Vec<Vec<(String, bool)>>,
     module_imports: Vec<String>,
@@ -485,7 +487,9 @@ impl<'a> ModuleCompiler<'a> {
             js_fn_type,
             funcs: Vec::new(),
             const_strings: Vec::new(),
+            const_strings_map: Default::default(),
             const_bigints: Vec::new(),
+            const_bigints_map: Default::default(),
             template_sites: Vec::new(),
             env_metas: Vec::new(),
             module_imports: Vec::new(),
@@ -527,24 +531,22 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     fn intern_js_str_const(&mut self, s: &JsString) -> u32 {
-        if let Some(pos) = self.const_strings.iter().position(|existing| existing == s) {
-            return pos as u32;
+        if let Some(&idx) = self.const_strings_map.get(s) {
+            return idx;
         }
         let idx = self.const_strings.len() as u32;
         self.const_strings.push(s.clone());
+        self.const_strings_map.insert(s.clone(), idx);
         idx
     }
 
     fn intern_bigint_const(&mut self, b: crate::bigint::JsBigInt) -> u32 {
-        if let Some(pos) = self
-            .const_bigints
-            .iter()
-            .position(|existing| *existing == b)
-        {
-            return pos as u32;
+        if let Some(&idx) = self.const_bigints_map.get(&b) {
+            return idx;
         }
         let idx = self.const_bigints.len() as u32;
-        self.const_bigints.push(b);
+        self.const_bigints.push(b.clone());
+        self.const_bigints_map.insert(b, idx);
         idx
     }
 

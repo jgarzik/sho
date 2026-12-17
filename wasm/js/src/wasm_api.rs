@@ -399,7 +399,7 @@ fn extract_buffer_source(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
             Ok(ab.data.clone())
         }
         ObjectKind::DataView(dv) => {
-            let Some(len) = crate::typed_array::data_view_live_byte_len(&rt.heap, *dv) else {
+            let Some(len) = crate::typed_array::data_view_live_byte_len(&rt.heap, **dv) else {
                 rt.throw_type_error("Buffer view is detached or out of bounds");
                 return Err(JsThrow);
             };
@@ -415,7 +415,7 @@ fn extract_buffer_source(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
             Ok(ab.data[off..off + len].to_vec())
         }
         ObjectKind::TypedArray(ta) => {
-            let Some(live_len) = crate::typed_array::typed_array_live_len(&rt.heap, *ta) else {
+            let Some(live_len) = crate::typed_array::typed_array_live_len(&rt.heap, **ta) else {
                 rt.throw_type_error("Buffer view is detached or out of bounds");
                 return Err(JsThrow);
             };
@@ -1022,10 +1022,10 @@ fn marshal_js_val_for_wasm(
             if val.is_null() {
                 Ok(HostModuleVal::FuncRef(None))
             } else if let Some(r) = val.as_object_ref()
-                && let ObjectKind::Function(JsFunction::WasmExportFn { table_slot, .. }) =
+                && let ObjectKind::Function(JsFunction::WasmExportFn(w)) =
                     &rt.heap.get_object(r).kind
             {
-                Ok(HostModuleVal::FuncRef(Some(*table_slot)))
+                Ok(HostModuleVal::FuncRef(Some(w.table_slot)))
             } else {
                 rt.throw_type_error(
                     "WebAssembly funcref value must be null or an exported function",
@@ -1122,13 +1122,13 @@ fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()
             let _ = host_wasm_mem_read(hid, 0, &mut data);
         }
         let mut new_ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-        new_ab.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+        new_ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
             data,
             max_byte_length: byte_len,
             resizable: false,
             detached: false,
             wasm_memory: Some(mem_ref),
-        });
+        }));
         let new_buf = rt.heap.alloc_object(new_ab);
         if let ObjectKind::WasmMemory(m) = &mut rt.heap.get_object_mut(mem_ref).kind {
             m.pages = cur_pages;
@@ -1153,7 +1153,7 @@ fn sync_all_wasm_memories_to_host(rt: &Runtime) {
 fn sync_all_wasm_memories_from_host(rt: &mut Runtime) -> JsResult<()> {
     let refs: Vec<GcRef> = rt.wasm_host_memories.values().copied().collect();
     for mem_ref in refs {
-        if rt.heap.is_live(mem_ref) {
+        if rt.heap.is_object_live(mem_ref) {
             sync_single_memory_from_host(rt, mem_ref)?;
         }
     }
@@ -1183,21 +1183,21 @@ fn wrap_host_memory(rt: &mut Runtime, host_id: u32, maximum: Option<u32>) -> JsR
         let _ = host_wasm_mem_read(host_id, 0, &mut data);
     }
     let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-    ab.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+    ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
         data,
         max_byte_length: byte_len,
         resizable: false,
         detached: false,
         wasm_memory: None,
-    });
+    }));
     let buf_ref = rt.heap.alloc_object(ab);
     let mut mem = JsObject::new_ordinary(Some(rt.intrinsics.wasm_memory_proto));
-    mem.kind = ObjectKind::WasmMemory(WasmMemoryData {
+    mem.kind = ObjectKind::WasmMemory(Box::new(WasmMemoryData {
         host_id: Some(host_id),
         buffer: buf_ref,
         pages,
         maximum,
-    });
+    }));
     let mem_ref = rt.heap.alloc_object(mem);
     if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(buf_ref).kind {
         ab.wasm_memory = Some(mem_ref);
@@ -1216,13 +1216,13 @@ fn wrap_host_table(
         return existing;
     }
     let mut tbl = JsObject::new_ordinary(Some(rt.intrinsics.wasm_table_proto));
-    tbl.kind = ObjectKind::WasmTable(WasmTableData {
+    tbl.kind = ObjectKind::WasmTable(Box::new(WasmTableData {
         host_id: Some(host_id),
         element,
         elements: Vec::new(),
         maximum,
         linked_instances: Vec::new(),
-    });
+    }));
     let tbl_ref = rt.heap.alloc_object(tbl);
     rt.wasm_host_tables.insert(host_id, tbl_ref);
     tbl_ref
@@ -1233,13 +1233,13 @@ fn wrap_host_global(rt: &mut Runtime, host_id: u32, val_type: WasmValType, mutab
         return existing;
     }
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
-    obj.kind = ObjectKind::WasmGlobal(WasmGlobalData {
+    obj.kind = ObjectKind::WasmGlobal(Box::new(WasmGlobalData {
         host_id: Some(host_id),
         val_type,
         mutable,
         value: JsValue::UNDEFINED,
         linked_instances: Vec::new(),
-    });
+    }));
     let g_ref = rt.heap.alloc_object(obj);
     rt.wasm_host_globals.insert(host_id, g_ref);
     g_ref
@@ -1470,15 +1470,16 @@ fn instantiate_wasm_module_obj(
             let kind = match imp.kind {
                 "function" => {
                     if let Some(r) = val.as_object_ref()
-                        && let ObjectKind::Function(JsFunction::WasmExportFn { table_slot, .. }) =
+                        && let ObjectKind::Function(JsFunction::WasmExportFn(w)) =
                             &rt.heap.get_object(r).kind
                     {
+                        let table_slot = w.table_slot;
                         imported_deps.push(r);
                         if rt.shadow.push(val).is_none() {
                             rt.throw_range_error("Maximum call stack size exceeded");
                             return Err(JsThrow);
                         }
-                        HostWasmImportKind::FuncSlot(*table_slot)
+                        HostWasmImportKind::FuncSlot(table_slot)
                     } else if rt.is_callable(val) {
                         let Some(sig) = imp.sig.clone() else {
                             return Err(throw_wasm_error(
@@ -1769,12 +1770,12 @@ fn instantiate_wasm_module_obj(
                 let name_val = rt.alloc_string(exp.name.clone());
                 let fn_ref = rt.heap.alloc_object(JsObject::new_function(
                     Some(rt.intrinsics.function_proto),
-                    JsFunction::WasmExportFn {
+                    JsFunction::WasmExportFn(Box::new(crate::gc::WasmExportFnData {
                         mod_ref: Some(mod_ref),
                         inst_ref: Some(inst_ref),
                         table_slot,
-                        sig: Box::new(sig),
-                    },
+                        sig,
+                    })),
                 ));
                 rt.wasm_funcref_wrappers.insert(table_slot, fn_ref);
                 rt.define_own_data_property(
@@ -2090,13 +2091,13 @@ pub fn wasm_module_custom_sections(
             rt.maybe_gc();
             let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
             let max_byte_length = data.len();
-            ab_obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+            ab_obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
                 data,
                 max_byte_length,
                 resizable: false,
                 detached: false,
                 wasm_memory: None,
-            });
+            }));
             let ab_ref = rt.heap.alloc_object(ab_obj);
             if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
                 elems.push(JsValue::from_object(ab_ref));
@@ -2168,21 +2169,21 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
     };
     let host_id = host_alloc_or_fallback(rt, host_res, "Failed to allocate WebAssembly.Memory")?;
     let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-    ab.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+    ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
         data,
         max_byte_length: byte_len,
         resizable: false,
         detached: false,
         wasm_memory: None,
-    });
+    }));
     let buf_ref = rt.heap.alloc_object(ab);
     let mut mem = JsObject::new_ordinary(Some(rt.intrinsics.wasm_memory_proto));
-    mem.kind = ObjectKind::WasmMemory(WasmMemoryData {
+    mem.kind = ObjectKind::WasmMemory(Box::new(WasmMemoryData {
         host_id,
         buffer: buf_ref,
         pages,
         maximum,
-    });
+    }));
     let mem_ref = rt.heap.alloc_object(mem);
     if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(buf_ref).kind {
         ab.wasm_memory = Some(mem_ref);
@@ -2297,13 +2298,13 @@ pub fn wasm_memory_grow(
     }
     let mut new_ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     let max_byte_length = data.len();
-    new_ab.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
+    new_ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
         data,
         max_byte_length,
         resizable: false,
         detached: false,
         wasm_memory: Some(r),
-    });
+    }));
     let new_buf = rt.heap.alloc_object(new_ab);
     if let ObjectKind::WasmMemory(m) = &mut rt.heap.get_object_mut(r).kind {
         m.pages = new_pages;
@@ -2330,7 +2331,7 @@ fn is_wasm_export_fn(rt: &Runtime, val: JsValue) -> bool {
     val.as_object_ref().is_some_and(|r| {
         matches!(
             rt.heap.get_object(r).kind,
-            ObjectKind::Function(JsFunction::WasmExportFn { .. })
+            ObjectKind::Function(JsFunction::WasmExportFn(_))
         )
     })
 }
@@ -2435,14 +2436,13 @@ pub fn wasm_table_ctor(
         };
     let mut linked_instances = Vec::new();
     if let Some(fr) = fill.as_object_ref()
-        && let ObjectKind::Function(JsFunction::WasmExportFn {
-            inst_ref: Some(ir), ..
-        }) = &rt.heap.get_object(fr).kind
+        && let ObjectKind::Function(JsFunction::WasmExportFn(w)) = &rt.heap.get_object(fr).kind
+        && let Some(ir) = w.inst_ref
     {
-        linked_instances.push(*ir);
+        linked_instances.push(ir);
     }
     let mut tbl = JsObject::new_ordinary(Some(rt.intrinsics.wasm_table_proto));
-    tbl.kind = ObjectKind::WasmTable(WasmTableData {
+    tbl.kind = ObjectKind::WasmTable(Box::new(WasmTableData {
         host_id,
         element,
         elements: if host_id.is_some() {
@@ -2452,7 +2452,7 @@ pub fn wasm_table_ctor(
         },
         maximum,
         linked_instances,
-    });
+    }));
     let tbl_ref = rt.heap.alloc_object(tbl);
     rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
@@ -2536,17 +2536,19 @@ pub fn wasm_table_set(
             rt.throw_range_error("WebAssembly.Table.set index out of bounds");
             return Err(JsThrow);
         }
-        if let Some(fr) = coerced.as_object_ref()
-            && let ObjectKind::Function(JsFunction::WasmExportFn {
-                inst_ref: Some(ir), ..
-            }) = &rt.heap.get_object(fr).kind
-        {
-            let ir = *ir;
-            if let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind
-                && !t.linked_instances.contains(&ir)
+        let linked_inst = coerced.as_object_ref().and_then(|fr| {
+            if let ObjectKind::Function(JsFunction::WasmExportFn(w)) = &rt.heap.get_object(fr).kind
             {
-                t.linked_instances.push(ir);
+                w.inst_ref
+            } else {
+                None
             }
+        });
+        if let Some(ir) = linked_inst
+            && let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind
+            && !t.linked_instances.contains(&ir)
+        {
+            t.linked_instances.push(ir);
         }
         return Ok(JsValue::UNDEFINED);
     }
@@ -2593,17 +2595,20 @@ pub fn wasm_table_grow(
         rt.wasm_externref_pins.truncate(saved_pins);
         return match grow_res {
             Ok(old_len) => {
-                if let Some(fr) = fill.as_object_ref()
-                    && let ObjectKind::Function(JsFunction::WasmExportFn {
-                        inst_ref: Some(ir), ..
-                    }) = &rt.heap.get_object(fr).kind
-                {
-                    let ir = *ir;
-                    if let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind
-                        && !t.linked_instances.contains(&ir)
+                let linked_inst = fill.as_object_ref().and_then(|fr| {
+                    if let ObjectKind::Function(JsFunction::WasmExportFn(w)) =
+                        &rt.heap.get_object(fr).kind
                     {
-                        t.linked_instances.push(ir);
+                        w.inst_ref
+                    } else {
+                        None
                     }
+                });
+                if let Some(ir) = linked_inst
+                    && let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind
+                    && !t.linked_instances.contains(&ir)
+                {
+                    t.linked_instances.push(ir);
                 }
                 Ok(JsValue::from_number(f64::from(old_len)))
             }
@@ -2735,13 +2740,13 @@ pub fn wasm_global_ctor(
             }
         };
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
-    obj.kind = ObjectKind::WasmGlobal(WasmGlobalData {
+    obj.kind = ObjectKind::WasmGlobal(Box::new(WasmGlobalData {
         host_id,
         val_type,
         mutable,
         value: coerced,
         linked_instances: Vec::new(),
-    });
+    }));
     let g_ref = rt.heap.alloc_object(obj);
     rt.shadow.pop_to(saved);
     if let Some(hid) = host_id {
@@ -2846,12 +2851,12 @@ fn synthesize_funcref_wrapper(rt: &mut Runtime, slot: u32) -> JsValue {
     let name_val = rt.alloc_string(slot.to_string());
     let fn_ref = rt.heap.alloc_object(JsObject::new_function(
         Some(rt.intrinsics.function_proto),
-        JsFunction::WasmExportFn {
+        JsFunction::WasmExportFn(Box::new(crate::gc::WasmExportFnData {
             mod_ref,
             inst_ref: None,
             table_slot: slot,
-            sig: Box::new(sig),
-        },
+            sig,
+        })),
     ));
     rt.shadow.pop_to(saved);
     rt.wasm_funcref_wrappers.insert(slot, fn_ref);

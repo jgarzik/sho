@@ -254,7 +254,7 @@ pub struct NodeState {
     /// Whether `parentPort` keeps this worker's event loop alive.
     pub parent_port_refed: bool,
     /// Per-context lexical bindings for `node:vm` keyed by live sandbox `GcRef`.
-    pub vm_lex_envs: FxHashMap<GcRef, Vec<(crate::value::SymId, JsValue, bool)>>,
+    pub vm_lex_envs: FxHashMap<GcRef, FxHashMap<crate::value::SymId, (JsValue, bool)>>,
     /// Set once the entry CommonJS file has been executed (so REPL/subsequent calls run normally).
     pub entry_ran: bool,
     /// Bitmask of lazily loaded JS runtime bundles (bit `1 << bundle_id`).
@@ -316,55 +316,55 @@ impl NodeState {
         id
     }
 
-    pub fn trace_roots(&self, out: &mut Vec<GcRef>) {
+    pub fn trace_roots(&self, out: &mut Vec<crate::value::GcRoot>) {
         for (cb, args) in &self.next_tick_queue {
-            if let Some(r) = cb.as_gc_ref() {
+            if let Some(r) = cb.as_gc_root() {
                 out.push(r);
             }
             for &a in args {
-                if let Some(r) = a.as_gc_ref() {
+                if let Some(r) = a.as_gc_root() {
                     out.push(r);
                 }
             }
         }
         for imm in &self.immediate_queue {
-            if let Some(r) = imm.callback.as_gc_ref() {
+            if let Some(r) = imm.callback.as_gc_root() {
                 out.push(r);
             }
             for &a in &imm.args {
-                if let Some(r) = a.as_gc_ref() {
+                if let Some(r) = a.as_gc_root() {
                     out.push(r);
                 }
             }
         }
         for op in self.async_ops.values() {
-            if let Some(r) = op.js_cb.as_gc_ref() {
+            if let Some(r) = op.js_cb.as_gc_root() {
                 out.push(r);
             }
-            if let Some(r) = op.js_aux.as_gc_ref() {
+            if let Some(r) = op.js_aux.as_gc_root() {
                 out.push(r);
             }
-            if let Some(r) = op.js_extra.as_gc_ref() {
+            if let Some(r) = op.js_extra.as_gc_root() {
                 out.push(r);
             }
         }
         for &v in self.roots.values() {
-            if let Some(r) = v.as_gc_ref() {
+            if let Some(r) = v.as_gc_root() {
                 out.push(r);
             }
         }
         for bindings in self.vm_lex_envs.values() {
-            for &(_, val, _) in bindings {
-                if let Some(r) = val.as_gc_ref() {
+            for &(val, _) in bindings.values() {
+                if let Some(r) = val.as_gc_root() {
                     out.push(r);
                 }
             }
         }
-        if let Some(r) = self.uncaught_error.and_then(JsValue::as_gc_ref) {
+        if let Some(r) = self.uncaught_error.and_then(JsValue::as_gc_root) {
             out.push(r);
         }
         for &prom_ref in &self.unhandled_rejections {
-            out.push(prom_ref);
+            out.push(crate::value::GcRoot::Object(prom_ref));
         }
     }
 

@@ -2,8 +2,8 @@
 
 use crate::gc::{
     BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, FinalizationCell,
-    FinalizationRegistryData, GenResumeKind, IterKind, JsFunction, JsObject, MapData, NativeFn,
-    ObjectKind, PropertyAttrs, SetData, WeakKey,
+    FinalizationRegistryData, GenResumeKind, IterKind, JsFunction, JsObject, NativeFn, ObjectKind,
+    PropertyAttrs, WeakKey,
 };
 use crate::host::{host_ipc_recv, host_ipc_send, host_log};
 use crate::intern::{
@@ -1997,22 +1997,23 @@ pub fn call_native(
         NativeFn::ObjectFreeze => {
             let v = arg(0);
             if let Some(obj_ref) = v.as_object_ref() {
-                let shape = rt.heap.get_object(obj_ref).shape;
-                let props = rt.shapes.get(shape).props.clone();
-                let mut cur_shape = shape;
-                for p in props {
-                    let frozen = if p.attrs.is_accessor() {
-                        PropertyAttrs::accessor(p.attrs.enumerable(), false)
-                    } else {
-                        PropertyAttrs::new(false, p.attrs.enumerable(), false)
-                    };
-                    cur_shape = rt.shapes.transition_reconfigure(cur_shape, p.key, frozen);
+                if rt.heap.get_object(obj_ref).is_dict() {
+                    let obj = rt.heap.get_object_mut(obj_ref);
+                    if let Some(dict) = obj.dict.as_deref_mut() {
+                        dict.freeze_or_seal(true);
+                    }
+                    obj.extensible = false;
+                    obj.sealed_elements = true;
+                    obj.frozen_elements = true;
+                } else {
+                    let shape = rt.heap.get_object(obj_ref).shape;
+                    let frozen_shape = rt.shapes.transition_freeze_or_seal(shape, true);
+                    let obj = rt.heap.get_object_mut(obj_ref);
+                    obj.shape = frozen_shape;
+                    obj.extensible = false;
+                    obj.sealed_elements = true;
+                    obj.frozen_elements = true;
                 }
-                let obj = rt.heap.get_object_mut(obj_ref);
-                obj.shape = cur_shape;
-                obj.extensible = false;
-                obj.sealed_elements = true;
-                obj.frozen_elements = true;
             }
             Ok(v)
         }
@@ -2027,30 +2028,29 @@ pub fn call_native(
             if obj.is_array() && !obj.frozen_elements {
                 return Ok(JsValue::FALSE);
             }
-            let all_frozen =
-                rt.shapes.get(obj.shape).props.iter().all(|p| {
-                    !p.attrs.configurable() && (p.attrs.is_accessor() || !p.attrs.writable())
-                });
+            let all_frozen = obj.all_props_match(&rt.shapes, |p| {
+                !p.attrs.configurable() && (p.attrs.is_accessor() || !p.attrs.writable())
+            });
             Ok(JsValue::from_bool(all_frozen))
         }
         NativeFn::ObjectSeal => {
             let v = arg(0);
             if let Some(obj_ref) = v.as_object_ref() {
-                let shape = rt.heap.get_object(obj_ref).shape;
-                let props = rt.shapes.get(shape).props.clone();
-                let mut cur_shape = shape;
-                for p in props {
-                    let sealed = if p.attrs.is_accessor() {
-                        PropertyAttrs::accessor(p.attrs.enumerable(), false)
-                    } else {
-                        PropertyAttrs::new(p.attrs.writable(), p.attrs.enumerable(), false)
-                    };
-                    cur_shape = rt.shapes.transition_reconfigure(cur_shape, p.key, sealed);
+                if rt.heap.get_object(obj_ref).is_dict() {
+                    let obj = rt.heap.get_object_mut(obj_ref);
+                    if let Some(dict) = obj.dict.as_deref_mut() {
+                        dict.freeze_or_seal(false);
+                    }
+                    obj.extensible = false;
+                    obj.sealed_elements = true;
+                } else {
+                    let shape = rt.heap.get_object(obj_ref).shape;
+                    let sealed_shape = rt.shapes.transition_freeze_or_seal(shape, false);
+                    let obj = rt.heap.get_object_mut(obj_ref);
+                    obj.shape = sealed_shape;
+                    obj.extensible = false;
+                    obj.sealed_elements = true;
                 }
-                let obj = rt.heap.get_object_mut(obj_ref);
-                obj.shape = cur_shape;
-                obj.extensible = false;
-                obj.sealed_elements = true;
             }
             Ok(v)
         }
@@ -2069,12 +2069,7 @@ pub fn call_native(
             {
                 return Ok(JsValue::FALSE);
             }
-            let all_sealed = rt
-                .shapes
-                .get(obj.shape)
-                .props
-                .iter()
-                .all(|p| !p.attrs.configurable());
+            let all_sealed = obj.all_props_match(&rt.shapes, |p| !p.attrs.configurable());
             Ok(JsValue::from_bool(all_sealed))
         }
         NativeFn::ObjectPreventExtensions => {
@@ -2174,7 +2169,7 @@ pub fn call_native(
                         return Ok(JsValue::TRUE);
                     }
                 }
-                if let Some(prop) = rt.shapes.lookup(obj.shape, sym) {
+                if let Some(prop) = obj.lookup_prop(&rt.shapes, sym) {
                     return Ok(JsValue::from_bool(prop.attrs.enumerable()));
                 }
                 Ok(JsValue::FALSE)
@@ -2338,11 +2333,11 @@ pub fn call_native(
             };
             let bound = rt.heap.alloc_object(JsObject::new_function(
                 Some(rt.intrinsics.function_proto),
-                JsFunction::Bound {
+                JsFunction::Bound(Box::new(crate::gc::BoundFnData {
                     target,
                     bound_this,
                     bound_args,
-                },
+                })),
             ));
             Ok(JsValue::from_object(bound))
         }
@@ -4597,7 +4592,7 @@ pub fn call_native(
             }
             let saved_sp = rt.shadow.sp();
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.map_proto));
-            obj.kind = ObjectKind::Map(MapData::default());
+            obj.kind = ObjectKind::Map(Box::default());
             let r = rt.heap.alloc_object(obj);
             let map_val = JsValue::from_object(r);
             if rt.shadow.push(map_val).is_none() {
@@ -4821,7 +4816,7 @@ pub fn call_native(
             }
             let saved_sp = rt.shadow.sp();
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.set_proto));
-            obj.kind = ObjectKind::Set(SetData::default());
+            obj.kind = ObjectKind::Set(Box::default());
             let r = rt.heap.alloc_object(obj);
             let set_val = JsValue::from_object(r);
             if rt.shadow.push(set_val).is_none() {
@@ -5102,7 +5097,7 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_map_proto));
-            obj.kind = ObjectKind::WeakMap(std::collections::HashMap::new());
+            obj.kind = ObjectKind::WeakMap(Box::default());
             let obj_ref = rt.heap.alloc_object(obj);
             let wm_val = JsValue::from_object(obj_ref);
             let iterable = arg(0);
@@ -5260,7 +5255,7 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.weak_set_proto));
-            obj.kind = ObjectKind::WeakSet(std::collections::HashSet::new());
+            obj.kind = ObjectKind::WeakSet(Box::default());
             let obj_ref = rt.heap.alloc_object(obj);
             let ws_val = JsValue::from_object(obj_ref);
             let iterable = arg(0);
@@ -5418,10 +5413,10 @@ pub fn call_native(
                 return Err(JsThrow);
             }
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.finalization_registry_proto));
-            obj.kind = ObjectKind::FinalizationRegistry(FinalizationRegistryData {
+            obj.kind = ObjectKind::FinalizationRegistry(Box::new(FinalizationRegistryData {
                 cleanup_callback: cb,
                 cells: Vec::new(),
-            });
+            }));
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
         NativeFn::FinalizationRegistryProtoRegister => {
@@ -6743,7 +6738,7 @@ fn length_of_array_like_u64(rt: &mut Runtime, obj: JsValue) -> JsResult<u64> {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len() as u64),
             ObjectKind::TypedArray(ta) => {
-                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta) as u64);
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, **ta) as u64);
             }
             _ => {}
         }
@@ -6764,7 +6759,9 @@ fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len()),
             ObjectKind::TypedArray(ta) => {
-                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta));
+                return Ok(crate::typed_array::typed_array_effective_len(
+                    &rt.heap, **ta,
+                ));
             }
             _ => {}
         }
@@ -6851,7 +6848,7 @@ fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<
             crate::proxy::mop_has_property(rt, obj_ref, sym)
         }
         ObjectKind::TypedArray(ta) => {
-            Ok(idx < crate::typed_array::typed_array_effective_len(&rt.heap, *ta))
+            Ok(idx < crate::typed_array::typed_array_effective_len(&rt.heap, **ta))
         }
         ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
             let s_ref = inner.as_string_ref().unwrap();
@@ -7238,14 +7235,15 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     let target_val = JsValue::from_object(target_ref);
     let len = match &rt.heap.get_object(target_ref).kind {
         ObjectKind::Array(elems) => elems.len(),
-        ObjectKind::TypedArray(ta) => match crate::typed_array::typed_array_live_len(&rt.heap, *ta)
-        {
-            Some(n) => n,
-            None => {
-                rt.throw_type_error("TypedArray buffer is detached or out of bounds");
-                return Err(JsThrow);
+        ObjectKind::TypedArray(ta) => {
+            match crate::typed_array::typed_array_live_len(&rt.heap, **ta) {
+                Some(n) => n,
+                None => {
+                    rt.throw_type_error("TypedArray buffer is detached or out of bounds");
+                    return Err(JsThrow);
+                }
             }
-        },
+        }
         _ => {
             let lv = rt.get_property_sym(target_val, SYM_LENGTH)?;
             let lf = rt.to_number(lv)?;
@@ -7598,14 +7596,14 @@ fn promise_all(rt: &mut Runtime, ctor: JsValue, iterable: JsValue) -> JsResult<J
         let already_called = rt.alloc_bool_cell(false);
         let on_ful = rt.heap.alloc_object(JsObject::new_function(
             Some(rt.intrinsics.function_proto),
-            JsFunction::PromiseAllElement {
+            JsFunction::PromiseAllElement(Box::new(crate::gc::PromiseAllElementData {
                 values: values_ref,
                 remaining_cell,
                 index,
                 resolve,
                 already_called,
                 mode: crate::gc::PromiseCombinatorMode::All,
-            },
+            })),
         ));
         let on_ful_val = JsValue::from_object(on_ful);
         if rt.shadow.push(on_ful_val).is_none() {

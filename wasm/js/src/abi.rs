@@ -693,7 +693,7 @@ pub extern "C" fn js_rt_global_get(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
 pub extern "C" fn js_rt_global_typeof(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let name = SymId(sym);
-        if let Some(&(_, val, _)) = rt.global_lex.iter().find(|(k, _, _)| *k == name) {
+        if let Some(&(val, _)) = rt.global_lex.get(&name) {
             if val.is_empty() {
                 let s = rt.interner.get(name).into_owned();
                 rt.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
@@ -889,6 +889,7 @@ pub extern "C" fn js_rt_new_object_shape(
             shape,
             proto: Some(rt.intrinsics.object_proto),
             slots,
+            dict: None,
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
@@ -1044,8 +1045,7 @@ pub extern "C" fn js_rt_define_accessor(
         };
         // Preserve any paired getter/setter already defined on this object.
         let (mut getter, mut setter) = (JsValue::UNDEFINED, JsValue::UNDEFINED);
-        let shape = rt.heap.get_object(obj_ref).shape;
-        if let Some(prop) = rt.shapes.lookup(shape, sym) {
+        if let Some(prop) = rt.heap.get_object(obj_ref).lookup_prop(&rt.shapes, sym) {
             if !prop.attrs.configurable() {
                 rt.throw_type_error("Cannot redefine non-configurable property");
                 return 1;
@@ -2404,8 +2404,11 @@ pub extern "C" fn js_rt_set_fn_name(rt_ptr: u32, fn_slot: u32, sym_id: u32) {
             return;
         }
         // Only name anonymous functions/classes (do not clobber explicit `static name`).
-        let shape = rt.heap.get_object(fn_ref).shape;
-        if let Some(prop) = rt.shapes.lookup(shape, crate::intern::SYM_NAME) {
+        if let Some(prop) = rt
+            .heap
+            .get_object(fn_ref)
+            .lookup_prop(&rt.shapes, crate::intern::SYM_NAME)
+        {
             let cur = rt.heap.get_object(fn_ref).slots[prop.slot as usize];
             if let Some(s_ref) = cur.as_string_ref() {
                 if !rt.heap.get_string(s_ref).is_empty() {
@@ -2461,8 +2464,11 @@ pub extern "C" fn js_rt_set_fn_name_val(rt_ptr: u32, fn_slot: u32, key_slot: u32
         if !matches!(rt.heap.get_object(fn_ref).kind, ObjectKind::Function(_)) {
             return 0;
         }
-        let shape = rt.heap.get_object(fn_ref).shape;
-        if let Some(prop) = rt.shapes.lookup(shape, crate::intern::SYM_NAME) {
+        if let Some(prop) = rt
+            .heap
+            .get_object(fn_ref)
+            .lookup_prop(&rt.shapes, crate::intern::SYM_NAME)
+        {
             let cur = rt.heap.get_object(fn_ref).slots[prop.slot as usize];
             if let Some(s_ref) = cur.as_string_ref() {
                 if !rt.heap.get_string(s_ref).is_empty() {

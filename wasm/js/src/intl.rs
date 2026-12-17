@@ -4046,11 +4046,11 @@ fn to_object_val(rt: &mut Runtime, v: JsValue) -> JsResult<JsValue> {
 fn alloc_bound_intl_fn(rt: &mut Runtime, target: GcRef, bound_this: JsValue, arity: u32) -> GcRef {
     let f = rt.heap.alloc_object(JsObject::new_function(
         Some(rt.intrinsics.function_proto),
-        JsFunction::Bound {
+        JsFunction::Bound(Box::new(crate::gc::BoundFnData {
             target,
             bound_this,
             bound_args: Vec::new(),
-        },
+        })),
     ));
     let sym_len = crate::intern::SYM_LENGTH;
     rt.define_own_data_property(
