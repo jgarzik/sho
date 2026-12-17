@@ -400,14 +400,10 @@ impl JsString {
     /// ES2019 well-formed `QuoteJSONString`: escapes control chars, quotes,
     /// backslashes, and unpaired UTF-16 surrogates (`\ud800`..`\udfff`).
     pub fn write_json_quoted(&self, out: &mut String) {
-        out.push('"');
         match self {
-            Self::Ascii(s) => {
-                for &b in s.as_bytes() {
-                    write_json_ascii_byte(b, out);
-                }
-            }
+            Self::Ascii(s) => write_json_quoted_ascii(s, out),
             Self::Utf16(u) => {
+                out.push('"');
                 let mut i = 0;
                 while i < u.len() {
                     let cu = u[i];
@@ -433,10 +429,31 @@ impl JsString {
                         i += 1;
                     }
                 }
+                out.push('"');
             }
         }
-        out.push('"');
     }
+}
+
+/// Fast-path `QuoteJSONString` for pure-ASCII strings: copies clean runs in
+/// bulk via `push_str` instead of per-character pushes.
+pub fn write_json_quoted_ascii(s: &str, out: &mut String) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut run_start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if run_start < i {
+                out.push_str(&s[run_start..i]);
+            }
+            write_json_ascii_byte(b, out);
+            run_start = i + 1;
+        }
+    }
+    if run_start < bytes.len() {
+        out.push_str(&s[run_start..]);
+    }
+    out.push('"');
 }
 
 fn write_json_ascii_byte(b: u8, out: &mut String) {

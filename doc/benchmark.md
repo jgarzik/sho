@@ -25,9 +25,9 @@ runtime overhead:
    to separate Layer A (`shoken` WASM -> x64 JIT) from Layer B (`wasm/js`
    compiler, ABI, runtime, and GC).
 
-As `shojs` adds native `io_uring` filesystem and networking support (see
-[roadmap.md](roadmap.md)), the A/B harness extends to matched Node.js HTTP
-server and streaming file I/O workloads.
+`scripts/bench_vs_node.py` runs matched Node.js workloads (cold startup, JS
+compute + JSON, filesystem I/O, crypto + zlib, and HTTP/1.1 loopback server +
+`fetch`) on both `shojs` and `node` with byte-exact output checks.
 
 Passing `--perf` collects Linux `perf stat` counters (`cycles`, `instructions`,
 IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
@@ -37,6 +37,9 @@ IPC, `branches`, `branch-misses`, `cache-references`, `cache-misses`) and
 ## Running benchmarks
 
 ```bash
+# Node.js workload A/B benchmark (startup, compute, FS, crypto/zlib, HTTP)
+python3 scripts/bench_vs_node.py --runs 5
+
 # Full 4-mode A/B run with hardware perf counters
 tools/bench-js --runs 5 --perf --json-out bench-results.json
 
@@ -63,6 +66,19 @@ Captured on an idle Intel Core Ultra 9 285K (pinned to P-core `cpu2`,
 - **Steady JS:** Geomean `20.1x` of V8 (`1.1x` on exception handling, `6–12x`
   on numeric, string, JSON, array, and `Map`/`Set` workloads; `48–98x` on
   monomorphic object/closure/FP workloads without property inline caches).
+
+### Node.js workload A/B snapshot
+
+Captured with `python3 scripts/bench_vs_node.py --runs 5 --warmup 1` on the
+same x86-64-v3 Linux host (`shojs` release vs `node v26.15.0`):
+
+| Workload | `shojs` (ms) | `node` (ms) | `shojs / node` |
+| :--- | ---: | ---: | ---: |
+| Cold startup (`print ok`) | 24.90 | 17.93 | 1.39x |
+| JS compute + JSON (5k objects) | 27.26 | 24.25 | 1.12x |
+| FS sync write/read/rm (100 files) | 41.26 | 18.76 | 2.20x |
+| Crypto SHA-256 + Zlib gzip (50x) | 27.82 | 25.32 | 1.10x |
+| HTTP/1.1 loopback server + `fetch` (50 reqs) | 83.79 | 66.36 | 1.26x |
 
 ### Cold CLI and steady JS
 

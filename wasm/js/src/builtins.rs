@@ -1614,6 +1614,7 @@ pub fn call_native(
                 args: cb_args,
                 due_ms: now.saturating_add(delay_ms),
                 interval_ms: if is_interval { Some(delay_ms) } else { None },
+                refed: true,
             });
             Ok(JsValue::from_i32(id as i32))
         }
@@ -6118,6 +6119,10 @@ pub fn call_native(
                 .call_value(executor, JsValue::UNDEFINED, &[resolve_fn, reject_fn])
                 .is_err()
             {
+                if rt.is_exiting() {
+                    rt.shadow.pop_to(saved_sp);
+                    return Err(JsThrow);
+                }
                 let exc = rt.pending_exception;
                 rt.pending_exception = JsValue::UNDEFINED;
                 if rt

@@ -1,0 +1,411 @@
+(function registerStreamBuiltins(b, internal) {
+  'use strict';
+  const { EventEmitter } = internal;
+  const g = globalThis;
+  const Buffer = g.Buffer;
+
+  // -------------------------------------------------------------------------
+  // node:stream, stream/promises, stream/consumers, stream/web
+  // -------------------------------------------------------------------------
+  class Stream extends EventEmitter {
+    pipe(dest, options) {
+      const end = !options || options.end !== false;
+      this.on('data', (chunk) => {
+        const ok = dest.write(chunk);
+        if (ok === false && typeof this.pause === 'function') this.pause();
+      });
+      dest.on('drain', () => {
+        if (typeof this.resume === 'function') this.resume();
+      });
+      if (end) {
+        this.on('end', () => { if (typeof dest.end === 'function') dest.end(); });
+      }
+      this.on('error', (err) => {
+        if (dest.listenerCount && dest.listenerCount('error') > 0) dest.emit('error', err);
+      });
+      dest.emit('pipe', this);
+      return dest;
+    }
+  }
+
+  class Readable extends Stream {
+    constructor(opts = {}) {
+      super();
+      this.readable = true;
+      this.readableEnded = false;
+      this.destroyed = false;
+      this._objectMode = Boolean(opts.objectMode || opts.readableObjectMode);
+      this._encoding = opts.encoding || null;
+      this._buf = [];
+      this._ended = false;
+      this._flowing = false;
+      this._reading = false;
+      this._paused = false;
+      this._readImpl = opts.read || null;
+      this._destroyImpl = opts.destroy || null;
+    }
+    setEncoding(enc) { this._encoding = enc; return this; }
+    _read(size) {
+      if (this._readImpl) this._readImpl.call(this, size);
+    }
+    push(chunk, encoding) {
+      if (chunk === null) {
+        this._ended = true;
+        if (this._flowing && this._buf.length === 0) this._emitEnd();
+        return false;
+      }
+      let item = chunk;
+      if (!this._objectMode) {
+        if (typeof item === 'string') item = Buffer.from(item, encoding || 'utf8');
+        else if (item instanceof Uint8Array && !Buffer.isBuffer(item)) item = Buffer.from(item);
+        if (this._encoding) item = item.toString(this._encoding);
+      }
+      if (this._flowing && !this._paused && this._buf.length === 0) {
+        this.emit('data', item);
+        return true;
+      }
+      this._buf.push(item);
+      if (this._flowing && !this._paused) this._drainBuf();
+      else this.emit('readable');
+      return true;
+    }
+    _drainBuf() {
+      while (this._flowing && !this._paused && this._buf.length > 0) {
+        this.emit('data', this._buf.shift());
+      }
+      if (this._ended && this._buf.length === 0) this._emitEnd();
+    }
+    _emitEnd() {
+      if (this.readableEnded) return;
+      this.readableEnded = true;
+      this.readable = false;
+      this.emit('end');
+      this.emit('close');
+    }
+    read() {
+      if (this._buf.length === 0 && !this._ended && !this._reading) {
+        this._reading = true;
+        try { this._read(16384); } finally { this._reading = false; }
+      }
+      if (this._buf.length === 0) {
+        if (this._ended) this._emitEnd();
+        return null;
+      }
+      const chunk = this._buf.shift();
+      if (this._ended && this._buf.length === 0) g.process.nextTick(() => this._emitEnd());
+      return chunk;
+    }
+    pause() { this._paused = true; this._flowing = false; return this; }
+    resume() {
+      this._paused = false;
+      this._flowing = true;
+      g.process.nextTick(() => {
+        this._drainBuf();
+        if (!this._ended && !this._reading) {
+          this._reading = true;
+          try { this._read(16384); } finally { this._reading = false; }
+          this._drainBuf();
+        }
+      });
+      return this;
+    }
+    on(type, fn) {
+      super.on(type, fn);
+      if (type === 'data') this.resume();
+      return this;
+    }
+    destroy(err) {
+      if (this.destroyed) return this;
+      this.destroyed = true;
+      this.readable = false;
+      const done = (e) => {
+        if (e) this.emit('error', e);
+        this.emit('close');
+      };
+      if (this._destroyImpl) this._destroyImpl.call(this, err || null, done);
+      else g.process.nextTick(() => done(err));
+      return this;
+    }
+    async *[Symbol.asyncIterator]() {
+      const queue = [];
+      let waiter = null;
+      let ended = false;
+      let err = null;
+      this.on('data', (chunk) => {
+        if (waiter) { const w = waiter; waiter = null; w.resolve({ value: chunk, done: false }); }
+        else queue.push(chunk);
+      });
+      this.on('end', () => {
+        ended = true;
+        if (waiter) { const w = waiter; waiter = null; w.resolve({ value: undefined, done: true }); }
+      });
+      this.on('error', (e) => {
+        err = e; ended = true;
+        if (waiter) { const w = waiter; waiter = null; w.reject(e); }
+      });
+      while (true) {
+        if (queue.length > 0) { yield queue.shift(); continue; }
+        if (err) throw err;
+        if (ended) return;
+        const next = await new Promise((resolve, reject) => { waiter = { resolve, reject }; });
+        if (next.done) return;
+        yield next.value;
+      }
+    }
+    static from(iterable, opts = {}) {
+      const r = new Readable(Object.assign({ objectMode: true }, opts));
+      (async () => {
+        try {
+          if (typeof iterable === 'string' || Buffer.isBuffer(iterable)) {
+            r.push(iterable);
+          } else {
+            for await (const item of iterable) r.push(item);
+          }
+          r.push(null);
+        } catch (err) {
+          r.destroy(err);
+        }
+      })();
+      return r;
+    }
+  }
+
+  class Writable extends Stream {
+    constructor(opts = {}) {
+      super();
+      this.writable = true;
+      this.writableEnded = false;
+      this.writableFinished = false;
+      this.destroyed = false;
+      this._objectMode = Boolean(opts.objectMode || opts.writableObjectMode);
+      this._writeImpl = opts.write || null;
+      this._finalImpl = opts.final || null;
+      this._destroyImpl = opts.destroy || null;
+      this._corked = 0;
+      this._pending = [];
+      this._writing = false;
+    }
+    _write(chunk, encoding, cb) {
+      if (this._writeImpl) this._writeImpl.call(this, chunk, encoding, cb);
+      else cb();
+    }
+    _final(cb) {
+      if (this._finalImpl) this._finalImpl.call(this, cb);
+      else cb();
+    }
+    cork() { this._corked++; }
+    uncork() {
+      if (this._corked > 0) this._corked--;
+      if (this._corked === 0) this._flushPending();
+    }
+    write(chunk, encoding, cb) {
+      if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
+      let data = chunk;
+      if (!this._objectMode && typeof data === 'string') data = Buffer.from(data, encoding || 'utf8');
+      this._pending.push({ data, encoding: encoding || 'utf8', cb });
+      if (this._corked === 0) this._flushPending();
+      return true;
+    }
+    _flushPending() {
+      if (this._writing || this._corked > 0) return;
+      const item = this._pending.shift();
+      if (!item) {
+        if (this.writableEnded && !this.writableFinished) this._finish();
+        return;
+      }
+      this._writing = true;
+      this._write(item.data, item.encoding, (err) => {
+        this._writing = false;
+        if (err) {
+          if (item.cb) item.cb(err);
+          this.emit('error', err);
+          return;
+        }
+        if (item.cb) item.cb();
+        this._flushPending();
+      });
+    }
+    end(chunk, encoding, cb) {
+      if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
+      else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+      if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+      this.writableEnded = true;
+      if (typeof cb === 'function') this.once('finish', cb);
+      if (this._corked > 0) { this._corked = 0; }
+      this._flushPending();
+      return this;
+    }
+    _finish() {
+      if (this.writableFinished) return;
+      this._final((err) => {
+        if (err) { this.emit('error', err); return; }
+        this.writableFinished = true;
+        this.writable = false;
+        this.emit('finish');
+        this.emit('close');
+      });
+    }
+    destroy(err) {
+      if (this.destroyed) return this;
+      this.destroyed = true;
+      this.writable = false;
+      const done = (e) => {
+        if (e) this.emit('error', e);
+        this.emit('close');
+      };
+      if (this._destroyImpl) this._destroyImpl.call(this, err || null, done);
+      else g.process.nextTick(() => done(err));
+      return this;
+    }
+  }
+
+  class Duplex extends Readable {
+    constructor(opts = {}) {
+      super(opts);
+      this.writable = true;
+      this.writableEnded = false;
+      this.writableFinished = false;
+      this._writableObjectMode = Boolean(opts.objectMode || opts.writableObjectMode);
+      this._writeImpl = opts.write || null;
+      this._finalImpl = opts.final || null;
+      this._corked = 0;
+      this._pending = [];
+      this._writing = false;
+    }
+  }
+  for (const m of ['_write', '_final', 'cork', 'uncork', 'write', '_flushPending', 'end', '_finish']) {
+    Duplex.prototype[m] = Writable.prototype[m];
+  }
+
+  class Transform extends Duplex {
+    constructor(opts = {}) {
+      super(opts);
+      this._transformImpl = opts.transform || null;
+      this._flushImpl = opts.flush || null;
+    }
+    _transform(chunk, encoding, cb) {
+      if (this._transformImpl) this._transformImpl.call(this, chunk, encoding, cb);
+      else cb(null, chunk);
+    }
+    _flush(cb) {
+      if (this._flushImpl) this._flushImpl.call(this, cb);
+      else cb();
+    }
+    _write(chunk, encoding, cb) {
+      this._transform(chunk, encoding, (err, data) => {
+        if (err) { cb(err); return; }
+        if (data !== undefined && data !== null) this.push(data);
+        cb();
+      });
+    }
+    _final(cb) {
+      this._flush((err, data) => {
+        if (err) { cb(err); return; }
+        if (data !== undefined && data !== null) this.push(data);
+        this.push(null);
+        cb();
+      });
+    }
+  }
+
+  class PassThrough extends Transform {
+    _transform(chunk, _encoding, cb) { cb(null, chunk); }
+  }
+
+  function finished(stream, opts, cb) {
+    if (typeof opts === 'function') { cb = opts; opts = {}; }
+    let settled = false;
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      cb(err || null);
+    };
+    if (stream.writableFinished || stream.readableEnded || stream.destroyed) {
+      g.process.nextTick(() => done());
+      return () => {};
+    }
+    stream.once('finish', () => done());
+    stream.once('end', () => done());
+    stream.once('close', () => done());
+    stream.once('error', (err) => done(err));
+    return () => { settled = true; };
+  }
+
+  function pipeline(...streams) {
+    const cb = typeof streams[streams.length - 1] === 'function' ? streams.pop() : null;
+    const list = Array.isArray(streams[0]) ? streams[0] : streams;
+    let errored = false;
+    const onError = (err) => {
+      if (errored) return;
+      errored = true;
+      for (const s of list) { if (s && typeof s.destroy === 'function') s.destroy(); }
+      if (cb) cb(err);
+    };
+    for (const s of list) {
+      if (s && typeof s.on === 'function') s.on('error', onError);
+    }
+    for (let i = 0; i < list.length - 1; i++) {
+      list[i].pipe(list[i + 1]);
+    }
+    const last = list[list.length - 1];
+    if (cb) {
+      finished(last, (err) => { if (!errored) cb(err); });
+    }
+    return last;
+  }
+
+  const streamPromises = {
+    pipeline(...streams) {
+      return new Promise((resolve, reject) => {
+        pipeline(...streams, (err) => (err ? reject(err) : resolve()));
+      });
+    },
+    finished(stream, opts) {
+      return new Promise((resolve, reject) => {
+        finished(stream, opts || {}, (err) => (err ? reject(err) : resolve()));
+      });
+    },
+  };
+
+  const streamConsumers = {
+    async buffer(stream) {
+      const chunks = [];
+      for await (const c of stream) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      return Buffer.concat(chunks);
+    },
+    async text(stream) { return (await streamConsumers.buffer(stream)).toString('utf8'); },
+    async json(stream) { return JSON.parse(await streamConsumers.text(stream)); },
+    async arrayBuffer(stream) {
+      const buf = await streamConsumers.buffer(stream);
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+
+
+
+  Stream.Stream = Stream;
+  Stream.Readable = Readable;
+  Stream.Writable = Writable;
+  Stream.Duplex = Duplex;
+  Stream.Transform = Transform;
+  Stream.PassThrough = PassThrough;
+  Stream.pipeline = pipeline;
+  Stream.finished = finished;
+  Stream.promises = streamPromises;
+  internal.Stream = Stream;
+  internal.Readable = Readable;
+  internal.Writable = Writable;
+  internal.Duplex = Duplex;
+  internal.Transform = Transform;
+  internal.PassThrough = PassThrough;
+  internal.registerBuiltin('stream', () => Stream);
+  internal.registerBuiltin('stream/promises', () => streamPromises);
+  internal.registerBuiltin('stream/consumers', () => streamConsumers);
+  internal.registerBuiltin('stream/web', () => ({
+    ReadableStream: g.ReadableStream,
+    WritableStream: g.WritableStream,
+    TransformStream: g.TransformStream,
+    ByteLengthQueuingStrategy: g.ByteLengthQueuingStrategy,
+    CountQueuingStrategy: g.CountQueuingStrategy,
+  }));
+});

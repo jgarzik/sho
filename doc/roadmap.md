@@ -6,10 +6,11 @@ architecture lives in [DESIGN.md](../DESIGN.md).
 
 **Product alignment:**
 
-- **Near-term product:** `shojs`, a Node.js-like CLI runtime duplicating >80%
-  of Node.js core functionality for drop-in execution, A/B compatibility
-  testing, and head-to-head benchmarking (compute, filesystem, and HTTP server
-  performance) against Node.js/V8.
+- **Near-term product:** `shojs`, a Node.js-like CLI runtime (Node.js core
+  parity, CommonJS/ESM loaders, `node:*` Tier 1/2 modules, Web globals,
+  capability sandboxing, and A/B parity + benchmark harnesses against
+  Node.js/V8 are achieved; optimizing compilation and HTTP/JS throughput come
+  next).
 - **Long-term products:** `shoken` (reusable x86-64-v3 Wasm 3.0 engine and
   `io_uring` microkernel), `shomado` (modular `.wasm` browser and runtime
   component catalog), `shojs`, and `websho` (headless web browser controlled
@@ -18,45 +19,7 @@ architecture lives in [DESIGN.md](../DESIGN.md).
   binary Core 3.0 spec compliance) and >90% full standard ECMA-262 JavaScript
   (CI-gated on upstream Test262) are achieved.
 
-## 1. `shojs` (>80% Node.js core parity) and A/B Node/V8 harness
-
-Turn `shojs` into a drop-in Node.js stand-in covering >80% of Node.js core
-functionality, with Node-compatible defaults and opt-in
-`--deny-*`/`--allow-*`/`--fuel` sandboxing over `shoken`'s default-deny
-`CapTable`:
-
-- **Module loaders and CLI parity:** CommonJS (`require()`, `module.exports`,
-  `__dirname`, `__filename`, `package.json` `main`/`exports`/`type`,
-  `node_modules` resolution), `node:` specifier loading in ESM and CJS, JSON
-  and `.wasm` module imports, shebangs, and Node CLI flags (`-r`/`--require`,
-  `--conditions`, `--env-file`).
-- **Node and Web globals:** `process` (`argv`, `env`, `cwd`, `exit`,
-  `exitCode`, `stdout`/`stderr`/`stdin`, `hrtime.bigint`, `nextTick`,
-  `platform`, `arch`, `pid`, `memoryUsage`), `Buffer` (`utf8`/`hex`/`base64`/
-  `base64url`/`latin1`), full `console`, `URL`/`URLSearchParams`,
-  `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `structuredClone`,
-  `AbortController`/`AbortSignal`, `EventTarget`/`Event`, `performance.now()`,
-  `crypto` (WebCrypto), `fetch`/`Headers`/`Request`/`Response`, Web Streams,
-  and `setImmediate`. Extend `HostClassOps` with a full `get_own_property`
-  descriptor hook when `Buffer`/`process.env` bindings require custom
-  `writable`/`enumerable`/`configurable` attributes without invoking `get`.
-- **Core `node:*` modules:**
-  - Tier 1: `node:fs` (`fs/promises`, sync/async), `node:path`, `node:os`,
-    `node:url`, `node:util`, `node:events` (`EventEmitter`), `node:buffer`,
-    `node:assert`, `node:process`, `node:timers`, `node:stream` (`Readable`,
-    `Writable`, `Duplex`, `Transform`, `pipeline`, `stream/promises`,
-    `stream/web`), `node:string_decoder`, `node:querystring`, `node:module`.
-  - Tier 2: `node:net`, `node:http` & `node:https` (client + high-throughput
-    server), `node:tls`, `node:dns`, `node:crypto`, `node:zlib`,
-    `node:child_process`, `node:worker_threads` (backed by `shoken` SMP
-    domains and `SharedArrayBuffer`), `node:vm` (including multi-realm /
-    Test262 `cross-realm` support), `node:test`.
-- **A/B Node.js parity and benchmark suite:** Automated runner executing
-  matched Node.js compatibility tests and real-world workloads (notably
-  Node.js-written HTTP servers, streaming file I/O, and compute kernels) on
-  both `shojs` and `node` with byte-exact output comparison.
-
-## 2. Optimizing compilation tier and JS/HTTP performance
+## 1. Optimizing compilation tier and JS/HTTP performance
 
 Build on 100% PIC codegen, `shoken::aot`, and native `io_uring` I/O to compete
 head-to-head with Node.js/V8:
@@ -64,15 +27,26 @@ head-to-head with Node.js/V8:
 - **Tier-2 optimizing JIT:** Pure-Rust SSA optimizing tier (register
   allocation, constant folding, redundant check elimination) for hot guest
   functions and build-time `shoken::aot` artifacts.
-- **JavaScript engine optimizations:** Monomorphic inline caches for
-  property/method lookups, lazy compilation for inner functions, fast
-  direct-call specialization, unboxed numeric locals in hot loops, and
-  zero-copy `Buffer`/HTTP parser fast paths.
+- **JavaScript engine optimizations:**
+  - **Pre-compiled / snapshotted Node builtins:** Pre-compile or snapshot
+    `globals.js` and lazy `node:*` bundles at build time to eliminate the
+    remaining ~18 ms cold parse/emit/JIT cost on `shojs` startup.
+  - **Inline caches and fast compilation:** Monomorphic/polymorphic inline
+    caches for property/method lookups, lazy compilation for inner functions,
+    fast direct-call specialization, unboxed numeric locals in hot loops, and
+    zero-copy `Buffer`/HTTP parser fast paths.
+  - **Guest Wasm allocator:** Replace `dlmalloc` for short-lived AST, IR,
+    Wasm-emit, and JS runtime scratch allocations in `shomado_js.wasm` with a
+    custom arena/bump allocator (profiling showed `dlmalloc` taking 15–25% of
+    CPU time on short runs).
+  - **Filesystem sync path overhead:** Reduce per-file `OP_FS_*` ring/path
+    overhead for high-count synchronous `fs` workloads (`writeFileSync`,
+    `readFileSync`, `unlinkSync`).
 - **Authenticated disk code cache:** Key cached native artifacts for dynamic
   `.wasm` by module hash, compiler build, CPU feature level, and
   `AOT_ABI_VERSION`.
 
-## 3. Product packaging (`shoken`, `shomado`, `shojs`) and WASI adapters
+## 2. Product packaging (`shoken`, `shomado`, `shojs`) and WASI adapters
 
 Formalize the multi-product catalog and standards adapters:
 
@@ -85,7 +59,7 @@ Formalize the multi-product catalog and standards adapters:
   async `wasi:http`, `wasi:sockets`, `wasi:filesystem`) directly over
   `sho.ring_enter`'s async host I/O opcodes.
 
-## 4. Two-tier OS-process isolation and hardening
+## 3. Two-tier OS-process isolation and hardening
 
 Plug the macro security boundary behind `ChannelTransport` and `sho.ring_enter`
 for multi-origin untrusted web content without changing guest WASM code:
@@ -99,7 +73,7 @@ for multi-origin untrusted web content without changing guest WASM code:
 - **Native-code verification:** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
-## 5. `shomado` browser modules and `websho` headless browser
+## 4. `shomado` browser modules and `websho` headless browser
 
 Assemble the headless browser from modular `shomado` `.wasm` components (see
 [document-engine.md](document-engine.md) for the implemented

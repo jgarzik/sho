@@ -179,7 +179,15 @@ fn collect_var_names_in_stmt(stmt: &Stmt, out: &mut Vec<String>) {
     }
 }
 
-fn collect_module_deps(spec: &str, prog: &Program) -> Vec<String> {
+fn resolve_spec(rt: &mut Runtime, referrer: Option<&str>, spec: &str) -> String {
+    if rt.node.is_some() {
+        crate::node::loader::resolve_node_esm_specifier(rt, referrer, spec)
+    } else {
+        resolve_specifier(referrer, spec)
+    }
+}
+
+fn collect_module_deps(rt: &mut Runtime, spec: &str, prog: &Program) -> Vec<String> {
     let mut deps = Vec::new();
     let mut seen = HashSet::new();
     for stmt in &prog.body {
@@ -193,7 +201,7 @@ fn collect_module_deps(spec: &str, prog: &Program) -> Vec<String> {
             _ => None,
         };
         if let Some(raw) = raw_src {
-            let resolved = resolve_specifier(Some(spec), raw);
+            let resolved = resolve_spec(rt, Some(spec), raw);
             if seen.insert(resolved.clone()) {
                 deps.push(resolved);
             }
@@ -216,6 +224,12 @@ fn parse_graph(
     {
         return Ok(());
     }
+    if !rt.module_sources.contains_key(spec)
+        && rt.node.is_some()
+        && crate::node::loader::load_node_esm_or_synthetic(rt, spec)?
+    {
+        return Ok(());
+    }
     let Some(src) = rt.module_sources.get(spec).cloned() else {
         rt.throw_syntax_error(&format!("Cannot find module '{spec}'"));
         return Err(JsThrow);
@@ -228,7 +242,7 @@ fn parse_graph(
             return Err(JsThrow);
         }
     };
-    let deps = collect_module_deps(spec, &prog);
+    let deps = collect_module_deps(rt, spec, &prog);
     parsed.insert(spec.to_owned(), prog);
     order.push(spec.to_owned());
     for dep in deps {
@@ -434,7 +448,7 @@ fn link_new_modules_inner(
         let mut imp_map: HashMap<String, (String, Option<String>)> = HashMap::new();
         for stmt in &prog.body {
             if let Stmt::ImportDecl { specifiers, source } = stmt {
-                let dep = resolve_specifier(Some(spec), source);
+                let dep = resolve_spec(rt, Some(spec), source);
                 for sp in specifiers {
                     match sp {
                         ImportSpecifier::Default(local) => {
@@ -551,7 +565,7 @@ fn link_new_modules_inner(
                     specifiers,
                     source: Some(src),
                 } => {
-                    let dep = resolve_specifier(Some(spec), src);
+                    let dep = resolve_spec(rt, Some(spec), src);
                     for sp in specifiers {
                         if !export_seen.insert(sp.exported.clone()) {
                             rt.throw_syntax_error(&format!("Duplicate export '{}'", sp.exported));
@@ -622,14 +636,14 @@ fn link_new_modules_inner(
                         rt.throw_syntax_error(&format!("Duplicate export '{a}'"));
                         return Err(JsThrow);
                     }
-                    let dep = resolve_specifier(Some(spec), source);
+                    let dep = resolve_spec(rt, Some(spec), source);
                     exports.push((a.clone(), ModuleExportTarget::Namespace { module: dep }));
                 }
                 Stmt::ExportAll {
                     alias: None,
                     source,
                 } => {
-                    let dep = resolve_specifier(Some(spec), source);
+                    let dep = resolve_spec(rt, Some(spec), source);
                     star_exports.push(dep);
                 }
                 _ => {}
@@ -660,7 +674,7 @@ fn link_new_modules_inner(
             rt.throw_range_error("Maximum call stack size exceeded");
             return Err(JsThrow);
         }
-        // Allocate `import.meta` (`{ url: spec }`).
+        // Allocate `import.meta` (`{ url, filename, dirname }` in Node mode).
         let meta_ref = rt.alloc_object_with_proto(None);
         if rt.shadow.push(JsValue::from_object(meta_ref)).is_none() {
             rt.shadow.pop_to(saved);
@@ -668,10 +682,28 @@ fn link_new_modules_inner(
             return Err(JsThrow);
         }
         let url_sym = rt.interner.intern("url");
-        let url_val = rt.alloc_string(spec.clone());
+        let url_str = if rt.node.is_some() && spec.starts_with('/') {
+            path_to_file_url_string(spec)
+        } else {
+            spec.clone()
+        };
+        let url_val = rt.alloc_string(url_str);
         rt.define_own_data_property(meta_ref, url_sym, url_val, PropertyAttrs::DATA_DEFAULT);
+        if rt.node.is_some() && spec.starts_with('/') {
+            let fn_sym = rt.interner.intern("filename");
+            let fn_val = rt.alloc_string(spec.clone());
+            rt.define_own_data_property(meta_ref, fn_sym, fn_val, PropertyAttrs::DATA_DEFAULT);
+            let dn_str = match spec.rfind('/') {
+                Some(0) => "/".to_owned(),
+                Some(i) => spec[..i].to_owned(),
+                None => ".".to_owned(),
+            };
+            let dn_sym = rt.interner.intern("dirname");
+            let dn_val = rt.alloc_string(dn_str);
+            rt.define_own_data_property(meta_ref, dn_sym, dn_val, PropertyAttrs::DATA_DEFAULT);
+        }
 
-        let deps = collect_module_deps(spec, prog);
+        let deps = collect_module_deps(rt, spec, prog);
         rt.module_records.insert(
             spec.clone(),
             ModuleRecord {
@@ -706,7 +738,7 @@ fn link_new_modules_inner(
             let Stmt::ImportDecl { specifiers, source } = stmt else {
                 continue;
             };
-            let dep = resolve_specifier(Some(spec), source);
+            let dep = resolve_spec(rt, Some(spec), source);
             for sp in specifiers {
                 match sp {
                     ImportSpecifier::Default(local) => {
@@ -870,15 +902,59 @@ pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcR
 /// Evaluates an ES2020 dynamic `import(specifier)` expression, returning a
 /// `Promise` that fulfills with the frozen Module Namespace Object or rejects
 /// with any resolution/parse/link/evaluation error.
+/// Percent-encodes a POSIX absolute path into a `file://` URL string matching
+/// Node.js `url.pathToFileURL` (`%`, `#`, `?`, whitespace, control chars,
+/// non-ASCII UTF-8 bytes, and URL-unsafe characters are percent-encoded).
+pub(crate) fn path_to_file_url_string(path: &str) -> String {
+    let mut out = String::with_capacity("file://".len() + path.len() + 8);
+    out.push_str("file://");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in path.as_bytes() {
+        let safe = matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'!'
+                | b'~'
+                | b'*'
+                | b'\''
+                | b'('
+                | b')'
+                | b'/'
+                | b':'
+                | b'@'
+                | b'&'
+                | b'='
+                | b'+'
+                | b'$'
+                | b','
+                | b';'
+        );
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 pub fn dynamic_import(
     rt: &mut Runtime,
     lexical_referrer: Option<&str>,
     raw_specifier: &str,
 ) -> JsResult<JsValue> {
-    let referrer = lexical_referrer
+    let referrer_owned: Option<String> = lexical_referrer
         .or_else(|| rt.module_stack.last().map(String::as_str))
-        .or(rt.script_base_spec.as_deref());
-    let resolved = resolve_specifier(referrer, raw_specifier);
+        .or(rt.script_base_spec.as_deref())
+        .map(str::to_owned);
+    let resolved = resolve_spec(rt, referrer_owned.as_deref(), raw_specifier);
     let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let promise_val = JsValue::from_object(promise_ref);
     let saved = rt.shadow.sp();

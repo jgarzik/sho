@@ -1,25 +1,94 @@
 //! ECMA-262 `JSON.parse` and cycle-detecting `JSON.stringify`.
 
-use std::collections::HashSet;
-
+use crate::fxhash::FxHashSet;
 use crate::gc::ObjectKind;
 use crate::intern::SYM_TO_JSON;
+use crate::js_string::{JsString, write_json_quoted_ascii};
 use crate::runtime::Runtime;
-use crate::value::{GcRef, JsResult, JsThrow, JsValue, format_number};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId, format_number};
 
 /// Serializes `val` to a JSON string, returning `Ok(None)` when top-level
 /// serialization yields `undefined` (e.g. `undefined`, functions, symbols),
 /// or `Err(JsThrow)` with `TypeError` set in `rt.pending_exception` on cycles.
 pub fn stringify(rt: &mut Runtime, val: JsValue) -> JsResult<Option<String>> {
-    let mut stack = HashSet::new();
-    stringify_inner(rt, val, &mut stack)
+    let mut stack = FxHashSet::default();
+    let mut out = String::with_capacity(64);
+    if stringify_into(rt, val, &mut stack, &mut out)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
 }
 
-fn stringify_inner(
+/// Writes an `i64` in base 10 directly into `out` without intermediate heap
+/// allocation.
+#[inline]
+fn write_i64(n: i64, out: &mut String) {
+    let mut buf = [0u8; 24];
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    let mut pos = buf.len();
+    if v == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: `buf[pos..]` contains strictly ASCII digits and optional leading '-'.
+    let s = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
+    out.push_str(s);
+}
+
+/// Parses a canonical ECMA-262 array index (`0..=u32::MAX - 1`, no leading zero
+/// except `"0"`).
+#[inline]
+fn parse_array_index_bytes(b: &[u8]) -> Option<u32> {
+    if b.is_empty() || b.len() > 10 || !b[0].is_ascii_digit() {
+        return None;
+    }
+    if b.len() > 1 && b[0] == b'0' {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + u64::from(c - b'0');
+    }
+    if acc < u64::from(u32::MAX) {
+        Some(acc as u32)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn write_sym_json_quoted(rt: &Runtime, sym: SymId, out: &mut String) {
+    let raw = rt.interner.raw_bytes(sym);
+    if raw.is_ascii() {
+        // SAFETY: Checked `is_ascii()` above.
+        let s = unsafe { std::str::from_utf8_unchecked(raw) };
+        write_json_quoted_ascii(s, out);
+    } else {
+        rt.interner.get_js_string(sym).write_json_quoted(out);
+    }
+}
+
+fn stringify_into(
     rt: &mut Runtime,
     mut val: JsValue,
-    stack: &mut HashSet<GcRef>,
-) -> JsResult<Option<String>> {
+    stack: &mut FxHashSet<GcRef>,
+    out: &mut String,
+) -> JsResult<bool> {
     let saved_sp = rt.shadow.sp();
     if rt.shadow.push(val).is_none() {
         rt.throw_range_error("Maximum call stack size exceeded");
@@ -47,50 +116,57 @@ fn stringify_inner(
         }
     }
 
-    let out = stringify_value_rooted(rt, val, stack);
+    let wrote = stringify_value_rooted(rt, val, stack, out);
     rt.shadow.pop_to(saved_sp);
-    out
+    wrote
 }
 
 fn stringify_value_rooted(
     rt: &mut Runtime,
     val: JsValue,
-    stack: &mut HashSet<GcRef>,
-) -> JsResult<Option<String>> {
+    stack: &mut FxHashSet<GcRef>,
+    out: &mut String,
+) -> JsResult<bool> {
     if val.is_null() {
-        return Ok(Some("null".to_owned()));
+        out.push_str("null");
+        return Ok(true);
     }
     if let Some(b) = val.as_bool() {
-        return Ok(Some(if b { "true" } else { "false" }.to_owned()));
+        out.push_str(if b { "true" } else { "false" });
+        return Ok(true);
     }
     if let Some(n) = val.as_number() {
-        return Ok(Some(if n.is_finite() {
-            format_number(n)
+        if !n.is_finite() {
+            out.push_str("null");
+        } else if n == 0.0 {
+            out.push('0');
+        } else if n.fract() == 0.0 && n.abs() < 1e15 {
+            write_i64(n as i64, out);
         } else {
-            "null".to_owned()
-        }));
+            out.push_str(&format_number(n));
+        }
+        return Ok(true);
     }
     if let Some(s_ref) = val.as_string_ref() {
-        let mut out = String::new();
-        rt.heap.get_string(s_ref).write_json_quoted(&mut out);
-        return Ok(Some(out));
+        rt.heap.get_string(s_ref).write_json_quoted(out);
+        return Ok(true);
     }
     if val.is_bigint() {
         rt.throw_type_error("Do not know how to serialize a BigInt");
         return Err(JsThrow);
     }
     if val.is_undefined() || val.is_symbol() {
-        return Ok(None);
+        return Ok(false);
     }
 
     let Some(obj_ref) = val.as_object_ref() else {
-        return Ok(None);
+        return Ok(false);
     };
     if rt.heap.get_object(obj_ref).is_callable() {
-        return Ok(None);
+        return Ok(false);
     }
     if let ObjectKind::BoxedPrimitive(inner) = rt.heap.get_object(obj_ref).kind {
-        return stringify_inner(rt, inner, stack);
+        return stringify_into(rt, inner, stack, out);
     }
 
     if !stack.insert(obj_ref) {
@@ -129,7 +205,7 @@ fn stringify_value_rooted(
                 return Err(JsThrow);
             }
         };
-        let mut out = String::from("[");
+        out.push('[');
         for i in 0..len {
             if i > 0 {
                 out.push(',');
@@ -141,15 +217,82 @@ fn stringify_value_rooted(
                     return Err(JsThrow);
                 }
             };
-            match stringify_inner(rt, elem, stack)? {
-                Some(s) => out.push_str(&s),
-                None => out.push_str("null"),
+            match stringify_into(rt, elem, stack, out) {
+                Ok(true) => {}
+                Ok(false) => out.push_str("null"),
+                Err(JsThrow) => {
+                    stack.remove(&obj_ref);
+                    return Err(JsThrow);
+                }
             }
         }
         out.push(']');
-        Ok(Some(out))
+        Ok(true)
+    } else if matches!(rt.heap.get_object(obj_ref).kind, ObjectKind::Ordinary) {
+        // Fast path for ordinary objects: snapshot `SymId` + slot metadata from
+        // the object's shape without allocating/cloning key `JsString`s or
+        // re-interning them. Falls back to `get_property_sym` if a getter or
+        // nested `toJSON()` mutates the object's shape mid-traversal.
+        let snap_shape = rt.heap.get_object(obj_ref).shape;
+        let shape_props = &rt.shapes.get(snap_shape).props;
+        let mut idx_props: Vec<(u32, SymId, usize, bool)> = Vec::new();
+        let mut str_props: Vec<(SymId, usize, bool)> = Vec::with_capacity(shape_props.len());
+        for p in shape_props {
+            if p.key.is_symbol() || !p.attrs.enumerable() {
+                continue;
+            }
+            let is_acc = p.attrs.is_accessor();
+            let raw = rt.interner.raw_bytes(p.key);
+            if let Some(idx) = parse_array_index_bytes(raw) {
+                idx_props.push((idx, p.key, p.slot as usize, is_acc));
+            } else {
+                str_props.push((p.key, p.slot as usize, is_acc));
+            }
+        }
+        if !idx_props.is_empty() {
+            idx_props.sort_unstable_by_key(|&(idx, _, _, _)| idx);
+        }
+        out.push('{');
+        let mut first = true;
+        for (_, sym, slot, is_acc) in idx_props
+            .into_iter()
+            .chain(str_props.into_iter().map(|(k, s, a)| (0, k, s, a)))
+        {
+            let prop_val = if !is_acc && rt.heap.get_object(obj_ref).shape == snap_shape {
+                rt.heap.get_object(obj_ref).slots[slot]
+            } else {
+                match rt.get_property_sym(val, sym) {
+                    Ok(v) => v,
+                    Err(JsThrow) => {
+                        stack.remove(&obj_ref);
+                        return Err(JsThrow);
+                    }
+                }
+            };
+            let checkpoint = out.len();
+            if !first {
+                out.push(',');
+            }
+            write_sym_json_quoted(rt, sym, out);
+            out.push(':');
+            match stringify_into(rt, prop_val, stack, out) {
+                Ok(true) => {
+                    first = false;
+                }
+                Ok(false) => {
+                    out.truncate(checkpoint);
+                }
+                Err(JsThrow) => {
+                    stack.remove(&obj_ref);
+                    return Err(JsThrow);
+                }
+            }
+        }
+        out.push('}');
+        Ok(true)
     } else {
-        // Snapshot own enumerable string property keys (honoring Proxy traps).
+        // Exotic objects (`Proxy`, `HostObject`, `TypedArray`, etc.): honor
+        // full `own_enumerable_keys` MOP traps.
         let key_names = match rt.own_enumerable_keys(obj_ref) {
             Ok(k) => k,
             Err(JsThrow) => {
@@ -157,36 +300,44 @@ fn stringify_value_rooted(
                 return Err(JsThrow);
             }
         };
-        let keys: Vec<(crate::js_string::JsString, crate::value::SymId)> = key_names
+        let keys: Vec<(JsString, SymId)> = key_names
             .into_iter()
             .map(|k| {
                 let sym = rt.interner.intern_js_string(&k);
                 (k, sym)
             })
             .collect();
-        let mut out = String::from("{");
+        out.push('{');
         let mut first = true;
         for (key_str, sym) in keys {
-            let prop_val = rt.get_property_sym(val, sym)?;
-            let serialized = match stringify_inner(rt, prop_val, stack) {
+            let prop_val = match rt.get_property_sym(val, sym) {
                 Ok(v) => v,
                 Err(JsThrow) => {
                     stack.remove(&obj_ref);
                     return Err(JsThrow);
                 }
             };
-            if let Some(serialized) = serialized {
-                if !first {
-                    out.push(',');
+            let checkpoint = out.len();
+            if !first {
+                out.push(',');
+            }
+            key_str.write_json_quoted(out);
+            out.push(':');
+            match stringify_into(rt, prop_val, stack, out) {
+                Ok(true) => {
+                    first = false;
                 }
-                first = false;
-                key_str.write_json_quoted(&mut out);
-                out.push(':');
-                out.push_str(&serialized);
+                Ok(false) => {
+                    out.truncate(checkpoint);
+                }
+                Err(JsThrow) => {
+                    stack.remove(&obj_ref);
+                    return Err(JsThrow);
+                }
             }
         }
         out.push('}');
-        Ok(Some(out))
+        Ok(true)
     };
 
     stack.remove(&obj_ref);
@@ -226,7 +377,13 @@ struct JsonParser<'a> {
     depth: usize,
 }
 
+enum ParsedJsonString<'a> {
+    AsciiBorrowed(&'a str),
+    Owned(JsString),
+}
+
 impl<'a> JsonParser<'a> {
+    #[inline]
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {
@@ -236,6 +393,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
@@ -250,7 +408,7 @@ impl<'a> JsonParser<'a> {
             .ok_or_else(|| "Unexpected end of JSON".to_owned())?;
         match b {
             b'n' => {
-                if self.src[self.pos..].starts_with("null") {
+                if self.bytes[self.pos..].starts_with(b"null") {
                     self.pos += 4;
                     Ok(JsValue::NULL)
                 } else {
@@ -258,7 +416,7 @@ impl<'a> JsonParser<'a> {
                 }
             }
             b't' => {
-                if self.src[self.pos..].starts_with("true") {
+                if self.bytes[self.pos..].starts_with(b"true") {
                     self.pos += 4;
                     Ok(JsValue::TRUE)
                 } else {
@@ -266,7 +424,7 @@ impl<'a> JsonParser<'a> {
                 }
             }
             b'f' => {
-                if self.src[self.pos..].starts_with("false") {
+                if self.bytes[self.pos..].starts_with(b"false") {
                     self.pos += 5;
                     Ok(JsValue::FALSE)
                 } else {
@@ -274,7 +432,10 @@ impl<'a> JsonParser<'a> {
                 }
             }
             b'"' => {
-                let s = self.parse_string()?;
+                let s = match self.parse_string_fast()? {
+                    ParsedJsonString::AsciiBorrowed(raw) => JsString::Ascii(raw.to_owned()),
+                    ParsedJsonString::Owned(owned) => owned,
+                };
                 Ok(rt.alloc_string(s))
             }
             b'[' => self.parse_array(rt),
@@ -356,8 +517,9 @@ impl<'a> JsonParser<'a> {
                 rt.shadow.pop_to(saved_sp);
                 return Err("Expected string key in JSON object".to_owned());
             }
-            let key = match self.parse_string() {
-                Ok(k) => k,
+            let sym = match self.parse_string_fast() {
+                Ok(ParsedJsonString::AsciiBorrowed(raw)) => rt.interner.intern(raw),
+                Ok(ParsedJsonString::Owned(k)) => rt.interner.intern_js_string(&k),
                 Err(e) => {
                     self.depth -= 1;
                     rt.shadow.pop_to(saved_sp);
@@ -379,7 +541,6 @@ impl<'a> JsonParser<'a> {
                     return Err(e);
                 }
             };
-            let sym = rt.interner.intern_js_string(&key);
             rt.define_own_data_property(obj_ref, sym, val, crate::gc::PropertyAttrs::DATA_DEFAULT);
             self.skip_ws();
             match self.peek() {
@@ -400,23 +561,55 @@ impl<'a> JsonParser<'a> {
         Ok(obj_val)
     }
 
-    fn parse_string(&mut self) -> Result<crate::js_string::JsString, String> {
-        self.pos += 1; // opening '"'
-        let mut units: Vec<u16> = Vec::new();
+    /// Scans an unescaped pure-ASCII JSON string without allocating; falls back
+    /// to [`Self::parse_string_slow`] if an escape or non-ASCII byte appears.
+    #[inline]
+    fn parse_string_fast(&mut self) -> Result<ParsedJsonString<'a>, String> {
+        let start = self.pos + 1; // skip opening '"'
+        let bytes = self.bytes;
+        let mut i = start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                self.pos = i + 1;
+                return Ok(ParsedJsonString::AsciiBorrowed(&self.src[start..i]));
+            }
+            if b < 0x20 {
+                return Err("Unescaped control character in JSON string".to_owned());
+            }
+            if b == b'\\' || b >= 0x80 {
+                return self.parse_string_slow(start, i);
+            }
+            i += 1;
+        }
+        Err("Unterminated JSON string".to_owned())
+    }
+
+    fn parse_string_slow(
+        &mut self,
+        start: usize,
+        first_special: usize,
+    ) -> Result<ParsedJsonString<'a>, String> {
+        let mut units: Vec<u16> = Vec::with_capacity((first_special - start) + 16);
+        for &b in &self.bytes[start..first_special] {
+            units.push(u16::from(b));
+        }
+        self.pos = first_special;
         let mut all_ascii = true;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
-                return Ok(if all_ascii {
+                let js = if all_ascii {
                     let mut s = String::with_capacity(units.len());
                     for u in units {
                         s.push(u as u8 as char);
                     }
-                    crate::js_string::JsString::Ascii(s)
+                    JsString::Ascii(s)
                 } else {
-                    crate::js_string::JsString::Utf16(units)
-                });
+                    JsString::Utf16(units)
+                };
+                return Ok(ParsedJsonString::Owned(js));
             }
             if b < 0x20 {
                 return Err("Unescaped control character in JSON string".to_owned());
@@ -479,20 +672,36 @@ impl<'a> JsonParser<'a> {
 
     fn parse_number(&mut self) -> Result<JsValue, String> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let neg = if self.peek() == Some(b'-') {
             self.pos += 1;
-        }
+            true
+        } else {
+            false
+        };
+        let mut int_acc = 0u64;
+        let mut int_digits: usize;
         match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
+            Some(b'0') => {
                 self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                int_digits = 1;
+            }
+            Some(b'1'..=b'9') => {
+                int_acc = u64::from(self.bytes[self.pos] - b'0');
+                int_digits = 1;
+                self.pos += 1;
+                while let Some(d @ b'0'..=b'9') = self.peek() {
+                    if int_digits < 15 {
+                        int_acc = int_acc * 10 + u64::from(d - b'0');
+                    }
+                    int_digits += 1;
                     self.pos += 1;
                 }
             }
             _ => return Err("Invalid JSON number".to_owned()),
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
+            is_float = true;
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err("Invalid fractional part in JSON number".to_owned());
@@ -502,6 +711,7 @@ impl<'a> JsonParser<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -512,6 +722,14 @@ impl<'a> JsonParser<'a> {
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
+        }
+        if !is_float && int_digits <= 15 {
+            let n = if neg {
+                -(int_acc as f64)
+            } else {
+                int_acc as f64
+            };
+            return Ok(JsValue::from_number(n));
         }
         let n: f64 = self.src[start..self.pos]
             .parse()

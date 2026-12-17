@@ -3,14 +3,11 @@
 //! All kernel interactions (logging, bounded IPC, and capability-gated dynamic
 //! WebAssembly loading) flow through the single `sho.ring_enter` import.
 
-#[cfg(target_arch = "wasm32")]
-const OP_LOG: u16 = 1;
-#[cfg(target_arch = "wasm32")]
-const OP_IPC_SEND: u16 = 2;
-#[cfg(target_arch = "wasm32")]
-const OP_IPC_RECV: u16 = 3;
-#[cfg(target_arch = "wasm32")]
-const OP_TIMEOUT: u16 = 4;
+pub const OP_LOG: u16 = 1;
+pub const OP_IPC_SEND: u16 = 2;
+pub const OP_IPC_RECV: u16 = 3;
+pub const OP_TIMEOUT: u16 = 4;
+pub const OP_CANCEL: u16 = 5;
 #[cfg(target_arch = "wasm32")]
 const OP_MODULE_COMPILE: u16 = 6;
 #[cfg(target_arch = "wasm32")]
@@ -23,8 +20,92 @@ const OP_CLOCK_NOW: u16 = 9;
 const OP_MODULE_CALL: u16 = 10;
 #[cfg(target_arch = "wasm32")]
 const OP_WASM_CTL: u16 = 11;
+pub const OP_RANDOM_BYTES: u16 = 12;
+pub const OP_IO_CLOSE: u16 = 13;
+pub const OP_FS_OPENAT: u16 = 14;
+pub const OP_FS_READ: u16 = 15;
+pub const OP_FS_WRITE: u16 = 16;
+pub const OP_FS_STAT: u16 = 17;
+pub const OP_FS_READDIR: u16 = 18;
+pub const OP_FS_MKDIR: u16 = 19;
+pub const OP_FS_RENAME: u16 = 20;
+pub const OP_FS_UNLINK: u16 = 21;
+pub const OP_FS_FSYNC: u16 = 22;
+pub const OP_NET_SOCKET: u16 = 23;
+pub const OP_NET_BIND: u16 = 24;
+pub const OP_NET_LISTEN: u16 = 25;
+pub const OP_NET_ACCEPT: u16 = 26;
+pub const OP_NET_CONNECT: u16 = 27;
+pub const OP_NET_SEND: u16 = 28;
+pub const OP_NET_RECV: u16 = 29;
+pub const OP_NET_SHUTDOWN: u16 = 30;
+pub const OP_NET_SOCKOPT: u16 = 31;
+pub const OP_DNS_RESOLVE: u16 = 32;
+pub const OP_PROC_INFO: u16 = 33;
+pub const OP_PROC_SPAWN: u16 = 34;
+pub const OP_PROC_WAIT: u16 = 35;
+pub const OP_PROC_KILL: u16 = 36;
+
+pub const RING_OK: i32 = 0;
+pub const RING_MORE: i32 = 1;
+pub const RING_EPERM: i32 = -1;
+pub const RING_ECLOSED: i32 = -2;
+pub const RING_EFAULT: i32 = -3;
+pub const RING_ELIMIT: i32 = -4;
+pub const RING_EBUFFER_TOO_SMALL: i32 = -5;
+pub const RING_EINVAL: i32 = -6;
+pub const RING_ECANCELED: i32 = -7;
+pub const RING_ENOENT: i32 = -8;
 #[cfg(target_arch = "wasm32")]
-const OP_RANDOM_BYTES: u16 = 12;
+const RING_ETRAP: i32 = -9;
+pub const RING_EIO: i32 = -10;
+
+pub const FS_OPEN_READ: u16 = 1 << 0;
+pub const FS_OPEN_WRITE: u16 = 1 << 1;
+pub const FS_OPEN_CREATE: u16 = 1 << 2;
+pub const FS_OPEN_TRUNC: u16 = 1 << 3;
+pub const FS_OPEN_APPEND: u16 = 1 << 4;
+pub const FS_OPEN_EXCL: u16 = 1 << 5;
+pub const FS_OPEN_DIRECTORY: u16 = 1 << 6;
+pub const FS_OPEN_NOFOLLOW: u16 = 1 << 7;
+pub const FS_STAT_NOFOLLOW: u16 = 1 << 0;
+pub const FS_UNLINK_DIR: u16 = 1 << 0;
+pub const FS_FSYNC_DATA: u16 = 1 << 0;
+pub const FS_STAT_RECORD_SIZE: usize = 88;
+pub const MAX_IO_CHUNK_BYTES: usize = 1024 * 1024;
+pub const MAX_RANDOM_BYTES: usize = 64 * 1024;
+
+pub const NET_AF_INET: u16 = 1;
+pub const NET_AF_INET6: u16 = 2;
+pub const NET_AF_UNIX: u16 = 3;
+pub const NET_SOCK_STREAM: u16 = 1 << 8;
+pub const NET_SOCK_DGRAM: u16 = 2 << 8;
+pub const NET_ACCEPT_MULTISHOT: u16 = 1 << 0;
+pub const NET_MSG_ADDR: u16 = 1 << 0;
+pub const NET_SHUT_RD: u16 = 0;
+pub const NET_SHUT_WR: u16 = 1;
+pub const NET_SHUT_RDWR: u16 = 2;
+pub const NET_SOCKOPT_SET: u16 = 1;
+pub const NET_SOCKOPT_GET: u16 = 2;
+pub const NET_SOCKOPT_LOCAL_ADDR: u16 = 3;
+pub const NET_SOCKOPT_PEER_ADDR: u16 = 4;
+pub const NET_OPT_REUSEADDR: u64 = 1;
+pub const NET_OPT_NODELAY: u64 = 2;
+pub const NET_OPT_KEEPALIVE: u64 = 3;
+pub const NET_OPT_REUSEPORT: u64 = 4;
+pub const NET_OPT_RCVBUF: u64 = 5;
+pub const NET_OPT_SNDBUF: u64 = 6;
+pub const NET_OPT_IPV6_V6ONLY: u64 = 7;
+pub const NET_OPT_BROADCAST: u64 = 8;
+
+pub const PROC_INFO_ARGV: u16 = 1;
+pub const PROC_INFO_ENV: u16 = 2;
+pub const PROC_INFO_CWD: u16 = 3;
+pub const PROC_INFO_STDIO: u16 = 4;
+pub const PROC_SPAWN_PIPE_STDIN: u16 = 1 << 0;
+pub const PROC_SPAWN_PIPE_STDOUT: u16 = 1 << 1;
+pub const PROC_SPAWN_PIPE_STDERR: u16 = 1 << 2;
+pub const PROC_SPAWN_INHERIT_ENV: u16 = 1 << 3;
 
 #[cfg(target_arch = "wasm32")]
 const WASM_CTL_MEM_NEW: u16 = 1;
@@ -61,11 +142,6 @@ const WASM_CTL_INSTANTIATE: u16 = 16;
 #[cfg(target_arch = "wasm32")]
 const WASM_CTL_RES_FREE: u16 = 17;
 
-#[cfg(target_arch = "wasm32")]
-const RING_EBUFFER_TOO_SMALL: i32 = -5;
-#[cfg(target_arch = "wasm32")]
-const RING_ETRAP: i32 = -9;
-
 const MODULE_CALL_TAG_I32: u8 = 0;
 const MODULE_CALL_TAG_I64: u8 = 1;
 const MODULE_CALL_TAG_F32: u8 = 2;
@@ -93,26 +169,24 @@ pub enum HostModuleCallError {
     Ring(i32),
 }
 
-#[cfg(target_arch = "wasm32")]
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct GuestSqe {
-    opcode: u16,
-    flags: u16,
-    handle: u32,
-    ptr: u32,
-    len: u32,
-    arg: u64,
-    user_data: u64,
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GuestSqe {
+    pub opcode: u16,
+    pub flags: u16,
+    pub handle: u32,
+    pub ptr: u32,
+    pub len: u32,
+    pub arg: u64,
+    pub user_data: u64,
 }
 
-#[cfg(target_arch = "wasm32")]
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct GuestCqe {
-    user_data: u64,
-    status: i32,
-    aux: u32,
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GuestCqe {
+    pub user_data: u64,
+    pub status: i32,
+    pub aux: u32,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -121,18 +195,163 @@ unsafe extern "C" {
     fn ring_enter(sq_ptr: i32, sq_len: i32, cq_ptr: i32, cq_cap: i32, min_complete: i32) -> i32;
 }
 
+/// Submits a batch of `sqes` and reaps up to `cqes.len()` completions (blocking
+/// until at least `min_complete` CQEs are ready or no pending SQEs remain).
+#[cfg(target_arch = "wasm32")]
+pub fn host_ring_enter(sqes: &[GuestSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32 {
+    let sq_ptr = if sqes.is_empty() {
+        0
+    } else {
+        sqes.as_ptr() as i32
+    };
+    let cq_ptr = if cqes.is_empty() {
+        0
+    } else {
+        cqes.as_mut_ptr() as i32
+    };
+    unsafe {
+        ring_enter(
+            sq_ptr,
+            sqes.len() as i32,
+            cq_ptr,
+            cqes.len() as i32,
+            min_complete as i32,
+        )
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_ring_enter(_sqes: &[GuestSqe], _cqes: &mut [GuestCqe], _min_complete: usize) -> i32 {
+    RING_ECLOSED
+}
+
+/// Tag bit distinguishing synchronous one-shot `host_ring_submit_one` SQEs
+/// from async event-loop `user_data` IDs (`1..`).
+const SYNC_USER_DATA_BIT: u64 = 1u64 << 63;
+
+thread_local! {
+    static NEXT_SYNC_UD: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static STASHED_CQES: std::cell::RefCell<std::collections::VecDeque<GuestCqe>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Stashes async event-loop CQEs so they are dispatched cleanly on the next
+/// event-loop turn instead of re-entering JS callbacks synchronously.
+pub fn host_stash_cqes(cqes: &[GuestCqe]) {
+    if cqes.is_empty() {
+        return;
+    }
+    STASHED_CQES.with(|q| {
+        q.borrow_mut().extend(cqes.iter().copied());
+    });
+}
+
+/// Drains any async event-loop CQEs stashed while synchronous ring calls were
+/// waiting for their own completions.
+pub fn host_drain_stashed_cqes(out: &mut Vec<GuestCqe>) {
+    STASHED_CQES.with(|q| {
+        let mut q = q.borrow_mut();
+        while let Some(cqe) = q.pop_front() {
+            out.push(cqe);
+        }
+    });
+}
+
+/// Allocates a unique synchronous `user_data` tag (with `SYNC_USER_DATA_BIT` set)
+/// guaranteed not to collide with async event-loop `user_data` IDs.
+pub fn host_next_sync_ud() -> u64 {
+    NEXT_SYNC_UD.with(|c| {
+        let n = c.get();
+        c.set(n.wrapping_add(1).max(1));
+        SYNC_USER_DATA_BIT | n
+    })
+}
+
+/// Submits a single synchronous `GuestSqe` with a unique tagged `user_data`
+/// and waits until its matching CQE arrives, stashing any unrelated async CQEs
+/// for the event loop so concurrent sockets/timers/FS ops never lose events.
+pub fn host_ring_submit_one(mut sqe: GuestSqe) -> GuestCqe {
+    let ud = host_next_sync_ud();
+    sqe.user_data = ud;
+    let mut cqes = [GuestCqe::default(); 16];
+    let mut submitted = false;
+    loop {
+        let rc = if !submitted {
+            submitted = true;
+            host_ring_enter(&[sqe], &mut cqes, 1)
+        } else {
+            host_ring_enter(&[], &mut cqes, 1)
+        };
+        if rc < 0 {
+            return GuestCqe {
+                user_data: ud,
+                status: rc,
+                aux: 0,
+            };
+        }
+        let n = (rc as usize).min(cqes.len());
+        if n == 0 {
+            return GuestCqe {
+                user_data: ud,
+                status: RING_ECLOSED,
+                aux: 0,
+            };
+        }
+        let mut matched: Option<GuestCqe> = None;
+        STASHED_CQES.with(|q| {
+            let mut q = q.borrow_mut();
+            for &cqe in &cqes[..n] {
+                if matched.is_none() && cqe.user_data == ud {
+                    matched = Some(cqe);
+                } else {
+                    q.push_back(cqe);
+                }
+            }
+        });
+        if let Some(cqe) = matched {
+            return cqe;
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn ring_submit_one(sqe: GuestSqe) -> GuestCqe {
-    let mut cqe = GuestCqe::default();
-    let rc = unsafe { ring_enter((&raw const sqe) as i32, 1, (&raw mut cqe) as i32, 1, 1) };
-    if rc < 0 {
-        GuestCqe {
-            user_data: sqe.user_data,
-            status: rc,
-            aux: 0,
+    host_ring_submit_one(sqe)
+}
+
+/// Fills `buf` with cryptographically secure random bytes via `OP_RANDOM_BYTES`
+/// (chunking at `MAX_RANDOM_BYTES` = 64 KiB).
+pub fn host_random_bytes(buf: &mut [u8]) -> Result<(), i32> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let chunk = (buf.len() - off).min(MAX_RANDOM_BYTES);
+            let cqe = host_ring_submit_one(GuestSqe {
+                opcode: OP_RANDOM_BYTES,
+                ptr: buf[off..].as_mut_ptr() as u32,
+                len: chunk as u32,
+                user_data: 12,
+                ..GuestSqe::default()
+            });
+            if cqe.status != RING_OK {
+                return Err(cqe.status);
+            }
+            off += chunk;
         }
-    } else {
-        cqe
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut x = host_random_u64();
+        for chunk in buf.chunks_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        Ok(())
     }
 }
 

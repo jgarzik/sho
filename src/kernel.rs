@@ -24,11 +24,11 @@ use crate::binary::{DecodeConfig, ValType};
 use crate::compile::{CompileConfig, CompileError, CompiledModule};
 use crate::fiber::{DEFAULT_FIBER_STACK_BYTES, FiberStack, fiber_switch};
 use crate::io::{
-    FS_STAT_RECORD_BYTES, MAX_FS_PATH_BYTES, MAX_SOCKADDR_WIRE_BYTES, OpenHow, RESOLVE_BENEATH,
-    RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, decode_sockaddr_wire, encode_sockaddr_wire,
-    encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal, read_dir_entries,
-    reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath, spawn_child_with_pidfd,
-    validate_guest_rel_path,
+    FS_STAT_RECORD_BYTES, MAX_FS_PATH_BYTES, MAX_SOCKADDR_WIRE_BYTES, OpenHow,
+    RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, decode_sockaddr_wire, dir_resolve_flag,
+    encode_sockaddr_wire, encode_statx_record, kill_and_reap_pidfd, pidfd_send_signal,
+    read_dir_entries, reap_pidfd_nonblocking, resolve_dns_blocking, resolve_parent_beneath,
+    spawn_child_with_pidfd, validate_guest_rel_path,
 };
 use crate::ipc::{
     CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, CloseFdOutcome,
@@ -1924,6 +1924,21 @@ impl KernelShared {
         self.wake_any_sleeping_worker(home);
     }
 
+    /// Re-enqueues a domain onto the currently awake `current_worker` after a
+    /// fuel preemption or immediate self-wakeup. Only wakes an idle sibling
+    /// worker when another runnable domain is also queued alongside `slot`.
+    fn enqueue_preempted(&self, current_worker: usize, slot: Arc<DomainSlot>) {
+        let idx = current_worker % self.workers.len();
+        let queued = {
+            let mut q = self.workers[idx].local.lock().unwrap();
+            q.push_back(slot);
+            q.len()
+        };
+        if queued > 1 {
+            self.wake_any_sleeping_worker(idx);
+        }
+    }
+
     fn arm_timer(&self, deadline: Instant, slot: &Arc<DomainSlot>) {
         let seq = self.next_timer_seq.fetch_add(1, Ordering::Relaxed);
         let became_earliest = {
@@ -2532,7 +2547,7 @@ fn run_domain_slice(shared: &Arc<KernelShared>, io_ctx: &mut WorkerIoCtx, slot: 
         YieldReason::Preempt => {
             *slot.exec.lock().unwrap() = Some(exec);
             *slot.state.lock().unwrap() = SchedState::Runnable;
-            shared.enqueue(slot);
+            shared.enqueue_preempted(io_ctx.worker_id, slot);
         }
         YieldReason::Blocked => {
             *slot.exec.lock().unwrap() = Some(exec);
@@ -2556,7 +2571,7 @@ fn run_domain_slice(shared: &Arc<KernelShared>, io_ctx: &mut WorkerIoCtx, slot: 
                 }
             };
             if re_enqueue {
-                shared.enqueue(slot);
+                shared.enqueue_preempted(io_ctx.worker_id, slot);
             }
         }
         YieldReason::Finished | YieldReason::None => {
@@ -4848,7 +4863,7 @@ fn handle_guest_fs_openat(
     } else {
         0
     };
-    let mut resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+    let mut resolve = dir_resolve_flag(dir_fd.as_raw_fd()) | RESOLVE_NO_MAGICLINKS;
     if want_nofollow {
         resolve |= RESOLVE_NO_SYMLINKS;
     }
@@ -5144,7 +5159,7 @@ fn handle_guest_fs_stat(
             let how = OpenHow {
                 flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
                 mode: 0,
-                resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+                resolve: dir_resolve_flag(base_fd.as_raw_fd()) | RESOLVE_NO_MAGICLINKS,
             };
             let resolved = match crate::io::openat2_raw(base_fd.as_raw_fd(), &full_cpath, &how) {
                 Ok(fd) => fd,
@@ -7177,7 +7192,7 @@ fn handle_guest_proc_spawn(
                     aux: 0,
                 });
             };
-            let Some((key, _val)) = s.split_once('=') else {
+            let Some((key, val)) = s.split_once('=') else {
                 return Ok(GuestCqe {
                     user_data: sqe.user_data,
                     status: RING_EINVAL,
@@ -7192,11 +7207,16 @@ fn handle_guest_proc_spawn(
                 });
             }
             if !table.proc_policy().allows_env_key(key) {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EPERM,
-                    aux: 0,
-                });
+                let inherited_exact = table
+                    .env()
+                    .is_some_and(|env_list| env_list.iter().any(|(k, v)| k == key && v == val));
+                if !inherited_exact {
+                    return Ok(GuestCqe {
+                        user_data: sqe.user_data,
+                        status: RING_EPERM,
+                        aux: 0,
+                    });
+                }
             }
         }
         parsed
@@ -9253,6 +9273,87 @@ mod tests {
         let spin_out = h_spin.join();
         assert_eq!(spin_out.result, Err(Trap::OutOfFuel));
         assert!(spin_out.yields >= 5, "expected multiple preemptive slices");
+    }
+
+    #[test]
+    fn enqueue_preempted_preserves_smp_fairness_and_wakes_idle_workers_when_queued() {
+        let kernel = Kernel::new(4);
+
+        let mut spin_mod = Module::default();
+        spin_mod.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![],
+            results: vec![],
+        }));
+        spin_mod.functions.push(0);
+        spin_mod.exports.push(Export {
+            name: "spin".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        spin_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::Loop(BlockType::Empty),
+                Instr::Br(0),
+                Instr::End,
+                Instr::End,
+            ],
+        });
+        let compiled_spin = compile(spin_mod);
+
+        let mut work_mod = Module::default();
+        work_mod.types.push(crate::binary::SubType::func(FuncType {
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        }));
+        work_mod.functions.push(0);
+        work_mod.exports.push(Export {
+            name: "inc".to_owned(),
+            kind: ExportKind::Func,
+            index: 0,
+        });
+        work_mod.codes.push(FuncBody {
+            locals: vec![],
+            body: vec![
+                Instr::LocalGet(0),
+                Instr::I32Const(1),
+                Instr::I32Add,
+                Instr::End,
+            ],
+        });
+        let compiled_work = compile(work_mod);
+
+        // 1. Single preempting domain completes cleanly without waking idle siblings.
+        let mut solo_spec = DomainSpec::new(Arc::clone(&compiled_spin), "spin");
+        solo_spec.config.fuel_budget = 2_000;
+        solo_spec.config.fuel_slice = 50;
+        let solo_out = kernel.spawn(solo_spec).unwrap().join();
+        assert_eq!(solo_out.result, Err(Trap::OutOfFuel));
+        assert!(solo_out.yields >= 20);
+
+        // 2. Multiple CPU-bound domains preempt across all 4 workers while short
+        //    peer tasks make prompt progress without starvation.
+        let mut spinners = Vec::new();
+        for _ in 0..8 {
+            let mut spec = DomainSpec::new(Arc::clone(&compiled_spin), "spin");
+            spec.config.fuel_budget = 4_000;
+            spec.config.fuel_slice = 50;
+            spinners.push(kernel.spawn(spec).unwrap());
+        }
+        let mut peers = Vec::new();
+        for i in 0..8 {
+            let mut spec = DomainSpec::new(Arc::clone(&compiled_work), "inc");
+            spec.args = vec![Val::I32(i)];
+            peers.push((i, kernel.spawn(spec).unwrap()));
+        }
+        for (i, h) in peers {
+            assert_eq!(h.join().result, Ok(vec![Val::I32(i + 1)]));
+        }
+        for h in spinners {
+            let out = h.join();
+            assert_eq!(out.result, Err(Trap::OutOfFuel));
+            assert!(out.yields >= 20, "expected preemptive yields across SMP");
+        }
     }
 
     #[test]

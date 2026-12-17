@@ -117,7 +117,7 @@ impl ValSlot {
 pub const NULL_REF: u64 = RawVal::NULL_REF.as_u64();
 
 /// Default per-slice fuel before invoking the preemption hook (if installed).
-pub const DEFAULT_FUEL_SLICE: u64 = 10_000;
+pub const DEFAULT_FUEL_SLICE: u64 = 250_000;
 
 /// Bytes charged per fuel unit for bulk memory operations and host I/O copies.
 pub const FUEL_BYTES_PER_UNIT: usize = 64;
@@ -5848,6 +5848,34 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
     len: u64,
 ) {
     unsafe {
+        // Fast path: bounds-check directly via `VmCtx.memories` views and copy
+        // in one `memmove` when the active fuel slice covers `len`.
+        let d_view = *(*(*ctx).memories.add(dst_mem as usize));
+        let s_view = *(*(*ctx).memories.add(src_mem as usize));
+        let d_len = d_view.byte_len as u64;
+        let s_len = s_view.byte_len as u64;
+        let ok = matches!(
+            (dst_off.checked_add(len), src_off.checked_add(len)),
+            (Some(de), Some(se)) if de <= d_len && se <= s_len
+        );
+        if !ok {
+            trap_now(ctx, TrapCode::MemoryOutOfBounds);
+        }
+        let count = len as usize;
+        if count == 0 {
+            return;
+        }
+        let units = count.div_ceil(FUEL_BYTES_PER_UNIT) as u64;
+        let store_rt = &mut *(*ctx).store_rt;
+        if units <= store_rt.fuel_remaining {
+            store_rt.fuel_remaining -= units;
+            std::ptr::copy(
+                s_view.base.add(src_off as usize),
+                d_view.base.add(dst_off as usize),
+                count,
+            );
+            return;
+        }
         run_or_trap(ctx, || {
             let (d_addr, s_addr) = {
                 let inst_id = (*ctx).instance_id as usize;
@@ -5855,23 +5883,10 @@ pub(crate) unsafe extern "C" fn rt_memory_copy(
                 let inst = &store.instances[inst_id];
                 let d_addr = inst.memory_ids[dst_mem as usize] as usize;
                 let s_addr = inst.memory_ids[src_mem as usize] as usize;
-                let d_len = store.memories[d_addr].mem.byte_len() as u64;
-                let s_len = store.memories[s_addr].mem.byte_len() as u64;
-                let ok = matches!(
-                    (dst_off.checked_add(len), src_off.checked_add(len)),
-                    (Some(de), Some(se)) if de <= d_len && se <= s_len
-                );
-                if !ok {
-                    return Err(TrapCode::MemoryOutOfBounds);
-                }
                 (d_addr, s_addr)
             };
             let d_start = dst_off as usize;
             let s_start = src_off as usize;
-            let count = len as usize;
-            if count == 0 {
-                return Ok(());
-            }
             if d_addr == s_addr && d_start > s_start {
                 let mut rem = count;
                 while rem > 0 {
@@ -5934,20 +5949,32 @@ pub(crate) unsafe extern "C" fn rt_memory_fill(
     len: u64,
 ) {
     unsafe {
+        // Fast path: bounds-check directly via `VmCtx.memories` view and fill
+        // in one `memset` when the active fuel slice covers `len`.
+        let m_view = *(*(*ctx).memories.add(mem_idx as usize));
+        let mem_len = m_view.byte_len as u64;
+        if !matches!(dst_off.checked_add(len), Some(end) if end <= mem_len) {
+            trap_now(ctx, TrapCode::MemoryOutOfBounds);
+        }
+        let count = len as usize;
+        if count == 0 {
+            return;
+        }
+        let units = count.div_ceil(FUEL_BYTES_PER_UNIT) as u64;
+        let store_rt = &mut *(*ctx).store_rt;
+        if units <= store_rt.fuel_remaining {
+            store_rt.fuel_remaining -= units;
+            std::ptr::write_bytes(m_view.base.add(dst_off as usize), val as u8, count);
+            return;
+        }
         run_or_trap(ctx, || {
             let m_addr = {
                 let inst_id = (*ctx).instance_id as usize;
                 let store = VmCtx::store(ctx);
                 let inst = &store.instances[inst_id];
-                let m_addr = inst.memory_ids[mem_idx as usize] as usize;
-                let mem_len = store.memories[m_addr].mem.byte_len() as u64;
-                if !matches!(dst_off.checked_add(len), Some(end) if end <= mem_len) {
-                    return Err(TrapCode::MemoryOutOfBounds);
-                }
-                m_addr
+                inst.memory_ids[mem_idx as usize] as usize
             };
             let start = dst_off as usize;
-            let count = len as usize;
             let mut done = 0usize;
             while done < count {
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT)?;
@@ -8519,7 +8546,7 @@ mod tests {
 
         // Chunked overlapping memory.copy across multiple slices (fuel_slice = 1 => 64-byte chunks).
         let mut oinst = Instance::instantiate(
-            bulk_c,
+            Arc::clone(&bulk_c),
             &Imports::new(),
             InstanceConfig {
                 fuel_budget: 1000,
@@ -8545,6 +8572,45 @@ mod tests {
             .call("copy", &[Val::I32(10), Val::I32(50), Val::I32(300)])
             .unwrap();
         assert_eq!(&oinst.memory(0).unwrap()[10..310], expected_src.as_slice());
+
+        // Single-slice fast path (fuel_slice covers full copy/fill): verify exact
+        // fuel metering, overlapping copy, fill, zero-length, and OOB trapping.
+        let mut finst = Instance::instantiate(
+            bulk_c,
+            &Imports::new(),
+            InstanceConfig {
+                fuel_budget: 1000,
+                fuel_slice: 1000,
+                ..InstanceConfig::default()
+            },
+        )
+        .unwrap();
+        finst
+            .call("fill", &[Val::I32(0), Val::I32(0x5a), Val::I32(256)])
+            .unwrap();
+        assert_eq!(finst.fuel_remaining(), 1000 - (1 + 4));
+        assert!(finst.memory(0).unwrap()[..256].iter().all(|&b| b == 0x5a));
+        finst.memory_mut(0).unwrap()[..300].copy_from_slice(&expected_src);
+        finst
+            .call("copy", &[Val::I32(40), Val::I32(0), Val::I32(300)])
+            .unwrap();
+        assert_eq!(&finst.memory(0).unwrap()[40..340], expected_src.as_slice());
+        assert_eq!(
+            finst.fuel_remaining(),
+            1000 - (1 + 4) - (1 + 300usize.div_ceil(64) as u64)
+        );
+        finst
+            .call("copy", &[Val::I32(0), Val::I32(40), Val::I32(300)])
+            .unwrap();
+        assert_eq!(&finst.memory(0).unwrap()[0..300], expected_src.as_slice());
+        assert_eq!(
+            finst.call("copy", &[Val::I32(65_500), Val::I32(0), Val::I32(100)]),
+            Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+        );
+        assert_eq!(
+            finst.call("fill", &[Val::I32(65_500), Val::I32(1), Val::I32(100)]),
+            Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+        );
     }
 
     #[test]

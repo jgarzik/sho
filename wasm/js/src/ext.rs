@@ -84,6 +84,21 @@ pub type HostHasHook = fn(&mut Runtime, GcRef, u64, SymId) -> JsResult<HostPropR
 pub type HostDeleteHook =
     fn(&mut Runtime, GcRef, u64, SymId, bool) -> JsResult<HostPropResult<bool>>;
 
+/// Property descriptor returned by [`HostClassOps::get_own_property`].
+#[derive(Clone, Copy, Debug)]
+pub struct HostPropDescriptor {
+    pub value: JsValue,
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+/// Dynamic own property descriptor (`[[GetOwnProperty]]`) hook:
+/// `(rt, obj_ref, payload, key)`. Returning `Handled(Some(desc))` synthesizes
+/// a JS property descriptor object with exact attributes without invoking `get`.
+pub type HostGetOwnPropertyHook =
+    fn(&mut Runtime, GcRef, u64, SymId) -> JsResult<HostPropResult<Option<HostPropDescriptor>>>;
+
 /// Dynamic enumerable own property keys hook: `(rt, obj_ref, payload)`.
 pub type HostOwnKeysHook = fn(&mut Runtime, GcRef, u64) -> JsResult<Vec<SymId>>;
 
@@ -100,6 +115,7 @@ pub struct HostClassOps {
     pub set: Option<HostSetHook>,
     pub has: Option<HostHasHook>,
     pub delete: Option<HostDeleteHook>,
+    pub get_own_property: Option<HostGetOwnPropertyHook>,
     pub own_keys: Option<HostOwnKeysHook>,
     pub trace: Option<HostTraceHook>,
     pub finalize: Option<HostFinalizeHook>,
@@ -314,6 +330,7 @@ mod tests {
             set: Some(hook_set),
             has: Some(hook_has),
             delete: Some(hook_delete),
+            get_own_property: None,
             own_keys: Some(hook_own_keys),
             trace: Some(hook_trace),
             finalize: Some(hook_finalize),
@@ -514,6 +531,7 @@ mod tests {
             set: Some(hook_set),
             has: Some(hook_has),
             delete: Some(hook_delete),
+            get_own_property: None,
             own_keys: Some(hook_own_keys),
             trace: Some(hook_trace),
             finalize: Some(hook_finalize),
@@ -657,5 +675,78 @@ mod tests {
         assert_eq!(rt.pending_exception.to_bits(), sentinel.to_bits());
         rt.pending_exception = JsValue::UNDEFINED;
         rt.shadow.pop_to(0);
+    }
+
+    #[test]
+    fn host_extension_get_own_property_hook_returns_exact_descriptor_without_calling_get() {
+        fn panic_get(
+            _rt: &mut Runtime,
+            _obj: GcRef,
+            _payload: u64,
+            _key: SymId,
+            _receiver: JsValue,
+        ) -> JsResult<HostPropResult<JsValue>> {
+            panic!("get hook must not be invoked when get_own_property handles key");
+        }
+
+        fn custom_gopd(
+            rt: &mut Runtime,
+            _obj: GcRef,
+            payload: u64,
+            key: SymId,
+        ) -> JsResult<HostPropResult<Option<HostPropDescriptor>>> {
+            if rt.interner.try_get(key) == Some("secret") {
+                return Ok(HostPropResult::Handled(Some(HostPropDescriptor {
+                    value: JsValue::from_number(payload as f64),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                })));
+            }
+            if rt.interner.try_get(key) == Some("absent") {
+                return Ok(HostPropResult::Handled(None));
+            }
+            Ok(HostPropResult::NotHandled)
+        }
+
+        let mut rt = Runtime::new();
+        let class_id = rt.register_host_class(HostClassOps {
+            get: Some(panic_get),
+            get_own_property: Some(custom_gopd),
+            ..HostClassOps::default()
+        });
+        let proto = rt.intrinsics.object_proto;
+        let host_ref = rt.alloc_host_object(class_id, 42, Some(proto));
+        let sym_secret = rt.interner.intern("secret");
+        let sym_absent = rt.interner.intern("absent");
+
+        let desc =
+            crate::proxy::mop_get_own_property_descriptor(&mut rt, host_ref, sym_secret).unwrap();
+        let sym_value = rt.interner.intern("value");
+        let sym_writable = rt.interner.intern("writable");
+        let sym_enumerable = rt.interner.intern("enumerable");
+        let sym_configurable = rt.interner.intern("configurable");
+        assert_eq!(
+            rt.get_property_sym(desc, sym_value).unwrap().as_number(),
+            Some(42.0)
+        );
+        assert_eq!(
+            rt.get_property_sym(desc, sym_writable).unwrap().as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            rt.get_property_sym(desc, sym_enumerable).unwrap().as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            rt.get_property_sym(desc, sym_configurable)
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+
+        let absent_desc =
+            crate::proxy::mop_get_own_property_descriptor(&mut rt, host_ref, sym_absent).unwrap();
+        assert!(absent_desc.is_undefined());
     }
 }
