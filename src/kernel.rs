@@ -7192,7 +7192,7 @@ fn handle_guest_proc_spawn(
                     aux: 0,
                 });
             };
-            let Some((key, _val)) = s.split_once('=') else {
+            let Some((key, val)) = s.split_once('=') else {
                 return Ok(GuestCqe {
                     user_data: sqe.user_data,
                     status: RING_EINVAL,
@@ -7207,11 +7207,16 @@ fn handle_guest_proc_spawn(
                 });
             }
             if !table.proc_policy().allows_env_key(key) {
-                return Ok(GuestCqe {
-                    user_data: sqe.user_data,
-                    status: RING_EPERM,
-                    aux: 0,
-                });
+                let inherited_exact = table
+                    .env()
+                    .is_some_and(|env_list| env_list.iter().any(|(k, v)| k == key && v == val));
+                if !inherited_exact {
+                    return Ok(GuestCqe {
+                        user_data: sqe.user_data,
+                        status: RING_EPERM,
+                        aux: 0,
+                    });
+                }
             }
         }
         parsed

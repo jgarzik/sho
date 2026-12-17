@@ -14,6 +14,11 @@
     throw new TypeError('Data must be string, Buffer, TypedArray, or ArrayBuffer');
   }
 
+  function toBufCopy(data, enc) {
+    if (typeof data === 'string') return Buffer.from(data, enc || 'utf8');
+    return Buffer.from(toBuf(data, enc));
+  }
+
   function wrapBuf(u8) {
     return new Buffer(u8.buffer, u8.byteOffset, u8.byteLength);
   }
@@ -22,7 +27,7 @@
     constructor(alg) { this._alg = String(alg); this._chunks = []; this._finalized = false; }
     update(data, enc) {
       if (this._finalized) throw new Error('Digest already called');
-      this._chunks.push(toBuf(data, enc));
+      this._chunks.push(toBufCopy(data, enc));
       return this;
     }
     copy() {
@@ -39,8 +44,8 @@
   }
 
   class Hmac {
-    constructor(alg, key) { this._alg = String(alg); this._key = toBuf(key); this._chunks = []; }
-    update(data, enc) { this._chunks.push(toBuf(data, enc)); return this; }
+    constructor(alg, key) { this._alg = String(alg); this._key = toBufCopy(key); this._chunks = []; }
+    update(data, enc) { this._chunks.push(toBufCopy(data, enc)); return this; }
     digest(enc) {
       const input = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks);
       const u8 = b.cryptoHmac(this._alg, this._key, input);
@@ -57,17 +62,17 @@
     constructor(encrypt, alg, key, iv) {
       this._encrypt = encrypt;
       this._alg = String(alg).toLowerCase();
-      this._key = toBuf(key);
-      this._iv = iv ? toBuf(iv) : Buffer.alloc(0);
+      this._key = toBufCopy(key);
+      this._iv = iv ? toBufCopy(iv) : Buffer.alloc(0);
       this._aad = Buffer.alloc(0);
       this._tag = Buffer.alloc(0);
       this._chunks = [];
     }
-    setAAD(buf) { this._aad = toBuf(buf); return this; }
-    setAuthTag(buf) { this._tag = toBuf(buf); return this; }
+    setAAD(buf) { this._aad = toBufCopy(buf); return this; }
+    setAuthTag(buf) { this._tag = toBufCopy(buf); return this; }
     getAuthTag() { return this._tag; }
     update(data, inEnc, outEnc) {
-      this._chunks.push(toBuf(data, inEnc));
+      this._chunks.push(toBufCopy(data, inEnc));
       return outEnc ? '' : Buffer.alloc(0);
     }
     final(outEnc) {

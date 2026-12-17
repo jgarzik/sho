@@ -102,9 +102,9 @@
         const sendNext = () => {
           if (off >= buf.length) { cb(); return; }
           const slice = off === 0 ? buf : buf.subarray(off);
-          b.fsWriteAsync(fd, slice, null, (st) => {
-            if (st < 0) { cb(makeRingError(st, 'write')); return; }
-            if (st === 0) { cb(); return; }
+          b.fsWriteAsync(fd, slice, null, (st, osErrno) => {
+            if (st < 0) { cb(makeRingError(st, 'write', osErrno)); return; }
+            if (st === 0) { cb(makeRingError(-10, 'write')); return; }
             off += st;
             sendNext();
           });
@@ -139,7 +139,8 @@
 
     let info;
     try {
-      info = b.procSpawn(prog, argv, encodeEnvArray(opts.env), opts.cwd || null, true, true, true);
+      const envArr = encodeEnvArray(opts.env !== undefined ? opts.env : g.process.env);
+      info = b.procSpawn(prog, argv, envArr, opts.cwd || null, true, true, true);
     } catch (err) {
       g.process.nextTick(() => child.emit('error', err));
       return child;
@@ -211,7 +212,8 @@
     const inp = opts.input !== undefined && opts.input !== null ? toBuf(opts.input) : null;
     let res;
     try {
-      res = b.procRunSync(prog, argv, encodeEnvArray(opts.env), opts.cwd || null, inp);
+      const envArr = encodeEnvArray(opts.env !== undefined ? opts.env : g.process.env);
+      res = b.procRunSync(prog, argv, envArr, opts.cwd || null, inp);
     } catch (err) {
       return { pid: 0, output: [null, null, null], stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), status: null, signal: null, error: err };
     }

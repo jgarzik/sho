@@ -381,9 +381,24 @@
           if (sep > MAX_HTTP_HEADER_BYTES) { socket.destroy(); return; }
           const headStr = buffer.subarray(0, sep).toString('latin1');
           buffer = buffer.subarray(sep + 4);
-          const { firstLine, headers, rawHeaders } = parseHeaderBlock(headStr);
-          const m = /^(\S+)\s+(\S+)\s+HTTP\/(\d+\.\d+)$/.exec(firstLine);
-          if (!m) { socket.destroy(); return; }
+          let parsedHead;
+          try {
+            const { firstLine, headers, rawHeaders } = parseHeaderBlock(headStr);
+            const m = /^(\S+)\s+(\S+)\s+HTTP\/(\d+\.\d+)$/.exec(firstLine);
+            if (!m) throw new Error('Malformed HTTP request line');
+            const te = (headers['transfer-encoding'] || '').toLowerCase();
+            const chunked = te.includes('chunked');
+            if (chunked && headers['content-length'] !== undefined) {
+              throw new Error('Conflicting Transfer-Encoding and Content-Length');
+            }
+            const cl = chunked ? 0 : parseStrictContentLength(headers['content-length']);
+            parsedHead = { m, headers, rawHeaders, chunked, cl };
+          } catch (_) {
+            try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (_e) {}
+            socket.destroy();
+            return;
+          }
+          const { m, headers, rawHeaders, chunked, cl } = parsedHead;
           const req = new IncomingMessage(socket);
           req.method = m[1];
           req.url = m[2];
@@ -394,13 +409,11 @@
           const keepAlive = req.httpVersion === '1.1' ? connHdr !== 'close' : connHdr === 'keep-alive';
           const res = new ServerResponse(socket, keepAlive);
 
-          const te = (headers['transfer-encoding'] || '').toLowerCase();
-          isChunked = te.includes('chunked');
-          if (isChunked && headers['content-length'] !== undefined) {
-            throw new Error('Conflicting Transfer-Encoding and Content-Length');
-          }
-          bodyRemaining = isChunked ? 0 : parseStrictContentLength(headers['content-length']);
+          isChunked = chunked;
+          bodyRemaining = cl;
           curReq = req;
+          // Emit `'request'` outside parser try/catch so handler exceptions
+          // propagate to `process.emit('uncaughtException')` matching Node.js.
           server.emit('request', req, res);
           if (!isChunked && bodyRemaining === 0) {
             req.complete = true;
@@ -408,7 +421,14 @@
             curReq = null;
           }
         } else if (isChunked) {
-          const r = decodeChunkedIncremental(buffer);
+          let r;
+          try {
+            r = decodeChunkedIncremental(buffer);
+          } catch (_) {
+            try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (_e) {}
+            socket.destroy();
+            return;
+          }
           for (const p of r.parts) curReq.push(Buffer.from(p));
           if (r.consumed > 0) buffer = buffer.subarray(r.consumed);
           if (r.done) {
@@ -436,7 +456,7 @@
 
     socket.on('data', (chunk) => {
       buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
-      try { processBuf(); } catch (_) { socket.destroy(); }
+      processBuf();
     });
     socket.on('error', () => {});
   }

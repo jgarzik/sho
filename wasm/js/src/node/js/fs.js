@@ -326,12 +326,10 @@
       }
       const chunkLen = Math.min(highWaterMark, end === Infinity ? highWaterMark : (end - pos + 1));
       readingAsync = true;
-      b.fsReadAsync(fd, chunkLen, pos, (status, data) => {
+      b.fsReadAsync(fd, chunkLen, pos, (status, data, osErrno) => {
         readingAsync = false;
         if (status < 0) {
-          const err = new Error(`EIO: read error (${status})`);
-          err.code = 'EIO';
-          stream.destroy(err);
+          stream.destroy(internal.makeRingError(status, 'read', osErrno));
           return;
         }
         if (status === 0) {
@@ -388,14 +386,15 @@
           const writeNext = () => {
             if (off >= buf.length) { cb(); return; }
             const slice = off === 0 ? buf : buf.subarray(off);
-            b.fsWriteAsync(fd, slice, null, (status) => {
+            b.fsWriteAsync(fd, slice, null, (status, osErrno) => {
               if (status < 0) {
-                const werr = new Error(`EIO: write error (${status})`);
-                werr.code = 'EIO';
-                cb(werr);
+                cb(internal.makeRingError(status, 'write', osErrno));
                 return;
               }
-              if (status === 0) { cb(); return; }
+              if (status === 0) {
+                cb(internal.makeRingError(-10, 'write'));
+                return;
+              }
               off += status;
               writeNext();
             });

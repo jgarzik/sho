@@ -59,7 +59,7 @@
   const internal = Object.create(null);
   internal.binding = b;
   internal.boot = boot;
-  internal.makeRingError = function makeRingError(status, syscall) {
+  internal.makeRingError = function makeRingError(status, syscall, osErrno) {
     const map = {
       [-1]: ['EACCES', 'permission denied'],
       [-2]: ['EBADF', 'bad file descriptor'],
@@ -70,11 +70,41 @@
       [-7]: ['ECANCELED', 'operation canceled'],
       [-8]: ['ENOENT', 'no such file or directory'],
       [-10]: ['EIO', 'i/o error'],
+      1: ['EPERM', 'operation not permitted'],
+      2: ['ENOENT', 'no such file or directory'],
+      4: ['EINTR', 'interrupted system call'],
+      5: ['EIO', 'i/o error'],
+      9: ['EBADF', 'bad file descriptor'],
+      11: ['EAGAIN', 'resource temporarily unavailable'],
+      12: ['ENOMEM', 'not enough memory'],
+      13: ['EACCES', 'permission denied'],
+      14: ['EFAULT', 'bad address'],
+      17: ['EEXIST', 'file already exists'],
+      18: ['EXDEV', 'cross-device link not permitted'],
+      20: ['ENOTDIR', 'not a directory'],
+      21: ['EISDIR', 'illegal operation on a directory'],
+      22: ['EINVAL', 'invalid argument'],
+      24: ['EMFILE', 'too many open files'],
+      28: ['ENOSPC', 'no space left on device'],
+      32: ['EPIPE', 'broken pipe'],
+      36: ['ENAMETOOLONG', 'name too long'],
+      39: ['ENOTEMPTY', 'directory not empty'],
+      40: ['ELOOP', 'too many symbolic links encountered'],
+      98: ['EADDRINUSE', 'address already in use'],
+      99: ['EADDRNOTAVAIL', 'address not available'],
+      103: ['ECONNABORTED', 'software caused connection abort'],
+      104: ['ECONNRESET', 'connection reset by peer'],
+      107: ['ENOTCONN', 'socket is not connected'],
+      110: ['ETIMEDOUT', 'connection timed out'],
+      111: ['ECONNREFUSED', 'connection refused'],
+      113: ['EHOSTUNREACH', 'host is unreachable'],
+      125: ['ECANCELED', 'operation canceled'],
     };
-    const [code, desc] = map[status] || ['EIO', 'i/o error'];
+    const key = typeof osErrno === 'number' && osErrno > 0 ? osErrno : status;
+    const [code, desc] = map[key] || map[status] || ['EIO', 'i/o error'];
     const err = new Error(`${code}: ${desc}, ${syscall}`);
     err.code = code;
-    err.errno = status;
+    err.errno = key;
     err.syscall = syscall;
     return err;
   };
@@ -1202,6 +1232,9 @@
       if (Object.prototype.hasOwnProperty.call(exportsField, subpath)) {
         return matchCondition(exportsField[subpath], conds);
       }
+      // Wildcard pattern match (`./*`): prefer longest prefix before `*`
+      // (tie-breaking by longest key, matching Node.js `PATTERN_KEY_COMPARE`).
+      const matches = [];
       for (const k of keys) {
         const starIdx = k.indexOf('*');
         if (starIdx === -1) continue;
@@ -1209,9 +1242,13 @@
         const suf = k.slice(starIdx + 1);
         if (subpath.startsWith(pre) && subpath.endsWith(suf) && subpath.length >= pre.length + suf.length) {
           const star = subpath.slice(pre.length, subpath.length - suf.length);
-          const hit = matchCondition(exportsField[k], conds);
-          if (hit) return hit.replace('*', star);
+          matches.push({ k, preLen: pre.length, keyLen: k.length, star });
         }
+      }
+      matches.sort((a, b2) => (b2.preLen - a.preLen) || (b2.keyLen - a.keyLen));
+      for (const m of matches) {
+        const hit = matchCondition(exportsField[m.k], conds);
+        if (hit) return hit.replace('*', m.star);
       }
       return null;
     }
@@ -1281,7 +1318,7 @@
       }
     }
 
-    if (request.startsWith('/') || request.startsWith('./') || request.startsWith('../')) {
+    if (request === '.' || request === '..' || request.startsWith('/') || request.startsWith('./') || request.startsWith('../')) {
       const full = request.startsWith('/') ? request : baseDir + '/' + request;
       const f = tryFile(full) || tryDirectory(full, conds);
       if (f) return f;

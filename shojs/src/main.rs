@@ -366,7 +366,7 @@ impl SandboxPolicy {
                 allowed_programs: Vec::new(),
                 max_children: 32,
                 allowed_env_keys: None,
-                allow_unsafe_env: false,
+                allow_unsafe_env: true,
             }
         } else {
             ProcPolicy {

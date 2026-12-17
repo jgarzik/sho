@@ -110,6 +110,8 @@
       this._connecting = false;
       this._closed = false;
       this._allowHalfOpen = Boolean(opts.allowHalfOpen);
+      this._timeoutMs = 0;
+      this._timeoutTimer = null;
       this.bytesRead = 0;
       this.bytesWritten = 0;
       this.remoteAddress = undefined;
@@ -135,25 +137,49 @@
     }
     setNoDelay(enable = true) { if (this._fd) b.netSetOpt(this._fd, 'nodelay', Boolean(enable)); return this; }
     setKeepAlive(enable = false) { if (this._fd) b.netSetOpt(this._fd, 'keepalive', Boolean(enable)); return this; }
-    setTimeout(_ms, _cb) { return this; }
+    _clearTimeout() {
+      if (this._timeoutTimer) {
+        g.clearTimeout(this._timeoutTimer);
+        this._timeoutTimer = null;
+      }
+    }
+    _resetTimeout() {
+      this._clearTimeout();
+      if (this._timeoutMs > 0 && !this._closed && !this.destroyed) {
+        this._timeoutTimer = g.setTimeout(() => {
+          this._timeoutTimer = null;
+          if (!this._closed && !this.destroyed) this.emit('timeout');
+        }, this._timeoutMs);
+        this._timeoutTimer.unref();
+      }
+    }
+    setTimeout(ms, cb) {
+      if (typeof cb === 'function') this.once('timeout', cb);
+      const n = Number(ms);
+      this._timeoutMs = Number.isFinite(n) && n > 0 ? n : 0;
+      this._resetTimeout();
+      return this;
+    }
     ref() { this._refed = true; if (this._recvUd) b.ioSetRef(this._recvUd, true); return this; }
     unref() { this._refed = false; if (this._recvUd) b.ioSetRef(this._recvUd, false); return this; }
     _startRecv() {
       if (!this._fd || this._closed || this.destroyed || this._recvUd) return;
-      this._recvUd = b.netRecv(this._fd, 65536, (status, data) => {
+      this._recvUd = b.netRecv(this._fd, 65536, (status, data, osErrno) => {
         this._recvUd = 0;
         if (this._closed || this.destroyed) return;
         if (status < 0) {
           if (status !== -7 && status !== -2) {
-            this.destroy(makeRingError(status, 'read'));
+            this.destroy(makeRingError(status, 'read', osErrno));
           }
           return;
         }
         if (status === 0) {
+          this._clearTimeout();
           this.push(null);
           if (!this._allowHalfOpen) this.end();
           return;
         }
+        this._resetTimeout();
         this.bytesRead += status;
         this.push(Buffer.from(data));
         if (!this._closed && !this.destroyed && !this._ended) {
@@ -190,7 +216,7 @@
         const cand = candidates[idx];
         let info;
         try {
-          info = b.netConnect(cand.family, cand.address, cand.port, (status) => {
+          info = b.netConnect(cand.family, cand.address, cand.port, (status, osErrno) => {
             if (this.destroyed || this._closed) {
               const fdToClose = this._fd;
               this._fd = 0;
@@ -207,11 +233,12 @@
                 return;
               }
               this._connecting = false;
-              this.destroy(makeRingError(status, 'connect'));
+              this.destroy(makeRingError(status, 'connect', osErrno));
               return;
             }
             this._connecting = false;
             this._refreshAddrs();
+            this._resetTimeout();
             this.emit('connect');
             this.emit('ready');
             this._startRecv();
@@ -291,11 +318,13 @@
       const sendNext = () => {
         if (!this._fd || this._closed) { cb(new Error('Socket closed during write')); return; }
         const slice = off === 0 ? buf : buf.subarray(off);
-        b.netSend(this._fd, slice, (status) => {
-          if (status < 0) { cb(makeRingError(status, 'write')); return; }
+        b.netSend(this._fd, slice, (status, osErrno) => {
+          if (status < 0) { cb(makeRingError(status, 'write', osErrno)); return; }
+          this._resetTimeout();
           this.bytesWritten += status;
           off += status;
           if (off < buf.length && status > 0) sendNext();
+          else if (off < buf.length) cb(makeRingError(-10, 'write'));
           else cb();
         });
       };
@@ -312,6 +341,7 @@
       }
     }
     _closeFd() {
+      this._clearTimeout();
       if (this._closed) return;
       this._closed = true;
       if (this._recvUd) {
@@ -388,11 +418,11 @@
     }
     _armAccept() {
       if (!this._fd || !this.listening) return;
-      this._acceptUd = b.netAcceptStart(this._fd, (status, clientFd, more) => {
+      this._acceptUd = b.netAcceptStart(this._fd, (status, clientFd, more, osErrno) => {
         if (!more) this._acceptUd = 0;
         if (status < 0) {
           if (this.listening && status !== -7 && status !== -2) {
-            this.emit('error', makeRingError(status, 'accept'));
+            this.emit('error', makeRingError(status, 'accept', osErrno));
           }
           return;
         }
