@@ -21,6 +21,8 @@ use crate::value::{
 
 /// Installs all standard realm globals, constructors, and prototype methods onto `rt`.
 pub fn install_realm_builtins(rt: &mut Runtime) {
+    let mut rt_guard = rt.inhibit_gc();
+    let rt: &mut Runtime = &mut rt_guard;
     let global = rt.global_obj;
 
     // `globalThis`, `undefined`, `NaN`, `Infinity`
@@ -1054,8 +1056,6 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         0,
         false,
     );
-    let saved_iter_acc = rt.shadow.sp();
-    let _ = rt.shadow.push(JsValue::from_object(iter_ctor_get));
     let iter_ctor_set = rt.alloc_native_fn(
         "set constructor",
         NativeFn::IteratorProtoConstructorSet,
@@ -1069,14 +1069,12 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(iter_ctor_set),
         PropertyAttrs::accessor(false, true),
     );
-    rt.shadow.pop_to(saved_iter_acc);
     let iter_tag_get = rt.alloc_native_fn(
         "get [Symbol.toStringTag]",
         NativeFn::IteratorProtoToStringTagGet,
         0,
         false,
     );
-    let _ = rt.shadow.push(JsValue::from_object(iter_tag_get));
     let iter_tag_set = rt.alloc_native_fn(
         "set [Symbol.toStringTag]",
         NativeFn::IteratorProtoToStringTagSet,
@@ -1090,7 +1088,6 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         JsValue::from_object(iter_tag_set),
         PropertyAttrs::accessor(false, true),
     );
-    rt.shadow.pop_to(saved_iter_acc);
     let iter_self_fn = rt.alloc_native_fn(
         "[Symbol.iterator]",
         NativeFn::IteratorProtoIterator,
@@ -1735,45 +1732,27 @@ pub fn call_native(
                 rt.throw_type_error("Object prototype may only be an Object or null");
                 return Err(JsThrow);
             };
-            let saved_sp = rt.shadow.sp();
+            let mut rt = rt.shadow_scope();
             let obj_ref = rt.alloc_object_with_proto(proto);
             let obj_val = JsValue::from_object(obj_ref);
-            if rt.shadow.push(obj_val).is_none() {
-                rt.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
+            rt.root(obj_val)?;
             let props = arg(1);
             if !props.is_undefined() {
                 if let Some(props_ref) = props.as_object_ref() {
                     let keys = rt.own_enumerable_property_keys(props_ref)?;
                     for sym in keys {
-                        let desc = match rt.get_property_sym(props, sym) {
-                            Ok(d) => d,
-                            Err(JsThrow) => {
-                                rt.shadow.pop_to(saved_sp);
-                                return Err(JsThrow);
-                            }
-                        };
+                        let desc = rt.get_property_sym(props, sym)?;
                         let desc_sp = rt.shadow.sp();
-                        if rt.shadow.push(desc).is_none() {
-                            rt.shadow.pop_to(saved_sp);
-                            rt.throw_range_error("Maximum call stack size exceeded");
-                            return Err(JsThrow);
-                        }
+                        rt.root(desc)?;
                         let def_res = rt.define_property_from_desc(obj_ref, sym, desc);
-                        rt.shadow.pop_to(desc_sp);
-                        if def_res.is_err() {
-                            rt.shadow.pop_to(saved_sp);
-                            return Err(JsThrow);
-                        }
+                        rt.pop_to(desc_sp);
+                        def_res?;
                     }
                 } else {
-                    rt.shadow.pop_to(saved_sp);
                     rt.throw_type_error("Properties argument must be an object");
                     return Err(JsThrow);
                 }
             }
-            rt.shadow.pop_to(saved_sp);
             Ok(obj_val)
         }
         NativeFn::ObjectDefineProperty => {

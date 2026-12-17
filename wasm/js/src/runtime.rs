@@ -401,8 +401,11 @@ pub struct Runtime {
     pub realm_export_free: Vec<u32>,
     /// Parent `realm_exports` slots currently held by `ParentRealmFn`s inside this child realm.
     pub parent_export_slots: Vec<u32>,
-    /// Active caller realm pointer during a `ShadowRealm` call (0 outside cross-realm calls).
-    pub parent_realm_ptr: usize,
+    /// Active caller realm pointer during a `ShadowRealm` call (null outside cross-realm calls).
+    pub parent_realm_ptr: *mut Runtime,
+    /// Nested GC-inhibition counter preventing automatic collection while unattached
+    /// bootstrap or internal objects are being assembled.
+    gc_inhibit: u32,
     /// Monotonic counter allocating unique ES2022 class private brand IDs.
     pub next_private_brand: u32,
     /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
@@ -475,6 +478,92 @@ impl Drop for Runtime {
 const _: () = {
     assert!(std::mem::offset_of!(Runtime, shadow) == 0);
 };
+
+/// RAII guard that restores `Runtime::shadow` to its entry stack pointer on drop,
+/// eliminating shadow-stack leaks across `?` early returns.
+pub struct ShadowScope<'a> {
+    rt: &'a mut Runtime,
+    saved_sp: usize,
+}
+
+impl<'a> ShadowScope<'a> {
+    #[inline]
+    pub fn new(rt: &'a mut Runtime) -> Self {
+        let saved_sp = rt.shadow.sp();
+        Self { rt, saved_sp }
+    }
+
+    /// Pushes `val` onto the GC shadow stack, throwing a JS `RangeError` on overflow.
+    #[inline]
+    pub fn root(&mut self, val: JsValue) -> JsResult<usize> {
+        self.rt.root_push(val)
+    }
+
+    /// Resets the shadow stack to `sp` (must be `>= self.saved_sp`) between loop iterations.
+    #[inline]
+    pub fn pop_to(&mut self, sp: usize) {
+        debug_assert!(sp >= self.saved_sp);
+        self.rt.shadow.pop_to(sp);
+    }
+}
+
+impl std::ops::Deref for ShadowScope<'_> {
+    type Target = Runtime;
+    #[inline]
+    fn deref(&self) -> &Runtime {
+        self.rt
+    }
+}
+
+impl std::ops::DerefMut for ShadowScope<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Runtime {
+        self.rt
+    }
+}
+
+impl Drop for ShadowScope<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.rt.shadow.pop_to(self.saved_sp);
+    }
+}
+
+/// RAII guard that suppresses automatic `maybe_gc` collection while unattached
+/// internal/bootstrap objects are being constructed.
+pub struct GcInhibitGuard<'a> {
+    rt: &'a mut Runtime,
+}
+
+impl<'a> GcInhibitGuard<'a> {
+    #[inline]
+    pub fn new(rt: &'a mut Runtime) -> Self {
+        rt.gc_inhibit += 1;
+        Self { rt }
+    }
+}
+
+impl std::ops::Deref for GcInhibitGuard<'_> {
+    type Target = Runtime;
+    #[inline]
+    fn deref(&self) -> &Runtime {
+        self.rt
+    }
+}
+
+impl std::ops::DerefMut for GcInhibitGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Runtime {
+        self.rt
+    }
+}
+
+impl Drop for GcInhibitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.rt.gc_inhibit -= 1;
+    }
+}
 
 impl Default for Runtime {
     fn default() -> Self {
@@ -719,7 +808,8 @@ impl Runtime {
             realm_exports: Vec::new(),
             realm_export_free: Vec::new(),
             parent_export_slots: Vec::new(),
-            parent_realm_ptr: 0,
+            parent_realm_ptr: std::ptr::null_mut(),
+            gc_inhibit: 0,
             next_private_brand: 1,
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
@@ -771,16 +861,41 @@ impl Runtime {
 
     #[inline]
     pub fn maybe_gc(&mut self) {
-        if self.heap.should_collect() {
+        if self.gc_inhibit == 0 && self.heap.should_collect() {
             self.gc_collect_with_extra(&[], &[]);
         }
     }
 
     #[inline]
     fn maybe_gc_with_extra(&mut self, extra_vals: &[JsValue], extra_refs: &[GcRef]) {
-        if self.heap.should_collect() {
+        if self.gc_inhibit == 0 && self.heap.should_collect() {
             self.gc_collect_with_extra(extra_vals, extra_refs);
         }
+    }
+
+    /// Pushes `val` onto the GC shadow stack, throwing a JS `RangeError` on overflow.
+    #[inline]
+    pub fn root_push(&mut self, val: JsValue) -> JsResult<usize> {
+        if let Some(slot) = self.shadow.push(val) {
+            Ok(slot)
+        } else {
+            self.throw_range_error("Maximum call stack size exceeded");
+            Err(JsThrow)
+        }
+    }
+
+    /// Opens an RAII [`ShadowScope`] that automatically restores `self.shadow`
+    /// to its entry stack pointer on drop (including `?` early returns).
+    #[inline]
+    pub fn shadow_scope(&mut self) -> ShadowScope<'_> {
+        ShadowScope::new(self)
+    }
+
+    /// Opens an RAII [`GcInhibitGuard`] that suppresses automatic GC triggers
+    /// until dropped (used during realm bootstrap and infallible multi-object assembly).
+    #[inline]
+    pub fn inhibit_gc(&mut self) -> GcInhibitGuard<'_> {
+        GcInhibitGuard::new(self)
     }
 
     /// Interns a non-null JS value into the GC-reclaimed WebAssembly `externref`
@@ -1549,23 +1664,18 @@ impl Runtime {
     }
 
     pub fn alloc_aggregate_error(&mut self, errors_arr: JsValue, message: &str) -> JsValue {
-        let saved = self.shadow.sp();
-        let _ = self.shadow.push(errors_arr);
-        let err = self.alloc_error(
-            self.intrinsics.aggregate_error_proto,
-            "AggregateError",
-            message,
-        );
+        let mut rt = self.inhibit_gc();
+        let proto = rt.intrinsics.aggregate_error_proto;
+        let err = rt.alloc_error(proto, "AggregateError", message);
         if let Some(err_ref) = err.as_object_ref() {
-            let sym_errors = self.interner.intern("errors");
-            self.define_own_data_property(
+            let sym_errors = rt.interner.intern("errors");
+            rt.define_own_data_property(
                 err_ref,
                 sym_errors,
                 errors_arr,
                 PropertyAttrs::METHOD_DEFAULT,
             );
         }
-        self.shadow.pop_to(saved);
         err
     }
 
@@ -2393,44 +2503,34 @@ impl Runtime {
             return Ok(false);
         };
         if matches!(self.heap.get_object(recv_ref).kind, ObjectKind::Proxy(_)) {
-            let desc = self.alloc_ordinary_object();
+            let mut rt = self.shadow_scope();
+            let desc = rt.alloc_ordinary_object();
             let desc_ref = desc.as_object_ref().unwrap();
-            let saved = self.shadow.sp();
-            if self.shadow.push(desc).is_none() || self.shadow.push(new_val).is_none() {
-                self.shadow.pop_to(saved);
-                self.throw_range_error("Maximum call stack size exceeded");
-                return Err(JsThrow);
-            }
-            let existing = crate::proxy::mop_get_own_property_descriptor(self, recv_ref, key)?;
-            self.define_own_data_property(
-                desc_ref,
-                SYM_VALUE,
-                new_val,
-                PropertyAttrs::DATA_DEFAULT,
-            );
+            rt.root(desc)?;
+            rt.root(new_val)?;
+            let existing = crate::proxy::mop_get_own_property_descriptor(&mut rt, recv_ref, key)?;
+            rt.define_own_data_property(desc_ref, SYM_VALUE, new_val, PropertyAttrs::DATA_DEFAULT);
             if existing.is_undefined() {
-                self.define_own_data_property(
+                rt.define_own_data_property(
                     desc_ref,
                     SYM_WRITABLE,
                     JsValue::TRUE,
                     PropertyAttrs::DATA_DEFAULT,
                 );
-                self.define_own_data_property(
+                rt.define_own_data_property(
                     desc_ref,
                     SYM_ENUMERABLE,
                     JsValue::TRUE,
                     PropertyAttrs::DATA_DEFAULT,
                 );
-                self.define_own_data_property(
+                rt.define_own_data_property(
                     desc_ref,
                     SYM_CONFIGURABLE,
                     JsValue::TRUE,
                     PropertyAttrs::DATA_DEFAULT,
                 );
             }
-            let ok = crate::proxy::mop_define_own_property(self, recv_ref, key, desc);
-            self.shadow.pop_to(saved);
-            return ok;
+            return crate::proxy::mop_define_own_property(&mut rt, recv_ref, key, desc);
         }
         let shape = self.heap.get_object(recv_ref).shape;
         if let Some(prop) = self.shapes.lookup(shape, key) {
@@ -3860,26 +3960,24 @@ impl Runtime {
                     && let Some(idx) = parse_array_index_str(key_str)
                     && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
                 {
-                    let ch = self.alloc_string(JsString::from_utf16(vec![cu]));
-                    let saved = self.shadow.sp();
-                    let _ = self.shadow.push(ch);
-                    let d = self.alloc_ordinary_object();
-                    self.shadow.pop_to(saved);
+                    let mut rt = self.inhibit_gc();
+                    let ch = rt.alloc_string(JsString::from_utf16(vec![cu]));
+                    let d = rt.alloc_ordinary_object();
                     let dr = d.as_object_ref().unwrap();
-                    self.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
-                    self.define_own_data_property(
+                    rt.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
+                    rt.define_own_data_property(
                         dr,
                         SYM_WRITABLE,
                         JsValue::FALSE,
                         PropertyAttrs::DATA_DEFAULT,
                     );
-                    self.define_own_data_property(
+                    rt.define_own_data_property(
                         dr,
                         SYM_ENUMERABLE,
                         JsValue::TRUE,
                         PropertyAttrs::DATA_DEFAULT,
                     );
-                    self.define_own_data_property(
+                    rt.define_own_data_property(
                         dr,
                         SYM_CONFIGURABLE,
                         JsValue::FALSE,
@@ -3958,26 +4056,24 @@ impl Runtime {
                     && let Some(idx) = parse_array_index_str(key_str)
                     && let Some(cu) = self.heap.get_string(sr).code_unit_at(idx)
                 {
-                    let ch = self.alloc_string(JsString::from_utf16(vec![cu]));
-                    let saved = self.shadow.sp();
-                    let _ = self.shadow.push(ch);
-                    let d = self.alloc_ordinary_object();
-                    self.shadow.pop_to(saved);
+                    let mut rt = self.inhibit_gc();
+                    let ch = rt.alloc_string(JsString::from_utf16(vec![cu]));
+                    let d = rt.alloc_ordinary_object();
                     let dr = d.as_object_ref().unwrap();
-                    self.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
-                    self.define_own_data_property(
+                    rt.define_own_data_property(dr, SYM_VALUE, ch, PropertyAttrs::DATA_DEFAULT);
+                    rt.define_own_data_property(
                         dr,
                         SYM_WRITABLE,
                         JsValue::FALSE,
                         PropertyAttrs::DATA_DEFAULT,
                     );
-                    self.define_own_data_property(
+                    rt.define_own_data_property(
                         dr,
                         SYM_ENUMERABLE,
                         JsValue::TRUE,
                         PropertyAttrs::DATA_DEFAULT,
                     );
-                    self.define_own_data_property(
+                    rt.define_own_data_property(
                         dr,
                         SYM_CONFIGURABLE,
                         JsValue::FALSE,
@@ -5199,51 +5295,45 @@ impl Runtime {
                         crate::gc::PromiseCombinatorMode::All
                         | crate::gc::PromiseCombinatorMode::AnyReject => val,
                         crate::gc::PromiseCombinatorMode::AllSettledFulfill => {
-                            let saved = self.shadow.sp();
-                            let _ = self.shadow.push(val);
-                            let entry = self.alloc_ordinary_object();
+                            let mut rt = self.inhibit_gc();
+                            let entry = rt.alloc_ordinary_object();
                             let entry_ref = entry.as_object_ref().unwrap();
-                            let _ = self.shadow.push(entry);
-                            let sym_status = self.interner.intern("status");
-                            let sym_value = self.interner.intern("value");
-                            let st = self.alloc_string("fulfilled");
-                            self.define_own_data_property(
+                            let sym_status = rt.interner.intern("status");
+                            let sym_value = rt.interner.intern("value");
+                            let st = rt.alloc_string("fulfilled");
+                            rt.define_own_data_property(
                                 entry_ref,
                                 sym_status,
                                 st,
                                 PropertyAttrs::DATA_DEFAULT,
                             );
-                            self.define_own_data_property(
+                            rt.define_own_data_property(
                                 entry_ref,
                                 sym_value,
                                 val,
                                 PropertyAttrs::DATA_DEFAULT,
                             );
-                            self.shadow.pop_to(saved);
                             entry
                         }
                         crate::gc::PromiseCombinatorMode::AllSettledReject => {
-                            let saved = self.shadow.sp();
-                            let _ = self.shadow.push(val);
-                            let entry = self.alloc_ordinary_object();
+                            let mut rt = self.inhibit_gc();
+                            let entry = rt.alloc_ordinary_object();
                             let entry_ref = entry.as_object_ref().unwrap();
-                            let _ = self.shadow.push(entry);
-                            let sym_status = self.interner.intern("status");
-                            let sym_reason = self.interner.intern("reason");
-                            let st = self.alloc_string("rejected");
-                            self.define_own_data_property(
+                            let sym_status = rt.interner.intern("status");
+                            let sym_reason = rt.interner.intern("reason");
+                            let st = rt.alloc_string("rejected");
+                            rt.define_own_data_property(
                                 entry_ref,
                                 sym_status,
                                 st,
                                 PropertyAttrs::DATA_DEFAULT,
                             );
-                            self.define_own_data_property(
+                            rt.define_own_data_property(
                                 entry_ref,
                                 sym_reason,
                                 val,
                                 PropertyAttrs::DATA_DEFAULT,
                             );
-                            self.shadow.pop_to(saved);
                             entry
                         }
                     };
@@ -6452,9 +6542,10 @@ impl Runtime {
                         }
                         _ => JsValue::UNDEFINED,
                     };
-                    if !reject.is_undefined() {
-                        let _ = self.shadow.push(exc);
-                        let _ = self.shadow.push(reject);
+                    if !reject.is_undefined()
+                        && self.shadow.push(exc).is_some()
+                        && self.shadow.push(reject).is_some()
+                    {
                         let _ = self.call_value(reject, JsValue::UNDEFINED, &[exc]);
                     }
                     break;
@@ -6482,15 +6573,18 @@ impl Runtime {
                             _ => break,
                         };
                     if !did_yield {
-                        if !resolve.is_undefined() {
-                            let _ = self.shadow.push(out_val);
-                            let _ = self.shadow.push(resolve);
+                        if !resolve.is_undefined()
+                            && self.shadow.push(out_val).is_some()
+                            && self.shadow.push(resolve).is_some()
+                        {
                             let _ = self.call_value(resolve, JsValue::UNDEFINED, &[out_val]);
                         }
                         break;
                     }
                     // ES2019 `Await(out_val)`: `PromiseResolve(%Promise%, out_val)` + `PerformPromiseThen`.
-                    let _ = self.shadow.push(out_val);
+                    if self.shadow.push(out_val).is_none() {
+                        break;
+                    }
                     let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
                     match self.promise_resolve_ctor(prom_ctor, out_val) {
                         Err(JsThrow) => {
@@ -6510,27 +6604,26 @@ impl Runtime {
                             continue;
                         }
                         Ok(awaited_prom) => {
-                            let _ = self.shadow.push(awaited_prom);
-                            let on_ful = self.heap.alloc_object(JsObject::new_function(
-                                Some(self.intrinsics.function_proto),
+                            let mut rt = self.inhibit_gc();
+                            let fn_proto = rt.intrinsics.function_proto;
+                            let on_ful = rt.heap.alloc_object(JsObject::new_function(
+                                Some(fn_proto),
                                 JsFunction::AsyncResume {
                                     frame: frame_ref,
                                     is_throw: false,
                                 },
                             ));
                             let on_ful_val = JsValue::from_object(on_ful);
-                            let _ = self.shadow.push(on_ful_val);
-                            let on_rej = self.heap.alloc_object(JsObject::new_function(
-                                Some(self.intrinsics.function_proto),
+                            let on_rej = rt.heap.alloc_object(JsObject::new_function(
+                                Some(fn_proto),
                                 JsFunction::AsyncResume {
                                     frame: frame_ref,
                                     is_throw: true,
                                 },
                             ));
                             let on_rej_val = JsValue::from_object(on_rej);
-                            let _ = self.shadow.push(on_rej_val);
                             if let Some(p_ref) = awaited_prom.as_object_ref() {
-                                self.perform_promise_then(
+                                rt.perform_promise_then(
                                     p_ref,
                                     on_ful_val,
                                     on_rej_val,
@@ -6620,23 +6713,24 @@ impl Runtime {
     /// Roots a popped `AsyncGenRequest`'s `resolve`, `reject`, and `value` across allocations
     /// and resolves it with `{ value, done }`.
     fn resolve_async_gen_request(&mut self, req: AsyncGenRequest, value: JsValue, done: bool) {
-        let sp = self.shadow.sp();
-        let _ = self.shadow.push(req.resolve);
-        let _ = self.shadow.push(value);
-        if let Ok(iter_res) = self.alloc_iter_result(value, done) {
-            let _ = self.shadow.push(iter_res);
-            let _ = self.call_value(req.resolve, JsValue::UNDEFINED, &[iter_res]);
+        let mut rt = self.shadow_scope();
+        if rt.shadow.push(req.resolve).is_none() || rt.shadow.push(value).is_none() {
+            return;
         }
-        self.shadow.pop_to(sp);
+        if let Ok(iter_res) = rt.alloc_iter_result(value, done)
+            && rt.shadow.push(iter_res).is_some()
+        {
+            let _ = rt.call_value(req.resolve, JsValue::UNDEFINED, &[iter_res]);
+        }
     }
 
     /// Roots a popped `AsyncGenRequest`'s `reject` and `reason` across `call_value`.
     fn reject_async_gen_request(&mut self, req: AsyncGenRequest, reason: JsValue) {
-        let sp = self.shadow.sp();
-        let _ = self.shadow.push(req.reject);
-        let _ = self.shadow.push(reason);
-        let _ = self.call_value(req.reject, JsValue::UNDEFINED, &[reason]);
-        self.shadow.pop_to(sp);
+        let mut rt = self.shadow_scope();
+        if rt.shadow.push(req.reject).is_none() || rt.shadow.push(reason).is_none() {
+            return;
+        }
+        let _ = rt.call_value(req.reject, JsValue::UNDEFINED, &[reason]);
     }
 
     /// ECMA-262 27.6.3.5 `AsyncGeneratorResumeNext(generator)`.
@@ -6724,23 +6818,25 @@ impl Runtime {
     /// ECMA-262 27.6.3.6 `AsyncGeneratorAwaitReturn(generator)`.
     /// Returns `true` if awaiting asynchronously, or `false` if rejected synchronously.
     fn async_generator_await_return(&mut self, gen_ref: GcRef, ret_val: JsValue) -> bool {
-        let saved_sp = self.shadow.sp();
-        let _ = self.shadow.push(JsValue::from_object(gen_ref));
-        let _ = self.shadow.push(ret_val);
-        if let ObjectKind::AsyncGenerator(ag) = &mut self.heap.get_object_mut(gen_ref).kind {
+        let mut rt = self.shadow_scope();
+        if rt.shadow.push(JsValue::from_object(gen_ref)).is_none()
+            || rt.shadow.push(ret_val).is_none()
+        {
+            return false;
+        }
+        if let ObjectKind::AsyncGenerator(ag) = &mut rt.heap.get_object_mut(gen_ref).kind {
             ag.state = AsyncGenState::AwaitingReturn;
         }
-        let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
-        match self.promise_resolve_ctor(prom_ctor, ret_val) {
+        let prom_ctor = JsValue::from_object(rt.intrinsics.promise_ctor);
+        match rt.promise_resolve_ctor(prom_ctor, ret_val) {
             Err(JsThrow) => {
-                if self.is_exiting() {
-                    self.pending_exception = JsValue::UNDEFINED;
-                    self.shadow.pop_to(saved_sp);
+                if rt.is_exiting() {
+                    rt.pending_exception = JsValue::UNDEFINED;
                     return false;
                 }
-                let err = self.pending_exception;
-                self.pending_exception = JsValue::UNDEFINED;
-                let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let popped = match &mut rt.heap.get_object_mut(gen_ref).kind {
                     ObjectKind::AsyncGenerator(ag) => {
                         ag.state = AsyncGenState::Completed;
                         ag.queue.pop_front()
@@ -6748,33 +6844,31 @@ impl Runtime {
                     _ => None,
                 };
                 if let Some(req) = popped {
-                    self.reject_async_gen_request(req, err);
+                    rt.reject_async_gen_request(req, err);
                 }
-                self.shadow.pop_to(saved_sp);
                 false
             }
             Ok(prom) => {
-                let _ = self.shadow.push(prom);
-                let on_ful = self.heap.alloc_object(JsObject::new_function(
-                    Some(self.intrinsics.function_proto),
+                let mut rt = rt.inhibit_gc();
+                let fn_proto = rt.intrinsics.function_proto;
+                let on_ful = rt.heap.alloc_object(JsObject::new_function(
+                    Some(fn_proto),
                     JsFunction::AsyncGenAwaitReturnResume {
                         gen_ref,
                         is_throw: false,
                     },
                 ));
                 let on_ful_val = JsValue::from_object(on_ful);
-                let _ = self.shadow.push(on_ful_val);
-                let on_rej = self.heap.alloc_object(JsObject::new_function(
-                    Some(self.intrinsics.function_proto),
+                let on_rej = rt.heap.alloc_object(JsObject::new_function(
+                    Some(fn_proto),
                     JsFunction::AsyncGenAwaitReturnResume {
                         gen_ref,
                         is_throw: true,
                     },
                 ));
                 let on_rej_val = JsValue::from_object(on_rej);
-                let _ = self.shadow.push(on_rej_val);
                 if let Some(p_ref) = prom.as_object_ref() {
-                    self.perform_promise_then(
+                    rt.perform_promise_then(
                         p_ref,
                         on_ful_val,
                         on_rej_val,
@@ -6782,7 +6876,6 @@ impl Runtime {
                         JsValue::UNDEFINED,
                     );
                 }
-                self.shadow.pop_to(saved_sp);
                 true
             }
         }
@@ -6794,10 +6887,12 @@ impl Runtime {
         is_throw: bool,
         val: JsValue,
     ) {
-        let saved_sp = self.shadow.sp();
-        let _ = self.shadow.push(JsValue::from_object(gen_ref));
-        let _ = self.shadow.push(val);
-        let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
+        let mut rt = self.shadow_scope();
+        if rt.shadow.push(JsValue::from_object(gen_ref)).is_none() || rt.shadow.push(val).is_none()
+        {
+            return;
+        }
+        let popped = match &mut rt.heap.get_object_mut(gen_ref).kind {
             ObjectKind::AsyncGenerator(ag) => {
                 ag.state = AsyncGenState::Completed;
                 ag.queue.pop_front()
@@ -6806,13 +6901,12 @@ impl Runtime {
         };
         if let Some(req) = popped {
             if is_throw {
-                self.reject_async_gen_request(req, val);
+                rt.reject_async_gen_request(req, val);
             } else {
-                self.resolve_async_gen_request(req, val, true);
+                rt.resolve_async_gen_request(req, val, true);
             }
         }
-        self.async_generator_resume_next(gen_ref);
-        self.shadow.pop_to(saved_sp);
+        rt.async_generator_resume_next(gen_ref);
     }
 
     fn resume_async_generator_await(&mut self, gen_ref: GcRef, is_throw: bool, val: JsValue) {
@@ -6892,7 +6986,9 @@ impl Runtime {
                             }
                             _ => break false,
                         };
-                    let _ = self.shadow.push(out_val);
+                    if self.shadow.push(out_val).is_none() {
+                        break false;
+                    }
                     if !did_yield {
                         let popped = match &mut self.heap.get_object_mut(gen_ref).kind {
                             ObjectKind::AsyncGenerator(ag) => {
@@ -6933,27 +7029,26 @@ impl Runtime {
                                 continue;
                             }
                             Ok(awaited_prom) => {
-                                let _ = self.shadow.push(awaited_prom);
-                                let on_ful = self.heap.alloc_object(JsObject::new_function(
-                                    Some(self.intrinsics.function_proto),
+                                let mut rt = self.inhibit_gc();
+                                let fn_proto = rt.intrinsics.function_proto;
+                                let on_ful = rt.heap.alloc_object(JsObject::new_function(
+                                    Some(fn_proto),
                                     JsFunction::AsyncGenAwaitResume {
                                         gen_ref,
                                         is_throw: false,
                                     },
                                 ));
                                 let on_ful_val = JsValue::from_object(on_ful);
-                                let _ = self.shadow.push(on_ful_val);
-                                let on_rej = self.heap.alloc_object(JsObject::new_function(
-                                    Some(self.intrinsics.function_proto),
+                                let on_rej = rt.heap.alloc_object(JsObject::new_function(
+                                    Some(fn_proto),
                                     JsFunction::AsyncGenAwaitResume {
                                         gen_ref,
                                         is_throw: true,
                                     },
                                 ));
                                 let on_rej_val = JsValue::from_object(on_rej);
-                                let _ = self.shadow.push(on_rej_val);
                                 if let Some(p_ref) = awaited_prom.as_object_ref() {
-                                    self.perform_promise_then(
+                                    rt.perform_promise_then(
                                         p_ref,
                                         on_ful_val,
                                         on_rej_val,
@@ -7101,90 +7196,82 @@ impl Runtime {
         kind: GenResumeKind,
         args: &[JsValue],
     ) -> JsResult<JsValue> {
-        let saved_sp = self.shadow.sp();
-        let _ = self.shadow.push(this_arg);
-        let promise_ref = self.alloc_promise(self.intrinsics.promise_proto);
+        let mut rt = self.shadow_scope();
+        rt.root(this_arg)?;
+        let promise_proto = rt.intrinsics.promise_proto;
+        let type_err_proto = rt.intrinsics.type_error_proto;
+        let promise_ref = rt.alloc_promise(promise_proto);
         let promise_val = JsValue::from_object(promise_ref);
-        if self.shadow.push(promise_val).is_none() {
-            self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
-        let (resolve, reject) = self.create_resolving_functions(promise_ref);
-        if self.shadow.push(resolve).is_none() || self.shadow.push(reject).is_none() {
-            self.shadow.pop_to(saved_sp);
-            self.throw_range_error("Maximum call stack size exceeded");
-            return Err(JsThrow);
-        }
+        rt.root(promise_val)?;
+        let (resolve, reject) = rt.create_resolving_functions(promise_ref);
+        rt.root(resolve)?;
+        rt.root(reject)?;
 
         let (sync_iter, sync_next) = match this_arg
             .as_object_ref()
-            .map(|r| &self.heap.get_object(r).kind)
+            .map(|r| &rt.heap.get_object(r).kind)
         {
             Some(ObjectKind::AsyncFromSyncIterator(it)) => (it.sync_iter, it.sync_next),
             _ => {
-                let err = self.alloc_error(
-                    self.intrinsics.type_error_proto,
+                let err = rt.alloc_error(
+                    type_err_proto,
                     "TypeError",
                     "AsyncFromSyncIterator method requires an AsyncFromSyncIterator",
                 );
-                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
-                self.shadow.pop_to(saved_sp);
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
                 return Ok(promise_val);
             }
         };
-        let _ = self.shadow.push(sync_iter);
-        let _ = self.shadow.push(sync_next);
+        rt.root(sync_iter)?;
+        rt.root(sync_next)?;
 
         let step_result = match kind {
             GenResumeKind::Next => {
                 if args.is_empty() {
-                    self.call_value(sync_next, sync_iter, &[])
+                    rt.call_value(sync_next, sync_iter, &[])
                 } else {
-                    self.call_value(sync_next, sync_iter, &[args[0]])
+                    rt.call_value(sync_next, sync_iter, &[args[0]])
                 }
             }
-            GenResumeKind::Return => match self.get_method(sync_iter, SYM_RETURN) {
+            GenResumeKind::Return => match rt.get_method(sync_iter, SYM_RETURN) {
                 Err(JsThrow) => Err(JsThrow),
                 Ok(None) => {
                     let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-                    if let Ok(iter_res) = self.alloc_iter_result(v, true) {
-                        let _ = self.call_value(resolve, JsValue::UNDEFINED, &[iter_res]);
+                    if let Ok(iter_res) = rt.alloc_iter_result(v, true) {
+                        let _ = rt.call_value(resolve, JsValue::UNDEFINED, &[iter_res]);
                     }
-                    self.shadow.pop_to(saved_sp);
                     return Ok(promise_val);
                 }
                 Ok(Some(ret_fn)) => {
                     if args.is_empty() {
-                        self.call_value(ret_fn, sync_iter, &[])
+                        rt.call_value(ret_fn, sync_iter, &[])
                     } else {
-                        self.call_value(ret_fn, sync_iter, &[args[0]])
+                        rt.call_value(ret_fn, sync_iter, &[args[0]])
                     }
                 }
             },
-            GenResumeKind::Throw => match self.get_method(sync_iter, SYM_THROW) {
+            GenResumeKind::Throw => match rt.get_method(sync_iter, SYM_THROW) {
                 Err(JsThrow) => Err(JsThrow),
                 Ok(None) => {
-                    if self.iterator_close(sync_iter, false).is_err() {
-                        let err = self.pending_exception;
-                        self.pending_exception = JsValue::UNDEFINED;
-                        let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                    if rt.iterator_close(sync_iter, false).is_err() {
+                        let err = rt.pending_exception;
+                        rt.pending_exception = JsValue::UNDEFINED;
+                        let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
                     } else {
-                        let err = self.alloc_error(
-                            self.intrinsics.type_error_proto,
+                        let err = rt.alloc_error(
+                            type_err_proto,
                             "TypeError",
                             "The iterator does not provide a 'throw' method",
                         );
-                        let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
+                        let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
                     }
-                    self.shadow.pop_to(saved_sp);
                     return Ok(promise_val);
                 }
                 Ok(Some(throw_fn)) => {
                     if args.is_empty() {
-                        self.call_value(throw_fn, sync_iter, &[])
+                        rt.call_value(throw_fn, sync_iter, &[])
                     } else {
-                        self.call_value(throw_fn, sync_iter, &[args[0]])
+                        rt.call_value(throw_fn, sync_iter, &[args[0]])
                     }
                 }
             },
@@ -7193,109 +7280,99 @@ impl Runtime {
         let result = match step_result {
             Ok(r) => r,
             Err(JsThrow) => {
-                if self.is_exiting() {
-                    self.pending_exception = JsValue::UNDEFINED;
-                    self.shadow.pop_to(saved_sp);
+                if rt.is_exiting() {
+                    rt.pending_exception = JsValue::UNDEFINED;
                     return Err(JsThrow);
                 }
-                let err = self.pending_exception;
-                self.pending_exception = JsValue::UNDEFINED;
-                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
-                self.shadow.pop_to(saved_sp);
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
                 return Ok(promise_val);
             }
         };
 
         if !result.is_object() {
-            let err = self.alloc_error(
-                self.intrinsics.type_error_proto,
+            let err = rt.alloc_error(
+                type_err_proto,
                 "TypeError",
                 "Iterator result is not an object",
             );
-            let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
-            self.shadow.pop_to(saved_sp);
+            let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
             return Ok(promise_val);
         }
-        let _ = self.shadow.push(result);
+        rt.root(result)?;
 
         // ECMA-262 27.1.4.4 `AsyncFromSyncIteratorContinuation(result, promiseCapability, syncIteratorRecord, closeOnRejection)`.
-        let done_val = match self.get_property_sym(result, SYM_DONE) {
+        let done_val = match rt.get_property_sym(result, SYM_DONE) {
             Ok(v) => v,
             Err(JsThrow) => {
-                if self.is_exiting() {
-                    self.pending_exception = JsValue::UNDEFINED;
-                    self.shadow.pop_to(saved_sp);
+                if rt.is_exiting() {
+                    rt.pending_exception = JsValue::UNDEFINED;
                     return Err(JsThrow);
                 }
-                let err = self.pending_exception;
-                self.pending_exception = JsValue::UNDEFINED;
-                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
-                self.shadow.pop_to(saved_sp);
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
                 return Ok(promise_val);
             }
         };
-        let done = self.to_boolean(done_val);
-        let value = match self.get_property_sym(result, SYM_VALUE) {
+        let done = rt.to_boolean(done_val);
+        let value = match rt.get_property_sym(result, SYM_VALUE) {
             Ok(v) => v,
             Err(JsThrow) => {
-                if self.is_exiting() {
-                    self.pending_exception = JsValue::UNDEFINED;
-                    self.shadow.pop_to(saved_sp);
+                if rt.is_exiting() {
+                    rt.pending_exception = JsValue::UNDEFINED;
                     return Err(JsThrow);
                 }
-                let err = self.pending_exception;
-                self.pending_exception = JsValue::UNDEFINED;
-                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
-                self.shadow.pop_to(saved_sp);
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
                 return Ok(promise_val);
             }
         };
-        let _ = self.shadow.push(value);
+        rt.root(value)?;
 
-        let prom_ctor = JsValue::from_object(self.intrinsics.promise_ctor);
-        let value_wrapper = match self.promise_resolve_ctor(prom_ctor, value) {
+        let prom_ctor = JsValue::from_object(rt.intrinsics.promise_ctor);
+        let value_wrapper = match rt.promise_resolve_ctor(prom_ctor, value) {
             Ok(p) => p,
             Err(JsThrow) => {
-                if self.is_exiting() {
-                    self.pending_exception = JsValue::UNDEFINED;
-                    self.shadow.pop_to(saved_sp);
+                if rt.is_exiting() {
+                    rt.pending_exception = JsValue::UNDEFINED;
                     return Err(JsThrow);
                 }
-                let err = self.pending_exception;
-                self.pending_exception = JsValue::UNDEFINED;
-                let _ = self.shadow.push(err);
-                if !done {
-                    let _ = self.iterator_close(sync_iter, true);
-                    self.pending_exception = JsValue::UNDEFINED;
+                let err = rt.pending_exception;
+                rt.pending_exception = JsValue::UNDEFINED;
+                if rt.shadow.push(err).is_some() {
+                    if !done {
+                        let _ = rt.iterator_close(sync_iter, true);
+                        rt.pending_exception = JsValue::UNDEFINED;
+                    }
+                    let _ = rt.call_value(reject, JsValue::UNDEFINED, &[err]);
                 }
-                let _ = self.call_value(reject, JsValue::UNDEFINED, &[err]);
-                self.shadow.pop_to(saved_sp);
                 return Ok(promise_val);
             }
         };
-        let _ = self.shadow.push(value_wrapper);
-
-        let on_ful = self.heap.alloc_object(JsObject::new_function(
-            Some(self.intrinsics.function_proto),
-            JsFunction::AsyncFromSyncContinuation { done },
-        ));
-        let on_ful_val = JsValue::from_object(on_ful);
-        let _ = self.shadow.push(on_ful_val);
-        let on_rej_val = if !done {
-            let on_rej = self.heap.alloc_object(JsObject::new_function(
-                Some(self.intrinsics.function_proto),
-                JsFunction::AsyncFromSyncCloseOnReject { sync_iter },
+        {
+            let mut rt = rt.inhibit_gc();
+            let fn_proto = rt.intrinsics.function_proto;
+            let on_ful = rt.heap.alloc_object(JsObject::new_function(
+                Some(fn_proto),
+                JsFunction::AsyncFromSyncContinuation { done },
             ));
-            let v = JsValue::from_object(on_rej);
-            let _ = self.shadow.push(v);
-            v
-        } else {
-            JsValue::UNDEFINED
-        };
-        if let Some(vw_ref) = value_wrapper.as_object_ref() {
-            self.perform_promise_then(vw_ref, on_ful_val, on_rej_val, resolve, reject);
+            let on_ful_val = JsValue::from_object(on_ful);
+            let on_rej_val = if !done {
+                let on_rej = rt.heap.alloc_object(JsObject::new_function(
+                    Some(fn_proto),
+                    JsFunction::AsyncFromSyncCloseOnReject { sync_iter },
+                ));
+                JsValue::from_object(on_rej)
+            } else {
+                JsValue::UNDEFINED
+            };
+            if let Some(vw_ref) = value_wrapper.as_object_ref() {
+                rt.perform_promise_then(vw_ref, on_ful_val, on_rej_val, resolve, reject);
+            }
         }
-        self.shadow.pop_to(saved_sp);
         Ok(promise_val)
     }
 
@@ -7924,10 +8001,13 @@ impl Runtime {
                                 let exc = self.pending_exception;
                                 self.pending_exception = JsValue::UNDEFINED;
                                 let exc_sp = self.shadow.sp();
-                                let _ = self.shadow.push(exc);
-                                let msg = self.to_string_rust(exc).unwrap_or_else(|_| {
+                                let msg = if self.shadow.push(exc).is_some() {
+                                    self.to_string_rust(exc).unwrap_or_else(|_| {
+                                        "Uncaught FinalizationRegistry error".to_owned()
+                                    })
+                                } else {
                                     "Uncaught FinalizationRegistry error".to_owned()
-                                });
+                                };
                                 self.shadow.pop_to(exc_sp);
                                 self.pending_exception = JsValue::UNDEFINED;
                                 crate::host::host_log(&format!(
@@ -8010,10 +8090,12 @@ impl Runtime {
                 let exc = self.pending_exception;
                 self.pending_exception = JsValue::UNDEFINED;
                 let exc_sp = self.shadow.sp();
-                let _ = self.shadow.push(exc);
-                let msg = self
-                    .to_string_rust(exc)
-                    .unwrap_or_else(|_| "Uncaught host checkpoint error".to_owned());
+                let msg = if self.shadow.push(exc).is_some() {
+                    self.to_string_rust(exc)
+                        .unwrap_or_else(|_| "Uncaught host checkpoint error".to_owned())
+                } else {
+                    "Uncaught host checkpoint error".to_owned()
+                };
                 self.shadow.pop_to(exc_sp);
                 self.pending_exception = JsValue::UNDEFINED;
                 crate::host::host_log(&format!("Uncaught in host checkpoint: {msg}"));
@@ -8532,5 +8614,76 @@ mod tests {
             assert_eq!(m.len(), 0);
         }
         rt.shadow.pop_to(saved);
+    }
+
+    #[test]
+    fn shadow_scope_and_gc_inhibit_raii_invariants() {
+        let mut rt = Runtime::new();
+        let base_sp = rt.shadow.sp();
+
+        // ShadowScope automatically restores shadow SP even on `?` early return.
+        fn failing_op(rt: &mut Runtime) -> JsResult<()> {
+            let mut scope = rt.shadow_scope();
+            let obj = scope.alloc_ordinary_object();
+            scope.root(obj)?;
+            let s = scope.alloc_string("temp");
+            scope.root(s)?;
+            assert_eq!(scope.shadow.sp(), 2);
+            scope.throw_type_error("boom");
+            Err(JsThrow)
+        }
+        assert!(failing_op(&mut rt).is_err());
+        assert_eq!(rt.shadow.sp(), base_sp);
+        rt.pending_exception = JsValue::UNDEFINED;
+
+        // Nested GcInhibitGuard suppresses automatic `maybe_gc` until outermost drops.
+        let collections_before = rt.heap.collections;
+        {
+            let mut g1 = rt.inhibit_gc();
+            g1.heap.charge_bytes(16 * 1024 * 1024);
+            g1.maybe_gc();
+            assert_eq!(g1.heap.collections, collections_before);
+            {
+                let mut g2 = g1.inhibit_gc();
+                g2.maybe_gc();
+                assert_eq!(g2.heap.collections, collections_before);
+            }
+            // Still inhibited by g1.
+            g1.maybe_gc();
+            assert_eq!(g1.heap.collections, collections_before);
+        }
+        // Now uninhibited: `maybe_gc` runs normally.
+        rt.maybe_gc();
+        assert!(rt.heap.collections > collections_before);
+    }
+
+    #[test]
+    fn shadow_realm_evaluate_roots_return_value_across_microtask_gc() {
+        let mut rt = Runtime::new();
+        fn mock_eval(child: &mut Runtime, _src: &str, _strict: bool) -> JsResult<JsValue> {
+            // Allocate a fresh unattached string return value and enqueue a microtask
+            // that forces a full GC cycle during `child.drain_microtasks()`.
+            let ret = child.alloc_string("survived-microtask-gc");
+            let prom = child.alloc_promise(child.intrinsics.promise_proto);
+            child.fulfill_promise(prom, JsValue::UNDEFINED);
+            let cb_id = child.register_host_fn(|rt, _, _, _| {
+                rt.gc_collect();
+                Ok(JsValue::UNDEFINED)
+            });
+            let cb = JsValue::from_object(child.alloc_host_fn("forceGc", cb_id, 0, false));
+            child.perform_promise_then(
+                prom,
+                cb,
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+            );
+            Ok(ret)
+        }
+        rt.eval_compiler = Some(mock_eval);
+        let sr_val = crate::shadow_realm::shadow_realm_ctor(&mut rt, true).unwrap();
+        let src_val = rt.alloc_string("ignored");
+        let out = crate::shadow_realm::shadow_realm_evaluate(&mut rt, sr_val, src_val).unwrap();
+        assert_eq!(rt.to_string_rust(out).unwrap(), "survived-microtask-gc");
     }
 }

@@ -185,15 +185,6 @@ pub fn data_view_live_byte_len(heap: &crate::gc::Heap, dv: DataViewData) -> Opti
     }
 }
 
-#[inline]
-fn root_push(rt: &mut Runtime, v: JsValue) -> JsResult<()> {
-    if rt.shadow.push(v).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
-    Ok(())
-}
-
 fn define_getter(rt: &mut Runtime, obj: GcRef, name: &str, func: NativeFn) {
     let sym = rt.interner.intern(name);
     let getter = rt.alloc_native_fn(&format!("get {name}"), func, 0, false);
@@ -1103,37 +1094,32 @@ fn construct_typed_array(
         let ab = alloc_array_buffer(rt, byte_len)?;
         let ta_ref = alloc_typed_array(rt, kind, ab, 0, len);
         let ta_val = JsValue::from_object(ta_ref);
-        let saved = rt.shadow.sp();
-        root_push(rt, ta_val)?;
-        root_push(rt, first)?;
-        let res = (|| -> JsResult<()> {
-            for i in 0..len {
-                let v = read_typed_array_elem(rt, first_ref, i);
-                write_typed_array_elem(rt, ta_ref, i, v)?;
-            }
-            Ok(())
-        })();
-        rt.shadow.pop_to(saved);
-        res?;
+        let mut rt = rt.shadow_scope();
+        rt.root(ta_val)?;
+        rt.root(first)?;
+        for i in 0..len {
+            let v = read_typed_array_elem(&mut rt, first_ref, i);
+            write_typed_array_elem(&mut rt, ta_ref, i, v)?;
+        }
         return Ok(ta_val);
     }
 
     // Case C: iterable or array-like object
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
-        root_push(rt, first)?;
+        rt.root_push(first)?;
         let iter_method = rt.get_method(first, SYM_WK_ITERATOR)?;
         let (_, items_val, items_ref) = alloc_rooted_empty_array(rt)?;
         if let Some(m) = iter_method {
-            root_push(rt, m)?;
+            rt.root_push(m)?;
             let iter = rt.call_value(m, first, &[])?;
             if !iter.is_object() {
                 rt.throw_type_error("Iterator must be an object");
                 return Err(JsThrow);
             }
-            root_push(rt, iter)?;
+            rt.root_push(iter)?;
             let next_fn = rt.get_property_sym(iter, crate::intern::SYM_NEXT)?;
-            root_push(rt, next_fn)?;
+            rt.root_push(next_fn)?;
             while let Some(v) = rt.iterator_step(iter, next_fn)? {
                 push_array_elem(rt, items_ref, v);
             }
@@ -1157,7 +1143,7 @@ fn construct_typed_array(
         let ab = alloc_array_buffer(rt, len * elem_size)?;
         let ta_ref = alloc_typed_array(rt, kind, ab, 0, len);
         let ta_val = JsValue::from_object(ta_ref);
-        root_push(rt, ta_val)?;
+        rt.root_push(ta_val)?;
         let _ = items_val;
         for i in 0..len {
             let v = match &rt.heap.get_object(items_ref).kind {
@@ -1641,7 +1627,7 @@ pub fn call_typed_array_native(
             let out = rt.construct_value(this_arg, &[len_v])?;
             let (out_ref, _) = require_typed_array(rt, out)?;
             let saved = rt.shadow.sp();
-            root_push(rt, out)?;
+            rt.root_push(out)?;
             let res = (|| -> JsResult<JsValue> {
                 for (i, &v) in args.iter().enumerate() {
                     write_typed_array_elem(rt, out_ref, i, v)?;
@@ -1666,14 +1652,14 @@ pub fn call_typed_array_native(
             }
             let saved = rt.shadow.sp();
             let res = (|| -> JsResult<JsValue> {
-                root_push(rt, this_arg)?;
-                root_push(rt, src)?;
+                rt.root_push(this_arg)?;
+                rt.root_push(src)?;
                 let (_, _, items_ref) = alloc_rooted_empty_array(rt)?;
                 if let Some(m) = rt.get_method(src, SYM_WK_ITERATOR)? {
                     let iter = rt.call_value(m, src, &[])?;
-                    root_push(rt, iter)?;
+                    rt.root_push(iter)?;
                     let next_fn = rt.get_property_sym(iter, crate::intern::SYM_NEXT)?;
-                    root_push(rt, next_fn)?;
+                    rt.root_push(next_fn)?;
                     while let Some(v) = rt.iterator_step(iter, next_fn)? {
                         push_array_elem(rt, items_ref, v);
                     }
@@ -1691,7 +1677,7 @@ pub fn call_typed_array_native(
                     _ => 0,
                 };
                 let out = rt.construct_value(this_arg, &[JsValue::from_number(len as f64)])?;
-                root_push(rt, out)?;
+                rt.root_push(out)?;
                 let (out_ref, _) = require_typed_array(rt, out)?;
                 for i in 0..len {
                     let raw = match &rt.heap.get_object(items_ref).kind {
@@ -1886,7 +1872,7 @@ pub fn call_typed_array_native(
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, count);
             let out_val = JsValue::from_object(out_ref);
             let saved = rt.shadow.sp();
-            root_push(rt, out_val)?;
+            rt.root_push(out_val)?;
             let res = (|| -> JsResult<JsValue> {
                 for i in 0..count {
                     let v = read_typed_array_elem(rt, ta_ref, begin + i);
@@ -1971,7 +1957,7 @@ pub fn call_typed_array_native(
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
             let saved = rt.shadow.sp();
-            root_push(rt, out_val)?;
+            rt.root_push(out_val)?;
             let res = (|| -> JsResult<JsValue> {
                 for i in 0..ta.length {
                     let v = read_typed_array_elem(rt, ta_ref, i);
@@ -2009,7 +1995,7 @@ pub fn call_typed_array_native(
                 let ab = alloc_array_buffer(rt, klen * ta.kind.elem_size())?;
                 let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, klen);
                 let out_val = JsValue::from_object(out_ref);
-                root_push(rt, out_val)?;
+                rt.root_push(out_val)?;
                 for i in 0..klen {
                     let v = match &rt.heap.get_object(kept_ref).kind {
                         ObjectKind::Array(e) => e[i],
@@ -2057,7 +2043,7 @@ pub fn call_typed_array_native(
             } else {
                 read_typed_array_elem(rt, ta_ref, 0)
             };
-            root_push(rt, acc)?;
+            rt.root_push(acc)?;
             let res = (|| -> JsResult<JsValue> {
                 if right {
                     let end = if has_init { ta.length } else { ta.length - 1 };
@@ -2372,34 +2358,29 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let cb_this = arg(1);
-            let saved = rt.shadow.sp();
-            root_push(rt, this_arg)?;
-            root_push(rt, cb)?;
-            root_push(rt, cb_this)?;
-            let res = (|| -> JsResult<JsValue> {
-                for i in (0..ta.length).rev() {
-                    let v = read_typed_array_elem(rt, ta_ref, i);
-                    let step_sp = rt.shadow.sp();
-                    root_push(rt, v)?;
-                    let r =
-                        rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg]);
-                    rt.shadow.pop_to(step_sp);
-                    if rt.to_boolean(r?) {
-                        return Ok(if is_index {
-                            JsValue::from_number(i as f64)
-                        } else {
-                            v
-                        });
-                    }
+            let mut rt = rt.shadow_scope();
+            rt.root(this_arg)?;
+            rt.root(cb)?;
+            rt.root(cb_this)?;
+            for i in (0..ta.length).rev() {
+                let v = read_typed_array_elem(&mut rt, ta_ref, i);
+                let step_sp = rt.shadow.sp();
+                rt.root(v)?;
+                let r = rt.call_value(cb, cb_this, &[v, JsValue::from_number(i as f64), this_arg]);
+                rt.pop_to(step_sp);
+                if rt.to_boolean(r?) {
+                    return Ok(if is_index {
+                        JsValue::from_number(i as f64)
+                    } else {
+                        v
+                    });
                 }
-                Ok(if is_index {
-                    JsValue::from_i32(-1)
-                } else {
-                    JsValue::UNDEFINED
-                })
-            })();
-            rt.shadow.pop_to(saved);
-            res
+            }
+            Ok(if is_index {
+                JsValue::from_i32(-1)
+            } else {
+                JsValue::UNDEFINED
+            })
         }
         NativeFn::TypedArrayProtoToReversed => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
@@ -2408,7 +2389,7 @@ pub fn call_typed_array_native(
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
             let saved = rt.shadow.sp();
-            root_push(rt, out_val)?;
+            rt.root_push(out_val)?;
             let res = (|| -> JsResult<JsValue> {
                 for i in 0..ta.length {
                     let v = read_typed_array_elem(rt, ta_ref, ta.length - 1 - i);
@@ -2440,7 +2421,7 @@ pub fn call_typed_array_native(
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
             let out_val = JsValue::from_object(out_ref);
             let saved = rt.shadow.sp();
-            root_push(rt, out_val)?;
+            rt.root_push(out_val)?;
             let _ = ta_ref;
             let res = call_typed_array_native(
                 rt,
@@ -2468,7 +2449,7 @@ pub fn call_typed_array_native(
                 JsValue::from_number(rt.to_number(arg(1))?)
             };
             let saved = rt.shadow.sp();
-            root_push(rt, coerced)?;
+            rt.root_push(coerced)?;
             let res = (|| -> JsResult<JsValue> {
                 let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
                     rt.throw_type_error("TypedArray buffer is detached or out of bounds");
@@ -2483,7 +2464,7 @@ pub fn call_typed_array_native(
                 let ab = alloc_array_buffer(rt, ta.length * elem_size)?;
                 let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, ta.length);
                 let out_val = JsValue::from_object(out_ref);
-                root_push(rt, out_val)?;
+                rt.root_push(out_val)?;
                 for i in 0..ta.length {
                     let v = if i == idx {
                         coerced
@@ -2792,10 +2773,10 @@ pub fn call_typed_array_native(
                 let saved = rt.shadow.sp();
                 let res = (|| -> JsResult<()> {
                     for w in &woken {
-                        root_push(rt, w.resolve_fn)?;
+                        rt.root_push(w.resolve_fn)?;
                     }
                     let ok_str = rt.alloc_string("ok");
-                    root_push(rt, ok_str)?;
+                    rt.root_push(ok_str)?;
                     for w in woken {
                         if let Some(tid) = w.timer_id {
                             rt.timers.retain(|t| t.id != tid);
@@ -2858,7 +2839,7 @@ pub fn call_typed_array_native(
             let res_obj = rt.alloc_ordinary_object();
             let res_ref = res_obj.as_object_ref().unwrap();
             let saved = rt.shadow.sp();
-            root_push(rt, res_obj)?;
+            rt.root_push(res_obj)?;
             let out = (|| -> JsResult<JsValue> {
                 let sym_async = rt.interner.intern("async");
                 let sym_value = rt.interner.intern("value");
@@ -2886,9 +2867,9 @@ pub fn call_typed_array_native(
                 }
                 let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
                 let promise_val = JsValue::from_object(promise_ref);
-                root_push(rt, promise_val)?;
+                rt.root_push(promise_val)?;
                 let (resolve_fn, _reject_fn) = rt.create_resolving_functions(promise_ref);
-                root_push(rt, resolve_fn)?;
+                rt.root_push(resolve_fn)?;
                 let timer_id = if timeout.is_finite() {
                     let timed_out_str = rt.alloc_string("timed-out");
                     let now = crate::host::host_clock_now_ms();

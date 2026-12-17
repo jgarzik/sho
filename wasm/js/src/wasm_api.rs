@@ -118,6 +118,15 @@ pub fn install_webassembly(rt: &mut Runtime) {
     let global = rt.global_obj;
     let obj_proto = rt.intrinsics.object_proto;
     let wasm_obj = rt.alloc_object_with_proto(Some(obj_proto));
+    // Attach to `global` immediately so `wasm_obj` is strongly reachable before any
+    // subsequent allocations, even if called outside a `GcInhibitGuard`.
+    let sym_wasm = rt.interner.intern("WebAssembly");
+    rt.define_own_data_property(
+        global,
+        sym_wasm,
+        JsValue::from_object(wasm_obj),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
 
     let tag = rt.alloc_string("WebAssembly");
     rt.define_own_data_property(

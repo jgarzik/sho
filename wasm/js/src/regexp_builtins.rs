@@ -151,15 +151,6 @@ pub fn install_regexp_builtins(rt: &mut Runtime) {
 }
 
 #[inline]
-fn root_push(rt: &mut Runtime, v: JsValue) -> JsResult<()> {
-    if rt.shadow.push(v).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
-    Ok(())
-}
-
-#[inline]
 fn to_length_u64(rt: &mut Runtime, v: JsValue) -> JsResult<u64> {
     let n = to_integer_or_infinity(rt.to_number(v)?);
     if n <= 0.0 {
@@ -210,7 +201,7 @@ pub fn regexp_ctor(
     } else if pattern_is_regexp {
         let p_val = rt.get_property_sym(pattern, SYM_SOURCE)?;
         let saved = rt.shadow.sp();
-        root_push(rt, p_val)?;
+        rt.root_push(p_val)?;
         let f_val = if flags.is_undefined() {
             let r = rt.get_property_sym(pattern, SYM_FLAGS);
             if r.is_err() {
@@ -354,7 +345,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
 
     let saved_sp = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let length = rt.heap.get_string(s_ref).utf16_len() as u64;
         let last_index_val = rt.get_property_sym(rx_val, SYM_LAST_INDEX)?;
         let mut last_index = to_length_u64(rt, last_index_val)?;
@@ -444,7 +435,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
         } else {
             let g_obj = rt.heap.alloc_object(JsObject::new_ordinary(None));
             let gv = JsValue::from_object(g_obj);
-            root_push(rt, gv)?;
+            rt.root_push(gv)?;
             for (g_idx, name) in &named_groups {
                 let captured = match &rt.heap.get_object(arr_ref).kind {
                     ObjectKind::Array(elems) => elems
@@ -481,7 +472,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
             } else {
                 let ig_obj = rt.heap.alloc_object(JsObject::new_ordinary(None));
                 let igv = JsValue::from_object(ig_obj);
-                root_push(rt, igv)?;
+                rt.root_push(igv)?;
                 for (g_idx, name) in &named_groups {
                     let pair = match &rt.heap.get_object(ind_ref).kind {
                         ObjectKind::Array(elems) => elems
@@ -564,7 +555,7 @@ pub fn regexp_proto_test(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) -> 
         rt.alloc_string(s)
     };
     let saved = rt.shadow.sp();
-    root_push(rt, s_val)?;
+    rt.root_push(s_val)?;
     let res = regexp_exec(rt, this_arg, s_val);
     rt.shadow.pop_to(saved);
     Ok(JsValue::from_bool(!res?.is_null()))
@@ -580,7 +571,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
         let flags_str = rt.to_string_rust(flags_v)?;
         let global = flags_str.contains('g');
@@ -602,7 +593,7 @@ pub fn regexp_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
                 return Err(JsThrow);
             }
             let r_sp = rt.shadow.sp();
-            root_push(rt, result)?;
+            rt.root_push(result)?;
             let m0 = rt.get_property_val(result, JsValue::from_i32(0));
             let m0_val = match m0 {
                 Ok(v) => v,
@@ -654,15 +645,15 @@ pub fn regexp_proto_match_all(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let species = rt.species_constructor(this_arg, rt.intrinsics.regexp_ctor)?;
-        root_push(rt, species)?;
+        rt.root_push(species)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
         let flags_str = rt.to_string_rust(flags_v)?;
         let flags_val = rt.alloc_string(flags_str.clone());
-        root_push(rt, flags_val)?;
+        rt.root_push(flags_val)?;
         let matcher = rt.construct_value(species, &[this_arg, flags_val])?;
-        root_push(rt, matcher)?;
+        rt.root_push(matcher)?;
         let Some(matcher_ref) = matcher.as_object_ref() else {
             rt.throw_type_error("Species constructor did not return an object");
             return Err(JsThrow);
@@ -723,7 +714,7 @@ pub fn regexp_string_iter_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<
             }
             return rt.alloc_iter_result(JsValue::UNDEFINED, true);
         }
-        root_push(rt, m)?;
+        rt.root_push(m)?;
         if data.global {
             let m0 = rt.get_property_val(m, JsValue::from_i32(0))?;
             let m0_str = rt.to_string_rust(m0)?;
@@ -767,15 +758,15 @@ pub fn regexp_proto_search(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str);
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let prev_li = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
-        root_push(rt, prev_li)?;
+        rt.root_push(prev_li)?;
         let zero = JsValue::from_i32(0);
         if !rt.same_value(prev_li, zero) {
             rt.set_property_sym(this_arg, SYM_LAST_INDEX, zero, true)?;
         }
         let result = regexp_exec(rt, this_arg, s_val)?;
-        root_push(rt, result)?;
+        rt.root_push(result)?;
         let cur_li = rt.get_property_sym(this_arg, SYM_LAST_INDEX)?;
         if !rt.same_value(cur_li, prev_li) {
             rt.set_property_sym(this_arg, SYM_LAST_INDEX, prev_li, true)?;
@@ -813,7 +804,7 @@ pub fn regexp_proto_replace(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
         let flags_str = rt.to_string_rust(flags_v)?;
         let global = flags_str.contains('g');
@@ -892,18 +883,18 @@ pub fn regexp_proto_replace(
                     }
                 }
                 let named_captures = rt.get_property_sym(result, SYM_GROUPS)?;
-                root_push(rt, named_captures)?;
+                rt.root_push(named_captures)?;
 
                 let replacement = if functional_replace {
                     let mut call_args: Vec<JsValue> = Vec::with_capacity(captures.len() + 4);
                     let mv = rt.alloc_string(matched.clone());
-                    root_push(rt, mv)?;
+                    rt.root_push(mv)?;
                     call_args.push(mv);
                     for cap in &captures {
                         let cv = match cap {
                             Some(cs) => {
                                 let v = rt.alloc_string(cs.clone());
-                                root_push(rt, v)?;
+                                rt.root_push(v)?;
                                 v
                             }
                             None => JsValue::UNDEFINED,
@@ -975,9 +966,9 @@ pub fn regexp_proto_split(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s_str.clone());
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let species = rt.species_constructor(this_arg, rt.intrinsics.regexp_ctor)?;
-        root_push(rt, species)?;
+        rt.root_push(species)?;
         let flags_v = rt.get_property_sym(this_arg, SYM_FLAGS)?;
         let flags_str = rt.to_string_rust(flags_v)?;
         let unicode_matching = flags_str.contains('u') || flags_str.contains('v');
@@ -987,9 +978,9 @@ pub fn regexp_proto_split(
             format!("{flags_str}y")
         };
         let new_flags_val = rt.alloc_string(new_flags);
-        root_push(rt, new_flags_val)?;
+        rt.root_push(new_flags_val)?;
         let splitter = rt.construct_value(species, &[this_arg, new_flags_val])?;
-        root_push(rt, splitter)?;
+        rt.root_push(splitter)?;
 
         let (_, out_val, out_ref) = alloc_rooted_empty_array(rt)?;
         let lim = if arg1.is_undefined() {
@@ -1025,7 +1016,7 @@ pub fn regexp_proto_split(
                 continue;
             }
             let z_sp = rt.shadow.sp();
-            root_push(rt, z)?;
+            rt.root_push(z)?;
             let e_res = (|| -> JsResult<usize> {
                 let li_val = rt.get_property_sym(splitter, SYM_LAST_INDEX)?;
                 let e = (to_length_u64(rt, li_val)? as usize).min(size);
@@ -1236,10 +1227,10 @@ pub fn string_proto_match(rt: &mut Runtime, this_arg: JsValue, arg0: JsValue) ->
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "", None)?;
         let rx_val = JsValue::from_object(rx_ref);
-        root_push(rt, rx_val)?;
+        rt.root_push(rx_val)?;
         let match_fn = rt.get_property_sym(rx_val, SYM_WK_MATCH)?;
         rt.call_value(match_fn, rx_val, &[s_val])
     })();
@@ -1269,10 +1260,10 @@ pub fn string_proto_match_all(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "g", None)?;
         let rx_val = JsValue::from_object(rx_ref);
-        root_push(rt, rx_val)?;
+        rt.root_push(rx_val)?;
         let match_all_fn = rt.get_property_sym(rx_val, SYM_WK_MATCH_ALL)?;
         rt.call_value(match_all_fn, rx_val, &[s_val])
     })();
@@ -1301,10 +1292,10 @@ pub fn string_proto_search(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s);
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let rx_ref = rt.alloc_regexp(&pat, "", None)?;
         let rx_val = JsValue::from_object(rx_ref);
-        root_push(rt, rx_val)?;
+        rt.root_push(rx_val)?;
         let search_fn = rt.get_property_sym(rx_val, SYM_WK_SEARCH)?;
         rt.call_value(search_fn, rx_val, &[s_val])
     })();
@@ -1340,9 +1331,9 @@ pub fn string_proto_replace(
         let saved = rt.shadow.sp();
         let res = (|| -> JsResult<JsString> {
             let mv = rt.alloc_string(search_str.clone());
-            root_push(rt, mv)?;
+            rt.root_push(mv)?;
             let sv = rt.alloc_string(s.clone());
-            root_push(rt, sv)?;
+            rt.root_push(sv)?;
             let rv = rt.call_value(
                 arg1,
                 JsValue::UNDEFINED,
@@ -1413,9 +1404,9 @@ pub fn string_proto_replace_all(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<JsValue> {
         let s_val = rt.alloc_string(s.clone());
-        root_push(rt, s_val)?;
+        rt.root_push(s_val)?;
         let search_val = rt.alloc_string(search_str.clone());
-        root_push(rt, search_val)?;
+        rt.root_push(search_val)?;
         let mut out: Vec<u16> = Vec::new();
         let mut end_of_last = 0usize;
         for pos in positions {

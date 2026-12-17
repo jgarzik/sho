@@ -847,7 +847,10 @@ pub fn set_proto_intersection(
             while let Some((next_idx, e)) = set_next_entry(rt, this_ref, idx) {
                 idx = next_idx;
                 let step_sp = rt.shadow.sp();
-                let _ = rt.shadow.push(e);
+                if rt.root_push(e).is_err() {
+                    loop_res = Err(JsThrow);
+                    break;
+                }
                 match rt.call_value(rec.has, rec.set_obj, &[e]) {
                     Ok(in_other) => {
                         if rt.to_boolean(in_other) && set_has(rt, this_ref, e) {
@@ -920,7 +923,10 @@ pub fn set_proto_difference(
             while let Some((next_idx, e)) = set_next_entry(rt, result_ref, idx) {
                 idx = next_idx;
                 let step_sp = rt.shadow.sp();
-                let _ = rt.shadow.push(e);
+                if rt.root_push(e).is_err() {
+                    loop_res = Err(JsThrow);
+                    break;
+                }
                 match rt.call_value(rec.has, rec.set_obj, &[e]) {
                     Ok(in_other) => {
                         if rt.to_boolean(in_other) {
@@ -1037,7 +1043,10 @@ pub fn set_proto_is_subset_of(
     while let Some((next_idx, e)) = set_next_entry(rt, this_ref, idx) {
         idx = next_idx;
         let step_sp = rt.shadow.sp();
-        let _ = rt.shadow.push(e);
+        if rt.root_push(e).is_err() {
+            res = Err(JsThrow);
+            break;
+        }
         match rt.call_value(rec.has, rec.set_obj, &[e]) {
             Ok(in_other) => {
                 rt.shadow.pop_to(step_sp);
@@ -1127,7 +1136,10 @@ pub fn set_proto_is_disjoint_from(
             while let Some((next_idx, e)) = set_next_entry(rt, this_ref, idx) {
                 idx = next_idx;
                 let step_sp = rt.shadow.sp();
-                let _ = rt.shadow.push(e);
+                if rt.root_push(e).is_err() {
+                    out = Err(JsThrow);
+                    break;
+                }
                 match rt.call_value(rec.has, rec.set_obj, &[e]) {
                     Ok(in_other) => {
                         rt.shadow.pop_to(step_sp);
@@ -1362,21 +1374,18 @@ pub fn wrap_for_valid_iter_return(rt: &mut Runtime, this_arg: JsValue) -> JsResu
         rt.throw_type_error("Incompatible receiver for iterator wrapper");
         return Err(JsThrow);
     };
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(iter);
+    let mut rt = rt.shadow_scope();
+    rt.root(iter)?;
     let sym_return = rt.interner.intern("return");
-    let ret_method = rt.get_property_sym(iter, sym_return);
-    let out = match ret_method {
-        Ok(m) if m.is_nullish() => rt.alloc_iter_result(JsValue::UNDEFINED, true),
-        Ok(m) if !rt.is_callable(m) => {
-            rt.throw_type_error("Iterator return is not a function");
-            Err(JsThrow)
-        }
-        Ok(m) => rt.call_value(m, iter, &[]),
-        Err(JsThrow) => Err(JsThrow),
-    };
-    rt.shadow.pop_to(saved);
-    out
+    let ret_method = rt.get_property_sym(iter, sym_return)?;
+    if ret_method.is_nullish() {
+        rt.alloc_iter_result(JsValue::UNDEFINED, true)
+    } else if !rt.is_callable(ret_method) {
+        rt.throw_type_error("Iterator return is not a function");
+        Err(JsThrow)
+    } else {
+        rt.call_value(ret_method, iter, &[])
+    }
 }
 
 fn require_object_this(rt: &mut Runtime, this_arg: JsValue, method: &str) -> JsResult<JsValue> {
@@ -1720,7 +1729,7 @@ pub fn iterator_helper_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsV
                     *c = counter;
                 }
                 let step_sp = rt.shadow.sp();
-                let _ = rt.shadow.push(val);
+                rt.root_push(val)?;
                 let pred_res = rt.call_value(
                     predicate,
                     JsValue::UNDEFINED,
@@ -1774,8 +1783,8 @@ pub fn iterator_helper_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsV
             KindSnap::FlatMap(mapper, mut counter, mut inner_iter, mut inner_next) => loop {
                 if !inner_iter.is_undefined() {
                     let step_sp = rt.shadow.sp();
-                    let _ = rt.shadow.push(inner_iter);
-                    let _ = rt.shadow.push(inner_next);
+                    rt.root_push(inner_iter)?;
+                    rt.root_push(inner_next)?;
                     let inner_res = rt.iterator_step(inner_iter, inner_next);
                     rt.shadow.pop_to(step_sp);
                     match inner_res {
@@ -1832,7 +1841,7 @@ pub fn iterator_helper_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsV
                     }
                 };
                 let step_sp = rt.shadow.sp();
-                let _ = rt.shadow.push(mapped);
+                rt.root_push(mapped)?;
                 let flat_res = get_iterator_flattenable(rt, mapped, false);
                 rt.shadow.pop_to(step_sp);
                 match flat_res {
@@ -1929,17 +1938,16 @@ pub fn iterator_helper_return(rt: &mut Runtime, this_arg: JsValue) -> JsResult<J
             *in_ = JsValue::UNDEFINED;
         }
     }
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(u_iter);
-    let _ = rt.shadow.push(inner_iter);
-    if !inner_iter.is_undefined() && rt.iterator_close(inner_iter, false).is_err() {
-        let _ = rt.iterator_close(u_iter, true);
-        rt.shadow.pop_to(saved);
-        return Err(JsThrow);
+    {
+        let mut rt = rt.shadow_scope();
+        rt.root(u_iter)?;
+        rt.root(inner_iter)?;
+        if !inner_iter.is_undefined() && rt.iterator_close(inner_iter, false).is_err() {
+            let _ = rt.iterator_close(u_iter, true);
+            return Err(JsThrow);
+        }
+        rt.iterator_close(u_iter, false)?;
     }
-    let res = rt.iterator_close(u_iter, false);
-    rt.shadow.pop_to(saved);
-    res?;
     rt.alloc_iter_result(JsValue::UNDEFINED, true)
 }
 
@@ -2142,7 +2150,7 @@ pub fn iterator_proto_predicate(
         let mut counter = 0u64;
         while let Some(v) = rt.iterator_step(iter, next_fn)? {
             let step_sp = rt.shadow.sp();
-            let _ = rt.shadow.push(v);
+            rt.root_push(v)?;
             let pred_res = rt.call_value(
                 predicate,
                 JsValue::UNDEFINED,

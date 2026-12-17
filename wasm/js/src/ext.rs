@@ -607,7 +607,7 @@ mod tests {
         assert!(rt.new_target_stack.is_empty());
 
         // Forced-GC liveness when allocating host functions and host objects with a custom proto.
-        let _ = rt.shadow.push(host_val);
+        assert!(rt.shadow.push(host_val).is_some());
         for i in 0..16u64 {
             let custom_proto = rt.alloc_ordinary_object().as_object_ref().unwrap();
             rt.heap.charge_bytes(16 * 1024 * 1024);
@@ -633,7 +633,7 @@ mod tests {
         let noop_id = rt.register_host_fn(noop_host_cb);
         let noop_ref = rt.alloc_host_fn("noop", noop_id, 0, false);
         let noop_val = JsValue::from_object(noop_ref);
-        let _ = rt.shadow.push(noop_val);
+        assert!(rt.shadow.push(noop_val).is_some());
         let sym_noop = rt.interner.intern("__test_noop");
         let global = rt.global_obj;
         rt.define_own_data_property(global, sym_noop, noop_val, PropertyAttrs::DATA_DEFAULT);
