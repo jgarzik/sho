@@ -9,7 +9,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 # On `wasm32-unknown-unknown`, `sho_js.wasm` has zero Cargo dependencies and
 # imports `"regexp"::*` directly from the peer `sho_regexp.wasm` module via

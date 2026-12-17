@@ -2,7 +2,10 @@
 //! by `sho.ring_enter` (`OP_MODULE_COMPILE` / `OP_MODULE_INSTANTIATE` / `OP_MODULE_UNLOAD`).
 
 use crate::gc::{ArrayBufferData, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
-use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
+use crate::host::{
+    HostModuleCallError, HostModuleVal, host_module_call, host_module_compile,
+    host_module_instantiate_isolated, host_module_unload,
+};
 use crate::intern::{SYM_LENGTH, SYM_NAME, SYM_VALUE, SYM_WK_TO_STRING_TAG};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, to_int32};
@@ -15,6 +18,8 @@ pub enum WasmValType {
     I64,
     F32,
     F64,
+    ExternRef,
+    FuncRef,
     Unsupported(u8),
 }
 
@@ -65,6 +70,7 @@ pub struct WasmMemoryData {
 /// Internal state of a `WebAssembly.Table` object.
 #[derive(Clone, Debug)]
 pub struct WasmTableData {
+    pub element: WasmValType,
     pub elements: Vec<JsValue>,
     pub maximum: Option<u32>,
 }
@@ -442,6 +448,8 @@ fn decode_val_type(b: u8) -> WasmValType {
         0x7E => WasmValType::I64,
         0x7D => WasmValType::F32,
         0x7C => WasmValType::F64,
+        0x6F => WasmValType::ExternRef,
+        0x70 => WasmValType::FuncRef,
         other => WasmValType::Unsupported(other),
     }
 }
@@ -650,7 +658,7 @@ fn instantiate_wasm_module_obj(rt: &mut Runtime, mod_ref: GcRef) -> JsResult<GcR
     };
     let func_export_count = exports.iter().filter(|e| e.kind == "function").count();
     let mut slots = vec![0u32; func_export_count];
-    if let Err(rc) = host_module_instantiate(mod_id, &mut slots) {
+    if let Err(rc) = host_module_instantiate_isolated(mod_id, &mut slots) {
         return Err(throw_wasm_error(
             rt,
             rt.intrinsics.wasm_link_error_proto,
@@ -692,6 +700,7 @@ fn instantiate_wasm_module_obj(rt: &mut Runtime, mod_ref: GcRef) -> JsResult<GcR
                     sig: Box::new(sig),
                 },
             ));
+            rt.wasm_funcref_wrappers.insert(table_slot, fn_ref);
             rt.define_own_data_property(
                 fn_ref,
                 SYM_LENGTH,
@@ -1098,11 +1107,40 @@ fn to_wasm_table_u32(rt: &mut Runtime, val: JsValue, msg: &str) -> JsResult<u32>
     Ok(t as u32)
 }
 
+fn is_wasm_export_fn(rt: &Runtime, val: JsValue) -> bool {
+    val.as_object_ref().is_some_and(|r| {
+        matches!(
+            rt.heap.get_object(r).kind,
+            ObjectKind::Function(JsFunction::WasmExportFn { .. })
+        )
+    })
+}
+
+fn coerce_wasm_ref_val(
+    rt: &mut Runtime,
+    vt: WasmValType,
+    val: Option<JsValue>,
+) -> JsResult<JsValue> {
+    match (vt, val) {
+        // Per WebAssembly JS Interface spec: DefaultValue(externref) is `ref.null extern` (`undefined`).
+        (WasmValType::ExternRef, None) => Ok(JsValue::UNDEFINED),
+        (WasmValType::ExternRef, Some(v)) => Ok(v),
+        (WasmValType::FuncRef, None) => Ok(JsValue::NULL),
+        (WasmValType::FuncRef, Some(v)) if v.is_null() => Ok(JsValue::NULL),
+        (WasmValType::FuncRef, Some(v)) if is_wasm_export_fn(rt, v) => Ok(v),
+        (WasmValType::FuncRef, Some(_)) => {
+            rt.throw_type_error("WebAssembly funcref value must be null or an exported function");
+            Err(JsThrow)
+        }
+        _ => unreachable!(),
+    }
+}
+
 pub fn wasm_table_ctor(
     rt: &mut Runtime,
     is_construct: bool,
     desc: JsValue,
-    init_elem: JsValue,
+    init_elem: Option<JsValue>,
 ) -> JsResult<JsValue> {
     if !is_construct {
         rt.throw_type_error("WebAssembly.Table must be invoked with 'new'");
@@ -1112,6 +1150,19 @@ pub fn wasm_table_ctor(
         rt.throw_type_error("WebAssembly.Table descriptor must be an object");
         return Err(JsThrow);
     }
+    let sym_elem = rt.interner.intern("element");
+    let elem_v = rt.get_property_sym(desc, sym_elem)?;
+    let elem_str = rt.to_string_rust(elem_v)?;
+    let element = match elem_str.as_str() {
+        "anyfunc" | "funcref" => WasmValType::FuncRef,
+        "externref" => WasmValType::ExternRef,
+        _ => {
+            rt.throw_type_error(&format!(
+                "Invalid WebAssembly.Table element type '{elem_str}'"
+            ));
+            return Err(JsThrow);
+        }
+    };
     let sym_init = rt.interner.intern("initial");
     let sym_max = rt.interner.intern("maximum");
     let init_v = rt.get_property_sym(desc, sym_init)?;
@@ -1131,13 +1182,10 @@ pub fn wasm_table_ctor(
         rt.throw_range_error("WebAssembly.Table initial size exceeds maximum limit");
         return Err(JsThrow);
     }
-    let fill = if init_elem.is_undefined() {
-        JsValue::NULL
-    } else {
-        init_elem
-    };
+    let fill = coerce_wasm_ref_val(rt, element, init_elem)?;
     let mut tbl = JsObject::new_ordinary(Some(rt.intrinsics.wasm_table_proto));
     tbl.kind = ObjectKind::WasmTable(WasmTableData {
+        element,
         elements: vec![fill; init as usize],
         maximum,
     });
@@ -1175,38 +1223,52 @@ pub fn wasm_table_set(
     rt: &mut Runtime,
     this_arg: JsValue,
     idx_val: JsValue,
-    val: JsValue,
+    val: Option<JsValue>,
 ) -> JsResult<JsValue> {
+    let Some(r) = this_arg.as_object_ref() else {
+        rt.throw_type_error("WebAssembly.Table.prototype.set called on incompatible receiver");
+        return Err(JsThrow);
+    };
+    let elem_ty = match &rt.heap.get_object(r).kind {
+        ObjectKind::WasmTable(t) => t.element,
+        _ => {
+            rt.throw_type_error("WebAssembly.Table.prototype.set called on incompatible receiver");
+            return Err(JsThrow);
+        }
+    };
     let idx = to_wasm_table_u32(rt, idx_val, "WebAssembly.Table.set index out of bounds")? as usize;
-    if let Some(r) = this_arg.as_object_ref()
-        && let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind
-    {
+    let coerced = coerce_wasm_ref_val(rt, elem_ty, val)?;
+    if let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind {
         if idx >= t.elements.len() {
             rt.throw_range_error("WebAssembly.Table.set index out of bounds");
             return Err(JsThrow);
         }
-        t.elements[idx] = val;
+        t.elements[idx] = coerced;
         return Ok(JsValue::UNDEFINED);
     }
-    rt.throw_type_error("WebAssembly.Table.prototype.set called on incompatible receiver");
-    Err(JsThrow)
+    unreachable!()
 }
 
 pub fn wasm_table_grow(
     rt: &mut Runtime,
     this_arg: JsValue,
     delta_val: JsValue,
-    init_val: JsValue,
+    init_val: Option<JsValue>,
 ) -> JsResult<JsValue> {
-    let delta = to_wasm_table_u32(rt, delta_val, "Invalid WebAssembly.Table.grow delta")? as usize;
-    let fill = if init_val.is_undefined() {
-        JsValue::NULL
-    } else {
-        init_val
+    let Some(r) = this_arg.as_object_ref() else {
+        rt.throw_type_error("WebAssembly.Table.prototype.grow called on incompatible receiver");
+        return Err(JsThrow);
     };
-    if let Some(r) = this_arg.as_object_ref()
-        && let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind
-    {
+    let elem_ty = match &rt.heap.get_object(r).kind {
+        ObjectKind::WasmTable(t) => t.element,
+        _ => {
+            rt.throw_type_error("WebAssembly.Table.prototype.grow called on incompatible receiver");
+            return Err(JsThrow);
+        }
+    };
+    let delta = to_wasm_table_u32(rt, delta_val, "Invalid WebAssembly.Table.grow delta")? as usize;
+    let fill = coerce_wasm_ref_val(rt, elem_ty, init_val)?;
+    if let ObjectKind::WasmTable(t) = &mut rt.heap.get_object_mut(r).kind {
         let old_len = t.elements.len();
         let new_len = old_len.saturating_add(delta);
         if t.maximum.is_some_and(|m| new_len > m as usize)
@@ -1218,25 +1280,26 @@ pub fn wasm_table_grow(
         t.elements.resize(new_len, fill);
         return Ok(JsValue::from_number(old_len as f64));
     }
-    rt.throw_type_error("WebAssembly.Table.prototype.grow called on incompatible receiver");
-    Err(JsThrow)
+    unreachable!()
 }
 
-fn coerce_wasm_global_val(rt: &mut Runtime, vt: WasmValType, val: JsValue) -> JsResult<JsValue> {
+fn coerce_wasm_global_val(
+    rt: &mut Runtime,
+    vt: WasmValType,
+    val: Option<JsValue>,
+) -> JsResult<JsValue> {
     match vt {
         WasmValType::I32 => {
-            let n = if val.is_undefined() {
-                0
-            } else {
-                to_int32(rt.to_number(val)?)
+            let n = match val {
+                None => 0,
+                Some(v) => to_int32(rt.to_number(v)?),
             };
             Ok(JsValue::from_number(f64::from(n)))
         }
-        WasmValType::I64 => {
-            if val.is_undefined() {
-                Ok(rt.alloc_bigint(crate::bigint::JsBigInt::zero()))
-            } else {
-                let bi = rt.to_bigint(val)?;
+        WasmValType::I64 => match val {
+            None => Ok(rt.alloc_bigint(crate::bigint::JsBigInt::zero())),
+            Some(v) => {
+                let bi = rt.to_bigint(v)?;
                 let v = match bi.as_int_n(64) {
                     Ok(v) => v,
                     Err(msg) => {
@@ -1246,23 +1309,22 @@ fn coerce_wasm_global_val(rt: &mut Runtime, vt: WasmValType, val: JsValue) -> Js
                 };
                 Ok(rt.alloc_bigint(v))
             }
-        }
+        },
         WasmValType::F32 => {
-            let n = if val.is_undefined() {
-                0.0
-            } else {
-                rt.to_number(val)? as f32 as f64
+            let n = match val {
+                None => 0.0,
+                Some(v) => rt.to_number(v)? as f32 as f64,
             };
             Ok(JsValue::from_number(n))
         }
         WasmValType::F64 => {
-            let n = if val.is_undefined() {
-                0.0
-            } else {
-                rt.to_number(val)?
+            let n = match val {
+                None => 0.0,
+                Some(v) => rt.to_number(v)?,
             };
             Ok(JsValue::from_number(n))
         }
+        WasmValType::ExternRef | WasmValType::FuncRef => coerce_wasm_ref_val(rt, vt, val),
         WasmValType::Unsupported(code) => {
             rt.throw_type_error(&format!("Unsupported WebAssembly value type 0x{code:02x}"));
             Err(JsThrow)
@@ -1274,7 +1336,7 @@ pub fn wasm_global_ctor(
     rt: &mut Runtime,
     is_construct: bool,
     desc: JsValue,
-    init_val: JsValue,
+    init_val: Option<JsValue>,
 ) -> JsResult<JsValue> {
     if !is_construct {
         rt.throw_type_error("WebAssembly.Global must be invoked with 'new'");
@@ -1291,6 +1353,8 @@ pub fn wasm_global_ctor(
         "i64" => WasmValType::I64,
         "f32" => WasmValType::F32,
         "f64" => WasmValType::F64,
+        "externref" => WasmValType::ExternRef,
+        "anyfunc" | "funcref" => WasmValType::FuncRef,
         _ => {
             rt.throw_type_error(&format!("Invalid WebAssembly.Global value type '{ty_str}'"));
             return Err(JsThrow);
@@ -1299,7 +1363,7 @@ pub fn wasm_global_ctor(
     let sym_mut = rt.interner.intern("mutable");
     let mut_v = rt.get_property_sym(desc, sym_mut)?;
     let mutable = rt.to_boolean(mut_v);
-    let coerced = coerce_wasm_global_val(rt, val_type, init_val)?;
+    let coerced = coerce_wasm_global_val(rt, val_type, init_val.filter(|v| !v.is_undefined()))?;
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
     obj.kind = ObjectKind::WasmGlobal(WasmGlobalData {
         val_type,
@@ -1341,7 +1405,7 @@ pub fn wasm_global_set_value(
         rt.throw_type_error("Cannot modify immutable WebAssembly.Global");
         return Err(JsThrow);
     }
-    let coerced = coerce_wasm_global_val(rt, vt, val)?;
+    let coerced = coerce_wasm_global_val(rt, vt, Some(val))?;
     if let ObjectKind::WasmGlobal(g) = &mut rt.heap.get_object_mut(r).kind {
         g.value = coerced;
     }
@@ -1349,19 +1413,32 @@ pub fn wasm_global_set_value(
 }
 
 // ---------------------------------------------------------------------------
-// Native WASM exported function dispatch via `__indirect_function_table`
+// Native WASM exported function dispatch via `OP_MODULE_CALL`
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum WasmScalar {
-    I32(i32),
-    I64(i64),
-    F32(f32),
-    F64(f64),
+fn unmarshal_wasm_val(rt: &mut Runtime, val: HostModuleVal) -> JsValue {
+    match val {
+        HostModuleVal::I32(v) => JsValue::from_number(f64::from(v)),
+        HostModuleVal::I64(v) => rt.alloc_bigint(crate::bigint::JsBigInt::from_i64(v)),
+        HostModuleVal::F32(v) => JsValue::from_number(f64::from(v)),
+        HostModuleVal::F64(v) => JsValue::from_number(v),
+        HostModuleVal::ExternRef(None) => JsValue::NULL,
+        HostModuleVal::ExternRef(Some(handle)) => {
+            rt.lookup_wasm_externref(handle).unwrap_or(JsValue::NULL)
+        }
+        HostModuleVal::FuncRef(None) => JsValue::NULL,
+        HostModuleVal::FuncRef(Some(slot)) => rt
+            .wasm_funcref_wrappers
+            .get(&slot)
+            .copied()
+            .map(JsValue::from_object)
+            .unwrap_or(JsValue::NULL),
+    }
 }
 
-/// Calls a dynamically instantiated WebAssembly exported function via `call_indirect`
-/// on `__indirect_function_table`, marshaling JS arguments & return value per the
+/// Calls a dynamically instantiated WebAssembly exported function via
+/// `OP_MODULE_CALL`, marshaling JS arguments & return values (including
+/// `externref`, `funcref`, multi-value returns, and catchable traps) per the
 /// WebAssembly JS Interface specification.
 pub fn call_wasm_export_fn(
     rt: &mut Runtime,
@@ -1381,157 +1458,84 @@ pub fn call_wasm_export_fn(
     let mut wasm_args = Vec::with_capacity(sig.params.len());
     for (i, &pt) in sig.params.iter().enumerate() {
         let a = args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
-        let scalar = match pt {
-            WasmValType::I32 => WasmScalar::I32(to_int32(rt.to_number(a)?)),
+        let val = match pt {
+            WasmValType::I32 => HostModuleVal::I32(to_int32(rt.to_number(a)?)),
             WasmValType::I64 => {
                 let bi = rt.to_bigint(a)?;
-                WasmScalar::I64(bi.to_i64_wrapping())
+                HostModuleVal::I64(bi.to_i64_wrapping())
             }
-            WasmValType::F32 => WasmScalar::F32(rt.to_number(a)? as f32),
-            WasmValType::F64 => WasmScalar::F64(rt.to_number(a)?),
+            WasmValType::F32 => HostModuleVal::F32(rt.to_number(a)? as f32),
+            WasmValType::F64 => HostModuleVal::F64(rt.to_number(a)?),
+            WasmValType::ExternRef => {
+                if a.is_null() {
+                    HostModuleVal::ExternRef(None)
+                } else {
+                    HostModuleVal::ExternRef(Some(rt.intern_wasm_externref(a)?))
+                }
+            }
+            WasmValType::FuncRef => {
+                if a.is_null() {
+                    HostModuleVal::FuncRef(None)
+                } else if let Some(r) = a.as_object_ref()
+                    && let ObjectKind::Function(JsFunction::WasmExportFn { table_slot, .. }) =
+                        &rt.heap.get_object(r).kind
+                {
+                    let slot = *table_slot;
+                    // Root any exported function passed into Wasm so it stays alive while
+                    // Wasm may retain the funcref across GC cycles.
+                    let _ = rt.intern_wasm_externref(a)?;
+                    HostModuleVal::FuncRef(Some(slot))
+                } else {
+                    rt.throw_type_error(
+                        "WebAssembly funcref argument must be null or an exported function",
+                    );
+                    return Err(JsThrow);
+                }
+            }
             WasmValType::Unsupported(_) => unreachable!(),
         };
-        wasm_args.push(scalar);
+        wasm_args.push(val);
     }
 
-    let ret = match invoke_indirect_wasm(table_slot, &sig.params, &sig.results, &wasm_args) {
+    let results = match host_module_call(table_slot, &wasm_args, sig.results.len()) {
         Ok(r) => r,
-        Err(msg) => {
+        Err(HostModuleCallError::Trap(code)) => {
             return Err(throw_wasm_error(
                 rt,
                 rt.intrinsics.wasm_runtime_error_proto,
                 "RuntimeError",
-                msg,
+                &format!("WebAssembly execution trapped (code {code})"),
+            ));
+        }
+        Err(HostModuleCallError::Ring(status)) => {
+            return Err(throw_wasm_error(
+                rt,
+                rt.intrinsics.wasm_runtime_error_proto,
+                "RuntimeError",
+                &format!("WebAssembly invocation failed (status {status})"),
             ));
         }
     };
 
-    match ret {
-        None => Ok(JsValue::UNDEFINED),
-        Some(WasmScalar::I32(v)) => Ok(JsValue::from_number(f64::from(v))),
-        Some(WasmScalar::I64(v)) => Ok(rt.alloc_bigint(crate::bigint::JsBigInt::from_i64(v))),
-        Some(WasmScalar::F32(v)) => Ok(JsValue::from_number(f64::from(v))),
-        Some(WasmScalar::F64(v)) => Ok(JsValue::from_number(v)),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn invoke_indirect_wasm(
-    slot: u32,
-    params: &[WasmValType],
-    results: &[WasmValType],
-    args: &[WasmScalar],
-) -> Result<Option<WasmScalar>, &'static str> {
-    if slot == 0 {
-        return Err("WebAssembly function table slot is null");
-    }
-    let idx = slot as usize;
-    let i32_arg = |i: usize| match args[i] {
-        WasmScalar::I32(v) => v,
-        _ => unreachable!(),
-    };
-    let i64_arg = |i: usize| match args[i] {
-        WasmScalar::I64(v) => v,
-        _ => unreachable!(),
-    };
-    let f32_arg = |i: usize| match args[i] {
-        WasmScalar::F32(v) => v,
-        _ => unreachable!(),
-    };
-    let f64_arg = |i: usize| match args[i] {
-        WasmScalar::F64(v) => v,
-        _ => unreachable!(),
-    };
-
-    use WasmValType::*;
-    // SAFETY: `slot` was returned by `OP_MODULE_INSTANTIATE` for an exported function
-    // whose validated signature matches `(params, results)`; WASM `call_indirect` also
-    // enforces exact runtime type checking.
-    unsafe {
-        match (params, results) {
-            ([], []) => {
-                let f: extern "C" fn() = std::mem::transmute(idx);
-                f();
-                Ok(None)
+    match results.len() {
+        0 => Ok(JsValue::UNDEFINED),
+        1 => Ok(unmarshal_wasm_val(rt, results[0])),
+        n => {
+            let arr = rt.alloc_array(Vec::with_capacity(n));
+            let arr_ref = arr.as_object_ref().unwrap();
+            let saved = rt.shadow.sp();
+            if rt.shadow.push(arr).is_none() {
+                rt.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
             }
-            ([], [I32]) => {
-                let f: extern "C" fn() -> i32 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I32(f())))
+            for v in results {
+                let js_v = unmarshal_wasm_val(rt, v);
+                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(arr_ref).kind {
+                    elems.push(js_v);
+                }
             }
-            ([], [I64]) => {
-                let f: extern "C" fn() -> i64 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I64(f())))
-            }
-            ([], [F32]) => {
-                let f: extern "C" fn() -> f32 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::F32(f())))
-            }
-            ([], [F64]) => {
-                let f: extern "C" fn() -> f64 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::F64(f())))
-            }
-            ([I32], []) => {
-                let f: extern "C" fn(i32) = std::mem::transmute(idx);
-                f(i32_arg(0));
-                Ok(None)
-            }
-            ([I32], [I32]) => {
-                let f: extern "C" fn(i32) -> i32 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I32(f(i32_arg(0)))))
-            }
-            ([I32, I32], []) => {
-                let f: extern "C" fn(i32, i32) = std::mem::transmute(idx);
-                f(i32_arg(0), i32_arg(1));
-                Ok(None)
-            }
-            ([I32, I32], [I32]) => {
-                let f: extern "C" fn(i32, i32) -> i32 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I32(f(i32_arg(0), i32_arg(1)))))
-            }
-            ([I32, I32, I32], [I32]) => {
-                let f: extern "C" fn(i32, i32, i32) -> i32 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I32(f(i32_arg(0), i32_arg(1), i32_arg(2)))))
-            }
-            ([I32, I32, I32, I32], [I32]) => {
-                let f: extern "C" fn(i32, i32, i32, i32) -> i32 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I32(f(
-                    i32_arg(0),
-                    i32_arg(1),
-                    i32_arg(2),
-                    i32_arg(3),
-                ))))
-            }
-            ([I64], [I64]) => {
-                let f: extern "C" fn(i64) -> i64 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I64(f(i64_arg(0)))))
-            }
-            ([I64, I64], [I64]) => {
-                let f: extern "C" fn(i64, i64) -> i64 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::I64(f(i64_arg(0), i64_arg(1)))))
-            }
-            ([F32, F32], [F32]) => {
-                let f: extern "C" fn(f32, f32) -> f32 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::F32(f(f32_arg(0), f32_arg(1)))))
-            }
-            ([F64], [F64]) => {
-                let f: extern "C" fn(f64) -> f64 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::F64(f(f64_arg(0)))))
-            }
-            ([F64, F64], [F64]) => {
-                let f: extern "C" fn(f64, f64) -> f64 = std::mem::transmute(idx);
-                Ok(Some(WasmScalar::F64(f(f64_arg(0), f64_arg(1)))))
-            }
-            _ => Err("Unsupported WebAssembly exported function signature"),
+            rt.shadow.pop_to(saved);
+            Ok(arr)
         }
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn invoke_indirect_wasm(
-    _slot: u32,
-    _params: &[WasmValType],
-    _results: &[WasmValType],
-    _args: &[WasmScalar],
-) -> Result<Option<WasmScalar>, &'static str> {
-    Err("WebAssembly indirect invocation requires wasm32 sho host")
 }

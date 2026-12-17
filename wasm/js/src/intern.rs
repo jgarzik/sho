@@ -174,6 +174,31 @@ impl Interner {
         this
     }
 
+    /// Looks up UTF-8 string `s` without inserting into the interner.
+    #[inline]
+    pub fn lookup(&self, s: &str) -> Option<SymId> {
+        self.map.get(s.as_bytes()).copied()
+    }
+
+    /// Looks up decimal integer index `idx` without allocating or interning.
+    #[inline]
+    pub fn lookup_usize(&self, idx: usize) -> Option<SymId> {
+        let mut buf = [0u8; 20];
+        let mut n = idx;
+        let mut pos = buf.len();
+        if n == 0 {
+            pos -= 1;
+            buf[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        self.map.get(&buf[pos..]).copied()
+    }
+
     /// Interns UTF-8 string `s` and returns its unique [`SymId`].
     pub fn intern(&mut self, s: &str) -> SymId {
         let bytes = s.as_bytes();

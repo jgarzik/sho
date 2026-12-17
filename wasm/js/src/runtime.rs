@@ -4,6 +4,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::builtins;
+use crate::ext::{
+    HostClassId, HostClassOps, HostFnCallback, HostFnId, HostObjectData, HostPropResult,
+    HostRuntimeHooks, HostTracer,
+};
 use crate::gc::{
     AsyncFrameData, AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData,
     GenResumeKind, GenStatus, GeneratorData, Heap, JsEnv, JsFunction, JsObject, NativeFn,
@@ -394,6 +398,37 @@ pub struct Runtime {
     pub kept_objects: Vec<WeakKey>,
     /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
     pub async_waiters: Vec<AsyncWaiter>,
+    /// Rooted JS values exposed as 1-based WebAssembly `externref` handles.
+    pub wasm_externrefs: Vec<JsValue>,
+    /// Deduplication map from `JsValue::to_bits()` to 1-based `externref` handle.
+    pub wasm_externref_index: HashMap<u64, u64>,
+    /// Weak map from `__indirect_function_table` slot to exported JS `WasmExportFn` object.
+    pub wasm_funcref_wrappers: HashMap<u32, GcRef>,
+    /// Registered host object class hook tables indexed by [`HostClassId`].
+    host_classes: Vec<HostClassOps>,
+    /// Registered host extension function callbacks indexed by [`HostFnId`].
+    host_fns: Vec<HostFnCallback>,
+    /// Runtime-wide external GC and script checkpoint hooks.
+    host_hooks: HostRuntimeHooks,
+    /// Re-entrancy guard preventing recursive checkpoint dispatch.
+    in_checkpoint: bool,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if self.host_classes.is_empty() {
+            return;
+        }
+        for data in self.heap.collect_live_host_objects() {
+            if let Some(finalize) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.finalize)
+            {
+                finalize(data.class_id, data.payload);
+            }
+        }
+    }
 }
 
 const _: () = {
@@ -630,6 +665,13 @@ impl Runtime {
             next_private_brand: 1,
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
+            wasm_externrefs: Vec::new(),
+            wasm_externref_index: HashMap::new(),
+            wasm_funcref_wrappers: HashMap::new(),
+            host_classes: Vec::new(),
+            host_fns: Vec::new(),
+            host_hooks: HostRuntimeHooks::default(),
+            in_checkpoint: false,
         };
         builtins::install_realm_builtins(&mut rt);
         rt
@@ -651,6 +693,224 @@ impl Runtime {
         if self.heap.should_collect() {
             self.gc_collect_with_extra(extra_vals, extra_refs);
         }
+    }
+
+    /// Interns a non-null JS value into the GC-rooted WebAssembly `externref`
+    /// table, returning its 1-based handle (`1..=65536`, never `u64::MAX`).
+    pub fn intern_wasm_externref(&mut self, val: JsValue) -> JsResult<u64> {
+        const MAX_WASM_EXTERNREFS: usize = 65_536;
+        let bits = val.to_bits();
+        if let Some(&id) = self.wasm_externref_index.get(&bits) {
+            return Ok(id);
+        }
+        if self.wasm_externrefs.len() >= MAX_WASM_EXTERNREFS {
+            self.throw_range_error("WebAssembly externref handle table capacity exceeded");
+            return Err(JsThrow);
+        }
+        let id = (self.wasm_externrefs.len() as u64) + 1;
+        self.wasm_externrefs.push(val);
+        self.wasm_externref_index.insert(bits, id);
+        Ok(id)
+    }
+
+    /// Resolves a 1-based WebAssembly `externref` handle back to its JS value.
+    pub fn lookup_wasm_externref(&self, handle: u64) -> Option<JsValue> {
+        let idx = handle.checked_sub(1)? as usize;
+        self.wasm_externrefs.get(idx).copied()
+    }
+
+    // -----------------------------------------------------------------------
+    // Generic host extension API (`crate::ext`)
+    // -----------------------------------------------------------------------
+
+    /// Registers a host object class hook table and returns its [`HostClassId`].
+    pub fn register_host_class(&mut self, ops: HostClassOps) -> HostClassId {
+        let id = HostClassId(self.host_classes.len() as u32);
+        self.host_classes.push(ops);
+        id
+    }
+
+    /// Returns the registered [`HostClassOps`] for `class_id`, if valid.
+    #[inline]
+    pub fn host_class_ops(&self, class_id: HostClassId) -> Option<&HostClassOps> {
+        self.host_classes.get(class_id.0 as usize)
+    }
+
+    /// Allocates an opaque [`ObjectKind::HostObject`] with `class_id`, `payload`, and `proto`.
+    pub fn alloc_host_object(
+        &mut self,
+        class_id: HostClassId,
+        payload: u64,
+        proto: Option<GcRef>,
+    ) -> GcRef {
+        if let Some(p) = proto {
+            self.maybe_gc_with_extra(&[], &[p]);
+        } else {
+            self.maybe_gc();
+        }
+        let mut obj = JsObject::new_ordinary(proto);
+        obj.kind = ObjectKind::HostObject(HostObjectData { class_id, payload });
+        self.heap.alloc_object(obj)
+    }
+
+    /// Returns the [`HostObjectData`] for `r` if it is a host object.
+    #[inline]
+    pub fn host_object_data(&self, r: GcRef) -> Option<HostObjectData> {
+        match self.heap.get_object(r).kind {
+            ObjectKind::HostObject(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    /// Updates the opaque `u64` payload stored on an existing `HostObject`.
+    #[inline]
+    pub fn set_host_object_payload(&mut self, r: GcRef, payload: u64) -> bool {
+        if let ObjectKind::HostObject(data) = &mut self.heap.get_object_mut(r).kind {
+            data.payload = payload;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Registers a host extension function callback and returns its [`HostFnId`].
+    pub fn register_host_fn(&mut self, cb: HostFnCallback) -> HostFnId {
+        let id = HostFnId(self.host_fns.len() as u32);
+        self.host_fns.push(cb);
+        id
+    }
+
+    /// Allocates a JS function object invoking registered host function `fn_id`.
+    pub fn alloc_host_fn(
+        &mut self,
+        name: &str,
+        fn_id: HostFnId,
+        arity: u32,
+        is_constructor: bool,
+    ) -> GcRef {
+        // Allocate `name_val` BEFORE `heap.alloc_object` so `maybe_gc()` cannot
+        // sweep the newly allocated function object while it is unrooted.
+        let name_val = self.alloc_string(name);
+        let name_sym = self.interner.intern(name);
+        let obj = JsObject::new_function(
+            Some(self.intrinsics.function_proto),
+            JsFunction::HostExt {
+                fn_id,
+                arity,
+                is_constructor,
+                name: name_sym,
+            },
+        );
+        let r = self.heap.alloc_object(obj);
+        self.define_own_data_property(
+            r,
+            SYM_LENGTH,
+            JsValue::from_number(f64::from(arity)),
+            PropertyAttrs::new(false, false, true),
+        );
+        self.define_own_data_property(
+            r,
+            SYM_NAME,
+            name_val,
+            PropertyAttrs::new(false, false, true),
+        );
+        r
+    }
+
+    /// Queries a `HostObject`'s dynamic `has` + `get` hooks to synthesize an
+    /// own property descriptor for `Object.hasOwn`, `hasOwnProperty`, and
+    /// `Object.getOwnPropertyDescriptor` when `key` is not in the ordinary shape.
+    pub fn host_own_property_descriptor(
+        &mut self,
+        obj_ref: GcRef,
+        data: HostObjectData,
+        key: SymId,
+    ) -> JsResult<Option<JsValue>> {
+        let shape = self.heap.get_object(obj_ref).shape;
+        if self.shapes.lookup(shape, key).is_some() {
+            return Ok(None);
+        }
+        let Some(has_fn) = self
+            .host_classes
+            .get(data.class_id.0 as usize)
+            .and_then(|c| c.has)
+        else {
+            return Ok(None);
+        };
+        let obj_val = JsValue::from_object(obj_ref);
+        let saved = self.shadow.sp();
+        if self.shadow.push(obj_val).is_none() {
+            self.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        let res = (|| -> JsResult<Option<JsValue>> {
+            let present = match has_fn(self, obj_ref, data.payload, key)? {
+                HostPropResult::Handled(b) => b,
+                HostPropResult::NotHandled => false,
+            };
+            if !present {
+                return Ok(None);
+            }
+            let val = if let Some(get_fn) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.get)
+            {
+                match get_fn(self, obj_ref, data.payload, key, obj_val)? {
+                    HostPropResult::Handled(v) => v,
+                    HostPropResult::NotHandled => JsValue::UNDEFINED,
+                }
+            } else {
+                JsValue::UNDEFINED
+            };
+            if self.shadow.push(val).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let d = self.alloc_ordinary_object();
+            let dr = d.as_object_ref().unwrap();
+            self.define_own_data_property(dr, SYM_VALUE, val, PropertyAttrs::DATA_DEFAULT);
+            self.define_own_data_property(
+                dr,
+                SYM_WRITABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                dr,
+                SYM_ENUMERABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            self.define_own_data_property(
+                dr,
+                SYM_CONFIGURABLE,
+                JsValue::TRUE,
+                PropertyAttrs::DATA_DEFAULT,
+            );
+            Ok(Some(d))
+        })();
+        self.shadow.pop_to(saved);
+        res
+    }
+
+    /// Installs runtime-wide external GC and script checkpoint hooks.
+    pub fn set_host_hooks(&mut self, hooks: HostRuntimeHooks) {
+        self.host_hooks = hooks;
+    }
+
+    /// Runs the registered host checkpoint hook (non-re-entrantly).
+    pub fn run_checkpoint(&mut self) -> JsResult<()> {
+        if self.in_checkpoint {
+            return Ok(());
+        }
+        let Some(cb) = self.host_hooks.on_checkpoint else {
+            return Ok(());
+        };
+        self.in_checkpoint = true;
+        let res = cb(self);
+        self.in_checkpoint = false;
+        res
     }
 
     pub fn alloc_realm_export(&mut self, target: GcRef) -> u32 {
@@ -752,6 +1012,11 @@ impl Runtime {
         for r in self.realm_exports.iter().flatten() {
             roots.push(*r);
         }
+        for &v in &self.wasm_externrefs {
+            if let Some(r) = v.as_gc_ref() {
+                roots.push(r);
+            }
+        }
         for job in &self.microtasks {
             match job {
                 Microtask::Reaction { reaction, argument } => {
@@ -818,7 +1083,24 @@ impl Runtime {
             }
         }
         roots.extend_from_slice(extra_refs);
-        let freed = self.heap.collect(&roots);
+        if let Some(on_gc_trace) = self.host_hooks.on_gc_trace {
+            let mut tracer = HostTracer::new(&mut roots);
+            on_gc_trace(&mut tracer);
+        }
+        let freed = self.heap.collect(&roots, &self.host_classes);
+        let dead_hosts = std::mem::take(&mut self.heap.dead_host_objects);
+        for data in dead_hosts {
+            if let Some(finalize) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.finalize)
+            {
+                finalize(data.class_id, data.payload);
+            }
+        }
+        if let Some(on_sweep_done) = self.host_hooks.on_gc_sweep_done {
+            on_sweep_done();
+        }
         let pending_frs: Vec<GcRef> =
             std::mem::take(&mut self.heap.pending_finalization_registries);
         for fr_ref in pending_frs {
@@ -864,6 +1146,8 @@ impl Runtime {
                 self.shadow_realm_free.push(realm_id);
             }
         }
+        self.wasm_funcref_wrappers
+            .retain(|_, &mut r| self.heap.is_live(r));
         self.unload_dead_scripts();
         freed
     }
@@ -1127,6 +1411,10 @@ impl Runtime {
         val: JsValue,
         attrs: PropertyAttrs,
     ) {
+        let is_index = self
+            .interner
+            .try_get(key)
+            .is_some_and(|s| parse_array_index_str(s).is_some());
         let shape = self.heap.get_object(obj_ref).shape;
         if let Some(prop) = self.shapes.lookup(shape, key) {
             let new_shape = if prop.attrs == attrs {
@@ -1137,6 +1425,9 @@ impl Runtime {
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
             obj.slots[prop.slot as usize] = val;
+            if is_index {
+                obj.has_index_props = true;
+            }
         } else {
             let (new_shape, slot) = self.shapes.transition_add(shape, key, attrs);
             let obj = self.heap.get_object_mut(obj_ref);
@@ -1145,6 +1436,9 @@ impl Runtime {
                 obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
             obj.slots[slot] = val;
+            if is_index {
+                obj.has_index_props = true;
+            }
         }
     }
 
@@ -1156,6 +1450,10 @@ impl Runtime {
         setter: JsValue,
         attrs: PropertyAttrs,
     ) {
+        let is_index = self
+            .interner
+            .try_get(key)
+            .is_some_and(|s| parse_array_index_str(s).is_some());
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
         let shape = self.heap.get_object(obj_ref).shape;
         if let Some(prop) = self.shapes.lookup(shape, key) {
@@ -1167,7 +1465,11 @@ impl Runtime {
             let existing_acc =
                 self.heap.get_object(obj_ref).slots[prop.slot as usize].as_accessor_ref();
             if let Some(acc_ref) = existing_acc {
-                self.heap.get_object_mut(obj_ref).shape = new_shape;
+                let obj = self.heap.get_object_mut(obj_ref);
+                obj.shape = new_shape;
+                if is_index {
+                    obj.has_index_props = true;
+                }
                 self.heap.set_accessor(acc_ref, getter, setter);
             } else {
                 self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
@@ -1175,6 +1477,9 @@ impl Runtime {
                 let obj = self.heap.get_object_mut(obj_ref);
                 obj.shape = new_shape;
                 obj.slots[prop.slot as usize] = JsValue::from_accessor(acc_ref);
+                if is_index {
+                    obj.has_index_props = true;
+                }
             }
         } else {
             self.maybe_gc_with_extra(&[getter, setter], &[obj_ref]);
@@ -1186,6 +1491,9 @@ impl Runtime {
                 obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
             obj.slots[slot] = JsValue::from_accessor(acc_ref);
+            if is_index {
+                obj.has_index_props = true;
+            }
         }
     }
 
@@ -1325,6 +1633,42 @@ impl Runtime {
                         ));
                     }
                 }
+                ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                    if let Some(key_str) = self.interner.try_get(key)
+                        && let Some(idx) = parse_array_index_str(key_str)
+                    {
+                        let s_ref = inner.as_string_ref().unwrap();
+                        let ch = self
+                            .heap
+                            .get_string(s_ref)
+                            .code_unit_at(idx)
+                            .map(crate::js_string::JsString::from_code_unit);
+                        if let Some(ch_s) = ch {
+                            return Ok(self.alloc_string(ch_s));
+                        }
+                    }
+                }
+                ObjectKind::HostObject(data) => {
+                    let data = *data;
+                    if let Some(get_fn) = self
+                        .host_classes
+                        .get(data.class_id.0 as usize)
+                        .and_then(|c| c.get)
+                    {
+                        let saved = self.shadow.sp();
+                        if self.shadow.push(val).is_none() || self.shadow.push(receiver).is_none() {
+                            self.shadow.pop_to(saved);
+                            self.throw_range_error("Maximum call stack size exceeded");
+                            return Err(JsThrow);
+                        }
+                        let hook_res = get_fn(self, obj_ref, data.payload, key, receiver);
+                        self.shadow.pop_to(saved);
+                        match hook_res? {
+                            HostPropResult::Handled(v) => return Ok(v),
+                            HostPropResult::NotHandled => {}
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1339,6 +1683,28 @@ impl Runtime {
             hops += 1;
             if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
                 return crate::proxy::proxy_get(self, obj_ref, key, receiver);
+            }
+            if hops > 1
+                && let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
+                && let Some(get_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.get)
+            {
+                let saved = self.shadow.sp();
+                if self.shadow.push(JsValue::from_object(obj_ref)).is_none()
+                    || self.shadow.push(receiver).is_none()
+                {
+                    self.shadow.pop_to(saved);
+                    self.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let hook_res = get_fn(self, obj_ref, data.payload, key, receiver);
+                self.shadow.pop_to(saved);
+                match hook_res? {
+                    HostPropResult::Handled(v) => return Ok(v),
+                    HostPropResult::NotHandled => {}
+                }
             }
             let (shape, proto) = {
                 let o = self.heap.get_object(obj_ref);
@@ -1400,6 +1766,17 @@ impl Runtime {
                         return Ok(crate::typed_array::read_typed_array_elem(
                             self, obj_ref, idx,
                         ));
+                    }
+                    ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                        let s_ref = inner.as_string_ref().unwrap();
+                        let ch = self
+                            .heap
+                            .get_string(s_ref)
+                            .code_unit_at(idx)
+                            .map(crate::js_string::JsString::from_code_unit);
+                        if let Some(ch_s) = ch {
+                            return Ok(self.alloc_string(ch_s));
+                        }
                     }
                     _ => {}
                 }
@@ -1485,6 +1862,59 @@ impl Runtime {
                 self.heap.get_object_mut(obj_ref).proto = new_proto;
             }
             return Ok(true);
+        }
+
+        // Host extension dynamic property write hook.
+        if let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
+            && let Some(set_fn) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.set)
+        {
+            let saved = self.shadow.sp();
+            if self.shadow.push(val).is_none()
+                || self.shadow.push(new_val).is_none()
+                || self.shadow.push(receiver).is_none()
+            {
+                self.shadow.pop_to(saved);
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let hook_res = set_fn(self, obj_ref, data.payload, key, new_val, receiver, strict);
+            self.shadow.pop_to(saved);
+            match hook_res? {
+                HostPropResult::Handled(ok) => {
+                    if !ok && strict {
+                        let k = self.format_key(key);
+                        self.throw_type_error(&format!("Cannot set property '{k}' on host object"));
+                        return Err(JsThrow);
+                    }
+                    return Ok(ok);
+                }
+                HostPropResult::NotHandled => {}
+            }
+        }
+
+        // Boxed String exotic non-writable `length` and character index writes.
+        if let ObjectKind::BoxedPrimitive(inner) = self.heap.get_object(obj_ref).kind
+            && let Some(s_ref) = inner.as_string_ref()
+        {
+            let is_str_prop = key == SYM_LENGTH
+                || self
+                    .interner
+                    .try_get(key)
+                    .and_then(parse_array_index_str)
+                    .is_some_and(|idx| idx < self.heap.get_string(s_ref).utf16_len());
+            if is_str_prop {
+                if strict {
+                    let k = self.format_key(key);
+                    self.throw_type_error(&format!(
+                        "Cannot assign to read only property '{k}' of String"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(false);
+            }
         }
 
         // TypedArray integer-indexed exotic writes.
@@ -1615,6 +2045,45 @@ impl Runtime {
                     return Err(JsThrow);
                 }
                 return Ok(ok);
+            }
+            if let ObjectKind::HostObject(data) = self.heap.get_object(proto_ref).kind
+                && let Some(set_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.set)
+            {
+                let saved = self.shadow.sp();
+                if self.shadow.push(JsValue::from_object(proto_ref)).is_none()
+                    || self.shadow.push(new_val).is_none()
+                    || self.shadow.push(receiver).is_none()
+                {
+                    self.shadow.pop_to(saved);
+                    self.throw_range_error("Maximum call stack size exceeded");
+                    return Err(JsThrow);
+                }
+                let hook_res = set_fn(
+                    self,
+                    proto_ref,
+                    data.payload,
+                    key,
+                    new_val,
+                    receiver,
+                    strict,
+                );
+                self.shadow.pop_to(saved);
+                match hook_res? {
+                    HostPropResult::Handled(ok) => {
+                        if !ok && strict {
+                            let k = self.format_key(key);
+                            self.throw_type_error(&format!(
+                                "Cannot set property '{k}' on host object"
+                            ));
+                            return Err(JsThrow);
+                        }
+                        return Ok(ok);
+                    }
+                    HostPropResult::NotHandled => {}
+                }
             }
             let (shape, next_proto) = {
                 let o = self.heap.get_object(proto_ref);
@@ -1847,6 +2316,33 @@ impl Runtime {
                 return Err(JsThrow);
             }
             return Ok(ok);
+        }
+        if let ObjectKind::HostObject(data) = self.heap.get_object(obj_ref).kind
+            && let Some(del_fn) = self
+                .host_classes
+                .get(data.class_id.0 as usize)
+                .and_then(|c| c.delete)
+        {
+            let saved = self.shadow.sp();
+            if self.shadow.push(val).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
+            let hook_res = del_fn(self, obj_ref, data.payload, key, strict);
+            self.shadow.pop_to(saved);
+            match hook_res? {
+                HostPropResult::Handled(ok) => {
+                    if !ok && strict {
+                        let k = self.format_key(key);
+                        self.throw_type_error(&format!(
+                            "Cannot delete property '{k}' of host object"
+                        ));
+                        return Err(JsThrow);
+                    }
+                    return Ok(ok);
+                }
+                HostPropResult::NotHandled => {}
+            }
         }
         if self.heap.get_object(obj_ref).is_array() {
             if key == SYM_LENGTH {
@@ -2271,10 +2767,11 @@ impl Runtime {
 
     /// Collects all own property keys (array indices, string keys, then Symbol
     /// keys) of an ordinary object in ECMA-262 `OrdinaryOwnPropertyKeys` order.
-    pub fn ordinary_own_property_keys(&mut self, obj_ref: GcRef) -> Vec<SymId> {
+    pub fn ordinary_own_property_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<SymId>> {
         let mut keys = Vec::new();
         let mut array_indices: Vec<usize> = Vec::new();
         let mut is_array = false;
+        let mut host_own_keys = Vec::new();
         match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
                 is_array = true;
@@ -2289,49 +2786,99 @@ impl Runtime {
                     array_indices.push(i);
                 }
             }
+            ObjectKind::HostObject(data) => {
+                let data = *data;
+                if let Some(own_keys_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.own_keys)
+                {
+                    let saved = self.shadow.sp();
+                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let res = own_keys_fn(self, obj_ref, data.payload);
+                    self.shadow.pop_to(saved);
+                    host_own_keys = res?;
+                }
+            }
             _ => {}
         }
+        let mut idx_props: Vec<(usize, SymId)> = Vec::with_capacity(array_indices.len());
         for i in array_indices {
             let s = i.to_string();
-            keys.push(self.interner.intern(&s));
+            let sym = self.interner.intern(&s);
+            idx_props.push((i, sym));
         }
-        let mut idx_props: Vec<(usize, SymId)> = Vec::new();
+        let obj = self.heap.get_object(obj_ref);
+        let check_idx = obj.has_index_props;
+        let need_dedup = !host_own_keys.is_empty() || (!idx_props.is_empty() && check_idx);
+        let mut seen: std::collections::HashSet<SymId> = if need_dedup {
+            idx_props.iter().map(|&(_, sym)| sym).collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let mut str_props: Vec<SymId> = Vec::new();
         let mut sym_props: Vec<SymId> = Vec::new();
+        let mut idx_unsorted = false;
+        for sym in host_own_keys {
+            if !seen.insert(sym) {
+                continue;
+            }
+            if sym.is_symbol() {
+                sym_props.push(sym);
+            } else if let Some(s) = self.interner.try_get(sym)
+                && let Some(idx) = parse_array_index_str(s)
+            {
+                idx_props.push((idx, sym));
+                idx_unsorted = true;
+            } else {
+                str_props.push(sym);
+            }
+        }
         let obj = self.heap.get_object(obj_ref);
         let shape = self.shapes.get(obj.shape);
+        let mut has_length_prop = need_dedup && seen.contains(&SYM_LENGTH);
         for p in &shape.props {
             if obj
                 .slots
                 .get(p.slot as usize)
                 .is_some_and(|v| !v.is_empty())
             {
+                if need_dedup && !seen.insert(p.key) {
+                    continue;
+                }
+                if p.key == SYM_LENGTH {
+                    has_length_prop = true;
+                }
                 if p.key.is_symbol() {
                     sym_props.push(p.key);
-                } else if let Some(s) = self.interner.try_get(p.key)
+                } else if check_idx
+                    && let Some(s) = self.interner.try_get(p.key)
                     && let Some(idx) = parse_array_index_str(s)
                 {
                     idx_props.push((idx, p.key));
+                    idx_unsorted = true;
                 } else {
                     str_props.push(p.key);
                 }
             }
         }
-        idx_props.sort_by_key(|&(i, _)| i);
-        for (_, sym) in idx_props {
-            if !keys.contains(&sym) {
-                keys.push(sym);
-            }
+        if idx_unsorted {
+            idx_props.sort_by_key(|&(i, _)| i);
         }
-        if is_array && !str_props.contains(&SYM_LENGTH) {
+        keys.reserve(idx_props.len() + str_props.len() + sym_props.len() + usize::from(is_array));
+        keys.extend(idx_props.into_iter().map(|(_, sym)| sym));
+        if is_array && !has_length_prop {
             keys.push(SYM_LENGTH);
         }
         keys.extend(str_props);
         keys.extend(sym_props);
-        keys
+        Ok(keys)
     }
 
-    /// Collects own enumerable string keys (honoring Proxy `ownKeys` and `getOwnPropertyDescriptor`).
+    /// Collects own enumerable string keys (honoring Proxy `ownKeys` and host class hooks) in O(N).
     pub fn own_enumerable_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<JsString>> {
         if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
             let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
@@ -2350,24 +2897,83 @@ impl Runtime {
             }
             return Ok(out);
         }
-        let mut keys = Vec::new();
-        let obj = self.heap.get_object(obj_ref);
-        match &obj.kind {
+        let mut idx_keys: Vec<(usize, JsString)> = Vec::new();
+        let mut host_syms = Vec::new();
+        match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
                 for (i, v) in elems.iter().enumerate() {
                     if !v.is_empty() {
-                        keys.push(JsString::from(i.to_string()));
+                        idx_keys.push((i, JsString::from(i.to_string())));
                     }
                 }
             }
             ObjectKind::TypedArray(ta) => {
                 for i in 0..ta.length {
-                    keys.push(JsString::from(i.to_string()));
+                    idx_keys.push((i, JsString::from(i.to_string())));
+                }
+            }
+            ObjectKind::HostObject(data) => {
+                let data = *data;
+                if let Some(own_keys_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.own_keys)
+                {
+                    let saved = self.shadow.sp();
+                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let res = own_keys_fn(self, obj_ref, data.payload);
+                    self.shadow.pop_to(saved);
+                    host_syms = res?;
                 }
             }
             _ => {}
         }
+
+        // Fast O(N) path for standard objects without dynamic host keys or numeric shape keys:
+        // `Shape::props` has unique keys by construction, so zero HashSet or sorting is needed.
+        let obj = self.heap.get_object(obj_ref);
+        if host_syms.is_empty() && !obj.has_index_props {
+            let shape = self.shapes.get(obj.shape);
+            let mut keys = Vec::with_capacity(idx_keys.len() + shape.props.len());
+            keys.extend(idx_keys.into_iter().map(|(_, s)| s));
+            for p in &shape.props {
+                if p.attrs.enumerable()
+                    && !p.key.is_symbol()
+                    && obj
+                        .slots
+                        .get(p.slot as usize)
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    keys.push(self.interner.get_js_string(p.key));
+                }
+            }
+            return Ok(keys);
+        }
+
+        // O(N) merge path when numeric shape keys or dynamic host keys are present.
+        let mut seen_idx: std::collections::HashSet<usize> =
+            idx_keys.iter().map(|&(i, _)| i).collect();
+        let mut seen_sym: std::collections::HashSet<SymId> = std::collections::HashSet::new();
+        let mut str_keys: Vec<JsString> = Vec::new();
+        for sym in host_syms {
+            if sym.is_symbol() || !seen_sym.insert(sym) {
+                continue;
+            }
+            if let Some(s) = self.interner.try_get(sym)
+                && let Some(idx) = parse_array_index_str(s)
+            {
+                if seen_idx.insert(idx) {
+                    idx_keys.push((idx, self.interner.get_js_string(sym)));
+                }
+            } else {
+                str_keys.push(self.interner.get_js_string(sym));
+            }
+        }
         let shape = self.shapes.get(obj.shape);
+        let check_idx = obj.has_index_props;
         for p in &shape.props {
             if p.attrs.enumerable()
                 && !p.key.is_symbol()
@@ -2376,14 +2982,31 @@ impl Runtime {
                     .get(p.slot as usize)
                     .is_some_and(|v| !v.is_empty())
             {
-                keys.push(self.interner.get_js_string(p.key));
+                if !seen_sym.insert(p.key) {
+                    continue;
+                }
+                if check_idx
+                    && let Some(s) = self.interner.try_get(p.key)
+                    && let Some(idx) = parse_array_index_str(s)
+                {
+                    if seen_idx.insert(idx) {
+                        idx_keys.push((idx, self.interner.get_js_string(p.key)));
+                    }
+                } else {
+                    str_keys.push(self.interner.get_js_string(p.key));
+                }
             }
         }
+        idx_keys.sort_by_key(|&(i, _)| i);
+        let mut keys = Vec::with_capacity(idx_keys.len() + str_keys.len());
+        keys.extend(idx_keys.into_iter().map(|(_, s)| s));
+        keys.extend(str_keys);
         Ok(keys)
     }
 
     /// Collects own enumerable property keys (array indices, string keys, then
-    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order, honoring Proxies.
+    /// enumerable Symbol keys) in ECMA-262 `OwnPropertyKeys` order, honoring Proxies
+    /// and `HostObject` dynamic keys in O(N).
     pub fn own_enumerable_property_keys(&mut self, obj_ref: GcRef) -> JsResult<Vec<SymId>> {
         if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
             let all = crate::proxy::mop_own_property_keys(self, obj_ref)?;
@@ -2399,7 +3022,8 @@ impl Runtime {
             }
             return Ok(out);
         }
-        let mut keys = Vec::new();
+        let mut idx_keys: Vec<(usize, SymId)> = Vec::new();
+        let mut host_syms = Vec::new();
         let live_indices: Vec<usize> = match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => elems
                 .iter()
@@ -2407,15 +3031,77 @@ impl Runtime {
                 .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
                 .collect(),
             ObjectKind::TypedArray(ta) => (0..ta.length).collect(),
+            ObjectKind::HostObject(data) => {
+                let data = *data;
+                if let Some(own_keys_fn) = self
+                    .host_classes
+                    .get(data.class_id.0 as usize)
+                    .and_then(|c| c.own_keys)
+                {
+                    let saved = self.shadow.sp();
+                    if self.shadow.push(JsValue::from_object(obj_ref)).is_none() {
+                        self.throw_range_error("Maximum call stack size exceeded");
+                        return Err(JsThrow);
+                    }
+                    let res = own_keys_fn(self, obj_ref, data.payload);
+                    self.shadow.pop_to(saved);
+                    host_syms = res?;
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         };
         for i in live_indices {
             let s = i.to_string();
-            keys.push(self.interner.intern(&s));
+            idx_keys.push((i, self.interner.intern(&s)));
         }
         let obj = self.heap.get_object(obj_ref);
+        if host_syms.is_empty() && !obj.has_index_props {
+            let shape = self.shapes.get(obj.shape);
+            let mut keys = Vec::with_capacity(idx_keys.len() + shape.props.len());
+            keys.extend(idx_keys.into_iter().map(|(_, sym)| sym));
+            let mut sym_keys = Vec::new();
+            for p in &shape.props {
+                if p.attrs.enumerable()
+                    && obj
+                        .slots
+                        .get(p.slot as usize)
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    if p.key.is_symbol() {
+                        sym_keys.push(p.key);
+                    } else {
+                        keys.push(p.key);
+                    }
+                }
+            }
+            keys.extend(sym_keys);
+            return Ok(keys);
+        }
+
+        let mut seen_idx: std::collections::HashSet<usize> =
+            idx_keys.iter().map(|&(i, _)| i).collect();
+        let mut seen_sym: std::collections::HashSet<SymId> = std::collections::HashSet::new();
+        let mut str_keys: Vec<SymId> = Vec::new();
+        let mut sym_keys: Vec<SymId> = Vec::new();
+        for sym in host_syms {
+            if !seen_sym.insert(sym) {
+                continue;
+            }
+            if sym.is_symbol() {
+                sym_keys.push(sym);
+            } else if let Some(s) = self.interner.try_get(sym)
+                && let Some(idx) = parse_array_index_str(s)
+            {
+                if seen_idx.insert(idx) {
+                    idx_keys.push((idx, sym));
+                }
+            } else {
+                str_keys.push(sym);
+            }
+        }
         let shape = self.shapes.get(obj.shape);
-        let mut sym_keys = Vec::new();
+        let check_idx = obj.has_index_props;
         for p in &shape.props {
             if p.attrs.enumerable()
                 && obj
@@ -2423,13 +3109,27 @@ impl Runtime {
                     .get(p.slot as usize)
                     .is_some_and(|v| !v.is_empty())
             {
+                if !seen_sym.insert(p.key) {
+                    continue;
+                }
                 if p.key.is_symbol() {
                     sym_keys.push(p.key);
+                } else if check_idx
+                    && let Some(s) = self.interner.try_get(p.key)
+                    && let Some(idx) = parse_array_index_str(s)
+                {
+                    if seen_idx.insert(idx) {
+                        idx_keys.push((idx, p.key));
+                    }
                 } else {
-                    keys.push(p.key);
+                    str_keys.push(p.key);
                 }
             }
         }
+        idx_keys.sort_by_key(|&(i, _)| i);
+        let mut keys = Vec::with_capacity(idx_keys.len() + str_keys.len() + sym_keys.len());
+        keys.extend(idx_keys.into_iter().map(|(_, sym)| sym));
+        keys.extend(str_keys);
         keys.extend(sym_keys);
         Ok(keys)
     }
@@ -2523,6 +3223,94 @@ impl Runtime {
                 "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
             );
             return Err(JsThrow);
+        }
+
+        // Array exotic `[[DefineOwnProperty]]` for `length` and array indices
+        // (ECMA-262 10.4.2.1; required for `Object.defineProperty(arr, ...)` and
+        // proxied `Array.prototype` writes forwarded via `ordinary_set_on_receiver`).
+        if self.heap.get_object(obj_ref).is_array() && !(has_get || has_set) {
+            if key == SYM_LENGTH {
+                let (frozen_elements, sealed_elements) = {
+                    let o = self.heap.get_object(obj_ref);
+                    (o.frozen_elements, o.sealed_elements)
+                };
+                let has_enum = crate::proxy::mop_has_property(self, desc_ref, SYM_ENUMERABLE)?;
+                if has_enum {
+                    let v = self.get_property_sym(desc, SYM_ENUMERABLE)?;
+                    if self.to_boolean(v) {
+                        return Ok(false);
+                    }
+                }
+                let has_conf = crate::proxy::mop_has_property(self, desc_ref, SYM_CONFIGURABLE)?;
+                if has_conf {
+                    let v = self.get_property_sym(desc, SYM_CONFIGURABLE)?;
+                    if self.to_boolean(v) {
+                        return Ok(false);
+                    }
+                }
+                if has_writable {
+                    let w = self.get_property_sym(desc, SYM_WRITABLE)?;
+                    if frozen_elements && self.to_boolean(w) {
+                        return Ok(false);
+                    }
+                }
+                if has_value {
+                    let val = self.get_property_sym(desc, SYM_VALUE)?;
+                    let n = self.to_number(val)?;
+                    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                        self.throw_range_error("Invalid array length");
+                        return Err(JsThrow);
+                    }
+                    let new_len = n as usize;
+                    if frozen_elements {
+                        let cur_len = match &self.heap.get_object(obj_ref).kind {
+                            ObjectKind::Array(e) => e.len(),
+                            _ => 0,
+                        };
+                        return Ok(new_len == cur_len);
+                    }
+                    if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
+                        if new_len < elems.len() {
+                            if sealed_elements {
+                                return Ok(false);
+                            }
+                            elems.truncate(new_len);
+                        } else if new_len > elems.len() {
+                            let added = new_len - elems.len();
+                            if added > 16_777_216 {
+                                self.throw_range_error("Invalid array length");
+                                return Err(JsThrow);
+                            }
+                            elems.resize(new_len, JsValue::EMPTY);
+                            self.heap.charge_bytes(added * 8);
+                        }
+                    }
+                }
+                if has_writable {
+                    let w = self.get_property_sym(desc, SYM_WRITABLE)?;
+                    if !self.to_boolean(w) {
+                        self.heap.get_object_mut(obj_ref).frozen_elements = true;
+                    }
+                }
+                return Ok(true);
+            }
+            if let Some(key_str) = self.interner.try_get(key)
+                && let Some(idx) = parse_array_index_str(key_str)
+            {
+                let value = if has_value {
+                    self.get_property_sym(desc, SYM_VALUE)?
+                } else {
+                    match &self.heap.get_object(obj_ref).kind {
+                        ObjectKind::Array(elems) => elems
+                            .get(idx)
+                            .copied()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or(JsValue::UNDEFINED),
+                        _ => JsValue::UNDEFINED,
+                    }
+                };
+                return self.set_array_element(obj_ref, idx, value, false);
+            }
         }
 
         let shape = self.heap.get_object(obj_ref).shape;
@@ -2916,7 +3704,8 @@ impl Runtime {
         };
         match &self.heap.get_object(r).kind {
             ObjectKind::Function(JsFunction::Compiled { is_constructor, .. })
-            | ObjectKind::Function(JsFunction::Native { is_constructor, .. }) => *is_constructor,
+            | ObjectKind::Function(JsFunction::Native { is_constructor, .. })
+            | ObjectKind::Function(JsFunction::HostExt { is_constructor, .. }) => *is_constructor,
             ObjectKind::Function(JsFunction::Bound { target, .. }) => {
                 self.is_constructor(JsValue::from_object(*target))
             }
@@ -3772,6 +4561,14 @@ impl Runtime {
             JsFunction::Native { func, .. } => {
                 builtins::call_native(self, func, this_arg, args, false)
             }
+            JsFunction::HostExt { fn_id, .. } => {
+                if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
+                    cb(self, this_arg, args, false)
+                } else {
+                    self.throw_type_error("Invalid host extension function");
+                    Err(JsThrow)
+                }
+            }
             JsFunction::Bound {
                 target,
                 bound_this,
@@ -4246,6 +5043,46 @@ impl Runtime {
                     } else {
                         res
                     }
+                }
+            }
+            JsFunction::HostExt {
+                fn_id,
+                is_constructor,
+                ..
+            } => {
+                if !is_constructor {
+                    self.throw_type_error("Host function is not a constructor");
+                    Err(JsThrow)
+                } else if let Some(&cb) = self.host_fns.get(fn_id.0 as usize) {
+                    let custom_nt = new_target.to_bits() != callee.to_bits();
+                    self.new_target_stack.push(new_target);
+                    let res = cb(self, JsValue::UNDEFINED, args, true);
+                    self.new_target_stack.pop();
+                    if let Ok(v) = res {
+                        if custom_nt && let Some(obj_ref) = v.as_object_ref() {
+                            if self.shadow.push(v).is_none() {
+                                self.throw_range_error("Maximum call stack size exceeded");
+                                Err(JsThrow)
+                            } else {
+                                match self.get_property_sym(new_target, SYM_PROTOTYPE) {
+                                    Ok(nt_proto) => {
+                                        if let Some(p_ref) = nt_proto.as_object_ref() {
+                                            self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                                        }
+                                        Ok(v)
+                                    }
+                                    Err(JsThrow) => Err(JsThrow),
+                                }
+                            }
+                        } else {
+                            Ok(v)
+                        }
+                    } else {
+                        res
+                    }
+                } else {
+                    self.throw_type_error("Invalid host extension constructor");
+                    Err(JsThrow)
                 }
             }
             JsFunction::Bound {
@@ -6381,12 +7218,165 @@ impl Runtime {
     }
 
     /// Drains all queued ECMAScript Promise microtask jobs in FIFO order, bounded
-    /// by `MAX_MICROTASKS_PER_TURN` to prevent infinite Promise self-requeue DoS.
+    /// by `MAX_MICROTASKS_PER_TURN` to prevent infinite Promise self-requeue or
+    /// looping checkpoint DoS without adding recursive stack frames.
     pub fn drain_microtasks(&mut self) {
         let mut executed = 0usize;
-        while let Some(job) = self.microtasks.pop_front() {
-            if executed >= MAX_MICROTASKS_PER_TURN {
-                self.microtasks.clear();
+        loop {
+            while let Some(job) = self.microtasks.pop_front() {
+                if executed >= MAX_MICROTASKS_PER_TURN {
+                    self.microtasks.clear();
+                    break;
+                }
+                executed += 1;
+                let saved_sp = self.shadow.sp();
+                let saved_exc = self.pending_exception;
+                if self.shadow.push(saved_exc).is_none() {
+                    self.shadow.pop_to(saved_sp);
+                    break;
+                }
+                self.pending_exception = JsValue::UNDEFINED;
+                match job {
+                    Microtask::ThenableJob {
+                        promise,
+                        thenable,
+                        then_fn,
+                    } => {
+                        if self.shadow.push(JsValue::from_object(promise)).is_none()
+                            || self.shadow.push(thenable).is_none()
+                            || self.shadow.push(then_fn).is_none()
+                        {
+                            self.shadow.pop_to(saved_sp);
+                            self.pending_exception = saved_exc;
+                            break;
+                        }
+                        let (res_fn, rej_fn) = self.create_resolving_functions(promise);
+                        if self.shadow.push(res_fn).is_none() || self.shadow.push(rej_fn).is_none()
+                        {
+                            self.shadow.pop_to(saved_sp);
+                            self.pending_exception = saved_exc;
+                            break;
+                        }
+                        if self
+                            .call_value(then_fn, thenable, &[res_fn, rej_fn])
+                            .is_err()
+                        {
+                            let err = self.pending_exception;
+                            self.pending_exception = JsValue::UNDEFINED;
+                            let _ = self.call_value(rej_fn, JsValue::UNDEFINED, &[err]);
+                        }
+                    }
+                    Microtask::Reaction { reaction, argument } => {
+                        let root_ok = self.shadow.push(argument).is_some()
+                            && self.shadow.push(reaction.handler).is_some()
+                            && self.shadow.push(reaction.resolve).is_some()
+                            && self.shadow.push(reaction.reject).is_some();
+                        if !root_ok {
+                            self.shadow.pop_to(saved_sp);
+                            self.pending_exception = saved_exc;
+                            break;
+                        }
+                        let (is_reject_out, out_val) = if reaction.handler.is_undefined() {
+                            (!reaction.is_fulfill, argument)
+                        } else {
+                            match self.call_value(reaction.handler, JsValue::UNDEFINED, &[argument])
+                            {
+                                Ok(v) => (false, v),
+                                Err(JsThrow) => {
+                                    let err = self.pending_exception;
+                                    self.pending_exception = JsValue::UNDEFINED;
+                                    (true, err)
+                                }
+                            }
+                        };
+                        if is_reject_out {
+                            if !reaction.reject.is_undefined() {
+                                let _ = self.call_value(
+                                    reaction.reject,
+                                    JsValue::UNDEFINED,
+                                    &[out_val],
+                                );
+                            }
+                        } else if !reaction.resolve.is_undefined() {
+                            let _ =
+                                self.call_value(reaction.resolve, JsValue::UNDEFINED, &[out_val]);
+                        }
+                    }
+                    Microtask::Callback(cb) => {
+                        if self.shadow.push(cb).is_none() {
+                            self.shadow.pop_to(saved_sp);
+                            self.pending_exception = saved_exc;
+                            break;
+                        }
+                        let _ = self.call_value(cb, JsValue::UNDEFINED, &[]);
+                        self.pending_exception = JsValue::UNDEFINED;
+                    }
+                    Microtask::FinalizationCleanup(fr_ref) => {
+                        if self.shadow.push(JsValue::from_object(fr_ref)).is_none() {
+                            self.shadow.pop_to(saved_sp);
+                            self.pending_exception = saved_exc;
+                            break;
+                        }
+                        loop {
+                            let next_item = if let ObjectKind::FinalizationRegistry(fr) =
+                                &mut self.heap.get_object_mut(fr_ref).kind
+                            {
+                                if let Some(pos) = fr.cells.iter().position(|c| c.target.is_none())
+                                {
+                                    let cell = fr.cells.remove(pos);
+                                    Some((fr.cleanup_callback, cell.held_value))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let Some((cb, held_val)) = next_item else {
+                                break;
+                            };
+                            let cell_sp = self.shadow.sp();
+                            if self.shadow.push(cb).is_none()
+                                || self.shadow.push(held_val).is_none()
+                            {
+                                self.shadow.pop_to(cell_sp);
+                                break;
+                            }
+                            let res = self.call_value(cb, JsValue::UNDEFINED, &[held_val]);
+                            self.shadow.pop_to(cell_sp);
+                            if res.is_err() {
+                                let exc = self.pending_exception;
+                                self.pending_exception = JsValue::UNDEFINED;
+                                let exc_sp = self.shadow.sp();
+                                let _ = self.shadow.push(exc);
+                                let msg = self.to_string_rust(exc).unwrap_or_else(|_| {
+                                    "Uncaught FinalizationRegistry error".to_owned()
+                                });
+                                self.shadow.pop_to(exc_sp);
+                                self.pending_exception = JsValue::UNDEFINED;
+                                crate::host::host_log(&format!(
+                                    "Uncaught in FinalizationRegistry: {msg}"
+                                ));
+                                let has_more = matches!(
+                                    &self.heap.get_object(fr_ref).kind,
+                                    ObjectKind::FinalizationRegistry(fr)
+                                        if fr.cells.iter().any(|c| c.target.is_none())
+                                );
+                                if has_more {
+                                    self.microtasks
+                                        .push_back(Microtask::FinalizationCleanup(fr_ref));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.shadow.pop_to(saved_sp);
+                self.pending_exception = saved_exc;
+            }
+            if executed >= MAX_MICROTASKS_PER_TURN
+                || self.host_hooks.on_checkpoint.is_none()
+                || self.in_checkpoint
+            {
                 break;
             }
             executed += 1;
@@ -6397,133 +7387,23 @@ impl Runtime {
                 break;
             }
             self.pending_exception = JsValue::UNDEFINED;
-            match job {
-                Microtask::ThenableJob {
-                    promise,
-                    thenable,
-                    then_fn,
-                } => {
-                    if self.shadow.push(JsValue::from_object(promise)).is_none()
-                        || self.shadow.push(thenable).is_none()
-                        || self.shadow.push(then_fn).is_none()
-                    {
-                        self.shadow.pop_to(saved_sp);
-                        self.pending_exception = saved_exc;
-                        break;
-                    }
-                    let (res_fn, rej_fn) = self.create_resolving_functions(promise);
-                    if self.shadow.push(res_fn).is_none() || self.shadow.push(rej_fn).is_none() {
-                        self.shadow.pop_to(saved_sp);
-                        self.pending_exception = saved_exc;
-                        break;
-                    }
-                    if self
-                        .call_value(then_fn, thenable, &[res_fn, rej_fn])
-                        .is_err()
-                    {
-                        let err = self.pending_exception;
-                        self.pending_exception = JsValue::UNDEFINED;
-                        let _ = self.call_value(rej_fn, JsValue::UNDEFINED, &[err]);
-                    }
-                }
-                Microtask::Reaction { reaction, argument } => {
-                    let root_ok = self.shadow.push(argument).is_some()
-                        && self.shadow.push(reaction.handler).is_some()
-                        && self.shadow.push(reaction.resolve).is_some()
-                        && self.shadow.push(reaction.reject).is_some();
-                    if !root_ok {
-                        self.shadow.pop_to(saved_sp);
-                        self.pending_exception = saved_exc;
-                        break;
-                    }
-                    let (is_reject_out, out_val) = if reaction.handler.is_undefined() {
-                        (!reaction.is_fulfill, argument)
-                    } else {
-                        match self.call_value(reaction.handler, JsValue::UNDEFINED, &[argument]) {
-                            Ok(v) => (false, v),
-                            Err(JsThrow) => {
-                                let err = self.pending_exception;
-                                self.pending_exception = JsValue::UNDEFINED;
-                                (true, err)
-                            }
-                        }
-                    };
-                    if is_reject_out {
-                        if !reaction.reject.is_undefined() {
-                            let _ =
-                                self.call_value(reaction.reject, JsValue::UNDEFINED, &[out_val]);
-                        }
-                    } else if !reaction.resolve.is_undefined() {
-                        let _ = self.call_value(reaction.resolve, JsValue::UNDEFINED, &[out_val]);
-                    }
-                }
-                Microtask::Callback(cb) => {
-                    if self.shadow.push(cb).is_none() {
-                        self.shadow.pop_to(saved_sp);
-                        self.pending_exception = saved_exc;
-                        break;
-                    }
-                    let _ = self.call_value(cb, JsValue::UNDEFINED, &[]);
-                    self.pending_exception = JsValue::UNDEFINED;
-                }
-                Microtask::FinalizationCleanup(fr_ref) => {
-                    if self.shadow.push(JsValue::from_object(fr_ref)).is_none() {
-                        self.shadow.pop_to(saved_sp);
-                        self.pending_exception = saved_exc;
-                        break;
-                    }
-                    loop {
-                        let next_item = if let ObjectKind::FinalizationRegistry(fr) =
-                            &mut self.heap.get_object_mut(fr_ref).kind
-                        {
-                            if let Some(pos) = fr.cells.iter().position(|c| c.target.is_none()) {
-                                let cell = fr.cells.remove(pos);
-                                Some((fr.cleanup_callback, cell.held_value))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        let Some((cb, held_val)) = next_item else {
-                            break;
-                        };
-                        let cell_sp = self.shadow.sp();
-                        if self.shadow.push(cb).is_none() || self.shadow.push(held_val).is_none() {
-                            self.shadow.pop_to(cell_sp);
-                            break;
-                        }
-                        let res = self.call_value(cb, JsValue::UNDEFINED, &[held_val]);
-                        self.shadow.pop_to(cell_sp);
-                        if res.is_err() {
-                            let exc = self.pending_exception;
-                            self.pending_exception = JsValue::UNDEFINED;
-                            let exc_sp = self.shadow.sp();
-                            let _ = self.shadow.push(exc);
-                            let msg = self.to_string_rust(exc).unwrap_or_else(|_| {
-                                "Uncaught FinalizationRegistry error".to_owned()
-                            });
-                            self.shadow.pop_to(exc_sp);
-                            self.pending_exception = JsValue::UNDEFINED;
-                            crate::host::host_log(&format!(
-                                "Uncaught in FinalizationRegistry: {msg}"
-                            ));
-                            let has_more = matches!(
-                                &self.heap.get_object(fr_ref).kind,
-                                ObjectKind::FinalizationRegistry(fr)
-                                    if fr.cells.iter().any(|c| c.target.is_none())
-                            );
-                            if has_more {
-                                self.microtasks
-                                    .push_back(Microtask::FinalizationCleanup(fr_ref));
-                            }
-                            break;
-                        }
-                    }
-                }
+            if self.run_checkpoint().is_err() {
+                let exc = self.pending_exception;
+                self.pending_exception = JsValue::UNDEFINED;
+                let exc_sp = self.shadow.sp();
+                let _ = self.shadow.push(exc);
+                let msg = self
+                    .to_string_rust(exc)
+                    .unwrap_or_else(|_| "Uncaught host checkpoint error".to_owned());
+                self.shadow.pop_to(exc_sp);
+                self.pending_exception = JsValue::UNDEFINED;
+                crate::host::host_log(&format!("Uncaught in host checkpoint: {msg}"));
             }
-            self.shadow.pop_to(saved_sp);
             self.pending_exception = saved_exc;
+            self.shadow.pop_to(saved_sp);
+            if self.microtasks.is_empty() {
+                break;
+            }
         }
         // ECMA-262 ClearKeptObjects at end of execution turn / job drain.
         self.kept_objects.clear();

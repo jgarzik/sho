@@ -878,13 +878,20 @@ pub extern "C" fn js_rt_new_object_shape(
         for i in 0..n {
             slots.push(rt.shadow.get(base + i));
         }
+        let shape = ShapeId(shape_id);
+        let has_index_props = rt.shapes.get(shape).props.iter().any(|p| {
+            rt.interner
+                .try_get(p.key)
+                .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
+        });
         let r = rt.heap.alloc_object(JsObject {
-            shape: ShapeId(shape_id),
+            shape,
             proto: Some(rt.intrinsics.object_proto),
             slots,
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
+            has_index_props,
             kind: ObjectKind::Ordinary,
             private_slots: None,
         });

@@ -24,11 +24,16 @@ Close remaining standard ECMAScript gaps so real-world Node.js packages and
 frameworks run unmodified:
 
 - **Standard built-ins and syntax:** Complete ES2020–ES2025 built-in methods
-  (`Promise.{allSettled,any,withResolvers,try}`, ES2023 immutable `Array` and
-  `TypedArray` methods `toSorted`/`toReversed`/`toSpliced`/`with`/`findLast`/
-  `findLastIndex`, `Object.groupBy`/`Map.groupBy`, ES2025 `Set` methods,
-  `Iterator` helpers, `ResizableArrayBuffer`, `Float16Array`, `Error` `cause`/
-  `isError`, and `RegExp` `escape`/modifiers/duplicate named groups).
+  (`Promise.{allSettled,any,withResolvers,try}`, ES2023 immutable `TypedArray`
+  methods `toSorted`/`toReversed`/`with`/`findLast`/`findLastIndex`,
+  `Object.groupBy`/`Map.groupBy`, ES2025 `Set` methods, `Iterator` helpers,
+  `ResizableArrayBuffer`, `Float16Array`, `Error` `cause`/`isError`, and
+  `RegExp` `escape`/modifiers/duplicate named groups).
+- **WebAssembly JS API `importObject` and ref lifecycle:** Complete JS-to-Wasm
+  `importObject` bridging (JS-function imports, shared `Memory`/`Table`/
+  `Global`), synthesized JS wrappers for unexported or GC'd `funcref` values,
+  and cross-store `externref` reclamation so long-lived sessions never retain
+  unreachable boxed JS values in the host store.
 - **Full standard Test262 gate:** Expand `tests/test262/manifest.txt` from the
   curated subset to the full standard ECMA-262 corpus (excluding Stage <4
   proposals), add `$262`/module/cross-realm harness support, and gate a ≥90%
@@ -70,7 +75,9 @@ Node.js core functionality, with Node-compatible defaults and opt-in
   `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `structuredClone`,
   `AbortController`/`AbortSignal`, `EventTarget`/`Event`, `performance.now()`,
   `crypto` (WebCrypto), `fetch`/`Headers`/`Request`/`Response`, Web Streams,
-  and `setImmediate`.
+  and `setImmediate`. Extend `HostClassOps` with a full `get_own_property`
+  descriptor hook when `Buffer`/`process.env` bindings require custom
+  `writable`/`enumerable`/`configurable` attributes without invoking `get`.
 - **Core `node:*` modules:**
   - Tier 1: `node:fs` (`fs/promises`, sync/async), `node:path`, `node:os`,
     `node:url`, `node:util`, `node:events` (`EventEmitter`), `node:buffer`,
@@ -142,8 +149,10 @@ Assemble the headless browser from modular `sho-kit` `.wasm` components (see
   testing).
 - **Web platform services:** `wasm/fetch` (HTTP/1.1, HTTP/2, TLS, CORS/CORB,
   cookies), `wasm/storage` (origin-partitioned `localStorage`, IndexedDB, HTTP
-  cache), `wasm/streams`, and Web IDL bindings coordinating JS wrapper identity
-  and GC roots.
+  cache), `wasm/streams`, Web IDL bindings coordinating JS wrapper identity and
+  GC roots, and same-origin multi-realm shared-heap support (`iframe` /
+  `DOMParser`, deferred from Stages 1–6 while `shojs` uses single-realm +
+  `ShadowRealm` isolation).
 - **`websho` browser controller and protocol:** Browsing contexts,
   site-per-process navigation, CSP, permissions, and a dedicated high-speed
   WebSocket + Protocol Buffers control protocol (defined by versioned `.proto`

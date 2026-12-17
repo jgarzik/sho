@@ -76,6 +76,34 @@ impl fmt::Display for Trap {
 
 impl std::error::Error for Trap {}
 
+impl Trap {
+    pub(crate) fn code(&self) -> TrapCode {
+        match self {
+            Self::Unreachable => TrapCode::Unreachable,
+            Self::MemoryOutOfBounds => TrapCode::MemoryOutOfBounds,
+            Self::IntegerDivideByZero => TrapCode::IntegerDivideByZero,
+            Self::IntegerOverflow => TrapCode::IntegerOverflow,
+            Self::InvalidConversionToInteger => TrapCode::InvalidConversionToInteger,
+            Self::UndefinedElement => TrapCode::UndefinedElement,
+            Self::UninitializedElement => TrapCode::UninitializedElement,
+            Self::IndirectCallTypeMismatch => TrapCode::IndirectCallTypeMismatch,
+            Self::CallStackExhausted => TrapCode::CallStackExhausted,
+            Self::OutOfFuel => TrapCode::OutOfFuel,
+            Self::Cancelled => TrapCode::Cancelled,
+            Self::NullExnReference => TrapCode::NullExnReference,
+            Self::NullReference => TrapCode::NullReference,
+            Self::NullFuncReference => TrapCode::NullFuncReference,
+            Self::NullStructReference => TrapCode::NullStructReference,
+            Self::NullArrayReference => TrapCode::NullArrayReference,
+            Self::NullI31Reference => TrapCode::NullI31Reference,
+            Self::CastFailure => TrapCode::CastFailure,
+            Self::ArrayOutOfBounds => TrapCode::ArrayOutOfBounds,
+            Self::UncaughtException(_) => TrapCode::UncaughtException,
+            Self::HostError(_) => TrapCode::HostError,
+        }
+    }
+}
+
 /// Numeric trap codes passed between JIT code, signal handlers, and Rust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]

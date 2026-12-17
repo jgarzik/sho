@@ -3084,26 +3084,156 @@ fn webassembly_js_api_backed_by_ring_enter() {
             g.value === 55 && +g === 55 && gi64.value === 99n && immutErr &&
             Object.prototype.toString.call(WebAssembly) === "[object WebAssembly]";
 
-        // 4. Table bounds checks + unsupported externref signature throws TypeError (no trap)
+        // 4. Table bounds checks + externref / funcref / multi-value / catchable traps + v128 TypeError
         let tblHugeErr = false;
         try { new WebAssembly.Table({ initial: 4e9, element: "anyfunc" }); } catch (e) { tblHugeErr = e instanceof RangeError; }
         let tblNegGrowErr = false;
         try { tbl.grow(-1); } catch (e) { tblNegGrowErr = e instanceof RangeError; }
         let tblHugeGrowErr = false;
         try { tbl.grow(4e9); } catch (e) { tblHugeGrowErr = e instanceof RangeError; }
+        let tblBadElemErr = false;
+        try { tbl.set(0, () => 1); } catch (e) { tblBadElemErr = e instanceof TypeError; }
 
-        // Valid module exporting `idRef(externref) -> externref` (0x6F).
+        // externref Table and Global (default ref.null extern -> JS `undefined`)
+        const extTbl = new WebAssembly.Table({ element: "externref", initial: 2, maximum: 4 });
+        const extTblInitUndef = extTbl.get(0) === undefined;
+        const extMarker = { tag: "dom-node" };
+        extTbl.set(0, extMarker);
+        extTbl.set(1, null);
+        extTbl.grow(1, "grown");
+        const extGlb = new WebAssembly.Global({ value: "externref", mutable: true });
+        const extGlbInitUndef = extGlb.value === undefined;
+        extGlb.value = extMarker;
+        const mutI64 = new WebAssembly.Global({ value: "i64", mutable: true });
+        let i64SetUndefErr = false;
+        try { mutI64.value = undefined; } catch (e) { i64SetUndefErr = e instanceof TypeError; }
+        const mutF64 = new WebAssembly.Global({ value: "f64", mutable: true }, 1.5);
+        mutF64.value = undefined;
+        const extObjOk =
+            extTblInitUndef &&
+            extTbl.get(0) === extMarker &&
+            extTbl.get(1) === null &&
+            extTbl.get(2) === "grown" &&
+            extGlbInitUndef &&
+            extGlb.value === extMarker &&
+            i64SetUndefErr &&
+            Number.isNaN(mutF64.value);
+
+        // Valid module exporting `idRef(externref) -> externref`, `isNull(externref) -> i32`,
+        // and `makeNull() -> externref` (verifying JS `null` <-> `ref.null extern`, JS `undefined` non-null).
         const extRefBytes = new Uint8Array([
             0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-            0x01, 0x06, 0x01, 0x60, 0x01, 0x6f, 0x01, 0x6f,
-            0x03, 0x02, 0x01, 0x00,
-            0x07, 0x09, 0x01, 0x05, 0x69, 0x64, 0x52, 0x65, 0x66, 0x00, 0x00,
-            0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
+            0x01, 0x0f, 0x03,
+              0x60, 0x01, 0x6f, 0x01, 0x6f,
+              0x60, 0x01, 0x6f, 0x01, 0x7f,
+              0x60, 0x00, 0x01, 0x6f,
+            0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+            0x07, 0x1d, 0x03,
+              0x05, 0x69, 0x64, 0x52, 0x65, 0x66, 0x00, 0x00,
+              0x06, 0x69, 0x73, 0x4e, 0x75, 0x6c, 0x6c, 0x00, 0x01,
+              0x08, 0x6d, 0x61, 0x6b, 0x65, 0x4e, 0x75, 0x6c, 0x6c, 0x00, 0x02,
+            0x0a, 0x11, 0x03,
+              0x04, 0x00, 0x20, 0x00, 0x0b,
+              0x05, 0x00, 0x20, 0x00, 0xd1, 0x0b,
+              0x04, 0x00, 0xd0, 0x6f, 0x0b,
         ]);
         const extInst = new WebAssembly.Instance(new WebAssembly.Module(extRefBytes));
-        let extTypeErr = false;
-        try { extInst.exports.idRef({}); } catch (e) { extTypeErr = e instanceof TypeError; }
-        const boundsOk = tblHugeErr && tblNegGrowErr && tblHugeGrowErr && extInst.exports.idRef.length === 1 && extTypeErr;
+        const extRoundTripOk =
+            extInst.exports.idRef.length === 1 &&
+            extInst.exports.idRef(extMarker) === extMarker &&
+            extInst.exports.idRef(null) === null &&
+            extInst.exports.idRef(undefined) === undefined &&
+            extInst.exports.idRef("hello") === "hello" &&
+            extInst.exports.isNull(null) === 1 &&
+            extInst.exports.isNull(undefined) === 0 &&
+            extInst.exports.isNull(extMarker) === 0 &&
+            extInst.exports.makeNull() === null;
+
+        // Untrusted user Wasm attempting to import `"env"::"memory"` MUST fail with LinkError.
+        const evilImportBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x02, 0x0f, 0x01,
+              0x03, 0x65, 0x6e, 0x76,
+              0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79,
+              0x02, 0x00, 0x01,
+        ]);
+        let envImportBlocked = false;
+        try {
+            new WebAssembly.Instance(new WebAssembly.Module(evilImportBytes));
+        } catch (e) {
+            envImportBlocked = e instanceof WebAssembly.LinkError;
+        }
+
+        // Valid module exporting `idFn(funcref) -> funcref` (0x70) + mutable global storing funcref across GC.
+        const fnRefBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x0e, 0x03,
+              0x60, 0x01, 0x70, 0x01, 0x70,
+              0x60, 0x01, 0x70, 0x00,
+              0x60, 0x00, 0x01, 0x70,
+            0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+            0x06, 0x06, 0x01, 0x70, 0x01, 0xd0, 0x70, 0x0b,
+            0x07, 0x17, 0x03,
+              0x04, 0x69, 0x64, 0x46, 0x6e, 0x00, 0x00,
+              0x05, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x00, 0x01,
+              0x04, 0x6c, 0x6f, 0x61, 0x64, 0x00, 0x02,
+            0x0a, 0x12, 0x03,
+              0x04, 0x00, 0x20, 0x00, 0x0b,
+              0x06, 0x00, 0x20, 0x00, 0x24, 0x00, 0x0b,
+              0x04, 0x00, 0x23, 0x00, 0x0b,
+        ]);
+        const fnInst = new WebAssembly.Instance(new WebAssembly.Module(fnRefBytes));
+        let fnBadArgErr = false;
+        try { fnInst.exports.idFn(() => 1); } catch (e) { fnBadArgErr = e instanceof TypeError; }
+        {
+            const ephemeralInst = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes));
+            fnInst.exports.store(ephemeralInst.exports.add);
+        }
+        for (let i = 0; i < 4000; i++) ({ k: i });
+        const loadedFn = fnInst.exports.load();
+        const fnRoundTripOk =
+            envImportBlocked &&
+            fnInst.exports.idFn(inst.exports.add) === inst.exports.add &&
+            fnInst.exports.idFn(null) === null &&
+            typeof loadedFn === "function" &&
+            loadedFn(19, 23) === 42 &&
+            fnBadArgErr;
+
+        // Multi-value return `(i32, externref) -> (externref, i32)` + catchable `unreachable` trap.
+        const mvTrapBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x0b, 0x02,
+              0x60, 0x02, 0x7f, 0x6f, 0x02, 0x6f, 0x7f,
+              0x60, 0x00, 0x00,
+            0x03, 0x03, 0x02, 0x00, 0x01,
+            0x07, 0x0f, 0x02,
+              0x04, 0x73, 0x77, 0x61, 0x70, 0x00, 0x00,
+              0x04, 0x62, 0x6f, 0x6f, 0x6d, 0x00, 0x01,
+            0x0a, 0x0c, 0x02,
+              0x06, 0x00, 0x20, 0x01, 0x20, 0x00, 0x0b,
+              0x03, 0x00, 0x00, 0x0b,
+        ]);
+        const mvInst = new WebAssembly.Instance(new WebAssembly.Module(mvTrapBytes));
+        const mvOut = mvInst.exports.swap(77, extMarker);
+        let trapCaught = false;
+        try { mvInst.exports.boom(); } catch (e) { trapCaught = e instanceof WebAssembly.RuntimeError; }
+        const mvTrapOk = Array.isArray(mvOut) && mvOut.length === 2 && mvOut[0] === extMarker && mvOut[1] === 77 && trapCaught;
+
+        // Unsupported v128 (0x7B) signature still throws TypeError explicitly.
+        const v128Bytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x06, 0x01, 0x60, 0x01, 0x7b, 0x01, 0x7b,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x08, 0x01, 0x04, 0x69, 0x64, 0x31, 0x32, 0x00, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b,
+        ]);
+        const v128Inst = new WebAssembly.Instance(new WebAssembly.Module(v128Bytes));
+        let v128TypeErr = false;
+        try { v128Inst.exports.id12(0); } catch (e) { v128TypeErr = e instanceof TypeError; }
+
+        const boundsOk =
+            tblHugeErr && tblNegGrowErr && tblHugeGrowErr && tblBadElemErr &&
+            extObjOk && extRoundTripOk && fnRoundTripOk && mvTrapOk && v128TypeErr;
 
         // 5. GC reclamation of unreachable WebAssembly.Module handles via OP_MODULE_UNLOAD
         //    (DEFAULT_MAX_DYNAMIC_MODULES = 256; allocating 300 ephemeral modules forces GC
@@ -4131,4 +4261,308 @@ fn external_review_updates_regressions() {
         "globalThis.__extReview()",
     ]);
     assert_eq!(replies[1], "[true,true,true,true,true,true]");
+}
+
+#[test]
+fn array_prototype_generic_array_like_methods() {
+    let reply = eval_one(
+        r#"
+        function sliceArgs() {
+            return Array.prototype.slice.call(arguments, 1);
+        }
+        const argsSlice = sliceArgs("drop", "keep1", "keep2");
+
+        // Plain array-like with holes (index 1 missing)
+        const sparseLike = { 0: "a", 2: "c", length: 3 };
+        const denseLike = { 0: 10, 1: 20, 2: 30, length: 3 };
+
+        // Read-only / iteration generics
+        const mapped = Array.prototype.map.call(sparseLike, (v, i) => `${i}:${v}`);
+        const filtered = Array.prototype.filter.call(denseLike, v => v >= 20);
+        const feSeen = [];
+        Array.prototype.forEach.call(sparseLike, (v, i) => feSeen.push(`${i}:${v}`));
+        const joined = Array.prototype.join.call(sparseLike, "-");
+        const idxOf = Array.prototype.indexOf.call(sparseLike, "c");
+        const idxHole = Array.prototype.indexOf.call(sparseLike, undefined);
+        const lastIdx = Array.prototype.lastIndexOf.call({ 0: "x", 1: "y", 2: "x", length: 3 }, "x");
+        const incHole = Array.prototype.includes.call(sparseLike, undefined);
+        const someOk = Array.prototype.some.call(denseLike, v => v === 20);
+        const everyOk = Array.prototype.every.call(denseLike, v => v >= 10);
+        const red = Array.prototype.reduce.call(denseLike, (a, b) => a + b);
+        const redR = Array.prototype.reduceRight.call({ 0: "a", 1: "b", 2: "c", length: 3 }, (a, b) => a + b);
+        const found = Array.prototype.find.call(denseLike, v => v > 15);
+        const foundIdx = Array.prototype.findIndex.call(denseLike, v => v > 15);
+        const foundLast = Array.prototype.findLast.call(denseLike, v => v < 25);
+        const foundLastIdx = Array.prototype.findLastIndex.call(denseLike, v => v < 25);
+        const atNeg = Array.prototype.at.call(denseLike, -1);
+        const flatRes = Array.prototype.flat.call({ 0: [1, 2], 1: [3], length: 2 });
+        const flatMapRes = Array.prototype.flatMap.call({ 0: 1, 1: 2, length: 2 }, x => [x, x * 10]);
+        const keysRes = Array.from(Array.prototype.keys.call(denseLike));
+        const valsRes = Array.from(Array.prototype.values.call(denseLike));
+        const entsRes = Array.from(Array.prototype.entries.call({ 0: "k", length: 1 }));
+
+        // Mutating generics
+        const pushObj = { 0: "a", length: 1 };
+        const pushLen = Array.prototype.push.call(pushObj, "b", "c");
+        const popped = Array.prototype.pop.call(pushObj);
+        const shifted = Array.prototype.shift.call(pushObj);
+        const unshiftLen = Array.prototype.unshift.call(pushObj, "x", "y");
+
+        const revObj = { 0: "a", 2: "c", length: 3 };
+        Array.prototype.reverse.call(revObj);
+        const revOk = revObj[0] === "c" && !(1 in revObj) && revObj[2] === "a";
+
+        const splObj = { 0: "a", 1: "b", 2: "c", 3: "d", length: 4 };
+        const splRemoved = Array.prototype.splice.call(splObj, 1, 2, "X");
+        const splOk =
+            splRemoved.join(",") === "b,c" &&
+            splObj.length === 3 &&
+            splObj[0] === "a" && splObj[1] === "X" && splObj[2] === "d" && !(3 in splObj);
+
+        const sortObj = { 0: 30, 1: 5, 2: 100, length: 3 };
+        Array.prototype.sort.call(sortObj, (a, b) => a - b);
+        const sortOk = sortObj[0] === 5 && sortObj[1] === 30 && sortObj[2] === 100;
+
+        const fillObj = { 0: 1, 1: 2, 2: 3, length: 3 };
+        Array.prototype.fill.call(fillObj, 9, 1, 3);
+        const fillOk = fillObj[0] === 1 && fillObj[1] === 9 && fillObj[2] === 9;
+
+        const cwObj = { 0: 1, 1: 2, 2: 3, 3: 4, 4: 5, length: 5 };
+        Array.prototype.copyWithin.call(cwObj, 0, 3, 5);
+        const cwOk = cwObj[0] === 4 && cwObj[1] === 5 && cwObj[2] === 3;
+
+        // ES2023 non-mutating copy generics
+        const toRev = Array.prototype.toReversed.call(denseLike);
+        const toSrt = Array.prototype.toSorted.call({ 0: 3, 1: 1, 2: 2, length: 3 }, (a, b) => a - b);
+        const toSpl = Array.prototype.toSpliced.call(denseLike, 1, 1, 99);
+        const withRes = Array.prototype.with.call(denseLike, -1, 77);
+
+        // Strings are array-like too (`Array.prototype.map/values.call("abc", ...)`).
+        const strMap = Array.prototype.map.call("abc", c => c.toUpperCase()).join("");
+        const strBoxIdx = new String("abc")["0"] === "a";
+        const strIter = Array.from(Array.prototype.values.call("abc")).join("");
+
+        // `sort` / `toSorted` never pass `undefined` to comparator and sort it to end.
+        let cmpSawUndef = false;
+        const undefSorted = [undefined, 3, 1, undefined, 2].sort((a, b) => {
+            if (a === undefined || b === undefined) cmpSawUndef = true;
+            return a - b;
+        });
+        const undefSortOk =
+            !cmpSawUndef &&
+            undefSorted.length === 5 &&
+            undefSorted[0] === 1 && undefSorted[1] === 2 && undefSorted[2] === 3 &&
+            undefSorted[3] === undefined && undefSorted[4] === undefined;
+
+        // `flat` honors Proxy IsArray and rejects exponential OOM bombs with RangeError.
+        const flatProxyOk = Array.prototype.flat.call([new Proxy([1, 2], {}), 3], 1).join(",") === "1,2,3";
+        let bomb = [1, 2];
+        for (let i = 0; i < 22; i++) bomb = [bomb, bomb];
+        let flatBombErr = false;
+        try { bomb.flat(Infinity); } catch (e) { flatBombErr = e instanceof RangeError; }
+
+        // Non-nullish primitive/object checks: null/undefined this throws TypeError.
+        let nullSliceErr = false;
+        try { Array.prototype.slice.call(null); } catch (e) { nullSliceErr = e instanceof TypeError; }
+
+        JSON.stringify({
+            argsSlice: argsSlice.join(","),
+            mapped: mapped.length === 3 && mapped[0] === "0:a" && !(1 in mapped) && mapped[2] === "2:c",
+            filtered: filtered.join(","),
+            feSeen: feSeen.join(","),
+            joined,
+            idxOf,
+            idxHole,
+            lastIdx,
+            incHole,
+            someOk,
+            everyOk,
+            red,
+            redR,
+            found,
+            foundIdx,
+            foundLast,
+            foundLastIdx,
+            atNeg,
+            flatRes: flatRes.join(","),
+            flatMapRes: flatMapRes.join(","),
+            keysRes: keysRes.join(","),
+            valsRes: valsRes.join(","),
+            entsRes: JSON.stringify(entsRes),
+            pushPopShiftUnshift:
+                pushLen === 3 && popped === "c" && shifted === "a" &&
+                unshiftLen === 3 && pushObj[0] === "x" && pushObj[1] === "y" && pushObj[2] === "b" && pushObj.length === 3,
+            revOk,
+            splOk,
+            sortOk,
+            fillOk,
+            cwOk,
+            toRev: toRev.join(","),
+            toSrt: toSrt.join(","),
+            toSpl: toSpl.join(","),
+            withRes: withRes.join(","),
+            strMap,
+            strBoxIdx,
+            strIter,
+            undefSortOk,
+            flatProxyOk,
+            flatBombErr,
+            nullSliceErr,
+        });
+        "#,
+    );
+    assert_eq!(
+        reply,
+        r#"{"argsSlice":"keep1,keep2","mapped":true,"filtered":"20,30","feSeen":"0:a,2:c","joined":"a--c","idxOf":2,"idxHole":-1,"lastIdx":2,"incHole":true,"someOk":true,"everyOk":true,"red":60,"redR":"cba","found":20,"foundIdx":1,"foundLast":20,"foundLastIdx":1,"atNeg":30,"flatRes":"1,2,3","flatMapRes":"1,10,2,20","keysRes":"0,1,2","valsRes":"10,20,30","entsRes":"[[0,\"k\"]]","pushPopShiftUnshift":true,"revOk":true,"splOk":true,"sortOk":true,"fillOk":true,"cwOk":true,"toRev":"30,20,10","toSrt":"1,2,3","toSpl":"10,99,30","withRes":"10,20,77","strMap":"ABC","strBoxIdx":true,"strIter":"abc","undefSortOk":true,"flatProxyOk":true,"flatBombErr":true,"nullSliceErr":true}"#
+    );
+}
+
+#[test]
+fn array_prototype_external_review_regressions() {
+    let reply = eval_one(
+        r#"
+        // #1: Real arrays over 1,000,000 elements work in slice/indexOf/includes/concat.
+        const big = [];
+        big[1000000] = 42;
+        const bigOk =
+            big.length === 1000001 &&
+            big.slice(999999, 1000001).length === 2 &&
+            big.indexOf(42) === 1000000 &&
+            big.includes(42) === true &&
+            [].concat(big, [99]).length === 1000002;
+
+        // #2: 500x repeated slice() and flat() on 100k-element array triggers GC instead of OOM.
+        const hundredK = new Array(100000);
+        hundredK[0] = 1;
+        hundredK[99999] = 2;
+        let sliceCount = 0;
+        for (let i = 0; i < 250; i++) {
+            const s = hundredK.slice();
+            if (s.length === 100000) sliceCount++;
+        }
+        let flatCount = 0;
+        for (let i = 0; i < 250; i++) {
+            const f = hundredK.flat(1);
+            if (f.length === 100000) flatCount++;
+        }
+        const gcRepeatOk = sliceCount === 250 && flatCount === 250;
+
+        // #3: Large sparse arrays never intern holes or crash on indexOf/shift/splice/concat/pop.
+        const sp = [];
+        sp[900000] = 1;
+        const spIdx = sp.indexOf(7);
+        const spConcatLen = [].concat(sp).length;
+        const spShift = sp.shift();
+        const spSplice = sp.splice(0, 1);
+        const spPop = sp.pop();
+        const sparseOk =
+            spIdx === -1 &&
+            spConcatLen === 900001 &&
+            spShift === undefined &&
+            spSplice.length === 1 &&
+            !(0 in spSplice) &&
+            spPop === 1;
+
+        // #12: Array methods on a Proxy over an Array mutate target properly.
+        const targetArr = [1, 2];
+        const proxied = new Proxy(targetArr, {});
+        const pLen = proxied.push(3, 4);
+        const pPop = proxied.pop();
+        const pShift = proxied.shift();
+        const pUnshift = proxied.unshift(10);
+        const pSpl = proxied.splice(1, 1, 20, 21);
+        const proxyArrOk =
+            pLen === 4 &&
+            pPop === 4 &&
+            pShift === 1 &&
+            pUnshift === 3 &&
+            pSpl.join(",") === "2" &&
+            targetArr.join(",") === "10,20,21,3";
+
+        // 200-level deep flat(Infinity) succeeds without hitting a 128-level recursion cap.
+        let deep = [42];
+        for (let i = 0; i < 200; i++) deep = [deep];
+        const deepFlatOk = deep.flat(Infinity).join(",") === "42";
+
+        // `Array.prototype.fill.call("abc", "x")` throws TypeError in strict mode.
+        let fillStrErr = false;
+        try { Array.prototype.fill.call("abc", "x"); } catch (e) { fillStrErr = e instanceof TypeError; }
+
+        // GC rooting during sort comparator & reverse getter/setter under allocation pressure.
+        const sortItems = [];
+        for (let i = 30; i >= 1; i--) sortItems.push({ v: i, s: "item_" + i });
+        sortItems.sort((a, b) => {
+            for (let k = 0; k < 20; k++) ({ junk: k });
+            return a.v - b.v;
+        });
+        const sortGcOk = sortItems[0].s === "item_1" && sortItems[29].s === "item_30";
+
+        let revStore = [{ id: "a" }, { id: "b" }];
+        const revObj = {
+            length: 2,
+            get 0() { return revStore[0]; },
+            set 0(v) { for (let k = 0; k < 500; k++) ({ junk: k }); revStore[0] = v; },
+            get 1() { return revStore[1]; },
+            set 1(v) { revStore[1] = v; },
+        };
+        Array.prototype.reverse.call(revObj);
+        const revGcOk = revStore[0].id === "b" && revStore[1].id === "a";
+
+        JSON.stringify({
+            bigOk,
+            gcRepeatOk,
+            sparseOk,
+            proxyArrOk,
+            deepFlatOk,
+            fillStrErr,
+            sortGcOk,
+            revGcOk,
+        });
+        "#,
+    );
+    assert_eq!(
+        reply,
+        r#"{"bigOk":true,"gcRepeatOk":true,"sparseOk":true,"proxyArrOk":true,"deepFlatOk":true,"fillStrErr":true,"sortGcOk":true,"revGcOk":true}"#
+    );
+}
+
+#[test]
+fn object_own_keys_linear_time_and_index_order() {
+    let reply = eval_one(
+        r#"
+        // #11: O(N) Object.keys / Object.getOwnPropertyNames / Reflect.ownKeys / spread on 2,000 keys.
+        const big = {};
+        for (let i = 0; i < 2000; i++) big["k" + i] = i;
+        const ks = Object.keys(big);
+        const names = Object.getOwnPropertyNames(big);
+        const own = Reflect.ownKeys(big);
+        const cloned = { ...big };
+        const linearOk =
+            ks.length === 2000 &&
+            ks[0] === "k0" &&
+            ks[1999] === "k1999" &&
+            names.length === 2000 &&
+            own.length === 2000 &&
+            cloned.k0 === 0 &&
+            cloned.k1999 === 1999;
+
+        // Mixed array indices (dense + accessor on hole) + string + symbol stay in ECMA-262 order.
+        const sym = Symbol("s");
+        const arr = [10, , 30];
+        Object.defineProperty(arr, "1", { get() { return 20; }, enumerable: true });
+        arr.extra = 40;
+        arr[sym] = 50;
+        const arrOwn = Reflect.ownKeys(arr);
+        const orderOk =
+            arrOwn[0] === "0" &&
+            arrOwn[1] === "1" &&
+            arrOwn[2] === "2" &&
+            arrOwn[3] === "length" &&
+            arrOwn[4] === "extra" &&
+            arrOwn[5] === sym;
+
+        JSON.stringify({ linearOk, orderOk });
+        "#,
+    );
+    assert_eq!(reply, r#"{"linearOk":true,"orderOk":true}"#);
 }
