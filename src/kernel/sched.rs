@@ -1,0 +1,939 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Scheduler & worker `io_uring` engine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SchedState {
+    Runnable,
+    Running,
+    Blocking,
+    NotifiedWhileBlocking,
+    Parked,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum YieldReason {
+    None,
+    Preempt,
+    Blocked,
+    Finished,
+}
+
+pub(super) struct DomainExec {
+    pub(super) entry_export: String,
+    pub(super) args: Vec<Val>,
+    pub(super) instance: Box<Instance>,
+    pub(super) trap_frame_ptr: *mut TrapFrame,
+    pub(super) stack: FiberStack,
+    pub(super) saved_rsp: usize,
+    pub(super) worker_sched_rsp: usize,
+    pub(super) started: bool,
+    pub(super) yield_reason: YieldReason,
+    pub(super) yields: u64,
+    pub(super) outcome: Option<Result<Vec<Val>, Trap>>,
+    pub(super) caps: Arc<Mutex<CapTable>>,
+    pub(super) logs: Arc<Mutex<LogBuffer>>,
+    pub(super) ring_state: Arc<Mutex<DomainRingState>>,
+    pub(super) dynamic_code: Arc<Mutex<DomainDynamicCodeState>>,
+    pub(super) _cancelled: Arc<AtomicBool>,
+}
+
+/// RAII raw-pointer owner for a heap-allocated [`DomainExec`].
+pub(super) struct RawDomainExec(NonNull<DomainExec>);
+
+// SAFETY: Exclusively owns its `DomainExec` allocation and is transferred
+// between worker threads only while the fiber is suspended.
+unsafe impl Send for RawDomainExec {}
+
+impl RawDomainExec {
+    pub(super) fn new(exec: DomainExec) -> Self {
+        let ptr = Box::into_raw(Box::new(exec));
+        // SAFETY: `Box::into_raw` is always non-null.
+        Self(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    #[inline]
+    pub(super) fn as_ptr(&self) -> *mut DomainExec {
+        self.0.as_ptr()
+    }
+
+    /// Reclaims the owned `Box<DomainExec>` once the fiber has never started or
+    /// has completely finished (zero suspended references remain).
+    ///
+    /// # Safety
+    /// Caller guarantees no fiber frame or TLS pointer holds any reference into
+    /// this `DomainExec`.
+    pub(super) unsafe fn into_box(self) -> Box<DomainExec> {
+        let ptr = self.0.as_ptr();
+        std::mem::forget(self);
+        // SAFETY: Allocated via `Box::into_raw`; exclusive ownership guaranteed.
+        unsafe { Box::from_raw(ptr) }
+    }
+}
+
+impl Drop for RawDomainExec {
+    fn drop(&mut self) {
+        // SAFETY: Allocated via `Box::into_raw`; dropped only during teardown
+        // after no suspended fiber references remain.
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+    }
+}
+
+pub(super) struct DomainSlot {
+    pub(super) id: DomainId,
+    pub(super) home_worker: usize,
+    pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) state: Mutex<SchedState>,
+    pub(super) exec: Mutex<Option<RawDomainExec>>,
+    pub(super) completion: Arc<(Mutex<DomainCompletion>, Condvar)>,
+}
+
+pub(super) struct TimerEntry {
+    pub(super) deadline: Instant,
+    pub(super) seq: u64,
+    pub(super) slot: Weak<DomainSlot>,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+pub(super) struct WorkerQueue {
+    pub(super) local: Mutex<VecDeque<Arc<DomainSlot>>>,
+    /// Pending `io_id`s to cancel on this worker's single-issuer `IoUring`.
+    pub(super) pending_cancels: Mutex<Vec<u64>>,
+    /// `false = running`, `true = armed to sleep in io_uring_enter`.
+    pub(super) sleeping: AtomicBool,
+    /// Worker's `io_uring` fd published on thread startup; kept alive until `KernelShared` drops.
+    pub(super) ring_fd: OnceLock<Arc<IoUringFd>>,
+}
+
+pub(super) struct KernelShared {
+    pub(super) workers: Vec<WorkerQueue>,
+    pub(super) live_domains: Mutex<HashMap<DomainId, Arc<DomainSlot>>>,
+    pub(super) timers: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
+    pub(super) next_timer_seq: AtomicU64,
+    pub(super) next_io_id: AtomicU64,
+    pub(super) fs_blocking_pool: OnceLock<BlockingPool>,
+    pub(super) dns_blocking_pool: OnceLock<BlockingPool>,
+    pub(super) shutdown: AtomicBool,
+    pub(super) next_domain_id: AtomicU64,
+}
+
+impl KernelShared {
+    pub(super) fn alloc_io_id(&self) -> u64 {
+        let seq = self.next_io_id.fetch_add(1, Ordering::Relaxed);
+        WORKER_IO_TAG_BASE | (seq & ((1u64 << 61) - 1))
+    }
+
+    pub(super) fn request_io_cancel(&self, owner_worker: usize, io_id: u64) {
+        if let Some(w) = self.workers.get(owner_worker) {
+            lock_unpoisoned(&w.pending_cancels).push(io_id);
+            let _ = self.wake_worker(owner_worker);
+        }
+    }
+
+    pub(super) fn blocking_pool(&self, kind: BlockingPoolKind) -> &BlockingPool {
+        match kind {
+            BlockingPoolKind::Fs => self
+                .fs_blocking_pool
+                .get_or_init(|| BlockingPool::new("sho-fs-helper", self.workers.len())),
+            BlockingPoolKind::Dns => self
+                .dns_blocking_pool
+                .get_or_init(|| BlockingPool::new("sho-dns-helper", self.workers.len())),
+        }
+    }
+
+    pub(super) fn wake_worker(&self, idx: usize) -> bool {
+        if let Some(fd) = self.workers[idx].ring_fd.get() {
+            send_msg_ring_wakeup(fd.as_raw_fd(), 0, WORKER_WAKE_TAG)
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn wake_any_sleeping_worker(&self, preferred: usize) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let n = self.workers.len();
+        for offset in 0..n {
+            let idx = (preferred + offset) % n;
+            if self.workers[idx]
+                .sleeping
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                if self.wake_worker(idx) {
+                    return;
+                }
+                // Wakeup delivery failed; restore `sleeping` and try another worker.
+                self.workers[idx].sleeping.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub(super) fn wake_all_workers(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for idx in 0..self.workers.len() {
+            self.workers[idx].sleeping.store(false, Ordering::SeqCst);
+            let _ = self.wake_worker(idx);
+        }
+    }
+
+    pub(super) fn enqueue(&self, slot: Arc<DomainSlot>) {
+        let home = slot.home_worker % self.workers.len();
+        lock_unpoisoned(&self.workers[home].local).push_back(slot);
+        self.wake_any_sleeping_worker(home);
+    }
+
+    /// Re-enqueues a domain onto the currently awake `current_worker` after a
+    /// fuel preemption or immediate self-wakeup. Only wakes an idle sibling
+    /// worker when another runnable domain is also queued alongside `slot`.
+    pub(super) fn enqueue_preempted(&self, current_worker: usize, slot: Arc<DomainSlot>) {
+        let idx = current_worker % self.workers.len();
+        let queued = {
+            let mut q = lock_unpoisoned(&self.workers[idx].local);
+            q.push_back(slot);
+            q.len()
+        };
+        if queued > 1 {
+            self.wake_any_sleeping_worker(idx);
+        }
+    }
+
+    pub(super) fn arm_timer(&self, deadline: Instant, slot: &Arc<DomainSlot>) {
+        let seq = self.next_timer_seq.fetch_add(1, Ordering::Relaxed);
+        let became_earliest = {
+            let mut heap = lock_unpoisoned(&self.timers);
+            let prev_earliest = heap.peek().map(|r| r.0.deadline);
+            heap.push(Reverse(TimerEntry {
+                deadline,
+                seq,
+                slot: Arc::downgrade(slot),
+            }));
+            prev_earliest.is_none_or(|d| deadline < d)
+        };
+        if became_earliest {
+            self.wake_any_sleeping_worker(slot.home_worker % self.workers.len());
+        }
+    }
+
+    pub(super) fn fire_expired_timers(&self, now: Instant) -> Option<Duration> {
+        let mut to_wake = Vec::new();
+        let next_dur = {
+            let mut heap = lock_unpoisoned(&self.timers);
+            loop {
+                let Some(top) = heap.peek() else {
+                    break None;
+                };
+                if top.0.deadline <= now {
+                    let entry = heap.pop().expect("checked peek").0;
+                    if let Some(slot) = entry.slot.upgrade() {
+                        to_wake.push(slot);
+                    }
+                } else if top.0.slot.strong_count() == 0 {
+                    let _ = heap.pop();
+                } else {
+                    break Some(top.0.deadline.saturating_duration_since(now));
+                }
+            }
+        };
+        for slot in to_wake {
+            self.wake_domain(&slot);
+        }
+        next_dur
+    }
+
+    pub(super) fn wake_domain(&self, slot: &Arc<DomainSlot>) {
+        let should_enqueue = {
+            let mut st = lock_unpoisoned(&slot.state);
+            match *st {
+                SchedState::Blocking => {
+                    *st = SchedState::NotifiedWhileBlocking;
+                    false
+                }
+                SchedState::Parked => {
+                    *st = SchedState::Runnable;
+                    true
+                }
+                SchedState::Runnable
+                | SchedState::Running
+                | SchedState::NotifiedWhileBlocking
+                | SchedState::Finished => false,
+            }
+        };
+        if should_enqueue {
+            self.enqueue(Arc::clone(slot));
+        }
+    }
+
+    pub(super) fn pop_or_steal(&self, worker_id: usize) -> Option<Arc<DomainSlot>> {
+        if let Some(d) = lock_unpoisoned(&self.workers[worker_id].local).pop_front() {
+            return Some(d);
+        }
+        let n = self.workers.len();
+        for offset in 1..n {
+            let victim = (worker_id + offset) % n;
+            if let Ok(mut q) = self.workers[victim].local.try_lock()
+                && let Some(d) = q.pop_back()
+            {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    pub(super) fn has_any_runnable(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|w| !lock_unpoisoned(&w.local).is_empty())
+    }
+
+    pub(super) fn has_live_domains(&self) -> bool {
+        !lock_unpoisoned(&self.live_domains).is_empty()
+    }
+}
+
+pub(super) struct ActiveFiberCtx {
+    pub(super) exec_ptr: *mut DomainExec,
+    pub(super) slot: Arc<DomainSlot>,
+    pub(super) shared: Arc<KernelShared>,
+    pub(super) worker_io: *mut WorkerIoCtx,
+}
+
+thread_local! {
+    pub(super) static ACTIVE_FIBER: std::cell::RefCell<Option<ActiveFiberCtx>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) struct ActiveFiberGuard {
+    pub(super) prev: Option<ActiveFiberCtx>,
+}
+
+impl ActiveFiberGuard {
+    #[inline(never)]
+    pub(super) fn activate(ctx: ActiveFiberCtx) -> Self {
+        let prev = ACTIVE_FIBER.with(|cell| cell.borrow_mut().replace(ctx));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveFiberGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_FIBER.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+#[inline(never)]
+pub(super) fn current_fiber_yield(reason: YieldReason) -> bool {
+    let maybe_ptrs = ACTIVE_FIBER.with(|cell| {
+        let borrow = cell.borrow();
+        let ctx = borrow.as_ref()?;
+        let exec_ptr = ctx.exec_ptr;
+        // SAFETY: Touch ONLY scheduler-owned fields via raw field pointers.
+        unsafe {
+            (*exec_ptr).yield_reason = reason;
+            (*exec_ptr).yields += 1;
+            Some((&raw mut (*exec_ptr).saved_rsp, (*exec_ptr).worker_sched_rsp))
+        }
+    });
+    let Some((save_rsp_ptr, sched_rsp)) = maybe_ptrs else {
+        return false;
+    };
+    // SAFETY: Switching back to the owning worker's scheduler stack.
+    unsafe { fiber_switch(save_rsp_ptr, sched_rsp) };
+    true
+}
+
+unsafe extern "C" fn kernel_fuel_yield_hook(_ctx: *mut VmCtx) {
+    let _ = current_fiber_yield(YieldReason::Preempt);
+}
+
+#[inline(never)]
+pub(super) unsafe fn run_fiber_body(exec_ptr: *mut DomainExec) {
+    // SAFETY: Fiber exclusively owns `entry_export`, `args`, `instance`, `outcome`.
+    let (export, args, instance) = unsafe {
+        let export = std::mem::take(&mut (*exec_ptr).entry_export);
+        let args = std::mem::take(&mut (*exec_ptr).args);
+        let instance = &mut (*exec_ptr).instance;
+        (export, args, instance)
+    };
+    let res = match instance.run_start() {
+        Ok(()) => match instance.call(&export, &args) {
+            Ok(vals) => Ok(vals),
+            Err(LinkError::Trap(t)) => Err(t),
+            Err(other) => Err(Trap::HostError(other.to_string())),
+        },
+        Err(t) => Err(t),
+    };
+    // SAFETY: Fiber exclusively owns `outcome` until `fiber_switch` signals `Finished`.
+    unsafe { (*exec_ptr).outcome = Some(res) };
+}
+
+extern "C" fn fiber_entry(arg: *mut u8) -> ! {
+    let exec_ptr = arg.cast::<DomainExec>();
+    // SAFETY: `exec_ptr` points to the heap-pinned `RawDomainExec` owned exclusively while running.
+    unsafe { run_fiber_body(exec_ptr) };
+    // SAFETY: Switch back to the scheduler worker for teardown; never resumed.
+    unsafe {
+        (*exec_ptr).yield_reason = YieldReason::Finished;
+        fiber_switch(&raw mut (*exec_ptr).saved_rsp, (*exec_ptr).worker_sched_rsp);
+    }
+    unreachable!("completed fiber resumed");
+}
+
+/// Multi-domain preemptive per-core SMP WebAssembly microkernel backed by Linux
+/// 6.1+ `io_uring`.
+pub struct Kernel {
+    pub(super) shared: Arc<KernelShared>,
+    pub(super) threads: Vec<JoinHandle<()>>,
+}
+
+impl Kernel {
+    /// Starts a kernel with `num_workers` per-core SMP worker threads.
+    pub fn new(num_workers: usize) -> Self {
+        install_signal_handler().expect("install SIGSEGV trap handler");
+        let count = num_workers.max(1);
+        let workers = (0..count)
+            .map(|_| WorkerQueue {
+                local: Mutex::new(VecDeque::new()),
+                pending_cancels: Mutex::new(Vec::new()),
+                sleeping: AtomicBool::new(false),
+                ring_fd: OnceLock::new(),
+            })
+            .collect();
+        let shared = Arc::new(KernelShared {
+            workers,
+            live_domains: Mutex::new(HashMap::new()),
+            timers: Mutex::new(BinaryHeap::new()),
+            next_timer_seq: AtomicU64::new(1),
+            next_io_id: AtomicU64::new(1),
+            fs_blocking_pool: OnceLock::new(),
+            dns_blocking_pool: OnceLock::new(),
+            shutdown: AtomicBool::new(false),
+            next_domain_id: AtomicU64::new(1),
+        });
+
+        let ready = Arc::new(Barrier::new(count + 1));
+        let mut threads = Vec::with_capacity(count);
+        for worker_id in 0..count {
+            let shared_clone = Arc::clone(&shared);
+            let ready_clone = Arc::clone(&ready);
+            let handle = thread::Builder::new()
+                .name(format!("sho-worker-{worker_id}"))
+                .spawn(move || worker_loop(worker_id, shared_clone, ready_clone))
+                .expect("spawn kernel worker thread");
+            threads.push(handle);
+        }
+        // Wait until every worker thread has initialized its `io_uring` fd.
+        ready.wait();
+
+        Self { shared, threads }
+    }
+
+    /// Creates a kernel sized to the host's available CPU parallelism.
+    pub fn with_host_cpus() -> Self {
+        let cpus = thread::available_parallelism().map_or(1, usize::from);
+        Self::new(cpus)
+    }
+
+    /// Creates a connected bounded IPC `(sender, receiver)` endpoint pair.
+    pub fn create_channel(
+        &self,
+        max_messages: usize,
+        max_bytes: usize,
+    ) -> (ChannelEndpoint, ChannelEndpoint) {
+        ChannelEndpoint::pair(max_messages, max_bytes)
+    }
+
+    /// Spawns a new isolated WASM domain on the SMP scheduler.
+    pub fn spawn(&self, spec: DomainSpec) -> Result<DomainHandle, LinkError> {
+        let id = DomainId(self.shared.next_domain_id.fetch_add(1, Ordering::Relaxed));
+        let home_worker = (id.0 as usize) % self.shared.workers.len();
+
+        let caps = Arc::new(Mutex::new(spec.caps));
+        let logs = Arc::new(Mutex::new(LogBuffer::new(
+            spec.max_log_message_bytes,
+            spec.max_log_total_bytes,
+            spec.max_log_entries,
+            spec.log_sink,
+        )));
+        let ring_state = Arc::new(Mutex::new(DomainRingState::default()));
+        let dynamic_code = Arc::new(Mutex::new(DomainDynamicCodeState::new(
+            spec.max_dynamic_modules,
+            spec.max_dynamic_module_bytes,
+            spec.max_dynamic_code_bytes,
+            spec.max_dynamic_instances,
+            spec.max_dynamic_instance_bytes,
+        )));
+
+        for (mod_name, _) in &spec.linked_modules {
+            if mod_name == "sho" {
+                return Err(LinkError::ReservedModuleName(mod_name.clone()));
+            }
+        }
+
+        let mut imports = spec.extra_imports;
+        register_kernel_abi(
+            &mut imports,
+            Arc::clone(&caps),
+            Arc::clone(&logs),
+            Arc::clone(&ring_state),
+            Arc::clone(&dynamic_code),
+        );
+
+        let mut instance = if spec.linked_modules.is_empty() {
+            Instance::instantiate_unstarted(spec.module, &imports, spec.config)?
+        } else {
+            Instance::instantiate_unstarted_with_links(
+                spec.module,
+                &spec.linked_modules,
+                imports,
+                spec.config,
+            )?
+        };
+        let stack = FiberStack::new(spec.stack_bytes).map_err(LinkError::Memory)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        instance.set_stack_bounds(stack.bounds());
+        instance.set_fuel_yield_hook(Some(kernel_fuel_yield_hook), std::ptr::null_mut());
+        instance.set_cancelled_flag(Arc::as_ptr(&cancelled));
+        let trap_frame_ptr = instance.trap_frame_ptr();
+
+        let exec = RawDomainExec::new(DomainExec {
+            entry_export: spec.entry_export,
+            args: spec.args,
+            instance,
+            trap_frame_ptr,
+            stack,
+            saved_rsp: 0,
+            worker_sched_rsp: 0,
+            started: false,
+            yield_reason: YieldReason::None,
+            yields: 0,
+            outcome: None,
+            caps,
+            logs,
+            ring_state,
+            dynamic_code,
+            _cancelled: Arc::clone(&cancelled),
+        });
+        let exec_raw = exec.as_ptr();
+        // SAFETY: `exec_raw` is exclusively owned here before publishing `slot`.
+        unsafe {
+            let saved = (*exec_raw)
+                .stack
+                .init_frame(fiber_entry, exec_raw.cast::<u8>());
+            (*exec_raw).saved_rsp = saved;
+        }
+
+        let completion = Arc::new((
+            Mutex::new(DomainCompletion {
+                outcome: None,
+                ring_waiters: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let slot = Arc::new(DomainSlot {
+            id,
+            home_worker,
+            cancelled,
+            state: Mutex::new(SchedState::Runnable),
+            exec: Mutex::new(Some(exec)),
+            completion: Arc::clone(&completion),
+        });
+
+        lock_unpoisoned(&self.shared.live_domains).insert(id, Arc::clone(&slot));
+        let handle = DomainHandle {
+            id,
+            slot: Arc::downgrade(&slot),
+            shared: Arc::downgrade(&self.shared),
+            completion,
+        };
+        self.shared.enqueue(slot);
+        Ok(handle)
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        let live: Vec<Arc<DomainSlot>> = lock_unpoisoned(&self.shared.live_domains)
+            .values()
+            .cloned()
+            .collect();
+        for slot in &live {
+            slot.cancelled.store(true, Ordering::SeqCst);
+            self.shared.wake_domain(slot);
+        }
+        self.shared.wake_all_workers();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+        if let Some(pool) = self.shared.fs_blocking_pool.get() {
+            pool.shutdown(false);
+        }
+        // Detach DNS helper threads on shutdown so a hung libc `getaddrinfo`
+        // lookup never deadlocks `Kernel::drop`.
+        if let Some(pool) = self.shared.dns_blocking_pool.get() {
+            pool.shutdown(true);
+        }
+    }
+}
+
+pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Arc<Barrier>) {
+    ensure_thread_alt_stack().expect("install worker alternate signal stack");
+    let ring = IoUring::new(256).expect("setup worker io_uring (Linux 6.1+)");
+    let _ = shared.workers[worker_id].ring_fd.set(ring.fd_handle());
+    let mut io_ctx = WorkerIoCtx::new(worker_id, ring);
+    ready.wait();
+
+    let mut timer_seq: u64 = 1;
+    loop {
+        io_ctx.drain_pending_cancels(&shared);
+        let _ = io_ctx.ring.flush_deferred();
+        io_ctx.drain_cqes(&shared);
+        let _ = shared.fire_expired_timers(Instant::now());
+
+        if let Some(slot) = shared.pop_or_steal(worker_id) {
+            run_domain_slice(&shared, &mut io_ctx, slot);
+            continue;
+        }
+
+        // Drain stale wakeups/completions BEFORE arming `sleeping = true` so no
+        // wakeup arriving after `sleeping = true` can ever be dropped.
+        let _ = io_ctx.ring.flush_deferred();
+        io_ctx.drain_cqes(&shared);
+
+        shared.workers[worker_id]
+            .sleeping
+            .store(true, Ordering::SeqCst);
+        if !lock_unpoisoned(&shared.workers[worker_id].pending_cancels).is_empty() {
+            shared.workers[worker_id]
+                .sleeping
+                .store(false, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(slot) = shared.pop_or_steal(worker_id) {
+            shared.workers[worker_id]
+                .sleeping
+                .store(false, Ordering::Relaxed);
+            run_domain_slice(&shared, &mut io_ctx, slot);
+            continue;
+        }
+        if shared.shutdown.load(Ordering::SeqCst) && !shared.has_live_domains() {
+            shared.workers[worker_id]
+                .sleeping
+                .store(false, Ordering::Relaxed);
+            io_ctx.drain_all_on_shutdown(&shared);
+            return;
+        }
+        let next_timer = shared.fire_expired_timers(Instant::now());
+        if shared.has_any_runnable() {
+            shared.workers[worker_id]
+                .sleeping
+                .store(false, Ordering::Relaxed);
+            continue;
+        }
+
+        if io_ctx.ring.has_cqe() {
+            shared.workers[worker_id]
+                .sleeping
+                .store(false, Ordering::Relaxed);
+            io_ctx.drain_cqes(&shared);
+            continue;
+        }
+
+        // Flush any previously staged SQEs before pushing a stack-local timeout
+        // so `discard_unsubmitted()` only ever rewinds `ts` and the SQ has space.
+        let _ = io_ctx.ring.submit();
+
+        let ts;
+        let armed_timer_tag = if let Some(dur) = next_timer {
+            ts = KernelTimespec::from_duration(dur);
+            let tag = WORKER_TIMER_TAG_BASE | timer_seq;
+            timer_seq = timer_seq.wrapping_add(1);
+            // SAFETY: `ts` stays alive on stack through `submit_and_wait(1)`.
+            if unsafe { io_ctx.ring.push_timeout(&raw const ts, 1, 0, tag) }.is_ok() {
+                Some(tag)
+            } else {
+                // Never sleep indefinitely when a timer is pending and SQ is full:
+                // flush/drain completions and retry on the next loop iteration.
+                shared.workers[worker_id]
+                    .sleeping
+                    .store(false, Ordering::Relaxed);
+                let _ = io_ctx.ring.submit();
+                let _ = io_ctx.ring.flush_deferred();
+                io_ctx.drain_cqes(&shared);
+                continue;
+            }
+        } else {
+            None
+        };
+
+        if io_ctx.ring.submit_and_wait(1).is_err() {
+            io_ctx.ring.discard_unsubmitted();
+        }
+        shared.workers[worker_id]
+            .sleeping
+            .store(false, Ordering::Relaxed);
+        let mut saw_timer = false;
+        let mut reaped = Vec::new();
+        io_ctx.ring.drain_cqes(|cqe| {
+            if Some(cqe.user_data) == armed_timer_tag {
+                saw_timer = true;
+            } else {
+                reaped.push(cqe);
+            }
+        });
+        for cqe in reaped {
+            io_ctx.handle_cqe(&shared, cqe);
+        }
+        if let Some(tag) = armed_timer_tag
+            && !saw_timer
+            && io_ctx
+                .ring
+                .push_async_cancel(tag, WORKER_CANCEL_TAG)
+                .is_ok()
+        {
+            let _ = io_ctx.ring.submit();
+            io_ctx.drain_cqes(&shared);
+        }
+    }
+}
+
+pub(super) fn finish_domain(
+    shared: &Arc<KernelShared>,
+    slot: &Arc<DomainSlot>,
+    exec: Box<DomainExec>,
+    result: Result<Vec<Val>, Trap>,
+) {
+    // Teardown: cancel & drain all pending guest ring SQEs and unregister waiters
+    // before closing owned capabilities so peers unblock cleanly.
+    lock_unpoisoned(&exec.ring_state).clear_all(slot.id, shared);
+    lock_unpoisoned(&exec.caps).close_all();
+    let logs = std::mem::take(&mut lock_unpoisoned(&exec.logs).entries);
+    let fuel_consumed = exec.instance.fuel_consumed();
+    let stats = lock_unpoisoned(&exec.dynamic_code).snapshot_stats(fuel_consumed);
+    let outcome = DomainOutcome {
+        result,
+        logs,
+        yields: exec.yields,
+        stats,
+    };
+    // Drop `exec` (linear memory + fiber stack) before notifying waiters.
+    drop(exec);
+    *lock_unpoisoned(&slot.state) = SchedState::Finished;
+    let remaining_live = {
+        let mut live = lock_unpoisoned(&shared.live_domains);
+        live.remove(&slot.id);
+        live.len()
+    };
+    let ring_waiters = {
+        let (lock, cv) = &*slot.completion;
+        let mut comp = lock_unpoisoned(lock);
+        comp.outcome = Some(outcome);
+        let waiters = std::mem::take(&mut comp.ring_waiters);
+        cv.notify_all();
+        waiters
+    };
+    for (_, tag, fd) in ring_waiters {
+        let _ = send_msg_ring_wakeup(fd.as_raw_fd(), 0, tag);
+    }
+    if remaining_live == 0 && shared.shutdown.load(Ordering::SeqCst) {
+        shared.wake_all_workers();
+    }
+}
+
+pub(super) fn run_domain_slice(
+    shared: &Arc<KernelShared>,
+    io_ctx: &mut WorkerIoCtx,
+    slot: Arc<DomainSlot>,
+) {
+    {
+        let mut st = lock_unpoisoned(&slot.state);
+        if *st != SchedState::Runnable {
+            return;
+        }
+        *st = SchedState::Running;
+    }
+
+    let exec = lock_unpoisoned(&slot.exec)
+        .take()
+        .expect("runnable domain holds exec state");
+    let exec_ptr = exec.as_ptr();
+
+    let started = unsafe { (*exec_ptr).started };
+    if !started && slot.cancelled.load(Ordering::SeqCst) {
+        // SAFETY: Fiber never started; zero suspended references exist.
+        let boxed = unsafe { exec.into_box() };
+        finish_domain(shared, &slot, boxed, Err(Trap::Cancelled));
+        return;
+    }
+
+    // SAFETY: Scheduler exclusively owns scheduler fields while fiber is suspended.
+    let trap_frame_ptr = unsafe {
+        (*exec_ptr).started = true;
+        (*exec_ptr).yield_reason = YieldReason::None;
+        (*exec_ptr).trap_frame_ptr
+    };
+    {
+        let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
+        let _fiber_guard = ActiveFiberGuard::activate(ActiveFiberCtx {
+            exec_ptr,
+            slot: Arc::clone(&slot),
+            shared: Arc::clone(shared),
+            worker_io: io_ctx as *mut WorkerIoCtx,
+        });
+
+        // SAFETY: `exec_ptr` is heap-pinned by `RawDomainExec`.
+        unsafe {
+            fiber_switch(&raw mut (*exec_ptr).worker_sched_rsp, (*exec_ptr).saved_rsp);
+        }
+    }
+
+    // Flush any `io_uring` SQEs staged before a fuel preemption or yield BEFORE
+    // re-enqueuing the domain so a migrating domain never leaves SQEs unsubmitted
+    // on its previous worker's ring.
+    let _ = io_ctx.ring.submit();
+
+    // SAFETY: Fiber has returned to scheduler; read `yield_reason` via raw pointer.
+    let reason = unsafe { (*exec_ptr).yield_reason };
+    match reason {
+        YieldReason::Preempt => {
+            *lock_unpoisoned(&slot.exec) = Some(exec);
+            *lock_unpoisoned(&slot.state) = SchedState::Runnable;
+            shared.enqueue_preempted(io_ctx.worker_id, slot);
+        }
+        YieldReason::Blocked => {
+            *lock_unpoisoned(&slot.exec) = Some(exec);
+            let re_enqueue = {
+                let mut st = lock_unpoisoned(&slot.state);
+                match *st {
+                    SchedState::Blocking => {
+                        if slot.cancelled.load(Ordering::SeqCst) {
+                            *st = SchedState::Runnable;
+                            true
+                        } else {
+                            *st = SchedState::Parked;
+                            false
+                        }
+                    }
+                    SchedState::NotifiedWhileBlocking => {
+                        *st = SchedState::Runnable;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if re_enqueue {
+                shared.enqueue_preempted(io_ctx.worker_id, slot);
+            }
+        }
+        YieldReason::Finished | YieldReason::None => {
+            // SAFETY: Fiber exited `run_fiber_body` and will never be resumed.
+            let mut boxed = unsafe { exec.into_box() };
+            let result = boxed.outcome.take().unwrap_or(Err(Trap::Unreachable));
+            finish_domain(shared, &slot, boxed, result);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fiber blocking guard
+// ---------------------------------------------------------------------------
+
+pub(super) struct BlockWaiterGuard {
+    pub(super) dom_id: DomainId,
+    pub(super) armed: bool,
+}
+
+impl BlockWaiterGuard {
+    #[inline]
+    pub(super) const fn dom_id(&self) -> DomainId {
+        self.dom_id
+    }
+
+    #[inline(never)]
+    pub(super) fn commit_and_yield(mut self) -> bool {
+        self.armed = false;
+        current_fiber_yield(YieldReason::Blocked)
+    }
+}
+
+impl Drop for BlockWaiterGuard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        if self.armed {
+            ACTIVE_FIBER.with(|cell| {
+                if let Some(ctx) = cell.borrow().as_ref() {
+                    *ctx.slot.state.lock().unwrap() = SchedState::Running;
+                }
+            });
+        }
+    }
+}
+
+pub(super) enum BlockPrep {
+    Ready(BlockWaiterGuard, WakeFn, Arc<DomainSlot>, Arc<KernelShared>),
+    Cancelled,
+    NoActiveFiber,
+}
+
+pub(super) fn current_domain_id() -> Option<DomainId> {
+    ACTIVE_FIBER.with(|cell| cell.borrow().as_ref().map(|ctx| ctx.slot.id))
+}
+
+#[inline(never)]
+pub(super) fn prepare_block_waiter() -> BlockPrep {
+    ACTIVE_FIBER.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return BlockPrep::NoActiveFiber;
+        };
+        let mut st = ctx.slot.state.lock().unwrap();
+        if ctx.slot.cancelled.load(Ordering::SeqCst) {
+            return BlockPrep::Cancelled;
+        }
+        *st = SchedState::Blocking;
+        drop(st);
+        let slot_weak = Arc::downgrade(&ctx.slot);
+        let shared_weak = Arc::downgrade(&ctx.shared);
+        let dom_id = ctx.slot.id;
+        let wake: WakeFn = Arc::new(move |_| {
+            if let (Some(slot), Some(shared)) = (slot_weak.upgrade(), shared_weak.upgrade()) {
+                shared.wake_domain(&slot);
+            }
+        });
+        BlockPrep::Ready(
+            BlockWaiterGuard {
+                dom_id,
+                armed: true,
+            },
+            wake,
+            Arc::clone(&ctx.slot),
+            Arc::clone(&ctx.shared),
+        )
+    })
+}

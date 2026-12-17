@@ -1,0 +1,1681 @@
+use super::*;
+
+/// Shared-nothing WebAssembly store owning one or more linked module instances
+/// and their memories, tables, globals, tags, exceptions, functions, and WasmGC
+/// managed heap as a single `Send` unit.
+pub struct Store {
+    pub(super) id: u64,
+    pub(super) instances: Vec<InstanceState>,
+    // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
+    #[allow(clippy::vec_box)]
+    pub(super) memories: Vec<Box<MemoryEntity>>,
+    pub(super) tables: Vec<Table>,
+    // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
+    #[allow(clippy::vec_box)]
+    pub(super) globals: Vec<Box<GlobalEntity>>,
+    pub(super) tags: Vec<TagEntity>,
+    pub(super) exns: ExnTable,
+    pub(super) funcs: Vec<FuncEntity>,
+    pub(super) func_entries: Vec<FuncTableEntry>,
+    pub(super) types: TypeRegistry,
+    pub(super) gc: GcHeap,
+    /// Saved `(caller_rbp, caller_ret_pc)` anchors across nested WASM -> Host -> WASM calls.
+    pub(super) active_jit_chains: Vec<(u64, u64)>,
+    /// Temporary GC roots pinned while inside host callbacks or helper allocations.
+    pub(super) active_temp_roots: Vec<RawVal>,
+    pub(super) code_ranges: Vec<CodeRange>,
+    pub(super) mem_slabs: Vec<MemSlab>,
+    pub(super) call_args: Vec<ValSlot>,
+    pub(super) call_rets: Vec<ValSlot>,
+    pub(super) store_rt: Box<StoreRuntime>,
+    pub(super) trap_frame: Box<TrapFrame>,
+    pub(super) last_host_error: Option<String>,
+    pub(super) pending_trap: Option<TrapCode>,
+    pub(super) pending_exception: Option<ExnRef>,
+    pub(super) total_memory_pages: u32,
+    pub(super) max_memory_pages: u32,
+    pub(super) max_memories_per_instance: usize,
+    pub(super) total_table_elements: u32,
+    pub(super) max_table_elements: u32,
+    pub(super) owned_stack: Option<FiberStack>,
+    pub(super) on_external_fiber: bool,
+    pub(super) stack_bytes: usize,
+}
+
+// SAFETY: A `Store` owns all its instances, linear memories, tables, globals,
+// and execution contexts exclusively; moving a paused `Store` between threads
+// transfers sole ownership of every raw pointer inside it.
+unsafe impl Send for Store {}
+
+impl Store {
+    /// Creates an empty WebAssembly store bounded by `config`.
+    pub fn new(config: InstanceConfig) -> Self {
+        let fuel_slice = config.fuel_slice.clamp(1, i64::MAX as u64);
+        let initial_slice = config.fuel_budget.min(fuel_slice);
+        let remaining_budget = if config.fuel_budget == u64::MAX {
+            u64::MAX
+        } else {
+            config.fuel_budget - initial_slice
+        };
+        let trap_frame = Box::new(TrapFrame::default());
+        let store_rt = Box::new(StoreRuntime {
+            call_args: ptr::null_mut(),
+            call_rets: ptr::null_mut(),
+            fuel_remaining: initial_slice,
+            fuel_budget: remaining_budget,
+            fuel_slice,
+            fuel_yield_hook: None,
+            yield_user_data: ptr::null_mut(),
+            trap_frame: ptr::null_mut(),
+            stack_limit: 0,
+            cancelled: ptr::null(),
+            indirect_target: ResolvedFunc::null(),
+            store: ptr::null_mut(),
+            fuel_granted: initial_slice,
+            funcs_ptr: ptr::null(),
+            funcs_len: 0,
+            gc_safepoint_rbp: 0,
+            gc_safepoint_pc: 0,
+        });
+        Self {
+            id: next_store_id(),
+            instances: Vec::new(),
+            memories: Vec::new(),
+            tables: Vec::new(),
+            globals: Vec::new(),
+            tags: Vec::new(),
+            exns: ExnTable::default(),
+            funcs: Vec::new(),
+            func_entries: Vec::new(),
+            types: TypeRegistry::new(),
+            gc: GcHeap::new(config.max_gc_objects, config.max_gc_bytes),
+            active_jit_chains: Vec::new(),
+            active_temp_roots: Vec::new(),
+            code_ranges: Vec::new(),
+            mem_slabs: Vec::new(),
+            call_args: vec![ValSlot::ZERO; 6],
+            call_rets: vec![ValSlot::ZERO; 4],
+            store_rt,
+            trap_frame,
+            last_host_error: None,
+            pending_trap: None,
+            pending_exception: None,
+            total_memory_pages: 0,
+            max_memory_pages: config.max_memory_pages,
+            max_memories_per_instance: config.max_memories,
+            total_table_elements: 0,
+            max_table_elements: config.max_table_elements,
+            owned_stack: None,
+            on_external_fiber: false,
+            stack_bytes: config.stack_bytes,
+        }
+    }
+
+    /// Allocates an internalized host reference (`anyref`, matching Core 3.0
+    /// `any.convert_extern` / `(ref.host N)`) scoped to this store.
+    pub fn new_host_any(&mut self, value: u64) -> Result<GcRef, LinkError> {
+        if self.gc.should_collect(32) {
+            self.collect_gc();
+        }
+        let raw = self
+            .gc
+            .alloc_host_extern(value)
+            .map_err(|_| LinkError::GcQuotaExceeded)?;
+        Ok(GcRef {
+            store_id: self.id,
+            raw,
+            externalized: false,
+        })
+    }
+
+    /// If `r` is a live internalized host reference (`HostExtern`) in this
+    /// store, returns its underlying host `u64` value.
+    pub fn gc_ref_host_extern(&self, r: GcRef) -> Option<u64> {
+        if r.store_id != self.id {
+            return None;
+        }
+        match self.gc.get(r.raw).map(|o| &o.kind) {
+            Some(GcObjKind::HostExtern(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `r` refers to a live WasmGC `struct` in this store.
+    pub fn gc_ref_is_struct(&self, r: GcRef) -> bool {
+        r.store_id == self.id
+            && matches!(
+                self.gc.get(r.raw).map(|o| &o.kind),
+                Some(GcObjKind::Struct(_))
+            )
+    }
+
+    /// Returns `true` if `r` refers to a live WasmGC `array` in this store.
+    pub fn gc_ref_is_array(&self, r: GcRef) -> bool {
+        r.store_id == self.id
+            && matches!(
+                self.gc.get(r.raw).map(|o| &o.kind),
+                Some(GcObjKind::Array(_))
+            )
+    }
+
+    /// Returns `true` if `r` wraps an unboxed `i31` (e.g. externalized via `extern.convert_any`).
+    pub fn gc_ref_is_i31(&self, r: GcRef) -> bool {
+        r.store_id == self.id && decode_i31(r.raw).is_some()
+    }
+
+    /// Returns `true` if `r` belongs to this store and is still live.
+    pub fn gc_ref_is_live(&self, r: GcRef) -> bool {
+        r.store_id == self.id && self.gc.is_live_ref(r.raw)
+    }
+
+    /// Pins `r` as an explicit host root so it survives garbage collection
+    /// cycles until balanced by [`Self::unroot_gc_ref`].
+    pub fn root_gc_ref(&mut self, r: GcRef) -> Result<(), LinkError> {
+        if r.store_id != self.id || !self.gc.root_host_raw(r.raw) {
+            return Err(LinkError::InvalidGcRef { index: 0 });
+        }
+        Ok(())
+    }
+
+    /// Releases one explicit host root pin previously added by [`Self::root_gc_ref`].
+    pub fn unroot_gc_ref(&mut self, r: GcRef) -> Result<(), LinkError> {
+        if r.store_id != self.id || !self.gc.unroot_host_raw(r.raw) {
+            return Err(LinkError::InvalidGcRef { index: 0 });
+        }
+        Ok(())
+    }
+
+    /// Returns the number of currently live WasmGC objects in this store.
+    #[inline]
+    pub fn gc_live_objects(&self) -> usize {
+        self.gc.live_objects()
+    }
+
+    /// Returns the currently accounted live WasmGC heap bytes in this store.
+    #[inline]
+    pub fn gc_live_bytes(&self) -> usize {
+        self.gc.live_bytes()
+    }
+
+    /// Returns the number of completed WasmGC collection cycles in this store.
+    #[inline]
+    pub fn gc_cycles(&self) -> u64 {
+        self.gc.gc_cycles()
+    }
+
+    /// Runs a stop-the-world, precise mark-sweep WasmGC collection cycle across
+    /// all store roots (globals, tables, passive element segments, exception
+    /// payloads, explicit host roots, temporary roots, and active native JIT
+    /// stack frames via PC-indexed stack maps).
+    pub fn collect_gc(&mut self) {
+        self.gc.begin_mark();
+
+        // 1. Store globals.
+        for g in &self.globals {
+            if storage_may_hold_gc_ref(&self.types, CanonStorageType::Val(g.canon_val_type)) {
+                self.gc.mark_raw(g.val.as_raw());
+            }
+        }
+
+        // 2. Store tables.
+        for tab in &self.tables {
+            if storage_may_hold_gc_ref(
+                &self.types,
+                CanonStorageType::Val(CanonValType::Ref(tab.canon_elem_type)),
+            ) {
+                for &raw in &tab.elems {
+                    self.gc.mark_raw(raw);
+                }
+            }
+        }
+
+        // 3. Live passive element segments across all instances.
+        for inst in &self.instances {
+            for seg in inst.elem_segments.iter().flatten() {
+                for &raw in seg.iter() {
+                    self.gc.mark_raw(raw);
+                }
+            }
+        }
+
+        // 4. Live exception payloads.
+        for exn in self.exns.slots.iter().flatten() {
+            if let Some(tag) = self.tags.get(exn.tag_addr as usize) {
+                for (&ty, &slot) in tag.canon_params.iter().zip(exn.fields.iter()) {
+                    if storage_may_hold_gc_ref(&self.types, CanonStorageType::Val(ty)) {
+                        self.gc.mark_raw(slot.as_raw());
+                    }
+                }
+            }
+        }
+
+        // 5. Active temporary roots (host callback args/rets and in-flight helper allocations).
+        for &raw in &self.active_temp_roots {
+            self.gc.mark_raw(raw);
+        }
+
+        // 6. Active native JIT frames (current safepoint + nested WASM->Host->WASM chains).
+        let sp_rbp = self.store_rt.gc_safepoint_rbp;
+        let sp_pc = self.store_rt.gc_safepoint_pc;
+        if sp_rbp != 0 && sp_pc != 0 {
+            // SAFETY: JIT wrote its live frame pointer and return PC immediately before calling
+            // into this safepoint helper, and all live GC refs are flushed to `[rbp + off]`.
+            unsafe { self.trace_jit_chain(sp_rbp, sp_pc) };
+        }
+        let chain_count = self.active_jit_chains.len();
+        for i in 0..chain_count {
+            let (rbp, ret_pc) = self.active_jit_chains[i];
+            if rbp != 0 && ret_pc != 0 {
+                // SAFETY: `rt_call_host` recorded a valid caller `(rbp, ret_pc)` before invoking
+                // the host callback and pops it on exit.
+                unsafe { self.trace_jit_chain(rbp, ret_pc) };
+            }
+        }
+
+        self.gc.finish_mark_and_sweep(&self.types);
+    }
+
+    /// Walks a native x86-64 JIT frame pointer chain from `(cur_rbp, cur_ret_pc)`
+    /// up to `enter_jit_ret_addr()`, marking every live GC-traceable slot listed
+    /// in each frame's PC-indexed [`crate::compile::StackMapEntry`].
+    ///
+    /// # Safety
+    /// `(cur_rbp, cur_ret_pc)` must point to a live compiled WASM frame on an
+    /// active or suspended stack belonging to this store.
+    pub(super) unsafe fn trace_jit_chain(&mut self, mut cur_rbp: u64, mut cur_ret_pc: u64) {
+        let enter_ret = enter_jit_ret_addr();
+        while cur_rbp != 0 && cur_ret_pc != 0 && cur_ret_pc != enter_ret {
+            let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
+            if !frame_vmctx.is_null() {
+                let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
+                if let Some(inst) = self.instances.get(inst_id) {
+                    let code_base = inst.compiled.arena().base() as u64;
+                    let code_len = inst.compiled.arena().code_len() as u64;
+                    if cur_ret_pc >= code_base && cur_ret_pc <= code_base.wrapping_add(code_len) {
+                        let rel_pc = (cur_ret_pc - code_base) as u32;
+                        if let Some(offsets) = inst.compiled.find_stack_map(rel_pc) {
+                            for &off in offsets {
+                                let raw_bits = unsafe {
+                                    *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
+                                };
+                                self.gc.mark_raw(RawVal(raw_bits));
+                            }
+                        }
+                    }
+                }
+            }
+            let prev_rbp = unsafe { *(cur_rbp as *const u64) };
+            let prev_ret_pc = unsafe { *(cur_rbp.wrapping_add(8) as *const u64) };
+            cur_rbp = prev_rbp;
+            cur_ret_pc = prev_ret_pc;
+        }
+    }
+
+    /// Converts an internal ABI [`ValSlot`] of canonical type `ty` into a
+    /// public [`Val`].
+    pub(crate) fn slot_to_val(&self, ty: CanonValType, slot: ValSlot) -> Val {
+        let bits = slot.lo;
+        let raw = RawVal(bits);
+        match ty {
+            CanonValType::I32 => Val::I32(bits as i32),
+            CanonValType::I64 => Val::I64(bits as i64),
+            CanonValType::F32 => Val::F32(f32::from_bits(bits as u32)),
+            CanonValType::F64 => Val::F64(f64::from_bits(bits)),
+            CanonValType::V128 => Val::V128(slot.as_u128()),
+            CanonValType::Ref(rt) => match self.types.top_heap_type(rt.heap) {
+                Some(CanonHeapType::Func) => {
+                    if raw.is_null_ref() {
+                        Val::FuncRef(None)
+                    } else {
+                        Val::FuncRef(Some(bits as u32))
+                    }
+                }
+                Some(CanonHeapType::Exn) => {
+                    if raw.is_null_ref() {
+                        Val::ExnRef(None)
+                    } else {
+                        Val::ExnRef(Some(ExnRef {
+                            store_id: self.id,
+                            id: bits as u32,
+                        }))
+                    }
+                }
+                Some(CanonHeapType::Extern) => {
+                    if raw.is_null_ref() {
+                        Val::ExternRef(None)
+                    } else if let Some(GcObjKind::HostExtern(v)) = self.gc.get(raw).map(|o| &o.kind)
+                    {
+                        Val::ExternRef(Some(*v))
+                    } else {
+                        Val::GcRef(Some(GcRef {
+                            store_id: self.id,
+                            raw,
+                            externalized: true,
+                        }))
+                    }
+                }
+                Some(CanonHeapType::Any) | None => {
+                    if raw.is_null_ref() {
+                        Val::GcRef(None)
+                    } else if let Some(i31) = decode_i31(raw) {
+                        Val::I31(i31)
+                    } else {
+                        Val::GcRef(Some(GcRef {
+                            store_id: self.id,
+                            raw,
+                            externalized: false,
+                        }))
+                    }
+                }
+                _ => Val::GcRef(None),
+            },
+        }
+    }
+
+    /// Validates a host-supplied [`Val`] against canonical expected type
+    /// `expected` (and public `expected_vt` for error reporting) without
+    /// mutating the store.
+    pub(super) fn validate_val_canon(
+        &self,
+        index: usize,
+        val: Val,
+        expected: CanonValType,
+        expected_vt: ValType,
+    ) -> Result<(), LinkError> {
+        match (val, expected) {
+            (Val::I32(_), CanonValType::I32)
+            | (Val::I64(_), CanonValType::I64)
+            | (Val::F32(_), CanonValType::F32)
+            | (Val::F64(_), CanonValType::F64)
+            | (Val::V128(_), CanonValType::V128) => Ok(()),
+            (Val::FuncRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Func) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(func_idx) => {
+                        let Some(func) = self.funcs.get(func_idx as usize) else {
+                            return Err(LinkError::InvalidFuncRef {
+                                index,
+                                func_idx,
+                                total_funcs: self.funcs.len(),
+                            });
+                        };
+                        let actual_ht = CanonHeapType::Canonical(func.canon_type_id);
+                        if self.types.is_subtype_heap(actual_ht, rt.heap) {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                }
+            }
+            (Val::ExnRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Exn) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(exn) => {
+                        if exn.store_id != self.id || !self.exns.contains(exn.id) {
+                            Err(LinkError::InvalidExnRef { index })
+                        } else if rt.heap == CanonHeapType::NoExn {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+            (Val::ExternRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Extern) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(raw) => {
+                        if raw == NULL_REF {
+                            Err(LinkError::InvalidExternRef { index })
+                        } else if rt.heap == CanonHeapType::NoExtern {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+            (Val::GcRef(Some(r)), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Extern) =>
+            {
+                if !r.externalized || r.store_id != self.id || !self.gc.is_live_ref(r.raw) {
+                    return Err(LinkError::InvalidGcRef { index });
+                }
+                if rt.heap == CanonHeapType::NoExtern {
+                    return Err(LinkError::ArgumentTypeMismatch {
+                        index,
+                        expected: expected_vt,
+                        found: val.val_type(),
+                    });
+                }
+                Ok(())
+            }
+            (Val::I31(_), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Any) =>
+            {
+                if self.types.is_subtype_heap(CanonHeapType::I31, rt.heap) {
+                    Ok(())
+                } else {
+                    Err(LinkError::ArgumentTypeMismatch {
+                        index,
+                        expected: expected_vt,
+                        found: val.val_type(),
+                    })
+                }
+            }
+            (Val::GcRef(opt), CanonValType::Ref(rt))
+                if self.types.top_heap_type(rt.heap) == Some(CanonHeapType::Any) =>
+            {
+                match opt {
+                    None => {
+                        if rt.nullable {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                    Some(r) => {
+                        if r.externalized || r.store_id != self.id || !self.gc.is_live_ref(r.raw) {
+                            return Err(LinkError::InvalidGcRef { index });
+                        }
+                        if self.gc.ref_matches_heap(r.raw, false, rt.heap, &self.types) {
+                            Ok(())
+                        } else {
+                            Err(LinkError::ArgumentTypeMismatch {
+                                index,
+                                expected: expected_vt,
+                                found: val.val_type(),
+                            })
+                        }
+                    }
+                }
+            }
+            _ => Err(LinkError::ArgumentTypeMismatch {
+                index,
+                expected: expected_vt,
+                found: val.val_type(),
+            }),
+        }
+    }
+
+    /// Converts an already-validated public [`Val`] into its internal ABI
+    /// [`ValSlot`], boxing host `Val::ExternRef(Some(v))` values into `GcHeap`.
+    pub(super) fn val_to_slot_checked(&mut self, val: Val) -> Result<ValSlot, LinkError> {
+        match val {
+            Val::ExternRef(Some(v)) => {
+                if self.gc.should_collect(32) {
+                    self.collect_gc();
+                }
+                let raw = self
+                    .gc
+                    .alloc_host_extern(v)
+                    .map_err(|_| LinkError::GcQuotaExceeded)?;
+                Ok(ValSlot::from_raw(raw))
+            }
+            other => Ok(other.to_slot()),
+        }
+    }
+
+    /// Registers a typed host function in this store and returns its [`FuncHandle`].
+    ///
+    /// Rejects module-local concrete heap types (`HeapType::Concrete`) with
+    /// [`LinkError::ArgumentTypeMismatch`].
+    pub fn new_func<F>(
+        &mut self,
+        params: Vec<ValType>,
+        results: Vec<ValType>,
+        func: F,
+    ) -> Result<FuncHandle, LinkError>
+    where
+        F: Fn(&mut HostCaller<'_>, &[Val], &mut [Val]) -> Result<(), HostError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_host_func(FuncType { params, results }, Arc::new(func))
+    }
+
+    pub(super) fn intern_standalone_func_type(
+        &mut self,
+        ty: &FuncType,
+    ) -> Result<(CanonicalTypeId, CanonFuncType), LinkError> {
+        let cft = self.types.resolve_standalone_func_type(ty).map_err(|_| {
+            let bad = ty
+                .params
+                .iter()
+                .chain(ty.results.iter())
+                .copied()
+                .find(|t| matches!(t.as_ref_type().map(|r| r.heap), Some(HeapType::Concrete(_))))
+                .unwrap_or(ValType::FUNCREF);
+            LinkError::ArgumentTypeMismatch {
+                index: 0,
+                expected: ValType::FUNCREF,
+                found: bad,
+            }
+        })?;
+        let cid = self
+            .types
+            .register_func_type(ty)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        Ok((cid, cft))
+    }
+
+    pub(super) fn push_func_entity_with_canon(
+        &mut self,
+        ty: FuncType,
+        canon_type_id: CanonicalTypeId,
+        canon_ty: CanonFuncType,
+        is_standalone_host: bool,
+        kind: FuncKind,
+    ) -> u32 {
+        let store_type_id = canon_type_id.as_u32();
+        let entry = match &kind {
+            FuncKind::Wasm {
+                entry_ptr,
+                vmctx,
+                mem0_base,
+            } => FuncTableEntry {
+                entry_ptr: *entry_ptr,
+                vmctx: *vmctx,
+                mem0_base: *mem0_base,
+                store_type_id,
+                _pad: 0,
+            },
+            FuncKind::Host { .. } => FuncTableEntry {
+                entry_ptr: ptr::null(),
+                vmctx: ptr::null_mut(),
+                mem0_base: ptr::null_mut(),
+                store_type_id,
+                _pad: 0,
+            },
+        };
+        let addr = self.funcs.len() as u32;
+        self.funcs.push(FuncEntity {
+            ty,
+            canon_type_id,
+            canon_ty,
+            is_standalone_host,
+            kind,
+        });
+        self.func_entries.push(entry);
+        self.store_rt.funcs_ptr = self.func_entries.as_ptr();
+        self.store_rt.funcs_len = self.func_entries.len();
+        addr
+    }
+
+    pub(super) fn register_host_func(
+        &mut self,
+        ty: FuncType,
+        callback: HostCallback,
+    ) -> Result<FuncHandle, LinkError> {
+        let (cid, cft) = self.intern_standalone_func_type(&ty)?;
+        let addr =
+            self.push_func_entity_with_canon(ty, cid, cft, true, FuncKind::Host { callback });
+        Ok(FuncHandle {
+            store_id: self.id,
+            id: addr,
+        })
+    }
+
+    /// Allocates a standalone linear memory in this store within aggregate limits.
+    pub fn new_memory(&mut self, ty: MemType) -> Result<MemoryHandle, LinkError> {
+        validate_memory_limits(ty.limits)?;
+        let min_pages = u32::try_from(ty.limits.min)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        let new_total = self
+            .total_memory_pages
+            .checked_add(min_pages)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_total > self.max_memory_pages {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let mem = LinearMemory::new_with_mode(
+            ty.limits.is_64,
+            ty.limits.min,
+            ty.limits.max,
+            self.max_memory_pages,
+        )
+        .map_err(LinkError::Memory)?;
+        let view = MemoryView {
+            base: mem.base_ptr(),
+            byte_len: mem.byte_len(),
+        };
+        let slab_start = mem.base_ptr() as u64;
+        let slab_end = slab_start.saturating_add(mem.slab_len() as u64);
+        let addr = self.memories.len() as u32;
+        self.memories.push(Box::new(MemoryEntity {
+            view,
+            mem,
+            is_64: ty.limits.is_64,
+            declared_max: ty.limits.max,
+        }));
+        self.mem_slabs.push(MemSlab {
+            start: slab_start,
+            end: slab_end,
+        });
+        self.total_memory_pages = new_total;
+        Ok(MemoryHandle {
+            store_id: self.id,
+            id: addr,
+        })
+    }
+
+    /// Allocates a standalone table in this store initialized to `init`.
+    pub fn new_table(&mut self, ty: TableType, init: Val) -> Result<TableHandle, LinkError> {
+        validate_table_limits(ty.limits)?;
+        let canon_rt = self.types.resolve_ref_type(ty.elem_type, &[]).ok_or(
+            LinkError::ArgumentTypeMismatch {
+                index: 0,
+                expected: ValType::from_ref_type(ty.elem_type),
+                found: init.val_type(),
+            },
+        )?;
+        self.validate_val_canon(
+            0,
+            init,
+            CanonValType::Ref(canon_rt),
+            ValType::from_ref_type(ty.elem_type),
+        )?;
+        let min_elems = u32::try_from(ty.limits.min)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        let new_total = self
+            .total_table_elements
+            .checked_add(min_elems)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_total > self.max_table_elements {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let init_raw = self.val_to_slot_checked(init)?.as_raw();
+        let len = min_elems as usize;
+        let mut elems = Vec::new();
+        elems
+            .try_reserve_exact(len)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        elems.resize(len, init_raw);
+        let addr = self.tables.len() as u32;
+        self.tables.push(Table::new(
+            ty.elem_type,
+            canon_rt,
+            ty.limits.is_64,
+            ty.limits.max,
+            elems,
+        ));
+        self.total_table_elements = new_total;
+        Ok(TableHandle {
+            store_id: self.id,
+            id: addr,
+        })
+    }
+
+    /// Allocates a standalone global in this store initialized to `init`.
+    pub fn new_global(&mut self, ty: GlobalType, init: Val) -> Result<GlobalHandle, LinkError> {
+        let canon_vt = self.types.resolve_val_type(ty.val_type, &[]).ok_or(
+            LinkError::ArgumentTypeMismatch {
+                index: 0,
+                expected: ty.val_type,
+                found: init.val_type(),
+            },
+        )?;
+        self.validate_val_canon(0, init, canon_vt, ty.val_type)?;
+        let slot = self.val_to_slot_checked(init)?;
+        let addr = self.globals.len() as u32;
+        self.globals.push(Box::new(GlobalEntity {
+            val: slot,
+            ty,
+            canon_val_type: canon_vt,
+        }));
+        Ok(GlobalHandle {
+            store_id: self.id,
+            id: addr,
+        })
+    }
+
+    /// Allocates a standalone WebAssembly exception tag in this store.
+    ///
+    /// Rejects module-local concrete heap types (`HeapType::Concrete`) with
+    /// [`LinkError::ArgumentTypeMismatch`].
+    pub fn new_tag(&mut self, params: Vec<ValType>) -> Result<TagHandle, LinkError> {
+        let ft = FuncType {
+            params: params.clone(),
+            results: Vec::new(),
+        };
+        let (canon_type_id, cft) = self.intern_standalone_func_type(&ft)?;
+        let addr = self.tags.len() as u32;
+        self.tags.push(TagEntity {
+            canon_type_id,
+            is_standalone_host: true,
+            params: Arc::from(params.into_boxed_slice()),
+            canon_params: cft.params,
+        });
+        Ok(TagHandle {
+            store_id: self.id,
+            id: addr,
+        })
+    }
+
+    /// Allocates a new WebAssembly exception instance in this store for `tag`
+    /// carrying typed payload `fields`.
+    pub fn new_exception(&mut self, tag: TagHandle, fields: &[Val]) -> Result<ExnRef, LinkError> {
+        if tag.store_id != self.id {
+            return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
+        }
+        let Some(tag_entity) = self.tags.get(tag.id as usize) else {
+            return Err(LinkError::ExportNotFound(format!("tag {}", tag.id)));
+        };
+        if fields.len() != tag_entity.params.len() {
+            return Err(LinkError::ArgumentMismatch {
+                expected: tag_entity.params.len(),
+                found: fields.len(),
+            });
+        }
+        let expected_vts: Vec<ValType> = tag_entity.params.to_vec();
+        let expected_canons: Vec<CanonValType> = tag_entity.canon_params.to_vec();
+        for (i, ((&val, &canon), &vt)) in fields
+            .iter()
+            .zip(expected_canons.iter())
+            .zip(expected_vts.iter())
+            .enumerate()
+        {
+            self.validate_val_canon(i, val, canon, vt)?;
+        }
+        let mut raw_fields = Vec::new();
+        raw_fields
+            .try_reserve_exact(fields.len())
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        // Root all validated `GcRef` inputs and each boxed `ExternRef` slot until
+        // the exception is committed to `self.exns` so boxing field `k` cannot
+        // collect earlier boxed fields or later unboxed `GcRef` fields.
+        let temp_root_base = self.active_temp_roots.len();
+        for &val in fields {
+            if let Val::GcRef(Some(r)) = val {
+                self.active_temp_roots.push(r.raw);
+            }
+        }
+        for &val in fields {
+            let slot = self.val_to_slot_checked(val).inspect_err(|_| {
+                self.active_temp_roots.truncate(temp_root_base);
+            })?;
+            self.active_temp_roots.push(slot.as_raw());
+            raw_fields.push(slot);
+        }
+        let alloc_res = self
+            .exns
+            .alloc(tag.id, raw_fields.into_boxed_slice())
+            .map_err(LinkError::Memory);
+        self.active_temp_roots.truncate(temp_root_base);
+        let id = alloc_res?;
+        Ok(ExnRef {
+            store_id: self.id,
+            id,
+        })
+    }
+
+    /// Returns the [`TagHandle`] of an exception allocated in this store.
+    pub fn exception_tag(&self, exn: ExnRef) -> Option<TagHandle> {
+        if exn.store_id != self.id {
+            return None;
+        }
+        self.exns.get(exn.id).map(|e| TagHandle {
+            store_id: self.id,
+            id: e.tag_addr,
+        })
+    }
+
+    /// Returns the typed payload values of an exception allocated in this store.
+    pub fn exception_fields(&self, exn: ExnRef) -> Option<Vec<Val>> {
+        if exn.store_id != self.id {
+            return None;
+        }
+        let e = self.exns.get(exn.id)?;
+        let tag = self.tags.get(e.tag_addr as usize)?;
+        Some(
+            tag.canon_params
+                .iter()
+                .zip(e.fields.iter())
+                .map(|(&ty, &slot)| self.slot_to_val(ty, slot))
+                .collect(),
+        )
+    }
+
+    /// Instantiates a compiled module in this store, resolving all imports and
+    /// running the module's `start` function (if any).
+    pub fn instantiate(
+        &mut self,
+        compiled: Arc<CompiledModule>,
+        imports: &Imports,
+    ) -> Result<InstanceId, LinkError> {
+        let id = self.instantiate_unstarted(compiled, imports)?;
+        self.run_start(id).map_err(LinkError::Trap)?;
+        Ok(id)
+    }
+
+    /// Executes the `start` function of `inst` at most once.
+    pub(crate) fn run_start(&mut self, inst: InstanceId) -> Result<(), Trap> {
+        debug_assert_eq!(inst.store_id, self.id);
+        let state = &mut self.instances[inst.id as usize];
+        if state.start_executed {
+            return Ok(());
+        }
+        state.start_executed = true;
+        if let Some(start_idx) = state.compiled.start() {
+            // Execute via `inst`'s compiled function pointer so an imported host
+            // `start` function runs through `inst`'s stub with `inst`'s `VmCtx`
+            // (preserving access to `inst`'s linear memories).
+            self.exec_instance_func_idx_unchecked(inst, start_idx, &[], &mut [])?;
+        }
+        Ok(())
+    }
+
+    /// Looks up an export of `inst` by name.
+    pub fn export(&self, inst: InstanceId, name: &str) -> Option<ExternVal> {
+        if inst.store_id != self.id {
+            return None;
+        }
+        let state = self.instances.get(inst.id as usize)?;
+        let (kind, idx) = state.compiled.export(name)?;
+        let idx = idx as usize;
+        let store_id = self.id;
+        Some(match kind {
+            ExportKind::Func => ExternVal::Func(FuncHandle {
+                store_id,
+                id: state.func_addrs[idx],
+            }),
+            ExportKind::Table => ExternVal::Table(TableHandle {
+                store_id,
+                id: state.table_ids[idx],
+            }),
+            ExportKind::Memory => ExternVal::Memory(MemoryHandle {
+                store_id,
+                id: state.memory_ids[idx],
+            }),
+            ExportKind::Global => ExternVal::Global(GlobalHandle {
+                store_id,
+                id: state.global_ids[idx],
+            }),
+            ExportKind::Tag => ExternVal::Tag(TagHandle {
+                store_id,
+                id: state.tag_ids[idx],
+            }),
+        })
+    }
+
+    /// Returns all `(name, ExternVal)` exports of `inst`.
+    pub fn exports(&self, inst: InstanceId) -> Vec<(String, ExternVal)> {
+        if inst.store_id != self.id {
+            return Vec::new();
+        }
+        let Some(state) = self.instances.get(inst.id as usize) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match state.compiled.backing() {
+            CompiledBacking::Dynamic(d) => {
+                for exp in &d.validated.module().exports {
+                    if let Some(ev) = self.export(inst, &exp.name) {
+                        out.push((exp.name.clone(), ev));
+                    }
+                }
+            }
+            CompiledBacking::Static(s) => {
+                for exp in s.exports {
+                    if let Some(ev) = self.export(inst, exp.name) {
+                        out.push((exp.name.to_owned(), ev));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Reads the committed bytes of `mem`.
+    pub fn memory(&self, mem: MemoryHandle) -> Option<&[u8]> {
+        if mem.store_id != self.id {
+            return None;
+        }
+        self.memories.get(mem.id as usize).map(|m| m.mem.as_slice())
+    }
+
+    /// Mutably accesses the committed bytes of `mem`.
+    pub fn memory_mut(&mut self, mem: MemoryHandle) -> Option<&mut [u8]> {
+        if mem.store_id != self.id {
+            return None;
+        }
+        self.memories
+            .get_mut(mem.id as usize)
+            .map(|m| m.mem.as_mut_slice())
+    }
+
+    /// Reads the current value of `global`.
+    pub fn get_global(&self, global: GlobalHandle) -> Option<Val> {
+        if global.store_id != self.id {
+            return None;
+        }
+        let g = self.globals.get(global.id as usize)?;
+        Some(self.slot_to_val(g.canon_val_type, g.val))
+    }
+
+    /// Writes a new value to a mutable `global`.
+    pub fn set_global(&mut self, global: GlobalHandle, val: Val) -> Result<(), LinkError> {
+        if global.store_id != self.id {
+            return Err(LinkError::ExportNotFound(format!("global {}", global.id)));
+        }
+        let (mutable, canon_ty, val_ty) = {
+            let g = self
+                .globals
+                .get(global.id as usize)
+                .ok_or_else(|| LinkError::ExportNotFound(format!("global {}", global.id)))?;
+            (g.ty.mutable, g.canon_val_type, g.ty.val_type)
+        };
+        if !mutable {
+            return Err(LinkError::ImportTypeMismatch {
+                module: String::new(),
+                name: format!("immutable global {}", global.id),
+            });
+        }
+        self.validate_val_canon(0, val, canon_ty, val_ty)?;
+        let slot = self.val_to_slot_checked(val)?;
+        self.globals[global.id as usize].val = slot;
+        Ok(())
+    }
+
+    /// Reads a global exported from `inst` by name.
+    pub fn get_export_global(&self, inst: InstanceId, export_name: &str) -> Result<Val, LinkError> {
+        match self.export(inst, export_name) {
+            Some(ExternVal::Global(h)) => Ok(self.get_global(h).expect("valid global handle")),
+            _ => Err(LinkError::ExportNotFound(export_name.to_owned())),
+        }
+    }
+
+    /// Invokes an exported function of `inst` by name.
+    pub fn call(
+        &mut self,
+        inst: InstanceId,
+        export_name: &str,
+        args: &[Val],
+    ) -> Result<Vec<Val>, LinkError> {
+        if inst.store_id != self.id {
+            return Err(LinkError::ExportNotFound(export_name.to_owned()));
+        }
+        let Some(state) = self.instances.get(inst.id as usize) else {
+            return Err(LinkError::ExportNotFound(export_name.to_owned()));
+        };
+        let Some((ExportKind::Func, func_idx)) = state.compiled.export(export_name) else {
+            return Err(LinkError::ExportNotFound(export_name.to_owned()));
+        };
+        let func_addr = state.func_addrs[func_idx as usize];
+        let num_results = self.validate_func_call_args(func_addr, args)?;
+        let mut results = vec![Val::I32(0); num_results];
+        // Execute via `inst`'s compiled function table so a re-exported host
+        // import runs with `inst`'s `VmCtx` and sees `inst`'s linear memories.
+        self.exec_instance_func_idx_unchecked(inst, func_idx, args, &mut results)
+            .map_err(LinkError::Trap)?;
+        Ok(results)
+    }
+
+    /// Invokes a function handle in this store, allocating a result `Vec`.
+    pub fn call_func(&mut self, func: FuncHandle, args: &[Val]) -> Result<Vec<Val>, LinkError> {
+        if func.store_id != self.id {
+            return Err(LinkError::InvalidFuncIndex(func.id));
+        }
+        let num_results = self.validate_func_call_args(func.id, args)?;
+        let mut results = vec![Val::I32(0); num_results];
+        self.exec_func_addr_unchecked(func.id, args, &mut results)
+            .map_err(LinkError::Trap)?;
+        Ok(results)
+    }
+
+    /// Invokes a function handle in this store, writing results into `results`.
+    pub fn call_func_into(
+        &mut self,
+        func: FuncHandle,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), LinkError> {
+        if func.store_id != self.id {
+            return Err(LinkError::InvalidFuncIndex(func.id));
+        }
+        let expected_results = self.validate_func_call_args(func.id, args)?;
+        if results.len() != expected_results {
+            return Err(LinkError::ResultMismatch {
+                expected: expected_results,
+                found: results.len(),
+            });
+        }
+        self.exec_func_addr_unchecked(func.id, args, results)
+            .map_err(LinkError::Trap)
+    }
+
+    /// Returns remaining total fuel (current slice + banked budget).
+    pub fn fuel_remaining(&self) -> u64 {
+        if self.store_rt.fuel_budget == u64::MAX {
+            u64::MAX
+        } else {
+            self.store_rt
+                .fuel_budget
+                .saturating_add(self.store_rt.fuel_remaining)
+        }
+    }
+
+    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    pub fn fuel_consumed(&self) -> u64 {
+        self.store_rt
+            .fuel_granted
+            .saturating_sub(self.store_rt.fuel_remaining)
+    }
+
+    pub(super) fn sync_runtime_pointers(&mut self) {
+        let self_ptr: *mut Self = &raw mut *self;
+        self.store_rt.call_args = self.call_args.as_mut_ptr();
+        self.store_rt.call_rets = self.call_rets.as_mut_ptr();
+        self.store_rt.trap_frame = &raw mut *self.trap_frame;
+        self.store_rt.store = self_ptr;
+        self.store_rt.funcs_ptr = self.func_entries.as_ptr();
+        self.store_rt.funcs_len = self.func_entries.len();
+        self.trap_frame.code_ranges = self.code_ranges.as_ptr();
+        self.trap_frame.code_range_count = self.code_ranges.len();
+        self.trap_frame.mem_slabs = self.mem_slabs.as_ptr();
+        self.trap_frame.mem_slab_count = self.mem_slabs.len();
+    }
+
+    #[inline]
+    pub(super) fn apply_stack_bounds(&mut self, bounds: StackBounds) {
+        self.trap_frame.stack_guard_start = bounds.guard_start;
+        self.trap_frame.stack_guard_end = bounds.guard_end;
+        self.store_rt.stack_limit = bounds.host_limit;
+    }
+
+    pub(super) fn validate_func_call_args(
+        &self,
+        func_addr: u32,
+        args: &[Val],
+    ) -> Result<usize, LinkError> {
+        let entry = self
+            .funcs
+            .get(func_addr as usize)
+            .ok_or(LinkError::InvalidFuncIndex(func_addr))?;
+        if args.len() != entry.canon_ty.params.len() {
+            return Err(LinkError::ArgumentMismatch {
+                expected: entry.canon_ty.params.len(),
+                found: args.len(),
+            });
+        }
+        for (i, ((&arg, &canon_ty), &vt)) in args
+            .iter()
+            .zip(entry.canon_ty.params.iter())
+            .zip(entry.ty.params.iter())
+            .enumerate()
+        {
+            self.validate_val_canon(i, arg, canon_ty, vt)?;
+        }
+        Ok(entry.canon_ty.results.len())
+    }
+
+    pub(super) fn exec_func_addr_unchecked(
+        &mut self,
+        func_addr: u32,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), Trap> {
+        match self.funcs[func_addr as usize].kind {
+            FuncKind::Wasm {
+                entry_ptr,
+                vmctx,
+                mem0_base,
+                ..
+            } => self
+                .exec_wasm_entry_unchecked(func_addr, entry_ptr, vmctx, mem0_base, args, results),
+            FuncKind::Host { .. } => self.exec_host_func_direct(func_addr, args, results),
+        }
+    }
+
+    /// Executes a function by local `(inst, func_idx)` via `inst`'s compiled `func_ptrs`
+    /// (preserving `inst`'s `VmCtx` when invoking a re-exported or imported host callback).
+    pub(super) fn exec_instance_func_idx_unchecked(
+        &mut self,
+        inst: InstanceId,
+        func_idx: u32,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), Trap> {
+        debug_assert_eq!(inst.store_id, self.id);
+        let state = &mut self.instances[inst.id as usize];
+        let func_addr = state.func_addrs[func_idx as usize];
+        let entry_ptr = state.compiled.func_ptrs()[func_idx as usize];
+        let vmctx = &raw mut *state.ctx;
+        let mem0_base = state.ctx.mem0_base;
+        self.exec_wasm_entry_unchecked(func_addr, entry_ptr, vmctx, mem0_base, args, results)
+    }
+
+    pub(super) fn exec_host_func_direct(
+        &mut self,
+        func_addr: u32,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), Trap> {
+        let store_id = self.id;
+        self.last_host_error = None;
+        self.pending_trap = None;
+        self.sync_runtime_pointers();
+
+        let callback = {
+            let entry = &self.funcs[func_addr as usize];
+            let FuncKind::Host { callback } = &entry.kind else {
+                unreachable!("checked Host");
+            };
+            for (slot, &ty) in results.iter_mut().zip(entry.ty.results.iter()) {
+                *slot = Val::default_for(ty);
+            }
+            Arc::clone(callback)
+        };
+        let temp_root_base = self.active_temp_roots.len();
+        for &arg in args {
+            if let Val::GcRef(Some(r)) = arg {
+                self.active_temp_roots.push(r.raw);
+            }
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut caller = HostCaller {
+                store: self,
+                caller_inst_id: None,
+                caller_ctx: ptr::null_mut(),
+            };
+            callback(&mut caller, args, results)
+        }));
+        self.active_temp_roots.truncate(temp_root_base);
+        if let Some(code) = self.pending_trap.take() {
+            return Err(code.into_trap(None));
+        }
+        match outcome {
+            Ok(Ok(())) => {
+                let func = &self.funcs[func_addr as usize];
+                for (i, ((&val, &canon_ty), &vt)) in results
+                    .iter()
+                    .zip(func.canon_ty.results.iter())
+                    .zip(func.ty.results.iter())
+                    .enumerate()
+                {
+                    if let Err(err) = self.validate_val_canon(i, val, canon_ty, vt) {
+                        return Err(Trap::HostError(format!(
+                            "host import invalid return: {err}"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Ok(Err(err)) => match err.thrown_exception() {
+                Some(exn) => {
+                    if exn.store_id != store_id || !self.exns.contains(exn.id) {
+                        return Err(Trap::HostError(
+                            "host threw unknown exception handle".to_owned(),
+                        ));
+                    }
+                    Err(Trap::UncaughtException(exn))
+                }
+                None => Err(Trap::HostError(err.into_string())),
+            },
+            Err(payload) => Err(Trap::HostError(format_panic_payload(payload))),
+        }
+    }
+
+    pub(super) fn exec_wasm_entry_unchecked(
+        &mut self,
+        func_addr: u32,
+        func_ptr: *const u8,
+        vmctx_ptr: *mut VmCtx,
+        mem0_base: *mut u8,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), Trap> {
+        ensure_thread_alt_stack().map_err(|e| Trap::HostError(e.to_string()))?;
+        // Snapshot the outer `TrapFrame` recovery registers so re-entrant
+        // execution (such as a dynamic module's `start` function inside
+        // `OP_MODULE_INSTANTIATE`) restores the caller's live recovery context
+        // instead of clobbering it or re-initializing `owned_stack`.
+        let prev_tf = *self.trap_frame;
+        let prev_sp_rbp = self.store_rt.gc_safepoint_rbp;
+        let prev_sp_pc = self.store_rt.gc_safepoint_pc;
+        self.store_rt.gc_safepoint_rbp = 0;
+        self.store_rt.gc_safepoint_pc = 0;
+        let on_guarded_stack = self.on_external_fiber || prev_tf.active != 0;
+        if !on_guarded_stack && self.owned_stack.is_none() {
+            let stack =
+                FiberStack::new(self.stack_bytes).map_err(|e| Trap::HostError(e.to_string()))?;
+            self.apply_stack_bounds(stack.bounds());
+            self.owned_stack = Some(stack);
+        }
+        if self.call_args.len() < args.len().max(6) {
+            self.call_args.resize(args.len().max(6), ValSlot::ZERO);
+        }
+        if self.call_rets.len() < results.len().max(4) {
+            self.call_rets.resize(results.len().max(4), ValSlot::ZERO);
+        }
+        self.last_host_error = None;
+        self.pending_trap = None;
+        self.pending_exception = None;
+        self.trap_frame.has_trapped_fuel = 0;
+        self.trap_frame.trapped_fuel = 0;
+        // Convert public args into ABI slots (boxing any `Val::ExternRef(Some)`).
+        // Pre-root ALL validated `Val::GcRef` inputs before boxing any `ExternRef`
+        // so boxing arg `i` cannot sweep a later unrooted `GcRef` arg `j > i`,
+        // and root each converted slot until JIT enters.
+        let temp_root_base = self.active_temp_roots.len();
+        for &v in args {
+            if let Val::GcRef(Some(r)) = v {
+                self.active_temp_roots.push(r.raw);
+            }
+        }
+        for (i, &v) in args.iter().enumerate() {
+            let slot = self.val_to_slot_checked(v).map_err(|e| {
+                self.active_temp_roots.truncate(temp_root_base);
+                self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
+                self.store_rt.gc_safepoint_pc = prev_sp_pc;
+                Trap::HostError(e.to_string())
+            })?;
+            self.call_args[i] = slot;
+            self.active_temp_roots.push(slot.as_raw());
+        }
+        self.active_temp_roots.truncate(temp_root_base);
+        let initial_fuel = self.store_rt.fuel_remaining;
+
+        // Refresh all cached `StoreRuntime` / `TrapFrame` raw pointers AFTER all
+        // `self` mutations so provenance is fresh under Stacked/Tree Borrows.
+        self.sync_runtime_pointers();
+
+        let code = if on_guarded_stack {
+            let trap_frame_ptr = self.store_rt.trap_frame;
+            let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
+            // SAFETY: Already executing on a guarded fiber stack.
+            unsafe {
+                (enter_jit_fn())(
+                    trap_frame_ptr,
+                    vmctx_ptr.cast::<u8>(),
+                    func_ptr,
+                    mem0_base,
+                    initial_fuel,
+                )
+            }
+        } else {
+            let mut call_state = DirectCallArgs {
+                caller_rsp: 0,
+                trap_frame: self.store_rt.trap_frame,
+                vmctx: vmctx_ptr.cast::<u8>(),
+                func_ptr,
+                mem0_base,
+                initial_fuel,
+                code: 0,
+            };
+            let stack = self.owned_stack.as_mut().expect("allocated above");
+            let fiber_rsp =
+                stack.init_frame(direct_call_fiber_entry, (&raw mut call_state).cast::<u8>());
+            // Refresh `store_rt.store` after `self.owned_stack` borrow ends.
+            self.store_rt.store = &raw mut *self;
+            let trap_frame_ptr = self.store_rt.trap_frame;
+            call_state.trap_frame = trap_frame_ptr;
+
+            {
+                let _trap_guard = TrapFrameGuard::activate(trap_frame_ptr);
+                // SAFETY: Switches onto `self.owned_stack` for the duration of the guest call
+                // and returns cleanly to `call_state.caller_rsp` after normal exit or trap.
+                unsafe { fiber_switch(&raw mut call_state.caller_rsp, fiber_rsp) };
+            }
+            call_state.code
+        };
+
+        let trapped_fuel =
+            (self.trap_frame.has_trapped_fuel != 0).then_some(self.trap_frame.trapped_fuel);
+        self.trap_frame.has_trapped_fuel = 0;
+        self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
+        self.store_rt.gc_safepoint_pc = prev_sp_pc;
+
+        // Restore outer recovery context if this was a re-entrant call, preserving
+        // any newly registered `code_ranges` / `mem_slabs`.
+        if prev_tf.active != 0 {
+            self.trap_frame.active = prev_tf.active;
+            self.trap_frame.recover_rip = prev_tf.recover_rip;
+            self.trap_frame.saved_rsp = prev_tf.saved_rsp;
+            self.trap_frame.saved_rbp = prev_tf.saved_rbp;
+            self.trap_frame.saved_rbx = prev_tf.saved_rbx;
+            self.trap_frame.saved_r12 = prev_tf.saved_r12;
+            self.trap_frame.saved_r13 = prev_tf.saved_r13;
+            self.trap_frame.saved_r14 = prev_tf.saved_r14;
+            self.trap_frame.saved_r15 = prev_tf.saved_r15;
+            self.sync_runtime_pointers();
+        } else {
+            debug_assert!(self.active_jit_chains.is_empty());
+            self.active_jit_chains.clear();
+            self.active_temp_roots.clear();
+        }
+
+        if code != 0 {
+            if let Some(tfuel) = trapped_fuel {
+                self.store_rt.fuel_remaining = tfuel;
+            }
+            let tc = TrapCode::from_u64(code);
+            if tc == TrapCode::UncaughtException {
+                let exn = self.pending_exception.take().unwrap_or(ExnRef::INVALID);
+                return Err(Trap::UncaughtException(exn));
+            }
+            let err = self.last_host_error.take();
+            return Err(tc.into_trap(err));
+        }
+
+        let func = &self.funcs[func_addr as usize];
+        for (i, (slot, &ty)) in results
+            .iter_mut()
+            .zip(func.canon_ty.results.iter())
+            .enumerate()
+        {
+            *slot = self.slot_to_val(ty, self.call_rets[i]);
+        }
+        Ok(())
+    }
+}
+
+/// Live standalone WebAssembly module instance (ergonomic single-instance
+/// wrapper over a [`Store`]).
+pub struct Instance {
+    pub(super) store: Box<Store>,
+    pub(super) linked_ids: Vec<InstanceId>,
+    pub(super) id: InstanceId,
+}
+
+impl Instance {
+    /// Instantiates a compiled module with explicit default-deny `imports` and `config`,
+    /// running the module's `start` function (if any) on a guarded fiber stack.
+    pub fn instantiate(
+        compiled: Arc<CompiledModule>,
+        imports: &Imports,
+        config: InstanceConfig,
+    ) -> Result<Box<Self>, LinkError> {
+        let mut instance = Self::instantiate_unstarted(compiled, imports, config)?;
+        instance.run_start().map_err(LinkError::Trap)?;
+        Ok(instance)
+    }
+
+    /// Links imports and allocates memories, globals, tables, and active segments
+    /// without invoking the module's `start` function yet (used by [`crate::kernel::Kernel`]
+    /// so `start` executes inside the scheduled domain fiber).
+    pub(crate) fn instantiate_unstarted(
+        compiled: Arc<CompiledModule>,
+        imports: &Imports,
+        config: InstanceConfig,
+    ) -> Result<Box<Self>, LinkError> {
+        let mut store = Box::new(Store::new(config));
+        let id = store.instantiate_unstarted(compiled, imports)?;
+        Ok(Box::new(Self {
+            store,
+            linked_ids: Vec::new(),
+            id,
+        }))
+    }
+
+    /// Instantiates `linked_modules` in order inside the same [`Store`],
+    /// exposing each library's exports under its configured module name to
+    /// subsequent libraries and the primary `compiled` module, without running
+    /// any `start` functions yet.
+    pub(crate) fn instantiate_unstarted_with_links(
+        compiled: Arc<CompiledModule>,
+        linked_modules: &[(String, Arc<CompiledModule>)],
+        mut imports: Imports,
+        config: InstanceConfig,
+    ) -> Result<Box<Self>, LinkError> {
+        let mut store = Box::new(Store::new(config));
+        let mut linked_ids = Vec::with_capacity(linked_modules.len());
+        for (mod_name, lib_mod) in linked_modules {
+            let lib_id = store.instantiate_unstarted(Arc::clone(lib_mod), &imports)?;
+            imports.add_instance(mod_name.clone(), &store, lib_id);
+            linked_ids.push(lib_id);
+        }
+        let id = store.instantiate_unstarted(compiled, &imports)?;
+        Ok(Box::new(Self {
+            store,
+            linked_ids,
+            id,
+        }))
+    }
+
+    /// Executes linked library `start` functions (in declaration order)
+    /// followed by the primary module's `start` function, each at most once.
+    pub(crate) fn run_start(&mut self) -> Result<(), Trap> {
+        for &lib_id in &self.linked_ids {
+            self.store.run_start(lib_id)?;
+        }
+        self.store.run_start(self.id)
+    }
+
+    /// Installs the kernel's atomic cancellation flag pointer on the store.
+    pub(crate) fn set_cancelled_flag(&mut self, flag: *const AtomicBool) {
+        self.store.store_rt.cancelled = flag;
+    }
+
+    /// Configures stack-guard bounds and host-headroom limit on this instance (used by fiber runner).
+    pub(crate) fn set_stack_bounds(&mut self, bounds: StackBounds) {
+        self.store.apply_stack_bounds(bounds);
+        self.store.on_external_fiber = true;
+    }
+
+    /// Installs a fuel-slice preemption hook and opaque user data pointer (used by scheduler).
+    pub(crate) fn set_fuel_yield_hook(
+        &mut self,
+        hook: Option<unsafe extern "C" fn(*mut VmCtx)>,
+        user_data: *mut u8,
+    ) {
+        self.store.store_rt.fuel_yield_hook = hook;
+        self.store.store_rt.yield_user_data = user_data;
+    }
+
+    /// Returns a raw pointer to this instance's [`TrapFrame`].
+    pub(crate) fn trap_frame_ptr(&mut self) -> *mut TrapFrame {
+        &raw mut *self.store.trap_frame
+    }
+
+    /// Returns remaining total fuel (current slice + banked budget).
+    pub fn fuel_remaining(&self) -> u64 {
+        self.store.fuel_remaining()
+    }
+
+    /// Returns total fuel units consumed so far (including under unlimited budgets).
+    pub fn fuel_consumed(&self) -> u64 {
+        self.store.fuel_consumed()
+    }
+
+    /// Reads linear memory `idx` bytes.
+    pub fn memory(&self, idx: usize) -> Option<&[u8]> {
+        let addr = *self.store.instances[self.id.id as usize]
+            .memory_ids
+            .get(idx)?;
+        self.store.memory(MemoryHandle {
+            store_id: self.store.id,
+            id: addr,
+        })
+    }
+
+    /// Mutably accesses linear memory `idx` bytes.
+    pub fn memory_mut(&mut self, idx: usize) -> Option<&mut [u8]> {
+        let addr = *self.store.instances[self.id.id as usize]
+            .memory_ids
+            .get(idx)?;
+        self.store.memory_mut(MemoryHandle {
+            store_id: self.store.id,
+            id: addr,
+        })
+    }
+
+    /// Reads a global variable by export name in O(1) time (dynamic) or binary search (static).
+    pub fn get_global(&self, export_name: &str) -> Result<Val, LinkError> {
+        self.store.get_export_global(self.id, export_name)
+    }
+
+    /// Invokes an exported function by name, allocating a result `Vec`.
+    pub fn call(&mut self, export_name: &str, args: &[Val]) -> Result<Vec<Val>, LinkError> {
+        let func_idx = self.resolve_export_func(export_name)?;
+        self.call_func_idx(func_idx, args)
+    }
+
+    /// Invokes an exported function by name, writing results into caller-provided `results`
+    /// with zero heap allocation.
+    pub fn call_into(
+        &mut self,
+        export_name: &str,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), LinkError> {
+        let func_idx = self.resolve_export_func(export_name)?;
+        self.call_func_idx_into(func_idx, args, results)
+    }
+
+    #[inline]
+    pub(super) fn resolve_export_func(&self, export_name: &str) -> Result<u32, LinkError> {
+        match self.store.instances[self.id.id as usize]
+            .compiled
+            .export(export_name)
+        {
+            Some((ExportKind::Func, idx)) => Ok(idx),
+            _ => Err(LinkError::ExportNotFound(export_name.to_owned())),
+        }
+    }
+
+    /// Invokes a function by index after verifying index, arity, types, and reference handles.
+    pub fn call_func_idx(&mut self, func_idx: u32, args: &[Val]) -> Result<Vec<Val>, LinkError> {
+        let num_results = self.validate_call_args(func_idx, args)?;
+        let mut results = vec![Val::I32(0); num_results];
+        self.exec_func_idx_unchecked(func_idx, args, &mut results)
+            .map_err(LinkError::Trap)?;
+        Ok(results)
+    }
+
+    /// Invokes a function by index and writes typed return values into `results`
+    /// with zero heap allocation.
+    pub fn call_func_idx_into(
+        &mut self,
+        func_idx: u32,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), LinkError> {
+        let expected_results = self.validate_call_args(func_idx, args)?;
+        if results.len() != expected_results {
+            return Err(LinkError::ResultMismatch {
+                expected: expected_results,
+                found: results.len(),
+            });
+        }
+        self.exec_func_idx_unchecked(func_idx, args, results)
+            .map_err(LinkError::Trap)
+    }
+
+    #[inline]
+    pub(super) fn validate_call_args(
+        &self,
+        func_idx: u32,
+        args: &[Val],
+    ) -> Result<usize, LinkError> {
+        let state = &self.store.instances[self.id.id as usize];
+        let func_addr = *state
+            .func_addrs
+            .get(func_idx as usize)
+            .ok_or(LinkError::InvalidFuncIndex(func_idx))?;
+        self.store.validate_func_call_args(func_addr, args)
+    }
+
+    /// Internal unchecked function invocation (caller has verified `func_idx`, `args`, and `results`).
+    pub(crate) fn exec_func_idx_unchecked(
+        &mut self,
+        func_idx: u32,
+        args: &[Val],
+        results: &mut [Val],
+    ) -> Result<(), Trap> {
+        self.store
+            .exec_instance_func_idx_unchecked(self.id, func_idx, args, results)
+    }
+}
+
+pub(super) fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("host import panicked: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("host import panicked: {s}")
+    } else {
+        "host import panicked".to_owned()
+    }
+}
+
+pub(super) struct DirectCallArgs {
+    pub(super) caller_rsp: usize,
+    pub(super) trap_frame: *mut TrapFrame,
+    pub(super) vmctx: *mut u8,
+    pub(super) func_ptr: *const u8,
+    pub(super) mem0_base: *mut u8,
+    pub(super) initial_fuel: u64,
+    pub(super) code: u64,
+}
+
+extern "C" fn direct_call_fiber_entry(arg: *mut u8) -> ! {
+    // SAFETY: `arg` points to `DirectCallArgs` pinned on the caller's stack while suspended.
+    let state = unsafe { &mut *arg.cast::<DirectCallArgs>() };
+    state.code = unsafe {
+        (enter_jit_fn())(
+            state.trap_frame,
+            state.vmctx,
+            state.func_ptr,
+            state.mem0_base,
+            state.initial_fuel,
+        )
+    };
+    let mut discard_rsp: usize = 0;
+    // SAFETY: Returns directly to caller's suspended stack; zero Rust Drop locals live here.
+    unsafe { fiber_switch(&raw mut discard_rsp, state.caller_rsp) };
+    unreachable!("direct call fiber resumed");
+}
