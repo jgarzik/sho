@@ -293,71 +293,217 @@ fn is_appropriate_end_tag(s: &str, last_start_tag: &str) -> bool {
         && s[last_start_tag.len()..].starts_with(|c| is_ascii_whitespace(c) || c == '/' || c == '>')
 }
 
-/// Scans the next token from `s` in `mode`, returning `(token, remaining_slice)`.
+fn has_complete_comment(rest: &str) -> bool {
+    rest.starts_with('>')
+        || rest.starts_with("->")
+        || rest
+            .match_indices('>')
+            .any(|(idx, _)| rest[..idx].ends_with("--") || rest[..idx].ends_with("--!"))
+}
+
+/// Scans the next token from complete (EOF) input `s` in `mode`.
 pub fn next<'a>(
-    mut s: &'a str,
+    s: &'a str,
     mode: &mut TokenizerMode,
     last_start_tag: &str,
     in_foreign: bool,
+) -> (Option<Token>, &'a str) {
+    let mut script_escape = 0u8;
+    next_streaming(
+        s,
+        mode,
+        &mut script_escape,
+        last_start_tag,
+        in_foreign,
+        true,
+    )
+}
+
+/// Streaming variant of [`next`] that flushes complete text/script/style runs
+/// immediately when `eof == false` while holding only an incomplete trailing
+/// tag, comment, entity, or sentinel prefix.
+pub fn next_streaming<'a>(
+    mut s: &'a str,
+    mode: &mut TokenizerMode,
+    script_escape: &mut u8,
+    last_start_tag: &str,
+    in_foreign: bool,
+    eof: bool,
 ) -> (Option<Token>, &'a str) {
     loop {
         if s.is_empty() {
             return (None, s);
         }
         if *mode == TokenizerMode::Cdata {
-            let (text, tail) = s.split_once("]]>").unwrap_or((s, ""));
-            *mode = TokenizerMode::Data;
-            return (Some(Token::Text(text.to_owned())), tail);
+            if let Some((text, tail)) = s.split_once("]]>") {
+                *mode = TokenizerMode::Data;
+                return (Some(Token::Text(text.to_owned())), tail);
+            }
+            if eof {
+                *mode = TokenizerMode::Data;
+                return (Some(Token::Text(s.to_owned())), "");
+            }
+            let hold = if s.ends_with("]]") {
+                2
+            } else if s.ends_with(']') {
+                1
+            } else {
+                0
+            };
+            let safe = s.len().saturating_sub(hold);
+            if safe == 0 {
+                return (None, s);
+            }
+            return (Some(Token::Text(s[..safe].to_owned())), &s[safe..]);
         }
         if *mode != TokenizerMode::Data {
-            let mut script_escape_level: u8 = 0;
+            if *mode == TokenizerMode::PlainText {
+                return (Some(Token::Text(s.replace('\0', "\u{FFFD}"))), "");
+            }
+            let mut esc = *script_escape;
             let mut end = s.len();
-            if *mode != TokenizerMode::PlainText {
-                for (i, c) in s.char_indices() {
-                    let tail = &s[i..];
-                    if c == '<'
-                        && tail.starts_with("</")
-                        && is_appropriate_end_tag(&tail[2..], last_start_tag)
-                        && script_escape_level != 2
+            let mut found_close = false;
+            for (i, c) in s.char_indices() {
+                let tail = &s[i..];
+                if c == '<'
+                    && tail.starts_with("</")
+                    && is_appropriate_end_tag(&tail[2..], last_start_tag)
+                    && esc != 2
+                {
+                    end = i;
+                    found_close = true;
+                    break;
+                }
+                if *mode == TokenizerMode::ScriptData {
+                    if esc == 0 && tail.starts_with("<!--") {
+                        esc = 1;
+                    } else if tail.starts_with("-->") {
+                        esc = 0;
+                    } else if esc == 1
+                        && tail.starts_with('<')
+                        && is_appropriate_end_tag(&tail[1..], "script")
                     {
-                        end = i;
-                        break;
-                    }
-                    if *mode == TokenizerMode::ScriptData {
-                        if script_escape_level == 0 && tail.starts_with("<!--") {
-                            script_escape_level = 1;
-                        } else if tail.starts_with("-->") {
-                            script_escape_level = 0;
-                        } else if script_escape_level == 1
-                            && tail.starts_with('<')
-                            && is_appropriate_end_tag(&tail[1..], "script")
-                        {
-                            script_escape_level = 2;
-                        } else if script_escape_level == 2
-                            && tail.starts_with("</")
-                            && is_appropriate_end_tag(&tail[2..], "script")
-                        {
-                            script_escape_level = 1;
-                        }
+                        esc = 2;
+                    } else if esc == 2
+                        && tail.starts_with("</")
+                        && is_appropriate_end_tag(&tail[2..], "script")
+                    {
+                        esc = 1;
                     }
                 }
             }
-            if end > 0 {
-                let text = s[..end].replace('\0', "\u{FFFD}");
+            if found_close || eof {
+                *script_escape = esc;
+                if end > 0 {
+                    let text = s[..end].replace('\0', "\u{FFFD}");
+                    let decoded = if *mode == TokenizerMode::RcData {
+                        decode_refs(&text, false)
+                    } else {
+                        text
+                    };
+                    return (Some(Token::Text(decoded)), &s[end..]);
+                }
+                *mode = TokenizerMode::Data;
+                *script_escape = 0;
+            } else {
+                // Streaming non-EOF with no closing tag yet: flush safe prefix.
+                let safe = match *mode {
+                    TokenizerMode::ScriptData => {
+                        let cut = s.floor_char_boundary(s.len().saturating_sub(12));
+                        if cut == 0 {
+                            return (None, s);
+                        }
+                        // Advance `script_escape` strictly over the flushed prefix.
+                        let mut cur_esc = *script_escape;
+                        let prefix = &s[..cut];
+                        for (i, _) in prefix.char_indices() {
+                            let tail = &s[i..];
+                            if cur_esc == 0 && tail.starts_with("<!--") {
+                                cur_esc = 1;
+                            } else if tail.starts_with("-->") {
+                                cur_esc = 0;
+                            } else if cur_esc == 1
+                                && tail.starts_with('<')
+                                && is_appropriate_end_tag(&tail[1..], "script")
+                            {
+                                cur_esc = 2;
+                            } else if cur_esc == 2
+                                && tail.starts_with("</")
+                                && is_appropriate_end_tag(&tail[2..], "script")
+                            {
+                                cur_esc = 1;
+                            }
+                        }
+                        *script_escape = cur_esc;
+                        cut
+                    }
+                    TokenizerMode::RawText => {
+                        let win_start =
+                            s.floor_char_boundary(s.len().saturating_sub(last_start_tag.len() + 4));
+                        s[win_start..]
+                            .rfind('<')
+                            .map_or(s.len(), |rel| win_start + rel)
+                    }
+                    TokenizerMode::RcData => {
+                        let tag_start =
+                            s.floor_char_boundary(s.len().saturating_sub(last_start_tag.len() + 4));
+                        let amp_start = s.floor_char_boundary(s.len().saturating_sub(36));
+                        let lt_pos = s[tag_start..].rfind('<').map(|rel| tag_start + rel);
+                        let amp_pos = s[amp_start..].rfind('&').map(|rel| amp_start + rel);
+                        match (lt_pos, amp_pos) {
+                            (Some(a), Some(b)) => a.min(b),
+                            (Some(a), None) => a,
+                            (None, Some(b)) => b,
+                            (None, None) => s.len(),
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if safe == 0 {
+                    return (None, s);
+                }
+                let text = s[..safe].replace('\0', "\u{FFFD}");
                 let decoded = if *mode == TokenizerMode::RcData {
                     decode_refs(&text, false)
                 } else {
                     text
                 };
-                return (Some(Token::Text(decoded)), &s[end..]);
+                return (Some(Token::Text(decoded)), &s[safe..]);
             }
-            *mode = TokenizerMode::Data;
         }
         if !s.starts_with('<') {
             let text = take_until(&mut s, |c| c == '<');
+            if s.is_empty() && !eof {
+                let win_start = text.floor_char_boundary(text.len().saturating_sub(36));
+                if let Some(rel) = text[win_start..].rfind('&') {
+                    let amp = win_start + rel;
+                    if amp == 0 {
+                        return (None, text);
+                    }
+                    return (
+                        Some(Token::Text(decode_refs(&text[..amp], false))),
+                        &text[amp..],
+                    );
+                }
+            }
             return (Some(Token::Text(decode_refs(text, false))), s);
         }
+        if !eof {
+            // Hold incomplete markup prefixes until more bytes arrive.
+            if matches!(s, "<" | "</" | "<!" | "<!-" | "<?") {
+                return (None, s);
+            }
+            if in_foreign && s.len() < 9 && "<![CDATA[".starts_with(s) {
+                return (None, s);
+            }
+            if s.len() < 9 && "<!doctype".starts_with(&s.to_ascii_lowercase()) {
+                return (None, s);
+            }
+        }
         if let Some(rest) = s.strip_prefix("<!--") {
+            if !eof && !has_complete_comment(rest) {
+                return (None, s);
+            }
             let (tok, tail) = parse_comment(rest);
             return (Some(tok), tail);
         }
@@ -367,6 +513,9 @@ pub fn next<'a>(
             continue;
         }
         if starts_ignore_ascii_case(s, "<!DOCTYPE") {
+            if !eof && !s[9..].contains('>') {
+                return (None, s);
+            }
             let (body, tail) = s[9..]
                 .split_once('>')
                 .map_or((&s[9..], ""), |(a, b)| (&s[9..10 + a.len()], b));
@@ -379,12 +528,19 @@ pub fn next<'a>(
         let is_end = s.starts_with("</");
         let rest = &s[1 + usize::from(is_end)..];
         if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-            return parse_tag(rest, is_end);
+            let (tok, tail) = parse_tag(rest, is_end);
+            if tok.is_none() && !eof {
+                return (None, s);
+            }
+            return (tok, tail);
         }
         if is_end && rest.is_empty() {
             return (Some(Token::Text("</".to_owned())), "");
         }
         if is_end || s.starts_with("<!") || s.starts_with("<?") {
+            if !eof && !s[2..].contains('>') {
+                return (None, s);
+            }
             let (body, tail) = s[2..].split_once('>').unwrap_or((&s[2..], ""));
             if s.starts_with("<?") {
                 if !s.contains('>')

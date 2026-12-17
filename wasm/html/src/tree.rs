@@ -9,11 +9,11 @@ use crate::dom_bridge::{
     AttachMode, DomError, DomMut, GetKey, Namespace, NodeId, NodeKind, PeerResult,
 };
 use crate::tags::{
-    adjust_foreign_name, breaks_foreign_content, clears_frameset_ok, is_base_scope_barrier,
-    is_block_tag, is_foreign_integration_point, is_formatting_tag, is_foster_table_parent,
-    is_head_content_tag, is_heading_tag, is_special_tag, is_table_section_tag,
-    is_table_structure_tag, is_valid_shadow_host, is_void_tag, normalize_meta_encoding,
-    raw_text_mode,
+    MetaEncoding, adjust_foreign_name, breaks_foreign_content, clears_frameset_ok,
+    is_base_scope_barrier, is_block_tag, is_foreign_integration_point, is_formatting_tag,
+    is_foster_table_parent, is_head_content_tag, is_heading_tag, is_special_tag,
+    is_table_section_tag, is_table_structure_tag, is_valid_shadow_host, is_void_tag,
+    normalize_meta_encoding, raw_text_mode,
 };
 use crate::token::{self, Token, TokenizerMode, is_ascii_whitespace};
 
@@ -23,6 +23,10 @@ const MAX_FILTER_ENTRIES: usize = 256;
 const MAX_SKIP_DEPTH: usize = 512;
 /// Maximum byte offset from start of stream eligible for `<meta charset>` prescan.
 const PRESCAN_BYTE_LIMIT: usize = 1024;
+/// Maximum DOM tree insertion depth before flattening (below DOM `MAX_DEPTH = 512`).
+const MAX_OPEN_DEPTH: usize = 510;
+/// Maximum open-element stack entries permitted before rejecting unbounded nesting.
+const MAX_OPEN_STACK: usize = 4_096;
 
 type Attrs = Vec<(String, String)>;
 
@@ -154,6 +158,8 @@ pub struct Parser {
     pub input: Vec<u8>,
     /// `true` once EOF processing completed.
     pub done: bool,
+    /// `true` if a fatal DOM/parser error poisoned this parser.
+    pub failed: bool,
     /// `true` once the caller signaled EOF.
     pub eof: bool,
     /// Non-UTF-8 encoding label detected by BOM or `<meta charset>` prescan.
@@ -168,6 +174,7 @@ pub struct Parser {
     open: Vec<StackEntry>,
     active: Vec<StackEntry>,
     mode: TokenizerMode,
+    script_escape: u8,
     last_start_tag: String,
     fragment: bool,
     template_modes: Vec<TemplateMode>,
@@ -186,6 +193,8 @@ pub struct Parser {
     blocked_tags: Vec<String>,
     blocked_attrs: Vec<String>,
     skip_stack: Vec<(String, Namespace)>,
+    pending_table_chars: String,
+    pending_table_foster: bool,
 }
 
 /// Inserts `child` into `parent` before `before`, freeing `child` if insertion fails.
@@ -262,6 +271,7 @@ impl Parser {
             pause: 0,
             input: Vec::new(),
             done: false,
+            failed: false,
             eof: false,
             encoding: String::new(),
             scripting,
@@ -275,6 +285,7 @@ impl Parser {
             }],
             active: Vec::new(),
             mode,
+            script_escape: 0,
             last_start_tag: String::new(),
             fragment,
             template_modes: if ctx == "template" {
@@ -297,6 +308,8 @@ impl Parser {
             blocked_tags: Vec::new(),
             blocked_attrs: Vec::new(),
             skip_stack: Vec::new(),
+            pending_table_chars: String::new(),
+            pending_table_foster: false,
         })
     }
 
@@ -366,7 +379,10 @@ impl Parser {
             }
             return Ok((self.open[idx - 1].target(), 0));
         }
-        Ok((self.top().target(), 0))
+        // Clamp DOM insertion parent at `MAX_OPEN_DEPTH` so deeply nested
+        // pages flatten cleanly instead of aborting the parse at DOM `MAX_DEPTH`.
+        let parent_idx = self.open.len().min(MAX_OPEN_DEPTH) - 1;
+        Ok((self.open[parent_idx].target(), 0))
     }
 
     fn insert_node(
@@ -390,18 +406,30 @@ impl Parser {
         attrs: &Attrs,
         foster: bool,
     ) -> PeerResult<NodeId> {
+        if self.open.len() >= MAX_OPEN_STACK {
+            return Err(DomError::Limit);
+        }
         let (parent, before) = self.placement(dom, foster)?;
         let adjusted = adjust_foreign_name(name, ns);
         let handle = dom.create_node(NodeKind::Element, ns, &adjusted)?;
-        insert_or_free(dom, parent, handle, before)?;
         for (k, v) in attrs {
-            dom.set_attr(handle, &adjust_foreign_name(k, ns), Some(v))?;
+            if let Err(err) = dom.init_attr(handle, &adjust_foreign_name(k, ns), v) {
+                let _ = dom.free_node(handle);
+                return Err(err);
+            }
         }
         let content = if ns == Namespace::Html && adjusted == "template" {
-            dom.attach(handle, AttachMode::TemplateContent)?
+            match dom.attach(handle, AttachMode::TemplateContent) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = dom.free_node(handle);
+                    return Err(err);
+                }
+            }
         } else {
             0
         };
+        insert_or_free(dom, parent, handle, before)?;
         if self.pause_elements {
             self.pause = handle;
         }
@@ -682,6 +710,8 @@ impl Parser {
                 self.after_body = AfterBodyState::AfterAfterBody;
                 Ok(true)
             }
+            Token::Doctype(..) => Ok(true),
+            Token::Start(name, ..) if name == "html" => Ok(false),
             Token::Text(v) if v.chars().all(is_ascii_whitespace) => Ok(false),
             _ if self.frameset => Ok(false),
             _ => {
@@ -828,7 +858,6 @@ impl Parser {
                 && s.starts_with('\n')
             {
                 s.remove(0);
-                self.sniff = false;
             }
         }
 
@@ -856,6 +885,14 @@ impl Parser {
         }
         if self.handle_after_body(dom, &token)? {
             return Ok(());
+        }
+
+        if !matches!(&token, Token::Text(_)) {
+            if !self.pending_table_chars.is_empty() {
+                let pending = std::mem::take(&mut self.pending_table_chars);
+                self.insert_text(dom, &pending, self.pending_table_foster)?;
+            }
+            self.pending_table_foster = false;
         }
 
         if let Token::Comment(s) = &token {
@@ -963,9 +1000,21 @@ impl Parser {
             let ws: String = s.chars().filter(|&c| is_ascii_whitespace(c)).collect();
             return self.insert_text(dom, &ws, false);
         }
-        let foster = in_table && !all_ws;
+        let foster = in_table && (!all_ws || self.pending_table_foster);
+        if in_table && all_ws && !self.pending_table_foster && self.mode == TokenizerMode::Data {
+            self.pending_table_chars.push_str(&s);
+            return Ok(());
+        }
+        if foster {
+            self.pending_table_foster = true;
+        }
+        if !self.pending_table_chars.is_empty() {
+            let mut combined = std::mem::take(&mut self.pending_table_chars);
+            combined.push_str(&s);
+            s = combined;
+        }
         if matches!(self.mode, TokenizerMode::Data | TokenizerMode::PlainText)
-            && (!in_table || !all_ws)
+            && (!in_table || foster)
         {
             self.reconstruct_active_formatting(dom, foster)?;
         }
@@ -1137,13 +1186,10 @@ impl Parser {
             self.pop_open();
         }
         if name == "li" {
-            self.close_scoped(|n| n == "li", |n| matches!(n, "ul" | "ol" | "search"));
+            self.close_list_item(|n| n == "li");
         }
         if matches!(name.as_str(), "dd" | "dt") {
-            self.close_scoped(
-                |n| matches!(n, "dd" | "dt"),
-                |n| matches!(n, "dl" | "search"),
-            );
+            self.close_list_item(|n| matches!(n, "dd" | "dt"));
         }
         if name == "button" {
             self.close_scoped(|n| n == "button", |_| false);
@@ -1190,8 +1236,8 @@ impl Parser {
                 .map(|e| e.handle);
             if name == "nobr" && old.is_none() {
                 self.close_scoped(|n| n == "nobr", |_| false);
-            } else {
-                self.adoption_agency(dom, &name)?;
+            } else if old.is_some() {
+                self.adoption_agency(dom, &name, false)?;
             }
             foster = is_foster_table_parent(self.top_name());
             if name == "a"
@@ -1335,7 +1381,7 @@ impl Parser {
                 self.pop_open();
                 return Ok(());
             }
-            return self.adoption_agency(dom, &name);
+            return self.adoption_agency(dom, &name, true);
         }
         if name == "p" {
             if !self.close_scoped(|n| n == "p", |n| n == "button") {
@@ -1351,12 +1397,13 @@ impl Parser {
             self.form = 0;
             return Ok(());
         }
-        if is_foster_table_parent(&name)
-            && self.find_open(|n| n == name) < self.find_open(|n| matches!(n, "td" | "th"))
-            && self.find_open(|n| n == name).is_some()
-        {
-            self.close_open(|n| matches!(n, "td" | "th"));
-            while self.active.pop().is_some_and(|e| e.handle != 0) {}
+        if is_foster_table_parent(&name) && self.has_in_table_scope(|n| n == name) {
+            if self.has_in_table_scope(|n| matches!(n, "td" | "th")) {
+                self.close_in_table_scope(|n| matches!(n, "td" | "th"));
+                while self.active.pop().is_some_and(|e| e.handle != 0) {}
+            }
+            self.close_in_table_scope(|n| n == name);
+            return Ok(());
         }
 
         if is_heading_tag(&name) {
@@ -1366,34 +1413,109 @@ impl Parser {
                 self.template_modes.pop();
                 while self.active.pop().is_some_and(|e| e.handle != 0) {}
             }
-        } else if matches!(
-            name.as_str(),
-            "applet" | "marquee" | "object" | "caption" | "td" | "th"
-        ) {
-            if self.find_open(|n| n == name) > self.find_open(|n| n == "template")
-                && self.close_open(|n| n == name)
-            {
+        } else if matches!(name.as_str(), "caption" | "td" | "th") {
+            if self.close_in_table_scope(|n| n == name) {
                 while self.active.pop().is_some_and(|e| e.handle != 0) {}
             }
-        } else if is_block_tag(&name) {
+        } else if matches!(name.as_str(), "applet" | "marquee" | "object") {
+            if self.close_scoped(|n| n == name, |_| false) {
+                while self.active.pop().is_some_and(|e| e.handle != 0) {}
+            }
+        } else if name == "select" {
+            self.close_in_select_scope();
+        } else if is_block_tag(&name)
+            || matches!(
+                name.as_str(),
+                "button" | "dd" | "dt" | "pre" | "listing" | "plaintext" | "xmp"
+            )
+        {
             self.close_scoped(|n| n == name, |_| false);
         } else if is_special_tag(&name) {
             if self.find_open(|n| n == name) > self.find_open(|n| n == "template") {
                 self.close_open(|n| n == name);
             }
         } else {
-            for i in (1..self.open.len()).rev() {
-                let entry = &self.open[i];
-                if entry.name.eq_ignore_ascii_case(&name) {
-                    self.open.truncate(i);
-                    break;
-                }
-                if is_special_tag(&entry.name) {
-                    break;
-                }
-            }
+            self.close_any_other_end_tag(&name);
         }
         Ok(())
+    }
+
+    fn close_any_other_end_tag(&mut self, name: &str) {
+        for i in (1..self.open.len()).rev() {
+            let entry = &self.open[i];
+            if entry.name.eq_ignore_ascii_case(name) {
+                self.open.truncate(i);
+                break;
+            }
+            if entry.ns == Namespace::Html && is_special_tag(&entry.name) {
+                break;
+            }
+        }
+    }
+
+    fn close_list_item(&mut self, target: impl Fn(&str) -> bool) -> bool {
+        for i in (1..self.open.len()).rev() {
+            let entry = &self.open[i];
+            let name = entry.name.as_str();
+            if entry.ns == Namespace::Html && target(name) {
+                self.open.truncate(i);
+                return true;
+            }
+            if (entry.ns != Namespace::Html && is_foreign_integration_point(name))
+                || (entry.ns == Namespace::Html
+                    && is_special_tag(name)
+                    && !matches!(name, "address" | "div" | "p"))
+            {
+                break;
+            }
+        }
+        false
+    }
+
+    fn has_in_table_scope(&self, target: impl Fn(&str) -> bool) -> bool {
+        for i in (1..self.open.len()).rev() {
+            let entry = &self.open[i];
+            if entry.ns == Namespace::Html && target(&entry.name) {
+                return true;
+            }
+            if entry.ns == Namespace::Html
+                && matches!(entry.name.as_str(), "html" | "table" | "template")
+            {
+                break;
+            }
+        }
+        false
+    }
+
+    fn close_in_table_scope(&mut self, target: impl Fn(&str) -> bool) -> bool {
+        for i in (1..self.open.len()).rev() {
+            let entry = &self.open[i];
+            if entry.ns == Namespace::Html && target(&entry.name) {
+                self.open.truncate(i);
+                return true;
+            }
+            if entry.ns == Namespace::Html
+                && matches!(entry.name.as_str(), "html" | "table" | "template")
+            {
+                break;
+            }
+        }
+        false
+    }
+
+    fn close_in_select_scope(&mut self) -> bool {
+        for i in (1..self.open.len()).rev() {
+            let entry = &self.open[i];
+            if entry.ns == Namespace::Html && entry.name == "select" {
+                self.open.truncate(i);
+                return true;
+            }
+            if entry.ns != Namespace::Html || !matches!(entry.name.as_str(), "optgroup" | "option")
+            {
+                break;
+            }
+        }
+        false
     }
 
     fn close_scoped(
@@ -1403,13 +1525,13 @@ impl Parser {
     ) -> bool {
         for i in (1..self.open.len()).rev() {
             let name = self.open[i].name.as_str();
-            if target(name) {
+            if self.open[i].ns == Namespace::Html && target(name) {
                 self.open.truncate(i);
                 return true;
             }
             if (self.open[i].ns != Namespace::Html && is_foreign_integration_point(name))
-                || is_base_scope_barrier(name)
-                || extra_barrier(name)
+                || (self.open[i].ns == Namespace::Html
+                    && (is_base_scope_barrier(name) || extra_barrier(name)))
             {
                 break;
             }
@@ -1418,27 +1540,40 @@ impl Parser {
     }
 
     /// WHATWG adoption agency algorithm for misnested formatting elements.
-    fn adoption_agency(&mut self, dom: &mut impl DomMut, tag_name: &str) -> PeerResult<()> {
-        for _ in 0..8 {
-            let Some(active_idx) = self
+    fn adoption_agency(
+        &mut self,
+        dom: &mut impl DomMut,
+        tag_name: &str,
+        fallback_any_other: bool,
+    ) -> PeerResult<()> {
+        for outer in 0..8 {
+            let Some(mut active_idx) = self
                 .active
                 .iter()
                 .rposition(|e| e.handle == 0 || e.name == tag_name)
             else {
+                if outer == 0 && fallback_any_other {
+                    self.close_any_other_end_tag(tag_name);
+                }
                 return Ok(());
             };
             let formatting = self.active[active_idx].handle;
             if formatting == 0 {
+                if outer == 0 && fallback_any_other {
+                    self.close_any_other_end_tag(tag_name);
+                }
                 return Ok(());
             }
             let Some(open_idx) = self.open.iter().position(|e| e.handle == formatting) else {
                 self.active.remove(active_idx);
                 return Ok(());
             };
-            if self.open[open_idx + 1..]
-                .iter()
-                .any(|e| is_base_scope_barrier(&e.name) || e.name == "select")
-            {
+            // Formatting element must be in element scope (including foreign integration points).
+            if self.open[open_idx + 1..].iter().any(|e| {
+                (e.ns != Namespace::Html && is_foreign_integration_point(&e.name))
+                    || (e.ns == Namespace::Html
+                        && (is_base_scope_barrier(&e.name) || e.name == "select"))
+            }) {
                 return Ok(());
             }
             let Some(furthest_idx) = (open_idx + 1..self.open.len()).find(|&j| {
@@ -1451,22 +1586,37 @@ impl Parser {
 
             let block = self.open[furthest_idx].handle;
             let mut last = block;
+            let mut bookmark = active_idx + 1;
+            let mut inner_counter = 0usize;
             for k in (open_idx + 1..furthest_idx).rev() {
+                inner_counter += 1;
                 let id = self.open[k].handle;
-                if let Some(pos) = self.active.iter().position(|e| e.handle == id)
-                    && furthest_idx - k <= 3
-                {
-                    let cloned = dom.clone_node(id, false)?;
-                    if let Err(err) = dom.insert(cloned, last, 0) {
-                        let _ = dom.free_node(cloned);
-                        return Err(err);
-                    }
-                    self.active[pos].handle = cloned;
-                    self.open[k].handle = cloned;
-                    last = cloned;
-                } else {
+                let Some(pos) = self.active.iter().position(|e| e.handle == id) else {
                     self.open.remove(k);
+                    continue;
+                };
+                if inner_counter > 3 {
+                    self.active.remove(pos);
+                    if pos < bookmark {
+                        bookmark -= 1;
+                    }
+                    if pos < active_idx {
+                        active_idx -= 1;
+                    }
+                    self.open.remove(k);
+                    continue;
                 }
+                let cloned = dom.clone_node(id, false)?;
+                if let Err(err) = dom.insert(cloned, last, 0) {
+                    let _ = dom.free_node(cloned);
+                    return Err(err);
+                }
+                self.active[pos].handle = cloned;
+                self.open[k].handle = cloned;
+                if last == block {
+                    bookmark = pos + 1;
+                }
+                last = cloned;
             }
 
             let ancestor = &self.open[open_idx - 1];
@@ -1490,15 +1640,19 @@ impl Parser {
             }
             insert_or_free(dom, block, cloned, 0)?;
 
-            self.active[active_idx].handle = cloned;
+            let mut new_entry = self.active.remove(active_idx);
+            new_entry.handle = cloned;
+            if active_idx < bookmark {
+                bookmark -= 1;
+            }
+            self.active.insert(bookmark, new_entry.clone());
             self.open.remove(open_idx);
             let block_pos = self
                 .open
                 .iter()
                 .position(|e| e.handle == block)
                 .ok_or(DomError::Hierarchy)?;
-            self.open
-                .insert(block_pos + 1, self.active[active_idx].clone());
+            self.open.insert(block_pos + 1, new_entry);
         }
         Ok(())
     }
@@ -1545,15 +1699,37 @@ impl Parser {
 
     /// Consumes buffered input bytes, mutating `dom` and returning a [`FeedStatus`].
     ///
-    /// Pass `immediate == true` for `document.write` injections so text chunks
-    /// without a trailing `>` are processed synchronously.
-    pub fn run(&mut self, dom: &mut impl DomMut, immediate: bool) -> PeerResult<FeedStatus> {
+    /// Processes complete tokens and flushes text/script/style runs
+    /// incrementally regardless of whether the chunk ends with `>`, holding
+    /// only incomplete trailing UTF-8 bytes, CRs, tags, comments, or entity
+    /// prefixes.
+    pub fn run(&mut self, dom: &mut impl DomMut, _immediate: bool) -> PeerResult<FeedStatus> {
+        if self.failed || self.done {
+            return Err(DomError::Invalid);
+        }
+        let result = self.run_inner(dom);
+        if result.is_err() {
+            self.failed = true;
+            self.input.clear();
+        }
+        result
+    }
+
+    fn run_inner(&mut self, dom: &mut impl DomMut) -> PeerResult<FeedStatus> {
         self.pause = 0;
         if !self.encoding.is_empty() {
             return Ok(FeedStatus::Transcode);
         }
-        // Detect UTF-16 BOM before waiting for a `>` boundary so streaming
-        // UTF-16 input signals transcode immediately when sniffing is enabled.
+        // Wait for enough initial bytes to distinguish a UTF-16 or UTF-8 BOM.
+        if !self.started && !self.eof {
+            if self.input.len() < 2 {
+                return Ok(FeedStatus::NeedMore);
+            }
+            if self.input.len() == 2 && self.input == [0xEF, 0xBB] {
+                return Ok(FeedStatus::NeedMore);
+            }
+        }
+        // Detect UTF-16 BOM before tokenizing when encoding sniffing is enabled.
         if self.sniff && !self.started && self.input.len() >= 2 {
             if self.input.starts_with(&[0xFF, 0xFE]) {
                 self.started = true;
@@ -1566,13 +1742,14 @@ impl Parser {
                 return Ok(FeedStatus::Transcode);
             }
         }
-        if !self.eof && !immediate && !self.input.ends_with(b">") {
-            return Ok(FeedStatus::NeedMore);
-        }
 
-        let mut normalized = token::normalize(&String::from_utf8_lossy(&self.input));
+        let (decodable, raw_tail) = split_streaming_bytes(&self.input, self.eof);
+        let raw_tail_owned = raw_tail.to_vec();
+        let mut normalized = token::normalize(&String::from_utf8_lossy(decodable));
         if !self.started {
-            self.started = true;
+            if !decodable.is_empty() || self.eof {
+                self.started = true;
+            }
             if normalized.starts_with('\u{FEFF}') {
                 normalized.remove(0);
                 self.sniff = false;
@@ -1581,53 +1758,69 @@ impl Parser {
 
         let mut rest = normalized.as_str();
         while !rest.is_empty() {
-            let prev_mode = self.mode;
             let prev_len = rest.len();
             let in_foreign = self.top().ns != Namespace::Html;
-            let (tok, tail) = token::next(rest, &mut self.mode, &self.last_start_tag, in_foreign);
-            if !self.eof
-                && tail.is_empty()
-                && !(immediate && matches!(tok, Some(Token::Text(_))))
-                && !matches!(
-                    tok,
-                    Some(Token::End(_) | Token::Start(..) | Token::Doctype(..) | Token::Pi(..))
-                )
-            {
-                self.mode = prev_mode;
-                break;
-            }
+            let (tok, tail) = token::next_streaming(
+                rest,
+                &mut self.mode,
+                &mut self.script_escape,
+                &self.last_start_tag,
+                in_foreign,
+                self.eof,
+            );
             let consumed = prev_len.saturating_sub(tail.len());
             rest = tail;
 
-            if let Some(tok) = tok {
-                if self.sniff
-                    && let Token::Start(name, attrs, _) = &tok
-                    && name == "meta"
-                    && let Some(encoding) = sniff_meta_encoding(attrs)
-                {
+            let Some(tok) = tok else {
+                if consumed == 0 {
+                    break;
+                }
+                self.bytes_scanned = self.bytes_scanned.saturating_add(consumed);
+                if self.bytes_scanned > PRESCAN_BYTE_LIMIT {
                     self.sniff = false;
-                    if let Some(label) = encoding {
-                        self.encoding = label;
-                        self.input = rest.as_bytes().to_vec();
+                }
+                continue;
+            };
+
+            if self.sniff
+                && let Token::Start(name, attrs, _) = &tok
+                && name == "meta"
+            {
+                match sniff_meta_encoding(attrs) {
+                    MetaEncoding::Utf8 => {
+                        self.sniff = false;
+                    }
+                    MetaEncoding::Transcode(label) => {
+                        self.sniff = false;
+                        self.encoding = label.to_owned();
+                        self.save_remaining(rest, &raw_tail_owned);
                         return Ok(FeedStatus::Transcode);
                     }
+                    MetaEncoding::Unknown => {}
                 }
-                self.process_filtered(dom, tok)?;
             }
+
+            self.process_filtered(dom, tok)?;
             self.bytes_scanned = self.bytes_scanned.saturating_add(consumed);
             if self.bytes_scanned > PRESCAN_BYTE_LIMIT {
                 self.sniff = false;
             }
             if self.pause != 0 {
-                self.input = rest.as_bytes().to_vec();
+                self.save_remaining(rest, &raw_tail_owned);
                 return Ok(FeedStatus::Paused);
             }
         }
 
-        self.input = rest.as_bytes().to_vec();
+        self.save_remaining(rest, &raw_tail_owned);
         if !self.eof {
             return Ok(FeedStatus::NeedMore);
         }
+
+        if !self.pending_table_chars.is_empty() {
+            let pending = std::mem::take(&mut self.pending_table_chars);
+            self.insert_text(dom, &pending, self.pending_table_foster)?;
+        }
+        self.pending_table_foster = false;
 
         if (!self.fragment || self.open[0].name == "html") && self.body == 0 {
             if self.open.len() == 1 && !self.fragment {
@@ -1647,6 +1840,44 @@ impl Parser {
         self.done = true;
         Ok(FeedStatus::Done)
     }
+
+    fn save_remaining(&mut self, rest: &str, raw_tail: &[u8]) {
+        let mut next = Vec::with_capacity(rest.len() + raw_tail.len());
+        next.extend_from_slice(rest.as_bytes());
+        next.extend_from_slice(raw_tail);
+        self.input = next;
+    }
+}
+
+/// Splits raw input bytes into `(decodable_prefix, held_tail)`.
+///
+/// When `eof == false`, holds back up to 3 trailing incomplete multi-byte UTF-8
+/// bytes (so `from_utf8_lossy` never corrupts a character split across chunks
+/// or `document.write`) and a single trailing `\r` (for split CRLF).
+fn split_streaming_bytes(input: &[u8], eof: bool) -> (&[u8], &[u8]) {
+    if eof || input.is_empty() {
+        return (input, &[]);
+    }
+    // Check only the last up-to-3 bytes for an incomplete UTF-8 sequence.
+    let mut split = input.len();
+    let probe_start = input.len().saturating_sub(4);
+    let mut pos = probe_start;
+    while pos < input.len() {
+        match std::str::from_utf8(&input[pos..]) {
+            Ok(_) => break,
+            Err(err) => {
+                if err.error_len().is_none() {
+                    split = pos + err.valid_up_to();
+                    break;
+                }
+                pos += err.valid_up_to() + err.error_len().unwrap_or(1);
+            }
+        }
+    }
+    if split > 0 && input[split - 1] == b'\r' {
+        split -= 1;
+    }
+    input.split_at(split)
 }
 
 fn compute_quirks_mode(
@@ -1655,33 +1886,72 @@ fn compute_quirks_mode(
     system_id: Option<&str>,
     valid: bool,
 ) -> QuirksMode {
-    let is_quirks = !valid
-        || name != "html"
-        || public_id.is_some_and(|p| {
-            p.eq_ignore_ascii_case("html")
-                || p.to_ascii_lowercase().starts_with("-//w3c//dtd html 3")
-        })
-        || system_id.is_some_and(|s| {
-            s.eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
-        });
-    if is_quirks {
-        QuirksMode::Quirks
-    } else if public_id.is_some_and(|p| p.contains("Transitional") || p.contains("Frameset")) {
-        if system_id.is_some() {
+    if !valid || name != "html" {
+        return QuirksMode::Quirks;
+    }
+    if system_id.is_some_and(|s| {
+        s.eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
+    }) {
+        return QuirksMode::Quirks;
+    }
+    let Some(raw_pub) = public_id else {
+        return QuirksMode::NoQuirks;
+    };
+    let p = raw_pub.to_ascii_lowercase();
+    if matches!(
+        p.as_str(),
+        "html" | "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3c/dtd html 4.0 transitional/en"
+    ) {
+        return QuirksMode::Quirks;
+    }
+    if p.starts_with("-//w3c//dtd xhtml 1.0 frameset//")
+        || p.starts_with("-//w3c//dtd xhtml 1.0 transitional//")
+    {
+        return QuirksMode::LimitedQuirks;
+    }
+    if p.starts_with("-//w3c//dtd html 4.01 frameset//")
+        || p.starts_with("-//w3c//dtd html 4.01 transitional//")
+    {
+        return if system_id.is_some() {
             QuirksMode::LimitedQuirks
         } else {
             QuirksMode::Quirks
-        }
+        };
+    }
+    let is_legacy_quirks = [
+        "+//silmaril//dtd html pro v0r11 19970101//",
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+        "-//as//dtd html 3.0 aswedit + extensions//",
+        "-//ietf//dtd html",
+        "-//metrius//dtd metrius presentational//",
+        "-//microsoft//dtd internet explorer ",
+        "-//netscape comm. corp.//dtd html//",
+        "-//netscape comm. corp.//dtd strict html//",
+        "-//o'reilly and associates//dtd html ",
+        "-//softquad",
+        "-//spyglass//dtd html ",
+        "-//sq//dtd html 2.0 hotmetal + extensions//",
+        "-//sun microsystems corp.//dtd hotjava ",
+        "-//w3c//dtd html 3.",
+        "-//w3c//dtd html 4.0 frameset//",
+        "-//w3c//dtd html 4.0 transitional//",
+        "-//w3c//dtd html experimental ",
+        "-//w3c//dtd w3 html//",
+        "-//w3o//dtd w3 html 3.0//",
+        "-//webtechs//dtd mozilla html",
+    ]
+    .iter()
+    .any(|prefix| p.starts_with(prefix));
+
+    if is_legacy_quirks {
+        QuirksMode::Quirks
     } else {
         QuirksMode::NoQuirks
     }
 }
 
-/// Checks a `<meta>` start tag for a charset declaration.
-/// Returns `None` if `<meta>` has no charset declaration, `Some(None)` if it
-/// explicitly selects UTF-8/UTF-16 (disabling further sniffing), or
-/// `Some(Some(label))` when transcoding to `label` is required.
-fn sniff_meta_encoding(attrs: &Attrs) -> Option<Option<String>> {
+/// Checks a `<meta>` start tag for a charset declaration per WHATWG prescan.
+fn sniff_meta_encoding(attrs: &Attrs) -> MetaEncoding {
     let get = |key: &str| {
         attrs
             .iter()
@@ -1695,7 +1965,10 @@ fn sniff_meta_encoding(attrs: &Attrs) -> Option<Option<String>> {
     } else {
         None
     };
-    raw.map(|label| normalize_meta_encoding(&label))
+    match raw {
+        Some(label) => normalize_meta_encoding(&label),
+        None => MetaEncoding::Unknown,
+    }
 }
 
 /// Copies the selected `<option>` children into `<selectedcontent>` once tree

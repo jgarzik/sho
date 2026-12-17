@@ -276,4 +276,139 @@ mod tests {
         assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::Done));
         assert!(parser.encoding.is_empty());
     }
+
+    #[test]
+    fn streams_large_script_and_pre_chunks_without_gt_or_utf8_corruption() {
+        // 5 MiB script body fed in 64 KiB chunks without any `>`: must flush incrementally.
+        let mut dom = Dom::default();
+        let mut parser = Parser::new(&mut dom, "", parser_flags::NO_SNIFF).expect("parser");
+        parser.input.extend_from_slice(b"<script>");
+        assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::NeedMore));
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..80 {
+            parser.input.extend_from_slice(&chunk);
+            assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::NeedMore));
+            assert!(parser.input.len() <= 32);
+        }
+        parser.input.extend_from_slice(b"</script>");
+        parser.eof = true;
+        assert_eq!(parser.run(&mut dom, false), Ok(FeedStatus::Done));
+        assert_eq!(dom.text_content(parser.doc).unwrap().len(), 80 * 64 * 1024);
+
+        // Incomplete multi-byte UTF-8 (`caf\xC3`) preserved across immediate run (`document.write`).
+        let mut dom2 = Dom::default();
+        let mut p2 = Parser::new(&mut dom2, "", parser_flags::NO_SNIFF).expect("parser2");
+        p2.input.extend_from_slice(b"<p>caf\xC3");
+        assert_eq!(p2.run(&mut dom2, true), Ok(FeedStatus::NeedMore));
+        p2.input.extend_from_slice(b"\xA9</p>");
+        p2.eof = true;
+        assert_eq!(p2.run(&mut dom2, false), Ok(FeedStatus::Done));
+        assert_eq!(dom2.text_content(p2.doc).unwrap(), "caf\u{00E9}");
+    }
+
+    #[test]
+    fn adoption_agency_bookmark_stale_active_and_foreign_barrier() {
+        // Misnested `<a>1<b>2<p>3</a>4</p>5` closes `<a>` inside `<p>` while keeping `<b>` open.
+        let (dom, parser) = parse_doc(b"<a>1<b>2<p>3</a>4</p>5", parser_flags::NO_SNIFF);
+        let html = dom.serialize(parser.doc, false).unwrap();
+        assert_eq!(
+            html,
+            "<html><head></head><body><a>1<b>2</b></a><b><p><a>3</a>4</p>5</b></body></html>"
+        );
+
+        // AAA bookmark: when 9 nested blocks exceed the 8-iteration outer cap, `b'`
+        // stays in `active` AFTER `i'` (at bookmark), so trailing text reconstructs `<i><b>...`.
+        let (dom_bm, p_bm) = parse_doc(
+            b"<b><i><p><div><div><div><div><div><div><div><div>1</b></div></div></div></div></div></div></div></div></p>2",
+            parser_flags::NO_SNIFF,
+        );
+        let html_bm = dom_bm.serialize(p_bm.doc, false).unwrap();
+        assert!(html_bm.contains("<b>2</b></i>"), "got: {html_bm}");
+
+        // Inner loop > 3 removes stale `b` from active list.
+        let (dom2, p2) = parse_doc(
+            b"<div><a><b><u><i><code><div></a></div></div>Z",
+            parser_flags::NO_SNIFF,
+        );
+        let html2 = dom2.serialize(p2.doc, false).unwrap();
+        assert!(
+            html2.ends_with("<u><i><code>Z</code></i></u></body></html>"),
+            "got: {html2}"
+        );
+
+        // Foreign integration point barrier: `<b><svg><desc></b>X` keeps `X` inside `<desc>`.
+        let (dom3, p3) = parse_doc(b"<b><svg><desc></b>X", parser_flags::NO_SNIFF);
+        let html3 = dom3.serialize(p3.doc, false).unwrap();
+        assert!(html3.contains("<desc>X</desc>"), "got: {html3}");
+    }
+
+    #[test]
+    fn scoped_end_tags_list_items_deep_clamp_and_silent_attrs() {
+        // `</td>` must not pop across inner `<table>`.
+        let (dom, parser) = parse_doc(b"<table><tr><td><table></td>X", parser_flags::NO_SNIFF);
+        let html = dom.serialize(parser.doc, false).unwrap();
+        assert!(html.contains("<td>X<table></table></td>"), "got: {html}");
+
+        // `</button>` must not pop `<table>`.
+        let (dom2, p2) = parse_doc(b"<button><table><tr><td></button>X", parser_flags::NO_SNIFF);
+        let html2 = dom2.serialize(p2.doc, false).unwrap();
+        assert!(html2.contains("<td>X</td>"), "got: {html2}");
+
+        // `<li>` start tag stops at `<blockquote>`.
+        let (dom3, p3) = parse_doc(b"<ul><li><blockquote><li>X", parser_flags::NO_SNIFF);
+        let html3 = dom3.serialize(p3.doc, false).unwrap();
+        assert!(
+            html3.contains("<blockquote><li>X</li></blockquote>"),
+            "got: {html3}"
+        );
+
+        // Attributes set on detached elements emit zero observer attribute records
+        // and zero bogus custom-element attribute reactions.
+        let mut dom4 = Dom::default();
+        let mut p4 = Parser::new(&mut dom4, "", parser_flags::NO_SNIFF).expect("p4");
+        dom4.set_watch(p4.doc, true).unwrap();
+        p4.input
+            .extend_from_slice(b"<x-card id=\"a\" data-v=\"1\"></x-card>");
+        p4.eof = true;
+        assert_eq!(p4.run(&mut dom4, false), Ok(FeedStatus::Done));
+        assert!(
+            dom4.observers[&p4.doc]
+                .iter()
+                .all(|rec| rec.attribute.is_none())
+        );
+        // Only the single connected reaction for `<x-card>` on insert, zero attribute reactions.
+        assert_eq!(dom4.reactions.len(), 1);
+
+        // Deep nesting (> 512) clamps cleanly without aborting parse.
+        let deep = "<div>".repeat(550);
+        let (_, _) = parse_doc(deep.as_bytes(), parser_flags::NO_SNIFF);
+    }
+
+    #[test]
+    fn quirks_tables_and_unknown_meta_encoding_ignored() {
+        let (_, p1) = parse_doc(
+            br#"<!DOCTYPE html PUBLIC "-//IETF//DTD HTML 2.0//EN"><p>x</p>"#,
+            parser_flags::NO_SNIFF,
+        );
+        assert_eq!(p1.quirks, QuirksMode::Quirks);
+
+        let (_, p2) = parse_doc(
+            br#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"><p>x</p>"#,
+            parser_flags::NO_SNIFF,
+        );
+        assert_eq!(p2.quirks, QuirksMode::LimitedQuirks);
+
+        let (_, p3) = parse_doc(
+            br#"<!DOCTYPE html PUBLIC "-//w3c//dtd html 4.01 transitional//en"><p>x</p>"#,
+            parser_flags::NO_SNIFF,
+        );
+        assert_eq!(p3.quirks, QuirksMode::Quirks);
+
+        // Unknown `<meta charset="bogus">` and `"unicode"` must NOT trigger transcode.
+        let (_, p4) = parse_doc(
+            b"<meta charset=\"bogus\"><meta charset=\"unicode\"><p>ok</p>",
+            0,
+        );
+        assert!(p4.encoding.is_empty());
+    }
 }

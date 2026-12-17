@@ -227,8 +227,11 @@ pub extern "C" fn html_feed(doc: NodeId, flags: i32) -> i64 {
         let Some(parser) = g.parsers.get_mut(&doc) else {
             return g.set_error(DomError::Stale, "unknown parser handle");
         };
-        if parser.done || parser.input.len().saturating_add(g.input.len()) > MAX_INPUT_BYTES {
-            return g.set_error(DomError::Limit, "parser done or input exceeds 4 MiB");
+        if parser.done || parser.failed {
+            return g.set_error(DomError::Invalid, "parser already finished or failed");
+        }
+        if parser.input.len().saturating_add(g.input.len()) > MAX_INPUT_BYTES {
+            return g.set_error(DomError::Limit, "parser input exceeds 4 MiB");
         }
         let is_doc_write = flags & feed_flags::DOCUMENT_WRITE != 0;
         if is_doc_write {

@@ -125,6 +125,7 @@ mod wasm_peer {
         fn set_data(&mut self, node: NodeId, data: &str) -> PeerResult<()>;
         fn append_data(&mut self, node: NodeId, chunk: &str) -> PeerResult<()>;
         fn set_attr(&mut self, node: NodeId, name: &str, value: Option<&str>) -> PeerResult<()>;
+        fn init_attr(&mut self, node: NodeId, name: &str, value: &str) -> PeerResult<()>;
     }
 
     /// Zero-sized WASM guest peer client for `"dom"`.
@@ -285,6 +286,14 @@ mod wasm_peer {
                     check(unsafe { dom_set_attr(node, 1) })?;
                 }
             }
+            Ok(())
+        }
+
+        fn init_attr(&mut self, node: NodeId, name: &str, value: &str) -> PeerResult<()> {
+            stage_str(0, name)?;
+            stage_str(1, value)?;
+            // SAFETY: scalar import.
+            check(unsafe { dom_set_attr(node, 2) })?;
             Ok(())
         }
     }
