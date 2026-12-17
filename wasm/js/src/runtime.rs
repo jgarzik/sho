@@ -1441,6 +1441,17 @@ impl Runtime {
                             self, obj_ref, idx,
                         ));
                     }
+                    ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
+                        let s_ref = inner.as_string_ref().unwrap();
+                        let ch = self
+                            .heap
+                            .get_string(s_ref)
+                            .code_unit_at(idx)
+                            .map(crate::js_string::JsString::from_code_unit);
+                        if let Some(ch_s) = ch {
+                            return Ok(self.alloc_string(ch_s));
+                        }
+                    }
                     _ => {}
                 }
             }

@@ -4205,3 +4205,131 @@ fn external_review_updates_regressions() {
     ]);
     assert_eq!(replies[1], "[true,true,true,true,true,true]");
 }
+
+#[test]
+fn array_prototype_generic_array_like_methods() {
+    let reply = eval_one(
+        r#"
+        function sliceArgs() {
+            return Array.prototype.slice.call(arguments, 1);
+        }
+        const argsSlice = sliceArgs("drop", "keep1", "keep2");
+
+        // Plain array-like with holes (index 1 missing)
+        const sparseLike = { 0: "a", 2: "c", length: 3 };
+        const denseLike = { 0: 10, 1: 20, 2: 30, length: 3 };
+
+        // Read-only / iteration generics
+        const mapped = Array.prototype.map.call(sparseLike, (v, i) => `${i}:${v}`);
+        const filtered = Array.prototype.filter.call(denseLike, v => v >= 20);
+        const feSeen = [];
+        Array.prototype.forEach.call(sparseLike, (v, i) => feSeen.push(`${i}:${v}`));
+        const joined = Array.prototype.join.call(sparseLike, "-");
+        const idxOf = Array.prototype.indexOf.call(sparseLike, "c");
+        const idxHole = Array.prototype.indexOf.call(sparseLike, undefined);
+        const lastIdx = Array.prototype.lastIndexOf.call({ 0: "x", 1: "y", 2: "x", length: 3 }, "x");
+        const incHole = Array.prototype.includes.call(sparseLike, undefined);
+        const someOk = Array.prototype.some.call(denseLike, v => v === 20);
+        const everyOk = Array.prototype.every.call(denseLike, v => v >= 10);
+        const red = Array.prototype.reduce.call(denseLike, (a, b) => a + b);
+        const redR = Array.prototype.reduceRight.call({ 0: "a", 1: "b", 2: "c", length: 3 }, (a, b) => a + b);
+        const found = Array.prototype.find.call(denseLike, v => v > 15);
+        const foundIdx = Array.prototype.findIndex.call(denseLike, v => v > 15);
+        const foundLast = Array.prototype.findLast.call(denseLike, v => v < 25);
+        const foundLastIdx = Array.prototype.findLastIndex.call(denseLike, v => v < 25);
+        const atNeg = Array.prototype.at.call(denseLike, -1);
+        const flatRes = Array.prototype.flat.call({ 0: [1, 2], 1: [3], length: 2 });
+        const flatMapRes = Array.prototype.flatMap.call({ 0: 1, 1: 2, length: 2 }, x => [x, x * 10]);
+        const keysRes = Array.from(Array.prototype.keys.call(denseLike));
+        const valsRes = Array.from(Array.prototype.values.call(denseLike));
+        const entsRes = Array.from(Array.prototype.entries.call({ 0: "k", length: 1 }));
+
+        // Mutating generics
+        const pushObj = { 0: "a", length: 1 };
+        const pushLen = Array.prototype.push.call(pushObj, "b", "c");
+        const popped = Array.prototype.pop.call(pushObj);
+        const shifted = Array.prototype.shift.call(pushObj);
+        const unshiftLen = Array.prototype.unshift.call(pushObj, "x", "y");
+
+        const revObj = { 0: "a", 2: "c", length: 3 };
+        Array.prototype.reverse.call(revObj);
+        const revOk = revObj[0] === "c" && !(1 in revObj) && revObj[2] === "a";
+
+        const splObj = { 0: "a", 1: "b", 2: "c", 3: "d", length: 4 };
+        const splRemoved = Array.prototype.splice.call(splObj, 1, 2, "X");
+        const splOk =
+            splRemoved.join(",") === "b,c" &&
+            splObj.length === 3 &&
+            splObj[0] === "a" && splObj[1] === "X" && splObj[2] === "d" && !(3 in splObj);
+
+        const sortObj = { 0: 30, 1: 5, 2: 100, length: 3 };
+        Array.prototype.sort.call(sortObj, (a, b) => a - b);
+        const sortOk = sortObj[0] === 5 && sortObj[1] === 30 && sortObj[2] === 100;
+
+        const fillObj = { 0: 1, 1: 2, 2: 3, length: 3 };
+        Array.prototype.fill.call(fillObj, 9, 1, 3);
+        const fillOk = fillObj[0] === 1 && fillObj[1] === 9 && fillObj[2] === 9;
+
+        const cwObj = { 0: 1, 1: 2, 2: 3, 3: 4, 4: 5, length: 5 };
+        Array.prototype.copyWithin.call(cwObj, 0, 3, 5);
+        const cwOk = cwObj[0] === 4 && cwObj[1] === 5 && cwObj[2] === 3;
+
+        // ES2023 non-mutating copy generics
+        const toRev = Array.prototype.toReversed.call(denseLike);
+        const toSrt = Array.prototype.toSorted.call({ 0: 3, 1: 1, 2: 2, length: 3 }, (a, b) => a - b);
+        const toSpl = Array.prototype.toSpliced.call(denseLike, 1, 1, 99);
+        const withRes = Array.prototype.with.call(denseLike, -1, 77);
+
+        // Strings are array-like too (`Array.prototype.map.call("abc", ...)`).
+        const strMap = Array.prototype.map.call("abc", c => c.toUpperCase()).join("");
+
+        // Non-nullish primitive/object checks: null/undefined this throws TypeError.
+        let nullSliceErr = false;
+        try { Array.prototype.slice.call(null); } catch (e) { nullSliceErr = e instanceof TypeError; }
+
+        JSON.stringify({
+            argsSlice: argsSlice.join(","),
+            mapped: mapped.length === 3 && mapped[0] === "0:a" && !(1 in mapped) && mapped[2] === "2:c",
+            filtered: filtered.join(","),
+            feSeen: feSeen.join(","),
+            joined,
+            idxOf,
+            idxHole,
+            lastIdx,
+            incHole,
+            someOk,
+            everyOk,
+            red,
+            redR,
+            found,
+            foundIdx,
+            foundLast,
+            foundLastIdx,
+            atNeg,
+            flatRes: flatRes.join(","),
+            flatMapRes: flatMapRes.join(","),
+            keysRes: keysRes.join(","),
+            valsRes: valsRes.join(","),
+            entsRes: JSON.stringify(entsRes),
+            pushPopShiftUnshift:
+                pushLen === 3 && popped === "c" && shifted === "a" &&
+                unshiftLen === 3 && pushObj[0] === "x" && pushObj[1] === "y" && pushObj[2] === "b" && pushObj.length === 3,
+            revOk,
+            splOk,
+            sortOk,
+            fillOk,
+            cwOk,
+            toRev: toRev.join(","),
+            toSrt: toSrt.join(","),
+            toSpl: toSpl.join(","),
+            withRes: withRes.join(","),
+            strMap,
+            nullSliceErr,
+        });
+        "#,
+    );
+    assert_eq!(
+        reply,
+        r#"{"argsSlice":"keep1,keep2","mapped":true,"filtered":"20,30","feSeen":"0:a,2:c","joined":"a--c","idxOf":2,"idxHole":-1,"lastIdx":2,"incHole":true,"someOk":true,"everyOk":true,"red":60,"redR":"cba","found":20,"foundIdx":1,"foundLast":20,"foundLastIdx":1,"atNeg":30,"flatRes":"1,2,3","flatMapRes":"1,10,2,20","keysRes":"0,1,2","valsRes":"10,20,30","entsRes":"[[0,\"k\"]]","pushPopShiftUnshift":true,"revOk":true,"splOk":true,"sortOk":true,"fillOk":true,"cwOk":true,"toRev":"30,20,10","toSrt":"1,2,3","toSpl":"10,99,30","withRes":"10,20,77","strMap":"ABC","nullSliceErr":true}"#
+    );
+}
