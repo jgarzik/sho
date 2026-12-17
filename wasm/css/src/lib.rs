@@ -33,6 +33,12 @@ pub fn boundary(s: &str, ends: &[char]) -> Option<usize> {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
+            } else if matches!(c, '\n' | '\r' | '\x0C') {
+                // Unescaped newline terminates a CSS bad-string token.
+                quote = None;
+                if stack.is_empty() && ends.contains(&c) {
+                    return Some(i);
+                }
             }
             continue;
         }
@@ -254,6 +260,102 @@ mod tests {
         assert_eq!(sheet.get(&dom, div, "background-color")?, "rgb(0, 0, 255)");
         // Registered `--a: var(--b)` resolves `--b: 24px` declared later on the same element.
         assert_eq!(sheet.get(&dom, div, "height")?, "24px");
+        Ok(())
+    }
+
+    #[test]
+    fn media_or_only_print_preorder_inherited_var_and_nested_layers() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let doc = dom.create(NodeKind::Document, Namespace::None, "")?;
+        let html = dom.create(NodeKind::Element, Namespace::Html, "html")?;
+        let body = dom.create(NodeKind::Element, Namespace::Html, "body")?;
+        let a = dom.create(NodeKind::Element, Namespace::Html, "a")?;
+        dom.insert(doc, html, 0)?;
+        dom.insert(html, body, 0)?;
+        dom.insert(body, a, 0)?;
+
+        // 1. Comma-separated `@media` queries are ORed; `@media only print` does NOT apply on screen.
+        let mut s1 = Sheet::parse(
+            "@media (min-width: 600px), (max-width: 300px) { a { color: red; } } \
+             @media only print { a { color: blue; } }",
+        )?;
+        assert_eq!(s1.get(&dom, a, "color")?, "rgb(255, 0, 0)");
+
+        // 2. Pre-order source order: trailing sibling beats earlier nested at-rule.
+        let mut s2 = Sheet::parse(
+            "@media screen { @media (min-width: 0px) { a { color: red; } } a { color: blue; } }",
+        )?;
+        assert_eq!(s2.get(&dom, a, "color")?, "rgb(0, 0, 255)");
+
+        // 3. Inherited custom property resolves `var()` on declaring element (`4px`, not `2px`).
+        let mut s3 = Sheet::parse(
+            "html { --base: 4px; --gap: var(--base); --pad: 4px 8px; color: green; } \
+             body { --base: 2px; padding: var(--pad); margin-top: var(--gap); color: currentcolor; }",
+        )?;
+        assert_eq!(s3.get(&dom, body, "margin-top")?, "4px");
+        assert_eq!(s3.get(&dom, body, "padding-top")?, "4px");
+        assert_eq!(s3.get(&dom, body, "padding-left")?, "8px");
+        // `color: currentcolor` resolves to parent's color, never literal `"currentcolor"`.
+        assert_eq!(s3.get(&dom, body, "color")?, "rgb(0, 128, 0)");
+
+        // 4. Hierarchical nested `@layer`: parent layer beats its own sub-layer, and `a.c` < `a` < `b`.
+        let mut s4 =
+            Sheet::parse("@layer base { a { color: red; } @layer reset { a { color: blue; } } }")?;
+        assert_eq!(s4.get(&dom, a, "color")?, "rgb(255, 0, 0)");
+
+        let mut s5 = Sheet::parse(
+            "@layer a { a { color: red; } } \
+             @layer b { a { color: green; } } \
+             @layer a.c { a { color: blue; } }",
+        )?;
+        assert_eq!(s5.get(&dom, a, "color")?, "rgb(0, 128, 0)");
+        Ok(())
+    }
+
+    #[test]
+    fn functional_pseudos_memoized_descendants_and_bad_string_recovery() -> PeerResult<()> {
+        let mut dom = Dom::default();
+        let host = dom.create(NodeKind::Element, Namespace::Html, "div")?;
+        dom.attr(host, "class", Some("dark"))?;
+        assert!(Selector::parse(":host(.dark)")?.matches(&dom, host, host)?);
+        assert!(!Selector::parse(":host(.light)")?.matches(&dom, host, host)?);
+        assert!(Selector::parse(":hover(x)").is_err());
+        assert!(Selector::parse(":nth-child(foo)").is_err());
+
+        // `:nth-child(2n of .hi)` counts only matching `.hi` siblings.
+        let mut items = Vec::new();
+        for i in 0..4 {
+            let li = dom.create(NodeKind::Element, Namespace::Html, "li")?;
+            if i != 1 {
+                dom.attr(li, "class", Some("hi"))?;
+            }
+            dom.insert(host, li, 0)?;
+            items.push(li);
+        }
+        let nth_of = Selector::parse("li:nth-child(2n of .hi)")?;
+        assert!(!nth_of.matches(&dom, items[0], 0)?); // 1st .hi
+        assert!(!nth_of.matches(&dom, items[1], 0)?); // not .hi
+        assert!(nth_of.matches(&dom, items[2], 0)?); // 2nd .hi -> matches 2n!
+        assert!(!nth_of.matches(&dom, items[3], 0)?); // 3rd .hi
+
+        // 27 nested divs with `.x div div div div span` finishes fast via memoization.
+        let mut parent = host;
+        for _ in 0..27 {
+            let child = dom.create(NodeKind::Element, Namespace::Html, "div")?;
+            dom.insert(parent, child, 0)?;
+            parent = child;
+        }
+        let leaf = dom.create(NodeKind::Element, Namespace::Html, "span")?;
+        dom.insert(parent, leaf, 0)?;
+        assert!(!Selector::parse(".x div div div div span")?.matches(&dom, leaf, 0)?);
+
+        // Unterminated CSS string terminates at newline (does not swallow next rule).
+        let mut s = Sheet::parse("div { font-family: \"unterminated\n }\nspan { color: red; }")?;
+        assert_eq!(s.get(&dom, leaf, "color")?, "rgb(255, 0, 0)");
+
+        // CSS `\0` escape maps to U+FFFD, not NUL.
+        dom.attr(leaf, "data-z", Some("\u{FFFD}"))?;
+        assert!(Selector::parse(r#"[data-z="\0"]"#)?.matches(&dom, leaf, 0)?);
         Ok(())
     }
 }

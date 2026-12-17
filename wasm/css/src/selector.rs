@@ -4,6 +4,8 @@
 //! against any immutable [`DomRead`] backend, threading a single shared work
 //! budget across `:has()`, `:is()`, `:where()`, and `:not()` sub-evaluations.
 
+use std::collections::HashSet;
+
 use crate::dom_bridge::{
     DomError, DomRead, GetKey, Namespace, NodeId, NodeKind, PeerResult, state_bits,
 };
@@ -85,7 +87,14 @@ enum SimpleTest {
     },
     Pseudo {
         name: String,
-        arg: String,
+    },
+    Host(Option<Box<Selector>>),
+    Nth {
+        forward: bool,
+        of_type: bool,
+        a: i64,
+        b: i64,
+        filter: Vec<Selector>,
     },
     PseudoElement,
     List {
@@ -110,7 +119,11 @@ fn parse_ident(s: &mut &str) -> PeerResult<String> {
             let hex_len = s.bytes().take(6).take_while(u8::is_ascii_hexdigit).count();
             if hex_len > 0 {
                 let code = u32::from_str_radix(&s[..hex_len], 16).map_err(|_| DomError::Invalid)?;
-                value.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                value.push(if code == 0 {
+                    '\u{FFFD}'
+                } else {
+                    char::from_u32(code).unwrap_or('\u{FFFD}')
+                });
                 *s = &s[hex_len..];
                 if let Some(ws) = s.chars().next().filter(|c| c.is_whitespace()) {
                     *s = &s[ws.len_utf8()..];
@@ -153,7 +166,11 @@ fn unescape_css_string(mut s: &str) -> PeerResult<String> {
             let hex_len = s.bytes().take(6).take_while(u8::is_ascii_hexdigit).count();
             if hex_len > 0 {
                 let code = u32::from_str_radix(&s[..hex_len], 16).map_err(|_| DomError::Invalid)?;
-                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                out.push(if code == 0 {
+                    '\u{FFFD}'
+                } else {
+                    char::from_u32(code).unwrap_or('\u{FFFD}')
+                });
                 s = &s[hex_len..];
                 if let Some(ws) = s.chars().next().filter(|c| c.is_whitespace()) {
                     s = &s[ws.len_utf8()..];
@@ -250,7 +267,11 @@ impl Selector {
             && self.parts[0].1.iter().all(|t| {
                 !matches!(
                     t,
-                    SimpleTest::Pseudo { .. } | SimpleTest::PseudoElement | SimpleTest::List { .. }
+                    SimpleTest::Pseudo { .. }
+                        | SimpleTest::Host(_)
+                        | SimpleTest::Nth { .. }
+                        | SimpleTest::PseudoElement
+                        | SimpleTest::List { .. }
                 )
             })
     }
@@ -291,8 +312,12 @@ impl Selector {
             return Ok(false);
         }
         let mut work = vec![(node, self.parts.len() - 1)];
+        let mut visited: HashSet<(NodeId, usize)> = HashSet::new();
         while let Some((cur, idx)) = work.pop() {
             if cur == 0 || dom.get_scalar(cur, GetKey::Kind)? != NodeKind::Element as i64 {
+                continue;
+            }
+            if !visited.insert((cur, idx)) {
                 continue;
             }
             if *budget == 0 {
@@ -326,7 +351,9 @@ impl Selector {
                 if next == 0 {
                     break;
                 }
-                work.push((next, idx - 1));
+                if !visited.contains(&(next, idx - 1)) {
+                    work.push((next, idx - 1));
+                }
                 if single_step {
                     break;
                 }
@@ -417,10 +444,21 @@ fn parse_pseudo_selector(s: &mut &str, depth: u8) -> PeerResult<(SimpleTest, Spe
     let name = parse_ident(s)?.to_ascii_lowercase();
     let arg = if let Some(rest) = s.strip_prefix('(') {
         *s = rest;
-        take_group(s, ')')?
+        Some(take_group(s, ')')?)
     } else {
-        ""
+        None
     };
+
+    if name == "host" {
+        return match arg {
+            None => Ok((SimpleTest::Host(None), Specificity::CLASS)),
+            Some(inner) => {
+                let sel = Selector::parse_at(inner, depth + 1)?;
+                let score = Specificity::CLASS.saturating_add(sel.specificity);
+                Ok((SimpleTest::Host(Some(Box::new(sel))), score))
+            }
+        };
+    }
 
     let list_kind = match name.as_str() {
         "not" => Some(ListKind::Not),
@@ -431,6 +469,7 @@ fn parse_pseudo_selector(s: &mut &str, depth: u8) -> PeerResult<(SimpleTest, Spe
     };
 
     if let Some(kind) = list_kind {
+        let arg = arg.ok_or(DomError::Invalid)?;
         let forgiving = matches!(kind, ListKind::Is | ListKind::Where);
         let mut selectors = Vec::new();
         for sub in split_top_level(arg, ',') {
@@ -461,40 +500,68 @@ fn parse_pseudo_selector(s: &mut &str, depth: u8) -> PeerResult<(SimpleTest, Spe
         return Ok((SimpleTest::List { kind, selectors }, score));
     }
 
-    if !matches!(
+    if matches!(
         name.as_str(),
-        "scope"
-            | "root"
-            | "empty"
-            | "first-child"
-            | "last-child"
-            | "only-child"
-            | "nth-child"
-            | "nth-last-child"
-            | "first-of-type"
-            | "last-of-type"
-            | "only-of-type"
-            | "nth-of-type"
-            | "nth-last-of-type"
-            | "hover"
-            | "focus"
-            | "checked"
-            | "disabled"
-            | "enabled"
-            | "defined"
-            | "link"
-            | "any-link"
-            | "host"
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type"
     ) {
+        let raw_arg = arg.ok_or(DomError::Invalid)?;
+        let forward = name.contains("last");
+        let of_type = name.contains("of-type");
+        let (anb_str, filter_opt) = if !of_type {
+            split_nth_of_clause(raw_arg)
+        } else {
+            (raw_arg, None)
+        };
+        let (a, b) = parse_an_plus_b(anb_str)?;
+        let mut filter = Vec::new();
+        let mut extra_spec = Specificity::ZERO;
+        if let Some(filter_str) = filter_opt {
+            for sub in split_top_level(filter_str, ',') {
+                let sel = Selector::parse_at(sub, depth + 1)?;
+                extra_spec = extra_spec.max(sel.specificity);
+                filter.push(sel);
+            }
+            if filter.is_empty() {
+                return Err(DomError::Invalid);
+            }
+        }
+        return Ok((
+            SimpleTest::Nth {
+                forward,
+                of_type,
+                a,
+                b,
+                filter,
+            },
+            Specificity::CLASS.saturating_add(extra_spec),
+        ));
+    }
+
+    if arg.is_some()
+        || !matches!(
+            name.as_str(),
+            "scope"
+                | "root"
+                | "empty"
+                | "first-child"
+                | "last-child"
+                | "only-child"
+                | "first-of-type"
+                | "last-of-type"
+                | "only-of-type"
+                | "hover"
+                | "focus"
+                | "checked"
+                | "disabled"
+                | "enabled"
+                | "defined"
+                | "link"
+                | "any-link"
+        )
+    {
         return Err(DomError::Invalid);
     }
-    Ok((
-        SimpleTest::Pseudo {
-            name,
-            arg: arg.to_owned(),
-        },
-        Specificity::CLASS,
-    ))
+    Ok((SimpleTest::Pseudo { name }, Specificity::CLASS))
 }
 
 fn element_sibling(dom: &impl DomRead, node: NodeId, forward: bool) -> PeerResult<NodeId> {
@@ -524,41 +591,55 @@ fn is_form_control(tag: &str) -> bool {
     )
 }
 
-fn match_an_plus_b(expr: &str, index: i64) -> bool {
+fn split_nth_of_clause(s: &str) -> (&str, Option<&str>) {
+    let lower = s.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for (idx, w) in bytes.windows(4).enumerate() {
+        if w[0].is_ascii_whitespace() && &w[1..3] == b"of" && w[3].is_ascii_whitespace() {
+            return (s[..idx].trim(), Some(s[idx + 4..].trim()));
+        }
+    }
+    (s.trim(), None)
+}
+
+fn parse_an_plus_b(expr: &str) -> PeerResult<(i64, i64)> {
     let cleaned: String = expr
         .to_ascii_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
     match cleaned.as_str() {
-        "odd" => index % 2 == 1,
-        "even" => index % 2 == 0,
+        "odd" => Ok((2, 1)),
+        "even" => Ok((2, 0)),
         _ => {
             let Some((a_str, b_str)) = cleaned.split_once('n') else {
-                return cleaned.parse::<i64>() == Ok(index);
+                let b = cleaned.parse::<i32>().map_err(|_| DomError::Invalid)?;
+                return Ok((0, i64::from(b)));
             };
             let a = match a_str {
                 "" | "+" => 1i64,
                 "-" => -1i64,
-                _ => match a_str.parse::<i32>() {
-                    Ok(v) => i64::from(v),
-                    Err(_) => return false,
-                },
+                _ => i64::from(a_str.parse::<i32>().map_err(|_| DomError::Invalid)?),
             };
             let b = if b_str.is_empty() {
                 0i64
             } else {
-                match b_str.parse::<i32>() {
-                    Ok(v) => i64::from(v),
-                    Err(_) => return false,
+                if !b_str.starts_with(['+', '-']) {
+                    return Err(DomError::Invalid);
                 }
+                i64::from(b_str.parse::<i32>().map_err(|_| DomError::Invalid)?)
             };
-            if a == 0 {
-                index == b
-            } else {
-                (index - b) % a == 0 && (index - b) / a >= 0
-            }
+            Ok((a, b))
         }
+    }
+}
+
+#[inline]
+fn matches_an_plus_b(a: i64, b: i64, index: i64) -> bool {
+    if a == 0 {
+        index == b
+    } else {
+        (index - b) % a == 0 && (index - b) / a >= 0
     }
 }
 
@@ -620,28 +701,79 @@ impl SimpleTest {
                 }
             }
             Self::PseudoElement => false,
+            Self::Host(inner) => {
+                if scope == 0 || node != scope {
+                    return Ok(false);
+                }
+                match inner {
+                    None => true,
+                    Some(sel) => sel.matches_with_budget(dom, node, scope, budget)?,
+                }
+            }
+            Self::Nth {
+                forward,
+                of_type,
+                a,
+                b,
+                filter,
+            } => {
+                if !filter.is_empty() {
+                    let mut self_ok = false;
+                    for sel in filter {
+                        if sel.matches_with_budget(dom, node, scope, budget)? {
+                            self_ok = true;
+                            break;
+                        }
+                    }
+                    if !self_ok {
+                        return Ok(false);
+                    }
+                }
+                let (my_ns, my_name) = if *of_type {
+                    (
+                        dom.get_scalar(node, GetKey::Namespace)?,
+                        dom.read_name(node)?,
+                    )
+                } else {
+                    (0, String::new())
+                };
+                let mut count = 1i64;
+                let mut cur = node;
+                loop {
+                    cur = element_sibling(dom, cur, *forward)?;
+                    if cur == 0 {
+                        break;
+                    }
+                    if *of_type {
+                        if dom.get_scalar(cur, GetKey::Namespace)? == my_ns
+                            && dom.read_name(cur)? == my_name
+                        {
+                            count += 1;
+                        }
+                    } else if !filter.is_empty() {
+                        let mut sib_ok = false;
+                        for sel in filter {
+                            if sel.matches_with_budget(dom, cur, scope, budget)? {
+                                sib_ok = true;
+                                break;
+                            }
+                        }
+                        if sib_ok {
+                            count += 1;
+                        }
+                    } else {
+                        count += 1;
+                    }
+                }
+                matches_an_plus_b(*a, *b, count)
+            }
             Self::List { kind, selectors } => {
                 let mut found = false;
                 if *kind == ListKind::Has {
-                    let parent = dom.get_scalar(node, GetKey::Parent)?;
-                    let mut todo = vec![if parent == 0 { node } else { parent }];
-                    'search: while let Some(cand) = todo.pop() {
-                        if *budget == 0 {
-                            return Err(DomError::Limit);
-                        }
-                        *budget -= 1;
-                        for sel in selectors {
-                            if sel.matches_with_budget(dom, cand, node, budget)? {
-                                found = true;
-                                break 'search;
-                            }
-                        }
-                        let mut child = dom.get_scalar(cand, GetKey::FirstChild)?;
-                        while child != 0 {
-                            if dom.get_scalar(child, GetKey::Kind)? == NodeKind::Element as i64 {
-                                todo.push(child);
-                            }
-                            child = dom.get_scalar(child, GetKey::NextSibling)?;
+                    'search: for sel in selectors {
+                        if match_has_relative(dom, node, sel, budget)? {
+                            found = true;
+                            break 'search;
                         }
                     }
                 } else {
@@ -654,7 +786,7 @@ impl SimpleTest {
                 }
                 found != (*kind == ListKind::Not)
             }
-            Self::Pseudo { name, arg } => match name.as_str() {
+            Self::Pseudo { name } => match name.as_str() {
                 "scope" => {
                     if scope != 0 {
                         node == scope
@@ -662,7 +794,6 @@ impl SimpleTest {
                         is_root_element(dom, node)?
                     }
                 }
-                "host" => scope != 0 && node == scope,
                 "root" => is_root_element(dom, node)?,
                 "empty" => {
                     let mut child = dom.get_scalar(node, GetKey::FirstChild)?;
@@ -717,40 +848,103 @@ impl SimpleTest {
                     let has_next = has_typed_sibling(dom, node, true, my_ns, &my_name)?;
                     !has_prev && !has_next
                 }
-                _ => {
-                    let forward = name.contains("last");
-                    let of_type = name.contains("of-type");
-                    let (my_ns, my_name) = if of_type {
-                        (
-                            dom.get_scalar(node, GetKey::Namespace)?,
-                            dom.read_name(node)?,
-                        )
-                    } else {
-                        (0, String::new())
-                    };
-                    let mut count = 1i64;
-                    let mut cur = node;
-                    loop {
-                        cur = element_sibling(dom, cur, forward)?;
-                        if cur == 0 {
-                            break;
-                        }
-                        if !of_type
-                            || (dom.get_scalar(cur, GetKey::Namespace)? == my_ns
-                                && dom.read_name(cur)? == my_name)
-                        {
-                            count += 1;
-                        }
-                    }
-                    if name.starts_with("nth") {
-                        match_an_plus_b(arg, count)
-                    } else {
-                        count == 1
-                    }
+                "first-of-type" | "last-of-type" => {
+                    let forward = name == "last-of-type";
+                    let my_ns = dom.get_scalar(node, GetKey::Namespace)?;
+                    let my_name = dom.read_name(node)?;
+                    !has_typed_sibling(dom, node, forward, my_ns, &my_name)?
                 }
+                _ => false,
             },
         })
     }
+}
+
+/// Evaluates a single `:has()` relative selector (`:scope <combinator> ...`)
+/// while bounding traversal strictly to candidates reachable from `scope`
+/// via the selector's leading combinator (never scanning unrelated parent subtrees).
+fn match_has_relative(
+    dom: &impl DomRead,
+    scope: NodeId,
+    sel: &Selector,
+    budget: &mut usize,
+) -> PeerResult<bool> {
+    let leading = sel
+        .parts
+        .get(1)
+        .map_or(Combinator::Descendant, |(comb, _)| *comb);
+    let shallow_only = sel.parts.len() == 2;
+    let mut todo = Vec::new();
+    match leading {
+        Combinator::Child => {
+            let mut child = dom.get_scalar(scope, GetKey::FirstChild)?;
+            while child != 0 {
+                if dom.get_scalar(child, GetKey::Kind)? == NodeKind::Element as i64 {
+                    todo.push(child);
+                }
+                child = dom.get_scalar(child, GetKey::NextSibling)?;
+            }
+        }
+        Combinator::Descendant => {
+            let mut child = dom.get_scalar(scope, GetKey::FirstChild)?;
+            while child != 0 {
+                if dom.get_scalar(child, GetKey::Kind)? == NodeKind::Element as i64 {
+                    todo.push(child);
+                }
+                child = dom.get_scalar(child, GetKey::NextSibling)?;
+            }
+        }
+        Combinator::NextSibling => {
+            if shallow_only {
+                let next = element_sibling(dom, scope, true)?;
+                if next != 0 {
+                    todo.push(next);
+                }
+            } else {
+                let mut cur = element_sibling(dom, scope, true)?;
+                while cur != 0 {
+                    todo.push(cur);
+                    cur = element_sibling(dom, cur, true)?;
+                }
+            }
+        }
+        Combinator::SubsequentSibling => {
+            let mut cur = element_sibling(dom, scope, true)?;
+            while cur != 0 {
+                todo.push(cur);
+                cur = element_sibling(dom, cur, true)?;
+            }
+        }
+    }
+
+    let descend = !shallow_only
+        || matches!(
+            leading,
+            Combinator::Descendant | Combinator::SubsequentSibling
+        );
+    while let Some(cand) = todo.pop() {
+        if *budget == 0 {
+            return Err(DomError::Limit);
+        }
+        *budget -= 1;
+        if sel.matches_with_budget(dom, cand, scope, budget)? {
+            return Ok(true);
+        }
+        if descend && !matches!(leading, Combinator::NextSibling if shallow_only) {
+            // Note: for `~ X` shallow (`parts.len() == 2`), `todo` already has all
+            // following siblings so no child descent is needed.
+            if !(shallow_only && matches!(leading, Combinator::SubsequentSibling)) {
+                let mut child = dom.get_scalar(cand, GetKey::FirstChild)?;
+                while child != 0 {
+                    if dom.get_scalar(child, GetKey::Kind)? == NodeKind::Element as i64 {
+                        todo.push(child);
+                    }
+                    child = dom.get_scalar(child, GetKey::NextSibling)?;
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn has_typed_sibling(
