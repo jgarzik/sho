@@ -4817,3 +4817,69 @@ fn es2023_to_es2025_resizable_buffer_float16_and_typed_array() {
         r#"{"afterGrow":true,"afterShrink":true,"xferOk":true,"f16Ok":true,"taEs2023Ok":true}"#
     );
 }
+
+#[test]
+fn es2025_regexp_escape_modifiers_and_duplicate_named_groups() {
+    let reply = eval_one(
+        r#"
+        // 1. RegExp.escape
+        let nonStrErr = false;
+        try { RegExp.escape(123); } catch (e) { nonStrErr = e instanceof TypeError; }
+        const esc1 = RegExp.escape("foo.bar+baz?");
+        const esc2 = RegExp.escape("a-b/c\n\t ");
+        const escLead = RegExp.escape("1abc");
+        const escSurr = RegExp.escape("\uD800");
+        const escapeOk = [
+            nonStrErr,
+            esc1 === "\\x66oo\\.bar\\+baz\\?",
+            esc2 === "\\x61\\x2db\\/c\\n\\t\\x20",
+            escLead === "\\x31abc",
+            escSurr === "\\ud800",
+            new RegExp(RegExp.escape("a.b+c(1)$")).test("a.b+c(1)$"),
+            !new RegExp(RegExp.escape("a.b")).test("axb"),
+        ].every(Boolean);
+
+        // 2. Inline modifiers `(?ims-ims:...)`
+        const reMod1 = /(?i:abc)def/;
+        const reMod2 = /(?-i:abc)def/i;
+        const reMod3 = /(?s:a.b).c/;
+        const reMod4 = /(?m:^mid$)/;
+        let badMod1 = false;
+        let badMod2 = false;
+        try { new RegExp("(?-:a)"); } catch (e) { badMod1 = e instanceof SyntaxError; }
+        try { new RegExp("(?i-i:a)"); } catch (e) { badMod2 = e instanceof SyntaxError; }
+        const modifiersOk = [
+            reMod1.test("ABCdef") === true,
+            reMod1.test("ABCDEF") === false,
+            reMod2.test("abcDEF") === true,
+            reMod2.test("ABCdef") === false,
+            reMod3.test("a\nbXc") === true,
+            reMod3.test("a\nb\nc") === false,
+            reMod4.test("top\nmid\nend") === true,
+            badMod1 && badMod2,
+        ].every(Boolean);
+
+        // 3. Duplicate named capturing groups across alternatives + `\k<name>` + `d` indices + `$<name>`
+        const reDup = /(?:(?<v>[a-z]+)|(?<v>[0-9]+))-\k<v>/d;
+        const m1 = reDup.exec("hi-hi");
+        const m2 = reDup.exec("42-42");
+        const m3 = reDup.exec("hi-42");
+        const rep = "42-42".replace(reDup, "[$<v>]");
+        let sameAltErr = false;
+        try { new RegExp("(?<x>a)(?<x>b)"); } catch (e) { sameAltErr = e instanceof SyntaxError; }
+        const dupNamedOk = [
+            m1 !== null && m1.groups.v === "hi" && m1.indices.groups.v.join(",") === "0,2",
+            m2 !== null && m2.groups.v === "42" && m2.indices.groups.v.join(",") === "0,2",
+            m3 === null,
+            rep === "[42]",
+            sameAltErr,
+        ].every(Boolean);
+
+        JSON.stringify({ escapeOk, modifiersOk, dupNamedOk });
+        "#,
+    );
+    assert_eq!(
+        reply,
+        r#"{"escapeOk":true,"modifiersOk":true,"dupNamedOk":true}"#
+    );
+}

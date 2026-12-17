@@ -30,6 +30,7 @@ pub fn install_regexp_builtins(rt: &mut Runtime) {
     let re_ctor = rt.alloc_native_fn("RegExp", NativeFn::RegExpCtor, 2, true);
     rt.intrinsics.regexp_ctor = re_ctor;
     link_ctor_proto(rt, re_ctor, re_proto);
+    define_method(rt, re_ctor, "escape", NativeFn::RegExpEscape, 1);
 
     // `RegExp[Symbol.species]` getter
     let species_getter =
@@ -438,7 +439,9 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
                     _ => JsValue::UNDEFINED,
                 };
                 let sym = rt.interner.intern(name);
-                rt.define_own_data_property(g_obj, sym, captured, PropertyAttrs::DATA_DEFAULT);
+                if !captured.is_undefined() || !rt.has_own_property(g_obj, sym) {
+                    rt.define_own_data_property(g_obj, sym, captured, PropertyAttrs::DATA_DEFAULT);
+                }
             }
             gv
         };
@@ -473,7 +476,9 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
                         _ => JsValue::UNDEFINED,
                     };
                     let sym = rt.interner.intern(name);
-                    rt.define_own_data_property(ig_obj, sym, pair, PropertyAttrs::DATA_DEFAULT);
+                    if !pair.is_undefined() || !rt.has_own_property(ig_obj, sym) {
+                        rt.define_own_data_property(ig_obj, sym, pair, PropertyAttrs::DATA_DEFAULT);
+                    }
                 }
                 igv
             };
@@ -1498,4 +1503,76 @@ pub fn string_proto_split(
     push_array_elem(rt, out_ref, tail);
     rt.shadow.pop_to(saved_sp);
     Ok(out_val)
+}
+
+/// ES2025 `RegExp.escape(S)` following `EncodeForRegExpEscape`.
+pub fn regexp_escape(rt: &mut Runtime, arg: JsValue) -> JsResult<JsValue> {
+    let Some(s_ref) = arg.as_string_ref() else {
+        rt.throw_type_error("RegExp.escape requires a string argument");
+        return Err(JsThrow);
+    };
+    let units: Vec<u16> = rt.heap.get_string(s_ref).to_utf16_vec();
+    let mut out = String::with_capacity(units.len() * 2);
+    let mut i = 0usize;
+    let mut is_first = true;
+    while i < units.len() {
+        let u = units[i];
+        let (cp, step) = if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let hi = u32::from(u - 0xD800);
+            let lo = u32::from(units[i + 1] - 0xDC00);
+            (0x10000 + ((hi << 10) | lo), 2usize)
+        } else {
+            (u32::from(u), 1usize)
+        };
+        i += step;
+
+        let first = is_first;
+        is_first = false;
+
+        if first && matches!(cp, 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A) {
+            out.push_str(&format!("\\x{cp:02x}"));
+            continue;
+        }
+        match cp {
+            // SyntaxCharacters + `/`
+            0x5E | 0x24 | 0x5C | 0x2E | 0x2A | 0x2B | 0x3F | 0x28 | 0x29 | 0x5B | 0x5D | 0x7B
+            | 0x7D | 0x7C | 0x2F => {
+                out.push('\\');
+                out.push(char::from_u32(cp).unwrap());
+            }
+            // Control escapes
+            0x09 => out.push_str("\\t"),
+            0x0A => out.push_str("\\n"),
+            0x0B => out.push_str("\\v"),
+            0x0C => out.push_str("\\f"),
+            0x0D => out.push_str("\\r"),
+            // OtherPunctuators: , - = < > # & ! % : ; @ ~ ' ` "
+            0x2C | 0x2D | 0x3D | 0x3C | 0x3E | 0x23 | 0x26 | 0x21 | 0x25 | 0x3A | 0x3B | 0x40
+            | 0x7E | 0x27 | 0x60 | 0x22 => {
+                out.push_str(&format!("\\x{cp:02x}"));
+            }
+            // WhiteSpace / LineTerminator / lone surrogates
+            0x20 | 0xA0 => out.push_str(&format!("\\x{cp:02x}")),
+            0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+            | 0xFEFF
+            | 0xD800..=0xDFFF => {
+                out.push_str(&format!("\\u{cp:04x}"));
+            }
+            _ => {
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    Ok(rt.alloc_string(out))
 }

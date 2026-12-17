@@ -67,7 +67,7 @@ pub enum Inst {
     /// `$` assertion.
     AssertEnd { multiline: bool },
     /// `\b` / `\B` assertion.
-    AssertWordBoundary { negated: bool },
+    AssertWordBoundary { negated: bool, ignore_case: bool },
     /// Record start index of capture group `group` (`0..=capture_count`).
     SaveStart(u16),
     /// Record end index of capture group `group` (`0..=capture_count`).
@@ -77,6 +77,12 @@ pub enum Inst {
     /// Match backreference to capture group `group` (1-based).
     BackRef {
         group: u16,
+        ignore_case: bool,
+        backward: bool,
+    },
+    /// Match named backreference resolving across duplicate capture groups in `backref_groups[list_idx]`.
+    BackRefMulti {
+        list_idx: u32,
         ignore_case: bool,
         backward: bool,
     },
@@ -118,6 +124,7 @@ pub struct CompiledRegExp {
     pub named_groups: Vec<(u16, String)>,
     pub code: Vec<Inst>,
     pub classes: Vec<CompiledClass>,
+    pub backref_groups: Vec<Vec<u16>>,
     pub num_counters: u16,
     pub num_empty_slots: u16,
 }
@@ -139,6 +146,7 @@ struct Compiler {
     flags: Flags,
     code: Vec<Inst>,
     classes: Vec<CompiledClass>,
+    backref_groups: Vec<Vec<u16>>,
     num_counters: u16,
     num_empty_slots: u16,
 }
@@ -149,6 +157,7 @@ impl Compiler {
             flags,
             code: Vec::new(),
             classes: Vec::new(),
+            backref_groups: Vec::new(),
             num_counters: 0,
             num_empty_slots: 0,
         }
@@ -263,7 +272,10 @@ impl Compiler {
                 });
             }
             Node::AssertWordBoundary { negated } => {
-                self.emit(Inst::AssertWordBoundary { negated: *negated });
+                self.emit(Inst::AssertWordBoundary {
+                    negated: *negated,
+                    ignore_case: self.flags.ignore_case(),
+                });
             }
             Node::Capture { index, body } => match dir {
                 Dir::Forward => {
@@ -304,6 +316,21 @@ impl Compiler {
                     ignore_case: self.flags.ignore_case(),
                     backward,
                 });
+            }
+            Node::BackRefMulti(groups) => {
+                let list_idx = self.backref_groups.len() as u32;
+                self.backref_groups.push(groups.clone());
+                self.emit(Inst::BackRefMulti {
+                    list_idx,
+                    ignore_case: self.flags.ignore_case(),
+                    backward,
+                });
+            }
+            Node::Modifiers { flags, body } => {
+                let outer = self.flags;
+                self.flags = *flags;
+                self.compile_node(body, dir);
+                self.flags = outer;
             }
             Node::NamedBackRef(_) => {
                 // Resolved before compilation.
@@ -416,6 +443,7 @@ pub fn compile_pattern(parsed: &ParsedPattern) -> CompiledRegExp {
         named_groups: parsed.named_groups.clone(),
         code: compiler.code,
         classes: compiler.classes,
+        backref_groups: compiler.backref_groups,
         num_counters: compiler.num_counters,
         num_empty_slots: compiler.num_empty_slots,
     }
@@ -546,7 +574,6 @@ impl CompiledRegExp {
         look_stack.clear();
 
         let unicode = self.flags.unicode_aware();
-        let ignore_case = self.flags.ignore_case();
         let mut pc: u32 = 0;
         let mut pos: usize = start_pos;
 
@@ -671,11 +698,13 @@ impl CompiledRegExp {
                         continue;
                     }
                 }
-                Inst::AssertWordBoundary { negated } => {
-                    let prev_w =
-                        pos > 0 && is_word_char(u32::from(input[pos - 1]), ignore_case, unicode);
-                    let next_w = pos < input.len()
-                        && is_word_char(u32::from(input[pos]), ignore_case, unicode);
+                Inst::AssertWordBoundary {
+                    negated,
+                    ignore_case: wb_ic,
+                } => {
+                    let prev_w = pos > 0 && is_word_char(u32::from(input[pos - 1]), wb_ic, unicode);
+                    let next_w =
+                        pos < input.len() && is_word_char(u32::from(input[pos]), wb_ic, unicode);
                     let is_boundary = prev_w != next_w;
                     if is_boundary != negated {
                         pc += 1;
@@ -733,6 +762,32 @@ impl CompiledRegExp {
                         continue;
                     }
                     let slice = &input[gs as usize..ge as usize];
+                    if let Some(next_pos) = match_backref(input, pos, slice, unicode, ci, backward)
+                    {
+                        pos = next_pos;
+                        pc += 1;
+                        continue;
+                    }
+                }
+                Inst::BackRefMulti {
+                    list_idx,
+                    ignore_case: ci,
+                    backward,
+                } => {
+                    let found = self.backref_groups[list_idx as usize]
+                        .iter()
+                        .copied()
+                        .find_map(|g| {
+                            let gi = usize::from(g);
+                            let gs = cap_start[gi];
+                            let ge = cap_end[gi];
+                            (gs >= 0 && ge >= 0).then_some((gs as usize, ge as usize))
+                        });
+                    let Some((gs, ge)) = found else {
+                        pc += 1;
+                        continue;
+                    };
+                    let slice = &input[gs..ge];
                     if let Some(next_pos) = match_backref(input, pos, slice, unicode, ci, backward)
                     {
                         pos = next_pos;

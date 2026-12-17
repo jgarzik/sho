@@ -5738,6 +5738,7 @@ pub fn call_native(
         NativeFn::RegExpCtor => {
             crate::regexp_builtins::regexp_ctor(rt, arg(0), arg(1), is_construct)
         }
+        NativeFn::RegExpEscape => crate::regexp_builtins::regexp_escape(rt, arg(0)),
         NativeFn::RegExpSpecies => Ok(this_arg),
         NativeFn::RegExpProtoExec => {
             crate::regexp_builtins::regexp_proto_exec(rt, this_arg, arg(0))

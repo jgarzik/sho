@@ -511,6 +511,7 @@ pub enum NativeFn {
     SymbolProtoDescription,
     // RegExp
     RegExpCtor,
+    RegExpEscape,
     RegExpSpecies,
     RegExpProtoExec,
     RegExpProtoTest,
