@@ -158,6 +158,9 @@ impl NodeDomain {
         let mut spec = DomainSpec::new(cfg.modules.js, "eval_ipc")
             .with_linked_module("unicode", cfg.modules.unicode)
             .with_linked_module("regexp", cfg.modules.regexp);
+        for (bundle_id, loader, meta) in cfg.modules.node_bundles {
+            spec = spec.with_lazy_precompiled_module(bundle_id, loader, meta);
+        }
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         spec.log_sink = Some(cfg.log_sink);

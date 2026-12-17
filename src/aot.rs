@@ -42,7 +42,7 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 11); // format version
+    h = fnv_mix(h, 12); // format version
     h = fnv_mix(h, size_of::<ValSlot>() as u64);
     h = fnv_mix(h, size_of::<TrapSite>() as u64);
     h = fnv_mix(h, size_of::<TryTableEntry>() as u64);
@@ -240,12 +240,19 @@ pub struct StaticFuncType {
     pub results: &'static [ValType],
 }
 
-/// Static `.rodata` representation of a WebAssembly function import.
+/// Static `.rodata` representation of a WebAssembly import descriptor.
+#[derive(Clone, Copy, Debug)]
+pub enum StaticImportDesc {
+    Func(u32),
+    Memory(MemType),
+}
+
+/// Static `.rodata` representation of a WebAssembly import.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticImport {
     pub module: &'static str,
     pub name: &'static str,
-    pub type_idx: u32,
+    pub desc: StaticImportDesc,
 }
 
 /// Static `.rodata` representation of a WebAssembly export entry.
@@ -313,8 +320,10 @@ pub struct StaticModuleData {
     pub types: &'static [StaticFuncType],
     pub func_types: &'static [u32],
     pub imports: &'static [StaticImport],
-    /// Strictly sorted by `name` at compile time for zero-alloc binary search.
+    /// Exports in exact module declaration order (matching `CompiledBacking::Dynamic`).
     pub exports: &'static [StaticExport],
+    /// Indices into `exports` strictly sorted by `name` for zero-alloc binary search.
+    pub export_name_order: &'static [u32],
     pub memories: &'static [MemType],
     pub tables: &'static [StaticTable],
     pub tags: &'static [u32],
@@ -354,8 +363,11 @@ impl StaticModuleData {
     /// Resolves an export by name using binary search on compile-time sorted `.rodata`.
     #[inline]
     pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
-        let idx = self.exports.binary_search_by_key(&name, |e| e.name).ok()?;
-        let exp = self.exports[idx];
+        let pos = self
+            .export_name_order
+            .binary_search_by_key(&name, |&idx| self.exports[idx as usize].name)
+            .ok()?;
+        let exp = self.exports[self.export_name_order[pos] as usize];
         Some((exp.kind, exp.index))
     }
 
@@ -420,10 +432,11 @@ pub fn emit_builtin_from_bytes(
 
 /// Constant-folded static metadata prepared for AOT Rust/assembly emission.
 struct FoldedAotModule<'a> {
-    static_imports: Vec<(&'a str, &'a str, u32)>,
+    static_imports: Vec<(&'a str, &'a str, StaticImportDesc)>,
     folded_globals: Vec<ValSlot>,
     folded_tables: Vec<RawVal>,
-    sorted_exports: Vec<(&'a str, ExportKind, u32)>,
+    exports: Vec<(&'a str, ExportKind, u32)>,
+    export_name_order: Vec<u32>,
     active_elems: Vec<(u32, u64, Vec<RawVal>)>,
     passive_elems: Vec<Option<Vec<RawVal>>>,
     data_blob: Vec<u8>,
@@ -439,7 +452,18 @@ fn fold_aot_module(validated: &ValidatedModule) -> Result<FoldedAotModule<'_>, A
     for imp in &module.imports {
         match imp.desc {
             ImportDesc::Func(ty_idx) => {
-                static_imports.push((imp.module.as_str(), imp.name.as_str(), ty_idx));
+                static_imports.push((
+                    imp.module.as_str(),
+                    imp.name.as_str(),
+                    StaticImportDesc::Func(ty_idx),
+                ));
+            }
+            ImportDesc::Memory(mt) => {
+                static_imports.push((
+                    imp.module.as_str(),
+                    imp.name.as_str(),
+                    StaticImportDesc::Memory(mt),
+                ));
             }
             _ => {
                 return Err(AotError::UnsupportedImportKind {
@@ -466,12 +490,13 @@ fn fold_aot_module(validated: &ValidatedModule) -> Result<FoldedAotModule<'_>, A
         })
         .collect();
 
-    let mut sorted_exports: Vec<(&str, ExportKind, u32)> = module
+    let exports: Vec<(&str, ExportKind, u32)> = module
         .exports
         .iter()
         .map(|e| (e.name.as_str(), e.kind, e.index))
         .collect();
-    sorted_exports.sort_unstable_by_key(|(n, _, _)| *n);
+    let mut export_name_order: Vec<u32> = (0..exports.len() as u32).collect();
+    export_name_order.sort_unstable_by_key(|&idx| exports[idx as usize].0);
 
     let mut active_elems: Vec<(u32, u64, Vec<RawVal>)> = Vec::new();
     let mut passive_elems: Vec<Option<Vec<RawVal>>> = Vec::with_capacity(module.elements.len());
@@ -542,7 +567,8 @@ fn fold_aot_module(validated: &ValidatedModule) -> Result<FoldedAotModule<'_>, A
         static_imports,
         folded_globals,
         folded_tables,
-        sorted_exports,
+        exports,
+        export_name_order,
         active_elems,
         passive_elems,
         data_blob,
@@ -654,23 +680,41 @@ fn emit_metadata_tables(
     writeln!(src, "];").unwrap();
 
     writeln!(src, "static IMPORTS: &[::shoken::aot::StaticImport] = &[").unwrap();
-    for (m, n, ty_idx) in &folded.static_imports {
-        writeln!(
-            src,
-            "    ::shoken::aot::StaticImport {{ module: {m:?}, name: {n:?}, type_idx: {ty_idx} }},"
-        )
-        .unwrap();
+    for (m, n, desc) in &folded.static_imports {
+        match desc {
+            StaticImportDesc::Func(ty_idx) => {
+                writeln!(
+                    src,
+                    "    ::shoken::aot::StaticImport {{ module: {m:?}, name: {n:?}, desc: ::shoken::aot::StaticImportDesc::Func({ty_idx}) }},"
+                )
+                .unwrap();
+            }
+            StaticImportDesc::Memory(mt) => {
+                writeln!(
+                    src,
+                    "    ::shoken::aot::StaticImport {{ module: {m:?}, name: {n:?}, desc: ::shoken::aot::StaticImportDesc::Memory(::shoken::binary::MemType {{ limits: ::shoken::binary::Limits {{ is_64: {}, min: {}u64, max: {:?} }} }}) }},",
+                    mt.limits.is_64, mt.limits.min, mt.limits.max
+                )
+                .unwrap();
+            }
+        }
     }
     writeln!(src, "];").unwrap();
 
     writeln!(src, "static EXPORTS: &[::shoken::aot::StaticExport] = &[").unwrap();
-    for (n, kind, idx) in &folded.sorted_exports {
+    for (n, kind, idx) in &folded.exports {
         writeln!(
             src,
             "    ::shoken::aot::StaticExport {{ name: {n:?}, kind: {}, index: {idx} }},",
             fmt_export_kind(*kind)
         )
         .unwrap();
+    }
+    writeln!(src, "];").unwrap();
+
+    writeln!(src, "static EXPORT_NAME_ORDER: &[u32] = &[").unwrap();
+    for &idx in &folded.export_name_order {
+        write!(src, "{idx}, ").unwrap();
     }
     writeln!(src, "];").unwrap();
 
@@ -916,6 +960,7 @@ fn emit_static_module_descriptor(
     writeln!(src, "    func_types: FUNC_TYPES,").unwrap();
     writeln!(src, "    imports: IMPORTS,").unwrap();
     writeln!(src, "    exports: EXPORTS,").unwrap();
+    writeln!(src, "    export_name_order: EXPORT_NAME_ORDER,").unwrap();
     writeln!(src, "    memories: MEMORIES,").unwrap();
     writeln!(src, "    tables: TABLES,").unwrap();
     writeln!(src, "    tags: TAGS,").unwrap();
@@ -1302,6 +1347,7 @@ mod tests {
             func_types: FUNC_TYPES,
             imports: &[],
             exports: EXPORTS,
+            export_name_order: &[0],
             memories: &[],
             tables: &[],
             tags: &[],
@@ -1345,6 +1391,7 @@ mod tests {
             func_types: FUNC_TYPES,
             imports: &[],
             exports: EXPORTS,
+            export_name_order: &[0],
             memories: &[],
             tables: &[],
             tags: &[],

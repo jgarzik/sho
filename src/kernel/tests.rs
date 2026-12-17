@@ -3606,3 +3606,96 @@ fn dynamic_module_cranelift_tier_up_and_direct_optimize() {
         vec![Val::I32(42)]
     );
 }
+
+#[test]
+fn wasm_ctl_load_precompiled_returns_metadata_and_instantiates_linked_to_caller() {
+    let kernel = Kernel::new(1);
+    let child_wat = r#"
+        (module
+          (import "env" "memory" (memory 1))
+          (import "env" "host_add" (func $host_add (param i32 i32) (result i32)))
+          (func (export "f0") (param $off i32) (param $x i32) (result i32)
+            (call $host_add (i32.load (local.get $off)) (local.get $x))
+          )
+          (func (export "f1") (param $off i32) (param $x i32) (result i32)
+            (i32.add (local.get $off) (local.get $x))
+          )
+        )
+    "#;
+    let precompiled = CompiledModule::from_bytes_optimized_with_config(
+        &wat_bytes(child_wat),
+        CompileConfig::default(),
+    )
+    .unwrap();
+    static META: &[u8] = b"SJSM_TEST_METADATA_PAYLOAD";
+    let meta_len = META.len();
+
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (table (export "__indirect_function_table") 1 funcref)
+          (type $sig (func (param i32 i32) (result i32)))
+          (func (export "host_add") (param i32 i32) (result i32)
+            (i32.add (local.get 0) (local.get 1))
+          )
+          (func $submit (param $op i32) (param $flags i32) (param $handle i32) (param $ptr i32) (param $len i32) (result i32)
+            (i32.store16 (i32.const 0x100) (local.get $op))
+            (i32.store16 (i32.const 0x102) (local.get $flags))
+            (i32.store (i32.const 0x104) (local.get $handle))
+            (i32.store (i32.const 0x108) (local.get $ptr))
+            (i32.store (i32.const 0x10c) (local.get $len))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 1) (i32.const 1)))
+            (i32.load (i32.const 0x208))
+          )
+          (func (export "run") (result i32)
+            (local $st i32)
+            (local $mod_id i32)
+            (local $slot0 i32)
+            (local $slot1 i32)
+
+            ;; Missing bundle ID returns RING_ENOENT.
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_LOAD_PRECOMPILED}) (i32.const 99) (i32.const 0x400) (i32.const 64)))
+            (if (i32.ne (local.get $st) (i32.const {RING_ENOENT})) (then (return (i32.const -1))))
+
+            ;; Undersized buffer returns RING_EBUFFER_TOO_SMALL with exact meta length in aux.
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_LOAD_PRECOMPILED}) (i32.const 3) (i32.const 0x400) (i32.const 4)))
+            (if (i32.ne (local.get $st) (i32.const {RING_EBUFFER_TOO_SMALL})) (then (return (i32.const -2))))
+            (if (i32.ne (i32.load (i32.const 0x20c)) (i32.const {meta_len})) (then (return (i32.const -3))))
+
+            ;; Full load copies metadata and returns mod_id in aux.
+            (local.set $st (call $submit (i32.const {OP_WASM_CTL}) (i32.const {WASM_CTL_LOAD_PRECOMPILED}) (i32.const 3) (i32.const 0x400) (i32.const {meta_len})))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -4))))
+            (local.set $mod_id (i32.load (i32.const 0x20c)))
+            ;; Verify first 4 bytes of copied metadata ("SJSM" = 0x4d534a53).
+            (if (i32.ne (i32.load (i32.const 0x400)) (i32.const 0x4d534a53)) (then (return (i32.const -5))))
+
+            ;; Instantiate linked to caller env (memory + host_add) and call both exports.
+            (local.set $st (call $submit (i32.const {OP_MODULE_INSTANTIATE}) (i32.const 0) (local.get $mod_id) (i32.const 0x300) (i32.const 8)))
+            (if (i32.ne (local.get $st) (i32.const {RING_OK})) (then (return (i32.const -6))))
+            (local.set $slot0 (i32.load (i32.const 0x300)))
+            (local.set $slot1 (i32.load (i32.const 0x304)))
+
+            (i32.store (i32.const 0x500) (i32.const 30))
+            (if (i32.ne (call_indirect (type $sig) (i32.const 0x500) (i32.const 12) (local.get $slot0)) (i32.const 42))
+              (then (return (i32.const -7))))
+            (if (i32.ne (call_indirect (type $sig) (i32.const 7) (i32.const 8) (local.get $slot1)) (i32.const 15))
+              (then (return (i32.const -8))))
+            (i32.const 100)
+          )
+        )"#
+    );
+    let host_mod = CompiledModule::from_bytes_optimized_with_config(
+        &wat_bytes(&wat),
+        CompileConfig::default(),
+    )
+    .unwrap();
+    let mut spec = DomainSpec::new(host_mod, "run").with_precompiled_module(3, precompiled, META);
+    spec.caps.set_allow_code_load(true);
+    assert_eq!(
+        kernel.spawn(spec).unwrap().join().result.unwrap(),
+        vec![Val::I32(100)]
+    );
+}

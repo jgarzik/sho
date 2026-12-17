@@ -167,11 +167,12 @@ fn emit_perfmap_for_module(module: &CompiledModule) {
             }
         }
         CompiledBacking::Static(s) => {
-            for (imp_func_idx, imp) in s.imports.iter().enumerate() {
-                names.insert(
-                    imp_func_idx as u32,
-                    format!("imp_{}.{}", imp.module, imp.name),
-                );
+            let mut imp_func_idx = 0u32;
+            for imp in s.imports {
+                if matches!(imp.desc, crate::aot::StaticImportDesc::Func(_)) {
+                    names.insert(imp_func_idx, format!("imp_{}.{}", imp.module, imp.name));
+                    imp_func_idx += 1;
+                }
             }
             for exp in s.exports {
                 if exp.kind == ExportKind::Func {

@@ -11,11 +11,14 @@
 //! - Dynamic module compilation, linking, and automatic unloading over
 //!   `sho.ring_enter`.
 
+mod aot_meta;
 mod capture;
 mod expr;
 mod gen_cfg;
 mod pattern;
 mod stmt;
+
+pub use aot_meta::{DecodedProgramMeta, decode_program_meta, encode_program_meta};
 
 use capture::{
     collect_block_lex_names, collect_captures_in_expr, collect_captures_in_pattern,
@@ -64,19 +67,30 @@ pub struct PendingFuncMeta {
     pub name: String,
 }
 
+/// Number of reserved `Runtime::scripts` slots (`0..NUM_AOT_NODE_BUNDLES`)
+/// dedicated to build-time AOT-compiled Node/Web JS bundles so their baked-in
+/// `script_id` never collides with dynamically compiled user scripts.
+pub const NUM_AOT_NODE_BUNDLES: u32 = 13;
+
 /// Self-contained compiled WebAssembly module produced from a JS [`Program`].
 pub struct CompiledProgram {
     pub wasm: Vec<u8>,
     pub funcs: Vec<PendingFuncMeta>,
     pub const_strings: Vec<JsString>,
+    pub const_syms: Vec<JsString>,
+    pub const_shapes: Vec<Vec<u32>>,
     pub const_bigints: Vec<crate::bigint::JsBigInt>,
     pub template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     pub env_metas: Vec<Vec<(String, bool)>>,
 }
 
 fn reserve_script_id(rt: &mut Runtime) -> u32 {
-    if let Some(pos) = rt.scripts.iter().position(Option::is_none) {
-        pos as u32
+    let base = NUM_AOT_NODE_BUNDLES as usize;
+    if rt.scripts.len() < base {
+        rt.scripts.resize(base, None);
+    }
+    if let Some(rel) = rt.scripts[base..].iter().position(Option::is_none) {
+        (base + rel) as u32
     } else {
         let id = rt.scripts.len() as u32;
         rt.scripts.push(None);
@@ -168,12 +182,37 @@ fn instantiate_and_run_compiled(
                 .collect()
         })
         .collect();
+    let const_syms: Vec<SymId> = compiled
+        .const_syms
+        .into_iter()
+        .map(|s| rt.interner.intern_js_string(&s))
+        .collect();
+    let const_shapes: Vec<crate::value::ShapeId> = compiled
+        .const_shapes
+        .into_iter()
+        .map(|keys| {
+            let mut sid = crate::gc::ShapeTable::EMPTY;
+            for sym_idx in keys {
+                sid = rt
+                    .shapes
+                    .transition_add(
+                        sid,
+                        const_syms[sym_idx as usize],
+                        crate::gc::PropertyAttrs::DATA_DEFAULT,
+                    )
+                    .0;
+            }
+            sid
+        })
+        .collect();
     let single_func_only = funcs.len() == 1;
     let entry_slot = funcs[0].table_slot;
     rt.scripts[script_id as usize] = Some(CompiledScript {
         mod_id,
         funcs,
         const_strings,
+        const_syms,
+        const_shapes,
         const_bigints,
         template_sites,
         env_metas,
@@ -228,6 +267,125 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
         None,
         ScriptModuleContext::default(),
     )
+}
+
+/// Instantiates and executes a host-provided precompiled AOT script bundle
+/// (`mod_id`, `meta_bytes`) at its fixed reserved `script_id` (`0..NUM_AOT_NODE_BUNDLES`).
+pub fn eval_precompiled_script(
+    rt: &mut Runtime,
+    script_id: u32,
+    mod_id: u32,
+    meta_bytes: &[u8],
+) -> JsResult<JsValue> {
+    let Some(meta) = decode_program_meta(meta_bytes) else {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error("Invalid precompiled AOT bundle metadata");
+        return Err(JsThrow);
+    };
+    let mut table_slots = vec![0u32; meta.funcs.len()];
+    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
+        let _ = host_module_unload(mod_id);
+        rt.throw_range_error(&format!(
+            "Failed to instantiate precompiled AOT module (status {rc})"
+        ));
+        return Err(JsThrow);
+    }
+
+    let funcs: Vec<CompiledFuncMeta> = meta
+        .funcs
+        .into_iter()
+        .zip(table_slots.iter().copied())
+        .map(|(m, table_slot)| CompiledFuncMeta {
+            table_slot,
+            arity: m.arity,
+            is_arrow: m.is_arrow,
+            is_constructor: m.is_constructor,
+            is_strict: m.is_strict,
+            is_generator: m.is_generator,
+            is_async: m.is_async,
+            name: m.name,
+        })
+        .collect();
+    let const_strings: Vec<GcRef> = meta
+        .const_strings
+        .into_iter()
+        .map(|s| rt.heap.alloc_string(s))
+        .collect();
+    let const_syms: Vec<SymId> = meta
+        .const_syms
+        .into_iter()
+        .map(|s| rt.interner.intern_js_string(&s))
+        .collect();
+    let const_shapes: Vec<crate::value::ShapeId> = meta
+        .const_shapes
+        .into_iter()
+        .map(|keys| {
+            let mut sid = crate::gc::ShapeTable::EMPTY;
+            for sym_idx in keys {
+                sid = rt
+                    .shapes
+                    .transition_add(
+                        sid,
+                        const_syms[sym_idx as usize],
+                        crate::gc::PropertyAttrs::DATA_DEFAULT,
+                    )
+                    .0;
+            }
+            sid
+        })
+        .collect();
+    let const_bigints: Vec<GcRef> = meta
+        .const_bigints
+        .into_iter()
+        .map(|b| rt.heap.alloc_bigint(b))
+        .collect();
+    let template_sites: Vec<TemplateSiteEntry> = meta
+        .template_sites
+        .into_iter()
+        .map(|(cooked, raw)| {
+            let c = cooked
+                .into_iter()
+                .map(|o| o.map(|s| rt.heap.alloc_string(s)))
+                .collect();
+            let r = raw.into_iter().map(|s| rt.heap.alloc_string(s)).collect();
+            (c, r, None)
+        })
+        .collect();
+    let env_metas: Vec<Vec<(SymId, bool)>> = meta
+        .env_metas
+        .into_iter()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|(name, is_const)| (rt.interner.intern(&name), is_const))
+                .collect()
+        })
+        .collect();
+
+    let needed = (script_id as usize) + 1;
+    if rt.scripts.len() < needed {
+        rt.scripts.resize(needed, None);
+    }
+    let entry_slot = funcs[0].table_slot;
+    rt.scripts[script_id as usize] = Some(CompiledScript {
+        mod_id,
+        funcs,
+        const_strings,
+        const_syms,
+        const_shapes,
+        const_bigints,
+        template_sites,
+        env_metas,
+        import_cells: Vec::new(),
+        import_names: Vec::new(),
+        import_namespaces: Vec::new(),
+        import_ns_names: Vec::new(),
+        module_meta: None,
+        module_specifier: None,
+    });
+
+    let global_this = JsValue::from_object(rt.global_obj);
+    rt.invoke_compiled(script_id, entry_slot, global_this, &[], None)
 }
 
 /// Evaluates a direct `eval(src)` call in the caller's lexical environment,
@@ -428,6 +586,8 @@ pub fn compile_and_instantiate_module(
         mod_id,
         funcs,
         const_strings,
+        const_syms: Vec::new(),
+        const_shapes: Vec::new(),
         const_bigints,
         template_sites,
         env_metas,
@@ -456,18 +616,40 @@ pub fn compile_program_to_wasm(
     Ok(mc.finish())
 }
 
+/// Compiles a parsed [`Program`] into a runtime-independent portable WebAssembly
+/// module suitable for build-time AOT compilation (`shoken::aot`). All symbols
+/// and object-literal shapes are resolved via per-script runtime tables
+/// (`js_rt_script_sym` / `js_rt_script_shape`) at load time.
+pub fn compile_program_portable(script_id: u32, prog: &Program) -> Result<CompiledProgram, String> {
+    let mut mc = ModuleCompiler::new_portable(script_id);
+    mc.compile_script(prog)?;
+    Ok(mc.finish())
+}
+
+/// Reference to a JS property/identifier symbol emitted by the compiler.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SymRef {
+    /// Runtime-bound `SymId` baked directly as an `i32.const` (dynamic JIT).
+    Direct(u32),
+    /// Index into `CompiledScript::const_syms` resolved via `js_rt_script_sym` (portable AOT).
+    Portable(u32),
+}
+
 // ---------------------------------------------------------------------------
 // Module-level compiler state
 // ---------------------------------------------------------------------------
 
 struct ModuleCompiler<'a> {
-    rt: &'a mut Runtime,
+    rt: Option<&'a mut Runtime>,
     script_id: u32,
     wasm: WasmModuleBuilder,
     js_fn_type: u32,
     funcs: Vec<PendingFuncMeta>,
     const_strings: Vec<JsString>,
     const_strings_map: crate::fxhash::FxHashMap<JsString, u32>,
+    const_syms: Vec<JsString>,
+    const_syms_map: crate::fxhash::FxHashMap<JsString, u32>,
+    const_shapes: Vec<Vec<u32>>,
     const_bigints: Vec<crate::bigint::JsBigInt>,
     const_bigints_map: crate::fxhash::FxHashMap<crate::bigint::JsBigInt, u32>,
     template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
@@ -478,6 +660,14 @@ struct ModuleCompiler<'a> {
 
 impl<'a> ModuleCompiler<'a> {
     fn new(rt: &'a mut Runtime, script_id: u32) -> Self {
+        Self::new_inner(Some(rt), script_id)
+    }
+
+    fn new_portable(script_id: u32) -> Self {
+        Self::new_inner(None, script_id)
+    }
+
+    fn new_inner(rt: Option<&'a mut Runtime>, script_id: u32) -> Self {
         let mut wasm = WasmModuleBuilder::new();
         let js_fn_type = wasm.intern_type(FuncSig {
             params: vec![WasmType::I32; JS_PARAM_COUNT as usize],
@@ -491,6 +681,9 @@ impl<'a> ModuleCompiler<'a> {
             funcs: Vec::new(),
             const_strings: Vec::new(),
             const_strings_map: Default::default(),
+            const_syms: Vec::new(),
+            const_syms_map: Default::default(),
+            const_shapes: Vec::new(),
             const_bigints: Vec::new(),
             const_bigints_map: Default::default(),
             template_sites: Vec::new(),
@@ -505,6 +698,8 @@ impl<'a> ModuleCompiler<'a> {
             wasm: self.wasm.finish(),
             funcs: self.funcs,
             const_strings: self.const_strings,
+            const_syms: self.const_syms,
+            const_shapes: self.const_shapes,
             const_bigints: self.const_bigints,
             template_sites: self.template_sites,
             env_metas: self.env_metas,
@@ -525,8 +720,31 @@ impl<'a> ModuleCompiler<'a> {
         )
     }
 
-    fn intern_sym(&mut self, name: &str) -> u32 {
-        self.rt.interner.intern(name).0
+    fn intern_portable_sym(&mut self, s: &JsString) -> u32 {
+        if let Some(&idx) = self.const_syms_map.get(s) {
+            return idx;
+        }
+        let idx = self.const_syms.len() as u32;
+        self.const_syms.push(s.clone());
+        self.const_syms_map.insert(s.clone(), idx);
+        idx
+    }
+
+    fn intern_sym(&mut self, name: &str) -> SymRef {
+        if let Some(rt) = self.rt.as_mut() {
+            SymRef::Direct(rt.interner.intern(name).0)
+        } else {
+            let s = JsString::from_str_slice(name);
+            SymRef::Portable(self.intern_portable_sym(&s))
+        }
+    }
+
+    fn intern_js_sym(&mut self, s: &JsString) -> SymRef {
+        if let Some(rt) = self.rt.as_mut() {
+            SymRef::Direct(rt.interner.intern_js_string(s).0)
+        } else {
+            SymRef::Portable(self.intern_portable_sym(s))
+        }
     }
 
     fn intern_str_const(&mut self, s: &str) -> u32 {
@@ -1068,9 +1286,9 @@ enum VarStorage {
         is_const: bool,
     },
     /// Top-level script lexical binding (`Runtime::global_lex`).
-    GlobalLex { sym: u32, is_const: bool },
+    GlobalLex { sym: SymRef, is_const: bool },
     /// Top-level script `var` / hoisted function on `globalThis`.
-    GlobalVar { sym: u32 },
+    GlobalVar { sym: SymRef },
     /// Live ES module import binding (`CompiledScript::import_cells[idx]`).
     ModuleImport { idx: u32 },
     /// ES module namespace import (`CompiledScript::import_namespaces[idx]`).
@@ -1828,6 +2046,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         None
     }
 
+    pub(super) fn emit_sym_ref(&mut self, sym: SymRef) {
+        match sym {
+            SymRef::Direct(id) => self.body.i32_const(id as i32),
+            SymRef::Portable(idx) => {
+                let f = self.mc.import_fn("js_rt_script_sym", 3, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(idx as i32);
+                self.body.call(f);
+            }
+        }
+    }
+
     fn env_hops(&self, env_idx: usize) -> u32 {
         let total_envs = self.outer_envs.len() + self.local_envs.len();
         (total_envs - 1 - env_idx) as u32
@@ -1840,7 +2071,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_env_or_global_set", 5, true);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(0);
                 self.body.call(f);
@@ -1850,7 +2081,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             // Fallback to global var
             let f = self.mc.import_fn("js_rt_global_var_set", 3, true);
             self.body.local_get(P_RT);
-            self.body.i32_const(sym as i32);
+            self.emit_sym_ref(sym);
             self.emit_abs_slot(src_rel);
             self.body.call(f);
             self.emit_check_throw();
@@ -1884,7 +2115,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             VarStorage::GlobalLex { sym, is_const } => {
                 let f = self.mc.import_fn("js_rt_global_lex_init", 4, false);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(i32::from(is_const));
                 self.body.call(f);
@@ -1892,7 +2123,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             VarStorage::GlobalVar { sym } => {
                 let f = self.mc.import_fn("js_rt_global_var_set", 3, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.call(f);
                 self.emit_check_throw();
@@ -1921,7 +2152,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let sym = self.mc.intern_sym(name);
                         let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
                         self.body.local_get(P_RT);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.body.call(f);
                         self.emit_check_throw();
                         self.body.end();
@@ -1943,7 +2174,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_get", 3, true);
                     self.body.local_get(P_RT);
-                    self.body.i32_const(sym as i32);
+                    self.emit_sym_ref(sym);
                     self.emit_abs_slot(dst_rel);
                     self.body.call(f);
                     self.emit_check_throw();
@@ -1972,14 +2203,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_env_or_global_get", 4, true);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst_rel);
                 self.body.call(f);
                 self.emit_check_throw();
             } else {
                 let f = self.mc.import_fn("js_rt_global_get", 3, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst_rel);
                 self.body.call(f);
                 self.emit_check_throw();
@@ -2006,7 +2237,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let sym = self.mc.intern_sym(name);
                         let f = self.mc.import_fn("js_rt_throw_tdz", 2, true);
                         self.body.local_get(P_RT);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.body.call(f);
                         self.emit_check_throw();
                         self.body.end();
@@ -2040,7 +2271,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 VarStorage::GlobalLex { sym, .. } | VarStorage::GlobalVar { sym } => {
                     let f = self.mc.import_fn("js_rt_global_set", 4, true);
                     self.body.local_get(P_RT);
-                    self.body.i32_const(sym as i32);
+                    self.emit_sym_ref(sym);
                     self.emit_abs_slot(src_rel);
                     self.body.i32_const(i32::from(self.is_strict));
                     self.body.call(f);
@@ -2059,7 +2290,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_env_or_global_set", 5, true);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(i32::from(self.is_strict));
                 self.body.call(f);
@@ -2067,7 +2298,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } else {
                 let f = self.mc.import_fn("js_rt_global_set", 4, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(src_rel);
                 self.body.i32_const(i32::from(self.is_strict));
                 self.body.call(f);
@@ -2269,7 +2500,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     let f = self.mc.import_fn("js_rt_env_add_var", 3, false);
                     self.body.local_get(P_RT);
                     self.body.local_get(P_ENV);
-                    self.body.i32_const(sym as i32);
+                    self.emit_sym_ref(sym);
                     self.body.call(f);
                 }
                 continue;
@@ -2288,7 +2519,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let sym = self.mc.intern_sym(n);
                 let f = self.mc.import_fn("js_rt_global_var_decl", 2, false);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.body.call(f);
                 self.declare_in_current_scope(n.clone(), VarStorage::GlobalVar { sym });
             } else {
@@ -2331,7 +2562,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let sym = self.mc.intern_sym(n);
                 let f = self.mc.import_fn("js_rt_global_lex_decl", 3, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.body.i32_const(i32::from(*is_const));
                 self.body.call(f);
                 self.emit_check_throw();

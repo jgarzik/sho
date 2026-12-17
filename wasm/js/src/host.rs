@@ -141,6 +141,8 @@ const WASM_CTL_EXTERNREF_LIVE_IDS: u16 = 15;
 const WASM_CTL_INSTANTIATE: u16 = 16;
 #[cfg(target_arch = "wasm32")]
 const WASM_CTL_RES_FREE: u16 = 17;
+#[cfg(target_arch = "wasm32")]
+const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
 
 const MODULE_CALL_TAG_I32: u8 = 0;
 const MODULE_CALL_TAG_I64: u8 = 1;
@@ -452,6 +454,42 @@ pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_module_compile(_wasm: &[u8]) -> Result<u32, i32> {
     Err(-1)
+}
+
+/// Loads a host-provided precompiled AOT bundle (`bundle_id`) via
+/// `WASM_CTL_LOAD_PRECOMPILED`, returning `(mod_id, metadata_bytes)` if present
+/// or `None` if the host did not attach a precompiled bundle for this ID.
+#[cfg(target_arch = "wasm32")]
+pub fn host_load_precompiled(bundle_id: u32) -> Option<(u32, Vec<u8>)> {
+    const MAX_META_BYTES: usize = 8 * 1024 * 1024;
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_WASM_CTL,
+            flags: WASM_CTL_LOAD_PRECOMPILED,
+            handle: bundle_id,
+            ptr: buf.as_mut_ptr() as u32,
+            len: buf.len() as u32,
+            ..GuestSqe::default()
+        });
+        if cqe.status == RING_EBUFFER_TOO_SMALL {
+            let need = cqe.aux as usize;
+            if need == 0 || need > MAX_META_BYTES || need <= buf.len() {
+                return None;
+            }
+            buf.resize(need, 0);
+            continue;
+        }
+        if cqe.status == RING_OK {
+            return Some((cqe.aux, buf));
+        }
+        return None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_load_precompiled(_bundle_id: u32) -> Option<(u32, Vec<u8>)> {
+    None
 }
 
 /// Instantiates a compiled module into this domain's `Store` linked against

@@ -191,19 +191,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 // Fast path: when every property is a distinct static non-`__proto__`
                 // key, pre-compute the exact final `ShapeId` at compile time and
                 // allocate the object with pre-sized `slots` in one runtime call.
-                let mut static_keys: Option<Vec<SymId>> = if props.is_empty() {
+                let mut static_keys: Option<Vec<super::SymRef>> = if props.is_empty() {
                     None
                 } else {
                     Some(Vec::with_capacity(props.len()))
                 };
                 if let Some(keys) = &mut static_keys {
-                    let mut seen: HashSet<SymId> =
+                    let mut seen: HashSet<u32> =
                         HashSet::with_capacity_and_hasher(props.len(), Default::default());
                     for p in props {
                         match p {
                             ObjProp::Prop(PropKey::Ident(k), _) if k != "__proto__" => {
-                                let sym = self.mc.rt.interner.intern(k);
-                                if seen.insert(sym) {
+                                let sym = self.mc.intern_sym(k);
+                                let raw = match sym {
+                                    super::SymRef::Direct(id) | super::SymRef::Portable(id) => id,
+                                };
+                                if seen.insert(raw) {
                                     keys.push(sym);
                                 } else {
                                     static_keys = None;
@@ -213,8 +216,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             ObjProp::Prop(PropKey::Str(k), _)
                                 if k.as_ascii_str() != Some("__proto__") =>
                             {
-                                let sym = self.mc.rt.interner.intern_js_string(k);
-                                if seen.insert(sym) {
+                                let sym = self.mc.intern_js_sym(k);
+                                let raw = match sym {
+                                    super::SymRef::Direct(id) | super::SymRef::Portable(id) => id,
+                                };
+                                if seen.insert(raw) {
                                     keys.push(sym);
                                 } else {
                                     static_keys = None;
@@ -229,24 +235,50 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                 }
                 if let Some(keys) = static_keys {
-                    let mut shape_id = ShapeTable::EMPTY;
-                    for &sym in &keys {
-                        shape_id = self
-                            .mc
-                            .rt
-                            .shapes
-                            .transition_add(shape_id, sym, PropertyAttrs::DATA_DEFAULT)
-                            .0;
-                    }
                     let vals_base = self.alloc_temp_block(props.len() as u32);
                     for (idx, p) in props.iter().enumerate() {
                         if let ObjProp::Prop(_, v) = p {
-                            self.compile_expr_named_sym(v, vals_base + idx as u32, keys[idx].0)?;
+                            self.compile_expr_named_sym(v, vals_base + idx as u32, keys[idx])?;
                         }
                     }
+                    let shape_expr = if let Some(rt) = self.mc.rt.as_mut() {
+                        let mut shape_id = ShapeTable::EMPTY;
+                        for &sym in &keys {
+                            let super::SymRef::Direct(id) = sym else {
+                                unreachable!("direct mode always produces Direct SymRef");
+                            };
+                            shape_id = rt
+                                .shapes
+                                .transition_add(shape_id, SymId(id), PropertyAttrs::DATA_DEFAULT)
+                                .0;
+                        }
+                        Err(shape_id.0)
+                    } else {
+                        let sym_idxs: Vec<u32> = keys
+                            .iter()
+                            .map(|&s| match s {
+                                super::SymRef::Portable(idx) => idx,
+                                super::SymRef::Direct(_) => {
+                                    unreachable!("portable mode always produces Portable SymRef")
+                                }
+                            })
+                            .collect();
+                        let shape_idx = self.mc.const_shapes.len() as u32;
+                        self.mc.const_shapes.push(sym_idxs);
+                        Ok(shape_idx)
+                    };
                     let f_new = self.mc.import_fn("js_rt_new_object_shape", 5, false);
                     self.body.local_get(P_RT);
-                    self.body.i32_const(shape_id.0 as i32);
+                    match shape_expr {
+                        Err(shape_id) => self.body.i32_const(shape_id as i32),
+                        Ok(shape_idx) => {
+                            let f_sh = self.mc.import_fn("js_rt_script_shape", 3, true);
+                            self.body.local_get(P_RT);
+                            self.body.i32_const(self.mc.script_id as i32);
+                            self.body.i32_const(shape_idx as i32);
+                            self.body.call(f_sh);
+                        }
+                    }
                     self.emit_abs_slot(vals_base);
                     self.body.i32_const(props.len() as i32);
                     self.emit_abs_slot(dst);
@@ -268,19 +300,19 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
-                            self.body.i32_const(sym as i32);
+                            self.emit_sym_ref(sym);
                             self.emit_abs_slot(val_slot);
                             self.body.call(f);
                         }
                         ObjProp::Prop(PropKey::Str(k), v)
                             if k.as_ascii_str() != Some("__proto__") =>
                         {
-                            let sym = self.mc.rt.interner.intern_js_string(k).0;
+                            let sym = self.mc.intern_js_sym(k);
                             self.compile_expr_named_sym(v, val_slot, sym)?;
                             let f = self.mc.import_fn("js_rt_define_prop_sym", 4, false);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(dst);
-                            self.body.i32_const(sym as i32);
+                            self.emit_sym_ref(sym);
                             self.emit_abs_slot(val_slot);
                             self.body.call(f);
                         }
@@ -1321,7 +1353,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let f_get_prop = self.mc.import_fn("js_rt_get_prop", 4, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(dst);
-        self.body.i32_const(sym_proto as i32);
+        self.emit_sym_ref(sym_proto);
         self.emit_abs_slot(proto_slot);
         self.body.call(f_get_prop);
         self.emit_check_throw();
@@ -1573,7 +1605,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_get_prop", 4, true);
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(obj_slot);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
                 self.emit_check_throw();
@@ -1622,14 +1654,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let f = self.mc.import_fn("js_rt_env_or_global_typeof", 4, true);
                 self.body.local_get(P_RT);
                 self.body.local_get(self.l_cur_env);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
                 self.emit_check_throw();
             } else {
                 let f = self.mc.import_fn("js_rt_global_typeof", 3, true);
                 self.body.local_get(P_RT);
-                self.body.i32_const(sym as i32);
+                self.emit_sym_ref(sym);
                 self.emit_abs_slot(dst);
                 self.body.call(f);
                 self.emit_check_throw();
@@ -2118,7 +2150,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let f_get = self.mc.import_fn("js_rt_get_prop", 4, true);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.emit_abs_slot(old_num);
                         self.body.call(f_get);
                         self.emit_check_throw();
@@ -2128,7 +2160,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let f_set = self.mc.import_fn("js_rt_set_prop", 5, true);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.emit_abs_slot(new_num);
                         self.body.i32_const(i32::from(self.is_strict));
                         self.body.call(f_set);
@@ -2266,7 +2298,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let f = self.mc.import_fn("js_rt_set_prop", 5, true);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(obj_slot);
-                            self.body.i32_const(sym as i32);
+                            self.emit_sym_ref(sym);
                             self.emit_abs_slot(dst);
                             self.body.i32_const(i32::from(self.is_strict));
                             self.body.call(f);
@@ -2322,7 +2354,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let f_get = self.mc.import_fn("js_rt_get_prop", 4, true);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.emit_abs_slot(cur_slot);
                         self.body.call(f_get);
                         self.emit_check_throw();
@@ -2337,7 +2369,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                                 let f_set = this.mc.import_fn("js_rt_set_prop", 5, true);
                                 this.body.local_get(P_RT);
                                 this.emit_abs_slot(obj_slot);
-                                this.body.i32_const(sym as i32);
+                                this.emit_sym_ref(sym);
                                 this.emit_abs_slot(val_slot);
                                 this.body.i32_const(i32::from(this.is_strict));
                                 this.body.call(f_set);
@@ -2522,7 +2554,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         let f = self.mc.import_fn("js_rt_set_prop", 5, true);
                         self.body.local_get(P_RT);
                         self.emit_abs_slot(obj_slot);
-                        self.body.i32_const(sym as i32);
+                        self.emit_sym_ref(sym);
                         self.emit_abs_slot(src);
                         self.body.i32_const(i32::from(self.is_strict));
                         self.body.call(f);

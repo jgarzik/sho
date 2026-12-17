@@ -863,24 +863,41 @@ const TLS_HTTP_JS: &str = include_str!("js/tls_http.js");
 const PROC_JS: &str = include_str!("js/proc.js");
 const WORKER_VM_TEST_JS: &str = include_str!("js/worker_vm_test.js");
 
+/// Ordered table of all 13 built-in Node/Web JS runtime bundles (`0..13`).
+/// Shared between runtime lazy loading and `precompile_node_bundles` AOT build.
+pub const NODE_BUNDLE_SOURCES: [(&str, &str); 13] = [
+    ("globals", GLOBALS_JS),
+    ("web_core", WEB_CORE_JS),
+    ("web_extra", WEB_EXTRA_JS),
+    ("path", PATH_JS),
+    ("fs", FS_JS),
+    ("stream", STREAM_JS),
+    ("util_assert", UTIL_ASSERT_JS),
+    ("misc_t1", MISC_T1_JS),
+    ("crypto_zlib", CRYPTO_ZLIB_JS),
+    ("net_dns", NET_DNS_JS),
+    ("tls_http", TLS_HTTP_JS),
+    ("proc", PROC_JS),
+    ("worker_vm_test", WORKER_VM_TEST_JS),
+];
+
+/// Evaluates a built-in Node/Web JS bundle (`0..13`), preferring a host-provided
+/// Cranelift AOT precompiled module via `WASM_CTL_LOAD_PRECOMPILED` and falling
+/// back seamlessly to runtime JS compilation when absent.
+fn eval_node_bundle(rt: &mut Runtime, bundle_id: u32, src: &str) -> JsResult<JsValue> {
+    if let Some((mod_id, meta)) = crate::host::host_load_precompiled(bundle_id) {
+        return crate::compiler::eval_precompiled_script(rt, bundle_id, mod_id, &meta);
+    }
+    crate::compiler::eval_script_source(rt, src, false)
+}
+
 /// Lazily compiles and registers an individual Node/Web runtime bundle on first
 /// `require()` / `import` or Web global property access.
 pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
-    let src = match bundle_id {
-        1 => WEB_CORE_JS,
-        2 => WEB_EXTRA_JS,
-        3 => PATH_JS,
-        4 => FS_JS,
-        5 => STREAM_JS,
-        6 => UTIL_ASSERT_JS,
-        7 => MISC_T1_JS,
-        8 => CRYPTO_ZLIB_JS,
-        9 => NET_DNS_JS,
-        10 => TLS_HTTP_JS,
-        11 => PROC_JS,
-        12 => WORKER_VM_TEST_JS,
-        _ => return Ok(()),
-    };
+    if bundle_id == 0 || (bundle_id as usize) >= NODE_BUNDLE_SOURCES.len() {
+        return Ok(());
+    }
+    let src = NODE_BUNDLE_SOURCES[bundle_id as usize].1;
     let bit = 1u32 << bundle_id;
     if rt
         .node
@@ -909,7 +926,7 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         let mut rt = rt.shadow_scope();
         rt.root(binding)?;
         rt.root(internal)?;
-        let init_fn = crate::compiler::eval_script_source(&mut rt, src, false)?;
+        let init_fn = eval_node_bundle(&mut rt, bundle_id, src)?;
         rt.root(init_fn)?;
         rt.call_value(init_fn, JsValue::UNDEFINED, &[binding, internal])?;
         Ok(())
@@ -1276,7 +1293,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
     let res = (|| -> JsResult<()> {
         let binding = bindings::create_internal_binding_object(&mut rt)?;
         rt.root(binding)?;
-        let init_fn = crate::compiler::eval_script_source(&mut rt, GLOBALS_JS, false)?;
+        let init_fn = eval_node_bundle(&mut rt, 0, GLOBALS_JS)?;
         rt.root(init_fn)?;
         rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
         let default_console = rt.get_property_sym(global_val, sym_console)?;

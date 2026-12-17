@@ -282,69 +282,110 @@ impl Store {
             }
             CompiledBacking::Static(s) => {
                 for (imp_idx, imp) in s.imports.iter().enumerate() {
-                    let expected_cid = store_type_ids[imp.type_idx as usize];
                     let Some(entry) = imports.get_entry_at(imp_idx, imp.module, imp.name) else {
                         return Err(LinkError::MissingImport {
                             module: imp.module.to_owned(),
                             name: imp.name.to_owned(),
                         });
                     };
-                    match entry {
-                        ImportEntry::HostFunc(got_ty, cb) => {
-                            let Ok(got_cft) = self.types.resolve_standalone_func_type(got_ty)
-                            else {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.to_owned(),
-                                    name: imp.name.to_owned(),
-                                });
-                            };
-                            if self.types.get(expected_cid).and_then(|e| e.as_func())
-                                != Some(&got_cft)
-                            {
+                    match imp.desc {
+                        crate::aot::StaticImportDesc::Func(type_idx) => {
+                            let expected_cid = store_type_ids[type_idx as usize];
+                            match entry {
+                                ImportEntry::HostFunc(got_ty, cb) => {
+                                    let Ok(got_cft) =
+                                        self.types.resolve_standalone_func_type(got_ty)
+                                    else {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.to_owned(),
+                                            name: imp.name.to_owned(),
+                                        });
+                                    };
+                                    if self.types.get(expected_cid).and_then(|e| e.as_func())
+                                        != Some(&got_cft)
+                                    {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.to_owned(),
+                                            name: imp.name.to_owned(),
+                                        });
+                                    }
+                                    pending_funcs.push(PendingFuncImport::NewHost(
+                                        got_ty.clone(),
+                                        expected_cid,
+                                        got_cft,
+                                        Arc::clone(cb),
+                                    ));
+                                }
+                                ImportEntry::Extern(ExternVal::Func(h)) => {
+                                    if h.store_id != self.id {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.to_owned(),
+                                            name: imp.name.to_owned(),
+                                        });
+                                    }
+                                    let Some(f) = self.funcs.get(h.id as usize) else {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.to_owned(),
+                                            name: imp.name.to_owned(),
+                                        });
+                                    };
+                                    let ok =
+                                        self.types.is_subtype_id(f.canon_type_id, expected_cid)
+                                            || (f.is_standalone_host
+                                                && self.types.is_standalone_structural_match(
+                                                    &f.canon_ty,
+                                                    expected_cid,
+                                                ));
+                                    if !ok {
+                                        return Err(LinkError::ImportTypeMismatch {
+                                            module: imp.module.to_owned(),
+                                            name: imp.name.to_owned(),
+                                        });
+                                    }
+                                    pending_funcs.push(PendingFuncImport::Existing(h.id));
+                                }
+                                _ => {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.to_owned(),
+                                        name: imp.name.to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                        crate::aot::StaticImportDesc::Memory(expected_mt) => match entry {
+                            ImportEntry::Extern(ExternVal::Memory(h)) => {
+                                if h.store_id != self.id {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.to_owned(),
+                                        name: imp.name.to_owned(),
+                                    });
+                                }
+                                let Some(m) = self.memories.get(h.id as usize) else {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.to_owned(),
+                                        name: imp.name.to_owned(),
+                                    });
+                                };
+                                if !limits_match(
+                                    m.is_64,
+                                    m.mem.pages(),
+                                    m.declared_max,
+                                    expected_mt.limits,
+                                ) {
+                                    return Err(LinkError::ImportTypeMismatch {
+                                        module: imp.module.to_owned(),
+                                        name: imp.name.to_owned(),
+                                    });
+                                }
+                                imported_mems.push(h.id);
+                            }
+                            _ => {
                                 return Err(LinkError::ImportTypeMismatch {
                                     module: imp.module.to_owned(),
                                     name: imp.name.to_owned(),
                                 });
                             }
-                            pending_funcs.push(PendingFuncImport::NewHost(
-                                got_ty.clone(),
-                                expected_cid,
-                                got_cft,
-                                Arc::clone(cb),
-                            ));
-                        }
-                        ImportEntry::Extern(ExternVal::Func(h)) => {
-                            if h.store_id != self.id {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.to_owned(),
-                                    name: imp.name.to_owned(),
-                                });
-                            }
-                            let Some(f) = self.funcs.get(h.id as usize) else {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.to_owned(),
-                                    name: imp.name.to_owned(),
-                                });
-                            };
-                            let ok = self.types.is_subtype_id(f.canon_type_id, expected_cid)
-                                || (f.is_standalone_host
-                                    && self
-                                        .types
-                                        .is_standalone_structural_match(&f.canon_ty, expected_cid));
-                            if !ok {
-                                return Err(LinkError::ImportTypeMismatch {
-                                    module: imp.module.to_owned(),
-                                    name: imp.name.to_owned(),
-                                });
-                            }
-                            pending_funcs.push(PendingFuncImport::Existing(h.id));
-                        }
-                        _ => {
-                            return Err(LinkError::ImportTypeMismatch {
-                                module: imp.module.to_owned(),
-                                name: imp.name.to_owned(),
-                            });
-                        }
+                        },
                     }
                 }
             }

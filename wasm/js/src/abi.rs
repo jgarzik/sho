@@ -600,6 +600,28 @@ pub extern "C" fn js_rt_const_str(rt_ptr: u32, script_id: u32, str_idx: u32, dst
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_script_sym(rt_ptr: u32, script_id: u32, sym_idx: u32) -> u32 {
+    with_rt(rt_ptr, |rt| {
+        rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .const_syms[sym_idx as usize]
+            .0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_script_shape(rt_ptr: u32, script_id: u32, shape_idx: u32) -> u32 {
+    with_rt(rt_ptr, |rt| {
+        rt.scripts[script_id as usize]
+            .as_ref()
+            .expect("script registered")
+            .const_shapes[shape_idx as usize]
+            .0
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_const_bigint(rt_ptr: u32, script_id: u32, bi_idx: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let r = rt.scripts[script_id as usize]

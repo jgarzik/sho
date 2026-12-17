@@ -935,6 +935,9 @@ pub(super) fn handle_guest_wasm_ctl(
         }
         WASM_CTL_INSTANTIATE => handle_guest_wasm_ctl_instantiate(caller, dynamic_code, sqe),
         WASM_CTL_OPTIMIZE_MODULE => handle_guest_wasm_ctl_optimize(caller, dynamic_code, sqe),
+        WASM_CTL_LOAD_PRECOMPILED => {
+            handle_guest_wasm_ctl_load_precompiled(caller, dynamic_code, sqe)
+        }
         _ => err(RING_EINVAL, 0),
     }
 }
@@ -1639,4 +1642,63 @@ pub(super) fn handle_guest_wasm_ctl_optimize(
     }
 
     Ok(GuestCqe::ok(sqe.user_data, 1))
+}
+
+pub(super) fn handle_guest_wasm_ctl_load_precompiled(
+    caller: &mut HostCaller<'_>,
+    dynamic_code: &Arc<Mutex<DomainDynamicCodeState>>,
+    sqe: &GuestSqe,
+) -> Result<GuestCqe, Trap> {
+    let bundle_id = sqe.handle;
+    let (compiled, meta) = {
+        let dc = lock_unpoisoned(dynamic_code);
+        let Some((m, meta)) = dc.precompiled.get(&bundle_id) else {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ENOENT));
+        };
+        if dc.modules.len() >= dc.max_modules {
+            return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+        }
+        (m.resolve(), *meta)
+    };
+
+    let Ok(meta_len_u32) = u32::try_from(meta.len()) else {
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+    };
+    if (sqe.len as usize) < meta.len() {
+        return Ok(GuestCqe::new(
+            sqe.user_data,
+            RING_EBUFFER_TOO_SMALL,
+            meta_len_u32,
+        ));
+    }
+    if !meta.is_empty() && !validate_guest_range(caller, sqe.ptr, meta.len()) {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    }
+
+    let fuel_units = 16u64.saturating_add(meta.len().div_ceil(FUEL_BYTES_PER_UNIT) as u64);
+    caller.consume_fuel(fuel_units)?;
+
+    if !meta.is_empty() && caller.write_bytes(sqe.ptr, meta).is_err() {
+        return Ok(GuestCqe::err(sqe.user_data, RING_EFAULT));
+    }
+
+    let mut dc = lock_unpoisoned(dynamic_code);
+    if dc.modules.len() >= dc.max_modules {
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+    }
+    let id = dc.next_id;
+    let Some(next) = id.checked_add(1) else {
+        return Ok(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+    };
+    dc.next_id = next;
+    dc.modules.insert(
+        id,
+        DynamicModuleEntry {
+            compiled,
+            allocated_slots: Vec::new(),
+            instances: Vec::new(),
+            optimized: true,
+        },
+    );
+    Ok(GuestCqe::ok(sqe.user_data, id))
 }

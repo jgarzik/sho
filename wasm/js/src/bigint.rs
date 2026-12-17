@@ -45,6 +45,17 @@ impl JsBigInt {
         self.neg && !self.limbs.is_empty()
     }
 
+    #[inline]
+    pub fn to_parts(&self) -> (bool, &[u32]) {
+        (self.neg, &self.limbs)
+    }
+
+    pub fn from_parts(neg: bool, limbs: Vec<u32>) -> Self {
+        let mut out = Self { neg, limbs };
+        out.normalize();
+        out
+    }
+
     fn normalize(&mut self) {
         while self.limbs.last() == Some(&0) {
             self.limbs.pop();

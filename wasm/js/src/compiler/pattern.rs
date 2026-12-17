@@ -4,7 +4,7 @@ use crate::ast::{AssignTarget, Expr, MemberProp, Pattern, PropKey};
 use crate::value::TAG_UNDEFINED;
 
 use super::capture::is_anonymous_fn_def;
-use super::{ABRUPT_THROW, CtrlTarget, FuncCompiler, GenCtrlTarget, P_RT};
+use super::{ABRUPT_THROW, CtrlTarget, FuncCompiler, GenCtrlTarget, P_RT, SymRef};
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------
@@ -29,14 +29,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         expr: &Expr,
         dst: u32,
-        sym: u32,
+        sym: SymRef,
     ) -> Result<(), String> {
         self.compile_expr(expr, dst)?;
         if is_anonymous_fn_def(expr) {
             let f = self.mc.import_fn("js_rt_set_fn_name", 3, false);
             self.body.local_get(P_RT);
             self.emit_abs_slot(dst);
-            self.body.i32_const(sym as i32);
+            self.emit_sym_ref(sym);
             self.body.call(f);
         }
         Ok(())
@@ -138,7 +138,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             let f = self.mc.import_fn("js_rt_set_prop", 5, true);
                             self.body.local_get(P_RT);
                             self.emit_abs_slot(obj_slot);
-                            self.body.i32_const(sym as i32);
+                            self.emit_sym_ref(sym);
                             self.emit_abs_slot(effective);
                             self.body.i32_const(i32::from(self.is_strict));
                             self.body.call(f);

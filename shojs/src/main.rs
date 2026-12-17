@@ -180,6 +180,12 @@ mod tests {
         assert!(mods.js.is_static());
         assert!(mods.unicode.is_static());
         assert!(mods.regexp.is_static());
+        assert_eq!(mods.node_bundles.len(), 13);
+        for (id, loader, meta) in &mods.node_bundles {
+            let m = loader();
+            assert!(m.is_static(), "node_bundle_{id} must be static AOT");
+            assert!(meta.starts_with(b"SJSM"), "node_bundle_{id} meta magic");
+        }
 
         let kernel = Kernel::new(1);
         let (in_tx, in_rx) = kernel.create_channel(4, 64 * 1024);

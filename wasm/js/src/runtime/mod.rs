@@ -67,6 +67,10 @@ pub struct CompiledScript {
     pub funcs: Vec<CompiledFuncMeta>,
     /// Per-script GC-rooted string literal pool (released automatically on unload).
     pub const_strings: Vec<GcRef>,
+    /// Per-script runtime-interned symbol pool for portable AOT-compiled scripts.
+    pub const_syms: Vec<SymId>,
+    /// Per-script runtime-constructed shape pool for portable AOT-compiled scripts.
+    pub const_shapes: Vec<crate::value::ShapeId>,
     /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
     pub const_bigints: Vec<GcRef>,
     /// Per-script GC-rooted tagged template literal sites (cached frozen objects).
