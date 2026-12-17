@@ -13,9 +13,9 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::CString;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,8 +31,8 @@ use crate::io::{
     validate_guest_rel_path,
 };
 use crate::ipc::{
-    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId,
-    InProcessChannel, Rights, WakeFn, alloc_host_waiter_id,
+    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, CloseFdOutcome,
+    DomainId, FdQuotaGuard, InProcessChannel, Rights, TrackedFd, WakeFn, alloc_host_waiter_id,
 };
 use crate::runtime::{
     FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Instance, InstanceConfig, LinkError, Val,
@@ -65,6 +65,15 @@ pub const MAX_PENDING_GUEST_SQES: usize = 256;
 /// Maximum number of unreaped `GuestCqe`s buffered per domain before rejecting
 /// new submissions with [`RING_ELIMIT`] (prevents unbounded host RAM growth).
 pub const MAX_READY_GUEST_CQES: usize = MAX_PENDING_GUEST_SQES * 2;
+
+/// Maximum cumulative host-heap bytes pinned by in-flight async/blocking I/O
+/// buffers for a single domain (8 MiB). Prevents a domain from pinning hundreds
+/// of MiB of host heap across pending reads/recvs/writes/sends.
+pub const MAX_DOMAIN_INFLIGHT_IO_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum concurrently in-flight blocking-pool tasks (`OP_FS_READDIR` /
+/// `OP_DNS_RESOLVE`) per domain so one domain cannot saturate shared pools.
+const MAX_DOMAIN_BLOCKING_OPS: usize = 8;
 
 /// Default maximum number of concurrently loaded dynamic WASM modules per domain.
 pub const DEFAULT_MAX_DYNAMIC_MODULES: usize = 256;
@@ -241,7 +250,12 @@ pub const NET_OPT_SNDBUF: u64 = 6;
 pub const NET_OPT_IPV6_V6ONLY: u64 = 7;
 pub const NET_OPT_BROADCAST: u64 = 8;
 
-/// `GuestCqe.status` for a continuing multishot operation (`IORING_CQE_F_MORE` set).
+/// `GuestCqe.status` for a continuing multishot `OP_NET_ACCEPT` CQE (`IORING_CQE_F_MORE`
+/// set, accepted client socket handle in `aux`). Note: byte-transfer opcodes
+/// (`OP_FS_READ`, `OP_FS_WRITE`, `OP_FS_READDIR`, `OP_NET_SEND`, `OP_NET_RECV`,
+/// `OP_PROC_INFO`) report non-negative byte counts in `status`; `RING_MORE` applies
+/// strictly to multishot `OP_NET_ACCEPT` CQEs, and any negative status on
+/// `OP_NET_ACCEPT` is always terminal.
 pub const RING_MORE: i32 = 1;
 
 /// `OP_FS_OPENAT` flags bitmask.
@@ -755,10 +769,12 @@ enum PendingGuestSqe {
         user_data: u64,
         io_id: u64,
         owner_worker: usize,
+        target_handle: Option<CapHandle>,
         cancelled: Arc<AtomicBool>,
     },
     BlockingIo {
         user_data: u64,
+        target_handle: Option<CapHandle>,
         cancelled: Arc<AtomicBool>,
     },
 }
@@ -775,6 +791,33 @@ impl PendingGuestSqe {
     }
 }
 
+/// Lock-free RAII guard releasing reserved host I/O buffer bytes back to a
+/// domain's `MAX_DOMAIN_INFLIGHT_IO_BYTES` budget on drop.
+struct IoBufQuotaGuard {
+    inflight_io_bytes: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for IoBufQuotaGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.inflight_io_bytes
+                .fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lock-free RAII guard releasing a domain's blocking-pool task slot on drop.
+struct BlockingOpGuard {
+    blocking_in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for BlockingOpGuard {
+    fn drop(&mut self) {
+        self.blocking_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Completed kernel-side async I/O result waiting for guest memory copy inside `ring_enter`.
 enum CompletedIo {
     /// Ready CQE requiring no guest memory writes.
@@ -786,6 +829,7 @@ enum CompletedIo {
         data: Vec<u8>,
         status: i32,
         aux: u32,
+        _buf_guard: Option<IoBufQuotaGuard>,
     },
     /// Copy two buffers (`first` -> `first_ptr`, `second` -> `second_ptr`), then emit `GuestCqe`.
     CopyTwo {
@@ -796,6 +840,7 @@ enum CompletedIo {
         second: Vec<u8>,
         status: i32,
         aux: u32,
+        _buf_guard: Option<IoBufQuotaGuard>,
     },
 }
 
@@ -804,9 +849,62 @@ struct DomainRingState {
     pending: Vec<PendingGuestSqe>,
     ready_cqes: VecDeque<GuestCqe>,
     completed_io: VecDeque<CompletedIo>,
+    inflight_io_bytes: Arc<AtomicUsize>,
+    blocking_in_flight: Arc<AtomicUsize>,
 }
 
 impl DomainRingState {
+    fn reserve_io_buf(&self, bytes: usize) -> Option<IoBufQuotaGuard> {
+        if bytes == 0 {
+            return Some(IoBufQuotaGuard {
+                inflight_io_bytes: Arc::clone(&self.inflight_io_bytes),
+                bytes: 0,
+            });
+        }
+        let mut cur = self.inflight_io_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > MAX_DOMAIN_INFLIGHT_IO_BYTES {
+                return None;
+            }
+            match self.inflight_io_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(IoBufQuotaGuard {
+                        inflight_io_bytes: Arc::clone(&self.inflight_io_bytes),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn reserve_blocking_op(&self) -> Option<BlockingOpGuard> {
+        let mut cur = self.blocking_in_flight.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_DOMAIN_BLOCKING_OPS {
+                return None;
+            }
+            match self.blocking_in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(BlockingOpGuard {
+                        blocking_in_flight: Arc::clone(&self.blocking_in_flight),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
     fn clear_all(&mut self, dom_id: DomainId, shared: &KernelShared) {
         for op in self.pending.drain(..) {
             match op {
@@ -834,55 +932,56 @@ impl DomainRingState {
     }
 }
 
-/// Kernel-pinned buffers, descriptors, and `Arc<OwnedFd>` references kept alive
+/// Kernel-pinned buffers, descriptors, and `Arc<TrackedFd>` references kept alive
 /// inside a worker thread's `in_flight` map until the Linux `io_uring` CQE is reaped.
 enum IoOpResources {
     OpenAt2 {
-        _dir_fd: Arc<OwnedFd>,
+        _dir_fd: Arc<TrackedFd>,
         _path: CString,
         _how: Box<OpenHow>,
         child_rights: Rights,
         is_dir: bool,
     },
     Read {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
         buf: Box<[u8]>,
         dst_ptr: u32,
     },
     Write {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
         _buf: Box<[u8]>,
     },
     Statx {
-        _base_fd: Arc<OwnedFd>,
+        _base_fd: Arc<TrackedFd>,
         _parent_fd: Option<OwnedFd>,
         _path: CString,
         statx: Box<libc::statx>,
         dst_ptr: u32,
     },
     MkdirAt {
-        _base_fd: Arc<OwnedFd>,
+        _base_fd: Arc<TrackedFd>,
         _parent_fd: Option<OwnedFd>,
         _leaf: CString,
     },
     RenameAt {
-        _old_base: Arc<OwnedFd>,
+        _old_base: Arc<TrackedFd>,
         _old_parent: Option<OwnedFd>,
         _old_leaf: CString,
-        _new_base: Arc<OwnedFd>,
+        _new_base: Arc<TrackedFd>,
         _new_parent: Option<OwnedFd>,
         _new_leaf: CString,
     },
     UnlinkAt {
-        _base_fd: Arc<OwnedFd>,
+        _base_fd: Arc<TrackedFd>,
         _parent_fd: Option<OwnedFd>,
         _leaf: CString,
     },
     Fsync {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
     },
     Close {
         raw_fd: RawFd,
+        _fd_guard: FdQuotaGuard,
     },
     Socket {
         domain: i32,
@@ -890,7 +989,7 @@ enum IoOpResources {
         rights: Rights,
     },
     Accept {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
         domain: i32,
         sock_type: i32,
         addr: Box<libc::sockaddr_storage>,
@@ -899,32 +998,34 @@ enum IoOpResources {
         dst_addr_cap: u32,
     },
     MultishotAccept {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
         domain: i32,
         sock_type: i32,
     },
     Connect {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
+        _unix_parent: Option<OwnedFd>,
         _addr: Box<libc::sockaddr_storage>,
     },
     Send {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
         _buf: Box<[u8]>,
     },
     Recv {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
         buf: Box<[u8]>,
         dst_ptr: u32,
     },
     SendMsg {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
+        _unix_parent: Option<OwnedFd>,
         _addr: Box<libc::sockaddr_storage>,
         _buf: Box<[u8]>,
         _iov: Box<libc::iovec>,
         _msg: Box<libc::msghdr>,
     },
     RecvMsg {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
         addr: Box<libc::sockaddr_storage>,
         buf: Box<[u8]>,
         _iov: Box<libc::iovec>,
@@ -934,10 +1035,10 @@ enum IoOpResources {
         dst_data_ptr: u32,
     },
     Shutdown {
-        _fd: Arc<OwnedFd>,
+        _fd: Arc<TrackedFd>,
     },
     ProcWait {
-        pidfd: Arc<OwnedFd>,
+        pidfd: Arc<TrackedFd>,
         reaped: Arc<AtomicBool>,
     },
 }
@@ -948,6 +1049,7 @@ struct InFlightIo {
     caps: Arc<Mutex<CapTable>>,
     user_data: u64,
     cancelled: Arc<AtomicBool>,
+    buf_guard: Option<IoBufQuotaGuard>,
     resources: IoOpResources,
 }
 
@@ -1040,7 +1142,7 @@ impl WorkerIoCtx {
             else {
                 return;
             };
-            let saturated = {
+            let (saturated, should_wake) = {
                 let mut rs = entry.ring_state.lock().unwrap();
                 if entry.cancelled.load(Ordering::SeqCst) {
                     if cqe.res >= 0 {
@@ -1057,9 +1159,16 @@ impl WorkerIoCtx {
                     ) {
                         rs.pending.remove(pos);
                     }
-                    true
+                    // Deliver a terminal RING_ELIMIT CQE so the guest always observes
+                    // that the multishot listener terminated instead of hanging silently.
+                    rs.completed_io.push_back(CompletedIo::Cqe(GuestCqe {
+                        user_data: entry.user_data,
+                        status: RING_ELIMIT,
+                        aux: 0,
+                    }));
+                    (true, true)
                 } else {
-                    false
+                    (false, false)
                 }
             };
             if saturated {
@@ -1076,12 +1185,16 @@ impl WorkerIoCtx {
                     let _ = self.ring.push_async_cancel(io_id, WORKER_CANCEL_TAG);
                 }
                 let _ = self.ring.submit();
+                if should_wake && let Some(slot) = entry.domain_slot.upgrade() {
+                    shared.wake_domain(&slot);
+                }
                 return;
             }
-            let (completed, created_handle) = if cqe.res < 0 {
+            let (completed, created_handle, terminate_multishot) = if cqe.res < 0 {
                 (
                     CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res)),
                     None,
+                    true,
                 )
             } else {
                 // SAFETY: `IORING_OP_ACCEPT` returned a fresh valid client fd.
@@ -1102,14 +1215,18 @@ impl WorkerIoCtx {
                             aux: h.raw(),
                         }),
                         Some(h),
+                        false,
                     ),
                     Err(e) => (
+                        // Terminate the multishot accept on fd-limit error so every
+                        // negative CQE status on `OP_NET_ACCEPT` is strictly terminal.
                         CompletedIo::Cqe(GuestCqe {
                             user_data: entry.user_data,
                             status: cap_err_to_status(e),
                             aux: 0,
                         }),
                         None,
+                        true,
                     ),
                 }
             };
@@ -1118,6 +1235,14 @@ impl WorkerIoCtx {
                 if entry.cancelled.load(Ordering::SeqCst) {
                     true
                 } else {
+                    if terminate_multishot {
+                        entry.cancelled.store(true, Ordering::SeqCst);
+                        if let Some(pos) = rs.pending.iter().position(
+                            |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
+                        ) {
+                            rs.pending.remove(pos);
+                        }
+                    }
                     rs.completed_io.push_back(completed);
                     false
                 }
@@ -1127,6 +1252,17 @@ impl WorkerIoCtx {
                     let _ = entry.caps.lock().unwrap().revoke(h);
                 }
                 return;
+            }
+            if terminate_multishot {
+                if self
+                    .ring
+                    .push_async_cancel(io_id, WORKER_CANCEL_TAG)
+                    .is_err()
+                {
+                    let _ = self.ring.submit();
+                    let _ = self.ring.push_async_cancel(io_id, WORKER_CANCEL_TAG);
+                }
+                let _ = self.ring.submit();
             }
             if let Some(slot) = entry.domain_slot.upgrade() {
                 shared.wake_domain(&slot);
@@ -1150,7 +1286,7 @@ impl WorkerIoCtx {
                     // SAFETY: Kernel returned a fresh valid fd; close it immediately.
                     let _ = unsafe { OwnedFd::from_raw_fd(cqe.res) };
                 }
-                IoOpResources::Close { raw_fd } if cqe.res == -libc::ECANCELED => {
+                IoOpResources::Close { raw_fd, .. } if cqe.res == -libc::ECANCELED => {
                     // SAFETY: Kernel cancelled `IORING_OP_CLOSE` without closing `raw_fd`.
                     let _ = unsafe { OwnedFd::from_raw_fd(raw_fd) };
                 }
@@ -1205,6 +1341,7 @@ impl WorkerIoCtx {
                         data,
                         status: cqe.res,
                         aux: cqe.res as u32,
+                        _buf_guard: entry.buf_guard,
                     }
                 }
             }
@@ -1232,6 +1369,7 @@ impl WorkerIoCtx {
                         data: encoded.to_vec(),
                         status: RING_OK,
                         aux: FS_STAT_RECORD_SIZE as u32,
+                        _buf_guard: None,
                     }
                 }
             }
@@ -1301,6 +1439,7 @@ impl WorkerIoCtx {
                                     data: wire,
                                     status: RING_OK,
                                     aux: h.raw(),
+                                    _buf_guard: None,
                                 }
                             } else {
                                 CompletedIo::Cqe(GuestCqe {
@@ -1376,6 +1515,7 @@ impl WorkerIoCtx {
                         second: data,
                         status: cqe.res,
                         aux: wire_len,
+                        _buf_guard: entry.buf_guard,
                     }
                 }
             }
@@ -1399,7 +1539,7 @@ impl WorkerIoCtx {
                     }
                 }
             }
-            IoOpResources::Close { raw_fd } => {
+            IoOpResources::Close { raw_fd, .. } => {
                 if cqe.res == -libc::ECANCELED {
                     // SAFETY: Kernel cancelled `IORING_OP_CLOSE` without closing `raw_fd`.
                     let _ = unsafe { OwnedFd::from_raw_fd(raw_fd) };
@@ -1509,8 +1649,14 @@ struct BlockingPool {
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
+#[derive(Clone, Copy)]
+enum BlockingPoolKind {
+    Fs,
+    Dns,
+}
+
 impl BlockingPool {
-    fn new(max_threads: usize) -> Self {
+    fn new(name_prefix: &'static str, max_threads: usize) -> Self {
         let count = max_threads.clamp(1, 4);
         let state = Arc::new((
             Mutex::new(BlockingPoolState {
@@ -1523,7 +1669,7 @@ impl BlockingPool {
         for i in 0..count {
             let st = Arc::clone(&state);
             let h = thread::Builder::new()
-                .name(format!("sho-io-helper-{i}"))
+                .name(format!("{name_prefix}-{i}"))
                 .spawn(move || {
                     loop {
                         let task = {
@@ -1565,7 +1711,7 @@ impl BlockingPool {
         Ok(())
     }
 
-    fn shutdown(&self) {
+    fn shutdown(&self, detach: bool) {
         {
             let (lock, cv) = &*self.state;
             let mut guard = lock.lock().unwrap();
@@ -1574,8 +1720,10 @@ impl BlockingPool {
             cv.notify_all();
         }
         let handles = std::mem::take(&mut *self.threads.lock().unwrap());
-        for h in handles {
-            let _ = h.join();
+        if !detach {
+            for h in handles {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -1714,7 +1862,8 @@ struct KernelShared {
     timers: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
     next_timer_seq: AtomicU64,
     next_io_id: AtomicU64,
-    blocking_pool: OnceLock<BlockingPool>,
+    fs_blocking_pool: OnceLock<BlockingPool>,
+    dns_blocking_pool: OnceLock<BlockingPool>,
     shutdown: AtomicBool,
     next_domain_id: AtomicU64,
 }
@@ -1732,9 +1881,15 @@ impl KernelShared {
         }
     }
 
-    fn blocking_pool(&self) -> &BlockingPool {
-        self.blocking_pool
-            .get_or_init(|| BlockingPool::new(self.workers.len()))
+    fn blocking_pool(&self, kind: BlockingPoolKind) -> &BlockingPool {
+        match kind {
+            BlockingPoolKind::Fs => self
+                .fs_blocking_pool
+                .get_or_init(|| BlockingPool::new("sho-fs-helper", self.workers.len())),
+            BlockingPoolKind::Dns => self
+                .dns_blocking_pool
+                .get_or_init(|| BlockingPool::new("sho-dns-helper", self.workers.len())),
+        }
     }
 
     fn wake_worker(&self, idx: usize) {
@@ -1979,7 +2134,8 @@ impl Kernel {
             timers: Mutex::new(BinaryHeap::new()),
             next_timer_seq: AtomicU64::new(1),
             next_io_id: AtomicU64::new(1),
-            blocking_pool: OnceLock::new(),
+            fs_blocking_pool: OnceLock::new(),
+            dns_blocking_pool: OnceLock::new(),
             shutdown: AtomicBool::new(false),
             next_domain_id: AtomicU64::new(1),
         });
@@ -2147,8 +2303,13 @@ impl Drop for Kernel {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        if let Some(pool) = self.shared.blocking_pool.get() {
-            pool.shutdown();
+        if let Some(pool) = self.shared.fs_blocking_pool.get() {
+            pool.shutdown(false);
+        }
+        // Detach DNS helper threads on shutdown so a hung libc `getaddrinfo`
+        // lookup never deadlocks `Kernel::drop`.
+        if let Some(pool) = self.shared.dns_blocking_pool.get() {
+            pool.shutdown(true);
         }
     }
 }
@@ -2359,6 +2520,11 @@ fn run_domain_slice(shared: &Arc<KernelShared>, io_ctx: &mut WorkerIoCtx, slot: 
             fiber_switch(&raw mut (*exec_ptr).worker_sched_rsp, (*exec_ptr).saved_rsp);
         }
     }
+
+    // Flush any `io_uring` SQEs staged before a fuel preemption or yield BEFORE
+    // re-enqueuing the domain so a migrating domain never leaves SQEs unsubmitted
+    // on its previous worker's ring.
+    let _ = io_ctx.ring.submit();
 
     // SAFETY: Fiber has returned to scheduler; read `yield_reason` via raw pointer.
     let reason = unsafe { (*exec_ptr).yield_reason };
@@ -4246,11 +4412,13 @@ fn handle_guest_module_call(
 }
 
 /// Submits a Linux `io_uring` operation on the active worker thread's single-issuer
-/// ring, pinning `resources` until the final CQE is reaped.
+/// ring, pinning `resources` (and optional buffer quota guard) until the final CQE is reaped.
 fn submit_worker_io<F>(
     ring_state: &Arc<Mutex<DomainRingState>>,
     caps: &Arc<Mutex<CapTable>>,
     user_data: u64,
+    target_handle: Option<CapHandle>,
+    buf_guard: Option<IoBufQuotaGuard>,
     resources: IoOpResources,
     mut push_fn: F,
 ) -> Result<(), GuestCqe>
@@ -4284,6 +4452,7 @@ where
             caps: Arc::clone(caps),
             user_data,
             cancelled: Arc::clone(&cancelled),
+            buf_guard,
             resources,
         };
         // SAFETY: `worker_io` is exclusively owned by the current worker OS thread
@@ -4317,6 +4486,7 @@ where
                 user_data,
                 io_id,
                 owner_worker: worker_id,
+                target_handle,
                 cancelled,
             });
         Ok(())
@@ -4365,16 +4535,20 @@ fn cancel_worker_io(owner_worker: usize, io_id: u64) {
     });
 }
 
-/// Submits a non-`io_uring` blocking libc/NSS operation to the lazy bounded helper pool.
+/// Submits a non-`io_uring` blocking libc/NSS operation to the dedicated lazy
+/// bounded helper pool (`Fs` for `getdents64`, `Dns` for `getaddrinfo`), enforcing
+/// a per-domain in-flight cap so one domain cannot stall peer domains.
 fn submit_blocking_io<F>(
     ring_state: &Arc<Mutex<DomainRingState>>,
+    kind: BlockingPoolKind,
     user_data: u64,
+    target_handle: Option<CapHandle>,
     work: F,
 ) -> Result<(), GuestCqe>
 where
     F: FnOnce() -> CompletedIo + Send + 'static,
 {
-    {
+    let blocking_guard = {
         let rs = ring_state.lock().unwrap();
         if rs.pending.len() >= MAX_PENDING_GUEST_SQES {
             return Err(GuestCqe {
@@ -4383,7 +4557,15 @@ where
                 aux: 0,
             });
         }
-    }
+        let Some(guard) = rs.reserve_blocking_op() else {
+            return Err(GuestCqe {
+                user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        };
+        guard
+    };
     let (slot, shared) = ACTIVE_FIBER
         .with(|cell| {
             let borrow = cell.borrow();
@@ -4401,6 +4583,7 @@ where
         let mut rs = ring_state.lock().unwrap();
         rs.pending.push(PendingGuestSqe::BlockingIo {
             user_data,
+            target_handle,
             cancelled: Arc::clone(&cancelled),
         });
     }
@@ -4408,7 +4591,8 @@ where
     let slot_weak = Arc::downgrade(&slot);
     let shared_clone = Arc::clone(&shared);
     let cancel_clone = Arc::clone(&cancelled);
-    let submitted = shared.blocking_pool().submit(Box::new(move || {
+    let submitted = shared.blocking_pool(kind).submit(Box::new(move || {
+        let _blocking_guard = blocking_guard;
         if cancel_clone.load(Ordering::SeqCst) {
             return;
         }
@@ -4460,8 +4644,12 @@ fn handle_guest_io_close(
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
     let handle = CapHandle::from_raw(sqe.handle);
-    let taken = match caps.lock().unwrap().take_os_fd_for_close(handle) {
-        Ok(opt_fd) => opt_fd,
+    let CloseFdOutcome {
+        raw_fd,
+        is_socket,
+        immediate_close,
+    } = match caps.lock().unwrap().take_os_fd_for_close(handle) {
+        Ok(outcome) => outcome,
         Err(e) => {
             return Some(GuestCqe {
                 user_data: sqe.user_data,
@@ -4470,28 +4658,87 @@ fn handle_guest_io_close(
             });
         }
     };
-    let Some(owned_fd) = taken else {
-        // Another in-flight `io_uring` op holds an `Arc<OwnedFd>` clone; handle is revoked
-        // and the OS fd will close automatically when the last in-flight op finishes.
+
+    // Cancel all in-flight async/blocking operations targeting `handle` so pending
+    // `recv`/`accept`/`read` ops complete immediately with `RING_ECANCELED` and drop
+    // their `Arc<TrackedFd>` references (closing the OS fd and freeing the fd quota).
+    let mut to_cancel_io: Vec<(usize, u64)> = Vec::new();
+    {
+        let mut rs = ring_state.lock().unwrap();
+        let pending = std::mem::take(&mut rs.pending);
+        let mut keep = Vec::with_capacity(pending.len());
+        for op in pending {
+            match op {
+                PendingGuestSqe::AsyncIo {
+                    user_data,
+                    io_id,
+                    owner_worker,
+                    target_handle: Some(h),
+                    cancelled,
+                } if h == handle => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    to_cancel_io.push((owner_worker, io_id));
+                    rs.ready_cqes.push_back(GuestCqe {
+                        user_data,
+                        status: RING_ECANCELED,
+                        aux: 0,
+                    });
+                }
+                PendingGuestSqe::BlockingIo {
+                    user_data,
+                    target_handle: Some(h),
+                    cancelled,
+                } if h == handle => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    rs.ready_cqes.push_back(GuestCqe {
+                        user_data,
+                        status: RING_ECANCELED,
+                        aux: 0,
+                    });
+                }
+                other => keep.push(other),
+            }
+        }
+        rs.pending = keep;
+    }
+
+    if is_socket {
+        // Send FIN/unblock peer immediately even if in-flight ops still hold `Arc<TrackedFd>`.
+        // SAFETY: `raw_fd` is still open (either in `immediate_close` or in-flight ops).
+        let _ = unsafe { libc::shutdown(raw_fd, libc::SHUT_RDWR) };
+    }
+    for (owner_worker, io_id) in to_cancel_io {
+        cancel_worker_io(owner_worker, io_id);
+    }
+
+    let Some(tracked_fd) = immediate_close else {
+        // In-flight ops held `Arc<TrackedFd>` clones; they have now been shut down and
+        // cancelled, and the OS fd + quota slot will close when the last `Arc` drops.
         return Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_OK,
             aux: 0,
         });
     };
-    let raw_fd = owned_fd.into_raw_fd();
+    let (close_raw_fd, fd_guard) = tracked_fd.into_raw_fd_with_guard();
     match submit_worker_io(
         ring_state,
         caps,
         sqe.user_data,
-        IoOpResources::Close { raw_fd },
-        |ring, _, io_id| ring.push_close(raw_fd, io_id),
+        None,
+        None,
+        IoOpResources::Close {
+            raw_fd: close_raw_fd,
+            _fd_guard: fd_guard,
+        },
+        |ring, _, io_id| ring.push_close(close_raw_fd, io_id),
     ) {
         Ok(()) => None,
         Err(cqe) => {
             // Re-wrap and drop synchronously so the fd never leaks on ring full.
-            // SAFETY: `raw_fd` was just extracted from `owned_fd` and never submitted.
-            let _ = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            // SAFETY: `close_raw_fd` was just extracted and never submitted; `_fd_guard`
+            // already dropped inside `submit_worker_io` on error.
+            let _ = unsafe { OwnedFd::from_raw_fd(close_raw_fd) };
             Some(cqe)
         }
     }
@@ -4516,6 +4763,7 @@ fn handle_guest_fs_openat(
     if (!want_read && !want_write && !want_dir)
         || (want_dir && (want_write || want_create || want_trunc || want_append))
         || (want_excl && !want_create)
+        || ((want_trunc || want_append) && !want_write)
     {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -4638,6 +4886,8 @@ fn handle_guest_fs_openat(
         ring_state,
         caps,
         sqe.user_data,
+        Some(dir_handle),
+        None,
         resources,
         |ring, res, io_id| {
             let IoOpResources::OpenAt2 { _path, _how, .. } = res else {
@@ -4658,11 +4908,8 @@ fn handle_guest_fs_read(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
-    let fd = match caps
-        .lock()
-        .unwrap()
-        .get_stream_fd(CapHandle::from_raw(sqe.handle), Rights::FS_READ)
-    {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let fd = match caps.lock().unwrap().get_stream_fd(handle, Rights::FS_READ) {
         Ok(fd) => fd,
         Err(e) => {
             return Ok(Some(GuestCqe {
@@ -4694,6 +4941,13 @@ fn handle_guest_fs_read(
             aux: 0,
         }));
     }
+    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        }));
+    };
     let raw_fd = fd.as_raw_fd();
     let offset = sqe.arg;
     let buf = vec![0u8; len].into_boxed_slice();
@@ -4706,6 +4960,8 @@ fn handle_guest_fs_read(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        Some(buf_guard),
         resources,
         |ring, res, io_id| {
             let IoOpResources::Read { buf, .. } = res else {
@@ -4726,11 +4982,8 @@ fn handle_guest_fs_write(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
-    let fd = match caps
-        .lock()
-        .unwrap()
-        .get_stream_fd(CapHandle::from_raw(sqe.handle), Rights::FS_WRITE)
-    {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let fd = match caps.lock().unwrap().get_stream_fd(handle, Rights::FS_WRITE) {
         Ok(fd) => fd,
         Err(e) => {
             return Ok(Some(GuestCqe {
@@ -4748,6 +5001,21 @@ fn handle_guest_fs_write(
             aux: 0,
         }));
     }
+    if !validate_guest_range(caller, sqe.ptr, len) {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        }));
+    }
+    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        }));
+    };
+    caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
     let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -4755,7 +5023,6 @@ fn handle_guest_fs_write(
             aux: 0,
         }));
     };
-    caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
     if len == 0 {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -4771,6 +5038,8 @@ fn handle_guest_fs_write(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        Some(buf_guard),
         resources,
         |ring, res, io_id| {
             let IoOpResources::Write { _buf, .. } = res else {
@@ -4824,11 +5093,8 @@ fn handle_guest_fs_stat(
         }));
     }
 
-    let (base_fd, is_dir) = match caps
-        .lock()
-        .unwrap()
-        .get_fs_fd(CapHandle::from_raw(sqe.handle), Rights::FS_STAT)
-    {
+    let base_handle = CapHandle::from_raw(sqe.handle);
+    let (base_fd, is_dir) = match caps.lock().unwrap().get_fs_fd(base_handle, Rights::FS_STAT) {
         Ok(v) => v,
         Err(e) => {
             return Ok(Some(GuestCqe {
@@ -4899,6 +5165,8 @@ fn handle_guest_fs_stat(
                 ring_state,
                 caps,
                 sqe.user_data,
+                Some(base_handle),
+                None,
                 resources,
                 |ring, res, io_id| {
                     let IoOpResources::Statx { _path, statx, .. } = res else {
@@ -4939,6 +5207,8 @@ fn handle_guest_fs_stat(
         ring_state,
         caps,
         sqe.user_data,
+        Some(base_handle),
+        None,
         resources,
         |ring, res, io_id| {
             let IoOpResources::Statx { _path, statx, .. } = res else {
@@ -4968,11 +5238,8 @@ fn handle_guest_fs_readdir(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
-    let (dir_fd, _) = match caps
-        .lock()
-        .unwrap()
-        .get_dir_fd(CapHandle::from_raw(sqe.handle), Rights::FS_READ)
-    {
+    let dir_handle = CapHandle::from_raw(sqe.handle);
+    let (dir_fd, _) = match caps.lock().unwrap().get_dir_fd(dir_handle, Rights::FS_READ) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {
@@ -4997,11 +5264,22 @@ fn handle_guest_fs_readdir(
             aux: 0,
         });
     }
+    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        });
+    };
     let user_data = sqe.user_data;
     let dst_ptr = sqe.ptr;
-    let start_index = sqe.arg;
-    submit_blocking_io(ring_state, user_data, move || {
-        match read_dir_entries(dir_fd.as_raw_fd(), start_index, len) {
+    let cookie = sqe.arg;
+    submit_blocking_io(
+        ring_state,
+        BlockingPoolKind::Fs,
+        user_data,
+        Some(dir_handle),
+        move || match read_dir_entries(dir_fd.as_raw_fd(), cookie, len) {
             Ok((data, count)) => {
                 let n = data.len() as i32;
                 CompletedIo::CopyBytes {
@@ -5010,6 +5288,7 @@ fn handle_guest_fs_readdir(
                     data,
                     status: n,
                     aux: count,
+                    _buf_guard: Some(buf_guard),
                 }
             }
             Err(neg_needed) if neg_needed < 0 => CompletedIo::Cqe(GuestCqe {
@@ -5018,8 +5297,8 @@ fn handle_guest_fs_readdir(
                 aux: (-neg_needed) as u32,
             }),
             Err(errno) => CompletedIo::Cqe(os_errno_to_cqe(user_data, errno)),
-        }
-    })
+        },
+    )
     .err()
 }
 
@@ -5080,6 +5359,8 @@ fn handle_guest_fs_mkdir(
         ring_state,
         caps,
         sqe.user_data,
+        Some(CapHandle::from_raw(sqe.handle)),
+        None,
         resources,
         |ring, res, io_id| {
             let IoOpResources::MkdirAt { _leaf, .. } = res else {
@@ -5196,6 +5477,8 @@ fn handle_guest_fs_rename(
         ring_state,
         caps,
         sqe.user_data,
+        Some(CapHandle::from_raw(sqe.handle)),
+        None,
         resources,
         |ring, res, io_id| {
             let IoOpResources::RenameAt {
@@ -5282,6 +5565,8 @@ fn handle_guest_fs_unlink(
         ring_state,
         caps,
         sqe.user_data,
+        Some(CapHandle::from_raw(sqe.handle)),
+        None,
         resources,
         |ring, res, io_id| {
             let IoOpResources::UnlinkAt { _leaf, .. } = res else {
@@ -5299,11 +5584,8 @@ fn handle_guest_fs_fsync(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
-    let (fd, _) = match caps
-        .lock()
-        .unwrap()
-        .get_fs_fd(CapHandle::from_raw(sqe.handle), Rights::FS_WRITE)
-    {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let (fd, _) = match caps.lock().unwrap().get_fs_fd(handle, Rights::FS_WRITE) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {
@@ -5323,6 +5605,8 @@ fn handle_guest_fs_fsync(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        None,
         IoOpResources::Fsync { _fd: fd },
         |ring, _, io_id| ring.push_fsync(raw_fd, sync_flags, io_id),
     )
@@ -5423,10 +5707,100 @@ fn handle_guest_net_socket(
         ring_state,
         caps,
         sqe.user_data,
+        None,
+        None,
         resources,
         |ring, _, io_id| ring.push_socket(domain, os_type, protocol, io_id),
     )
     .err()
+}
+
+/// Ensures an unbound IPv4/IPv6 UDP (`SOCK_DGRAM`) socket cannot silently auto-bind
+/// to `0.0.0.0:ephemeral` / `[::]:ephemeral` in violation of `NetPolicy::allows_ip_bind`.
+fn ensure_udp_bound_within_policy(
+    caps: &Arc<Mutex<CapTable>>,
+    handle: CapHandle,
+    raw_fd: RawFd,
+    domain: i32,
+    sock_type: i32,
+    bound: bool,
+) -> Result<(), i32> {
+    if bound
+        || sock_type != libc::SOCK_DGRAM
+        || (domain != libc::AF_INET && domain != libc::AF_INET6)
+    {
+        return Ok(());
+    }
+    let (unspec_ip, loopback_ip) = if domain == libc::AF_INET {
+        (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        )
+    } else {
+        (
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        )
+    };
+    let (allows_unspec, allows_loopback) = {
+        let table = caps.lock().unwrap();
+        let pol = table.net_policy();
+        (
+            pol.allows_ip_bind(false, unspec_ip, 0),
+            pol.allows_ip_bind(false, loopback_ip, 0),
+        )
+    };
+    if allows_unspec {
+        caps.lock().unwrap().mark_socket_bound(handle);
+        return Ok(());
+    }
+    if !allows_loopback {
+        return Err(libc::EPERM);
+    }
+    // Explicitly bind to loopback:0 so Linux cannot auto-bind to wildcard `0.0.0.0` / `::`.
+    let rc = if domain == libc::AF_INET {
+        let sa = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: Valid IPv4 socket fd and initialized `sockaddr_in`.
+        unsafe {
+            libc::bind(
+                raw_fd,
+                (&raw const sa).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        }
+    } else {
+        let sa = libc::sockaddr_in6 {
+            sin6_family: libc::AF_INET6 as libc::sa_family_t,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: libc::in6_addr {
+                s6_addr: std::net::Ipv6Addr::LOCALHOST.octets(),
+            },
+            sin6_scope_id: 0,
+        };
+        // SAFETY: Valid IPv6 socket fd and initialized `sockaddr_in6`.
+        unsafe {
+            libc::bind(
+                raw_fd,
+                (&raw const sa).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
+        }
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO));
+    }
+    caps.lock().unwrap().mark_socket_bound(handle);
+    Ok(())
 }
 
 fn handle_guest_net_bind(
@@ -5449,12 +5823,12 @@ fn handle_guest_net_bind(
             aux: 0,
         };
     };
-    let decoded = match decode_sockaddr_wire(&addr_bytes) {
+    let mut decoded = match decode_sockaddr_wire(&addr_bytes) {
         Ok(d) => d,
         Err(errno) => return os_errno_to_cqe(sqe.user_data, errno),
     };
     let handle = CapHandle::from_raw(sqe.handle);
-    let fd = {
+    let (fd, _unix_parent) = {
         let table = caps.lock().unwrap();
         let (fd, _domain, sock_type, _bound) = match table.get_socket(handle, Rights::NET_BIND) {
             Ok(v) => v,
@@ -5466,16 +5840,22 @@ fn handle_guest_net_bind(
                 };
             }
         };
-        if !decoded.check_bind(table.net_policy(), sock_type == libc::SOCK_STREAM) {
-            return GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EPERM,
-                aux: 0,
+        let unix_parent =
+            match decoded.check_bind(table.net_policy(), sock_type == libc::SOCK_STREAM) {
+                Ok(p) => p,
+                Err(libc::EPERM) | Err(libc::EACCES) | Err(libc::ELOOP) => {
+                    return GuestCqe {
+                        user_data: sqe.user_data,
+                        status: RING_EPERM,
+                        aux: 0,
+                    };
+                }
+                Err(errno) => return os_errno_to_cqe(sqe.user_data, errno),
             };
-        }
-        fd
+        (fd, unix_parent)
     };
-    // SAFETY: Valid owned socket fd and initialized `sockaddr_storage` of length `decoded.len`.
+    // SAFETY: Valid owned socket fd, pinned `_unix_parent` (if prefix-confined AF_UNIX),
+    // and initialized `sockaddr_storage` of length `decoded.len`.
     let rc = unsafe {
         libc::bind(
             fd.as_raw_fd(),
@@ -5551,20 +5931,18 @@ fn handle_guest_net_accept(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
-    let (fd, domain, sock_type, _bound) = match caps
-        .lock()
-        .unwrap()
-        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_ACCEPT)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(GuestCqe {
-                user_data: sqe.user_data,
-                status: cap_err_to_status(e),
-                aux: 0,
-            });
-        }
-    };
+    let handle = CapHandle::from_raw(sqe.handle);
+    let (fd, domain, sock_type, _bound) =
+        match caps.lock().unwrap().get_socket(handle, Rights::NET_ACCEPT) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: cap_err_to_status(e),
+                    aux: 0,
+                });
+            }
+        };
     let raw_fd = fd.as_raw_fd();
     let accept_flags = libc::SOCK_CLOEXEC as u32;
     let multishot = (sqe.flags & NET_ACCEPT_MULTISHOT) != 0;
@@ -5578,6 +5956,8 @@ fn handle_guest_net_accept(
             ring_state,
             caps,
             sqe.user_data,
+            Some(handle),
+            None,
             resources,
             |ring, _, io_id| {
                 // SAFETY: Multishot accept passes null addr/addrlen and `_fd` stays pinned.
@@ -5618,6 +5998,8 @@ fn handle_guest_net_accept(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        None,
         resources,
         |ring, res, io_id| {
             let IoOpResources::Accept { addr, addr_len, .. } = res else {
@@ -5660,48 +6042,61 @@ fn handle_guest_net_connect(
             aux: 0,
         });
     };
-    let decoded = match decode_sockaddr_wire(&addr_bytes) {
+    let mut decoded = match decode_sockaddr_wire(&addr_bytes) {
         Ok(d) => d,
         Err(errno) => return Some(os_errno_to_cqe(sqe.user_data, errno)),
     };
-    let fd = {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let (fd, domain, sock_type, bound, unix_parent) = {
         let table = caps.lock().unwrap();
-        let (fd, _domain, sock_type, _bound) =
-            match table.get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_CONNECT) {
-                Ok(v) => v,
-                Err(e) => {
+        let (fd, domain, sock_type, bound) = match table.get_socket(handle, Rights::NET_CONNECT) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: cap_err_to_status(e),
+                    aux: 0,
+                });
+            }
+        };
+        let unix_parent =
+            match decoded.check_connect(table.net_policy(), sock_type == libc::SOCK_STREAM) {
+                Ok(p) => p,
+                Err(libc::EPERM) | Err(libc::EACCES) | Err(libc::ELOOP) => {
                     return Some(GuestCqe {
                         user_data: sqe.user_data,
-                        status: cap_err_to_status(e),
+                        status: RING_EPERM,
                         aux: 0,
                     });
                 }
+                Err(errno) => return Some(os_errno_to_cqe(sqe.user_data, errno)),
             };
-        if !decoded.check_connect(table.net_policy(), sock_type == libc::SOCK_STREAM) {
-            return Some(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EPERM,
-                aux: 0,
-            });
-        }
-        fd
+        (fd, domain, sock_type, bound, unix_parent)
     };
     let raw_fd = fd.as_raw_fd();
+    if let Err(errno) =
+        ensure_udp_bound_within_policy(caps, handle, raw_fd, domain, sock_type, bound)
+    {
+        return Some(os_errno_to_cqe(sqe.user_data, errno));
+    }
     let addr_len = decoded.len;
     let resources = IoOpResources::Connect {
         _fd: fd,
+        _unix_parent: unix_parent,
         _addr: Box::new(decoded.storage),
     };
     submit_worker_io(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        None,
         resources,
         |ring, res, io_id| {
             let IoOpResources::Connect { _addr, .. } = res else {
                 unreachable!()
             };
-            // SAFETY: `_addr` and `_fd` remain pinned in `in_flight` until CQE.
+            // SAFETY: `_addr`, `_unix_parent`, and `_fd` remain pinned in `in_flight` until CQE.
             unsafe {
                 ring.push_connect(
                     raw_fd,
@@ -5721,13 +6116,10 @@ fn handle_guest_net_send(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
+    let handle = CapHandle::from_raw(sqe.handle);
     let with_addr = (sqe.flags & NET_MSG_ADDR) != 0;
     if !with_addr {
-        let (fd, _, _, _) = match caps
-            .lock()
-            .unwrap()
-            .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_SEND)
-        {
+        let (fd, _, _, _) = match caps.lock().unwrap().get_socket(handle, Rights::NET_SEND) {
             Ok(v) => v,
             Err(e) => {
                 return Ok(Some(GuestCqe {
@@ -5745,6 +6137,21 @@ fn handle_guest_net_send(
                 aux: 0,
             }));
         }
+        if !validate_guest_range(caller, sqe.ptr, len) {
+            return Ok(Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            }));
+        }
+        let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+            return Ok(Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            }));
+        };
+        caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
         let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, len) else {
             return Ok(Some(GuestCqe {
                 user_data: sqe.user_data,
@@ -5752,7 +6159,6 @@ fn handle_guest_net_send(
                 aux: 0,
             }));
         };
-        caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
         let raw_fd = fd.as_raw_fd();
         let buf = bytes.into_boxed_slice();
         let resources = IoOpResources::Send { _fd: fd, _buf: buf };
@@ -5760,6 +6166,8 @@ fn handle_guest_net_send(
             ring_state,
             caps,
             sqe.user_data,
+            Some(handle),
+            Some(buf_guard),
             resources,
             |ring, res, io_id| {
                 let IoOpResources::Send { _buf, .. } = res else {
@@ -5813,6 +6221,23 @@ fn handle_guest_net_send(
             aux: 0,
         }));
     }
+    if !validate_guest_range(caller, addr_ptr, addr_len_b)
+        || !validate_guest_range(caller, data_ptr, data_len)
+    {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        }));
+    }
+    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(data_len) else {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        }));
+    };
+    caller.consume_fuel(data_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
     let (Some(addr_bytes), Some(data_bytes)) = (
         read_guest_bytes_checked(caller, addr_ptr, addr_len_b),
         read_guest_bytes_checked(caller, data_ptr, data_len),
@@ -5823,40 +6248,49 @@ fn handle_guest_net_send(
             aux: 0,
         }));
     };
-    let decoded = match decode_sockaddr_wire(&addr_bytes) {
+    let mut decoded = match decode_sockaddr_wire(&addr_bytes) {
         Ok(d) => d,
         Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
     };
-    let fd = {
+    let (fd, domain, sock_type, bound, unix_parent) = {
         let table = caps.lock().unwrap();
-        let (fd, _, sock_type, _) =
-            match table.get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_SEND) {
-                Ok(v) => v,
-                Err(e) => {
+        let (fd, domain, sock_type, bound) = match table.get_socket(handle, Rights::NET_SEND) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(Some(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: cap_err_to_status(e),
+                    aux: 0,
+                }));
+            }
+        };
+        let unix_parent =
+            match decoded.check_connect(table.net_policy(), sock_type == libc::SOCK_STREAM) {
+                Ok(p) => p,
+                Err(libc::EPERM) | Err(libc::EACCES) | Err(libc::ELOOP) => {
                     return Ok(Some(GuestCqe {
                         user_data: sqe.user_data,
-                        status: cap_err_to_status(e),
+                        status: RING_EPERM,
                         aux: 0,
                     }));
                 }
+                Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
             };
-        if !decoded.check_connect(table.net_policy(), sock_type == libc::SOCK_STREAM) {
-            return Ok(Some(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EPERM,
-                aux: 0,
-            }));
-        }
-        fd
+        (fd, domain, sock_type, bound, unix_parent)
     };
-    caller.consume_fuel(data_len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
     let raw_fd = fd.as_raw_fd();
+    if let Err(errno) =
+        ensure_udp_bound_within_policy(caps, handle, raw_fd, domain, sock_type, bound)
+    {
+        return Ok(Some(os_errno_to_cqe(sqe.user_data, errno)));
+    }
     let sa_len = decoded.len;
     // SAFETY: `iovec` and `msghdr` are POD and wired to stable heap allocations in `push_fn`.
     let iov = Box::new(unsafe { std::mem::zeroed::<libc::iovec>() });
     let msg = Box::new(unsafe { std::mem::zeroed::<libc::msghdr>() });
     let resources = IoOpResources::SendMsg {
         _fd: fd,
+        _unix_parent: unix_parent,
         _addr: Box::new(decoded.storage),
         _buf: data_bytes.into_boxed_slice(),
         _iov: iov,
@@ -5866,6 +6300,8 @@ fn handle_guest_net_send(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        Some(buf_guard),
         resources,
         |ring, res, io_id| {
             let IoOpResources::SendMsg {
@@ -5899,11 +6335,8 @@ fn handle_guest_net_recv(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
-    let (fd, _, _, _) = match caps
-        .lock()
-        .unwrap()
-        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_RECV)
-    {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let (fd, _, _, _) = match caps.lock().unwrap().get_socket(handle, Rights::NET_RECV) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {
@@ -5931,6 +6364,13 @@ fn handle_guest_net_recv(
                 aux: 0,
             });
         }
+        let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(len) else {
+            return Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_ELIMIT,
+                aux: 0,
+            });
+        };
         let buf = vec![0u8; len].into_boxed_slice();
         let resources = IoOpResources::Recv {
             _fd: fd,
@@ -5941,6 +6381,8 @@ fn handle_guest_net_recv(
             ring_state,
             caps,
             sqe.user_data,
+            Some(handle),
+            Some(buf_guard),
             resources,
             |ring, res, io_id| {
                 let IoOpResources::Recv { buf, .. } = res else {
@@ -5987,6 +6429,13 @@ fn handle_guest_net_recv(
             aux: 0,
         });
     }
+    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(data_cap) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        });
+    };
     // SAFETY: `sockaddr_storage`, `iovec`, `msghdr` are POD.
     let addr = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
     let iov = Box::new(unsafe { std::mem::zeroed::<libc::iovec>() });
@@ -6006,6 +6455,8 @@ fn handle_guest_net_recv(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        Some(buf_guard),
         resources,
         |ring, res, io_id| {
             let IoOpResources::RecvMsg {
@@ -6048,11 +6499,8 @@ fn handle_guest_net_shutdown(
             });
         }
     };
-    let (fd, _, _, _) = match caps
-        .lock()
-        .unwrap()
-        .get_socket(CapHandle::from_raw(sqe.handle), Rights::NET_CTL)
-    {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let (fd, _, _, _) = match caps.lock().unwrap().get_socket(handle, Rights::NET_CTL) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {
@@ -6067,6 +6515,8 @@ fn handle_guest_net_shutdown(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        None,
         IoOpResources::Shutdown { _fd: fd },
         |ring, _, io_id| ring.push_shutdown(raw_fd, how, io_id),
     )
@@ -6336,17 +6786,29 @@ fn handle_guest_dns_resolve(
             aux: 0,
         });
     }
+    let Some(buf_guard) = ring_state.lock().unwrap().reserve_io_buf(out_len) else {
+        return Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_ELIMIT,
+            aux: 0,
+        });
+    };
     let user_data = sqe.user_data;
     let port = sqe.arg as u16;
     let family_hint = sqe.flags;
-    submit_blocking_io(ring_state, user_data, move || {
-        match resolve_dns_blocking(&host_str, port, family_hint, out_len) {
+    submit_blocking_io(
+        ring_state,
+        BlockingPoolKind::Dns,
+        user_data,
+        None,
+        move || match resolve_dns_blocking(&host_str, port, family_hint, out_len) {
             Ok((data, count)) => CompletedIo::CopyBytes {
                 user_data,
                 dst_ptr: out_ptr,
                 status: data.len() as i32,
                 data,
                 aux: count,
+                _buf_guard: Some(buf_guard),
             },
             Err(neg_needed) if neg_needed < 0 => CompletedIo::Cqe(GuestCqe {
                 user_data,
@@ -6354,8 +6816,8 @@ fn handle_guest_dns_resolve(
                 aux: (-neg_needed) as u32,
             }),
             Err(errno) => CompletedIo::Cqe(os_errno_to_cqe(user_data, errno)),
-        }
-    })
+        },
+    )
     .err()
 }
 
@@ -6693,7 +7155,7 @@ fn handle_guest_proc_spawn(
                 aux: 0,
             });
         };
-        match parse_nul_cstrings(&env_bytes, 256) {
+        let parsed = match parse_nul_cstrings(&env_bytes, 256) {
             Ok(v) => v,
             Err(()) => {
                 return Ok(GuestCqe {
@@ -6702,7 +7164,42 @@ fn handle_guest_proc_spawn(
                     aux: 0,
                 });
             }
+        };
+        // Enforce `ProcPolicy::allows_env_key` on every guest-supplied `KEY=VAL` entry
+        // so dynamic-loader and command-hook variables (`LD_PRELOAD`, `BASH_ENV`, `PATH`,
+        // `GIT_SSH_COMMAND`, etc.) cannot defeat `allowed_programs`.
+        let table = caps.lock().unwrap();
+        for entry in &parsed {
+            let Ok(s) = entry.to_str() else {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                });
+            };
+            let Some((key, _val)) = s.split_once('=') else {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                });
+            };
+            if key.is_empty() {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EINVAL,
+                    aux: 0,
+                });
+            }
+            if !table.proc_policy().allows_env_key(key) {
+                return Ok(GuestCqe {
+                    user_data: sqe.user_data,
+                    status: RING_EPERM,
+                    aux: 0,
+                });
+            }
         }
+        parsed
     } else if let Some(pairs) = domain_env {
         let mut out = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
@@ -6833,11 +7330,8 @@ fn handle_guest_proc_wait(
     ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Option<GuestCqe> {
-    let (pidfd, _pid, reaped) = match caps
-        .lock()
-        .unwrap()
-        .get_process(CapHandle::from_raw(sqe.handle), Rights::PROC_WAIT)
-    {
+    let handle = CapHandle::from_raw(sqe.handle);
+    let (pidfd, _pid, reaped) = match caps.lock().unwrap().get_process(handle, Rights::PROC_WAIT) {
         Ok(v) => v,
         Err(e) => {
             return Some(GuestCqe {
@@ -6865,6 +7359,8 @@ fn handle_guest_proc_wait(
         ring_state,
         caps,
         sqe.user_data,
+        Some(handle),
+        None,
         IoOpResources::ProcWait { pidfd, reaped },
         |ring, _, io_id| ring.push_poll_add(raw_pidfd, libc::POLLIN as u32, io_id),
     )
@@ -7716,6 +8212,7 @@ fn register_kernel_abi(
                                 data,
                                 status,
                                 aux,
+                                ..
                             } => {
                                 let fuel_units =
                                     data.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
@@ -7746,6 +8243,7 @@ fn register_kernel_abi(
                                 second,
                                 status,
                                 aux,
+                                ..
                             } => {
                                 let total = first.len().saturating_add(second.len());
                                 let fuel_units = total.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;

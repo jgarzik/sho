@@ -227,15 +227,21 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, `READ`, `WRITE`, `STATX`,
   `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `FSYNC`, `CLOSE`), TCP/UDP/Unix sockets
   (`SOCKET`, `BIND`, `LISTEN`, single-shot and `IORING_ACCEPT_MULTISHOT`
-  `ACCEPT` emitting `RING_MORE`, `CONNECT`, `SEND`/`SENDMSG`, `RECV`/`RECVMSG`,
-  `SHUTDOWN`, `SOCKOPT`), and async `pidfd` child waits (`POLL_ADD`) execute
-  directly on each worker's single-issuer `io_uring` ring, with cross-worker
-  cancellation routed via `IORING_OP_MSG_RING` + `IORING_OP_ASYNC_CANCEL`.
-  Non-`io_uring` blocking libc/NSS calls (`getdents64` readdir and
-  `getaddrinfo` DNS) run on a lazy bounded helper pool (zero threads until
-  first use). `OP_RANDOM_BYTES` (up to 64 KiB via `getrandom(2)`),
-  `OP_PROC_INFO` (`argv`/`env`/`cwd`/`stdio`), and `OP_PROC_SPAWN` are
-  strictly default-deny on `CapTable::new()`.
+  `ACCEPT`, `CONNECT`, `SEND`/`SENDMSG`, `RECV`/`RECVMSG`, `SHUTDOWN`,
+  `SOCKOPT`), and async `pidfd` child waits (`POLL_ADD`) execute directly on
+  each worker's single-issuer `io_uring` ring, with cross-worker cancellation
+  routed via `IORING_OP_MSG_RING` + `IORING_OP_ASYNC_CANCEL` and per-domain
+  in-flight host I/O buffer quotas (`MAX_DOMAIN_INFLIGHT_IO_BYTES`). For
+  multishot `OP_NET_ACCEPT`, `RING_MORE` (`1`) signals a continuing accept
+  (new socket handle in `aux`) while any negative status is strictly terminal;
+  byte-transfer opcodes report non-negative byte counts in `status`.
+  Non-`io_uring` blocking libc/NSS calls run on separate lazy bounded helper
+  pools (`getdents64` readdir with kernel `d_off` cookie pagination, and
+  `getaddrinfo` DNS detached on shutdown) with per-domain concurrency caps.
+  `OP_RANDOM_BYTES` (up to 64 KiB via `getrandom(2)`), `OP_PROC_INFO`
+  (`argv`/`env`/`cwd`/`stdio`), and `OP_PROC_SPAWN` (absolute paths only,
+  filtered guest env, default signal dispositions restored) are strictly
+  default-deny on `CapTable::new()`.
 - **Capability-gated dynamic WASM loading and JS API control plane.** Domains
   granted `Rights::CODE_LOAD` (default-deny) compile validated `.wasm` binaries
   inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked against the

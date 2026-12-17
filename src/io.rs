@@ -270,16 +270,18 @@ pub(crate) fn encode_statx_record(stx: &libc::statx) -> [u8; FS_STAT_RECORD_BYTE
 }
 
 /// Reads directory entries from `dir_fd` using Linux `getdents64(2)` (skipping `.`
-/// and `..`, starting at entry index `start_index`) and encodes them as compact
-/// little-endian records `[u8 d_type, u8 pad, u16 name_len, u64 ino, name_bytes...]`
-/// up to `max_bytes`. Returns `(encoded_bytes, entry_count)` or `Err(errno)`.
+/// and `..`), resuming at kernel `d_off` cookie `cookie` (`0` = start of directory),
+/// and encodes them as compact little-endian records
+/// `[u8 d_type, u8 pad, u16 name_len, u64 ino, u64 next_cookie, name_bytes...]`
+/// (20-byte header + name) up to `max_bytes`. Returns `(encoded_bytes, entry_count)`
+/// or `Err(errno)` (negative value = `-(min_required_bytes)` on short buffer).
 pub(crate) fn read_dir_entries(
     dir_fd: RawFd,
-    start_index: u64,
+    cookie: u64,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, u32), i32> {
     // Open an independent directory descriptor via `openat2(dir_fd, ".", O_RDONLY|O_DIRECTORY)`
-    // so concurrent `readdir` calls never clobber the shared dirfd offset!
+    // so concurrent `readdir` calls never clobber a shared dirfd offset.
     let dot = CString::new(".").unwrap();
     let how = OpenHow {
         flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
@@ -287,9 +289,19 @@ pub(crate) fn read_dir_entries(
         resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
     };
     let iter_fd = openat2_raw(dir_fd, &dot, &how)?;
+    if cookie != 0 {
+        // Seek directly to the kernel `d_off` cookie returned by the previous batch so
+        // concurrent inserts/unlinks between pages never shift or skip remaining entries.
+        // SAFETY: Valid directory fd returned by `openat2_raw`.
+        let rc = unsafe { libc::lseek(iter_fd.as_raw_fd(), cookie as libc::off_t, libc::SEEK_SET) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL));
+        }
+    }
     let mut raw_buf = vec![0u8; 8192];
     let mut out = Vec::new();
-    let mut seen: u64 = 0;
     let mut count: u32 = 0;
 
     loop {
@@ -314,6 +326,7 @@ pub(crate) fn read_dir_entries(
         let mut pos = 0usize;
         while pos + 19 <= n {
             let d_ino = u64::from_ne_bytes(raw_buf[pos..pos + 8].try_into().unwrap());
+            let d_off = u64::from_ne_bytes(raw_buf[pos + 8..pos + 16].try_into().unwrap());
             let d_reclen =
                 u16::from_ne_bytes(raw_buf[pos + 16..pos + 18].try_into().unwrap()) as usize;
             let d_type = raw_buf[pos + 18];
@@ -330,11 +343,7 @@ pub(crate) fn read_dir_entries(
             if name == b"." || name == b".." {
                 continue;
             }
-            if seen < start_index {
-                seen += 1;
-                continue;
-            }
-            let rec_len = 12usize.saturating_add(name.len());
+            let rec_len = 20usize.saturating_add(name.len());
             if name.len() > u16::MAX as usize {
                 continue;
             }
@@ -348,12 +357,83 @@ pub(crate) fn read_dir_entries(
             out.push(0u8);
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
             out.extend_from_slice(&d_ino.to_le_bytes());
+            out.extend_from_slice(&d_off.to_le_bytes());
             out.extend_from_slice(name);
-            seen += 1;
             count = count.saturating_add(1);
         }
     }
     Ok((out, count))
+}
+
+/// Resolves a Unix socket `path` strictly beneath an openable `prefix` directory
+/// via Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`, rejects symlink
+/// leaves via `fstatat(AT_SYMLINK_NOFOLLOW)`, and constructs a race-free
+/// `sockaddr_storage` targeting `/proc/self/fd/<parent_fd>/<leaf>` pinned by the
+/// returned parent directory `OwnedFd`.
+pub(crate) fn resolve_unix_path_beneath(
+    prefix: &Path,
+    path: &Path,
+) -> Result<(OwnedFd, libc::sockaddr_storage, libc::socklen_t), i32> {
+    let rel = path.strip_prefix(prefix).map_err(|_| libc::EACCES)?;
+    if rel.as_os_str().is_empty() {
+        return Err(libc::EINVAL);
+    }
+    let prefix_fd = open_dir_fd(prefix).map_err(|e| e.raw_os_error().unwrap_or(libc::EACCES))?;
+    let rel_bytes = std::os::unix::ffi::OsStrExt::as_bytes(rel.as_os_str());
+    let (parent_opt, leaf) = resolve_parent_beneath(prefix_fd.as_raw_fd(), rel_bytes)?;
+    let parent_fd = parent_opt.unwrap_or(prefix_fd);
+
+    // Reject a symlink leaf so `bind`/`connect` can never follow a symlink outside `prefix`.
+    // SAFETY: `stat` is POD; `parent_fd` and `leaf` are valid.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            leaf.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(libc::ELOOP);
+        }
+    } else {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if errno != libc::ENOENT {
+            return Err(errno);
+        }
+    }
+
+    // Build `/proc/self/fd/<parent_fd>/<leaf>` so `bind`/`connect` resolve inside the
+    // exact pinned directory inode without path-re-resolution TOCTOU races.
+    let fd_prefix = format!("/proc/self/fd/{}/", parent_fd.as_raw_fd());
+    let leaf_bytes = leaf.as_bytes();
+    let total_len = fd_prefix.len().saturating_add(leaf_bytes.len());
+    if total_len > 107 {
+        return Err(libc::ENAMETOOLONG);
+    }
+    // SAFETY: `sockaddr_storage` and `sockaddr_un` are POD.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (i, &b) in fd_prefix
+        .as_bytes()
+        .iter()
+        .chain(leaf_bytes.iter())
+        .enumerate()
+    {
+        sa.sun_path[i] = b as libc::c_char;
+    }
+    let len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + total_len + 1) as libc::socklen_t;
+    // SAFETY: `sockaddr_un` fits inside `sockaddr_storage`.
+    unsafe {
+        (&raw mut storage).cast::<libc::sockaddr_un>().write(sa);
+    }
+    Ok((parent_fd, storage, len))
 }
 
 /// Decoded OS socket address with policy metadata.
@@ -369,17 +449,52 @@ pub(crate) enum SockTarget {
 }
 
 impl DecodedSockAddr {
-    pub fn check_connect(&self, policy: &NetPolicy, is_tcp: bool) -> bool {
+    /// Checks outbound connect/sendto policy; for prefix-confined Unix sockets, rewrites
+    /// `self.storage`/`self.len` to `/proc/self/fd/<parent_fd>/<leaf>` and returns the
+    /// pinned parent `OwnedFd` to hold across the syscall.
+    pub fn check_connect(
+        &mut self,
+        policy: &NetPolicy,
+        is_tcp: bool,
+    ) -> Result<Option<OwnedFd>, i32> {
         match &self.target {
-            SockTarget::Ip(ip, port) => policy.allows_ip_connect(is_tcp, *ip, *port),
-            SockTarget::Unix(path) => policy.allows_unix_path(path),
+            SockTarget::Ip(ip, port) => {
+                if policy.allows_ip_connect(is_tcp, *ip, *port) {
+                    Ok(None)
+                } else {
+                    Err(libc::EPERM)
+                }
+            }
+            SockTarget::Unix(path) => match policy.resolve_unix_path(path)? {
+                Some((parent_fd, storage, len)) => {
+                    self.storage = storage;
+                    self.len = len;
+                    Ok(Some(parent_fd))
+                }
+                None => Ok(None),
+            },
         }
     }
 
-    pub fn check_bind(&self, policy: &NetPolicy, is_tcp: bool) -> bool {
+    /// Checks bind policy; for prefix-confined Unix sockets, rewrites `self.storage`/`self.len`
+    /// to `/proc/self/fd/<parent_fd>/<leaf>` and returns the pinned parent `OwnedFd`.
+    pub fn check_bind(&mut self, policy: &NetPolicy, is_tcp: bool) -> Result<Option<OwnedFd>, i32> {
         match &self.target {
-            SockTarget::Ip(ip, port) => policy.allows_ip_bind(is_tcp, *ip, *port),
-            SockTarget::Unix(path) => policy.allows_unix_path(path),
+            SockTarget::Ip(ip, port) => {
+                if policy.allows_ip_bind(is_tcp, *ip, *port) {
+                    Ok(None)
+                } else {
+                    Err(libc::EPERM)
+                }
+            }
+            SockTarget::Unix(path) => match policy.resolve_unix_path(path)? {
+                Some((parent_fd, storage, len)) => {
+                    self.storage = storage;
+                    self.len = len;
+                    Ok(Some(parent_fd))
+                }
+                None => Ok(None),
+            },
         }
     }
 }
@@ -766,8 +881,33 @@ pub(crate) fn spawn_child_with_pidfd(
             .unwrap_or(libc::EIO));
     }
     if pid == 0 {
-        // Child process: wire fds 0, 1, 2 (dup2 clears O_CLOEXEC on target fd).
+        // Child process: reset signal mask and dispositions (notably `SIGPIPE`, which
+        // the Rust runtime sets to `SIG_IGN` and would otherwise survive `execve`),
+        // wire fds 0, 1, 2 (dup2 clears O_CLOEXEC on target fd), then `execve`.
         unsafe {
+            let mut empty_set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut empty_set);
+            libc::sigprocmask(
+                libc::SIG_SETMASK,
+                &raw const empty_set,
+                std::ptr::null_mut(),
+            );
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&raw mut dfl.sa_mask);
+            for sig in [
+                libc::SIGPIPE,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGCHLD,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+            ] {
+                libc::sigaction(sig, &raw const dfl, std::ptr::null_mut());
+            }
             if child_stdin_fd != 0 && libc::dup2(child_stdin_fd, 0) < 0 {
                 let err = *libc::__errno_location();
                 let _ = libc::write(err_w_fd, (&raw const err).cast(), 4);

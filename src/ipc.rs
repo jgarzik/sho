@@ -9,9 +9,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::io as sys_io;
@@ -207,27 +207,36 @@ impl NetAddrRule {
     }
 
     /// Returns `true` if `addr` matches this rule's IP/CIDR (ignoring port),
-    /// canonicalizing IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4.
+    /// canonicalizing IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) on both the
+    /// rule and the target address.
     pub fn matches_ip(&self, addr: IpAddr) -> bool {
         let target = canonicalize_ip(addr);
-        match (self.ip, target) {
+        let (rule_ip, rule_prefix) = match self.ip {
+            IpAddr::V6(v6) if self.prefix_len >= 96 => match v6.to_ipv4_mapped() {
+                Some(v4) => (IpAddr::V4(v4), (self.prefix_len - 96).min(32)),
+                None => (IpAddr::V6(v6), self.prefix_len.min(128)),
+            },
+            IpAddr::V6(v6) => (IpAddr::V6(v6), self.prefix_len.min(128)),
+            IpAddr::V4(v4) => (IpAddr::V4(v4), self.prefix_len.min(32)),
+        };
+        match (rule_ip, target) {
             (IpAddr::V4(net), IpAddr::V4(t)) => {
-                if self.prefix_len == 0 {
+                if rule_prefix == 0 {
                     true
-                } else if self.prefix_len >= 32 {
+                } else if rule_prefix >= 32 {
                     net == t
                 } else {
-                    let mask = !0u32 << (32 - self.prefix_len);
+                    let mask = !0u32 << (32 - rule_prefix);
                     (u32::from(net) & mask) == (u32::from(t) & mask)
                 }
             }
             (IpAddr::V6(net), IpAddr::V6(t)) => {
-                if self.prefix_len == 0 {
+                if rule_prefix == 0 {
                     true
-                } else if self.prefix_len >= 128 {
+                } else if rule_prefix >= 128 {
                     net == t
                 } else {
-                    let mask = !0u128 << (128 - self.prefix_len);
+                    let mask = !0u128 << (128 - rule_prefix);
                     (u128::from(net) & mask) == (u128::from(t) & mask)
                 }
             }
@@ -356,41 +365,48 @@ impl NetPolicy {
         true
     }
 
-    /// Validates whether binding or connecting to Unix socket `path` is allowed.
-    pub fn allows_unix_path(&self, path: &Path) -> bool {
+    /// Validates and pins a Unix socket `path` strictly beneath an allowed prefix.
+    ///
+    /// Returns `Ok(None)` when `allowed_unix_prefixes` is empty (`allow_all` mode),
+    /// or `Ok(Some((parent_fd, sockaddr, len)))` targeting `/proc/self/fd/<parent_fd>/<leaf>`
+    /// when prefix-confined. Fails closed if a prefix cannot be opened or if the leaf
+    /// is a symlink.
+    pub(crate) fn resolve_unix_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(OwnedFd, libc::sockaddr_storage, libc::socklen_t)>, i32> {
         if !self.allow_unix {
-            return false;
+            return Err(libc::EPERM);
         }
         // Reject `..` and `.` components so lexical prefix checks cannot be bypassed.
         if path
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
         {
-            return false;
+            return Err(libc::EPERM);
         }
         if self.allowed_unix_prefixes.is_empty() {
-            return true;
+            return Ok(None);
         }
+        let mut last_err = libc::EPERM;
         for prefix in &self.allowed_unix_prefixes {
-            let Ok(rel) = path.strip_prefix(prefix) else {
-                continue;
-            };
-            if rel.as_os_str().is_empty() {
+            if path.strip_prefix(prefix).is_err() {
                 continue;
             }
-            // If `prefix` exists on disk, verify the parent directory of `rel` stays
-            // strictly beneath `prefix` via Linux `openat2(RESOLVE_BENEATH)` so symlinks
-            // inside `prefix` cannot redirect socket creation/connection outside.
-            if let Ok(prefix_fd) = sys_io::open_dir_fd(prefix) {
-                let rel_bytes = std::os::unix::ffi::OsStrExt::as_bytes(rel.as_os_str());
-                if sys_io::resolve_parent_beneath(prefix_fd.as_raw_fd(), rel_bytes).is_ok() {
-                    return true;
-                }
-            } else {
-                return true;
+            match sys_io::resolve_unix_path_beneath(prefix, path) {
+                Ok(resolved) => return Ok(Some(resolved)),
+                Err(e) => last_err = e,
             }
         }
-        false
+        Err(last_err)
+    }
+
+    /// Validates whether binding or connecting to Unix socket `path` is allowed.
+    ///
+    /// Fails closed when configured prefixes cannot be opened or when the target
+    /// leaf is a symlink.
+    pub fn allows_unix_path(&self, path: &Path) -> bool {
+        self.resolve_unix_path(path).is_ok()
     }
 }
 
@@ -398,10 +414,15 @@ impl NetPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcPolicy {
     pub allow_spawn: bool,
-    /// When non-empty, only exact program paths listed here may be spawned.
+    /// When non-empty, only exact absolute program paths listed here may be spawned.
     pub allowed_programs: Vec<PathBuf>,
     /// Maximum concurrently active child processes owned by the domain (default: 16).
     pub max_children: usize,
+    /// Optional allowlist of guest-supplied environment variable names.
+    pub allowed_env_keys: Option<Vec<String>>,
+    /// Allows dynamic-loader and command-hook env vars (`LD_*`, `BASH_ENV`, `PATH`, etc.).
+    /// Strictly `false` by default so guest env cannot defeat `allowed_programs`.
+    pub allow_unsafe_env: bool,
 }
 
 impl Default for ProcPolicy {
@@ -410,8 +431,58 @@ impl Default for ProcPolicy {
             allow_spawn: false,
             allowed_programs: Vec::new(),
             max_children: 16,
+            allowed_env_keys: None,
+            allow_unsafe_env: false,
         }
     }
+}
+
+fn is_dangerous_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("LD_") || upper.starts_with("BASH_FUNC_") {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "GLIBC_TUNABLES"
+            | "GCONV_PATH"
+            | "GETCONF_DIR"
+            | "HOSTALIASES"
+            | "LOCALDOMAIN"
+            | "LOCPATH"
+            | "MALLOC_TRACE"
+            | "NIS_PATH"
+            | "NLSPATH"
+            | "RESOLV_HOST_CONF"
+            | "RES_OPTIONS"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "ZDOTDIR"
+            | "CDPATH"
+            | "GLOBIGNORE"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+            | "PYTHONHOME"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "PERLLIB"
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXEC_PATH"
+            | "GIT_TEMPLATE_DIR"
+            | "GIT_CONFIG_PARAMETERS"
+            | "GIT_CONFIG_COUNT"
+            | "GIT_EXTERNAL_DIFF"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "SHELL"
+            | "PATH"
+    )
 }
 
 impl ProcPolicy {
@@ -421,14 +492,39 @@ impl ProcPolicy {
     }
 
     /// Returns `true` if `program` is allowed to be spawned under this policy.
+    ///
+    /// Always requires an absolute path without `..` segments so a guest cannot
+    /// resolve a relative executable against a guest-controlled `cwd_fd`.
     pub fn allows_program(&self, program: &Path) -> bool {
-        if !self.allow_spawn {
+        if !self.allow_spawn || !program.is_absolute() {
+            return false;
+        }
+        if program
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
             return false;
         }
         if self.allowed_programs.is_empty() {
             return true;
         }
-        self.allowed_programs.iter().any(|p| p == program)
+        self.allowed_programs
+            .iter()
+            .any(|p| p.is_absolute() && p == program)
+    }
+
+    /// Returns `true` if guest-supplied environment variable key `key` is permitted.
+    pub fn allows_env_key(&self, key: &str) -> bool {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return false;
+        }
+        if !self.allow_unsafe_env && is_dangerous_env_key(key) {
+            return false;
+        }
+        if let Some(allowed) = &self.allowed_env_keys {
+            return allowed.iter().any(|k| k == key);
+        }
+        true
     }
 }
 
@@ -809,35 +905,98 @@ impl Drop for ChannelEndpoint {
     }
 }
 
+/// Guard that decrements `CapTable::open_fds` when an OS file descriptor is
+/// actually closed (either when the last `Arc<TrackedFd>` drops or when an
+/// async `IORING_OP_CLOSE` finishes).
+pub(crate) struct FdQuotaGuard {
+    open_fds: Arc<AtomicUsize>,
+}
+
+impl Drop for FdQuotaGuard {
+    fn drop(&mut self) {
+        self.open_fds.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Reference-counted OS file descriptor whose quota slot stays charged in
+/// `CapTable::open_fds` until the last `Arc` (including all in-flight `io_uring`
+/// operations) actually drops and closes the descriptor.
+pub(crate) struct TrackedFd {
+    fd: Option<OwnedFd>,
+    open_fds: Arc<AtomicUsize>,
+}
+
+impl TrackedFd {
+    fn new(fd: OwnedFd, open_fds: Arc<AtomicUsize>) -> Self {
+        open_fds.fetch_add(1, Ordering::Relaxed);
+        Self {
+            fd: Some(fd),
+            open_fds,
+        }
+    }
+
+    /// Releases the raw descriptor for async `IORING_OP_CLOSE` while transferring
+    /// its quota charge to the returned [`FdQuotaGuard`].
+    pub(crate) fn into_raw_fd_with_guard(mut self) -> (RawFd, FdQuotaGuard) {
+        let fd = self.fd.take().expect("TrackedFd owns fd");
+        let guard = FdQuotaGuard {
+            open_fds: Arc::clone(&self.open_fds),
+        };
+        (fd.into_raw_fd(), guard)
+    }
+}
+
+impl AsRawFd for TrackedFd {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_ref().expect("TrackedFd owns fd").as_raw_fd()
+    }
+}
+
+impl Drop for TrackedFd {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            drop(fd);
+            self.open_fds.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Result of removing an OS descriptor from [`CapTable`] for `OP_IO_CLOSE`.
+pub(crate) struct CloseFdOutcome {
+    pub raw_fd: RawFd,
+    pub is_socket: bool,
+    /// `Some` when no in-flight ops hold a reference and the descriptor can be
+    /// handed straight to `IORING_OP_CLOSE`; `None` when in-flight ops still hold
+    /// an `Arc<TrackedFd>` (closing when those ops are cancelled and dropped).
+    pub immediate_close: Option<TrackedFd>,
+}
+
 /// Typed kernel capability resource stored inside a [`CapTable`] slot.
 ///
-/// OS file descriptors are wrapped in `Arc<OwnedFd>` so in-flight `io_uring`
-/// operations can clone a reference and guarantee the descriptor is never closed
-/// or reused while the Linux kernel is actively executing an async request on it.
+/// OS file descriptors are wrapped in `Arc<TrackedFd>` so in-flight `io_uring`
+/// operations can clone a reference, guarantee the descriptor is never closed or
+/// reused while the Linux kernel is actively executing an async request on it,
+/// and keep the descriptor counted against `max_open_fds` until it truly closes.
 pub(crate) enum CapResource {
     Channel(ChannelEndpoint),
-    Dir(Arc<OwnedFd>),
-    File(Arc<OwnedFd>),
-    Pipe(Arc<OwnedFd>),
+    Dir(Arc<TrackedFd>),
+    File(Arc<TrackedFd>),
+    Pipe(Arc<TrackedFd>),
     Socket {
-        fd: Arc<OwnedFd>,
+        fd: Arc<TrackedFd>,
         domain: i32,
         sock_type: i32,
         bound: bool,
     },
     Process {
-        pidfd: Arc<OwnedFd>,
+        pidfd: Arc<TrackedFd>,
         pid: i32,
         reaped: Arc<AtomicBool>,
     },
 }
 
 impl CapResource {
-    #[inline]
-    fn is_os_fd(&self) -> bool {
-        !matches!(self, Self::Channel(_))
-    }
-
     #[inline]
     fn is_process(&self) -> bool {
         matches!(self, Self::Process { .. })
@@ -880,7 +1039,7 @@ pub struct CapTable {
     allow_code_load: bool,
     allow_random: bool,
     max_open_fds: usize,
-    open_fds: usize,
+    open_fds: Arc<AtomicUsize>,
     active_children: usize,
     net_policy: NetPolicy,
     proc_policy: ProcPolicy,
@@ -901,7 +1060,7 @@ impl Default for CapTable {
             allow_code_load: false,
             allow_random: false,
             max_open_fds: DEFAULT_MAX_OPEN_FDS,
-            open_fds: 0,
+            open_fds: Arc::new(AtomicUsize::new(0)),
             active_children: 0,
             net_policy: NetPolicy::deny_all(),
             proc_policy: ProcPolicy::deny_all(),
@@ -965,7 +1124,7 @@ impl CapTable {
 
     #[inline]
     pub fn open_fd_count(&self) -> usize {
-        self.open_fds
+        self.open_fds.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -1048,17 +1207,20 @@ impl CapTable {
         self.stderr
     }
 
+    fn wrap_fd(&self, fd: OwnedFd) -> Result<Arc<TrackedFd>, CapError> {
+        if self.open_fds.load(Ordering::Relaxed) >= self.max_open_fds {
+            return Err(CapError::FdLimitExceeded);
+        }
+        Ok(Arc::new(TrackedFd::new(fd, Arc::clone(&self.open_fds))))
+    }
+
     /// Inserts a typed resource with `rights` into the capability table.
     pub(crate) fn insert_resource(
         &mut self,
         resource: CapResource,
         rights: Rights,
     ) -> Result<CapHandle, CapError> {
-        let is_fd = resource.is_os_fd();
         let is_proc = resource.is_process();
-        if is_fd && self.open_fds >= self.max_open_fds {
-            return Err(CapError::FdLimitExceeded);
-        }
         if is_proc && self.active_children >= self.proc_policy.max_children {
             return Err(CapError::FdLimitExceeded);
         }
@@ -1067,9 +1229,6 @@ impl CapTable {
             if slot.resource.is_none() && !slot.retired {
                 slot.rights = rights;
                 slot.resource = Some(resource);
-                if is_fd {
-                    self.open_fds += 1;
-                }
                 if is_proc {
                     self.active_children += 1;
                 }
@@ -1087,9 +1246,6 @@ impl CapTable {
             rights,
             resource: Some(resource),
         });
-        if is_fd {
-            self.open_fds += 1;
-        }
         if is_proc {
             self.active_children += 1;
         }
@@ -1117,7 +1273,8 @@ impl CapTable {
     /// Inserts an already-open directory `OwnedFd` with `rights`.
     pub fn insert_dir_fd(&mut self, fd: OwnedFd, rights: Rights) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::FS_ALL);
-        self.insert_resource(CapResource::Dir(Arc::new(fd)), masked)
+        let tracked = self.wrap_fd(fd)?;
+        self.insert_resource(CapResource::Dir(tracked), masked)
     }
 
     /// Opens an existing subdirectory strictly beneath an existing directory
@@ -1149,13 +1306,15 @@ impl CapTable {
     /// Inserts an already-open regular file `OwnedFd` with `rights`.
     pub fn insert_file_fd(&mut self, fd: OwnedFd, rights: Rights) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::FS_ALL);
-        self.insert_resource(CapResource::File(Arc::new(fd)), masked)
+        let tracked = self.wrap_fd(fd)?;
+        self.insert_resource(CapResource::File(tracked), masked)
     }
 
     /// Inserts a pipe or stream `OwnedFd` with `rights` (`FS_READ` and/or `FS_WRITE`).
     pub fn insert_pipe_fd(&mut self, fd: OwnedFd, rights: Rights) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::FS_READ.union(Rights::FS_WRITE));
-        self.insert_resource(CapResource::Pipe(Arc::new(fd)), masked)
+        let tracked = self.wrap_fd(fd)?;
+        self.insert_resource(CapResource::Pipe(tracked), masked)
     }
 
     /// Duplicates `raw_fd` (`F_DUPFD_CLOEXEC`) and registers it as the domain's
@@ -1209,9 +1368,10 @@ impl CapTable {
         rights: Rights,
     ) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::NET_ALL);
+        let tracked = self.wrap_fd(fd)?;
         self.insert_resource(
             CapResource::Socket {
-                fd: Arc::new(fd),
+                fd: tracked,
                 domain,
                 sock_type,
                 bound: false,
@@ -1228,9 +1388,10 @@ impl CapTable {
         rights: Rights,
     ) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::PROC_ALL);
+        let tracked = self.wrap_fd(pidfd)?;
         self.insert_resource(
             CapResource::Process {
-                pidfd: Arc::new(pidfd),
+                pidfd: tracked,
                 pid,
                 reaped: Arc::new(AtomicBool::new(false)),
             },
@@ -1305,12 +1466,12 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<OwnedFd>` and effective [`Rights`] of a directory capability.
+    /// Clones the `Arc<TrackedFd>` and effective [`Rights`] of a directory capability.
     pub(crate) fn get_dir_fd(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<OwnedFd>, Rights), CapError> {
+    ) -> Result<(Arc<TrackedFd>, Rights), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Dir(fd) => Ok((Arc::clone(fd), slot.rights)),
@@ -1318,12 +1479,12 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<OwnedFd>` of a readable/writable file or pipe capability.
+    /// Clones the `Arc<TrackedFd>` of a readable/writable file or pipe capability.
     pub(crate) fn get_stream_fd(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<Arc<OwnedFd>, CapError> {
+    ) -> Result<Arc<TrackedFd>, CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::File(fd) | CapResource::Pipe(fd) => Ok(Arc::clone(fd)),
@@ -1331,12 +1492,12 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<OwnedFd>` of a directory or file capability (for `stat`/`fsync`).
+    /// Clones the `Arc<TrackedFd>` of a directory or file capability (for `stat`/`fsync`).
     pub(crate) fn get_fs_fd(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<OwnedFd>, bool), CapError> {
+    ) -> Result<(Arc<TrackedFd>, bool), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Dir(fd) => Ok((Arc::clone(fd), true)),
@@ -1345,12 +1506,12 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<OwnedFd>` and `(domain, sock_type, bound)` of a live socket capability.
+    /// Clones the `Arc<TrackedFd>` and `(domain, sock_type, bound)` of a live socket capability.
     pub(crate) fn get_socket(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<OwnedFd>, i32, i32, bool), CapError> {
+    ) -> Result<(Arc<TrackedFd>, i32, i32, bool), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Socket {
@@ -1377,12 +1538,12 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<OwnedFd>`, PID, and `reaped` flag of a live child process capability.
+    /// Clones the `Arc<TrackedFd>`, PID, and `reaped` flag of a live child process capability.
     pub(crate) fn get_process(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<OwnedFd>, i32, Arc<AtomicBool>), CapError> {
+    ) -> Result<(Arc<TrackedFd>, i32, Arc<AtomicBool>), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Process { pidfd, pid, reaped } => {
@@ -1396,7 +1557,7 @@ impl CapTable {
     pub(crate) fn take_os_fd_for_close(
         &mut self,
         handle: CapHandle,
-    ) -> Result<Option<OwnedFd>, CapError> {
+    ) -> Result<CloseFdOutcome, CapError> {
         if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
             return Err(CapError::InvalidHandle);
         }
@@ -1420,7 +1581,6 @@ impl CapTable {
             slot.generation += 1;
             self.free_slots.push(slot_idx as u16);
         }
-        self.open_fds = self.open_fds.saturating_sub(1);
         if is_proc {
             self.active_children = self.active_children.saturating_sub(1);
         }
@@ -1433,22 +1593,25 @@ impl CapTable {
         if self.stderr == Some(handle) {
             self.stderr = None;
         }
-        let arc_fd = match res {
-            CapResource::Dir(fd)
-            | CapResource::File(fd)
-            | CapResource::Pipe(fd)
-            | CapResource::Socket { fd, .. } => fd,
+        let (arc_fd, is_socket) = match res {
+            CapResource::Dir(fd) | CapResource::File(fd) | CapResource::Pipe(fd) => (fd, false),
+            CapResource::Socket { fd, .. } => (fd, true),
             CapResource::Process { pidfd, reaped, .. } => {
                 // Kill and synchronously reap any unreaped child before closing pidfd
                 // so guests cannot bypass `max_children` or leak zombies via `OP_IO_CLOSE`.
                 if !reaped.swap(true, Ordering::SeqCst) {
                     sys_io::kill_and_reap_pidfd(pidfd.as_raw_fd());
                 }
-                pidfd
+                (pidfd, false)
             }
             CapResource::Channel(_) => unreachable!(),
         };
-        Ok(Arc::try_unwrap(arc_fd).ok())
+        let raw_fd = arc_fd.as_raw_fd();
+        Ok(CloseFdOutcome {
+            raw_fd,
+            is_socket,
+            immediate_close: Arc::try_unwrap(arc_fd).ok(),
+        })
     }
 
     /// Revokes `handle`, closing its resource and advancing the slot generation
@@ -1466,7 +1629,6 @@ impl CapTable {
             return Err(CapError::StaleHandle);
         }
         let res = slot.resource.take().expect("checked present");
-        let is_fd = res.is_os_fd();
         let is_proc = res.is_process();
         slot.rights = Rights::NONE;
         if slot.generation >= 0x7fff {
@@ -1474,9 +1636,6 @@ impl CapTable {
         } else {
             slot.generation += 1;
             self.free_slots.push(slot_idx as u16);
-        }
-        if is_fd {
-            self.open_fds = self.open_fds.saturating_sub(1);
         }
         if is_proc {
             self.active_children = self.active_children.saturating_sub(1);
@@ -1498,7 +1657,6 @@ impl CapTable {
     /// terminating and reaping any still-running child processes.
     pub fn close_all(&mut self) {
         self.free_slots.clear();
-        self.open_fds = 0;
         self.active_children = 0;
         self.stdin = None;
         self.stdout = None;
@@ -1811,13 +1969,50 @@ mod tests {
         assert!(custom.allows_unix_path(&unix_base.join("app.sock")));
         assert!(!custom.allows_unix_path(&unix_base.join("..").join("escape.sock")));
         assert!(!custom.allows_unix_path(Path::new("/var/run/docker.sock")));
+        // Non-existent / unopenable prefix fails closed (never skips RESOLVE_BENEATH).
+        let mut missing_prefix = NetPolicy::allow_all();
+        missing_prefix.allowed_unix_prefixes = vec![unix_base.join("does-not-exist")];
+        assert!(!missing_prefix.allows_unix_path(&unix_base.join("does-not-exist/app.sock")));
+        // Symlink leaf inside an allowed prefix is rejected.
+        let link_sock = unix_base.join("evil.sock");
+        std::os::unix::fs::symlink("/var/run/docker.sock", &link_sock).unwrap();
+        assert!(!custom.allows_unix_path(&link_sock));
         let _ = std::fs::remove_dir_all(&unix_base);
+
+        // NetAddrRule written as IPv4-mapped IPv6 canonicalizes its own address and prefix.
+        let mapped_rule = NetAddrRule::exact(
+            IpAddr::V6(Ipv4Addr::new(10, 0, 0, 5).to_ipv6_mapped()),
+            None,
+        );
+        assert!(mapped_rule.matches_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+        assert!(mapped_rule.matches_ip(IpAddr::V6(Ipv4Addr::new(10, 0, 0, 5).to_ipv6_mapped())));
+        assert!(!mapped_rule.matches_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6))));
+        let mapped_cidr = NetAddrRule::cidr(
+            IpAddr::V6(Ipv4Addr::new(10, 0, 0, 0).to_ipv6_mapped()),
+            104,
+            None,
+        );
+        assert!(mapped_cidr.matches_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!mapped_cidr.matches_ip(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))));
 
         let mut pp = ProcPolicy::deny_all();
         assert!(!pp.allows_program(Path::new("/bin/echo")));
         pp.allow_spawn = true;
-        pp.allowed_programs = vec![PathBuf::from("/bin/echo")];
+        pp.allowed_programs = vec![PathBuf::from("/bin/echo"), PathBuf::from("relative_bin")];
         assert!(pp.allows_program(Path::new("/bin/echo")));
+        // Relative program paths and `..` segments are rejected even if listed.
+        assert!(!pp.allows_program(Path::new("relative_bin")));
+        assert!(!pp.allows_program(Path::new("/bin/../bin/echo")));
         assert!(!pp.allows_program(Path::new("/bin/sh")));
+        // Dangerous dynamic-loader and command-hook env vars are blocked by default.
+        assert!(pp.allows_env_key("MY_APP_FLAG"));
+        assert!(!pp.allows_env_key("LD_PRELOAD"));
+        assert!(!pp.allows_env_key("ld_library_path"));
+        assert!(!pp.allows_env_key("BASH_ENV"));
+        assert!(!pp.allows_env_key("GIT_SSH_COMMAND"));
+        assert!(!pp.allows_env_key("PATH"));
+        pp.allowed_env_keys = Some(vec!["ONLY_THIS".into()]);
+        assert!(pp.allows_env_key("ONLY_THIS"));
+        assert!(!pp.allows_env_key("MY_APP_FLAG"));
     }
 }
