@@ -697,6 +697,19 @@ impl GcHeap {
         )
     }
 
+    /// Returns all currently live boxed host `externref` `u64` payloads.
+    pub(crate) fn live_host_extern_ids(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for slot in &self.slots {
+            if let Some(obj) = &slot.obj
+                && let GcObjKind::HostExtern(id) = obj.kind
+            {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// Resolves a live [`GcObject`] by tagged [`RawVal`], enforcing exact
     /// generation and tag match.
     #[inline]

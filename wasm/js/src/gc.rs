@@ -791,7 +791,7 @@ pub enum JsFunction {
     ParentRealmFn { export_slot: u32 },
     /// Exported WebAssembly function backed by `__indirect_function_table` slot.
     WasmExportFn {
-        mod_ref: GcRef,
+        mod_ref: Option<GcRef>,
         table_slot: u32,
         sig: Box<crate::wasm_api::WasmFuncSig>,
     },
@@ -1937,7 +1937,9 @@ impl Heap {
                                 ObjectKind::Function(JsFunction::WasmExportFn {
                                     mod_ref, ..
                                 }) => {
-                                    children.push(*mod_ref);
+                                    if let Some(m) = mod_ref {
+                                        children.push(*m);
+                                    }
                                 }
                                 ObjectKind::Proxy(p) => {
                                     if let Some(t) = p.target {

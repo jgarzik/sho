@@ -1457,7 +1457,7 @@ pub fn call_native(
         }
         NativeFn::WasmValidate => crate::wasm_api::wasm_validate(rt, arg(0)),
         NativeFn::WasmCompile => crate::wasm_api::wasm_compile(rt, arg(0)),
-        NativeFn::WasmInstantiate => crate::wasm_api::wasm_instantiate(rt, arg(0)),
+        NativeFn::WasmInstantiate => crate::wasm_api::wasm_instantiate(rt, arg(0), arg(1)),
         NativeFn::WasmCompileErrorCtor => crate::wasm_api::wasm_error_ctor(
             rt,
             rt.intrinsics.wasm_compile_error_proto,
@@ -1485,7 +1485,9 @@ pub fn call_native(
         NativeFn::WasmModuleCustomSections => {
             crate::wasm_api::wasm_module_custom_sections(rt, arg(0), arg(1))
         }
-        NativeFn::WasmInstanceCtor => crate::wasm_api::wasm_instance_ctor(rt, is_construct, arg(0)),
+        NativeFn::WasmInstanceCtor => {
+            crate::wasm_api::wasm_instance_ctor(rt, is_construct, arg(0), arg(1))
+        }
         NativeFn::WasmMemoryCtor => crate::wasm_api::wasm_memory_ctor(rt, is_construct, arg(0)),
         NativeFn::WasmMemoryProtoGetBuffer => crate::wasm_api::wasm_memory_get_buffer(rt, this_arg),
         NativeFn::WasmMemoryProtoGrow => crate::wasm_api::wasm_memory_grow(rt, this_arg, arg(0)),

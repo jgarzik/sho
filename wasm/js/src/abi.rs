@@ -2540,3 +2540,34 @@ pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
         let _ = host_ipc_send(out_handle, reply.as_bytes());
     }
 }
+
+/// Allocates a temporary byte buffer inside `wasm/js` linear memory for
+/// re-entrant host -> JS `WebAssembly.Instance` import trampolines.
+#[unsafe(no_mangle)]
+pub extern "C" fn __sho_wasm_alloc(len: u32) -> u32 {
+    let cap = (len as usize).max(1);
+    let mut buf = Vec::<u8>::with_capacity(cap);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr as usize as u32
+}
+
+/// Frees a buffer previously returned by [`__sho_wasm_alloc`].
+#[unsafe(no_mangle)]
+pub extern "C" fn __sho_wasm_free(ptr: u32, len: u32) {
+    if ptr == 0 {
+        return;
+    }
+    let cap = (len as usize).max(1);
+    // SAFETY: `ptr` and `cap` came directly from `__sho_wasm_alloc(len)`.
+    unsafe {
+        let _ = Vec::<u8>::from_raw_parts(ptr as usize as *mut u8, 0, cap);
+    }
+}
+
+/// Re-entrant trampoline invoked by `sho-lib` when user WebAssembly calls an
+/// imported JavaScript function from `WebAssembly.Instance(..., importObject)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn __sho_wasm_js_import(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {
+    crate::wasm_api::invoke_js_import_trampoline(cb_id, buf_ptr, buf_len)
+}

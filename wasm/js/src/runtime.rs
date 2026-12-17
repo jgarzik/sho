@@ -406,12 +406,23 @@ pub struct Runtime {
     pub kept_objects: Vec<WeakKey>,
     /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
     pub async_waiters: Vec<AsyncWaiter>,
-    /// Rooted JS values exposed as 1-based WebAssembly `externref` handles.
-    pub wasm_externrefs: Vec<JsValue>,
+    /// Rooted JS values exposed as 1-based WebAssembly `externref` handles
+    /// (reclaimed via `WASM_CTL_EXTERNREF_LIVE_IDS` during GC).
+    pub wasm_externrefs: Vec<Option<JsValue>>,
+    /// Free list of reclaimed 0-based indices into `wasm_externrefs`.
+    pub wasm_externref_free: Vec<u32>,
     /// Deduplication map from `JsValue::to_bits()` to 1-based `externref` handle.
     pub wasm_externref_index: HashMap<u64, u64>,
     /// Weak map from `__indirect_function_table` slot to exported JS `WasmExportFn` object.
     pub wasm_funcref_wrappers: HashMap<u32, GcRef>,
+    /// Rooted JS functions bound as `WebAssembly.Instance` function imports (`cb_id -> (fn, sig)`).
+    pub wasm_import_callbacks: Vec<(JsValue, crate::wasm_api::WasmFuncSig)>,
+    /// Weak map from host `WASM_CTL` memory handle ID to its JS `WebAssembly.Memory` wrapper.
+    pub wasm_host_memories: HashMap<u32, GcRef>,
+    /// Weak map from host `WASM_CTL` table handle ID to its JS `WebAssembly.Table` wrapper.
+    pub wasm_host_tables: HashMap<u32, GcRef>,
+    /// Weak map from host `WASM_CTL` global handle ID to its JS `WebAssembly.Global` wrapper.
+    pub wasm_host_globals: HashMap<u32, GcRef>,
     /// Registered host object class hook tables indexed by [`HostClassId`].
     host_classes: Vec<HostClassOps>,
     /// Registered host extension function callbacks indexed by [`HostFnId`].
@@ -682,8 +693,13 @@ impl Runtime {
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
             wasm_externrefs: Vec::new(),
+            wasm_externref_free: Vec::new(),
             wasm_externref_index: HashMap::new(),
             wasm_funcref_wrappers: HashMap::new(),
+            wasm_import_callbacks: Vec::new(),
+            wasm_host_memories: HashMap::new(),
+            wasm_host_tables: HashMap::new(),
+            wasm_host_globals: HashMap::new(),
             host_classes: Vec::new(),
             host_fns: Vec::new(),
             host_hooks: HostRuntimeHooks::default(),
@@ -711,7 +727,7 @@ impl Runtime {
         }
     }
 
-    /// Interns a non-null JS value into the GC-rooted WebAssembly `externref`
+    /// Interns a non-null JS value into the GC-reclaimed WebAssembly `externref`
     /// table, returning its 1-based handle (`1..=65536`, never `u64::MAX`).
     pub fn intern_wasm_externref(&mut self, val: JsValue) -> JsResult<u64> {
         const MAX_WASM_EXTERNREFS: usize = 65_536;
@@ -719,12 +735,25 @@ impl Runtime {
         if let Some(&id) = self.wasm_externref_index.get(&bits) {
             return Ok(id);
         }
+        if let Some(free_idx) = self.wasm_externref_free.pop() {
+            let id = u64::from(free_idx) + 1;
+            self.wasm_externrefs[free_idx as usize] = Some(val);
+            self.wasm_externref_index.insert(bits, id);
+            return Ok(id);
+        }
         if self.wasm_externrefs.len() >= MAX_WASM_EXTERNREFS {
+            self.gc_collect();
+            if let Some(free_idx) = self.wasm_externref_free.pop() {
+                let id = u64::from(free_idx) + 1;
+                self.wasm_externrefs[free_idx as usize] = Some(val);
+                self.wasm_externref_index.insert(bits, id);
+                return Ok(id);
+            }
             self.throw_range_error("WebAssembly externref handle table capacity exceeded");
             return Err(JsThrow);
         }
         let id = (self.wasm_externrefs.len() as u64) + 1;
-        self.wasm_externrefs.push(val);
+        self.wasm_externrefs.push(Some(val));
         self.wasm_externref_index.insert(bits, id);
         Ok(id)
     }
@@ -732,7 +761,7 @@ impl Runtime {
     /// Resolves a 1-based WebAssembly `externref` handle back to its JS value.
     pub fn lookup_wasm_externref(&self, handle: u64) -> Option<JsValue> {
         let idx = handle.checked_sub(1)? as usize;
-        self.wasm_externrefs.get(idx).copied()
+        self.wasm_externrefs.get(idx).copied().flatten()
     }
 
     // -----------------------------------------------------------------------
@@ -1028,8 +1057,33 @@ impl Runtime {
         for r in self.realm_exports.iter().flatten() {
             roots.push(*r);
         }
-        for &v in &self.wasm_externrefs {
-            if let Some(r) = v.as_gc_ref() {
+        if !self.wasm_externrefs.is_empty() {
+            if let Ok(live_ids) = crate::host::host_wasm_externref_live_ids() {
+                let live_set: std::collections::HashSet<u64> = live_ids.into_iter().collect();
+                for (idx, slot) in self.wasm_externrefs.iter_mut().enumerate() {
+                    if let Some(v) = *slot {
+                        let id = (idx as u64) + 1;
+                        if live_set.contains(&id) {
+                            if let Some(r) = v.as_gc_ref() {
+                                roots.push(r);
+                            }
+                        } else {
+                            self.wasm_externref_index.remove(&v.to_bits());
+                            *slot = None;
+                            self.wasm_externref_free.push(idx as u32);
+                        }
+                    }
+                }
+            } else {
+                for v in self.wasm_externrefs.iter().flatten() {
+                    if let Some(r) = v.as_gc_ref() {
+                        roots.push(r);
+                    }
+                }
+            }
+        }
+        for (cb_fn, _) in &self.wasm_import_callbacks {
+            if let Some(r) = cb_fn.as_gc_ref() {
                 roots.push(r);
             }
         }
@@ -1163,6 +1217,12 @@ impl Runtime {
             }
         }
         self.wasm_funcref_wrappers
+            .retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_host_memories
+            .retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_host_tables
+            .retain(|_, &mut r| self.heap.is_live(r));
+        self.wasm_host_globals
             .retain(|_, &mut r| self.heap.is_live(r));
         self.unload_dead_scripts();
         freed

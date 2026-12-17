@@ -3158,10 +3158,16 @@ fn webassembly_js_api_backed_by_ring_enter() {
               0x02, 0x00, 0x01,
         ]);
         let envImportBlocked = false;
+        let missingImportObjTypeErr = false;
         try {
             new WebAssembly.Instance(new WebAssembly.Module(evilImportBytes));
         } catch (e) {
-            envImportBlocked = e instanceof WebAssembly.LinkError;
+            missingImportObjTypeErr = e instanceof TypeError;
+        }
+        try {
+            new WebAssembly.Instance(new WebAssembly.Module(evilImportBytes), {});
+        } catch (e) {
+            envImportBlocked = missingImportObjTypeErr && (e instanceof WebAssembly.LinkError);
         }
 
         // Valid module exporting `idFn(funcref) -> funcref` (0x70) + mutable global storing funcref across GC.
@@ -4881,5 +4887,240 @@ fn es2025_regexp_escape_modifiers_and_duplicate_named_groups() {
     assert_eq!(
         reply,
         r#"{"escapeOk":true,"modifiersOk":true,"dupNamedOk":true}"#
+    );
+}
+
+#[test]
+fn webassembly_import_object_shared_resources_and_gc_refs() {
+    fn wat_js_array(wat: &str) -> String {
+        let buf = wast::parser::ParseBuffer::new(wat).expect("parse buffer");
+        let mut ast = wast::parser::parse::<wast::Wat>(&buf).expect("parse wat");
+        let bytes = ast.encode().expect("encode wat");
+        let nums: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+        format!("new Uint8Array([{}])", nums.join(","))
+    }
+
+    // 1. JS function imports: scalar, externref, multi-value, re-entrancy, and exception propagation
+    let cb_mod = wat_js_array(
+        r#"(module
+          (import "js" "addScaled" (func $add_scaled (param i32 i64 f64) (result i64)))
+          (import "js" "tagObj" (func $tag_obj (param externref i32) (result externref i32)))
+          (import "js" "reenter" (func $reenter (param i32) (result i32)))
+          (import "js" "boom" (func $boom))
+          (func (export "runScalar") (param i32 i64 f64) (result i64)
+            (call $add_scaled (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "runTag") (param externref i32) (result externref i32)
+            (call $tag_obj (local.get 0) (local.get 1)))
+          (func (export "runReenter") (param i32) (result i32)
+            (i32.add (i32.const 100) (call $reenter (local.get 0))))
+          (func (export "doubleIt") (param i32) (result i32)
+            (i32.mul (local.get 0) (i32.const 2)))
+          (func (export "callBoom")
+            (call $boom))
+        )"#,
+    );
+
+    // 2. Shared Memory, Table, Global (both WebAssembly.Global and auto-boxed primitive) across two instances
+    let writer_mod = wat_js_array(
+        r#"(module
+          (import "env" "mem" (memory 1 4))
+          (import "env" "tbl" (table 2 8 funcref))
+          (import "env" "extTbl" (table 2 8 externref))
+          (import "env" "g" (global $g (mut i32)))
+          (import "env" "k" (global $k i32))
+          (func $internalSecret (param i32) (result i32)
+            (i32.add (local.get 0) (global.get $k)))
+          (elem declare func $internalSecret)
+          (func (export "writeMem") (param i32 i32)
+            (i32.store (local.get 0) (local.get 1)))
+          (func (export "growMem") (param i32) (result i32)
+            (memory.grow (local.get 0)))
+          (func (export "bumpGlobal") (param i32) (result i32)
+            (global.set $g (i32.add (global.get $g) (local.get 0)))
+            (global.get $g))
+          (func (export "installInternal") (param i32)
+            (table.set 0 (local.get 0) (ref.func $internalSecret)))
+          (func (export "getInternal") (result funcref)
+            (ref.func $internalSecret))
+          (func (export "setExt") (param i32 externref)
+            (table.set 1 (local.get 0) (local.get 1)))
+        )"#,
+    );
+
+    let reader_mod = wat_js_array(
+        r#"(module
+          (import "env" "mem" (memory 1 4))
+          (import "env" "tbl" (table 2 8 funcref))
+          (import "env" "extTbl" (table 2 8 externref))
+          (import "env" "g" (global $g (mut i32)))
+          (import "env" "bump" (func $bump (param i32) (result i32)))
+          (type $i32_to_i32 (func (param i32) (result i32)))
+          (func (export "readMem") (param i32) (result i32)
+            (i32.load (local.get 0)))
+          (func (export "memPages") (result i32)
+            (memory.size))
+          (func (export "callTable0") (param i32 i32) (result i32)
+            (call_indirect 0 (type $i32_to_i32) (local.get 1) (local.get 0)))
+          (func (export "getExt") (param i32) (result externref)
+            (table.get 1 (local.get 0)))
+          (func (export "readAndBump") (param i32) (result i32)
+            (drop (call $bump (local.get 0)))
+            (global.get $g))
+        )"#,
+    );
+
+    // 3. Wasm-exported Memory + Global + externref identity for GC reclamation test
+    let exported_mod = wat_js_array(
+        r#"(module
+          (memory (export "mem") 1 3)
+          (global (export "cnt") (mut i32) (i32.const 7))
+          (func (export "poke") (param i32 i32)
+            (i32.store (local.get 0) (local.get 1)))
+          (func (export "peek") (param i32) (result i32)
+            (i32.load (local.get 0)))
+          (func (export "inc") (result i32)
+            (global.set 0 (i32.add (global.get 0) (i32.const 1)))
+            (global.get 0))
+          (func (export "idRef") (param externref) (result externref)
+            (local.get 0))
+        )"#,
+    );
+
+    let script = format!(
+        r#"
+        // 1. JS function imports, multi-value, re-entrancy, and exact exception propagation
+        const thrownErr = new RangeError("exact-js-error-identity");
+        let cbInst;
+        cbInst = new WebAssembly.Instance(new WebAssembly.Module({cb_mod}), {{
+            js: {{
+                addScaled(a, b, c) {{ return BigInt(a) + b + BigInt(Math.trunc(c)); }},
+                tagObj(obj, n) {{ obj.seen = n; return [obj, n + 1]; }},
+                reenter(x) {{ return cbInst.exports.doubleIt(x) + 5; }},
+                boom() {{ throw thrownErr; }},
+            }},
+        }});
+        const marker = {{ name: "m" }};
+        const tagOut = cbInst.exports.runTag(marker, 9);
+        let caughtExact = false;
+        try {{
+            cbInst.exports.callBoom();
+        }} catch (e) {{
+            caughtExact = (e === thrownErr);
+        }}
+        const jsImportOk = [
+            cbInst.exports.runScalar(10, 20n, 3.9) === 33n,
+            Array.isArray(tagOut) && tagOut[0] === marker && tagOut[1] === 10 && marker.seen === 9,
+            cbInst.exports.runReenter(21) === 147,
+            caughtExact,
+        ].every(Boolean);
+
+        // 2. Shared Memory, Table, Global, Wasm-to-Wasm func import, and synthesized internal funcref
+        const sharedMem = new WebAssembly.Memory({{ initial: 1, maximum: 4 }});
+        const sharedTbl = new WebAssembly.Table({{ element: "funcref", initial: 2, maximum: 8 }});
+        const sharedExtTbl = new WebAssembly.Table({{ element: "externref", initial: 2, maximum: 8 }});
+        const sharedGlb = new WebAssembly.Global({{ value: "i32", mutable: true }}, 10);
+
+        new Int32Array(sharedMem.buffer)[0] = 12345;
+        const writer = new WebAssembly.Instance(new WebAssembly.Module({writer_mod}), {{
+            env: {{
+                mem: sharedMem,
+                tbl: sharedTbl,
+                extTbl: sharedExtTbl,
+                g: sharedGlb,
+                k: 50,
+            }},
+        }});
+        const reader = new WebAssembly.Instance(new WebAssembly.Module({reader_mod}), {{
+            env: {{
+                mem: sharedMem,
+                tbl: sharedTbl,
+                extTbl: sharedExtTbl,
+                g: sharedGlb,
+                bump: writer.exports.bumpGlobal,
+            }},
+        }});
+
+        const jsWriteSeenByWasm = reader.exports.readMem(0) === 12345;
+        writer.exports.writeMem(4, 67890);
+        const wasmWriteSeenByOtherAndJs =
+            reader.exports.readMem(4) === 67890 &&
+            new Int32Array(sharedMem.buffer)[1] === 67890;
+
+        const oldBuf = sharedMem.buffer;
+        const prevPages = writer.exports.growMem(1);
+        const growDetachedAndVisible =
+            prevPages === 1 &&
+            oldBuf.detached === true &&
+            sharedMem.buffer.byteLength === 131072 &&
+            reader.exports.memPages() === 2 &&
+            new Int32Array(sharedMem.buffer)[1] === 67890;
+
+        // Global shared across writer, reader, and JS
+        const glbSharedOk =
+            reader.exports.readAndBump(7) === 17 &&
+            sharedGlb.value === 17 &&
+            ((sharedGlb.value = 30), writer.exports.bumpGlobal(5) === 35) &&
+            sharedGlb.value === 35;
+
+        // Unexported internal Wasm function returned as funcref + installed into shared Table
+        writer.exports.installInternal(1);
+        const synthDirect = writer.exports.getInternal();
+        const synthFromTbl = sharedTbl.get(1);
+        const extVal = {{ hello: "table" }};
+        writer.exports.setExt(0, extVal);
+        const tblAndSynthOk = [
+            typeof synthDirect === "function",
+            synthDirect === synthFromTbl,
+            synthDirect(7) === 57,
+            reader.exports.callTable0(1, 9) === 59,
+            reader.exports.getExt(0) === extVal,
+            sharedExtTbl.get(0) === extVal,
+        ].every(Boolean);
+
+        // 3. Wasm-exported Memory & Global
+        const expInst = new WebAssembly.Instance(new WebAssembly.Module({exported_mod}));
+        expInst.exports.poke(0, 999);
+        const expMemView = new Int32Array(expInst.exports.mem.buffer);
+        const expRead = expMemView[0] === 999;
+        expMemView[2] = 4242;
+        const expWrite = expInst.exports.peek(8) === 4242;
+        expInst.exports.mem.grow(1);
+        const expMemOk = expRead && expWrite && expInst.exports.mem.buffer.byteLength === 131072;
+        const expGlbOk =
+            expInst.exports.cnt.value === 7 &&
+            expInst.exports.inc() === 8 &&
+            expInst.exports.cnt.value === 8 &&
+            ((expInst.exports.cnt.value = 100), expInst.exports.inc() === 101);
+
+        // 4. Cross-store externref GC reclamation via WASM_CTL_EXTERNREF_LIVE_IDS
+        globalThis.__finalized = 0;
+        globalThis.__fr = new FinalizationRegistry(() => {{ globalThis.__finalized++; }});
+        for (let i = 0; i < 300; i++) {{
+            const tmp = {{ idx: i }};
+            globalThis.__fr.register(tmp, i);
+            expInst.exports.idRef(tmp);
+        }}
+        globalThis.__phase4Res = {{
+            jsImportOk,
+            sharedMemOk: jsWriteSeenByWasm && wasmWriteSeenByOtherAndJs && growDetachedAndVisible,
+            glbSharedOk,
+            tblAndSynthOk,
+            expMemOk,
+            expGlbOk,
+        }};
+        "#
+    );
+
+    let replies = eval_batch(&[
+        &script,
+        // Turn 2: trigger GC so unreachable externref-passed objects are swept and FR callbacks queue
+        "for (let i = 0; i < 6000; i++) ({ pad: i, arr: [i] }); 'gc-done'",
+        // Turn 3: after Turn 2's microtask drain, FinalizationRegistry callbacks have fired
+        "JSON.stringify({ ok: globalThis.__phase4Res.jsImportOk && globalThis.__phase4Res.sharedMemOk && globalThis.__phase4Res.glbSharedOk && globalThis.__phase4Res.tblAndSynthOk && globalThis.__phase4Res.expMemOk && globalThis.__phase4Res.expGlbOk && globalThis.__finalized > 0, finalizedCount: globalThis.__finalized, detail: globalThis.__phase4Res })",
+    ]);
+    assert!(
+        replies[2].starts_with(r#"{"ok":true,"#),
+        "Phase 4 WebAssembly JS API check failed: {}",
+        replies[2]
     );
 }
