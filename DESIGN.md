@@ -12,9 +12,10 @@ Four deliverables share one native engine and one guest completion-ring ABI:
 
 - **`shoken` (root crate `shoken`):** Reusable x86-64-v3 Linux 6.1+
   WebAssembly Core 3.0 JIT/AOT engine and `io_uring` microkernel. Keeps
-  hardware- and OS-coupled primitives (JIT, AOT, SMP fibers, `io_uring`,
-  capability enforcement) native rather than extracting them into guest WASM.
-  Strictly pure Rust with `libc` only, and default-deny on all capabilities.
+  hardware- and OS-coupled primitives (baseline T1 JIT, Cranelift AOT/T2, SMP
+  fibers, `io_uring`, capability enforcement) native rather than extracting
+  them into guest WASM. Pure Rust (`libc` + `cranelift-codegen`/
+  `cranelift-frontend`), default-deny on all capabilities.
 - **`shomado` (`wasm/`):** Collection of modular `.wasm` components
   (`shomado-unicode`, `shomado-regexp`, `shomado-js`, `shomado-dom`,
   `shomado-html`, `shomado-css`, and planned browser/stdlib modules such as
@@ -135,14 +136,20 @@ baseline emitter with no interpreter:
   JIT frames along the saved `rbp` chain, stopping cleanly at `enter_jit` so
   WASM-to-host-to-WASM exceptions propagate through Rust without skipping
   `Drop` glue.
-- **Unified `Module` backing (dynamic JIT + static AOT).** `Module`
-  (`Arc<Module>`) wraps either a runtime-compiled W^X `CodeArena::Mmap`
-  (`Engine::compile`) or a zero-cold-start `CodeArena::Static` emitted by
-  `shoken::aot::emit_builtin` and loaded with `shoken::include_builtin!`.
-  Build-time AOT places PIC code in ELF `.text.shoken_builtin_<name>`,
-  linker-relocated `func_ptrs` in `.data.rel.ro`, and pre-sorted exports,
-  folded constants, and passive segment blobs in `.rodata` (`Cow::Borrowed` at
-  instantiation, verified against `AOT_ABI_VERSION`).
+- **Unified `Module` backing (T1 JIT, Cranelift optimizing AOT/T2, static ELF).**
+  `Module` (`Arc<Module>`) wraps either a runtime-compiled W^X `CodeArena::Mmap`
+  (`Engine::compile` for fast baseline T1 or `Engine::compile_optimized` for
+  Cranelift `opt_level=speed` `x86-64-v3` `CallConv::Tail`) or a zero-cold-start
+  `CodeArena::Static` emitted by `shoken::aot::emit_builtin` (Cranelift-optimized
+  for eligible modules) and loaded with `shoken::include_builtin!`. Build-time
+  AOT places PIC code in ELF `.text.shoken_builtin_<name>`, linker-relocated
+  `func_ptrs` in `.data.rel.ro`, and pre-sorted exports, `TrapSite` tables
+  (`SIGILL`/`SIGFPE`), `clif_deltas`, folded constants, and passive segment blobs
+  in `.rodata` (`Cow::Borrowed` at instantiation, verified against
+  `AOT_ABI_VERSION`). Cranelift modules meter fuel on loop backedges and non-leaf
+  prologues via a `PreserveAll` refill stub and interoperate seamlessly with T1
+  via tiny adapter thunks plus zero-thunk `clif_delta` / `clif_entry_ptr` fast
+  paths.
 - **RAII memory and zero-allocation host ABI.** All `mmap`, `mprotect`, and
   `munmap` syscalls go through an RAII `MmapRegion` with a W^X `Prot` enum (no
   `RWX` variant) under `#![deny(unsafe_op_in_unsafe_fn)]`. Host callbacks

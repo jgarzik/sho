@@ -2,11 +2,11 @@
 
 `sho` is a pure-Rust, x86-64-v3 Linux 6.1+ WebAssembly Core 3.0 microkernel,
 modular `.wasm` component toolkit, and embeddable runtime substrate. Its core
-engine (`shoken`) compiles WebAssembly directly to position-independent
-x86-64-v3 machine code with zero external WASM or compiler crates, hosting
-isolated `shomado` guest components (including `shomado_js.wasm`, a pure-Rust
-JavaScript engine that compiles standard ECMAScript directly to WebAssembly at
-runtime) on a preemptive, `io_uring`-backed SMP scheduler.
+engine (`shoken`) pairs a fast single-pass x86-64-v3 baseline JIT with an
+optimizing Cranelift `x86-64-v3` AOT/Tier-2 compiler backend, hosting isolated
+`shomado` guest components (including `shomado_js.wasm`, a pure-Rust JavaScript
+engine that compiles standard ECMAScript directly to WebAssembly at runtime) on
+a preemptive, `io_uring`-backed SMP scheduler.
 
 ## Product family
 
@@ -70,7 +70,8 @@ and kernel primitives directly:
 ## Goals
 
 - Maintain a small, auditable, pure-Rust WebAssembly engine library (`shoken`)
-  with minimal runtime dependencies (`libc` only).
+  with justified minimal dependencies (`libc` + pure-Rust Cranelift codegen,
+  zero C/C++/`*-sys`).
 - Deliver `shojs` as a near-term Node.js stand-in (>80% Node.js core parity)
   with native Linux `io_uring` filesystem and networking performance that can
   be A/B tested and benchmarked head-to-head against Node.js/V8.

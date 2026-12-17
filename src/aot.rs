@@ -19,6 +19,7 @@ use crate::binary::{
 };
 pub use crate::compile::{CatchKind, CompiledCatchClause, StackMapEntry, TrySpan, TryTableEntry};
 use crate::compile::{CompileConfig, CompileError, PicCompilation, compile_to_pic};
+use crate::cranelift::{can_compile_with_cranelift, compile_to_pic_cranelift};
 use crate::gc::{TAG_GC_OBJ, TAG_HOST_EXTERN, TAG_I31, TAG_MASK};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
@@ -982,7 +983,11 @@ pub fn emit_builtin_from_bytes_with_config(
     let validated = validate_module_with_config(decoded, DecodeConfig { ..config.decode })
         .map_err(CompileError::Validate)?;
     check_aot_support(&validated)?;
-    let pic = compile_to_pic(&validated, config)?;
+    let pic = if can_compile_with_cranelift(&validated) {
+        compile_to_pic_cranelift(&validated, config)?
+    } else {
+        compile_to_pic(&validated, config)?
+    };
     let folded = fold_aot_module(&validated)?;
 
     let out_dir = out_dir.as_ref();
