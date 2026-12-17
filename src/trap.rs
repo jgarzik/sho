@@ -334,6 +334,8 @@ static PREV_SIGACTION: PrevSigAction = PrevSigAction::zeroed();
 static PREV_SIGACTION_READY: AtomicBool = AtomicBool::new(false);
 static PREV_SIGILL_ACTION: PrevSigAction = PrevSigAction::zeroed();
 static PREV_SIGILL_ACTION_READY: AtomicBool = AtomicBool::new(false);
+static PREV_SIGFPE_ACTION: PrevSigAction = PrevSigAction::zeroed();
+static PREV_SIGFPE_ACTION_READY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Pointer to the currently executing domain/fiber's [`TrapFrame`] on this OS thread.
@@ -480,6 +482,13 @@ pub fn install_signal_handler() -> Result<(), MemoryError> {
             PREV_SIGILL_ACTION.store(prev_ill);
             PREV_SIGILL_ACTION_READY.store(true, Ordering::Release);
 
+            let mut prev_fpe: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGFPE, ptr::null(), &mut prev_fpe) != 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+            PREV_SIGFPE_ACTION.store(prev_fpe);
+            PREV_SIGFPE_ACTION_READY.store(true, Ordering::Release);
+
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = segv_handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
@@ -492,7 +501,15 @@ pub fn install_signal_handler() -> Result<(), MemoryError> {
             sa_ill.sa_sigaction = ill_handler as *const () as usize;
             sa_ill.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&mut sa_ill.sa_mask);
-            if libc::sigaction(libc::SIGILL, &sa_ill, ptr::null_mut()) == 0 {
+            if libc::sigaction(libc::SIGILL, &sa_ill, ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+
+            let mut sa_fpe: libc::sigaction = std::mem::zeroed();
+            sa_fpe.sa_sigaction = fpe_handler as *const () as usize;
+            sa_fpe.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa_fpe.sa_mask);
+            if libc::sigaction(libc::SIGFPE, &sa_fpe, ptr::null_mut()) == 0 {
                 Ok(())
             } else {
                 Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
@@ -619,15 +636,13 @@ unsafe fn chain_prev_signal(
     }
 }
 
-unsafe extern "C" fn ill_handler(
-    sig: libc::c_int,
-    info: *mut libc::siginfo_t,
-    uctx: *mut libc::c_void,
-) {
+/// Recovers a `SIGILL` (`ud2`) or `SIGFPE` (`idiv`/`div`) trap recorded in the
+/// active `CodeRange`'s sorted `TrapSite` table.
+unsafe fn try_recover_table_trap(uctx: *mut libc::c_void) -> bool {
     let frame_ptr = ACTIVE_TRAP_FRAME
         .try_with(|slot| slot.load(Ordering::Relaxed))
         .unwrap_or(ptr::null_mut());
-    if !frame_ptr.is_null() && !uctx.is_null() && !info.is_null() {
+    if !frame_ptr.is_null() && !uctx.is_null() {
         let active = unsafe { (*frame_ptr).active };
         if active != 0 {
             let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
@@ -645,10 +660,21 @@ unsafe extern "C" fn ill_handler(
                             range.fuel_in_r13 != 0,
                         );
                     }
-                    return;
+                    return true;
                 }
             }
         }
+    }
+    false
+}
+
+unsafe extern "C" fn ill_handler(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    uctx: *mut libc::c_void,
+) {
+    if !info.is_null() && unsafe { try_recover_table_trap(uctx) } {
+        return;
     }
     unsafe {
         chain_prev_signal(
@@ -657,6 +683,25 @@ unsafe extern "C" fn ill_handler(
             uctx,
             &PREV_SIGILL_ACTION_READY,
             &PREV_SIGILL_ACTION,
+        );
+    }
+}
+
+unsafe extern "C" fn fpe_handler(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    uctx: *mut libc::c_void,
+) {
+    if !info.is_null() && unsafe { try_recover_table_trap(uctx) } {
+        return;
+    }
+    unsafe {
+        chain_prev_signal(
+            sig,
+            info,
+            uctx,
+            &PREV_SIGFPE_ACTION_READY,
+            &PREV_SIGFPE_ACTION,
         );
     }
 }

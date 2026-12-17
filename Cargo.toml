@@ -16,6 +16,8 @@ categories = ["wasm", "virtualization"]
 publish = false
 
 [dependencies]
+cranelift-codegen = { version = "0.136", default-features = false, features = ["std", "x86"] }
+cranelift-frontend = { version = "0.136", default-features = false, features = ["std"] }
 libc = "0.2"
 
 [dev-dependencies]

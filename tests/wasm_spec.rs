@@ -416,6 +416,7 @@ fn trap_matches_message(trap: &Trap, message: &str) -> bool {
 
 struct SpecRunner {
     engine: Engine,
+    use_cranelift: bool,
     store: Store,
     imports: Imports,
     active: ActiveTarget,
@@ -431,11 +432,12 @@ struct SpecRunner {
 }
 
 impl SpecRunner {
-    fn new() -> Self {
+    fn new(use_cranelift: bool) -> Self {
         let mut store = Store::new(spec_instance_config());
         let imports = make_spectest_imports(&mut store);
         Self {
             engine: spec_engine(),
+            use_cranelift,
             store,
             imports,
             active: ActiveTarget::Skipped,
@@ -448,6 +450,14 @@ impl SpecRunner {
             skipped_text_only: 0,
             passed: 0,
             failures: Vec::new(),
+        }
+    }
+
+    fn compile_module(&self, bytes: &[u8]) -> Result<Arc<Module>, CompileError> {
+        if self.use_cranelift {
+            self.engine.compile_optimized(bytes)
+        } else {
+            self.engine.compile(bytes)
         }
     }
 
@@ -509,7 +519,7 @@ impl SpecRunner {
                     Ok(b) => b,
                     Err(e) => return ExecResult::HarnessError(format!("wat encode: {e}")),
                 };
-                let compiled = match self.engine.compile(&bytes) {
+                let compiled = match self.compile_module(&bytes) {
                     Ok(m) => m,
                     Err(e) if is_deferred_core3_feature(&e) => return ExecResult::DeferredFeature,
                     Err(e) => return ExecResult::HarnessError(format!("compile: {e}")),
@@ -570,7 +580,7 @@ impl SpecRunner {
                             continue;
                         }
                     };
-                    let compiled = match self.engine.compile(&bytes) {
+                    let compiled = match self.compile_module(&bytes) {
                         Ok(m) => m,
                         Err(e) if is_deferred_core3_feature(&e) => {
                             self.active = ActiveTarget::Skipped;
@@ -632,7 +642,7 @@ impl SpecRunner {
                             continue;
                         }
                     };
-                    match self.engine.compile(&bytes) {
+                    match self.compile_module(&bytes) {
                         Ok(m) => {
                             if let Some(name) = id_name {
                                 self.skipped_defs.remove(&name);
@@ -867,7 +877,7 @@ impl SpecRunner {
                             continue;
                         }
                     };
-                    match self.engine.compile(&bytes) {
+                    match self.compile_module(&bytes) {
                         Err(e) if is_deferred_core3_feature(&e) => {
                             self.skipped_deferred_features += 1;
                         }
@@ -904,7 +914,7 @@ impl SpecRunner {
                             continue;
                         }
                     };
-                    match self.engine.compile(&bytes) {
+                    match self.compile_module(&bytes) {
                         Err(e) if is_deferred_core3_feature(&e) => {
                             self.skipped_deferred_features += 1;
                         }
@@ -937,7 +947,7 @@ impl SpecRunner {
                             continue;
                         }
                     };
-                    match self.engine.compile(&bytes) {
+                    match self.compile_module(&bytes) {
                         Ok(compiled) => match self.store.instantiate(compiled, &self.imports) {
                             Err(LinkError::MissingImport { .. })
                             | Err(LinkError::ImportTypeMismatch { .. })
@@ -1041,8 +1051,7 @@ fn resolve_cached_spec_dir() -> PathBuf {
     dest
 }
 
-#[test]
-fn official_wasm_core3_spec_suite() {
+fn run_spec_suite(use_cranelift: bool) {
     let spec_dir = resolve_cached_spec_dir();
     let mut files = Vec::new();
     collect_wast_files(&spec_dir, &spec_dir, &mut files);
@@ -1069,7 +1078,7 @@ fn official_wasm_core3_spec_suite() {
             continue;
         }
         files_run += 1;
-        let mut runner = SpecRunner::new();
+        let mut runner = SpecRunner::new(use_cranelift);
         runner.run_file(&rel, &path);
         total_passed += runner.passed;
         total_deferred += runner.skipped_deferred_features;
@@ -1077,8 +1086,9 @@ fn official_wasm_core3_spec_suite() {
         all_failures.extend(runner.failures);
     }
 
+    let label = if use_cranelift { "Cranelift+T1" } else { "T1" };
     eprintln!(
-        "WebAssembly Core 3.0 spec summary: {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {total_text_only} text-only skipped, {} failures",
+        "WebAssembly Core 3.0 spec summary ({label}): {files_run} files, {total_passed} passed, {total_deferred} deferred Core 3.0 features, {total_text_only} text-only skipped, {} failures",
         all_failures.len()
     );
     assert_eq!(
@@ -1088,10 +1098,20 @@ fn official_wasm_core3_spec_suite() {
     if !all_failures.is_empty() {
         let sample = all_failures.iter().take(60).cloned().collect::<Vec<_>>();
         panic!(
-            "{} spec failures (showing first {}):\n{}",
+            "{} spec failures ({label}, showing first {}):\n{}",
             all_failures.len(),
             sample.len(),
             sample.join("\n")
         );
     }
+}
+
+#[test]
+fn official_wasm_core3_spec_suite() {
+    run_spec_suite(false);
+}
+
+#[test]
+fn cranelift_official_wasm_spec_suite() {
+    run_spec_suite(true);
 }

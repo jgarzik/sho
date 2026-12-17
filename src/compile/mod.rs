@@ -382,6 +382,13 @@ unsafe impl Send for CompiledModule {}
 unsafe impl Sync for CompiledModule {}
 
 impl CompiledModule {
+    #[inline]
+    pub(crate) fn from_parts(arena: CodeArena, backing: CompiledBacking) -> Arc<Self> {
+        let module = Arc::new(Self { arena, backing });
+        emit_perfmap_for_module(&module);
+        module
+    }
+
     /// Returns the validated module metadata for dynamically compiled modules,
     /// or `None` for compiled-in static AOT modules.
     #[inline]
@@ -1046,7 +1053,12 @@ fn emit_call_helper(asm: &mut Asm, helper_offset: usize) {
     asm.call_r(Reg::Rax);
 }
 
-fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32, param_tys: &[ValType]) {
+pub(crate) fn emit_import_stub(
+    asm: &mut Asm,
+    label: Label,
+    import_idx: u32,
+    param_tys: &[ValType],
+) {
     asm.bind(label);
     let host_lbl = asm.label();
 
