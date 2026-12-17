@@ -29,11 +29,10 @@ pub(crate) const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 /// `open_how.resolve`: block traversal through any symlink.
 pub(crate) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
-/// Returns `RESOLVE_IN_ROOT` when `dir_fd` refers to the host root `/` (allowing
-/// absolute symlinks beneath `/` while staying strictly rooted at `/`), and
-/// `RESOLVE_BENEATH` for all subdirectory capabilities so absolute symlinks inside
-/// a jail cannot escape confinement.
-pub(crate) fn dir_resolve_flag(dir_fd: RawFd) -> u64 {
+/// Returns `true` when `dir_fd` refers to the host root `/` (matching device
+/// and inode of `/`). Computed once on directory capability insertion so
+/// `OP_FS_*` avoids a per-op `libc::fstat` syscall.
+pub(crate) fn is_host_root_fd(dir_fd: RawFd) -> bool {
     static ROOT_ID: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let &(root_dev, root_ino) = ROOT_ID.get_or_init(|| {
         // SAFETY: `libc::stat` is POD.
@@ -48,10 +47,18 @@ pub(crate) fn dir_resolve_flag(dir_fd: RawFd) -> u64 {
     // SAFETY: `libc::stat` is POD.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is a live directory descriptor.
-    if unsafe { libc::fstat(dir_fd, &raw mut st) } == 0
-        && st.st_dev == root_dev
-        && st.st_ino == root_ino
-    {
+    unsafe {
+        libc::fstat(dir_fd, &raw mut st) == 0 && st.st_dev == root_dev && st.st_ino == root_ino
+    }
+}
+
+/// Returns `RESOLVE_IN_ROOT` when `is_host_root` is true (allowing absolute
+/// symlinks beneath `/` while staying strictly rooted at `/`), and
+/// `RESOLVE_BENEATH` for all subdirectory capabilities so absolute symlinks
+/// inside a jail cannot escape confinement.
+#[inline]
+pub(crate) fn dir_resolve_flag_for(is_host_root: bool) -> u64 {
+    if is_host_root {
         RESOLVE_IN_ROOT
     } else {
         RESOLVE_BENEATH
@@ -230,15 +237,26 @@ pub(crate) fn validate_guest_rel_path(path: &[u8]) -> Result<CString, i32> {
     CString::new(path).map_err(|_| libc::EINVAL)
 }
 
+/// Error returned by blocking read helpers (`read_dir_entries`, `resolve_dns_blocking`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockingReadError {
+    /// Positive POSIX errno (`libc::EINVAL`, `libc::ENOENT`, ...).
+    Errno(i32),
+    /// First record alone exceeded `max_bytes`; carries the minimum required byte count.
+    BufferTooSmall(usize),
+}
+
 /// Resolves the parent directory of `rel_path` strictly beneath `dir_fd` via
-/// Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | O_PATH | O_DIRECTORY)`,
-/// returning `(optional_parent_fd, leaf_basename)`.
+/// Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | O_PATH | O_DIRECTORY)`
+/// (or `RESOLVE_IN_ROOT` when `is_host_root` is true), returning
+/// `(optional_parent_fd, leaf_basename)`.
 ///
 /// Guarantees that symlinks, `..`, or absolute prefixes cannot escape `dir_fd`
 /// even for syscalls (`mkdirat`, `unlinkat`, `renameat`, `statx`) that lack a
 /// native `RESOLVE_BENEATH` flag.
 pub(crate) fn resolve_parent_beneath(
     dir_fd: RawFd,
+    is_host_root: bool,
     rel_path: &[u8],
 ) -> Result<(Option<OwnedFd>, CString), i32> {
     let mut end = rel_path.len();
@@ -270,7 +288,7 @@ pub(crate) fn resolve_parent_beneath(
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
         mode: 0,
-        resolve: dir_resolve_flag(dir_fd) | RESOLVE_NO_MAGICLINKS,
+        resolve: dir_resolve_flag_for(is_host_root) | RESOLVE_NO_MAGICLINKS,
     };
     let parent_fd = openat2_raw(dir_fd, &parent_c, &how)?;
     Ok((Some(parent_fd), leaf))
@@ -305,13 +323,12 @@ pub(crate) fn encode_statx_record(stx: &libc::statx) -> [u8; FS_STAT_RECORD_BYTE
 /// and `..`), resuming at kernel `d_off` cookie `cookie` (`0` = start of directory),
 /// and encodes them as compact little-endian records
 /// `[u8 d_type, u8 pad, u16 name_len, u64 ino, u64 next_cookie, name_bytes...]`
-/// (20-byte header + name) up to `max_bytes`. Returns `(encoded_bytes, entry_count)`
-/// or `Err(errno)` (negative value = `-(min_required_bytes)` on short buffer).
+/// (20-byte header + name) up to `max_bytes`.
 pub(crate) fn read_dir_entries(
     dir_fd: RawFd,
     cookie: u64,
     max_bytes: usize,
-) -> Result<(Vec<u8>, u32), i32> {
+) -> Result<(Vec<u8>, u32), BlockingReadError> {
     // Open an independent directory descriptor via `openat2(dir_fd, ".", O_RDONLY|O_DIRECTORY)`
     // so concurrent `readdir` calls never clobber a shared dirfd offset.
     let dot = CString::new(".").unwrap();
@@ -320,16 +337,18 @@ pub(crate) fn read_dir_entries(
         mode: 0,
         resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
     };
-    let iter_fd = openat2_raw(dir_fd, &dot, &how)?;
+    let iter_fd = openat2_raw(dir_fd, &dot, &how).map_err(BlockingReadError::Errno)?;
     if cookie != 0 {
         // Seek directly to the kernel `d_off` cookie returned by the previous batch so
         // concurrent inserts/unlinks between pages never shift or skip remaining entries.
         // SAFETY: Valid directory fd returned by `openat2_raw`.
         let rc = unsafe { libc::lseek(iter_fd.as_raw_fd(), cookie as libc::off_t, libc::SEEK_SET) };
         if rc < 0 {
-            return Err(io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EINVAL));
+            return Err(BlockingReadError::Errno(
+                io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL),
+            ));
         }
     }
     let mut raw_buf = vec![0u8; 8192];
@@ -347,9 +366,11 @@ pub(crate) fn read_dir_entries(
             )
         };
         if n < 0 {
-            return Err(io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO));
+            return Err(BlockingReadError::Errno(
+                io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO),
+            ));
         }
         if n == 0 {
             break;
@@ -381,7 +402,7 @@ pub(crate) fn read_dir_entries(
             }
             if out.len().saturating_add(rec_len) > max_bytes {
                 if count == 0 {
-                    return Err(-((rec_len.min(i32::MAX as usize)) as i32));
+                    return Err(BlockingReadError::BufferTooSmall(rec_len));
                 }
                 return Ok((out, count));
             }
@@ -412,7 +433,11 @@ pub(crate) fn resolve_unix_path_beneath(
     }
     let prefix_fd = open_dir_fd(prefix).map_err(|e| e.raw_os_error().unwrap_or(libc::EACCES))?;
     let rel_bytes = std::os::unix::ffi::OsStrExt::as_bytes(rel.as_os_str());
-    let (parent_opt, leaf) = resolve_parent_beneath(prefix_fd.as_raw_fd(), rel_bytes)?;
+    let (parent_opt, leaf) = resolve_parent_beneath(
+        prefix_fd.as_raw_fd(),
+        is_host_root_fd(prefix_fd.as_raw_fd()),
+        rel_bytes,
+    )?;
     let parent_fd = parent_opt.unwrap_or(prefix_fd);
 
     // Reject a symlink leaf so `bind`/`connect` can never follow a symlink outside `prefix`.
@@ -695,8 +720,8 @@ pub(crate) fn resolve_dns_blocking(
     port: u16,
     family_hint: u16,
     max_bytes: usize,
-) -> Result<(Vec<u8>, u32), i32> {
-    let chost = CString::new(host).map_err(|_| libc::EINVAL)?;
+) -> Result<(Vec<u8>, u32), BlockingReadError> {
+    let chost = CString::new(host).map_err(|_| BlockingReadError::Errno(libc::EINVAL))?;
     // SAFETY: `addrinfo` is POD.
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     hints.ai_family = match family_hint {
@@ -719,7 +744,7 @@ pub(crate) fn resolve_dns_blocking(
                 .unwrap_or(libc::EIO),
             _ => libc::EIO,
         };
-        return Err(errno);
+        return Err(BlockingReadError::Errno(errno));
     }
     struct AddrInfoGuard(*mut libc::addrinfo);
     impl Drop for AddrInfoGuard {
@@ -755,7 +780,7 @@ pub(crate) fn resolve_dns_blocking(
                 enc[2..4].copy_from_slice(&port.to_le_bytes());
                 if out.len().saturating_add(enc.len()) > max_bytes {
                     if count == 0 {
-                        return Err(-(enc.len() as i32));
+                        return Err(BlockingReadError::BufferTooSmall(enc.len()));
                     }
                     break;
                 }
@@ -983,11 +1008,13 @@ pub(crate) fn spawn_child_with_pidfd(
         let errno = io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::EIO);
-        // SAFETY: Kill and reap child to prevent zombie leak.
+        // SAFETY: Kill and reap child to prevent zombie leak (retrying on EINTR).
         unsafe {
             libc::kill(pid, libc::SIGKILL);
             let mut status = 0i32;
-            let _ = libc::waitpid(pid, &raw mut status, 0);
+            while libc::waitpid(pid, &raw mut status, 0) < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {}
         }
         return Err(errno);
     }
@@ -1023,11 +1050,13 @@ pub(crate) fn spawn_child_with_pidfd(
     }
     if got == 4 {
         let child_errno = i32::from_ne_bytes(err_buf);
-        // Reap failed child before returning error.
+        // Reap failed child before returning error (retrying on EINTR).
         let mut status = 0i32;
         // SAFETY: Child already called `_exit(127)`.
         unsafe {
-            let _ = libc::waitpid(pid, &raw mut status, 0);
+            while libc::waitpid(pid, &raw mut status, 0) < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {}
         }
         return Err(if child_errno > 0 {
             child_errno
@@ -1113,7 +1142,7 @@ mod tests {
         // Host root `/` gets `RESOLVE_IN_ROOT`, allowing traversal through an
         // absolute symlink target when combined with `RESOLVE_NO_MAGICLINKS`.
         let root_fd = open_dir_fd(Path::new("/")).expect("open /");
-        let root_flag = dir_resolve_flag(root_fd.as_raw_fd());
+        let root_flag = dir_resolve_flag_for(is_host_root_fd(root_fd.as_raw_fd()));
         assert_eq!(root_flag, RESOLVE_IN_ROOT);
         let rel_from_root = link_in_sub.to_str().unwrap().trim_start_matches('/');
         let rel_c = CString::new(rel_from_root).unwrap();
@@ -1127,7 +1156,7 @@ mod tests {
         // Subdirectory capability keeps strict `RESOLVE_BENEATH` and still
         // rejects absolute symlinks with EXDEV.
         let sub_fd = open_dir_fd(&sub).expect("open sub");
-        let sub_flag = dir_resolve_flag(sub_fd.as_raw_fd());
+        let sub_flag = dir_resolve_flag_for(is_host_root_fd(sub_fd.as_raw_fd()));
         assert_eq!(sub_flag, RESOLVE_BENEATH);
         let link_c = CString::new("abs_link").unwrap();
         let sub_how = OpenHow {

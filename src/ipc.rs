@@ -12,9 +12,17 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::io as sys_io;
+
+/// Acquires `m`, recovering transparently if a previous holder panicked so a
+/// domain panic never cascades into worker-thread panics or `Kernel::drop`
+/// deadlocks.
+#[inline]
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Default maximum number of OS file descriptors (files, dirs, sockets, pipes,
 /// pidfds) concurrently owned by a single domain's [`CapTable`].
@@ -577,7 +585,7 @@ impl InProcessChannel {
 
     /// Maximum total buffered bytes (and maximum single-message size) for this channel.
     pub fn max_bytes(&self) -> usize {
-        self.inner.lock().unwrap().max_bytes
+        lock_unpoisoned(&self.inner).max_bytes
     }
 
     /// Attempts to enqueue `msg` without blocking.
@@ -590,7 +598,7 @@ impl InProcessChannel {
         waiter: Option<(DomainId, WakeFn)>,
     ) -> Result<(), (ChannelError, Vec<u8>)> {
         let wake_targets: Vec<(DomainId, WakeFn)> = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&self.inner);
             if inner.open_receivers == 0 {
                 return Err((ChannelError::Closed, msg));
             }
@@ -642,7 +650,7 @@ impl InProcessChannel {
         waiter: Option<(DomainId, WakeFn)>,
     ) -> Result<Vec<u8>, ChannelError> {
         let (msg, wake_targets) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&self.inner);
             if let Some(front) = inner.queue.front() {
                 if front.len() > max_len {
                     (Err(ChannelError::BufferTooSmall(front.len())), Vec::new())
@@ -679,13 +687,13 @@ impl InProcessChannel {
 
     /// Removes any waiting sender or receiver entries belonging to `dom_id`.
     pub fn remove_waiter(&self, dom_id: DomainId) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         inner.waiting_senders.retain(|(id, _)| *id != dom_id);
         inner.waiting_receivers.retain(|(id, _)| *id != dom_id);
     }
 
     fn clone_endpoint_counts(&self, rights: Rights) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_unpoisoned(&self.inner);
         if rights.contains(Rights::SEND) && inner.open_senders == 0 {
             return false;
         }
@@ -703,7 +711,7 @@ impl InProcessChannel {
 
     fn close_sender(&self) {
         let wakes: Vec<(DomainId, WakeFn)> = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&self.inner);
             inner.open_senders = inner.open_senders.saturating_sub(1);
             if inner.open_senders == 0 {
                 inner.waiting_receivers.drain(..).collect()
@@ -718,7 +726,7 @@ impl InProcessChannel {
 
     fn close_receiver(&self) {
         let wakes: Vec<(DomainId, WakeFn)> = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_unpoisoned(&self.inner);
             inner.open_receivers = inner.open_receivers.saturating_sub(1);
             if inner.open_receivers == 0 {
                 inner.waiting_senders.drain(..).collect()
@@ -819,19 +827,19 @@ impl ChannelEndpoint {
         let notify_wake = Arc::clone(&notify);
         let wake: WakeFn = Arc::new(move |_| {
             let (lock, cv) = &*notify_wake;
-            *lock.lock().unwrap() = true;
+            *lock_unpoisoned(lock) = true;
             cv.notify_one();
         });
         loop {
-            *notify.0.lock().unwrap() = false;
+            *lock_unpoisoned(&notify.0) = false;
             match ch.try_send(msg, Some((waiter_id, Arc::clone(&wake)))) {
                 Ok(()) => return Ok(()),
                 Err((ChannelError::Full, returned)) => {
                     msg = returned;
                     let (lock, cv) = &*notify;
-                    let mut ready = lock.lock().unwrap();
+                    let mut ready = lock_unpoisoned(lock);
                     while !*ready {
-                        ready = cv.wait(ready).unwrap();
+                        ready = cv.wait(ready).unwrap_or_else(|p| p.into_inner());
                     }
                 }
                 Err((err, _)) => return Err(err),
@@ -861,18 +869,18 @@ impl ChannelEndpoint {
         let notify_wake = Arc::clone(&notify);
         let wake: WakeFn = Arc::new(move |_| {
             let (lock, cv) = &*notify_wake;
-            *lock.lock().unwrap() = true;
+            *lock_unpoisoned(lock) = true;
             cv.notify_one();
         });
         loop {
-            *notify.0.lock().unwrap() = false;
+            *lock_unpoisoned(&notify.0) = false;
             match ch.try_recv(Some((waiter_id, Arc::clone(&wake)))) {
                 Ok(msg) => return Ok(msg),
                 Err(ChannelError::Empty) => {
                     let (lock, cv) = &*notify;
-                    let mut ready = lock.lock().unwrap();
+                    let mut ready = lock_unpoisoned(lock);
                     while !*ready {
-                        ready = cv.wait(ready).unwrap();
+                        ready = cv.wait(ready).unwrap_or_else(|p| p.into_inner());
                     }
                 }
                 Err(err) => return Err(err),
@@ -944,6 +952,13 @@ impl TrackedFd {
         };
         (fd.into_raw_fd(), guard)
     }
+
+    /// Unwraps the owned descriptor and refunds its quota charge without closing it.
+    fn into_owned_fd(mut self) -> OwnedFd {
+        let fd = self.fd.take().expect("TrackedFd owns fd");
+        self.open_fds.fetch_sub(1, Ordering::Relaxed);
+        fd
+    }
 }
 
 impl AsRawFd for TrackedFd {
@@ -962,14 +977,33 @@ impl Drop for TrackedFd {
     }
 }
 
+/// Ownership state of an OS descriptor removed from [`CapTable`] for `OP_IO_CLOSE`.
+///
+/// Keeping the descriptor wrapped in [`CloseFdHandle`] guarantees it stays open
+/// (cannot be closed and reused by another worker thread) while the caller
+/// performs pre-close steps such as `libc::shutdown(fd, SHUT_RDWR)`.
+pub(crate) enum CloseFdHandle {
+    /// No in-flight ops hold a reference; caller can hand this directly to `IORING_OP_CLOSE`.
+    Exclusive(TrackedFd),
+    /// In-flight ops still hold clones of this `Arc<TrackedFd>`; dropping this
+    /// handle leaves closing to the last completing/cancelled op.
+    Shared(Arc<TrackedFd>),
+}
+
+impl CloseFdHandle {
+    #[inline]
+    pub(crate) fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Exclusive(fd) => fd.as_raw_fd(),
+            Self::Shared(fd) => fd.as_raw_fd(),
+        }
+    }
+}
+
 /// Result of removing an OS descriptor from [`CapTable`] for `OP_IO_CLOSE`.
 pub(crate) struct CloseFdOutcome {
-    pub raw_fd: RawFd,
+    pub handle: CloseFdHandle,
     pub is_socket: bool,
-    /// `Some` when no in-flight ops hold a reference and the descriptor can be
-    /// handed straight to `IORING_OP_CLOSE`; `None` when in-flight ops still hold
-    /// an `Arc<TrackedFd>` (closing when those ops are cancelled and dropped).
-    pub immediate_close: Option<TrackedFd>,
 }
 
 /// Typed kernel capability resource stored inside a [`CapTable`] slot.
@@ -980,7 +1014,10 @@ pub(crate) struct CloseFdOutcome {
 /// and keep the descriptor counted against `max_open_fds` until it truly closes.
 pub(crate) enum CapResource {
     Channel(ChannelEndpoint),
-    Dir(Arc<TrackedFd>),
+    Dir {
+        fd: Arc<TrackedFd>,
+        is_host_root: bool,
+    },
     File(Arc<TrackedFd>),
     Pipe(Arc<TrackedFd>),
     Socket {
@@ -1012,7 +1049,7 @@ impl CapResource {
                     sys_io::kill_and_reap_pidfd(pidfd.as_raw_fd());
                 }
             }
-            Self::Dir(_) | Self::File(_) | Self::Pipe(_) | Self::Socket { .. } => {}
+            Self::Dir { .. } | Self::File(_) | Self::Pipe(_) | Self::Socket { .. } => {}
         }
     }
 }
@@ -1207,22 +1244,25 @@ impl CapTable {
         self.stderr
     }
 
-    fn wrap_fd(&self, fd: OwnedFd) -> Result<Arc<TrackedFd>, CapError> {
+    fn wrap_fd_or_return(&self, fd: OwnedFd) -> Result<Arc<TrackedFd>, (CapError, OwnedFd)> {
         if self.open_fds.load(Ordering::Relaxed) >= self.max_open_fds {
-            return Err(CapError::FdLimitExceeded);
+            return Err((CapError::FdLimitExceeded, fd));
         }
         Ok(Arc::new(TrackedFd::new(fd, Arc::clone(&self.open_fds))))
     }
 
-    /// Inserts a typed resource with `rights` into the capability table.
-    pub(crate) fn insert_resource(
+    fn wrap_fd(&self, fd: OwnedFd) -> Result<Arc<TrackedFd>, CapError> {
+        self.wrap_fd_or_return(fd).map_err(|(err, _)| err)
+    }
+
+    fn insert_resource_or_return(
         &mut self,
         resource: CapResource,
         rights: Rights,
-    ) -> Result<CapHandle, CapError> {
+    ) -> Result<CapHandle, (CapError, CapResource)> {
         let is_proc = resource.is_process();
         if is_proc && self.active_children >= self.proc_policy.max_children {
-            return Err(CapError::FdLimitExceeded);
+            return Err((CapError::FdLimitExceeded, resource));
         }
         while let Some(idx) = self.free_slots.pop() {
             let slot = &mut self.slots[idx as usize];
@@ -1236,7 +1276,7 @@ impl CapTable {
             }
         }
         if self.slots.len() >= u16::MAX as usize {
-            return Err(CapError::TableFull);
+            return Err((CapError::TableFull, resource));
         }
         let idx = self.slots.len() as u16;
         let generation = 1u16;
@@ -1250,6 +1290,16 @@ impl CapTable {
             self.active_children += 1;
         }
         Ok(CapHandle::from_parts(idx, generation))
+    }
+
+    /// Inserts a typed resource with `rights` into the capability table.
+    pub(crate) fn insert_resource(
+        &mut self,
+        resource: CapResource,
+        rights: Rights,
+    ) -> Result<CapHandle, CapError> {
+        self.insert_resource_or_return(resource, rights)
+            .map_err(|(err, _)| err)
     }
 
     /// Inserts `endpoint` into the table in O(1) amortized time and returns its
@@ -1273,8 +1323,15 @@ impl CapTable {
     /// Inserts an already-open directory `OwnedFd` with `rights`.
     pub fn insert_dir_fd(&mut self, fd: OwnedFd, rights: Rights) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::FS_ALL);
+        let is_host_root = sys_io::is_host_root_fd(fd.as_raw_fd());
         let tracked = self.wrap_fd(fd)?;
-        self.insert_resource(CapResource::Dir(tracked), masked)
+        self.insert_resource(
+            CapResource::Dir {
+                fd: tracked,
+                is_host_root,
+            },
+            masked,
+        )
     }
 
     /// Opens an existing subdirectory strictly beneath an existing directory
@@ -1289,7 +1346,7 @@ impl CapTable {
         let (dir_fd, parent_rights) = {
             let slot = self.validate_slot(dir_handle, Rights::FS_OPEN)?;
             match slot.resource.as_ref().expect("checked present") {
-                CapResource::Dir(fd) => (Arc::clone(fd), slot.rights),
+                CapResource::Dir { fd, .. } => (Arc::clone(fd), slot.rights),
                 _ => return Err(CapError::WrongResourceType),
             }
         };
@@ -1380,16 +1437,18 @@ impl CapTable {
         )
     }
 
-    /// Inserts a `pidfd`-backed child process handle with `rights`.
-    pub fn insert_process_fd(
+    /// Inserts a `pidfd`-backed child process handle with `rights`, returning the
+    /// still-live `pidfd` on failure so the caller can kill and reap the child
+    /// without closing or racing the descriptor.
+    pub(crate) fn insert_process_fd_or_return(
         &mut self,
         pidfd: OwnedFd,
         pid: i32,
         rights: Rights,
-    ) -> Result<CapHandle, CapError> {
+    ) -> Result<CapHandle, (CapError, OwnedFd)> {
         let masked = rights.intersection(Rights::PROC_ALL);
-        let tracked = self.wrap_fd(pidfd)?;
-        self.insert_resource(
+        let tracked = self.wrap_fd_or_return(pidfd)?;
+        self.insert_resource_or_return(
             CapResource::Process {
                 pidfd: tracked,
                 pid,
@@ -1397,6 +1456,26 @@ impl CapTable {
             },
             masked,
         )
+        .map_err(|(err, res)| match res {
+            CapResource::Process { pidfd, .. } => {
+                let tracked = Arc::try_unwrap(pidfd)
+                    .ok()
+                    .expect("freshly created pidfd Arc has single owner");
+                (err, tracked.into_owned_fd())
+            }
+            _ => unreachable!("inserted CapResource::Process"),
+        })
+    }
+
+    /// Inserts a `pidfd`-backed child process handle with `rights`.
+    pub fn insert_process_fd(
+        &mut self,
+        pidfd: OwnedFd,
+        pid: i32,
+        rights: Rights,
+    ) -> Result<CapHandle, CapError> {
+        self.insert_process_fd_or_return(pidfd, pid, rights)
+            .map_err(|(err, _)| err)
     }
 
     fn validate_slot(&self, handle: CapHandle, required: Rights) -> Result<&CapSlot, CapError> {
@@ -1437,7 +1516,7 @@ impl CapTable {
     pub fn raw_fd(&self, handle: CapHandle, required: Rights) -> Result<RawFd, CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
-            CapResource::Dir(fd)
+            CapResource::Dir { fd, .. }
             | CapResource::File(fd)
             | CapResource::Pipe(fd)
             | CapResource::Socket { fd, .. }
@@ -1466,15 +1545,18 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<TrackedFd>` and effective [`Rights`] of a directory capability.
+    /// Clones the `Arc<TrackedFd>`, effective [`Rights`], and cached
+    /// `is_host_root` flag of a directory capability.
     pub(crate) fn get_dir_fd(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<TrackedFd>, Rights), CapError> {
+    ) -> Result<(Arc<TrackedFd>, Rights, bool), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
-            CapResource::Dir(fd) => Ok((Arc::clone(fd), slot.rights)),
+            CapResource::Dir { fd, is_host_root } => {
+                Ok((Arc::clone(fd), slot.rights, *is_host_root))
+            }
             _ => Err(CapError::WrongResourceType),
         }
     }
@@ -1492,16 +1574,17 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<TrackedFd>` of a directory or file capability (for `stat`/`fsync`).
+    /// Clones the `Arc<TrackedFd>` of a directory or file capability (for `stat`/`fsync`),
+    /// returning `(fd, is_dir, is_host_root)`.
     pub(crate) fn get_fs_fd(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<(Arc<TrackedFd>, bool), CapError> {
+    ) -> Result<(Arc<TrackedFd>, bool, bool), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
-            CapResource::Dir(fd) => Ok((Arc::clone(fd), true)),
-            CapResource::File(fd) => Ok((Arc::clone(fd), false)),
+            CapResource::Dir { fd, is_host_root } => Ok((Arc::clone(fd), true, *is_host_root)),
+            CapResource::File(fd) => Ok((Arc::clone(fd), false, false)),
             _ => Err(CapError::WrongResourceType),
         }
     }
@@ -1553,11 +1636,13 @@ impl CapTable {
         }
     }
 
-    /// Removes and returns an OS descriptor resource for explicit `OP_IO_CLOSE`.
-    pub(crate) fn take_os_fd_for_close(
+    /// Removes a validated slot from the table, advancing its generation (or
+    /// retiring it on exhaustion) and updating `active_children` and stdio hooks.
+    fn remove_slot(
         &mut self,
         handle: CapHandle,
-    ) -> Result<CloseFdOutcome, CapError> {
+        reject_channel: bool,
+    ) -> Result<CapResource, CapError> {
         if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
             return Err(CapError::InvalidHandle);
         }
@@ -1569,7 +1654,7 @@ impl CapTable {
         if slot.retired || slot.generation != handle.generation() || slot.resource.is_none() {
             return Err(CapError::StaleHandle);
         }
-        if matches!(slot.resource.as_ref(), Some(CapResource::Channel(_))) {
+        if reject_channel && matches!(slot.resource.as_ref(), Some(CapResource::Channel(_))) {
             return Err(CapError::WrongResourceType);
         }
         let res = slot.resource.take().expect("checked present");
@@ -1593,8 +1678,19 @@ impl CapTable {
         if self.stderr == Some(handle) {
             self.stderr = None;
         }
+        Ok(res)
+    }
+
+    /// Removes and returns an OS descriptor resource for explicit `OP_IO_CLOSE`.
+    pub(crate) fn take_os_fd_for_close(
+        &mut self,
+        handle: CapHandle,
+    ) -> Result<CloseFdOutcome, CapError> {
+        let res = self.remove_slot(handle, true)?;
         let (arc_fd, is_socket) = match res {
-            CapResource::Dir(fd) | CapResource::File(fd) | CapResource::Pipe(fd) => (fd, false),
+            CapResource::Dir { fd, .. } | CapResource::File(fd) | CapResource::Pipe(fd) => {
+                (fd, false)
+            }
             CapResource::Socket { fd, .. } => (fd, true),
             CapResource::Process { pidfd, reaped, .. } => {
                 // Kill and synchronously reap any unreaped child before closing pidfd
@@ -1604,51 +1700,19 @@ impl CapTable {
                 }
                 (pidfd, false)
             }
-            CapResource::Channel(_) => unreachable!(),
+            CapResource::Channel(_) => unreachable!("reject_channel=true"),
         };
-        let raw_fd = arc_fd.as_raw_fd();
-        Ok(CloseFdOutcome {
-            raw_fd,
-            is_socket,
-            immediate_close: Arc::try_unwrap(arc_fd).ok(),
-        })
+        let handle = match Arc::try_unwrap(arc_fd) {
+            Ok(exclusive) => CloseFdHandle::Exclusive(exclusive),
+            Err(shared) => CloseFdHandle::Shared(shared),
+        };
+        Ok(CloseFdOutcome { handle, is_socket })
     }
 
     /// Revokes `handle`, closing its resource and advancing the slot generation
     /// (retiring the slot permanently when its 15-bit generation is exhausted).
     pub fn revoke(&mut self, handle: CapHandle) -> Result<(), CapError> {
-        if (handle.raw() & 0x8000_0000) != 0 || handle.generation() == 0 {
-            return Err(CapError::InvalidHandle);
-        }
-        let slot_idx = handle.slot();
-        let slot = self
-            .slots
-            .get_mut(slot_idx)
-            .ok_or(CapError::InvalidHandle)?;
-        if slot.retired || slot.generation != handle.generation() || slot.resource.is_none() {
-            return Err(CapError::StaleHandle);
-        }
-        let res = slot.resource.take().expect("checked present");
-        let is_proc = res.is_process();
-        slot.rights = Rights::NONE;
-        if slot.generation >= 0x7fff {
-            slot.retired = true;
-        } else {
-            slot.generation += 1;
-            self.free_slots.push(slot_idx as u16);
-        }
-        if is_proc {
-            self.active_children = self.active_children.saturating_sub(1);
-        }
-        if self.stdin == Some(handle) {
-            self.stdin = None;
-        }
-        if self.stdout == Some(handle) {
-            self.stdout = None;
-        }
-        if self.stderr == Some(handle) {
-            self.stderr = None;
-        }
+        let res = self.remove_slot(handle, false)?;
         res.close();
         Ok(())
     }
@@ -2014,5 +2078,99 @@ mod tests {
         pp.allowed_env_keys = Some(vec!["ONLY_THIS".into()]);
         assert!(pp.allows_env_key("ONLY_THIS"));
         assert!(!pp.allows_env_key("MY_APP_FLAG"));
+    }
+
+    #[test]
+    fn insert_process_fd_or_return_keeps_pidfd_alive_on_limit() {
+        let mut caps = CapTable::new();
+        caps.set_max_open_fds(0);
+        let mut policy = ProcPolicy::deny_all();
+        policy.allow_spawn = true;
+        policy.max_children = 1;
+        caps.set_proc_policy(policy);
+
+        // Open a real fd (pipe) to stand in for a pidfd; verify it stays open
+        // and quota stays at 0 when `max_open_fds` rejects insertion.
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: Valid 2-int buffer for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: Fresh fds from `pipe2`.
+        let (r_fd, _w_fd): (OwnedFd, OwnedFd) = unsafe {
+            (
+                std::os::fd::FromRawFd::from_raw_fd(fds[0]),
+                std::os::fd::FromRawFd::from_raw_fd(fds[1]),
+            )
+        };
+        let (err, returned) = caps
+            .insert_process_fd_or_return(r_fd, 12345, Rights::PROC_ALL)
+            .unwrap_err();
+        assert_eq!(err, CapError::FdLimitExceeded);
+        assert_eq!(caps.open_fds.load(Ordering::Relaxed), 0);
+        // Returned `OwnedFd` must still be open (`F_GETFD >= 0`).
+        // SAFETY: `returned` is a live `OwnedFd`.
+        assert!(unsafe { libc::fcntl(returned.as_raw_fd(), libc::F_GETFD) } >= 0);
+
+        // Now allow fds, set `max_children = 0`, and verify `insert_resource_or_return`
+        // also returns the live `OwnedFd` and refunds `open_fds`.
+        caps.set_max_open_fds(8);
+        let mut zero_children = ProcPolicy::deny_all();
+        zero_children.allow_spawn = true;
+        zero_children.max_children = 0;
+        caps.set_proc_policy(zero_children);
+        let (err2, returned2) = caps
+            .insert_process_fd_or_return(returned, 12345, Rights::PROC_ALL)
+            .unwrap_err();
+        assert_eq!(err2, CapError::FdLimitExceeded);
+        assert_eq!(caps.open_fds.load(Ordering::Relaxed), 0);
+        // SAFETY: `returned2` is still a live `OwnedFd`.
+        assert!(unsafe { libc::fcntl(returned2.as_raw_fd(), libc::F_GETFD) } >= 0);
+    }
+
+    #[test]
+    fn take_os_fd_for_close_retains_shared_handle_until_drop() {
+        let mut caps = CapTable::new();
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: Valid 2-int buffer for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: Fresh fds from `pipe2`.
+        let (r_fd, w_fd) = unsafe {
+            (
+                std::os::fd::FromRawFd::from_raw_fd(fds[0]),
+                std::os::fd::FromRawFd::from_raw_fd(fds[1]),
+            )
+        };
+        let h_shared = caps.insert_pipe_fd(r_fd, Rights::FS_READ).unwrap();
+        let h_excl = caps.insert_pipe_fd(w_fd, Rights::FS_WRITE).unwrap();
+
+        // Simulate an in-flight io_uring op holding a clone of `Arc<TrackedFd>`.
+        let inflight = caps.get_stream_fd(h_shared, Rights::FS_READ).unwrap();
+        let outcome = caps.take_os_fd_for_close(h_shared).unwrap();
+        assert!(!outcome.is_socket);
+        let raw = outcome.handle.as_raw_fd();
+        assert!(matches!(outcome.handle, CloseFdHandle::Shared(_)));
+        // Even if the in-flight op completes and drops on another worker first,
+        // `outcome.handle` keeps `raw` open until `outcome` is dropped!
+        drop(inflight);
+        // SAFETY: `outcome.handle` still owns a strong `Arc<TrackedFd>`.
+        assert!(unsafe { libc::fcntl(raw, libc::F_GETFD) } >= 0);
+        drop(outcome);
+
+        // Unshared descriptor returns `Exclusive`.
+        let excl = caps.take_os_fd_for_close(h_excl).unwrap();
+        assert!(matches!(excl.handle, CloseFdHandle::Exclusive(_)));
+    }
+
+    #[test]
+    fn lock_unpoisoned_recovers_after_panic() {
+        let mtx = Arc::new(Mutex::new(41u32));
+        let mtx2 = Arc::clone(&mtx);
+        let _ = std::thread::spawn(move || {
+            let mut g = mtx2.lock().unwrap();
+            *g = 42;
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(mtx.lock().is_err());
+        assert_eq!(*lock_unpoisoned(&mtx), 42);
     }
 }

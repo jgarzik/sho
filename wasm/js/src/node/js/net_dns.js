@@ -20,7 +20,35 @@
     return true;
   }
   function isIPv6(s) {
-    return typeof s === 'string' && s.includes(':') && /^[0-9a-fA-F:.]+$/.test(s);
+    if (typeof s !== 'string' || !s.includes(':')) return false;
+    const zoneIdx = s.indexOf('%');
+    const addr = zoneIdx === -1 ? s : s.slice(0, zoneIdx);
+    const halves = addr.split('::');
+    if (halves.length > 2) return false;
+    const isCompressed = halves.length === 2;
+    const parseGroups = (part, allowV4Tail) => {
+      if (part === '') return 0;
+      const segs = part.split(':');
+      let count = 0;
+      for (let i = 0; i < segs.length; i++) {
+        const seg = segs[i];
+        if (allowV4Tail && i === segs.length - 1 && seg.includes('.')) {
+          if (!isIPv4(seg)) return -1;
+          count += 2;
+        } else if (/^[0-9a-fA-F]{1,4}$/.test(seg)) {
+          count += 1;
+        } else {
+          return -1;
+        }
+      }
+      return count;
+    };
+    const left = parseGroups(halves[0], !isCompressed);
+    if (left < 0) return false;
+    if (!isCompressed) return left === 8;
+    const right = parseGroups(halves[1], true);
+    if (right < 0) return false;
+    return left + right < 8;
   }
   function isIP(s) {
     return isIPv4(s) ? 4 : isIPv6(s) ? 6 : 0;
@@ -93,7 +121,7 @@
       dnsPromises.resolve(hostname, rrtype).then((r) => cb(null, r), (e) => cb(e));
     },
   };
-  const kPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
+  const kPromisifyCustom = internal.kPromisifyCustom;
   dnsModule.lookup[kPromisifyCustom] = (hostname, opts) => dnsLookupPromise(hostname, opts);
   internal.registerBuiltin('dns', () => dnsModule);
   internal.registerBuiltin('dns/promises', () => dnsPromises);
@@ -181,7 +209,7 @@
         }
         this._resetTimeout();
         this.bytesRead += status;
-        this.push(Buffer.from(data));
+        this.push(internal.wrapBuf(data));
         if (!this._closed && !this.destroyed && !this._ended) {
           this._startRecv();
         }

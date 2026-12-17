@@ -680,7 +680,7 @@
 
   // Wire global Web `fetch` transport (HTTP + HTTPS + redirects + AbortSignal).
   internal.fetchTransport = async function fetchTransport(input, init = {}) {
-    const req = input instanceof g.Request ? new g.Request(input, init) : new g.Request(input, init);
+    const req = new g.Request(input, init);
     if (req.signal && req.signal.aborted) throw req.signal.reason;
     let currentUrl = req.url;
     let method = req.method;

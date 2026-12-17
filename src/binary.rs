@@ -2,9 +2,8 @@
 //!
 //! Parses standard binary modules without external WebAssembly crates.
 //! Enforces section ordering, exact section lengths, LEB128 bit-width rules,
-//! and allocation caps. Unimplemented proposals (WasmGC / typed function
-//! references, threads) fail explicitly with
-//! [`DecodeError::UnsupportedFeature`].
+//! and allocation caps. Unimplemented proposals (threads, component model)
+//! fail explicitly with [`DecodeError::UnsupportedFeature`].
 
 use std::fmt;
 
@@ -41,6 +40,9 @@ pub const DEFAULT_MAX_PARAMS: usize = 1_000;
 /// Default cap on results per function signature.
 pub const DEFAULT_MAX_RESULTS: usize = 1_000;
 
+/// Default cap on fields per WasmGC struct type.
+pub const DEFAULT_MAX_STRUCT_FIELDS: usize = 10_000;
+
 /// Default cap on target entries per `br_table` instruction.
 pub const DEFAULT_MAX_BR_TABLE_TARGETS: usize = 10_000;
 
@@ -65,6 +67,7 @@ pub struct DecodeConfig {
     pub max_total_locals: usize,
     pub max_params: usize,
     pub max_results: usize,
+    pub max_struct_fields: usize,
     pub max_br_table_targets: usize,
     pub max_memories: usize,
     pub max_tables: usize,
@@ -81,6 +84,7 @@ impl Default for DecodeConfig {
             max_total_locals: DEFAULT_MAX_TOTAL_LOCALS,
             max_params: DEFAULT_MAX_PARAMS,
             max_results: DEFAULT_MAX_RESULTS,
+            max_struct_fields: DEFAULT_MAX_STRUCT_FIELDS,
             max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
             max_memories: DEFAULT_MAX_MEMORIES,
             max_tables: DEFAULT_MAX_TABLES,
@@ -1341,6 +1345,7 @@ impl<'a> Reader<'a> {
                 max_total_locals: DEFAULT_MAX_TOTAL_LOCALS,
                 max_params: DEFAULT_MAX_PARAMS,
                 max_results: DEFAULT_MAX_RESULTS,
+                max_struct_fields: DEFAULT_MAX_STRUCT_FIELDS,
                 max_br_table_targets: DEFAULT_MAX_BR_TABLE_TARGETS,
                 max_memories: DEFAULT_MAX_MEMORIES,
                 max_tables: DEFAULT_MAX_TABLES,
@@ -1647,7 +1652,9 @@ impl<'a> Reader<'a> {
                 Ok(CompositeType::Func(FuncType { params, results }))
             }
             0x5f => {
-                let fields = self.read_vec(Self::read_field_type)?;
+                let max_fields = self.config.max_struct_fields;
+                let fields =
+                    self.read_vec_bounded(max_fields, "struct fields", Self::read_field_type)?;
                 Ok(CompositeType::Struct(StructType { fields }))
             }
             0x5e => {
@@ -1663,7 +1670,7 @@ impl<'a> Reader<'a> {
         match peek {
             0x50 => {
                 self.pos += 1;
-                let supers = self.read_vec(Self::read_u32)?;
+                let supers = self.read_vec_bounded(1, "sub type supertypes", Self::read_u32)?;
                 let composite = self.read_composite_type()?;
                 Ok(SubType {
                     is_final: false,
@@ -1673,7 +1680,7 @@ impl<'a> Reader<'a> {
             }
             0x4f => {
                 self.pos += 1;
-                let supers = self.read_vec(Self::read_u32)?;
+                let supers = self.read_vec_bounded(1, "sub type supertypes", Self::read_u32)?;
                 let composite = self.read_composite_type()?;
                 Ok(SubType {
                     is_final: true,
@@ -3676,5 +3683,40 @@ mod tests {
             Reader::new(&[0xfb, 0x1e]).read_instr(),
             Ok(Instr::Gc(GcInstr::I31GetU))
         );
+    }
+
+    #[test]
+    fn decode_enforces_max_struct_fields_and_single_supertype() {
+        // Struct type with 3 i32 fields decoded with max_struct_fields = 2 must fail.
+        let mut struct_bytes = Vec::new();
+        struct_bytes.extend_from_slice(&WASM_MAGIC);
+        struct_bytes.extend_from_slice(&WASM_VERSION);
+        // Type section (id=1): 1 type = struct with 3 fields (i32 immut x3)
+        let type_sec = [0x01, 0x5f, 0x03, 0x7f, 0x00, 0x7f, 0x00, 0x7f, 0x00];
+        struct_bytes.push(1);
+        struct_bytes.push(type_sec.len() as u8);
+        struct_bytes.extend_from_slice(&type_sec);
+        let cfg = DecodeConfig {
+            max_struct_fields: 2,
+            ..DecodeConfig::default()
+        };
+        assert!(matches!(
+            decode_module_with_config(&struct_bytes, cfg),
+            Err(DecodeError::LimitExceeded("struct fields"))
+        ));
+
+        // Sub type with 2 supertypes must fail explicitly at decode time.
+        let mut multi_sup = Vec::new();
+        multi_sup.extend_from_slice(&WASM_MAGIC);
+        multi_sup.extend_from_slice(&WASM_VERSION);
+        // Type section: 1 subtype (0x50) with 2 supers (0, 1) and empty struct
+        let sup_sec = [0x01, 0x50, 0x02, 0x00, 0x01, 0x5f, 0x00];
+        multi_sup.push(1);
+        multi_sup.push(sup_sec.len() as u8);
+        multi_sup.extend_from_slice(&sup_sec);
+        assert!(matches!(
+            decode_module(&multi_sup),
+            Err(DecodeError::LimitExceeded("sub type supertypes"))
+        ));
     }
 }

@@ -254,6 +254,7 @@ impl Asm {
     ///
     /// # Panics
     /// Panics if a label is unbound or a displacement overflows `i32`.
+    #[cfg(test)]
     pub fn finish(&mut self) -> &[u8] {
         self.try_finish().expect("valid x64 label fixups")
     }

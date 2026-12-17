@@ -234,10 +234,10 @@ fn stringify_value_rooted(
         // re-interning them. Falls back to `get_property_sym` if a getter or
         // nested `toJSON()` mutates the object's shape mid-traversal.
         let snap_shape = rt.heap.get_object(obj_ref).shape;
-        let shape_props = &rt.shapes.get(snap_shape).props;
+        let shape_props = rt.heap.get_object(obj_ref).own_props_vec(&rt.shapes);
         let mut idx_props: Vec<(u32, SymId, usize, bool)> = Vec::new();
         let mut str_props: Vec<(SymId, usize, bool)> = Vec::with_capacity(shape_props.len());
-        for p in shape_props {
+        for p in &shape_props {
             if p.key.is_symbol() || !p.attrs.enumerable() {
                 continue;
             }
@@ -258,7 +258,10 @@ fn stringify_value_rooted(
             .into_iter()
             .chain(str_props.into_iter().map(|(k, s, a)| (0, k, s, a)))
         {
-            let prop_val = if !is_acc && rt.heap.get_object(obj_ref).shape == snap_shape {
+            let prop_val = if !is_acc
+                && snap_shape != crate::gc::ShapeTable::DICT
+                && rt.heap.get_object(obj_ref).shape == snap_shape
+            {
                 rt.heap.get_object(obj_ref).slots[slot]
             } else {
                 match rt.get_property_sym(val, sym) {

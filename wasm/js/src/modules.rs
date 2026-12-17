@@ -1,6 +1,8 @@
 //! ES6+ Module Graph Loader, Live-Binding Linker, Namespace Builder, and Dynamic `import()`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ast::{ExportDefaultKind, ImportSpecifier, Pattern, Program, Stmt, VarKind};
 use crate::gc::{JsFunction, JsObject, PropertyAttrs};
@@ -189,7 +191,7 @@ fn resolve_spec(rt: &mut Runtime, referrer: Option<&str>, spec: &str) -> String 
 
 fn collect_module_deps(rt: &mut Runtime, spec: &str, prog: &Program) -> Vec<String> {
     let mut deps = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for stmt in &prog.body {
         let raw_src = match stmt {
             Stmt::ImportDecl { source, .. }
@@ -329,12 +331,12 @@ pub fn get_or_build_namespace(rt: &mut Runtime, spec: &str) -> JsResult<GcRef> {
         return Ok(ns);
     }
     let mut names_map = BTreeMap::new();
-    let mut visited_mods = HashSet::new();
+    let mut visited_mods = HashSet::default();
     collect_exported_names_inner(rt, spec, &mut visited_mods, &mut names_map);
 
     let mut entries: Vec<(String, ResolvedExport)> = Vec::new();
     for name in names_map.keys() {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         if let Some(resolved) = resolve_export_inner(rt, spec, name, &mut visited)
             && !matches!(resolved, ResolvedExport::Ambiguous)
         {
@@ -421,14 +423,14 @@ fn link_new_modules_inner(
     inserted_specs: &mut Vec<String>,
 ) -> JsResult<()> {
     // Pass 1: Allocate `JsEnv`, `import.meta`, and export tables for every new module.
-    let mut local_tables: HashMap<String, Vec<ModuleLocalBinding>> = HashMap::new();
+    let mut local_tables: HashMap<String, Vec<ModuleLocalBinding>> = HashMap::default();
     let mut import_maps: HashMap<String, HashMap<String, (String, Option<String>)>> =
-        HashMap::new();
+        HashMap::default();
 
     for spec in order {
         let prog = &parsed[spec];
         let mut locals: Vec<ModuleLocalBinding> = Vec::new();
-        let mut local_idx: HashMap<String, u32> = HashMap::new();
+        let mut local_idx: HashMap<String, u32> = HashMap::default();
         let mut add_local = |name: String, is_const: bool, is_var: bool| -> u32 {
             if let Some(&slot) = local_idx.get(&name) {
                 return slot;
@@ -445,7 +447,7 @@ fn link_new_modules_inner(
         };
 
         // Track imported local names -> (dep_spec, Some(imported_name) | None for namespace).
-        let mut imp_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+        let mut imp_map: HashMap<String, (String, Option<String>)> = HashMap::default();
         for stmt in &prog.body {
             if let Stmt::ImportDecl { specifiers, source } = stmt {
                 let dep = resolve_spec(rt, Some(spec), source);
@@ -526,7 +528,7 @@ fn link_new_modules_inner(
 
         // Build export table & validate no duplicate exported names.
         let mut exports: Vec<(String, ModuleExportTarget)> = Vec::new();
-        let mut export_seen: HashSet<String> = HashSet::new();
+        let mut export_seen: HashSet<String> = HashSet::default();
         let mut star_exports: Vec<String> = Vec::new();
 
         for stmt in &prog.body {
@@ -742,7 +744,7 @@ fn link_new_modules_inner(
             for sp in specifiers {
                 match sp {
                     ImportSpecifier::Default(local) => {
-                        let mut visited = HashSet::new();
+                        let mut visited = HashSet::default();
                         match resolve_export_inner(rt, &dep, "default", &mut visited) {
                             Some(ResolvedExport::Cell(target_env, target_slot)) => {
                                 live_imports.push(ModuleImportBinding {
@@ -767,7 +769,7 @@ fn link_new_modules_inner(
                         }
                     }
                     ImportSpecifier::Named { imported, local } => {
-                        let mut visited = HashSet::new();
+                        let mut visited = HashSet::default();
                         match resolve_export_inner(rt, &dep, imported, &mut visited) {
                             Some(ResolvedExport::Cell(target_env, target_slot)) => {
                                 live_imports.push(ModuleImportBinding {
@@ -889,7 +891,7 @@ fn evaluate_linked_module(rt: &mut Runtime, spec: &str) -> JsResult<()> {
 /// Parses, links, and evaluates an ES module entry point and returns its frozen
 /// Module Namespace Object.
 pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcRef> {
-    let mut parsed = HashMap::new();
+    let mut parsed = HashMap::default();
     let mut order = Vec::new();
     parse_graph(rt, entry_spec, &mut parsed, &mut order)?;
     if !order.is_empty() {

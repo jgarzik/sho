@@ -115,18 +115,74 @@ fn canonicalize_resolved(rt: &Runtime, path: String) -> String {
     crate::node::realpath_via_service(rt, &path).unwrap_or(path)
 }
 
-fn resolve_file_candidate(rt: &Runtime, base: &str) -> Option<String> {
+const MAX_CONDITION_DEPTH: usize = 32;
+
+/// Structured Node.js module resolution error carrying its standard error `code`.
+#[derive(Clone, Debug)]
+pub struct ResolveError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn try_file(rt: &Runtime, base: &str, is_esm: bool) -> Option<String> {
     let norm = normalize_posix_path(base);
     if path_is_file(rt, &norm) {
         return Some(canonicalize_resolved(rt, norm));
     }
-    for ext in [".mjs", ".js", ".cjs", ".json", ".wasm"] {
+    let exts: &[&str] = if is_esm {
+        &[".mjs", ".js", ".cjs", ".json", ".wasm"]
+    } else {
+        &[".js", ".cjs", ".json", ".wasm", ".mjs"]
+    };
+    for ext in exts {
         let cand = format!("{norm}{ext}");
         if path_is_file(rt, &cand) {
             return Some(canonicalize_resolved(rt, cand));
         }
     }
-    for idx in ["index.mjs", "index.js", "index.cjs", "index.json"] {
+    None
+}
+
+fn try_directory(rt: &mut Runtime, dir: &str, conds: &[String], is_esm: bool) -> Option<String> {
+    let norm = normalize_posix_path(dir);
+    let pkg_json_path = if norm == "/" {
+        "/package.json".to_owned()
+    } else {
+        format!("{norm}/package.json")
+    };
+    if let Some(text) = read_text_file(rt, &pkg_json_path) {
+        match resolve_pkg_json_target(rt, &text, ".", conds) {
+            PkgTarget::Resolved(target) => {
+                let rel = target.strip_prefix("./").unwrap_or(&target);
+                let joined = normalize_posix_path(&format!("{norm}/{rel}"));
+                if !is_within_dir(&norm, &joined) {
+                    return None;
+                }
+                if let Some(hit) = try_file(rt, &joined, is_esm) {
+                    return Some(hit);
+                }
+                let idx = format!("{joined}/index");
+                if is_within_dir(&norm, &idx)
+                    && let Some(hit) = try_file(rt, &idx, is_esm)
+                {
+                    return Some(hit);
+                }
+                return None;
+            }
+            PkgTarget::NotExported => {
+                // Enforce `package.json` `"exports"` encapsulation: never fall
+                // through to `main` or `index.*` when `"exports"` is defined.
+                return None;
+            }
+            PkgTarget::NoExportsField => {}
+        }
+    }
+    let indices: &[&str] = if is_esm {
+        &["index.mjs", "index.js", "index.cjs", "index.json"]
+    } else {
+        &["index.js", "index.cjs", "index.json", "index.wasm"]
+    };
+    for idx in indices {
         let cand = if norm == "/" {
             format!("/{idx}")
         } else {
@@ -137,6 +193,25 @@ fn resolve_file_candidate(rt: &Runtime, base: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
+    let mut c = Vec::with_capacity(6);
+    c.push("node".to_owned());
+    c.push(if is_esm {
+        "import".to_owned()
+    } else {
+        "require".to_owned()
+    });
+    if let Some(node) = rt.node.as_ref() {
+        for extra in &node.boot.conditions {
+            if !c.contains(extra) {
+                c.push(extra.clone());
+            }
+        }
+    }
+    c.push("default".to_owned());
+    c
 }
 
 /// Checks whether the nearest ancestor `package.json` sets top-level `"type": "module"`.
@@ -283,60 +358,89 @@ enum PkgTarget {
     NoExportsField,
 }
 
-/// Resolves a package `exports` / `main` entry using JS `JSON.parse` when needed.
+/// Resolves a package `exports` / `main` entry inside `pkg_dir` for `subpath`.
 fn resolve_package_entry(
     rt: &mut Runtime,
     pkg_dir: &str,
     subpath: &str,
-    is_esm_context: bool,
-) -> Option<String> {
+    conds: &[String],
+    is_esm: bool,
+) -> Result<Option<String>, ResolveError> {
     let pkg_json_path = format!("{pkg_dir}/package.json");
     if let Some(text) = read_text_file(rt, &pkg_json_path) {
-        let conds = {
-            let mut c = Vec::new();
-            c.push("node".to_owned());
-            c.push(if is_esm_context {
-                "import".to_owned()
-            } else {
-                "require".to_owned()
-            });
-            if let Some(node) = rt.node.as_ref() {
-                for extra in &node.boot.conditions {
-                    if !c.contains(extra) {
-                        c.push(extra.clone());
-                    }
-                }
-            }
-            c.push("default".to_owned());
-            c
-        };
-        match resolve_pkg_json_target(rt, &text, subpath, &conds) {
+        match resolve_pkg_json_target(rt, &text, subpath, conds) {
             PkgTarget::Resolved(target) => {
                 let rel = target.strip_prefix("./").unwrap_or(&target);
                 let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
                 if !is_within_dir(pkg_dir, &joined) {
-                    return None;
+                    return Err(ResolveError {
+                        code: "ERR_INVALID_PACKAGE_TARGET",
+                        message: format!("Invalid package target '{target}'"),
+                    });
                 }
-                return resolve_file_candidate(rt, &joined);
+                if let Some(hit) = try_file(rt, &joined, is_esm) {
+                    return Ok(Some(hit));
+                }
+                let idx = format!("{joined}/index");
+                if is_within_dir(pkg_dir, &idx)
+                    && let Some(hit) = try_file(rt, &idx, is_esm)
+                {
+                    return Ok(Some(hit));
+                }
+                return Ok(None);
             }
             PkgTarget::NotExported => {
                 // Enforce `package.json` `"exports"` encapsulation: do NOT fall
                 // through to arbitrary files inside the package.
-                return None;
+                return Err(ResolveError {
+                    code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+                    message: format!(
+                        "Package subpath '{subpath}' is not defined by \"exports\" in {pkg_json_path}"
+                    ),
+                });
             }
             PkgTarget::NoExportsField => {}
         }
     }
     if subpath == "." {
-        resolve_file_candidate(rt, pkg_dir)
+        Ok(try_file(rt, pkg_dir, is_esm).or_else(|| try_directory(rt, pkg_dir, conds, is_esm)))
     } else {
         let rel = subpath.strip_prefix("./").unwrap_or(subpath);
         let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
         if !is_within_dir(pkg_dir, &joined) {
+            return Ok(None);
+        }
+        Ok(try_file(rt, &joined, is_esm).or_else(|| try_directory(rt, &joined, conds, is_esm)))
+    }
+}
+
+fn resolve_pkg_imports_target(
+    rt: &mut Runtime,
+    json_text: &str,
+    subpath: &str,
+    conditions: &[String],
+) -> Option<String> {
+    let parsed = match crate::json::parse(rt, json_text) {
+        Ok(v) => v,
+        Err(_) => {
+            rt.pending_exception = JsValue::UNDEFINED;
             return None;
         }
-        resolve_file_candidate(rt, &joined)
+    };
+    let mut rt = rt.shadow_scope();
+    if rt.root(parsed).is_err() {
+        rt.pending_exception = JsValue::UNDEFINED;
+        return None;
     }
+    let sym_imports = rt.interner.intern("imports");
+    let Ok(imports_v) = rt.get_property_sym(parsed, sym_imports) else {
+        rt.pending_exception = JsValue::UNDEFINED;
+        return None;
+    };
+    if imports_v.is_undefined() || imports_v.is_null() {
+        return None;
+    }
+    match_exports_field(&mut rt, imports_v, subpath, conditions)
 }
 
 fn resolve_pkg_json_target(
@@ -352,34 +456,33 @@ fn resolve_pkg_json_target(
             return PkgTarget::NoExportsField;
         }
     };
-    let saved = rt.shadow.sp();
-    let _ = rt.shadow.push(parsed);
-    let result = (|| -> PkgTarget {
-        let sym_exports = rt.interner.intern("exports");
-        let Ok(exports_v) = rt.get_property_sym(parsed, sym_exports) else {
-            rt.pending_exception = JsValue::UNDEFINED;
-            return PkgTarget::NoExportsField;
+    let mut rt = rt.shadow_scope();
+    if rt.root(parsed).is_err() {
+        rt.pending_exception = JsValue::UNDEFINED;
+        return PkgTarget::NoExportsField;
+    }
+    let sym_exports = rt.interner.intern("exports");
+    let Ok(exports_v) = rt.get_property_sym(parsed, sym_exports) else {
+        rt.pending_exception = JsValue::UNDEFINED;
+        return PkgTarget::NoExportsField;
+    };
+    if !exports_v.is_undefined() && !exports_v.is_null() {
+        return match match_exports_field(&mut rt, exports_v, subpath, conditions) {
+            Some(hit) => PkgTarget::Resolved(hit),
+            None => PkgTarget::NotExported,
         };
-        if !exports_v.is_undefined() && !exports_v.is_null() {
-            return match match_exports_field(rt, exports_v, subpath, conditions) {
-                Some(hit) => PkgTarget::Resolved(hit),
-                None => PkgTarget::NotExported,
-            };
+    }
+    if subpath == "." {
+        let sym_main = rt.interner.intern("main");
+        if let Ok(main_v) = rt.get_property_sym(parsed, sym_main)
+            && main_v.is_string()
+            && let Ok(s) = rt.to_string_rust(main_v)
+        {
+            return PkgTarget::Resolved(s);
         }
-        if subpath == "." {
-            let sym_main = rt.interner.intern("main");
-            if let Ok(main_v) = rt.get_property_sym(parsed, sym_main)
-                && main_v.is_string()
-                && let Ok(s) = rt.to_string_rust(main_v)
-            {
-                return PkgTarget::Resolved(s);
-            }
-            rt.pending_exception = JsValue::UNDEFINED;
-        }
-        PkgTarget::NoExportsField
-    })();
-    rt.shadow.pop_to(saved);
-    result
+        rt.pending_exception = JsValue::UNDEFINED;
+    }
+    PkgTarget::NoExportsField
 }
 
 fn match_exports_field(
@@ -397,18 +500,19 @@ fn match_exports_field(
     }
     let r = val.as_object_ref()?;
     let keys = rt.own_enumerable_keys(r).ok()?;
-    let has_subpath_keys = keys
-        .iter()
-        .any(|k| k.to_rust_string_lossy().starts_with('.'));
+    let has_subpath_keys = keys.iter().any(|k| {
+        let s = k.to_rust_string_lossy();
+        s.starts_with('.') || s.starts_with('#')
+    });
     if has_subpath_keys {
         // Exact match first
         let sym_sub = rt.interner.intern(subpath);
         if rt.has_own_property(r, sym_sub)
             && let Ok(target) = rt.get_property_sym(val, sym_sub)
         {
-            return match_condition_target(rt, target, conditions);
+            return match_condition_target(rt, target, conditions, 0);
         }
-        // Wildcard pattern match (`./*`): prefer the most specific key
+        // Wildcard pattern match (`./*` or `#*`): prefer the most specific key
         // (longest prefix before `*`, tie-breaking by longest total key),
         // matching Node.js `PATTERN_KEY_COMPARE`.
         let mut wildcard_matches: Vec<(usize, usize, String, String)> = Vec::new();
@@ -427,7 +531,7 @@ fn match_exports_field(
         for (_, _, ks, star) in wildcard_matches {
             let sym_k = rt.interner.intern(&ks);
             if let Ok(target) = rt.get_property_sym(val, sym_k)
-                && let Some(resolved) = match_condition_target(rt, target, conditions)
+                && let Some(resolved) = match_condition_target(rt, target, conditions, 0)
             {
                 return Some(resolved.replace('*', &star));
             }
@@ -435,12 +539,20 @@ fn match_exports_field(
         return None;
     }
     if subpath == "." {
-        return match_condition_target(rt, val, conditions);
+        return match_condition_target(rt, val, conditions, 0);
     }
     None
 }
 
-fn match_condition_target(rt: &mut Runtime, val: JsValue, conditions: &[String]) -> Option<String> {
+fn match_condition_target(
+    rt: &mut Runtime,
+    val: JsValue,
+    conditions: &[String],
+    depth: usize,
+) -> Option<String> {
+    if depth >= MAX_CONDITION_DEPTH {
+        return None;
+    }
     if val.is_string() {
         return rt.to_string_rust(val).ok();
     }
@@ -448,7 +560,7 @@ fn match_condition_target(rt: &mut Runtime, val: JsValue, conditions: &[String])
     if let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind {
         let elems = elems.clone();
         for e in elems {
-            if let Some(hit) = match_condition_target(rt, e, conditions) {
+            if let Some(hit) = match_condition_target(rt, e, conditions, depth + 1) {
                 return Some(hit);
             }
         }
@@ -460,7 +572,7 @@ fn match_condition_target(rt: &mut Runtime, val: JsValue, conditions: &[String])
         if conditions.iter().any(|c| c == &ks) {
             let sym_k = rt.interner.intern(&ks);
             if let Ok(sub) = rt.get_property_sym(val, sym_k)
-                && let Some(hit) = match_condition_target(rt, sub, conditions)
+                && let Some(hit) = match_condition_target(rt, sub, conditions, depth + 1)
             {
                 return Some(hit);
             }
@@ -486,6 +598,144 @@ fn split_package_specifier(spec: &str) -> (&str, String) {
     }
 }
 
+/// Maximum recursive specifier resolution depth for cyclic `package.json` `"imports"`.
+const MAX_RESOLVE_DEPTH: usize = 32;
+
+/// Unified Node.js CJS & ESM module specifier resolver handling built-ins,
+/// package `#imports`, relative/absolute paths, and `node_modules` packages
+/// with strict `package.json` `"exports"` encapsulation.
+pub fn resolve_module(
+    rt: &mut Runtime,
+    request: &str,
+    parent_dir: &str,
+    is_esm: bool,
+) -> Result<String, ResolveError> {
+    resolve_module_inner(rt, request, parent_dir, is_esm, 0)
+}
+
+fn resolve_module_inner(
+    rt: &mut Runtime,
+    request: &str,
+    parent_dir: &str,
+    is_esm: bool,
+    depth: usize,
+) -> Result<String, ResolveError> {
+    if depth >= MAX_RESOLVE_DEPTH {
+        return Err(ResolveError {
+            code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            message: format!("Package import recursion limit exceeded for '{request}'"),
+        });
+    }
+    if request.starts_with("node:") {
+        return Ok(request.to_owned());
+    }
+    if is_builtin_module(request) {
+        return Ok(format!("node:{request}"));
+    }
+    let spec = strip_file_url(request);
+    let base_dir = if parent_dir.is_empty() {
+        rt.node
+            .as_ref()
+            .map(|n| n.cwd.clone())
+            .unwrap_or_else(|| "/".to_owned())
+    } else {
+        normalize_posix_path(parent_dir)
+    };
+    let conds = build_conditions(rt, is_esm);
+
+    // 1. Package `#imports` (walks ancestor `package.json` with strict `is_within_dir` confinement).
+    if spec.starts_with('#') {
+        let mut cur = base_dir.clone();
+        for _ in 0..64 {
+            let pkg_path = if cur == "/" {
+                "/package.json".to_owned()
+            } else {
+                format!("{cur}/package.json")
+            };
+            if let Some(text) = read_text_file(rt, &pkg_path) {
+                if let Some(target) = resolve_pkg_imports_target(rt, &text, &spec, &conds) {
+                    if target.starts_with("./")
+                        || target.starts_with("../")
+                        || target.starts_with('/')
+                    {
+                        let rel = target.strip_prefix("./").unwrap_or(&target);
+                        let joined = normalize_posix_path(&format!("{cur}/{rel}"));
+                        if !is_within_dir(&cur, &joined) {
+                            return Err(ResolveError {
+                                code: "ERR_INVALID_PACKAGE_TARGET",
+                                message: format!("Invalid package import target '{target}'"),
+                            });
+                        }
+                        if let Some(hit) = try_file(rt, &joined, is_esm) {
+                            return Ok(hit);
+                        }
+                    } else {
+                        // Package `#imports` can remap to a bare dependency or built-in.
+                        return resolve_module_inner(rt, &target, &cur, is_esm, depth + 1);
+                    }
+                }
+                break;
+            }
+            if cur == "/" || cur == "." {
+                break;
+            }
+            cur = dirname_posix(&cur).to_owned();
+        }
+        return Err(ResolveError {
+            code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            message: format!("Package import specifier '{request}' is not defined"),
+        });
+    }
+
+    // 2. Relative or absolute filesystem path.
+    if spec == "."
+        || spec == ".."
+        || spec.starts_with('/')
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+    {
+        let joined = if spec.starts_with('/') {
+            normalize_posix_path(&spec)
+        } else if base_dir == "/" {
+            normalize_posix_path(&format!("/{spec}"))
+        } else {
+            normalize_posix_path(&format!("{base_dir}/{spec}"))
+        };
+        if let Some(hit) =
+            try_file(rt, &joined, is_esm).or_else(|| try_directory(rt, &joined, &conds, is_esm))
+        {
+            return Ok(hit);
+        }
+        return Err(ResolveError {
+            code: "MODULE_NOT_FOUND",
+            message: format!("Cannot find module '{request}'"),
+        });
+    }
+
+    // 3. Bare package specifier -> walk ancestor `node_modules`.
+    let (pkg_name, subpath) = split_package_specifier(&spec);
+    let mut cur = base_dir;
+    for _ in 0..64 {
+        let pkg_dir = if cur == "/" {
+            format!("/node_modules/{pkg_name}")
+        } else {
+            format!("{cur}/node_modules/{pkg_name}")
+        };
+        if let Some(found) = resolve_package_entry(rt, &pkg_dir, &subpath, &conds, is_esm)? {
+            return Ok(found);
+        }
+        if cur == "/" || cur == "." {
+            break;
+        }
+        cur = dirname_posix(&cur).to_owned();
+    }
+
+    Err(ResolveError {
+        code: "MODULE_NOT_FOUND",
+        message: format!("Cannot find module '{request}'"),
+    })
+}
+
 /// Resolves an ESM import specifier in Node mode (`rt.node.is_some()`).
 pub fn resolve_node_esm_specifier(
     rt: &mut Runtime,
@@ -506,22 +756,22 @@ pub fn resolve_node_esm_specifier(
         return spec;
     }
 
-    // Relative or absolute filesystem path.
+    let base_dir = ref_path
+        .as_deref()
+        .filter(|p| p.starts_with('/'))
+        .map(dirname_posix)
+        .or_else(|| rt.node.as_ref().map(|n| n.cwd.as_str()))
+        .unwrap_or("/")
+        .to_owned();
+
+    // Check pre-registered relative in-memory modules first.
     if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
         let joined = if spec.starts_with('/') {
             normalize_posix_path(&spec)
+        } else if base_dir == "/" {
+            normalize_posix_path(&format!("/{spec}"))
         } else {
-            let base_dir = ref_path
-                .as_deref()
-                .filter(|p| p.starts_with('/'))
-                .map(dirname_posix)
-                .or_else(|| rt.node.as_ref().map(|n| n.cwd.as_str()))
-                .unwrap_or("/");
-            if base_dir == "/" {
-                normalize_posix_path(&format!("/{spec}"))
-            } else {
-                normalize_posix_path(&format!("{base_dir}/{spec}"))
-            }
+            normalize_posix_path(&format!("{base_dir}/{spec}"))
         };
         if rt.module_sources.contains_key(&joined) || rt.module_records.contains_key(&joined) {
             return joined;
@@ -532,37 +782,10 @@ pub fn resolve_node_esm_specifier(
                 return cand;
             }
         }
-        if let Some(found) = resolve_file_candidate(rt, &joined) {
-            return found;
-        }
-        return joined;
+        return resolve_module(rt, raw_spec, &base_dir, true).unwrap_or(joined);
     }
 
-    // Bare package specifier -> walk ancestor `node_modules`.
-    let (pkg_name, subpath) = split_package_specifier(&spec);
-    let mut dir = ref_path
-        .as_deref()
-        .filter(|p| p.starts_with('/'))
-        .map(dirname_posix)
-        .or_else(|| rt.node.as_ref().map(|n| n.cwd.as_str()))
-        .unwrap_or("/")
-        .to_owned();
-    for _ in 0..64 {
-        let pkg_dir = if dir == "/" {
-            format!("/node_modules/{pkg_name}")
-        } else {
-            format!("{dir}/node_modules/{pkg_name}")
-        };
-        if let Some(found) = resolve_package_entry(rt, &pkg_dir, &subpath, true) {
-            return found;
-        }
-        if dir == "/" || dir == "." {
-            break;
-        }
-        dir = dirname_posix(&dir).to_owned();
-    }
-
-    spec
+    resolve_module(rt, raw_spec, &base_dir, true).unwrap_or(spec)
 }
 
 /// Synthesizes an already-evaluated `ModuleRecord` from a JS value (used for
@@ -573,11 +796,8 @@ pub fn synthesize_evaluated_module_record(
     default_val: JsValue,
     expose_named_props: bool,
 ) -> JsResult<()> {
-    let saved = rt.shadow.sp();
-    if rt.shadow.push(default_val).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
+    let mut rt = rt.shadow_scope();
+    rt.root(default_val)?;
 
     let mut entries: Vec<(String, JsValue)> = vec![("default".to_owned(), default_val)];
     if expose_named_props
@@ -591,7 +811,7 @@ pub fn synthesize_evaluated_module_record(
             }
             let sym = rt.interner.intern(&ks);
             if let Ok(v) = rt.get_property_sym(default_val, sym) {
-                if rt.shadow.push(v).is_none() {
+                if rt.root(v).is_err() {
                     break;
                 }
                 entries.push((ks, v));
@@ -600,7 +820,7 @@ pub fn synthesize_evaluated_module_record(
     }
 
     let env = rt.alloc_env(None, entries.len());
-    let _ = rt.shadow.push(JsValue::from_object(env));
+    rt.root(JsValue::from_env(env))?;
     let mut exports = Vec::with_capacity(entries.len());
     let mut env_names: Vec<(SymId, bool)> = Vec::with_capacity(entries.len());
     for (idx, (name, val)) in entries.into_iter().enumerate() {
@@ -615,7 +835,7 @@ pub fn synthesize_evaluated_module_record(
     }
 
     let meta_ref = rt.alloc_object_with_proto(None);
-    let _ = rt.shadow.push(JsValue::from_object(meta_ref));
+    rt.root(JsValue::from_object(meta_ref))?;
     let url_str = if spec.starts_with('/') {
         crate::modules::path_to_file_url_string(spec)
     } else {
@@ -641,7 +861,6 @@ pub fn synthesize_evaluated_module_record(
             entry_slot: None,
         },
     );
-    rt.shadow.pop_to(saved);
     Ok(())
 }
 

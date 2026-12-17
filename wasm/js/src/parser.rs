@@ -1296,8 +1296,7 @@ impl Parser {
         let mut constructor = None;
         let mut elems = Vec::new();
         // Track declared private names: name -> (is_static, PrivateDecl)
-        let mut priv_decls: std::collections::HashMap<String, (bool, u8)> =
-            std::collections::HashMap::new();
+        let mut priv_decls: crate::fxhash::FxHashMap<String, (bool, u8)> = Default::default();
         let mut err = None;
         while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
             if self.eat(&TokenKind::Semi) {
@@ -2986,7 +2985,10 @@ fn validate_function_early_errors(
         }
     }
     if is_arrow || is_strict || !is_simple {
-        let mut seen = std::collections::HashSet::with_capacity(param_names.len());
+        let mut seen = crate::fxhash::FxHashSet::with_capacity_and_hasher(
+            param_names.len(),
+            Default::default(),
+        );
         for n in &param_names {
             if !seen.insert(n.as_str()) {
                 return Err(format!("SyntaxError: duplicate parameter name `{n}`"));

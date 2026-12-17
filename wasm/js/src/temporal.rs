@@ -2511,6 +2511,149 @@ pub fn call_temporal_native(
     args: &[JsValue],
     is_construct: bool,
 ) -> JsResult<JsValue> {
+    match func {
+        TemporalFn::ValueOfForbidden
+        | TemporalFn::DateToTemporalInstant
+        | TemporalFn::NowTimeZoneId
+        | TemporalFn::NowInstant
+        | TemporalFn::NowZonedDateTimeISO
+        | TemporalFn::NowPlainDateTimeISO
+        | TemporalFn::NowPlainDateISO
+        | TemporalFn::NowPlainTimeISO
+        | TemporalFn::InstantCtor
+        | TemporalFn::InstantFrom
+        | TemporalFn::InstantFromEpochMs
+        | TemporalFn::InstantFromEpochNs
+        | TemporalFn::InstantCompare
+        | TemporalFn::InstantEpochMs
+        | TemporalFn::InstantEpochNs
+        | TemporalFn::InstantAdd
+        | TemporalFn::InstantSubtract
+        | TemporalFn::InstantUntil
+        | TemporalFn::InstantSince
+        | TemporalFn::InstantRound
+        | TemporalFn::InstantEquals
+        | TemporalFn::InstantToString
+        | TemporalFn::InstantToZonedDateTimeISO => {
+            call_temporal_now_and_instant(rt, func, this_arg, args, is_construct)
+        }
+        TemporalFn::DurationCtor
+        | TemporalFn::DurationFrom
+        | TemporalFn::DurationCompare
+        | TemporalFn::DurationGetField(_)
+        | TemporalFn::DurationSign
+        | TemporalFn::DurationBlank
+        | TemporalFn::DurationNegated
+        | TemporalFn::DurationAbs
+        | TemporalFn::DurationWith
+        | TemporalFn::DurationAdd
+        | TemporalFn::DurationSubtract
+        | TemporalFn::DurationRound
+        | TemporalFn::DurationTotal
+        | TemporalFn::DurationToString => {
+            call_temporal_duration(rt, func, this_arg, args, is_construct)
+        }
+        TemporalFn::PlainDateCtor
+        | TemporalFn::PlainDateFrom
+        | TemporalFn::PlainDateCompare
+        | TemporalFn::PlainDateGet(_)
+        | TemporalFn::PlainDateWith
+        | TemporalFn::PlainDateAdd
+        | TemporalFn::PlainDateSubtract
+        | TemporalFn::PlainDateUntil
+        | TemporalFn::PlainDateSince
+        | TemporalFn::PlainDateEquals
+        | TemporalFn::PlainDateToPlainDateTime
+        | TemporalFn::PlainDateToPlainYearMonth
+        | TemporalFn::PlainDateToPlainMonthDay
+        | TemporalFn::PlainDateToZonedDateTime
+        | TemporalFn::PlainDateToString => {
+            call_temporal_plain_date(rt, func, this_arg, args, is_construct)
+        }
+        TemporalFn::PlainTimeCtor
+        | TemporalFn::PlainTimeFrom
+        | TemporalFn::PlainTimeCompare
+        | TemporalFn::PlainTimeGet(_)
+        | TemporalFn::PlainTimeWith
+        | TemporalFn::PlainTimeAdd
+        | TemporalFn::PlainTimeSubtract
+        | TemporalFn::PlainTimeUntil
+        | TemporalFn::PlainTimeSince
+        | TemporalFn::PlainTimeRound
+        | TemporalFn::PlainTimeEquals
+        | TemporalFn::PlainTimeToString => {
+            call_temporal_plain_time(rt, func, this_arg, args, is_construct)
+        }
+        TemporalFn::PlainDateTimeCtor
+        | TemporalFn::PlainDateTimeFrom
+        | TemporalFn::PlainDateTimeCompare
+        | TemporalFn::PlainDateTimeGet(_)
+        | TemporalFn::PlainDateTimeWith
+        | TemporalFn::PlainDateTimeWithPlainTime
+        | TemporalFn::PlainDateTimeAdd
+        | TemporalFn::PlainDateTimeSubtract
+        | TemporalFn::PlainDateTimeUntil
+        | TemporalFn::PlainDateTimeSince
+        | TemporalFn::PlainDateTimeRound
+        | TemporalFn::PlainDateTimeEquals
+        | TemporalFn::PlainDateTimeToPlainDate
+        | TemporalFn::PlainDateTimeToPlainTime
+        | TemporalFn::PlainDateTimeToZonedDateTime
+        | TemporalFn::PlainDateTimeToString => {
+            call_temporal_plain_date_time(rt, func, this_arg, args, is_construct)
+        }
+        TemporalFn::PlainYearMonthCtor
+        | TemporalFn::PlainYearMonthFrom
+        | TemporalFn::PlainYearMonthCompare
+        | TemporalFn::PlainYearMonthGet(_)
+        | TemporalFn::PlainYearMonthWith
+        | TemporalFn::PlainYearMonthAdd
+        | TemporalFn::PlainYearMonthSubtract
+        | TemporalFn::PlainYearMonthUntil
+        | TemporalFn::PlainYearMonthSince
+        | TemporalFn::PlainYearMonthEquals
+        | TemporalFn::PlainYearMonthToPlainDate
+        | TemporalFn::PlainYearMonthToString
+        | TemporalFn::PlainMonthDayCtor
+        | TemporalFn::PlainMonthDayFrom
+        | TemporalFn::PlainMonthDayGet(_)
+        | TemporalFn::PlainMonthDayWith
+        | TemporalFn::PlainMonthDayEquals
+        | TemporalFn::PlainMonthDayToPlainDate
+        | TemporalFn::PlainMonthDayToString => {
+            call_temporal_year_month_day(rt, func, this_arg, args, is_construct)
+        }
+        TemporalFn::ZonedDateTimeCtor
+        | TemporalFn::ZonedDateTimeFrom
+        | TemporalFn::ZonedDateTimeCompare
+        | TemporalFn::ZonedDateTimeGet(_)
+        | TemporalFn::ZonedDateTimeWith
+        | TemporalFn::ZonedDateTimeWithPlainTime
+        | TemporalFn::ZonedDateTimeWithTimeZone
+        | TemporalFn::ZonedDateTimeAdd
+        | TemporalFn::ZonedDateTimeSubtract
+        | TemporalFn::ZonedDateTimeUntil
+        | TemporalFn::ZonedDateTimeSince
+        | TemporalFn::ZonedDateTimeRound
+        | TemporalFn::ZonedDateTimeStartOfDay
+        | TemporalFn::ZonedDateTimeEquals
+        | TemporalFn::ZonedDateTimeToInstant
+        | TemporalFn::ZonedDateTimeToPlainDate
+        | TemporalFn::ZonedDateTimeToPlainTime
+        | TemporalFn::ZonedDateTimeToPlainDateTime
+        | TemporalFn::ZonedDateTimeToString => {
+            call_temporal_zoned_date_time(rt, func, this_arg, args, is_construct)
+        }
+    }
+}
+
+fn call_temporal_now_and_instant(
+    rt: &mut Runtime,
+    func: TemporalFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
     match func {
         TemporalFn::ValueOfForbidden => {
@@ -2818,7 +2961,19 @@ pub fn call_temporal_native(
             ))
         }
 
-        // ---- Temporal.Duration ----
+        _ => unreachable!("unexpected TemporalFn in call_temporal_now_and_instant"),
+    }
+}
+
+fn call_temporal_duration(
+    rt: &mut Runtime,
+    func: TemporalFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         TemporalFn::DurationCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Temporal.Duration requires 'new'");
@@ -3098,7 +3253,19 @@ pub fn call_temporal_native(
             Ok(rt.alloc_string(format_duration(d)))
         }
 
-        // ---- Temporal.PlainDate ----
+        _ => unreachable!("unexpected TemporalFn in call_temporal_duration"),
+    }
+}
+
+fn call_temporal_plain_date(
+    rt: &mut Runtime,
+    func: TemporalFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         TemporalFn::PlainDateCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Temporal.PlainDate requires 'new'");
@@ -3304,7 +3471,19 @@ pub fn call_temporal_native(
             Ok(rt.alloc_string(format_plain_date(d)))
         }
 
-        // ---- Temporal.PlainTime ----
+        _ => unreachable!("unexpected TemporalFn in call_temporal_plain_date"),
+    }
+}
+
+fn call_temporal_plain_time(
+    rt: &mut Runtime,
+    func: TemporalFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         TemporalFn::PlainTimeCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Temporal.PlainTime requires 'new'");
@@ -3456,7 +3635,19 @@ pub fn call_temporal_native(
             Ok(rt.alloc_string(format_plain_time(t)))
         }
 
-        // ---- Temporal.PlainDateTime ----
+        _ => unreachable!("unexpected TemporalFn in call_temporal_plain_time"),
+    }
+}
+
+fn call_temporal_plain_date_time(
+    rt: &mut Runtime,
+    func: TemporalFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         TemporalFn::PlainDateTimeCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Temporal.PlainDateTime requires 'new'");
@@ -3721,7 +3912,19 @@ pub fn call_temporal_native(
             Ok(rt.alloc_string(format!("{}T{}", format_plain_date(d), format_plain_time(t))))
         }
 
-        // ---- Temporal.PlainYearMonth ----
+        _ => unreachable!("unexpected TemporalFn in call_temporal_plain_date_time"),
+    }
+}
+
+fn call_temporal_year_month_day(
+    rt: &mut Runtime,
+    func: TemporalFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         TemporalFn::PlainYearMonthCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Temporal.PlainYearMonth requires 'new'");
@@ -4059,7 +4262,19 @@ pub fn call_temporal_native(
             Ok(rt.alloc_string(format!("{m:02}-{d:02}")))
         }
 
-        // ---- Temporal.ZonedDateTime ----
+        _ => unreachable!("unexpected TemporalFn in call_temporal_year_month_day"),
+    }
+}
+
+fn call_temporal_zoned_date_time(
+    rt: &mut Runtime,
+    func: TemporalFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         TemporalFn::ZonedDateTimeCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Temporal.ZonedDateTime requires 'new'");
@@ -4377,6 +4592,7 @@ pub fn call_temporal_native(
             let base = format_instant(epoch_ns, offset_ns, false);
             Ok(rt.alloc_string(format!("{base}[{tz_id}]")))
         }
+        _ => unreachable!("unexpected TemporalFn in call_temporal_zoned_date_time"),
     }
 }
 

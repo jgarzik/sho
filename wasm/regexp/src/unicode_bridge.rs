@@ -1,13 +1,13 @@
 //! Cross-module WebAssembly ABI bridge to `shomado_unicode.wasm`.
 //!
-//! When compiled for `wasm32-unknown-unknown`, functions are imported directly
-//! from the peer `"unicode"` module linked in the same `shoken` `Store`. When
-//! compiled natively (for unit tests), this module delegates directly to the
-//! `shomado-unicode` crate's identical `u_*` functions.
+//! On `wasm32-unknown-unknown`, functions are imported directly from the peer
+//! `"unicode"` module linked in the same `shoken` `Store`. On native targets,
+//! this module calls `shomado_unicode`'s pure Rust query functions directly
+//! with zero `thread_local!` state or staging marshalling.
 
 use crate::unicode::CharSet;
 
-/// Resolved Unicode property result from `shomado_unicode.wasm`.
+/// Resolved Unicode property result from `shomado_unicode`.
 #[derive(Clone, Debug)]
 pub enum UnicodeProp {
     CodePoints(CharSet),
@@ -33,13 +33,6 @@ unsafe extern "C" {
     fn u_simple_case_fold(cp: i32) -> i32;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-use shomado_unicode::{
-    u_lookup_staged, u_name_reset, u_name_write_u64, u_prop_range_count, u_prop_range_packed,
-    u_simple_case_fold, u_str_prop_cp_range_count, u_str_prop_cp_range_packed,
-    u_str_prop_seq_count, u_str_prop_seq_cp, u_str_prop_seq_len,
-};
-
 #[inline]
 pub fn simple_case_fold(cp: u32) -> u32 {
     if cp < 0x80 {
@@ -51,19 +44,25 @@ pub fn simple_case_fold(cp: u32) -> u32 {
     }
     #[cfg(target_arch = "wasm32")]
     unsafe {
-        u_simple_case_fold(cp as i32) as u32
+        let Ok(cp_i32) = i32::try_from(cp) else {
+            return cp;
+        };
+        u_simple_case_fold(cp_i32) as u32
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        u_simple_case_fold(cp as i32) as u32
+        shomado_unicode::simple_case_fold(cp)
     }
 }
 
-fn stage_name(expr: &str) {
+#[cfg(target_arch = "wasm32")]
+fn stage_name(expr: &str) -> bool {
     let bytes = expr.as_bytes();
-    #[cfg(target_arch = "wasm32")]
+    let Ok(cap) = i32::try_from(bytes.len()) else {
+        return false;
+    };
     unsafe {
-        u_name_reset(bytes.len() as i32);
+        u_name_reset(cap);
         for chunk in bytes.chunks(8) {
             let mut word: u64 = 0;
             for (i, &b) in chunk.iter().enumerate() {
@@ -72,44 +71,24 @@ fn stage_name(expr: &str) {
             u_name_write_u64(word, chunk.len() as i32);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        u_name_reset(bytes.len() as i32);
-        for chunk in bytes.chunks(8) {
-            let mut word: u64 = 0;
-            for (i, &b) in chunk.iter().enumerate() {
-                word |= u64::from(b) << (i * 8);
-            }
-            u_name_write_u64(word, chunk.len() as i32);
-        }
-    }
+    true
 }
 
-/// Resolves an ECMAScript `\p{...}` / `\P{...}` property expression via `shomado_unicode.wasm`.
+/// Resolves an ECMAScript `\p{...}` / `\P{...}` property expression.
+#[cfg(target_arch = "wasm32")]
 pub fn lookup_unicode_property(expr: &str, v_mode: bool) -> Option<UnicodeProp> {
-    if expr.is_empty() || !expr.is_ascii() {
+    if expr.is_empty() || !expr.is_ascii() || !stage_name(expr) {
         return None;
     }
-    stage_name(expr);
-    #[cfg(target_arch = "wasm32")]
     let raw_id = unsafe { u_lookup_staged(i32::from(v_mode)) };
-    #[cfg(not(target_arch = "wasm32"))]
-    let raw_id = u_lookup_staged(i32::from(v_mode));
-
     if raw_id == -1 {
         return None;
     }
     if raw_id >= 0 {
-        #[cfg(target_arch = "wasm32")]
         let count = unsafe { u_prop_range_count(raw_id) };
-        #[cfg(not(target_arch = "wasm32"))]
-        let count = u_prop_range_count(raw_id);
         let mut ranges = Vec::with_capacity(count.max(0) as usize);
         for i in 0..count {
-            #[cfg(target_arch = "wasm32")]
             let packed = unsafe { u_prop_range_packed(raw_id, i) } as u64;
-            #[cfg(not(target_arch = "wasm32"))]
-            let packed = u_prop_range_packed(raw_id, i) as u64;
             let lo = (packed & 0xFFFF_FFFF) as u32;
             let hi = (packed >> 32) as u32;
             ranges.push((lo, hi));
@@ -119,35 +98,20 @@ pub fn lookup_unicode_property(expr: &str, v_mode: bool) -> Option<UnicodeProp> 
 
     // String property (raw_id <= -2 -> sid = -(raw_id + 2)).
     let sid = -(raw_id + 2);
-    #[cfg(target_arch = "wasm32")]
     let cp_count = unsafe { u_str_prop_cp_range_count(sid) };
-    #[cfg(not(target_arch = "wasm32"))]
-    let cp_count = u_str_prop_cp_range_count(sid);
     let mut ranges = Vec::with_capacity(cp_count.max(0) as usize);
     for i in 0..cp_count {
-        #[cfg(target_arch = "wasm32")]
         let packed = unsafe { u_str_prop_cp_range_packed(sid, i) } as u64;
-        #[cfg(not(target_arch = "wasm32"))]
-        let packed = u_str_prop_cp_range_packed(sid, i) as u64;
         ranges.push(((packed & 0xFFFF_FFFF) as u32, (packed >> 32) as u32));
     }
 
-    #[cfg(target_arch = "wasm32")]
     let seq_count = unsafe { u_str_prop_seq_count(sid) };
-    #[cfg(not(target_arch = "wasm32"))]
-    let seq_count = u_str_prop_seq_count(sid);
     let mut strings = Vec::with_capacity(seq_count.max(0) as usize);
     for i in 0..seq_count {
-        #[cfg(target_arch = "wasm32")]
         let slen = unsafe { u_str_prop_seq_len(sid, i) };
-        #[cfg(not(target_arch = "wasm32"))]
-        let slen = u_str_prop_seq_len(sid, i);
         let mut seq = Vec::with_capacity(slen.max(0) as usize);
         for p in 0..slen {
-            #[cfg(target_arch = "wasm32")]
             let cp = unsafe { u_str_prop_seq_cp(sid, i, p) };
-            #[cfg(not(target_arch = "wasm32"))]
-            let cp = u_str_prop_seq_cp(sid, i, p);
             if cp >= 0 {
                 seq.push(cp as u32);
             }
@@ -159,4 +123,26 @@ pub fn lookup_unicode_property(expr: &str, v_mode: bool) -> Option<UnicodeProp> 
         chars: CharSet { ranges },
         strings,
     })
+}
+
+/// Resolves an ECMAScript `\p{...}` / `\P{...}` property expression directly via `shomado_unicode`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn lookup_unicode_property(expr: &str, v_mode: bool) -> Option<UnicodeProp> {
+    match shomado_unicode::lookup_property(expr, v_mode)? {
+        shomado_unicode::PropertyId::CodePoint(id) => Some(UnicodeProp::CodePoints(CharSet {
+            ranges: shomado_unicode::prop_ranges(id).to_vec(),
+        })),
+        shomado_unicode::PropertyId::Strings(sid) => {
+            let ranges = shomado_unicode::str_prop_cp_ranges(sid).to_vec();
+            let seq_count = shomado_unicode::str_prop_seq_count(sid);
+            let mut strings = Vec::with_capacity(seq_count);
+            for idx in 0..seq_count {
+                strings.push(shomado_unicode::str_prop_seq(sid, idx).to_vec());
+            }
+            Some(UnicodeProp::Strings {
+                chars: CharSet { ranges },
+                strings,
+            })
+        }
+    }
 }

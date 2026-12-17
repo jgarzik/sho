@@ -89,8 +89,8 @@ standalone `shomado` crates):
   cache), `wasm/streams`, Web IDL bindings coordinating JS wrapper identity and
   GC roots (unlocking JS-driven DOM/CSS WPT and `scripted_*.dat` parser
   suites), and same-origin multi-realm shared-heap support (`iframe` /
-  `DOMParser`, deferred from Stages 1–5 while `shojs` uses single-realm +
-  `ShadowRealm` isolation until `node:vm`).
+  `DOMParser`, deferred while `shojs` uses single-realm, `node:vm`, and
+  `ShadowRealm` isolation).
 - **`websho` browser controller and protocol:** Browsing contexts,
   site-per-process navigation, CSP, permissions, and a dedicated high-speed
   WebSocket + Protocol Buffers control protocol (defined by versioned `.proto`

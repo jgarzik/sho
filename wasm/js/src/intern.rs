@@ -5,6 +5,7 @@
 //! `valueOf`, `message`, `name`) avoid string hashing and comparisons.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use crate::fxhash::FxHashMap;
 use crate::js_string::JsString;
@@ -149,8 +150,8 @@ const WELL_KNOWN: &[&str] = &[
 /// Arena-backed string interner mapping canonical WTF-8 bytes (UTF-8 superset
 /// preserving lone UTF-16 surrogates losslessly) to dense [`SymId`]s.
 pub struct Interner {
-    entries: Vec<Vec<u8>>,
-    map: FxHashMap<Vec<u8>, SymId>,
+    entries: Vec<Rc<[u8]>>,
+    map: FxHashMap<Rc<[u8]>, SymId>,
 }
 
 impl Default for Interner {
@@ -207,9 +208,9 @@ impl Interner {
         }
         let id = SymId(self.entries.len() as u32);
         debug_assert!(!id.is_symbol());
-        let owned = bytes.to_vec();
-        self.entries.push(owned.clone());
-        self.map.insert(owned, id);
+        let rc: Rc<[u8]> = Rc::from(bytes);
+        self.entries.push(Rc::clone(&rc));
+        self.map.insert(rc, id);
         id
     }
 
@@ -225,8 +226,9 @@ impl Interner {
         }
         let id = SymId(self.entries.len() as u32);
         debug_assert!(!id.is_symbol());
-        self.entries.push(wtf8.clone());
-        self.map.insert(wtf8, id);
+        let rc: Rc<[u8]> = Rc::from(wtf8.into_boxed_slice());
+        self.entries.push(Rc::clone(&rc));
+        self.map.insert(rc, id);
         id
     }
 

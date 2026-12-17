@@ -5534,3 +5534,213 @@ fn external_review_finding_5_fatal_import_callback_trap_terminates_domain() {
         outcome.result
     );
 }
+
+#[test]
+fn wasm_unicode_and_regexp_abi_parity_handles_and_bounds() {
+    use shoken::{Imports, Store};
+
+    let mut store = Store::new(InstanceConfig::default());
+    let u_inst = store
+        .instantiate(unicode_wasm_module(), &Imports::new())
+        .expect("instantiate shomado_unicode.wasm");
+    let mut rx_imports = Imports::new();
+    rx_imports.add_instance("unicode", &store, u_inst);
+    let rx_inst = store
+        .instantiate(regexp_wasm_module(), &rx_imports)
+        .expect("instantiate shomado_regexp.wasm");
+
+    let call_u = |store: &mut Store, name: &str, args: &[Val]| -> Vec<Val> {
+        store
+            .call(u_inst, name, args)
+            .unwrap_or_else(|e| panic!("unicode.{name} failed: {e:?}"))
+    };
+    let call_rx = |store: &mut Store, name: &str, args: &[Val]| -> Vec<Val> {
+        store
+            .call(rx_inst, name, args)
+            .unwrap_or_else(|e| panic!("regexp.{name} failed: {e:?}"))
+    };
+
+    // 1. Unicode WASM ABI: verify valid lookup and that 0x1_0000 never truncates to 0.
+    let stage_u_name = |store: &mut Store, s: &str| {
+        let bytes = s.as_bytes();
+        call_u(store, "u_name_reset", &[Val::I32(bytes.len() as i32)]);
+        for chunk in bytes.chunks(8) {
+            let mut word = 0u64;
+            for (i, &b) in chunk.iter().enumerate() {
+                word |= u64::from(b) << (i * 8);
+            }
+            call_u(
+                store,
+                "u_name_write_u64",
+                &[Val::I64(word as i64), Val::I32(chunk.len() as i32)],
+            );
+        }
+    };
+    stage_u_name(&mut store, "ASCII");
+    let Val::I32(ascii_id) = call_u(&mut store, "u_lookup_staged", &[Val::I32(0)])[0] else {
+        panic!("expected i32");
+    };
+    assert!(ascii_id >= 0);
+    assert_eq!(
+        call_u(&mut store, "u_prop_range_count", &[Val::I32(ascii_id)])[0],
+        Val::I32(1)
+    );
+    assert_eq!(
+        call_u(
+            &mut store,
+            "u_prop_range_count",
+            &[Val::I32(ascii_id + 0x1_0000)]
+        )[0],
+        Val::I32(0)
+    );
+    assert_eq!(
+        call_u(
+            &mut store,
+            "u_prop_range_packed",
+            &[Val::I32(ascii_id + 0x1_0000), Val::I32(0)]
+        )[0],
+        Val::I64(-1)
+    );
+    assert_eq!(
+        call_u(&mut store, "u_is_id_start", &[Val::I32('π' as i32)])[0],
+        Val::I32(1)
+    );
+    assert_eq!(
+        call_u(&mut store, "u_is_id_start", &[Val::I32(-1)])[0],
+        Val::I32(0)
+    );
+
+    // 2. RegExp WASM ABI: positive i64 generational handles, stale/double-free safety, slot reuse.
+    let stage_rx = |store: &mut Store, which: i32, s: &str| {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        assert_eq!(
+            call_rx(
+                store,
+                "rx_buf_reset",
+                &[Val::I32(which), Val::I32(units.len() as i32)]
+            )[0],
+            Val::I32(0)
+        );
+        for chunk in units.chunks(4) {
+            let mut word = 0u64;
+            for (i, &u) in chunk.iter().enumerate() {
+                word |= u64::from(u) << (i * 16);
+            }
+            assert_eq!(
+                call_rx(
+                    store,
+                    "rx_buf_write_u64",
+                    &[
+                        Val::I32(which),
+                        Val::I64(word as i64),
+                        Val::I32(chunk.len() as i32)
+                    ]
+                )[0],
+                Val::I32(0)
+            );
+        }
+    };
+
+    stage_rx(&mut store, 0, "(?<w>\\w+)-\\k<w>");
+    stage_rx(&mut store, 1, "i");
+    let Val::I64(h1) = call_rx(&mut store, "rx_compile", &[])[0] else {
+        panic!("expected i64 handle");
+    };
+    assert_eq!(h1, 1i64 << 32); // generation 1, slot 0
+    assert_eq!(call_rx(&mut store, "rx_live_count", &[])[0], Val::I32(1));
+
+    stage_rx(&mut store, 2, "Foo-foo");
+    assert_eq!(
+        call_rx(
+            &mut store,
+            "rx_exec",
+            &[Val::I64(h1), Val::I32(0), Val::I32(0)]
+        )[0],
+        Val::I32(1)
+    );
+    stage_rx(&mut store, 2, "nope");
+    assert_eq!(
+        call_rx(
+            &mut store,
+            "rx_exec",
+            &[Val::I64(h1), Val::I32(0), Val::I32(0)]
+        )[0],
+        Val::I32(0)
+    );
+
+    // Free once -> 0; double-free -> ERR_INVALID_HANDLE (-1).
+    assert_eq!(
+        call_rx(&mut store, "rx_free", &[Val::I64(h1)])[0],
+        Val::I32(0)
+    );
+    assert_eq!(
+        call_rx(&mut store, "rx_free", &[Val::I64(h1)])[0],
+        Val::I32(-1)
+    );
+    assert_eq!(call_rx(&mut store, "rx_live_count", &[])[0], Val::I32(0));
+
+    // Reuse slot 0 -> generation 2; stale h1 free must NOT touch h2!
+    stage_rx(&mut store, 0, "bar");
+    stage_rx(&mut store, 1, "");
+    let Val::I64(h2) = call_rx(&mut store, "rx_compile", &[])[0] else {
+        panic!("expected i64 handle");
+    };
+    assert_eq!(h2, 2i64 << 32);
+    assert_eq!(
+        call_rx(&mut store, "rx_free", &[Val::I64(h1)])[0],
+        Val::I32(-1)
+    );
+    assert_eq!(call_rx(&mut store, "rx_live_count", &[])[0], Val::I32(1));
+    stage_rx(&mut store, 2, "bar");
+    assert_eq!(
+        call_rx(
+            &mut store,
+            "rx_exec",
+            &[Val::I64(h2), Val::I32(0), Val::I32(0)]
+        )[0],
+        Val::I32(1)
+    );
+    assert_eq!(
+        call_rx(
+            &mut store,
+            "rx_exec",
+            &[Val::I64(h1), Val::I32(0), Val::I32(0)]
+        )[0],
+        Val::I32(-1)
+    );
+
+    // Syntax error returns ERR_SYNTAX (-3) with populated diagnostic string.
+    stage_rx(&mut store, 0, "(unclosed");
+    stage_rx(&mut store, 1, "");
+    assert_eq!(call_rx(&mut store, "rx_compile", &[])[0], Val::I64(-3));
+    let Val::I32(err_len) = call_rx(&mut store, "rx_error_len", &[])[0] else {
+        panic!("expected i32");
+    };
+    assert!(err_len > 0);
+}
+
+#[test]
+fn js_regexp_handle_limit_reclaims_ephemeral_and_throws_range_error_when_live() {
+    let out = eval_one(
+        r#"
+        // 1. Creating > 4096 ephemeral RegExps succeeds because GC reclaims handles on limit pressure.
+        let ephemeralHits = 0;
+        for (let i = 0; i < 4500; i++) {
+            if (new RegExp("a" + (i & 7)).test("a3")) ephemeralHits++;
+        }
+
+        // 2. Retaining > 4096 live RegExps triggers a RangeError (distinct from SyntaxError).
+        const live = [];
+        let limitErrName = "";
+        try {
+            for (let i = 0; i < 4200; i++) {
+                live.push(new RegExp("x" + i));
+            }
+        } catch (e) {
+            limitErrName = e.name;
+        }
+        JSON.stringify([ephemeralHits > 500, live.length <= 4096, limitErrName]);
+        "#,
+    );
+    assert_eq!(out, r#"[true,true,"RangeError"]"#);
+}

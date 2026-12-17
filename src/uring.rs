@@ -10,8 +10,8 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::memory::{MmapRegion, Prot};
@@ -253,10 +253,15 @@ impl IoUring {
     /// Creates a new `io_uring` with `IORING_SETUP_SINGLE_ISSUER |
     /// IORING_SETUP_DEFER_TASKRUN` bound to the calling thread.
     pub fn new(entries: u32) -> io::Result<Self> {
+        Self::new_with_flags(
+            entries,
+            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
+        )
+    }
+
+    fn new_with_flags(entries: u32, flags: u32) -> io::Result<Self> {
         let mut params = IoUringParams {
-            flags: IORING_SETUP_SINGLE_ISSUER
-                | IORING_SETUP_DEFER_TASKRUN
-                | IORING_SETUP_TASKRUN_FLAG,
+            flags,
             ..IoUringParams::default()
         };
         // SAFETY: `io_uring_setup` syscall with valid pointer to zeroed `IoUringParams`.
@@ -272,7 +277,7 @@ impl IoUring {
         }
         // SAFETY: Kernel returned a fresh valid file descriptor.
         let owned_fd = unsafe { OwnedFd::from_raw_fd(ret as RawFd) };
-        let raw_fd = owned_fd.as_raw_fd();
+        let borrowed_fd = owned_fd.as_fd();
 
         let sq_ring_sz = params.sq_off.array as usize
             + (params.sq_entries as usize) * std::mem::size_of::<u32>();
@@ -286,19 +291,25 @@ impl IoUring {
             sq_ring_sz
         };
         let sq_ring =
-            MmapRegion::map_shared_fd(raw_fd, IORING_OFF_SQ_RING, sq_map_len, Prot::ReadWrite)
+            MmapRegion::map_shared_fd(borrowed_fd, IORING_OFF_SQ_RING, sq_map_len, Prot::ReadWrite)
                 .map_err(|e| io::Error::other(e.to_string()))?;
         let cq_ring = if single_mmap {
             None
         } else {
             Some(
-                MmapRegion::map_shared_fd(raw_fd, IORING_OFF_CQ_RING, cq_ring_sz, Prot::ReadWrite)
-                    .map_err(|e| io::Error::other(e.to_string()))?,
+                MmapRegion::map_shared_fd(
+                    borrowed_fd,
+                    IORING_OFF_CQ_RING,
+                    cq_ring_sz,
+                    Prot::ReadWrite,
+                )
+                .map_err(|e| io::Error::other(e.to_string()))?,
             )
         };
         let sqes_len = (params.sq_entries as usize) * std::mem::size_of::<IoUringSqe>();
-        let sqes = MmapRegion::map_shared_fd(raw_fd, IORING_OFF_SQES, sqes_len, Prot::ReadWrite)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let sqes =
+            MmapRegion::map_shared_fd(borrowed_fd, IORING_OFF_SQES, sqes_len, Prot::ReadWrite)
+                .map_err(|e| io::Error::other(e.to_string()))?;
 
         let sq_mask = unsafe {
             *(sq_ring
@@ -1017,35 +1028,76 @@ thread_local! {
     static WAKE_RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
 }
 
+/// Cross-thread fallback sender ring created without `IORING_SETUP_SINGLE_ISSUER`
+/// so wakeups still succeed during thread-local destruction or when per-thread
+/// ring allocation hits `RLIMIT_MEMLOCK` / `EMFILE`.
+struct SharedWakeRing(IoUring);
+
+// SAFETY: Created with `flags = 0` (no `IORING_SETUP_SINGLE_ISSUER`), and all
+// access is serialized through the enclosing `Mutex`.
+unsafe impl Send for SharedWakeRing {}
+
+static FALLBACK_WAKE_RING: OnceLock<Option<Mutex<SharedWakeRing>>> = OnceLock::new();
+
+fn submit_msg_ring_wakeup(ring: &mut IoUring, target_fd: RawFd, code: u32, tag: u64) -> bool {
+    let pushed = if ring.push_msg_ring(target_fd, code, tag, 1).is_ok() {
+        true
+    } else {
+        let _ = ring.submit();
+        ring.drain_cqes(|_| {});
+        ring.push_msg_ring(target_fd, code, tag, 1).is_ok()
+    };
+    if !pushed {
+        return false;
+    }
+    if ring.submit_and_wait(1).is_err() {
+        ring.drain_cqes(|_| {});
+        return false;
+    }
+    let mut delivered = false;
+    ring.drain_cqes(|cqe| {
+        if cqe.res >= 0 || cqe.res == -libc::EOVERFLOW || cqe.res == -libc::EBUSY {
+            delivered = true;
+        }
+    });
+    delivered
+}
+
 /// Sends a lockless `IORING_OP_MSG_RING` wakeup CQE `(res = code, user_data = tag)`
-/// to `target_fd` from the calling thread's cached sender ring.
+/// to `target_fd` from the calling thread's cached sender ring (falling back to a
+/// shared process-wide sender ring if TLS is unavailable or ring setup fails).
 ///
-/// Ignores transient target CQ overflow (`-EOVERFLOW` / `-EBUSY`) because a
-/// saturated target CQ already guarantees the target will wake immediately.
-pub(crate) fn send_msg_ring_wakeup(target_fd: RawFd, code: u32, tag: u64) {
-    let _ = WAKE_RING.try_with(|cell| {
-        let mut slot = cell.borrow_mut();
+/// Returns `true` when the wakeup was delivered (or the target CQ is already
+/// overflowing/busy, which guarantees immediate wakeup).
+pub(crate) fn send_msg_ring_wakeup(target_fd: RawFd, code: u32, tag: u64) -> bool {
+    let tls_result = WAKE_RING.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return None;
+        };
         let ring = match slot.as_mut() {
             Some(r) => r,
             None => {
                 let Ok(r) = IoUring::new(8) else {
-                    return;
+                    return None;
                 };
                 slot.insert(r)
             }
         };
-        let pushed = if ring.push_msg_ring(target_fd, code, tag, 1).is_ok() {
-            true
-        } else {
-            let _ = ring.submit();
-            ring.drain_cqes(|_| {});
-            ring.push_msg_ring(target_fd, code, tag, 1).is_ok()
-        };
-        if pushed {
-            let _ = ring.submit_and_wait(1);
-            ring.drain_cqes(|_| {});
-        }
+        Some(submit_msg_ring_wakeup(ring, target_fd, code, tag))
     });
+    if let Ok(Some(delivered)) = tls_result {
+        return delivered;
+    }
+    let fallback = FALLBACK_WAKE_RING.get_or_init(|| {
+        IoUring::new_with_flags(8, 0)
+            .ok()
+            .map(|r| Mutex::new(SharedWakeRing(r)))
+    });
+    if let Some(mtx) = fallback {
+        let mut guard = mtx.lock().unwrap_or_else(|p| p.into_inner());
+        return submit_msg_ring_wakeup(&mut guard.0, target_fd, code, tag);
+    }
+    false
 }
 
 #[cfg(test)]

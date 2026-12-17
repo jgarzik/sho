@@ -172,7 +172,7 @@ pub struct Dom {
     pub observers: BTreeMap<NodeId, VecDeque<Record>>,
     observer_bytes: usize,
     pub reactions: VecDeque<(NodeId, NodeId)>,
-    pub slot_changes: Vec<NodeId>,
+    pub slot_changes: VecDeque<NodeId>,
     pub changes: VecDeque<NodeId>,
     pub revision: u64,
 }
@@ -197,7 +197,7 @@ impl Dom {
             observers: BTreeMap::new(),
             observer_bytes: 0,
             reactions: VecDeque::new(),
-            slot_changes: Vec::new(),
+            slot_changes: VecDeque::new(),
             changes: VecDeque::new(),
             revision: 0,
         }
@@ -1412,7 +1412,7 @@ impl Dom {
                 if self.slot_changes.len() < MAX_SLOT_CHANGES
                     && !self.slot_changes.contains(&slot_id)
                 {
-                    self.slot_changes.push(slot_id);
+                    self.slot_changes.push_back(slot_id);
                 }
                 self.changed(0);
             }
@@ -1796,7 +1796,10 @@ mod tests {
         d.insert(host, t, 0)?;
         assert_eq!(d.assigned_slot(t)?, html_slot);
         assert_eq!(d.flat_children(html_slot)?, [t]);
-        assert_eq!(d.slot_changes, [html_slot]);
+        assert_eq!(
+            d.slot_changes.iter().copied().collect::<Vec<_>>(),
+            [html_slot]
+        );
         assert_eq!(
             d.event_path(html_slot, true)?,
             [(html_slot, html_slot), (root, html_slot), (host, host)]

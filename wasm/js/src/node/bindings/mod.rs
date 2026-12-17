@@ -1,0 +1,1351 @@
+//! Native Rust host bindings for the opt-in `shojs` Node.js / Web runtime.
+//!
+//! All capabilities flow through `sho.ring_enter` (`OP_FS_*`, `OP_NET_*`,
+//! `OP_DNS_RESOLVE`, `OP_PROC_*`, `OP_IO_CLOSE`, `OP_RANDOM_BYTES`, `OP_TIMEOUT`)
+//! and the `shojs` pure-Rust `HostServiceBroker` IPC channel. Nothing here adds
+//! external crate dependencies or ambient authority.
+
+mod encoding;
+mod fs;
+mod net;
+mod proc;
+mod svc;
+mod vm;
+
+use encoding::{b_decode_bytes, b_encode_string, b_random_bytes, b_random_fill};
+use fs::{
+    b_fs_close_sync, b_fs_fstat_sync, b_fs_fsync_sync, b_fs_mkdir_sync, b_fs_open_sync,
+    b_fs_read_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_sync, b_fs_rename_sync,
+    b_fs_stat_async, b_fs_stat_sync, b_fs_unlink_sync, b_fs_write_async, b_fs_write_file_sync,
+    b_fs_write_sync,
+};
+use net::{
+    b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
+    b_net_listen, b_net_recv, b_net_send, b_net_set_opt, b_net_shutdown, decode_sockaddr_wire_one,
+};
+use proc::{b_proc_kill, b_proc_run_sync, b_proc_spawn, b_proc_wait_async, b_proc_wait_sync};
+use svc::{
+    b_crypto_cipher, b_crypto_dh, b_crypto_hash, b_crypto_hkdf, b_crypto_hmac, b_crypto_keygen,
+    b_crypto_pbkdf2, b_crypto_scrypt, b_crypto_sign, b_crypto_verify, b_fs_is_dir_writable,
+    b_fs_realpath_sync, b_os_info, b_tls_client_new, b_tls_close, b_tls_feed, b_tls_server_new,
+    b_worker_parent_post, b_worker_post, b_worker_set_handler, b_worker_set_ref, b_worker_spawn,
+    b_worker_terminate, b_zlib_close, b_zlib_feed, b_zlib_op, b_zlib_open,
+};
+use vm::{
+    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_resolve_module,
+    b_set_node_hooks, b_vm_run_in_context, b_vm_run_in_this_context,
+};
+
+use crate::ext::{HostClassOps, HostPropDescriptor, HostPropResult};
+use crate::gc::{
+    ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
+};
+use crate::host::{
+    GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_READ, RING_EBUFFER_TOO_SMALL, RING_ECANCELED,
+    RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM,
+    RING_MORE, host_clock_now_ms, host_ring_submit_one,
+};
+use crate::node::{
+    EVT_WORKER_ERR, EVT_WORKER_EXIT, EVT_WORKER_MSG, ImmediateEntry, PendingAsyncOp, SVC_CHDIR,
+    StatRecord, arm_ipc_recv_with_size, normalize_posix_path,
+};
+use crate::runtime::{Runtime, TimerEntry};
+use crate::typed_array::typed_array_live_len;
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
+
+// ---------------------------------------------------------------------------
+// Helpers: Byte views, Uint8Array allocation, error creation
+// ---------------------------------------------------------------------------
+
+pub(crate) fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
+    let len = data.len();
+    let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
+    ab_obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
+        data,
+        max_byte_length: len,
+        resizable: false,
+        detached: false,
+        wasm_memory: None,
+    }));
+    let ab_ref = rt.heap.alloc_object(ab_obj);
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(JsValue::from_object(ab_ref)).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let proto = rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()];
+    let mut ta_obj = JsObject::new_ordinary(Some(proto));
+    ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
+        buffer: ab_ref,
+        kind: TypedArrayKind::Uint8,
+        byte_offset: 0,
+        length: len,
+        auto_length: false,
+    }));
+    let ta_ref = rt.heap.alloc_object(ta_obj);
+    rt.shadow.pop_to(saved);
+    Ok(JsValue::from_object(ta_ref))
+}
+
+/// Extracts a byte slice copy from a `TypedArray`, `DataView`, `ArrayBuffer`,
+/// `SharedArrayBuffer`, or UTF-8 string.
+pub(crate) fn extract_bytes(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
+    if let Some(r) = val.as_object_ref() {
+        match &rt.heap.get_object(r).kind {
+            ObjectKind::TypedArray(ta) => {
+                let ta = **ta;
+                let Some(len) = typed_array_live_len(&rt.heap, ta) else {
+                    return Ok(Vec::new());
+                };
+                let byte_len = len * ta.kind.elem_size();
+                let start = ta.byte_offset;
+                let end = start + byte_len;
+                let bytes = match &rt.heap.get_object(ta.buffer).kind {
+                    ObjectKind::ArrayBuffer(ab) if !ab.detached && end <= ab.data.len() => {
+                        ab.data[start..end].to_vec()
+                    }
+                    ObjectKind::SharedArrayBuffer(sab) if end <= sab.data.len() => {
+                        sab.data[start..end].to_vec()
+                    }
+                    _ => Vec::new(),
+                };
+                return Ok(bytes);
+            }
+            ObjectKind::DataView(dv) => {
+                let dv = **dv;
+                let bytes = match &rt.heap.get_object(dv.buffer).kind {
+                    ObjectKind::ArrayBuffer(ab) if !ab.detached => {
+                        let end = if dv.auto_length {
+                            ab.data.len()
+                        } else {
+                            (dv.byte_offset + dv.byte_length).min(ab.data.len())
+                        };
+                        ab.data[dv.byte_offset.min(end)..end].to_vec()
+                    }
+                    ObjectKind::SharedArrayBuffer(sab) => {
+                        let end = if dv.auto_length {
+                            sab.data.len()
+                        } else {
+                            (dv.byte_offset + dv.byte_length).min(sab.data.len())
+                        };
+                        sab.data[dv.byte_offset.min(end)..end].to_vec()
+                    }
+                    _ => Vec::new(),
+                };
+                return Ok(bytes);
+            }
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => return Ok(ab.data.clone()),
+            ObjectKind::SharedArrayBuffer(sab) => return Ok(sab.data.clone()),
+            _ => {}
+        }
+    }
+    if val.is_string() {
+        return Ok(rt.to_string_rust(val)?.into_bytes());
+    }
+    rt.throw_type_error("Expected Buffer, TypedArray, ArrayBuffer, or string");
+    Err(JsThrow)
+}
+
+/// Copies `src` bytes into a JS `TypedArray`/`ArrayBuffer` starting at `offset`.
+pub(super) fn write_into_js_bytes(
+    rt: &mut Runtime,
+    target: JsValue,
+    offset: usize,
+    src: &[u8],
+) -> JsResult<usize> {
+    let Some(r) = target.as_object_ref() else {
+        rt.throw_type_error("Expected Uint8Array or Buffer");
+        return Err(JsThrow);
+    };
+    let (buf_ref, base, cap) = match &rt.heap.get_object(r).kind {
+        ObjectKind::TypedArray(ta) => {
+            let ta = **ta;
+            let len = typed_array_live_len(&rt.heap, ta).unwrap_or(0);
+            (ta.buffer, ta.byte_offset, len * ta.kind.elem_size())
+        }
+        ObjectKind::ArrayBuffer(ab) if !ab.detached => (r, 0, ab.data.len()),
+        ObjectKind::SharedArrayBuffer(sab) => (r, 0, sab.data.len()),
+        _ => {
+            rt.throw_type_error("Expected Uint8Array or Buffer");
+            return Err(JsThrow);
+        }
+    };
+    if offset >= cap {
+        return Ok(0);
+    }
+    let n = src.len().min(cap - offset);
+    let start = base + offset;
+    match &mut rt.heap.get_object_mut(buf_ref).kind {
+        ObjectKind::ArrayBuffer(ab) if !ab.detached && start + n <= ab.data.len() => {
+            ab.data[start..start + n].copy_from_slice(&src[..n]);
+        }
+        ObjectKind::SharedArrayBuffer(sab) if start + n <= sab.data.len() => {
+            sab.data[start..start + n].copy_from_slice(&src[..n]);
+        }
+        _ => {}
+    }
+    Ok(n)
+}
+
+/// Extracts the real positive Linux `errno` from `cqe.aux` when present,
+/// preserving synthetic negative `RING_*` status codes when `cqe.aux == 0`
+/// (such as capability sandbox denials).
+#[inline]
+pub(super) fn cqe_err(cqe: GuestCqe) -> i32 {
+    if cqe.aux > 0
+        && matches!(
+            cqe.status,
+            RING_EIO | RING_EPERM | RING_ECLOSED | RING_EINVAL | RING_ECANCELED | RING_ENOENT
+        )
+    {
+        cqe.aux as i32
+    } else {
+        cqe.status
+    }
+}
+
+pub(crate) fn ring_status_to_code(status: i32) -> (&'static str, &'static str) {
+    match status {
+        // Negative `sho.ring_enter` status codes
+        RING_ENOENT => ("ENOENT", "no such file or directory"),
+        RING_EPERM => ("EACCES", "permission denied"),
+        RING_EINVAL => ("EINVAL", "invalid argument"),
+        RING_ECLOSED => ("EBADF", "bad file descriptor"),
+        RING_ECANCELED => ("ECANCELED", "operation canceled"),
+        RING_ELIMIT => ("EMFILE", "resource limit exceeded"),
+        RING_EFAULT => ("EFAULT", "bad address"),
+        RING_EBUFFER_TOO_SMALL => ("ERANGE", "buffer too small"),
+        RING_EIO => ("EIO", "i/o error"),
+        // Positive Linux errnos returned by `cqe_err` / `cqe_to_errno` / `NodeState::fs_*`
+        1 => ("EPERM", "operation not permitted"),
+        2 => ("ENOENT", "no such file or directory"),
+        4 => ("EINTR", "interrupted system call"),
+        5 => ("EIO", "i/o error"),
+        9 => ("EBADF", "bad file descriptor"),
+        11 => ("EAGAIN", "resource temporarily unavailable"),
+        12 => ("ENOMEM", "not enough memory"),
+        13 => ("EACCES", "permission denied"),
+        14 => ("EFAULT", "bad address"),
+        17 => ("EEXIST", "file already exists"),
+        18 => ("EXDEV", "cross-device link not permitted"),
+        20 => ("ENOTDIR", "not a directory"),
+        21 => ("EISDIR", "illegal operation on a directory"),
+        22 => ("EINVAL", "invalid argument"),
+        24 => ("EMFILE", "too many open files"),
+        28 => ("ENOSPC", "no space left on device"),
+        32 => ("EPIPE", "broken pipe"),
+        36 => ("ENAMETOOLONG", "name too long"),
+        39 => ("ENOTEMPTY", "directory not empty"),
+        40 => ("ELOOP", "too many symbolic links encountered"),
+        98 => ("EADDRINUSE", "address already in use"),
+        99 => ("EADDRNOTAVAIL", "address not available"),
+        103 => ("ECONNABORTED", "software caused connection abort"),
+        104 => ("ECONNRESET", "connection reset by peer"),
+        107 => ("ENOTCONN", "socket is not connected"),
+        110 => ("ETIMEDOUT", "connection timed out"),
+        111 => ("ECONNREFUSED", "connection refused"),
+        113 => ("EHOSTUNREACH", "host is unreachable"),
+        125 => ("ECANCELED", "operation canceled"),
+        _ => ("EIO", "i/o error"),
+    }
+}
+
+pub(super) fn make_sys_error(
+    rt: &mut Runtime,
+    status: i32,
+    syscall: &str,
+    path: Option<&str>,
+) -> JsResult<JsValue> {
+    let (code, desc) = ring_status_to_code(status);
+    let msg = match path {
+        Some(p) => format!("{code}: {desc}, {syscall} '{p}'"),
+        None => format!("{code}: {desc}, {syscall}"),
+    };
+    let err_val = rt.alloc_error(rt.intrinsics.error_proto, "Error", &msg);
+    let err_ref = err_val.as_object_ref().unwrap();
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(err_val).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let sym_code = rt.interner.intern("code");
+    let code_val = rt.alloc_string(code.to_owned());
+    rt.define_own_data_property(err_ref, sym_code, code_val, PropertyAttrs::DATA_DEFAULT);
+    let sym_errno = rt.interner.intern("errno");
+    rt.define_own_data_property(
+        err_ref,
+        sym_errno,
+        JsValue::from_i32(status),
+        PropertyAttrs::DATA_DEFAULT,
+    );
+    let sym_sys = rt.interner.intern("syscall");
+    let sys_val = rt.alloc_string(syscall.to_owned());
+    rt.define_own_data_property(err_ref, sym_sys, sys_val, PropertyAttrs::DATA_DEFAULT);
+    if let Some(p) = path {
+        let sym_path = rt.interner.intern("path");
+        let p_val = rt.alloc_string(p.to_owned());
+        rt.define_own_data_property(err_ref, sym_path, p_val, PropertyAttrs::DATA_DEFAULT);
+    }
+    rt.shadow.pop_to(saved);
+    Ok(err_val)
+}
+
+pub(super) fn throw_sys_error(
+    rt: &mut Runtime,
+    status: i32,
+    syscall: &str,
+    path: Option<&str>,
+) -> JsThrow {
+    if let Ok(err) = make_sys_error(rt, status, syscall, path) {
+        rt.pending_exception = err;
+    }
+    JsThrow
+}
+
+pub(super) fn throw_msg_error(rt: &mut Runtime, msg: &str) -> JsThrow {
+    let err_val = rt.alloc_error(rt.intrinsics.error_proto, "Error", msg);
+    rt.pending_exception = err_val;
+    JsThrow
+}
+
+pub(super) fn set_prop(rt: &mut Runtime, obj: GcRef, name: &str, val: JsValue) {
+    let sym = rt.interner.intern(name);
+    rt.define_own_data_property(obj, sym, val, PropertyAttrs::DATA_DEFAULT);
+}
+
+pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<JsValue> {
+    let obj = rt.alloc_ordinary_object();
+    let r = obj.as_object_ref().unwrap();
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(obj).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    set_prop(rt, r, "dev", JsValue::from_number(st.dev as f64));
+    set_prop(rt, r, "ino", JsValue::from_number(st.ino as f64));
+    set_prop(rt, r, "mode", JsValue::from_number(f64::from(st.mode)));
+    set_prop(rt, r, "nlink", JsValue::from_number(f64::from(st.nlink)));
+    set_prop(rt, r, "uid", JsValue::from_number(f64::from(st.uid)));
+    set_prop(rt, r, "gid", JsValue::from_number(f64::from(st.gid)));
+    set_prop(rt, r, "size", JsValue::from_number(st.size as f64));
+    set_prop(
+        rt,
+        r,
+        "blksize",
+        JsValue::from_number(f64::from(st.blksize)),
+    );
+    set_prop(rt, r, "blocks", JsValue::from_number(st.blocks as f64));
+    let atime_ms = (st.atime_sec as f64) * 1000.0 + f64::from(st.atime_nsec) / 1e6;
+    let mtime_ms = (st.mtime_sec as f64) * 1000.0 + f64::from(st.mtime_nsec) / 1e6;
+    let btime_ms = if st.btime_sec > 0 {
+        (st.btime_sec as f64) * 1000.0 + f64::from(st.btime_nsec) / 1e6
+    } else {
+        mtime_ms
+    };
+    set_prop(rt, r, "atimeMs", JsValue::from_number(atime_ms));
+    set_prop(rt, r, "mtimeMs", JsValue::from_number(mtime_ms));
+    set_prop(rt, r, "ctimeMs", JsValue::from_number(mtime_ms));
+    set_prop(rt, r, "birthtimeMs", JsValue::from_number(btime_ms));
+    rt.shadow.pop_to(saved);
+    Ok(obj)
+}
+
+pub(super) fn arg_str(rt: &mut Runtime, args: &[JsValue], idx: usize) -> JsResult<String> {
+    rt.to_string_rust(args.get(idx).copied().unwrap_or(JsValue::UNDEFINED))
+}
+
+pub(super) fn arg_f64(
+    rt: &mut Runtime,
+    args: &[JsValue],
+    idx: usize,
+    default: f64,
+) -> JsResult<f64> {
+    match args.get(idx).copied() {
+        None => Ok(default),
+        Some(v) if v.is_undefined() => Ok(default),
+        Some(v) => rt.to_number(v),
+    }
+}
+
+pub(super) fn arg_u32(
+    rt: &mut Runtime,
+    args: &[JsValue],
+    idx: usize,
+    default: u32,
+) -> JsResult<u32> {
+    let n = arg_f64(rt, args, idx, f64::from(default))?;
+    if !n.is_finite() || n < 0.0 {
+        Ok(default)
+    } else {
+        Ok(n as u32)
+    }
+}
+
+pub(super) fn arg_bool(rt: &Runtime, args: &[JsValue], idx: usize) -> bool {
+    args.get(idx).copied().is_some_and(|v| rt.to_boolean(v))
+}
+
+pub(super) fn resolve_abs_path(rt: &Runtime, raw: &str) -> String {
+    let cwd = rt.node.as_ref().map_or("/", |n| n.cwd.as_str());
+    if raw.starts_with('/') {
+        normalize_posix_path(raw)
+    } else if cwd == "/" {
+        normalize_posix_path(&format!("/{raw}"))
+    } else {
+        normalize_posix_path(&format!("{cwd}/{raw}"))
+    }
+}
+
+pub(super) fn resolve_cap_for_js(
+    rt: &mut Runtime,
+    raw: &str,
+    syscall: &str,
+) -> JsResult<(u32, String, String)> {
+    let abs = resolve_abs_path(rt, raw);
+    let res = match rt.node.as_ref() {
+        Some(node) => node.resolve_dir_cap(&abs),
+        None => Err(RING_EPERM),
+    };
+    match res {
+        Ok((dir_h, rel)) => Ok((dir_h, rel, abs)),
+        Err(code) => Err(throw_sys_error(rt, code, syscall, Some(raw))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HostObject `process.env` live proxy (exercises `HostClassOps::get_own_property`)
+// ---------------------------------------------------------------------------
+
+fn env_hook_get(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+    _receiver: JsValue,
+) -> JsResult<HostPropResult<JsValue>> {
+    let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
+        return Ok(HostPropResult::NotHandled);
+    };
+    let val = rt.node.as_ref().and_then(|n| n.env.get(&k).cloned());
+    match val {
+        Some(v) => Ok(HostPropResult::Handled(rt.alloc_string(v))),
+        None => Ok(HostPropResult::NotHandled),
+    }
+}
+
+fn env_hook_set(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+    value: JsValue,
+    _receiver: JsValue,
+    _strict: bool,
+) -> JsResult<HostPropResult<bool>> {
+    let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
+        return Ok(HostPropResult::NotHandled);
+    };
+    let v = rt.to_string_rust(value)?;
+    if let Some(node) = rt.node.as_mut() {
+        node.env.insert(k, v);
+    }
+    Ok(HostPropResult::Handled(true))
+}
+
+fn env_hook_has(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+) -> JsResult<HostPropResult<bool>> {
+    let Some(k) = rt.interner.try_get(key) else {
+        return Ok(HostPropResult::NotHandled);
+    };
+    let present = rt.node.as_ref().is_some_and(|n| n.env.contains_key(k));
+    if present {
+        Ok(HostPropResult::Handled(true))
+    } else {
+        Ok(HostPropResult::NotHandled)
+    }
+}
+
+fn env_hook_delete(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+    _strict: bool,
+) -> JsResult<HostPropResult<bool>> {
+    let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
+        return Ok(HostPropResult::NotHandled);
+    };
+    if let Some(node) = rt.node.as_mut() {
+        node.env.remove(&k);
+    }
+    Ok(HostPropResult::Handled(true))
+}
+
+fn env_hook_get_own_property(
+    rt: &mut Runtime,
+    _obj: GcRef,
+    _payload: u64,
+    key: SymId,
+) -> JsResult<HostPropResult<Option<HostPropDescriptor>>> {
+    let Some(k) = rt.interner.try_get(key).map(str::to_owned) else {
+        return Ok(HostPropResult::NotHandled);
+    };
+    let val = rt.node.as_ref().and_then(|n| n.env.get(&k).cloned());
+    match val {
+        Some(v) => {
+            let s = rt.alloc_string(v);
+            Ok(HostPropResult::Handled(Some(HostPropDescriptor {
+                value: s,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            })))
+        }
+        None => Ok(HostPropResult::NotHandled),
+    }
+}
+
+fn env_hook_own_keys(rt: &mut Runtime, _obj: GcRef, _payload: u64) -> JsResult<Vec<SymId>> {
+    let keys: Vec<String> = rt
+        .node
+        .as_ref()
+        .map(|n| n.env.keys().cloned().collect())
+        .unwrap_or_default();
+    Ok(keys.iter().map(|k| rt.interner.intern(k)).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Async ring completion callbacks (bridge CQE -> JS callback)
+// ---------------------------------------------------------------------------
+
+pub(super) fn invoke_js_cb(rt: &mut Runtime, cb: JsValue, args: &[JsValue]) -> JsResult<()> {
+    if !rt.is_callable(cb) {
+        return Ok(());
+    }
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(cb).is_none() {
+        return Ok(());
+    }
+    for &a in args {
+        if rt.shadow.push(a).is_none() {
+            rt.shadow.pop_to(saved);
+            return Ok(());
+        }
+    }
+    let res = rt.call_value(cb, JsValue::UNDEFINED, args).map(|_| ());
+    rt.shadow.pop_to(saved);
+    res
+}
+
+pub(super) fn on_async_status_cb(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    let second = if cqe.status < 0 {
+        JsValue::from_i32(cqe_err(cqe))
+    } else {
+        JsValue::from_number(f64::from(cqe.aux))
+    };
+    invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(cqe.status), second])
+}
+
+pub(super) fn on_async_read_cb(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    if cqe.status < 0 {
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::NULL,
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
+        );
+    }
+    let n = (cqe.status as usize).min(op.buf.len());
+    let chunk = alloc_uint8_array(rt, op.buf[..n].to_vec())?;
+    invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(n as i32), chunk])
+}
+
+pub(super) fn on_async_stat_cb(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    if cqe.status < 0 {
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::NULL,
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
+        );
+    }
+    let Some(st) = StatRecord::from_le_bytes(&op.buf) else {
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(RING_EIO),
+                JsValue::NULL,
+                JsValue::from_i32(RING_EIO),
+            ],
+        );
+    };
+    let obj = stat_to_js_object(rt, st)?;
+    invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(0), obj])
+}
+
+pub(super) fn on_async_accept_cb(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    if cqe.status < 0 {
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::from_i32(0),
+                JsValue::from_bool(false),
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
+        );
+    }
+    let client_fd = cqe.aux;
+    let more = cqe.status == RING_MORE;
+    invoke_js_cb(
+        rt,
+        op.js_cb,
+        &[
+            JsValue::from_i32(0),
+            JsValue::from_number(f64::from(client_fd)),
+            JsValue::from_bool(more),
+        ],
+    )
+}
+
+pub(super) fn on_async_dns_cb(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    if cqe.status < 0 {
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[JsValue::from_i32(cqe.status), JsValue::NULL],
+        );
+    }
+    let total = (cqe.status as usize).min(op.buf.len());
+    let mut pos = 0usize;
+    let mut items = Vec::new();
+    let saved = rt.shadow.sp();
+    while pos < total {
+        let Some((addr, _port, fam, step)) = decode_sockaddr_wire_one(&op.buf[pos..total]) else {
+            break;
+        };
+        pos += step;
+        let rec = rt.alloc_ordinary_object();
+        let rec_ref = rec.as_object_ref().unwrap();
+        if rt.shadow.push(rec).is_none() {
+            break;
+        }
+        let s = rt.alloc_string(addr);
+        set_prop(rt, rec_ref, "address", s);
+        set_prop(
+            rt,
+            rec_ref,
+            "family",
+            JsValue::from_i32(if fam == "IPv6" { 6 } else { 4 }),
+        );
+        items.push(rec);
+    }
+    let arr = rt.alloc_array(items);
+    rt.shadow.pop_to(saved);
+    invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(0), arr])
+}
+
+pub(super) fn on_worker_evt_ipc(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    let handle = op.tag as u32;
+    let is_parent_rx = rt
+        .node
+        .as_ref()
+        .is_some_and(|n| n.boot.parent_rx != 0 && n.boot.parent_rx == handle);
+    if is_parent_rx {
+        if let Some(n) = rt.node.as_mut() {
+            n.parent_rx_ud = None;
+        }
+    } else if let Some(n) = rt.node.as_mut() {
+        n.evt_rx_ud = None;
+    }
+
+    let rearm = |rt: &mut Runtime, buf_size: usize| {
+        if let Some(node) = rt.node.as_ref() {
+            let keep_refed = if is_parent_rx {
+                node.parent_port_refed
+            } else {
+                node.active_refed_workers > 0
+            };
+            if keep_refed || !is_parent_rx {
+                let new_ud =
+                    arm_ipc_recv_with_size(rt, handle, keep_refed, buf_size, on_worker_evt_ipc);
+                if let Some(node) = rt.node.as_mut() {
+                    if is_parent_rx {
+                        node.parent_rx_ud = Some(new_ud);
+                    } else {
+                        node.evt_rx_ud = Some(new_ud);
+                    }
+                }
+            }
+        }
+    };
+
+    if cqe.status == RING_EBUFFER_TOO_SMALL {
+        let needed = (cqe.aux as usize)
+            .max(op.buf.len().saturating_mul(2))
+            .min(16 * 1024 * 1024);
+        rearm(rt, needed);
+        return Ok(());
+    }
+    if cqe.status < 0 {
+        if cqe.status != RING_ECLOSED && cqe.status != RING_ECANCELED {
+            rearm(rt, 64 * 1024);
+        }
+        return Ok(());
+    }
+    let n = (cqe.status as usize).min(op.buf.len());
+    let payload = op.buf[..n].to_vec();
+
+    // Re-arm BEFORE dispatching so nested worker calls stay live.
+    rearm(rt, 64 * 1024);
+
+    let handler = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("workerEventHandler").copied())
+        .unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable(handler) {
+        return Ok(());
+    }
+
+    if is_parent_rx {
+        let s = rt.alloc_string(String::from_utf8_lossy(&payload).into_owned());
+        return invoke_js_cb(
+            rt,
+            handler,
+            &[
+                JsValue::from_i32(0), // parent_rx tag
+                JsValue::from_i32(0),
+                s,
+            ],
+        );
+    }
+
+    if payload.len() < 5 {
+        return Ok(());
+    }
+    let tag = payload[0];
+    let wid = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+    match tag {
+        EVT_WORKER_MSG | EVT_WORKER_ERR => {
+            let text = String::from_utf8_lossy(&payload[5..]).into_owned();
+            let s = rt.alloc_string(text);
+            invoke_js_cb(
+                rt,
+                handler,
+                &[
+                    JsValue::from_i32(i32::from(tag)),
+                    JsValue::from_number(f64::from(wid)),
+                    s,
+                ],
+            )
+        }
+        EVT_WORKER_EXIT => {
+            let code = if payload.len() >= 9 {
+                i32::from_le_bytes(payload[5..9].try_into().unwrap())
+            } else {
+                0
+            };
+            invoke_js_cb(
+                rt,
+                handler,
+                &[
+                    JsValue::from_i32(i32::from(EVT_WORKER_EXIT)),
+                    JsValue::from_number(f64::from(wid)),
+                    JsValue::from_i32(code),
+                ],
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Binding Functions
+// ---------------------------------------------------------------------------
+
+fn b_boot_config(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let Some(boot) = rt.node.as_ref().map(|n| n.boot.clone()) else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let obj = rt.alloc_ordinary_object();
+    let r = obj.as_object_ref().unwrap();
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(obj).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+    let mode_s = rt.alloc_string(boot.mode);
+    set_prop(rt, r, "mode", mode_s);
+    let entry_v = match boot.entry_path {
+        Some(p) => rt.alloc_string(p),
+        None => JsValue::NULL,
+    };
+    set_prop(rt, r, "entryPath", entry_v);
+    set_prop(
+        rt,
+        r,
+        "workerId",
+        JsValue::from_number(f64::from(boot.worker_id)),
+    );
+    set_prop(
+        rt,
+        r,
+        "isMainThread",
+        JsValue::from_bool(boot.worker_id == 0),
+    );
+    set_prop(rt, r, "printResult", JsValue::from_bool(boot.print_result));
+    let stdin_h = rt.node.as_ref().map_or(0, |n| n.stdin_handle);
+    set_prop(
+        rt,
+        r,
+        "stdinHandle",
+        JsValue::from_number(f64::from(stdin_h)),
+    );
+    let wd_v = match boot.worker_data_json {
+        Some(s) => rt.alloc_string(s),
+        None => JsValue::NULL,
+    };
+    set_prop(rt, r, "workerDataJson", wd_v);
+
+    let mut cond_vals = Vec::with_capacity(boot.conditions.len());
+    for c in &boot.conditions {
+        let s = rt.alloc_string(c.clone());
+        let _ = rt.shadow.push(s);
+        cond_vals.push(s);
+    }
+    let conds = rt.alloc_array(cond_vals);
+    set_prop(rt, r, "conditions", conds);
+
+    let mut preload_vals = Vec::with_capacity(boot.preloads.len());
+    for p in &boot.preloads {
+        let s = rt.alloc_string(p.clone());
+        let _ = rt.shadow.push(s);
+        preload_vals.push(s);
+    }
+    let preloads = rt.alloc_array(preload_vals);
+    set_prop(rt, r, "preloads", preloads);
+
+    rt.shadow.pop_to(saved);
+    Ok(obj)
+}
+
+fn b_argv(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let argv = rt.node.as_ref().map(|n| n.argv.clone()).unwrap_or_default();
+    let saved = rt.shadow.sp();
+    let mut vals = Vec::with_capacity(argv.len());
+    for a in argv {
+        let s = rt.alloc_string(a);
+        if rt.shadow.push(s).is_none() {
+            rt.shadow.pop_to(saved);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return Err(JsThrow);
+        }
+        vals.push(s);
+    }
+    let arr = rt.alloc_array(vals);
+    rt.shadow.pop_to(saved);
+    Ok(arr)
+}
+
+fn b_cwd(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let cwd = rt
+        .node
+        .as_ref()
+        .map_or_else(|| "/".to_owned(), |n| n.cwd.clone());
+    Ok(rt.alloc_string(cwd))
+}
+
+fn b_chdir(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let target = arg_str(rt, args, 0)?;
+    let abs = resolve_abs_path(rt, &target);
+    let st_res = match rt.node.as_ref() {
+        Some(node) => node.fs_stat_sync(&abs, false),
+        None => Err(RING_EPERM),
+    };
+    let st = match st_res {
+        Ok(s) => s,
+        Err(code) => return Err(throw_sys_error(rt, code, "chdir", Some(&target))),
+    };
+    if !st.is_dir() {
+        return Err(throw_sys_error(rt, RING_EINVAL, "chdir", Some(&target)));
+    }
+    if let Some(node) = rt.node.as_ref() {
+        let _ = node.service_call(SVC_CHDIR, abs.as_bytes());
+    }
+    if let Some(node) = rt.node.as_mut() {
+        node.cwd = abs;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_create_env_proxy(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let class_id = rt.register_host_class(HostClassOps {
+        get: Some(env_hook_get),
+        set: Some(env_hook_set),
+        has: Some(env_hook_has),
+        delete: Some(env_hook_delete),
+        get_own_property: Some(env_hook_get_own_property),
+        own_keys: Some(env_hook_own_keys),
+        trace: None,
+        finalize: None,
+    });
+    let proto = rt.intrinsics.object_proto;
+    let obj_ref = rt.alloc_host_object(class_id, 0, Some(proto));
+    Ok(JsValue::from_object(obj_ref))
+}
+
+fn b_exit(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let code = arg_f64(rt, args, 0, 0.0)? as i32;
+    if let Some(node) = rt.node.as_mut() {
+        node.exit_code = Some(code);
+        node.exited = true;
+    }
+    rt.pending_exception = JsValue::UNDEFINED;
+    Err(JsThrow)
+}
+
+fn b_set_exit_code(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    if args.first().is_none_or(|v| v.is_undefined()) {
+        if let Some(node) = rt.node.as_mut() {
+            node.exit_code = None;
+        }
+    } else {
+        let code = arg_f64(rt, args, 0, 0.0)? as i32;
+        if let Some(node) = rt.node.as_mut() {
+            node.exit_code = Some(code);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_get_exit_code(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    match rt.node.as_ref().and_then(|n| n.exit_code) {
+        Some(c) => Ok(JsValue::from_i32(c)),
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+fn b_write_stdio(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let fd = arg_u32(rt, args, 0, 1)?;
+    let bytes = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    if let Some(node) = rt.node.as_ref() {
+        node.write_stdio(fd == 2, &bytes);
+    } else {
+        crate::host::host_log(&String::from_utf8_lossy(&bytes));
+    }
+    Ok(JsValue::from_number(bytes.len() as f64))
+}
+
+fn b_read_stdin_sync(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let max_bytes = (arg_u32(rt, args, 0, 65536)? as usize).clamp(1, MAX_IO_CHUNK_BYTES);
+    let handle = rt.node.as_ref().map_or(0, |n| n.stdin_handle);
+    if handle == 0 {
+        return alloc_uint8_array(rt, Vec::new());
+    }
+    let mut buf = vec![0u8; max_bytes];
+    let cqe = host_ring_submit_one(GuestSqe {
+        opcode: OP_FS_READ,
+        handle,
+        ptr: buf.as_mut_ptr() as u32,
+        len: buf.len() as u32,
+        arg: u64::MAX,
+        ..GuestSqe::default()
+    });
+    if cqe.status <= 0 {
+        return alloc_uint8_array(rt, Vec::new());
+    }
+    buf.truncate((cqe.status as usize).min(buf.len()));
+    alloc_uint8_array(rt, buf)
+}
+
+fn b_hrtime_ns(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let ms = host_clock_now_ms();
+    let ns = i128::from(ms).saturating_mul(1_000_000);
+    let bi = crate::bigint::JsBigInt::from_i128(ns);
+    let r = rt.heap.alloc_bigint(bi);
+    Ok(JsValue::from_bigint(r))
+}
+
+fn b_perf_now(rt: &mut Runtime, _this: JsValue, _args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let now = host_clock_now_ms() as f64;
+    let origin = rt.node.as_ref().map_or(now, |n| n.boot_ms);
+    Ok(JsValue::from_number((now - origin).max(0.0)))
+}
+
+fn b_time_origin(
+    rt: &mut Runtime,
+    _this: JsValue,
+    _args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let origin = rt.node.as_ref().map_or(0.0, |n| n.boot_ms);
+    Ok(JsValue::from_number(origin))
+}
+
+fn b_next_tick(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable(cb) {
+        rt.throw_type_error("Callback must be a function");
+        return Err(JsThrow);
+    }
+    let rest = if args.len() > 1 {
+        args[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    if let Some(node) = rt.node.as_mut() {
+        node.next_tick_queue.push_back((cb, rest));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_queue_microtask(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable(cb) {
+        rt.throw_type_error("Callback must be a function");
+        return Err(JsThrow);
+    }
+    rt.microtasks
+        .push_back(crate::runtime::Microtask::Callback(cb));
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_set_timer(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let delay = arg_f64(rt, args, 1, 0.0)?;
+    let delay_ms = if delay.is_finite() && delay > 0.0 {
+        (delay as i64).min(2_147_483_647)
+    } else {
+        0
+    };
+    let is_interval = arg_bool(rt, args, 2);
+    let cb_args: Vec<JsValue> = if let Some(arr_v) = args.get(3).copied()
+        && let Some(r) = arr_v.as_object_ref()
+        && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+    {
+        elems.clone()
+    } else {
+        Vec::new()
+    };
+    let id = rt.next_timer_id;
+    rt.next_timer_id = rt.next_timer_id.wrapping_add(1).max(1);
+    let now = host_clock_now_ms();
+    let iv = if is_interval {
+        Some(delay_ms.max(1))
+    } else {
+        None
+    };
+    rt.timers.push(TimerEntry {
+        id,
+        callback: cb,
+        args: cb_args,
+        due_ms: now.saturating_add(delay_ms),
+        interval_ms: iv,
+        refed: true,
+    });
+    Ok(JsValue::from_number(f64::from(id)))
+}
+
+fn b_clear_timer(rt: &mut Runtime, _this: JsValue, args: &[JsValue], _: bool) -> JsResult<JsValue> {
+    let id = arg_u32(rt, args, 0, 0)?;
+    rt.timers.retain(|t| t.id != id);
+    rt.async_waiters.retain(|w| w.timer_id != Some(id));
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_set_timer_ref(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let id = arg_u32(rt, args, 0, 0)?;
+    let refed = arg_bool(rt, args, 1);
+    for t in &mut rt.timers {
+        if t.id == id {
+            t.refed = refed;
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_set_immediate(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable(cb) {
+        rt.throw_type_error("Callback must be a function");
+        return Err(JsThrow);
+    }
+    let cb_args: Vec<JsValue> = if let Some(arr_v) = args.get(1).copied()
+        && let Some(r) = arr_v.as_object_ref()
+        && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
+    {
+        elems.clone()
+    } else {
+        Vec::new()
+    };
+    let id = if let Some(node) = rt.node.as_mut() {
+        let id = node.next_immediate_id;
+        node.next_immediate_id = node.next_immediate_id.wrapping_add(1).max(1);
+        node.immediate_queue.push_back(ImmediateEntry {
+            id,
+            callback: cb,
+            args: cb_args,
+            refed: true,
+        });
+        id
+    } else {
+        0
+    };
+    Ok(JsValue::from_number(f64::from(id)))
+}
+
+fn b_clear_immediate(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let id = arg_u32(rt, args, 0, 0)?;
+    if let Some(node) = rt.node.as_mut() {
+        node.immediate_queue.retain(|e| e.id != id);
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn b_set_immediate_ref(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let id = arg_u32(rt, args, 0, 0)?;
+    let refed = arg_bool(rt, args, 1);
+    if let Some(node) = rt.node.as_mut() {
+        for e in &mut node.immediate_queue {
+            if e.id == id {
+                e.refed = refed;
+            }
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+// ---------------------------------------------------------------------------
+// Binding Object Construction
+// ---------------------------------------------------------------------------
+
+fn register_binding_fn(
+    rt: &mut Runtime,
+    obj: GcRef,
+    name: &str,
+    cb: crate::ext::HostFnCallback,
+    arity: u32,
+) {
+    let id = rt.register_host_fn(cb);
+    let f_ref = rt.alloc_host_fn(name, id, arity, false);
+    let sym = rt.interner.intern(name);
+    rt.define_own_data_property(
+        obj,
+        sym,
+        JsValue::from_object(f_ref),
+        PropertyAttrs::DATA_DEFAULT,
+    );
+}
+
+/// Allocates the internal native binding object passed exclusively to the
+/// Node.js JS runtime bootstrap (`globals.js` and lazy per-module bundles).
+pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
+    let obj = rt.alloc_ordinary_object();
+    let r = obj.as_object_ref().unwrap();
+    let saved = rt.shadow.sp();
+    if rt.shadow.push(obj).is_none() {
+        rt.throw_range_error("Maximum call stack size exceeded");
+        return Err(JsThrow);
+    }
+
+    // Boot / Process / Timers / Stdio
+    register_binding_fn(rt, r, "bootConfig", b_boot_config, 0);
+    register_binding_fn(rt, r, "argv", b_argv, 0);
+    register_binding_fn(rt, r, "cwd", b_cwd, 0);
+    register_binding_fn(rt, r, "chdir", b_chdir, 1);
+    register_binding_fn(rt, r, "createEnvProxy", b_create_env_proxy, 0);
+    register_binding_fn(rt, r, "exit", b_exit, 1);
+    register_binding_fn(rt, r, "setExitCode", b_set_exit_code, 1);
+    register_binding_fn(rt, r, "getExitCode", b_get_exit_code, 0);
+    register_binding_fn(rt, r, "writeStdio", b_write_stdio, 2);
+    register_binding_fn(rt, r, "readStdinSync", b_read_stdin_sync, 1);
+    register_binding_fn(rt, r, "hrtimeNs", b_hrtime_ns, 0);
+    register_binding_fn(rt, r, "perfNow", b_perf_now, 0);
+    register_binding_fn(rt, r, "timeOrigin", b_time_origin, 0);
+    register_binding_fn(rt, r, "nextTick", b_next_tick, 1);
+    register_binding_fn(rt, r, "queueMicrotask", b_queue_microtask, 1);
+    register_binding_fn(rt, r, "setTimer", b_set_timer, 4);
+    register_binding_fn(rt, r, "clearTimer", b_clear_timer, 1);
+    register_binding_fn(rt, r, "setTimerRef", b_set_timer_ref, 2);
+    register_binding_fn(rt, r, "setImmediate", b_set_immediate, 2);
+    register_binding_fn(rt, r, "clearImmediate", b_clear_immediate, 1);
+    register_binding_fn(rt, r, "setImmediateRef", b_set_immediate_ref, 2);
+
+    // Encoding / Random
+    register_binding_fn(rt, r, "encodeString", b_encode_string, 2);
+    register_binding_fn(rt, r, "decodeBytes", b_decode_bytes, 4);
+    register_binding_fn(rt, r, "randomBytes", b_random_bytes, 1);
+    register_binding_fn(rt, r, "randomFill", b_random_fill, 3);
+
+    // Filesystem
+    register_binding_fn(rt, r, "fsOpenSync", b_fs_open_sync, 3);
+    register_binding_fn(rt, r, "fsCloseSync", b_fs_close_sync, 1);
+    register_binding_fn(rt, r, "fsReadSync", b_fs_read_sync, 5);
+    register_binding_fn(rt, r, "fsWriteSync", b_fs_write_sync, 5);
+    register_binding_fn(rt, r, "fsReadFileSync", b_fs_read_file_sync, 1);
+    register_binding_fn(rt, r, "fsWriteFileSync", b_fs_write_file_sync, 4);
+    register_binding_fn(rt, r, "fsStatSync", b_fs_stat_sync, 2);
+    register_binding_fn(rt, r, "fsFstatSync", b_fs_fstat_sync, 1);
+    register_binding_fn(rt, r, "fsReaddirSync", b_fs_readdir_sync, 1);
+    register_binding_fn(rt, r, "fsMkdirSync", b_fs_mkdir_sync, 2);
+    register_binding_fn(rt, r, "fsUnlinkSync", b_fs_unlink_sync, 2);
+    register_binding_fn(rt, r, "fsRenameSync", b_fs_rename_sync, 2);
+    register_binding_fn(rt, r, "fsFsyncSync", b_fs_fsync_sync, 2);
+    register_binding_fn(rt, r, "fsRealpathSync", b_fs_realpath_sync, 1);
+    register_binding_fn(rt, r, "fsIsDirWritable", b_fs_is_dir_writable, 1);
+    register_binding_fn(rt, r, "fsReadAsync", b_fs_read_async, 5);
+    register_binding_fn(rt, r, "fsWriteAsync", b_fs_write_async, 4);
+    register_binding_fn(rt, r, "fsStatAsync", b_fs_stat_async, 3);
+
+    // Net / DNS
+    register_binding_fn(rt, r, "netListen", b_net_listen, 4);
+    register_binding_fn(rt, r, "netAddr", b_net_addr, 2);
+    register_binding_fn(rt, r, "netAcceptStart", b_net_accept_start, 3);
+    register_binding_fn(rt, r, "netConnect", b_net_connect, 4);
+    register_binding_fn(rt, r, "netRecv", b_net_recv, 4);
+    register_binding_fn(rt, r, "netSend", b_net_send, 3);
+    register_binding_fn(rt, r, "netShutdown", b_net_shutdown, 3);
+    register_binding_fn(rt, r, "netSetOpt", b_net_set_opt, 3);
+    register_binding_fn(rt, r, "ioCancel", b_io_cancel, 1);
+    register_binding_fn(rt, r, "ioSetRef", b_io_set_ref, 2);
+    register_binding_fn(rt, r, "dnsResolve", b_dns_resolve, 3);
+
+    // Subprocess
+    register_binding_fn(rt, r, "procSpawn", b_proc_spawn, 7);
+    register_binding_fn(rt, r, "procWaitAsync", b_proc_wait_async, 3);
+    register_binding_fn(rt, r, "procWaitSync", b_proc_wait_sync, 1);
+    register_binding_fn(rt, r, "procKill", b_proc_kill, 2);
+    register_binding_fn(rt, r, "procRunSync", b_proc_run_sync, 5);
+
+    // Service Broker: OS / Zlib / Crypto / TLS / Workers
+    register_binding_fn(rt, r, "osInfo", b_os_info, 0);
+    register_binding_fn(rt, r, "zlibOp", b_zlib_op, 3);
+    register_binding_fn(rt, r, "zlibOpen", b_zlib_open, 2);
+    register_binding_fn(rt, r, "zlibFeed", b_zlib_feed, 3);
+    register_binding_fn(rt, r, "zlibClose", b_zlib_close, 1);
+    register_binding_fn(rt, r, "cryptoHash", b_crypto_hash, 2);
+    register_binding_fn(rt, r, "cryptoHmac", b_crypto_hmac, 3);
+    register_binding_fn(rt, r, "cryptoPbkdf2", b_crypto_pbkdf2, 5);
+    register_binding_fn(rt, r, "cryptoHkdf", b_crypto_hkdf, 5);
+    register_binding_fn(rt, r, "cryptoScrypt", b_crypto_scrypt, 6);
+    register_binding_fn(rt, r, "cryptoCipher", b_crypto_cipher, 7);
+    register_binding_fn(rt, r, "cryptoKeygen", b_crypto_keygen, 1);
+    register_binding_fn(rt, r, "cryptoSign", b_crypto_sign, 3);
+    register_binding_fn(rt, r, "cryptoVerify", b_crypto_verify, 4);
+    register_binding_fn(rt, r, "cryptoDh", b_crypto_dh, 2);
+    register_binding_fn(rt, r, "tlsClientNew", b_tls_client_new, 4);
+    register_binding_fn(rt, r, "tlsServerNew", b_tls_server_new, 3);
+    register_binding_fn(rt, r, "tlsFeed", b_tls_feed, 3);
+    register_binding_fn(rt, r, "tlsClose", b_tls_close, 1);
+    register_binding_fn(rt, r, "workerSpawn", b_worker_spawn, 3);
+    register_binding_fn(rt, r, "workerPost", b_worker_post, 2);
+    register_binding_fn(rt, r, "workerTerminate", b_worker_terminate, 1);
+    register_binding_fn(rt, r, "workerParentPost", b_worker_parent_post, 1);
+    register_binding_fn(rt, r, "workerSetRef", b_worker_set_ref, 2);
+    register_binding_fn(rt, r, "workerSetHandler", b_worker_set_handler, 1);
+
+    // Loader / VM
+    register_binding_fn(rt, r, "resolveModule", b_resolve_module, 3);
+    register_binding_fn(rt, r, "builtinModules", b_builtin_modules, 0);
+    register_binding_fn(rt, r, "compileCjsWrapper", b_compile_cjs_wrapper, 2);
+    register_binding_fn(rt, r, "setNodeHook", b_set_node_hooks, 2);
+    register_binding_fn(rt, r, "vmRunInThisContext", b_vm_run_in_this_context, 2);
+    register_binding_fn(rt, r, "vmRunInContext", b_vm_run_in_context, 3);
+    register_binding_fn(rt, r, "ensureBundleLoaded", b_ensure_bundle_loaded, 1);
+
+    rt.shadow.pop_to(saved);
+    Ok(obj)
+}

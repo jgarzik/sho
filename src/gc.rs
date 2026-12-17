@@ -657,6 +657,12 @@ impl GcHeap {
     }
 
     /// Allocates a new WasmGC `struct` object.
+    /// Maximum live byte budget enforced by this GC heap.
+    #[inline]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     pub(crate) fn alloc_struct(
         &mut self,
         type_id: CanonicalTypeId,

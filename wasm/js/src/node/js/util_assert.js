@@ -296,7 +296,7 @@
     isBoxedPrimitive: (v) => v instanceof Number || v instanceof String || v instanceof Boolean || v instanceof Symbol || v instanceof BigInt,
   };
 
-  const kPromisifyCustom = Symbol.for('nodejs.util.promisify.custom');
+  const kPromisifyCustom = internal.kPromisifyCustom;
   const kInspectCustom = Symbol.for('nodejs.util.inspect.custom');
 
   function promisify(fn) {
@@ -402,8 +402,8 @@
     inherits,
     deprecate,
     isDeepStrictEqual: (a, b2) => deepEqualImpl(a, b2, true),
-    TextEncoder: g.TextEncoder,
-    TextDecoder: g.TextDecoder,
+    get TextEncoder() { return g.TextEncoder; },
+    get TextDecoder() { return g.TextDecoder; },
     stripVTControlCharacters: (s) => String(s).replace(/\x1b\[[0-9;]*[A-Za-z]/g, ''),
     parseArgs,
     types: utilTypes,

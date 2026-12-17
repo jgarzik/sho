@@ -6,7 +6,7 @@
 //! (`Proxy.revocable`), callable/constructable proxies, and all 13 `Reflect.*`
 //! static operations.
 
-use std::collections::HashSet;
+use crate::fxhash::FxHashSet as HashSet;
 
 use crate::builtins::{
     alloc_rooted_empty_array, define_data, define_method, define_to_string_tag, push_array_elem,
@@ -64,15 +64,6 @@ pub fn install_proxy_and_reflect(rt: &mut Runtime, global: GcRef) {
         JsValue::from_object(reflect),
         PropertyAttrs::METHOD_DEFAULT,
     );
-}
-
-#[inline]
-fn root_push(rt: &mut Runtime, v: JsValue) -> JsResult<()> {
-    if rt.shadow.push(v).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
-    Ok(())
 }
 
 /// Extracts `(target, handler)` from a Proxy object, or throws `TypeError` if revoked.
@@ -138,7 +129,7 @@ pub fn create_list_from_array_like(rt: &mut Runtime, arg_list: JsValue) -> JsRes
     }
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<Vec<JsValue>> {
-        root_push(rt, arg_list)?;
+        rt.root_push(arg_list)?;
         let len_v = rt.get_property_sym(arg_list, SYM_LENGTH)?;
         let len_f = to_integer_or_infinity(rt.to_number(len_v)?);
         let len = if len_f <= 0.0 {
@@ -155,7 +146,7 @@ pub fn create_list_from_array_like(rt: &mut Runtime, arg_list: JsValue) -> JsRes
         let mut out = Vec::with_capacity(len as usize);
         for i in 0..len {
             let elem = rt.get_property_val(arg_list, JsValue::from_number(i as f64))?;
-            root_push(rt, elem)?;
+            rt.root_push(elem)?;
             out.push(elem);
         }
         Ok(out)
@@ -202,8 +193,8 @@ pub fn mop_get_prototype_of(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Option
     let res = (|| -> JsResult<Option<GcRef>> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
         let Some(trap) = get_trap(rt, handler, "getPrototypeOf")? else {
             return mop_get_prototype_of(rt, target);
         };
@@ -256,9 +247,9 @@ pub fn mop_set_prototype_of(
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
         let proto_val = proto.map_or(JsValue::NULL, JsValue::from_object);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
-        root_push(rt, proto_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
+        rt.root_push(proto_val)?;
         let Some(trap) = get_trap(rt, handler, "setPrototypeOf")? else {
             return mop_set_prototype_of(rt, target, proto);
         };
@@ -292,8 +283,8 @@ pub fn mop_is_extensible(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool> {
     let res = (|| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
         let Some(trap) = get_trap(rt, handler, "isExtensible")? else {
             return mop_is_extensible(rt, target);
         };
@@ -323,8 +314,8 @@ pub fn mop_prevent_extensions(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<bool
     let res = (|| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
         let Some(trap) = get_trap(rt, handler, "preventExtensions")? else {
             return mop_prevent_extensions(rt, target);
         };
@@ -364,7 +355,7 @@ fn read_desc_info(rt: &mut Runtime, desc_val: JsValue) -> JsResult<Option<DescIn
     };
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<Option<DescInfo>> {
-        root_push(rt, desc_val)?;
+        rt.root_push(desc_val)?;
         let has_get = mop_has_property(rt, desc_ref, SYM_GET)?;
         let has_set = mop_has_property(rt, desc_ref, SYM_SET)?;
         let has_val = mop_has_property(rt, desc_ref, SYM_VALUE)?;
@@ -433,10 +424,10 @@ fn read_desc_info(rt: &mut Runtime, desc_val: JsValue) -> JsResult<Option<DescIn
 }
 
 fn build_complete_desc_object(rt: &mut Runtime, info: DescInfo) -> JsResult<JsValue> {
-    let saved = rt.shadow.sp();
-    root_push(rt, info.value)?;
-    root_push(rt, info.getter)?;
-    root_push(rt, info.setter)?;
+    let mut rt = rt.shadow_scope();
+    rt.root(info.value)?;
+    rt.root(info.getter)?;
+    rt.root(info.setter)?;
     let d = rt.alloc_ordinary_object();
     let dr = d.as_object_ref().unwrap();
     if info.is_accessor {
@@ -463,7 +454,6 @@ fn build_complete_desc_object(rt: &mut Runtime, info: DescInfo) -> JsResult<JsVa
         JsValue::from_bool(info.configurable),
         PropertyAttrs::DATA_DEFAULT,
     );
-    rt.shadow.pop_to(saved);
     Ok(d)
 }
 
@@ -486,13 +476,13 @@ pub fn mop_get_own_property_descriptor(
     let res = (|| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
         let Some(trap) = get_trap(rt, handler, "getOwnPropertyDescriptor")? else {
             return mop_get_own_property_descriptor(rt, target, key);
         };
         let key_val = sym_to_js_key(rt, key);
-        root_push(rt, key_val)?;
+        rt.root_push(key_val)?;
         let trap_res = rt.call_value(trap, handler_val, &[target_val, key_val])?;
         if !trap_res.is_undefined() && !trap_res.is_object() {
             rt.throw_type_error(
@@ -500,9 +490,9 @@ pub fn mop_get_own_property_descriptor(
             );
             return Err(JsThrow);
         }
-        root_push(rt, trap_res)?;
+        rt.root_push(trap_res)?;
         let target_desc_val = mop_get_own_property_descriptor(rt, target, key)?;
-        root_push(rt, target_desc_val)?;
+        rt.root_push(target_desc_val)?;
         let target_info = read_desc_info(rt, target_desc_val)?;
 
         if trap_res.is_undefined() {
@@ -610,22 +600,22 @@ pub fn mop_define_own_property(
     let res = (|| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
-        root_push(rt, desc)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
+        rt.root_push(desc)?;
         // Validate descriptor upfront per ToPropertyDescriptor.
         let desc_info = read_desc_info(rt, desc)?;
         let Some(trap) = get_trap(rt, handler, "defineProperty")? else {
             return mop_define_own_property(rt, target, key, desc);
         };
         let key_val = sym_to_js_key(rt, key);
-        root_push(rt, key_val)?;
+        rt.root_push(key_val)?;
         let trap_res = rt.call_value(trap, handler_val, &[target_val, key_val, desc])?;
         if !rt.to_boolean(trap_res) {
             return Ok(false);
         }
         let target_desc_val = mop_get_own_property_descriptor(rt, target, key)?;
-        root_push(rt, target_desc_val)?;
+        rt.root_push(target_desc_val)?;
         let target_info = read_desc_info(rt, target_desc_val)?;
         let extensible_target = mop_is_extensible(rt, target)?;
 
@@ -696,7 +686,7 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
             && let Some(has_fn) = rt.host_class_ops(data.class_id).and_then(|c| c.has)
         {
             let saved = rt.shadow.sp();
-            root_push(rt, JsValue::from_object(obj_ref))?;
+            rt.root_push(JsValue::from_object(obj_ref))?;
             let res = has_fn(rt, obj_ref, data.payload, key);
             rt.shadow.pop_to(saved);
             match res? {
@@ -717,19 +707,19 @@ pub fn mop_has_property(rt: &mut Runtime, obj_ref: GcRef, key: SymId) -> JsResul
     let res = (|| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
         let Some(trap) = get_trap(rt, handler, "has")? else {
             return mop_has_property(rt, target, key);
         };
         let key_val = sym_to_js_key(rt, key);
-        root_push(rt, key_val)?;
+        rt.root_push(key_val)?;
         let trap_res = rt.call_value(trap, handler_val, &[target_val, key_val])?;
         let bool_res = rt.to_boolean(trap_res);
         if !bool_res {
             let td = mop_get_own_property_descriptor(rt, target, key)?;
             if !td.is_undefined() {
-                root_push(rt, td)?;
+                rt.root_push(td)?;
                 if let Some(ti) = read_desc_info(rt, td)? {
                     if !ti.configurable {
                         rt.throw_type_error(
@@ -764,19 +754,19 @@ pub fn proxy_get(
     let res = (|| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
-        root_push(rt, receiver)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
+        rt.root_push(receiver)?;
         let Some(trap) = get_trap(rt, handler, "get")? else {
             return rt.get_property_sym_with_receiver(target_val, key, receiver);
         };
         let key_val = sym_to_js_key(rt, key);
-        root_push(rt, key_val)?;
+        rt.root_push(key_val)?;
         let trap_res = rt.call_value(trap, handler_val, &[target_val, key_val, receiver])?;
-        root_push(rt, trap_res)?;
+        rt.root_push(trap_res)?;
         let td = mop_get_own_property_descriptor(rt, target, key)?;
         if !td.is_undefined() {
-            root_push(rt, td)?;
+            rt.root_push(td)?;
             if let Some(ti) = read_desc_info(rt, td)?
                 && !ti.configurable
             {
@@ -813,22 +803,22 @@ pub fn proxy_set(
     let res = (|| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
-        root_push(rt, val)?;
-        root_push(rt, receiver)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
+        rt.root_push(val)?;
+        rt.root_push(receiver)?;
         let Some(trap) = get_trap(rt, handler, "set")? else {
             return rt.set_property_sym_with_receiver(target_val, key, val, receiver, false);
         };
         let key_val = sym_to_js_key(rt, key);
-        root_push(rt, key_val)?;
+        rt.root_push(key_val)?;
         let trap_res = rt.call_value(trap, handler_val, &[target_val, key_val, val, receiver])?;
         if !rt.to_boolean(trap_res) {
             return Ok(false);
         }
         let td = mop_get_own_property_descriptor(rt, target, key)?;
         if !td.is_undefined() {
-            root_push(rt, td)?;
+            rt.root_push(td)?;
             if let Some(ti) = read_desc_info(rt, td)?
                 && !ti.configurable
             {
@@ -859,20 +849,20 @@ pub fn proxy_delete(rt: &mut Runtime, proxy_ref: GcRef, key: SymId) -> JsResult<
     let res = (|| -> JsResult<bool> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
         let Some(trap) = get_trap(rt, handler, "deleteProperty")? else {
             return rt.delete_property_sym(target_val, key, false);
         };
         let key_val = sym_to_js_key(rt, key);
-        root_push(rt, key_val)?;
+        rt.root_push(key_val)?;
         let trap_res = rt.call_value(trap, handler_val, &[target_val, key_val])?;
         if !rt.to_boolean(trap_res) {
             return Ok(false);
         }
         let td = mop_get_own_property_descriptor(rt, target, key)?;
         if !td.is_undefined() {
-            root_push(rt, td)?;
+            rt.root_push(td)?;
             if let Some(ti) = read_desc_info(rt, td)? {
                 if !ti.configurable {
                     rt.throw_type_error(
@@ -904,8 +894,8 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
     let res = (|| -> JsResult<Vec<SymId>> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
         let Some(trap) = get_trap(rt, handler, "ownKeys")? else {
             return mop_own_property_keys(rt, target);
         };
@@ -914,10 +904,11 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
             rt.throw_type_error("'ownKeys' on proxy: trap returned non-object");
             return Err(JsThrow);
         }
-        root_push(rt, trap_res)?;
+        rt.root_push(trap_res)?;
         let raw_list = create_list_from_array_like(rt, trap_res)?;
         let mut trap_keys = Vec::with_capacity(raw_list.len());
-        let mut seen: HashSet<SymId> = HashSet::with_capacity(raw_list.len());
+        let mut seen: HashSet<SymId> =
+            HashSet::with_capacity_and_hasher(raw_list.len(), Default::default());
         for item in raw_list {
             let sym = if item.is_string() {
                 let s = rt.heap.get_string(item.as_string_ref().unwrap()).clone();
@@ -942,7 +933,7 @@ pub fn mop_own_property_keys(rt: &mut Runtime, obj_ref: GcRef) -> JsResult<Vec<S
         for tk in target_keys {
             let td = mop_get_own_property_descriptor(rt, target, tk)?;
             if !td.is_undefined() {
-                root_push(rt, td)?;
+                rt.root_push(td)?;
                 if let Some(ti) = read_desc_info(rt, td)? {
                     if !ti.configurable {
                         target_nonconfig.push(tk);
@@ -999,17 +990,17 @@ pub fn proxy_call(
     let res = (|| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
-        root_push(rt, this_arg)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
+        rt.root_push(this_arg)?;
         for &a in args {
-            root_push(rt, a)?;
+            rt.root_push(a)?;
         }
         let Some(trap) = get_trap(rt, handler, "apply")? else {
             return rt.call_value(target_val, this_arg, args);
         };
         let arg_arr = rt.alloc_array(args.to_vec());
-        root_push(rt, arg_arr)?;
+        rt.root_push(arg_arr)?;
         rt.call_value(trap, handler_val, &[target_val, this_arg, arg_arr])
     })();
     rt.shadow.pop_to(saved);
@@ -1028,17 +1019,17 @@ pub fn proxy_construct(
     let res = (|| -> JsResult<JsValue> {
         let target_val = JsValue::from_object(target);
         let handler_val = JsValue::from_object(handler);
-        root_push(rt, target_val)?;
-        root_push(rt, handler_val)?;
-        root_push(rt, new_target)?;
+        rt.root_push(target_val)?;
+        rt.root_push(handler_val)?;
+        rt.root_push(new_target)?;
         for &a in args {
-            root_push(rt, a)?;
+            rt.root_push(a)?;
         }
         let Some(trap) = get_trap(rt, handler, "construct")? else {
             return rt.construct_value_with_new_target(target_val, args, new_target);
         };
         let arg_arr = rt.alloc_array(args.to_vec());
-        root_push(rt, arg_arr)?;
+        rt.root_push(arg_arr)?;
         let out = rt.call_value(trap, handler_val, &[target_val, arg_arr, new_target])?;
         if !out.is_object() {
             rt.throw_type_error("'construct' on proxy: trap returned non-object");
@@ -1075,7 +1066,7 @@ pub fn call_proxy_or_reflect(
             let p_val = JsValue::from_object(p);
             let saved = rt.shadow.sp();
             let res = (|| -> JsResult<JsValue> {
-                root_push(rt, p_val)?;
+                rt.root_push(p_val)?;
                 let revoke_fn = rt.heap.alloc_object(JsObject::new_function(
                     Some(rt.intrinsics.function_proto),
                     JsFunction::ProxyRevoke { proxy: p },
@@ -1087,7 +1078,7 @@ pub fn call_proxy_or_reflect(
                     PropertyAttrs::new(false, false, true),
                 );
                 let revoke_val = JsValue::from_object(revoke_fn);
-                root_push(rt, revoke_val)?;
+                rt.root_push(revoke_val)?;
                 let out = rt.alloc_ordinary_object();
                 let out_ref = out.as_object_ref().unwrap();
                 let sym_proxy = rt.interner.intern("proxy");

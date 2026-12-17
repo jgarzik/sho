@@ -161,7 +161,7 @@ fn fiber_code() -> &'static FiberCode {
 
         let switch_off = CodeOffset(asm.label_offset(switch_lbl).expect("bound switch"));
         let tramp_off = CodeOffset(asm.label_offset(tramp_lbl).expect("bound trampoline"));
-        let code = asm.finish();
+        let code = asm.try_finish().expect("valid fiber switch stub");
         let arena = CodeArena::publish(code).expect("publish fiber switch");
         // SAFETY: Emitted `fiber_switch` adheres strictly to SysV x86-64 ABI.
         let switch: FiberSwitchFn = unsafe { arena.fn_ptr(switch_off) };

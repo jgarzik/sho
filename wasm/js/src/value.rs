@@ -18,10 +18,20 @@
 //!   has zero low 32 bits, raw `u64` ordering matches signed integer ordering,
 //!   `i++`/`i--` is raw `bits ± 1`, and `bits as i32` is already JS `ToInt32`.
 
-/// Index into the guest-managed tracing GC arena.
+/// Index into one of the guest-managed tracing GC arenas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct GcRef(pub u32);
+
+/// Arena-tagged GC reference pointing into one of [`crate::gc::Heap`]'s dense typed arenas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GcRoot {
+    Object(GcRef),
+    String(GcRef),
+    Env(GcRef),
+    BigInt(GcRef),
+    Accessor(GcRef),
+}
 
 /// Interned property-name or ES6 Symbol property-key identifier for O(1)
 /// shape and property comparisons.
@@ -318,12 +328,17 @@ impl JsValue {
         }
     }
 
+    /// Extracts the arena-tagged GC root if this value references any heap arena.
     #[inline]
-    pub const fn as_gc_ref(self) -> Option<GcRef> {
-        if self.hi_tag().wrapping_sub(TAG_STRING) <= (TAG_ACCESSOR - TAG_STRING) {
-            Some(GcRef(self.lo_u32()))
-        } else {
-            None
+    pub const fn as_gc_root(self) -> Option<GcRoot> {
+        let r = GcRef(self.lo_u32());
+        match self.hi_tag() {
+            TAG_OBJECT => Some(GcRoot::Object(r)),
+            TAG_STRING => Some(GcRoot::String(r)),
+            TAG_ENV => Some(GcRoot::Env(r)),
+            TAG_BIGINT => Some(GcRoot::BigInt(r)),
+            TAG_ACCESSOR => Some(GcRoot::Accessor(r)),
+            _ => None,
         }
     }
 
@@ -634,10 +649,22 @@ mod tests {
         assert!(JsValue::UNDEFINED.is_nullish());
         assert!(JsValue::NULL.is_nullish());
         assert!(!JsValue::FALSE.is_nullish());
-        assert!(JsValue::from_string(GcRef(7)).as_gc_ref() == Some(GcRef(7)));
-        assert!(JsValue::from_object(GcRef(8)).as_gc_ref() == Some(GcRef(8)));
-        assert!(JsValue::from_env(GcRef(9)).as_gc_ref() == Some(GcRef(9)));
-        assert!(JsValue::from_accessor(GcRef(11)).as_gc_ref() == Some(GcRef(11)));
+        assert_eq!(
+            JsValue::from_string(GcRef(7)).as_gc_root(),
+            Some(GcRoot::String(GcRef(7)))
+        );
+        assert_eq!(
+            JsValue::from_object(GcRef(8)).as_gc_root(),
+            Some(GcRoot::Object(GcRef(8)))
+        );
+        assert_eq!(
+            JsValue::from_env(GcRef(9)).as_gc_root(),
+            Some(GcRoot::Env(GcRef(9)))
+        );
+        assert_eq!(
+            JsValue::from_accessor(GcRef(11)).as_gc_root(),
+            Some(GcRoot::Accessor(GcRef(11)))
+        );
         assert!(JsValue::from_accessor(GcRef(11)).as_accessor_ref() == Some(GcRef(11)));
         assert!(JsValue::from_accessor(GcRef(11)).is_special_slot());
         assert!(JsValue::EMPTY.is_special_slot());
@@ -645,8 +672,8 @@ mod tests {
         assert!(!JsValue::from_i32(42).is_special_slot());
         assert!(!JsValue::from_object(GcRef(8)).is_special_slot());
         assert!(!JsValue::from_env(GcRef(9)).is_special_slot());
-        assert!(JsValue::from_symbol(10).as_gc_ref().is_none());
-        assert!(JsValue::EMPTY.as_gc_ref().is_none());
+        assert!(JsValue::from_symbol(10).as_gc_root().is_none());
+        assert!(JsValue::EMPTY.as_gc_root().is_none());
 
         // Int50 exact boundaries: [-2^49, 2^49)
         for &n in &[

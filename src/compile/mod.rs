@@ -1,0 +1,1354 @@
+//! Single-pass WebAssembly Core 3.0 to x86-64-v3 baseline JIT compiler.
+//!
+//! Translates a [`ValidatedModule`] directly into native x86-64-v3 machine
+//! code using [`crate::x64::Asm`] and publishes it into an immutable W^X
+//! [`CodeArena`]. There is no bytecode interpreter layer.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::mem::{offset_of, size_of};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::aot::{AOT_ABI_VERSION, StaticModuleData};
+use crate::binary::{
+    BlockType, CatchClause, DecodeConfig, ExportKind, FuncType, GcInstr, ImportDesc, Instr, MemArg,
+    RefType, SimdInstr, StorageType, ValType, decode_module_with_config,
+};
+use crate::gc::{TAG_I31, storage_may_hold_gc_ref};
+use crate::memory::{CodeArena, CodeOffset, MemoryError};
+use crate::runtime::{
+    FuncTableEntry, MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView,
+    VmCtx, encode_heap_type_imm,
+};
+use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
+use crate::trap::TrapCode;
+use crate::types::CanonStorageType;
+use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
+use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
+
+/// SysV argument registers used for the first 6 WASM call parameters.
+const ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
+
+/// Pinned VM context register (callee-saved).
+const VMCTX: Reg = Reg::Rbx;
+/// Pinned memory 0 base register (callee-saved).
+const MEM0: Reg = Reg::R12;
+/// Pinned remaining slice-fuel register (callee-saved).
+const FUEL: Reg = Reg::R13;
+
+/// Runtime debug flags parsed once from `SHO_DEBUG` (comma-separated).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DebugFlags {
+    /// Write Linux `perf` JIT symbol map entries to `/tmp/perf-<pid>.map`.
+    perfmap: bool,
+}
+
+fn parse_debug_flags(raw: &str) -> Result<DebugFlags, String> {
+    let mut flags = DebugFlags::default();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match token {
+            "perfmap" => flags.perfmap = true,
+            other => {
+                return Err(format!(
+                    "unknown SHO_DEBUG flag {other:?} (expected: perfmap)"
+                ));
+            }
+        }
+    }
+    Ok(flags)
+}
+
+fn debug_flags() -> &'static DebugFlags {
+    static FLAGS: OnceLock<DebugFlags> = OnceLock::new();
+    FLAGS.get_or_init(|| match std::env::var("SHO_DEBUG") {
+        Ok(raw) => match parse_debug_flags(&raw) {
+            Ok(f) => f,
+            Err(msg) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "shoken: ignoring invalid SHO_DEBUG: {msg}"
+                );
+                DebugFlags::default()
+            }
+        },
+        Err(_) => DebugFlags::default(),
+    })
+}
+
+struct PerfMapWriter {
+    file: File,
+    emitted_static_bases: HashSet<usize>,
+}
+
+fn perfmap_writer() -> Option<&'static Mutex<PerfMapWriter>> {
+    static WRITER: OnceLock<Option<Mutex<PerfMapWriter>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            if !debug_flags().perfmap {
+                return None;
+            }
+            let path = format!("/tmp/perf-{}.map", std::process::id());
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .ok()?;
+            Some(Mutex::new(PerfMapWriter {
+                file,
+                emitted_static_bases: HashSet::new(),
+            }))
+        })
+        .as_ref()
+}
+
+fn sanitize_perfmap_symbol(sym: &str) -> String {
+    sym.chars()
+        .map(|c| {
+            if c.is_ascii_whitespace() || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn format_perfmap_line(addr: usize, len: usize, symbol: &str) -> String {
+    format!("{addr:x} {len:x} {}\n", sanitize_perfmap_symbol(symbol))
+}
+
+fn next_perfmap_mod_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn emit_perfmap_for_module(module: &CompiledModule) {
+    let Some(writer_lock) = perfmap_writer() else {
+        return;
+    };
+    let Ok(mut writer) = writer_lock.lock() else {
+        return;
+    };
+    let is_static = matches!(module.backing, CompiledBacking::Static(_));
+    let base = module.arena.base() as usize;
+    if is_static && !writer.emitted_static_bases.insert(base) {
+        return;
+    }
+
+    let seq = next_perfmap_mod_seq();
+    let prefix = if is_static { "sho_aot" } else { "sho_jit" };
+    let ptrs = module.func_ptrs();
+    let code_end = module.arena.end();
+
+    // Build per-function display names: prefer export name, then WASM `"name"`
+    // custom section name, then import `mod.name`, else `fn_<idx>`.
+    let mut names: HashMap<u32, String> = HashMap::new();
+    match &module.backing {
+        CompiledBacking::Dynamic(d) => {
+            let m = d.validated.module();
+            let mut imp_func_idx = 0u32;
+            for imp in &m.imports {
+                if matches!(imp.desc, ImportDesc::Func(_)) {
+                    names.insert(imp_func_idx, format!("imp_{}.{}", imp.module, imp.name));
+                    imp_func_idx += 1;
+                }
+            }
+            for (idx, name) in &m.func_names {
+                names.insert(*idx, name.clone());
+            }
+            for exp in &m.exports {
+                if exp.kind == ExportKind::Func {
+                    names.insert(exp.index, exp.name.clone());
+                }
+            }
+        }
+        CompiledBacking::Static(s) => {
+            for (imp_func_idx, imp) in s.imports.iter().enumerate() {
+                names.insert(
+                    imp_func_idx as u32,
+                    format!("imp_{}.{}", imp.module, imp.name),
+                );
+            }
+            for exp in s.exports {
+                if exp.kind == ExportKind::Func {
+                    names.insert(exp.index, exp.name.to_owned());
+                }
+            }
+        }
+    }
+
+    for (i, &ptr) in ptrs.iter().enumerate() {
+        let start = ptr as usize;
+        let end = ptrs
+            .get(i + 1)
+            .map_or(code_end, |&next_ptr| next_ptr as usize);
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            continue;
+        }
+        let label = match names.get(&(i as u32)) {
+            Some(n) => format!("{prefix}#{seq}::{n}"),
+            None => format!("{prefix}#{seq}::fn_{i}"),
+        };
+        let line = format_perfmap_line(start, len, &label);
+        let _ = writer.file.write_all(line.as_bytes());
+    }
+    let _ = writer.file.flush();
+}
+
+/// Default hard cap on emitted x86-64 machine code per compiled module (64 MiB).
+pub const DEFAULT_MAX_CODE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default hard cap on pending branch/table fixups per compiled module.
+pub const DEFAULT_MAX_FIXUPS: usize = 1_000_000;
+
+/// Resource limits applied across decoding, validation, and x86-64 emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileConfig {
+    pub decode: DecodeConfig,
+    pub max_code_bytes: usize,
+    pub max_fixups: usize,
+}
+
+impl Default for CompileConfig {
+    fn default() -> Self {
+        Self {
+            decode: DecodeConfig::default(),
+            max_code_bytes: DEFAULT_MAX_CODE_BYTES,
+            max_fixups: DEFAULT_MAX_FIXUPS,
+        }
+    }
+}
+
+/// Errors returned while compiling raw WASM bytes into native x86-64-v3 code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompileError {
+    Decode(crate::binary::DecodeError),
+    Validate(crate::validate::ValidateError),
+    Assemble(AsmError),
+    LimitExceeded(&'static str),
+    Memory(MemoryError),
+    AbiVersionMismatch { expected: u64, found: u64 },
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(e) => write!(f, "decode error: {e}"),
+            Self::Validate(e) => write!(f, "validation error: {e}"),
+            Self::Assemble(e) => write!(f, "assembly error: {e}"),
+            Self::LimitExceeded(what) => write!(f, "compile resource limit exceeded: {what}"),
+            Self::Memory(e) => write!(f, "code memory error: {e}"),
+            Self::AbiVersionMismatch { expected, found } => write!(
+                f,
+                "AOT ABI version mismatch: runtime expects {expected:#x}, artifact has {found:#x}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+/// Compiled `try_table` catch clause kind stored in PC-indexed catch tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CatchKind {
+    Catch = 0,
+    CatchRef = 1,
+    CatchAll = 2,
+    CatchAllRef = 3,
+}
+
+impl CatchKind {
+    /// Returns `true` if this clause pushes the caught exception's payload fields.
+    #[inline]
+    pub const fn pushes_payload(self) -> bool {
+        matches!(self, Self::Catch | Self::CatchRef)
+    }
+
+    /// Returns `true` if this clause pushes the caught `exnref` handle.
+    #[inline]
+    pub const fn pushes_exnref(self) -> bool {
+        matches!(self, Self::CatchRef | Self::CatchAllRef)
+    }
+}
+
+/// One resolved catch clause belonging to a [`TryTableEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompiledCatchClause {
+    pub kind: CatchKind,
+    /// Module-local tag index (unused for `CatchAll` / `CatchAllRef`).
+    pub tag_idx: u32,
+    /// Byte offset from module `code_base` of the target handler label.
+    pub handler_pc: u32,
+    /// Negative byte offset from `rbp` for the first caught operand slot.
+    pub dst_base_off: i32,
+    /// Stack slot stride in bytes (`8` for scalar frames, `16` for `v128` frames).
+    pub slot_stride: u8,
+}
+
+/// Zero-cost PC-indexed exception handler range emitted in post-order (innermost first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TryTableEntry {
+    /// Inclusive start byte offset from module `code_base` of the `try_table` body.
+    pub start_pc: u32,
+    /// Exclusive end byte offset from module `code_base` of the `try_table` body.
+    pub end_pc: u32,
+    /// Stack frame size in bytes (`rbp - rsp`) of the owning function.
+    pub frame_bytes: u32,
+    /// Start index into the module's `catch_clauses` slice.
+    pub clause_start: u32,
+    /// Number of catch clauses belonging to this `try_table`.
+    pub clause_len: u32,
+    /// Index of the immediate enclosing `TryTableEntry` (`u32::MAX` if top-level).
+    pub parent: u32,
+}
+
+/// Disjoint, sorted PC interval mapping `[start_pc, end_pc)` directly to its
+/// innermost [`TryTableEntry`] for O(log N) catch lookup without scanning siblings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrySpan {
+    /// Inclusive start byte offset from module `code_base`.
+    pub start_pc: u32,
+    /// Exclusive end byte offset from module `code_base`.
+    pub end_pc: u32,
+    /// Index of the innermost enclosing [`TryTableEntry`].
+    pub entry_idx: u32,
+}
+
+/// Precise PC-indexed WasmGC safepoint record for a single `call` return site.
+///
+/// Entries are sorted by `ret_pc` so precise GC stack walking resolves any
+/// frame's live GC-traceable `rbp`-relative slot offsets in O(log N) time with
+/// zero overhead on non-GC paths and 100% PIC/AOT compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct StackMapEntry {
+    /// Return address byte offset from module `code_base` immediately following
+    /// the safepoint `call` instruction.
+    pub ret_pc: u32,
+    /// Start index in the module's flat `stack_map_offsets` slice.
+    pub off_start: u32,
+    /// Number of live GC-traceable `rbp`-relative slots at this safepoint.
+    pub off_len: u32,
+}
+
+pub(crate) struct DynamicCompiledData {
+    pub validated: ValidatedModule,
+    pub func_offsets: Vec<CodeOffset>,
+    pub func_ptrs: Box<[*const u8]>,
+    pub try_tables: Vec<TryTableEntry>,
+    pub try_spans: Vec<TrySpan>,
+    pub catch_clauses: Vec<CompiledCatchClause>,
+    pub stack_maps: Vec<StackMapEntry>,
+    pub stack_map_offsets: Vec<i32>,
+}
+
+pub(crate) enum CompiledBacking {
+    Dynamic(Box<DynamicCompiledData>),
+    Static(&'static StaticModuleData),
+}
+
+/// Immutable compiled WebAssembly module shareable across domains and SMP cores.
+///
+/// Backed either by a runtime-compiled W^X [`CodeArena`] (`from_bytes` / `compile`)
+/// or a zero-cold-start compiled-in ELF `.text`/`.rodata` artifact (`from_static`).
+///
+/// All fields are private so safe callers cannot mutate published code metadata
+/// or offsets after compilation:
+///
+/// ```compile_fail
+/// use shoken::binary::Module as AstModule;
+/// use shoken::validate::validate_module;
+/// use shoken::Module;
+/// let compiled = Module::compile(validate_module(AstModule::default()).unwrap()).unwrap();
+/// let _ = compiled.func_offsets;
+/// ```
+pub struct CompiledModule {
+    arena: CodeArena,
+    backing: CompiledBacking,
+}
+
+// SAFETY: `arena` is immutable RX (`Mmap` or `'static` ELF `.text`) and
+// `func_ptrs` points exclusively into `arena`.
+unsafe impl Send for CompiledModule {}
+unsafe impl Sync for CompiledModule {}
+
+impl CompiledModule {
+    /// Returns the validated module metadata for dynamically compiled modules,
+    /// or `None` for compiled-in static AOT modules.
+    #[inline]
+    pub fn validated(&self) -> Option<&ValidatedModule> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => Some(&d.validated),
+            CompiledBacking::Static(_) => None,
+        }
+    }
+
+    /// Returns `true` if this module is backed by a compile-time static ELF
+    /// `.text`/`.rodata` artifact rather than a runtime JIT `mmap`.
+    #[inline]
+    pub fn is_static(&self) -> bool {
+        matches!(self.backing, CompiledBacking::Static(_))
+    }
+
+    #[inline]
+    pub(crate) fn backing(&self) -> &CompiledBacking {
+        &self.backing
+    }
+
+    /// Returns the immutable executable code arena by shared reference.
+    #[inline]
+    pub fn arena(&self) -> &CodeArena {
+        &self.arena
+    }
+
+    /// Returns byte offsets inside [`Self::arena`] for dynamically compiled modules.
+    #[inline]
+    pub fn func_offsets(&self) -> &[CodeOffset] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.func_offsets,
+            CompiledBacking::Static(_) => &[],
+        }
+    }
+
+    /// Returns precomputed executable entry pointers for all functions
+    /// (imports followed by locals).
+    #[inline]
+    pub fn func_ptrs(&self) -> &[*const u8] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.func_ptrs,
+            CompiledBacking::Static(s) => s.func_ptrs(),
+        }
+    }
+
+    /// Returns the total emitted x86-64 machine-code length in bytes.
+    #[inline]
+    pub fn code_len(&self) -> usize {
+        self.arena.code_len()
+    }
+
+    /// Returns the total number of functions (imported stubs plus locals).
+    #[inline]
+    pub fn func_count(&self) -> usize {
+        self.func_ptrs().len()
+    }
+
+    /// Returns the emitted x86-64 machine code bytes for function `func_idx`.
+    pub fn func_machine_code(&self, func_idx: usize) -> Option<&[u8]> {
+        let ptrs = self.func_ptrs();
+        let start = *ptrs.get(func_idx)? as usize;
+        let end = ptrs
+            .get(func_idx + 1)
+            .map_or(self.arena.end(), |&p| p as usize);
+        let base = self.arena.base() as usize;
+        if start < base || end > self.arena.end() || end < start {
+            return None;
+        }
+        // SAFETY: `self.arena` keeps `[base, self.arena.end())` mapped readable
+        // and immutable (`PROT_READ | PROT_EXEC`) for the lifetime of `&self`.
+        Some(unsafe { std::slice::from_raw_parts(start as *const u8, end - start) })
+    }
+
+    /// Resolves an export by name (O(1) hash lookup for dynamic, binary search for static).
+    #[inline]
+    pub fn export(&self, name: &str) -> Option<(ExportKind, u32)> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.export(name),
+            CompiledBacking::Static(s) => s.export(name),
+        }
+    }
+
+    /// Returns borrowed `(params, results)` slices for `func_idx` if in range.
+    #[inline]
+    pub fn func_type_slices(&self, func_idx: u32) -> Option<(&[ValType], &[ValType])> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .func_type_opt(func_idx)
+                .map(|ft| (ft.params.as_slice(), ft.results.as_slice())),
+            CompiledBacking::Static(s) => s.func_type_slices(func_idx),
+        }
+    }
+
+    /// Returns the number of declared module function types.
+    #[inline]
+    pub fn type_count(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.module().types.len(),
+            CompiledBacking::Static(s) => s.types.len(),
+        }
+    }
+
+    /// Returns borrowed `(params, results)` slices for declared `type_idx` if in range.
+    #[inline]
+    pub fn type_slices(&self, type_idx: u32) -> Option<(&[ValType], &[ValType])> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .module()
+                .func_type(type_idx)
+                .map(|ft| (ft.params.as_slice(), ft.results.as_slice())),
+            CompiledBacking::Static(s) => s
+                .types
+                .get(type_idx as usize)
+                .map(|ft| (ft.params, ft.results)),
+        }
+    }
+
+    /// Returns the `start` function index if declared by the module.
+    #[inline]
+    pub fn start(&self) -> Option<u32> {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.module().start,
+            CompiledBacking::Static(s) => s.start,
+        }
+    }
+
+    /// Returns the number of exported functions declared by this module.
+    #[inline]
+    pub(crate) fn exported_func_count(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .module()
+                .exports
+                .iter()
+                .filter(|e| e.kind == ExportKind::Func)
+                .count(),
+            CompiledBacking::Static(s) => s
+                .exports
+                .iter()
+                .filter(|e| e.kind == ExportKind::Func)
+                .count(),
+        }
+    }
+
+    /// Estimates per-instantiation heap footprint (cloned data segments plus
+    /// entity metadata) for bounded dynamic instantiation accounting and fuel.
+    #[inline]
+    pub(crate) fn instantiation_footprint_bytes(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => {
+                let m = d.validated.module();
+                let data_bytes: usize = m.data.iter().map(|seg| seg.data.len()).sum();
+                let entities = m.functions.len()
+                    + m.globals.len()
+                    + m.tables.len()
+                    + m.memories.len()
+                    + m.tags.len();
+                data_bytes
+                    .saturating_add(entities.saturating_mul(64))
+                    .max(64)
+            }
+            CompiledBacking::Static(s) => s.func_count.saturating_mul(64).max(64),
+        }
+    }
+
+    /// Returns the PC-indexed `try_table` entries (ordered innermost first).
+    #[inline]
+    pub(crate) fn try_tables(&self) -> &[TryTableEntry] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.try_tables,
+            CompiledBacking::Static(s) => s.try_tables,
+        }
+    }
+
+    /// Returns the sorted disjoint PC spans pointing to innermost `try_table` entries.
+    #[inline]
+    pub(crate) fn try_spans(&self) -> &[TrySpan] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.try_spans,
+            CompiledBacking::Static(s) => s.try_spans,
+        }
+    }
+
+    /// Returns the flat catch clause table indexed by [`TryTableEntry`].
+    #[inline]
+    pub(crate) fn catch_clauses(&self) -> &[CompiledCatchClause] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.catch_clauses,
+            CompiledBacking::Static(s) => s.catch_clauses,
+        }
+    }
+
+    /// Returns the sorted PC-indexed WasmGC stack map table.
+    #[inline]
+    pub(crate) fn stack_maps(&self) -> &[StackMapEntry] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.stack_maps,
+            CompiledBacking::Static(s) => s.stack_maps,
+        }
+    }
+
+    /// Returns the flat `rbp`-relative slot offset table indexed by [`StackMapEntry`].
+    #[inline]
+    pub(crate) fn stack_map_offsets(&self) -> &[i32] {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => &d.stack_map_offsets,
+            CompiledBacking::Static(s) => s.stack_map_offsets,
+        }
+    }
+
+    /// Looks up the live GC-traceable `rbp`-relative frame slot offsets for a
+    /// safepoint return PC offset `rel_ret_pc` in O(log N) time.
+    #[inline]
+    pub(crate) fn find_stack_map(&self, rel_ret_pc: u32) -> Option<&[i32]> {
+        let entries = self.stack_maps();
+        let idx = entries
+            .binary_search_by_key(&rel_ret_pc, |e| e.ret_pc)
+            .ok()?;
+        let entry = entries[idx];
+        let start = entry.off_start as usize;
+        let end = start + entry.off_len as usize;
+        self.stack_map_offsets().get(start..end)
+    }
+
+    /// Finds the innermost matching catch clause for `rel_pc` and thrown store
+    /// tag address `exn_tag_addr` in O(log N + nesting_depth) time via binary
+    /// search on sorted disjoint [`TrySpan`]s and `parent` links.
+    ///
+    /// Also returns proportional fuel work units so exception unwinding meters
+    /// every unwound frame, enclosing `try_table`, and checked catch clause.
+    #[inline]
+    pub(crate) fn find_catch(
+        &self,
+        rel_pc: u32,
+        inst_tag_ids: &[u32],
+        exn_tag_addr: u32,
+    ) -> (Option<(TryTableEntry, CompiledCatchClause)>, u64) {
+        let spans = self.try_spans();
+        let idx = spans.partition_point(|s| s.start_pc <= rel_pc);
+        if idx == 0 {
+            return (None, 1);
+        }
+        let span = spans[idx - 1];
+        if rel_pc >= span.end_pc {
+            return (None, 1);
+        }
+        let entries = self.try_tables();
+        let clauses = self.catch_clauses();
+        let mut entry_idx = span.entry_idx;
+        let mut work_units: u64 = 1;
+        while entry_idx != u32::MAX {
+            let entry = entries[entry_idx as usize];
+            work_units += 1;
+            let start = entry.clause_start as usize;
+            let end = start + entry.clause_len as usize;
+            let mut checked: u64 = 0;
+            for &clause in &clauses[start..end] {
+                checked += 1;
+                let matched = match clause.kind {
+                    CatchKind::Catch | CatchKind::CatchRef => {
+                        inst_tag_ids[clause.tag_idx as usize] == exn_tag_addr
+                    }
+                    CatchKind::CatchAll | CatchKind::CatchAllRef => true,
+                };
+                if matched {
+                    work_units += checked / 8;
+                    return (Some((entry, clause)), work_units);
+                }
+            }
+            work_units += checked / 8;
+            entry_idx = entry.parent;
+        }
+        (None, work_units)
+    }
+
+    /// Wraps a compile-time static AOT module artifact generated by [`crate::aot::emit_builtin`]
+    /// with zero decoding, validation, compilation, or `mmap`.
+    ///
+    /// # Safety
+    /// `data` must have been generated by [`crate::aot::emit_builtin`] for this
+    /// target, with `code_start..code_start + code_len` mapped immutable RX and
+    /// `func_ptrs_ptr` containing `func_count` valid entry pointers into it.
+    pub unsafe fn from_static(data: &'static StaticModuleData) -> Result<Arc<Self>, CompileError> {
+        if data.abi_version != AOT_ABI_VERSION {
+            return Err(CompileError::AbiVersionMismatch {
+                expected: AOT_ABI_VERSION,
+                found: data.abi_version,
+            });
+        }
+        if data.func_count != data.func_types.len() {
+            return Err(CompileError::LimitExceeded(
+                "static module metadata mismatch",
+            ));
+        }
+        // SAFETY: Guaranteed by caller contract.
+        let arena = unsafe { CodeArena::from_static_text(data.code_start, data.code_len) };
+        let module = Arc::new(Self {
+            arena,
+            backing: CompiledBacking::Static(data),
+        });
+        emit_perfmap_for_module(&module);
+        Ok(module)
+    }
+
+    /// Decodes, validates, and compiles raw WebAssembly binary bytes to x86-64-v3
+    /// using [`CompileConfig::default`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Arc<Self>, CompileError> {
+        Self::from_bytes_with_config(bytes, CompileConfig::default())
+    }
+
+    /// Decodes, validates, and compiles raw WebAssembly binary bytes under `config`.
+    pub fn from_bytes_with_config(
+        bytes: &[u8],
+        config: CompileConfig,
+    ) -> Result<Arc<Self>, CompileError> {
+        let decoded =
+            decode_module_with_config(bytes, config.decode).map_err(CompileError::Decode)?;
+        let validated =
+            validate_module_with_config(decoded, config.decode).map_err(CompileError::Validate)?;
+        Self::compile_with_config(validated, config)
+    }
+
+    /// Compiles an already-validated module into an immutable W^X [`CodeArena`]
+    /// using [`CompileConfig::default`].
+    pub fn compile(validated: ValidatedModule) -> Result<Arc<Self>, CompileError> {
+        Self::compile_with_config(validated, CompileConfig::default())
+    }
+
+    /// Compiles an already-validated module into an immutable W^X [`CodeArena`]
+    /// while enforcing `config` code-size and fixup budgets.
+    pub fn compile_with_config(
+        validated: ValidatedModule,
+        config: CompileConfig,
+    ) -> Result<Arc<Self>, CompileError> {
+        let pic = compile_to_pic(&validated, config)?;
+        let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
+        let func_ptrs: Box<[*const u8]> = pic
+            .func_offsets
+            .iter()
+            .map(|&off| arena.ptr_at(off))
+            .collect();
+
+        let module = Arc::new(Self {
+            arena,
+            backing: CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
+                validated,
+                func_offsets: pic.func_offsets,
+                func_ptrs,
+                try_tables: pic.try_tables,
+                try_spans: pic.try_spans,
+                catch_clauses: pic.catch_clauses,
+                stack_maps: pic.stack_maps,
+                stack_map_offsets: pic.stack_map_offsets,
+            })),
+        });
+        emit_perfmap_for_module(&module);
+        Ok(module)
+    }
+}
+
+/// Position-independent x86-64-v3 compilation artifact shared by both runtime
+/// JIT ([`CompiledModule::compile_with_config`]) and build-time AOT (`shoken::aot`).
+pub(crate) struct PicCompilation {
+    pub code: Vec<u8>,
+    pub func_offsets: Vec<CodeOffset>,
+    pub try_tables: Vec<TryTableEntry>,
+    pub try_spans: Vec<TrySpan>,
+    pub catch_clauses: Vec<CompiledCatchClause>,
+    pub stack_maps: Vec<StackMapEntry>,
+    pub stack_map_offsets: Vec<i32>,
+}
+
+struct PendingCatchClause {
+    kind: CatchKind,
+    tag_idx: u32,
+    handler_label: Label,
+    dst_base_off: i32,
+    slot_stride: u8,
+}
+
+struct PendingTryTable {
+    start_pc: u32,
+    end_pc: u32,
+    frame_bytes: u32,
+    clauses: Vec<PendingCatchClause>,
+}
+
+struct PendingStackMap {
+    ret_label: Label,
+    offsets: Vec<i32>,
+}
+
+/// Compiles `validated` into 100% position-independent x86-64-v3 machine code
+/// containing zero process-specific absolute addresses.
+pub(crate) fn compile_to_pic(
+    validated: &ValidatedModule,
+    config: CompileConfig,
+) -> Result<PicCompilation, CompileError> {
+    let total_funcs = validated.func_types().len();
+    let init_cap = total_funcs
+        .saturating_mul(128)
+        .saturating_add(256)
+        .min(config.max_code_bytes.max(256));
+    let mut asm = Asm::with_capacity(init_cap);
+    let fuel_tramp_lbl = asm.label();
+    let trap_tramp_lbl = asm.label();
+    if total_funcs > 0 {
+        emit_shared_module_trampolines(&mut asm, fuel_tramp_lbl, trap_tramp_lbl);
+        check_compile_budget(&asm, config)?;
+    }
+    let func_labels: Vec<Label> = (0..total_funcs).map(|_| asm.label()).collect();
+
+    // 1. Emit host-import dispatch stubs (`0..num_imported_funcs`).
+    for (import_idx, &label) in func_labels
+        .iter()
+        .enumerate()
+        .take(validated.num_imported_funcs())
+    {
+        let params = &validated.func_type(import_idx as u32).params;
+        emit_import_stub(&mut asm, label, import_idx as u32, params);
+        check_compile_budget(&asm, config)?;
+    }
+
+    // 2. Emit every local function (`num_imported_funcs..total_funcs`).
+    let mut pending_try_tables = Vec::new();
+    let mut pending_stack_maps = Vec::new();
+    for (local_i, body) in validated.module().codes.iter().enumerate() {
+        let func_idx = validated.num_imported_funcs() + local_i;
+        let sig = validated.func_type(func_idx as u32);
+        let layout = validated.func_layouts()[local_i];
+        let mut fc = FuncCompiler {
+            asm: &mut asm,
+            validated,
+            func_labels: &func_labels,
+            fuel_tramp_lbl,
+            trap_tramp_lbl,
+            sig,
+            declared_locals: &body.locals,
+            layout,
+            frame_bytes: 0,
+            vstack: Vec::with_capacity(layout.max_stack().min(64)),
+            vstack_gc: Vec::with_capacity(if layout.uses_gc() {
+                layout.max_stack().min(64)
+            } else {
+                0
+            }),
+            reg_in_use: 0,
+            pinned_r14: None,
+            pinned_r15: None,
+            save_callee_regs: false,
+            ctrls: Vec::new(),
+            pending_try_tables: &mut pending_try_tables,
+            pending_stack_maps: &mut pending_stack_maps,
+            cold_fuel_stubs: Vec::new(),
+            oob_trap_lbl: None,
+            config,
+        };
+        fc.compile_function(func_labels[func_idx], &body.body)?;
+    }
+
+    check_compile_budget(&asm, config)?;
+    let mut func_offsets = Vec::with_capacity(func_labels.len());
+    for &l in &func_labels {
+        let off = asm
+            .label_offset(l)
+            .ok_or(CompileError::Assemble(AsmError::UnboundLabel))?;
+        func_offsets.push(CodeOffset(off));
+    }
+    let mut try_tables = Vec::with_capacity(pending_try_tables.len());
+    let mut catch_clauses = Vec::new();
+    for pt in pending_try_tables {
+        let clause_start = catch_clauses.len() as u32;
+        for pc in pt.clauses {
+            let handler_pc =
+                asm.label_offset(pc.handler_label)
+                    .ok_or(CompileError::Assemble(AsmError::UnboundLabel))? as u32;
+            catch_clauses.push(CompiledCatchClause {
+                kind: pc.kind,
+                tag_idx: pc.tag_idx,
+                handler_pc,
+                dst_base_off: pc.dst_base_off,
+                slot_stride: pc.slot_stride,
+            });
+        }
+        try_tables.push(TryTableEntry {
+            start_pc: pt.start_pc,
+            end_pc: pt.end_pc,
+            frame_bytes: pt.frame_bytes,
+            clause_start,
+            clause_len: (catch_clauses.len() as u32) - clause_start,
+            parent: u32::MAX,
+        });
+    }
+    let try_spans = build_try_index(&mut try_tables);
+
+    let mut resolved_maps: Vec<(u32, Vec<i32>)> = Vec::with_capacity(pending_stack_maps.len());
+    for pm in pending_stack_maps {
+        let ret_pc = asm
+            .label_offset(pm.ret_label)
+            .ok_or(CompileError::Assemble(AsmError::UnboundLabel))? as u32;
+        resolved_maps.push((ret_pc, pm.offsets));
+    }
+    resolved_maps.sort_unstable_by_key(|&(pc, _)| pc);
+    let mut stack_maps = Vec::with_capacity(resolved_maps.len());
+    let mut stack_map_offsets = Vec::new();
+    for (ret_pc, offsets) in resolved_maps {
+        let off_start = stack_map_offsets.len() as u32;
+        let off_len = offsets.len() as u32;
+        stack_map_offsets.extend_from_slice(&offsets);
+        stack_maps.push(StackMapEntry {
+            ret_pc,
+            off_start,
+            off_len,
+        });
+    }
+
+    let code = asm.try_finish().map_err(CompileError::Assemble)?.to_vec();
+    Ok(PicCompilation {
+        code,
+        func_offsets,
+        try_tables,
+        try_spans,
+        catch_clauses,
+        stack_maps,
+        stack_map_offsets,
+    })
+}
+
+/// Populates immediate enclosing `parent` indices on `try_tables` and builds
+/// the sorted, non-overlapping [`TrySpan`] index for O(log N) catch lookup.
+///
+/// `try_tables` must be in post-order (innermost closed before outer), so when
+/// two nested `try_table`s share identical `[start_pc, end_pc)`, the outer has
+/// the larger index.
+fn build_try_index(try_tables: &mut [TryTableEntry]) -> Vec<TrySpan> {
+    let mut order: Vec<u32> = try_tables
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e.start_pc < e.end_pc).then_some(i as u32))
+        .collect();
+    // Sort outer-before-inner: start_pc ASC, end_pc DESC, post-order idx DESC.
+    order.sort_unstable_by(|&a, &b| {
+        let ea = try_tables[a as usize];
+        let eb = try_tables[b as usize];
+        ea.start_pc
+            .cmp(&eb.start_pc)
+            .then_with(|| eb.end_pc.cmp(&ea.end_pc))
+            .then_with(|| b.cmp(&a))
+    });
+
+    let mut spans = Vec::with_capacity(order.len() * 2);
+    let mut active: Vec<u32> = Vec::new();
+    let mut cursor: u32 = 0;
+
+    for idx in order {
+        let s = try_tables[idx as usize].start_pc;
+        while let Some(&top) = active.last() {
+            let top_end = try_tables[top as usize].end_pc;
+            if top_end <= s {
+                if cursor < top_end {
+                    spans.push(TrySpan {
+                        start_pc: cursor,
+                        end_pc: top_end,
+                        entry_idx: top,
+                    });
+                    cursor = top_end;
+                }
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(&top) = active.last() {
+            if cursor < s {
+                spans.push(TrySpan {
+                    start_pc: cursor,
+                    end_pc: s,
+                    entry_idx: top,
+                });
+            }
+            try_tables[idx as usize].parent = top;
+        } else {
+            try_tables[idx as usize].parent = u32::MAX;
+        }
+        cursor = s;
+        active.push(idx);
+    }
+
+    while let Some(top) = active.pop() {
+        let top_end = try_tables[top as usize].end_pc;
+        if cursor < top_end {
+            spans.push(TrySpan {
+                start_pc: cursor,
+                end_pc: top_end,
+                entry_idx: top,
+            });
+            cursor = top_end;
+        }
+    }
+    spans
+}
+
+fn check_compile_budget(asm: &Asm, config: CompileConfig) -> Result<(), CompileError> {
+    if asm.pos() > config.max_code_bytes {
+        return Err(CompileError::LimitExceeded("emitted code size"));
+    }
+    if asm.fixup_count() > config.max_fixups {
+        return Err(CompileError::LimitExceeded("branch fixups"));
+    }
+    Ok(())
+}
+
+/// Emits a 100% position-independent indirect call to a runtime helper stored
+/// in `VmCtx.helpers` at byte offset `helper_offset`.
+#[inline]
+fn emit_call_helper(asm: &mut Asm, helper_offset: usize) {
+    asm.load64(Reg::Rax, VMCTX, offset_of!(VmCtx, helpers) as i32);
+    asm.load64(Reg::Rax, Reg::Rax, helper_offset as i32);
+    asm.call_r(Reg::Rax);
+}
+
+fn emit_import_stub(asm: &mut Asm, label: Label, import_idx: u32, param_tys: &[ValType]) {
+    asm.bind(label);
+    let host_lbl = asm.label();
+
+    // Load ResolvedFunc entry for `import_idx` (32 bytes per entry).
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, import_targets) as i32);
+    let base_off = (import_idx as i32) * (size_of::<ResolvedFunc>() as i32);
+    asm.load64(
+        Reg::Rax,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, vmctx) as i32,
+    );
+    asm.test_rr64(Reg::Rax, Reg::Rax);
+    asm.jcc(Cc::E, host_lbl);
+
+    // Imported WASM function: switch VmCtx + MEM0 and tail-jump directly (O(1) stack).
+    asm.load64(
+        Reg::R11,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+    );
+    asm.load64(
+        MEM0,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+    );
+    asm.mov_rr64(VMCTX, Reg::Rax);
+    asm.jmp_r(Reg::R11);
+
+    // Imported Host function: align stack, spill scalar reg args (v128 args are already in call_args), sync fuel, call `rt_call_host`.
+    asm.bind(host_lbl);
+    asm.push(Reg::Rbp);
+    asm.mov_rr64(Reg::Rbp, Reg::Rsp);
+
+    asm.load32(
+        Reg::Rax,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, func_addr) as i32,
+    );
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+    asm.load64(
+        Reg::R11,
+        Reg::R10,
+        offset_of!(StoreRuntime, call_args) as i32,
+    );
+    for (i, (&ty, &reg)) in param_tys.iter().zip(ARG_REGS.iter()).enumerate() {
+        if ty != ValType::V128 {
+            asm.store64(Reg::R11, (i as i32) * 16, reg);
+        }
+    }
+
+    asm.store64(
+        Reg::R10,
+        offset_of!(StoreRuntime, fuel_remaining) as i32,
+        FUEL,
+    );
+
+    // Call `rt_call_host(vmctx, func_addr, caller_rbp, caller_ret_pc, is_ret=1) -> primary_ret_in_rax`.
+    asm.mov_rr64(Reg::Rdi, VMCTX);
+    asm.mov_rr64(Reg::Rsi, Reg::Rax);
+    asm.load64(Reg::Rdx, Reg::Rbp, 0);
+    asm.load64(Reg::Rcx, Reg::Rbp, 8);
+    asm.mov_ri32(Reg::R8, 1);
+    emit_call_helper(asm, offset_of!(RuntimeHelpers, call_host));
+
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+    asm.load64(
+        FUEL,
+        Reg::R10,
+        offset_of!(StoreRuntime, fuel_remaining) as i32,
+    );
+
+    asm.pop(Reg::Rbp);
+    asm.ret();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlKind {
+    Func,
+    Block,
+    Loop,
+    If,
+    Else,
+    TryTable,
+}
+
+struct TryTableState {
+    start_pc: u32,
+    clauses: Vec<PendingCatchClause>,
+}
+
+struct CtrlEntry {
+    kind: CtrlKind,
+    block_type: BlockType,
+    param_arity: usize,
+    result_arity: usize,
+    base_height: usize,
+    entry_label: Label,
+    end_label: Label,
+    else_label: Option<Label>,
+    try_state: Option<TryTableState>,
+    unreachable: bool,
+    branched_to: bool,
+}
+
+/// Allocatable volatile GPR pool for T1 virtual operand stack caching.
+const ALLOC_REGS: [Reg; 9] = [
+    Reg::Rax,
+    Reg::Rcx,
+    Reg::Rdx,
+    Reg::Rsi,
+    Reg::Rdi,
+    Reg::R8,
+    Reg::R9,
+    Reg::R10,
+    Reg::R11,
+];
+
+#[inline]
+const fn reg_bit(r: Reg) -> u16 {
+    1u16 << (r as u8)
+}
+
+/// Location of one virtual operand stack entry in the T1 register cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VSlot {
+    /// Materialized in its canonical stack frame slot `[rbp + stack_off(idx)]`.
+    Slot,
+    /// Cached in a volatile GPR from `ALLOC_REGS`.
+    Reg(Reg),
+    /// Lazy unmaterialized 32-bit integer constant (or f32 bits).
+    Imm32(i32),
+    /// Lazy unmaterialized 64-bit integer constant (or f64 bits / null ref).
+    Imm64(i64),
+    /// Lazy reference to a scalar local (pinned in `r14`/`r15` or `[rbp + local_off]`).
+    Local(u32),
+}
+
+impl CtrlEntry {
+    fn branch_target(&self) -> (Label, usize) {
+        match self.kind {
+            CtrlKind::Loop => (self.entry_label, self.param_arity),
+            _ => (self.end_label, self.result_arity),
+        }
+    }
+}
+
+/// Emits two shared per-module PIC trampolines at the base of the code arena:
+///
+/// 1. `fuel_tramp_lbl` (`PreserveAll` for all 9 volatile GPRs + `xmm0..xmm7`):
+///    invoked via 5-byte `call rel32` from out-of-line cold fuel stubs so hot
+///    prologues and loop headers stay compact (10 bytes) and loop-resident
+///    registers survive slice refills without hot-path spills.
+/// 2. `trap_tramp_lbl`: expects `TrapCode` in `esi`, reconciles live `FUEL`
+///    into `store_rt.fuel_remaining`, sets `rdi = VMCTX`, and calls `rt_trap`.
+fn emit_shared_module_trampolines(asm: &mut Asm, fuel_tramp_lbl: Label, trap_tramp_lbl: Label) {
+    // 1. PreserveAll fuel refill trampoline.
+    // Entered via `call` from a 16-byte-aligned function frame (`rsp % 16 == 8`).
+    // Pushing 9 volatile GPRs (72 bytes) restores 16-byte alignment (`8 + 72 = 80`).
+    const VOLATILE_GPRS: [Reg; 9] = [
+        Reg::Rax,
+        Reg::Rcx,
+        Reg::Rdx,
+        Reg::Rsi,
+        Reg::Rdi,
+        Reg::R8,
+        Reg::R9,
+        Reg::R10,
+        Reg::R11,
+    ];
+    const VOLATILE_XMMS: [Xmm; 8] = [
+        Xmm::Xmm0,
+        Xmm::Xmm1,
+        Xmm::Xmm2,
+        Xmm::Xmm3,
+        Xmm::Xmm4,
+        Xmm::Xmm5,
+        Xmm::Xmm6,
+        Xmm::Xmm7,
+    ];
+
+    asm.bind(fuel_tramp_lbl);
+    for &r in &VOLATILE_GPRS {
+        asm.push(r);
+    }
+    asm.sub_ri64(Reg::Rsp, 128);
+    for (i, &x) in VOLATILE_XMMS.iter().enumerate() {
+        asm.movdqu_mx(Reg::Rsp, (i as i32) * 16, x);
+    }
+    asm.mov_rr64(Reg::Rdi, VMCTX);
+    emit_call_helper(asm, offset_of!(RuntimeHelpers, fuel_check));
+    asm.mov_rr64(FUEL, Reg::Rax);
+    for (i, &x) in VOLATILE_XMMS.iter().enumerate() {
+        asm.movdqu_xm(x, Reg::Rsp, (i as i32) * 16);
+    }
+    asm.add_ri64(Reg::Rsp, 128);
+    for &r in VOLATILE_GPRS.iter().rev() {
+        asm.pop(r);
+    }
+    asm.ret();
+
+    // 2. Shared trap trampoline (`esi` holds `TrapCode as u32`, `rsp % 16 == 0`).
+    asm.bind(trap_tramp_lbl);
+    asm.load64(Reg::R10, VMCTX, offset_of!(VmCtx, store_rt) as i32);
+    asm.store64(
+        Reg::R10,
+        offset_of!(StoreRuntime, fuel_remaining) as i32,
+        FUEL,
+    );
+    asm.mov_rr64(Reg::Rdi, VMCTX);
+    emit_call_helper(asm, offset_of!(RuntimeHelpers, trap));
+}
+
+#[derive(Clone, Copy)]
+enum MemLoadKind {
+    U8,
+    U16,
+    U32,
+    U64,
+    S8_32,
+    S16_32,
+    S8_64,
+    S16_64,
+    S32_64,
+}
+
+impl MemLoadKind {
+    #[inline]
+    const fn width(self) -> u32 {
+        match self {
+            MemLoadKind::U8 | MemLoadKind::S8_32 | MemLoadKind::S8_64 => 1,
+            MemLoadKind::U16 | MemLoadKind::S16_32 | MemLoadKind::S16_64 => 2,
+            MemLoadKind::U32 | MemLoadKind::S32_64 => 4,
+            MemLoadKind::U64 => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntBinOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+}
+
+impl IntBinOp {
+    #[inline]
+    const fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            IntBinOp::Add | IntBinOp::Mul | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor
+        )
+    }
+
+    #[inline]
+    const fn is_shift(self) -> bool {
+        matches!(
+            self,
+            IntBinOp::Shl | IntBinOp::ShrS | IntBinOp::ShrU | IntBinOp::Rotl | IntBinOp::Rotr
+        )
+    }
+
+    #[inline]
+    fn fold32(self, a: i32, b: i32) -> i32 {
+        match self {
+            IntBinOp::Add => a.wrapping_add(b),
+            IntBinOp::Sub => a.wrapping_sub(b),
+            IntBinOp::Mul => a.wrapping_mul(b),
+            IntBinOp::And => a & b,
+            IntBinOp::Or => a | b,
+            IntBinOp::Xor => a ^ b,
+            IntBinOp::Shl => a.wrapping_shl(b as u32),
+            IntBinOp::ShrS => a.wrapping_shr(b as u32),
+            IntBinOp::ShrU => ((a as u32).wrapping_shr(b as u32)) as i32,
+            IntBinOp::Rotl => (a as u32).rotate_left((b as u32) & 31) as i32,
+            IntBinOp::Rotr => (a as u32).rotate_right((b as u32) & 31) as i32,
+        }
+    }
+
+    #[inline]
+    fn fold64(self, a: i64, b: i64) -> i64 {
+        match self {
+            IntBinOp::Add => a.wrapping_add(b),
+            IntBinOp::Sub => a.wrapping_sub(b),
+            IntBinOp::Mul => a.wrapping_mul(b),
+            IntBinOp::And => a & b,
+            IntBinOp::Or => a | b,
+            IntBinOp::Xor => a ^ b,
+            IntBinOp::Shl => a.wrapping_shl(b as u32),
+            IntBinOp::ShrS => a.wrapping_shr(b as u32),
+            IntBinOp::ShrU => ((a as u64).wrapping_shr(b as u32)) as i64,
+            IntBinOp::Rotl => (a as u64).rotate_left((b as u32) & 63) as i64,
+            IntBinOp::Rotr => (a as u64).rotate_right((b as u32) & 63) as i64,
+        }
+    }
+}
+
+enum FusedBranch {
+    BrIf(Label),
+    If {
+        block_type: BlockType,
+        else_lbl: Label,
+        end_lbl: Label,
+        param_arity: usize,
+        result_arity: usize,
+    },
+}
+
+struct FuncCompiler<'a> {
+    asm: &'a mut Asm,
+    validated: &'a ValidatedModule,
+    func_labels: &'a [Label],
+    fuel_tramp_lbl: Label,
+    trap_tramp_lbl: Label,
+    sig: &'a FuncType,
+    declared_locals: &'a [ValType],
+    layout: FuncLayout,
+    frame_bytes: u32,
+    vstack: Vec<VSlot>,
+    vstack_gc: Vec<bool>,
+    reg_in_use: u16,
+    pinned_r14: Option<u32>,
+    pinned_r15: Option<u32>,
+    save_callee_regs: bool,
+    ctrls: Vec<CtrlEntry>,
+    pending_try_tables: &'a mut Vec<PendingTryTable>,
+    pending_stack_maps: &'a mut Vec<PendingStackMap>,
+    cold_fuel_stubs: Vec<(Label, Label)>,
+    oob_trap_lbl: Option<Label>,
+    config: CompileConfig,
+}
+
+mod calls;
+mod func;
+mod gc;
+mod scalar;
+mod simd;
+#[cfg(test)]
+mod tests;

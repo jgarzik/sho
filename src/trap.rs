@@ -762,7 +762,7 @@ fn build_trampolines() -> Trampolines {
         asm.label_offset(resume_catch_lbl)
             .expect("bound resume_catch"),
     );
-    let code = asm.finish();
+    let code = asm.try_finish().expect("valid trap enter_jit stub");
     let arena = CodeArena::publish(code).expect("publish trap trampolines");
 
     // SAFETY: Emitted trampolines strictly follow SysV x86-64 ABI.

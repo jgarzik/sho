@@ -12,27 +12,35 @@ name = "shojs"
 path = "src/main.rs"
 
 [dependencies]
+aead = "0.5"
 aes = "0.8"
 aes-gcm = "0.10"
 cbc = "0.1"
 chacha20poly1305 = "0.10"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ctr = "0.9"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+digest = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hkdf = "0.12"
 hmac = "0.12"
 libc = "0.2"
 md-5 = "0.10"
-oxitls-rustcrypto-provider = "0.3"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 pbkdf2 = { version = "0.12", features = ["simple"] }
+pkcs8 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-pemfile = "2"
+rustls-pki-types = "1"
 scrypt = "0.11"
+sec1 = "0.7"
 sha1 = "0.10"
 sha2 = "0.10"
 shoken = { path = ".." }
+signature = "2"
 webpki-roots = "1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 

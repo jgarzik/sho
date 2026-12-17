@@ -331,7 +331,6 @@ pub fn host_random_bytes(buf: &mut [u8]) -> Result<(), i32> {
                 opcode: OP_RANDOM_BYTES,
                 ptr: buf[off..].as_mut_ptr() as u32,
                 len: chunk as u32,
-                user_data: 12,
                 ..GuestSqe::default()
             });
             if cqe.status != RING_OK {
@@ -361,7 +360,6 @@ pub fn host_log(msg: &str) {
         opcode: OP_LOG,
         ptr: msg.as_ptr() as u32,
         len: msg.len() as u32,
-        user_data: 1,
         ..GuestSqe::default()
     });
 }
@@ -376,7 +374,6 @@ pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
         handle: handle as u32,
         ptr: data.as_ptr() as u32,
         len: data.len() as u32,
-        user_data: 2,
         ..GuestSqe::default()
     })
     .status
@@ -401,7 +398,6 @@ pub fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
             handle: handle as u32,
             ptr: buf.as_mut_ptr() as u32,
             len: buf.len() as u32,
-            user_data: 3,
             ..GuestSqe::default()
         });
         if cqe.status == -5 {
@@ -429,7 +425,6 @@ pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
         opcode: OP_MODULE_COMPILE,
         ptr: wasm.as_ptr() as u32,
         len: wasm.len() as u32,
-        user_data: 6,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -455,7 +450,6 @@ pub fn host_module_instantiate(mod_id: u32, out_slots: &mut [u32]) -> Result<usi
         handle: mod_id,
         ptr: out_slots.as_mut_ptr() as u32,
         len: byte_len as u32,
-        user_data: 7,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -480,7 +474,6 @@ pub fn host_module_unload(mod_id: u32) -> Result<(), i32> {
     let cqe = ring_submit_one(GuestSqe {
         opcode: OP_MODULE_UNLOAD,
         handle: mod_id,
-        user_data: 8,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -511,43 +504,7 @@ pub fn host_module_call(
         b[4..8].copy_from_slice(&0u32.to_le_bytes());
         for (i, &arg) in args.iter().enumerate() {
             let off = 8 + i * 16;
-            b[off..off + 16].fill(0);
-            match arg {
-                HostModuleVal::I32(v) => {
-                    b[off] = MODULE_CALL_TAG_I32;
-                    b[off + 8..off + 16].copy_from_slice(&u64::from(v as u32).to_le_bytes());
-                }
-                HostModuleVal::I64(v) => {
-                    b[off] = MODULE_CALL_TAG_I64;
-                    b[off + 8..off + 16].copy_from_slice(&(v as u64).to_le_bytes());
-                }
-                HostModuleVal::F32(v) => {
-                    b[off] = MODULE_CALL_TAG_F32;
-                    b[off + 8..off + 16].copy_from_slice(&u64::from(v.to_bits()).to_le_bytes());
-                }
-                HostModuleVal::F64(v) => {
-                    b[off] = MODULE_CALL_TAG_F64;
-                    b[off + 8..off + 16].copy_from_slice(&v.to_bits().to_le_bytes());
-                }
-                HostModuleVal::ExternRef(None) => {
-                    b[off] = MODULE_CALL_TAG_EXTERNREF;
-                    b[off + 1] = 0;
-                }
-                HostModuleVal::ExternRef(Some(v)) => {
-                    b[off] = MODULE_CALL_TAG_EXTERNREF;
-                    b[off + 1] = 1;
-                    b[off + 8..off + 16].copy_from_slice(&v.to_le_bytes());
-                }
-                HostModuleVal::FuncRef(None) => {
-                    b[off] = MODULE_CALL_TAG_FUNCREF;
-                    b[off + 1] = 0;
-                }
-                HostModuleVal::FuncRef(Some(slot)) => {
-                    b[off] = MODULE_CALL_TAG_FUNCREF;
-                    b[off + 1] = 1;
-                    b[off + 8..off + 16].copy_from_slice(&u64::from(slot).to_le_bytes());
-                }
-            }
+            b[off..off + 16].copy_from_slice(&encode_host_module_val(arg));
         }
     };
     encode_args(&mut buf);
@@ -556,7 +513,6 @@ pub fn host_module_call(
         handle: table_slot,
         ptr: buf.as_mut_ptr() as u32,
         len: buf.len() as u32,
-        user_data: 10,
         ..GuestSqe::default()
     });
     if cqe.status == RING_EBUFFER_TOO_SMALL {
@@ -571,7 +527,6 @@ pub fn host_module_call(
             handle: table_slot,
             ptr: buf.as_mut_ptr() as u32,
             len: buf.len() as u32,
-            user_data: 10,
             ..GuestSqe::default()
         });
     }
@@ -582,27 +537,17 @@ pub fn host_module_call(
         return Err(HostModuleCallError::Ring(cqe.status));
     }
     let ret_count = cqe.aux as usize;
+    let Some(end_off) = ret_count.checked_mul(16).and_then(|n| n.checked_add(8)) else {
+        return Err(HostModuleCallError::Ring(RING_EIO));
+    };
+    if end_off > buf.len() {
+        return Err(HostModuleCallError::Ring(RING_EIO));
+    }
     let mut results = Vec::with_capacity(ret_count);
     for i in 0..ret_count {
         let off = 8 + i * 16;
-        let tag = buf[off];
-        let flags = buf[off + 1];
-        let payload = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
-        let val = match tag {
-            MODULE_CALL_TAG_I32 => HostModuleVal::I32(payload as u32 as i32),
-            MODULE_CALL_TAG_I64 => HostModuleVal::I64(payload as i64),
-            MODULE_CALL_TAG_F32 => HostModuleVal::F32(f32::from_bits(payload as u32)),
-            MODULE_CALL_TAG_F64 => HostModuleVal::F64(f64::from_bits(payload)),
-            MODULE_CALL_TAG_EXTERNREF => {
-                HostModuleVal::ExternRef(if flags == 0 { None } else { Some(payload) })
-            }
-            MODULE_CALL_TAG_FUNCREF => HostModuleVal::FuncRef(if flags == 0 {
-                None
-            } else {
-                Some(payload as u32)
-            }),
-            _ => return Err(HostModuleCallError::Ring(-6)),
-        };
+        let val = decode_host_module_val(&buf[off..off + 16])
+            .ok_or(HostModuleCallError::Ring(RING_EINVAL))?;
         results.push(val);
     }
     Ok(results)
@@ -724,7 +669,6 @@ pub fn host_wasm_mem_new(initial: u32, max: Option<u32>) -> Result<u32, i32> {
         flags: WASM_CTL_MEM_NEW,
         ptr: buf.as_ptr() as u32,
         len: 12,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -748,7 +692,6 @@ pub fn host_wasm_mem_grow(mem_id: u32, delta: u32) -> Result<u32, i32> {
         handle: mem_id,
         ptr: buf.as_ptr() as u32,
         len: 4,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -769,7 +712,6 @@ pub fn host_wasm_mem_size(mem_id: u32) -> Result<u32, i32> {
         opcode: OP_WASM_CTL,
         flags: WASM_CTL_MEM_SIZE,
         handle: mem_id,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -848,7 +790,6 @@ pub fn host_wasm_table_new(
         flags: WASM_CTL_TABLE_NEW,
         ptr: buf.as_ptr() as u32,
         len: 32,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -946,7 +887,6 @@ pub fn host_wasm_table_size(table_id: u32) -> Result<u32, i32> {
         opcode: OP_WASM_CTL,
         flags: WASM_CTL_TABLE_SIZE,
         handle: table_id,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -972,7 +912,6 @@ pub fn host_wasm_global_new(val_tag: u8, mutable: bool, init: HostModuleVal) -> 
         flags: WASM_CTL_GLOBAL_NEW,
         ptr: buf.as_ptr() as u32,
         len: 24,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -1000,7 +939,6 @@ pub fn host_wasm_global_get(global_id: u32) -> Result<HostModuleVal, i32> {
         handle: global_id,
         ptr: buf.as_mut_ptr() as u32,
         len: 16,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -1024,7 +962,6 @@ pub fn host_wasm_global_set(global_id: u32, val: HostModuleVal) -> Result<(), i3
         handle: global_id,
         ptr: buf.as_ptr() as u32,
         len: 16,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -1048,7 +985,6 @@ pub fn host_wasm_func_sig(table_slot: u32) -> Result<(u32, Vec<u8>, Vec<u8>), i3
         handle: table_slot,
         ptr: buf.as_mut_ptr() as u32,
         len: buf.len() as u32,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == RING_EBUFFER_TOO_SMALL {
@@ -1063,7 +999,6 @@ pub fn host_wasm_func_sig(table_slot: u32) -> Result<(u32, Vec<u8>, Vec<u8>), i3
             handle: table_slot,
             ptr: buf.as_mut_ptr() as u32,
             len: buf.len() as u32,
-            user_data: 11,
             ..GuestSqe::default()
         });
     }
@@ -1096,7 +1031,6 @@ pub fn host_wasm_externref_live_ids() -> Result<Vec<u64>, i32> {
         flags: WASM_CTL_EXTERNREF_LIVE_IDS,
         ptr: buf.as_mut_ptr() as u32,
         len: buf.len() as u32,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == RING_EBUFFER_TOO_SMALL {
@@ -1110,7 +1044,6 @@ pub fn host_wasm_externref_live_ids() -> Result<Vec<u64>, i32> {
             flags: WASM_CTL_EXTERNREF_LIVE_IDS,
             ptr: buf.as_mut_ptr() as u32,
             len: buf.len() as u32,
-            user_data: 11,
             ..GuestSqe::default()
         });
     }
@@ -1141,7 +1074,6 @@ pub fn host_wasm_res_free(kind: u64, res_id: u32) -> Result<(), i32> {
         flags: WASM_CTL_RES_FREE,
         handle: res_id,
         arg: kind,
-        user_data: 11,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -1254,7 +1186,6 @@ pub fn host_clock_now_ms() -> i64 {
         opcode: OP_CLOCK_NOW,
         ptr: buf.as_mut_ptr() as u32,
         len: 8,
-        user_data: 9,
         ..GuestSqe::default()
     });
     if cqe.status == 0 {
@@ -1285,7 +1216,6 @@ pub fn host_random_u64() -> u64 {
         opcode: OP_RANDOM_BYTES,
         ptr: buf.as_mut_ptr() as u32,
         len: 8,
-        user_data: 12,
         ..GuestSqe::default()
     });
     let mut x = if cqe.status == 0 {
@@ -1320,7 +1250,6 @@ pub fn host_timeout_ns(ns: u64) -> i32 {
     ring_submit_one(GuestSqe {
         opcode: OP_TIMEOUT,
         arg: ns,
-        user_data: 4,
         ..GuestSqe::default()
     })
     .status

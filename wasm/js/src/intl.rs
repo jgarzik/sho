@@ -254,15 +254,6 @@ pub struct IntlSegmenterData {
 // Installation
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn root_push(rt: &mut Runtime, v: JsValue) -> JsResult<()> {
-    if rt.shadow.push(v).is_none() {
-        rt.throw_range_error("Maximum call stack size exceeded");
-        return Err(JsThrow);
-    }
-    Ok(())
-}
-
 fn define_getter(rt: &mut Runtime, obj: GcRef, name: &str, f: IntlFn) {
     let sym = rt.interner.intern(name);
     let getter = rt.alloc_native_fn(&format!("get {name}"), NativeFn::Intl(f), 0, false);
@@ -1019,7 +1010,7 @@ fn canonicalize_locale_list(rt: &mut Runtime, locales: JsValue) -> JsResult<Vec<
         let obj = to_object_val(rt, locales)?;
         let saved = rt.shadow.sp();
         let res = (|| -> JsResult<()> {
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let len_val = rt.get_property_sym(obj, crate::intern::SYM_LENGTH)?;
             let len = to_integer_or_infinity(rt.to_number(len_val)?).clamp(0.0, 10_000.0) as usize;
             for k in 0..len {
@@ -1094,7 +1085,7 @@ fn supported_locales_of(rt: &mut Runtime, locales: JsValue, options: JsValue) ->
         let opts = to_object_val(rt, options)?;
         let saved = rt.shadow.sp();
         let res = (|| -> JsResult<()> {
-            root_push(rt, opts)?;
+            rt.root_push(opts)?;
             if let Some(matcher) = get_string_opt(rt, opts, "localeMatcher")?
                 && !matches!(matcher.as_str(), "lookup" | "best fit")
             {
@@ -1244,7 +1235,7 @@ fn build_collator(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<IntlCollatorData> {
         if opts.is_object() {
-            root_push(rt, opts)?;
+            rt.root_push(opts)?;
         }
         validate_locale_matcher(rt, opts)?;
         let usage = match get_string_opt(rt, opts, "usage")? {
@@ -1590,7 +1581,7 @@ fn build_number_format(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<IntlNumberFormatData> {
         if opts.is_object() {
-            root_push(rt, opts)?;
+            rt.root_push(opts)?;
         }
 
         let style = match get_string_opt(rt, opts, "style")? {
@@ -2236,10 +2227,10 @@ fn parts_to_js_array(rt: &mut Runtime, parts: &[(&'static str, String)]) -> JsRe
         for (ty, val) in parts {
             let item_saved = rt.shadow.sp();
             let obj = rt.alloc_ordinary_object();
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let obj_ref = obj.as_object_ref().unwrap();
             let tv = rt.alloc_string(*ty);
-            root_push(rt, tv)?;
+            rt.root_push(tv)?;
             let vv = rt.alloc_string(val.as_str());
             rt.define_own_data_property(obj_ref, sym_type, tv, PropertyAttrs::DATA_DEFAULT);
             rt.define_own_data_property(obj_ref, sym_value, vv, PropertyAttrs::DATA_DEFAULT);
@@ -2303,7 +2294,7 @@ fn build_date_time_format(
     let saved = rt.shadow.sp();
     let res = (|| -> JsResult<IntlDateTimeFormatData> {
         if opts.is_object() {
-            root_push(rt, opts)?;
+            rt.root_push(opts)?;
         }
 
         let (time_zone, tz_offset_minutes) = match get_string_opt(rt, opts, "timeZone")? {
@@ -2930,13 +2921,13 @@ fn make_segment_data_obj(
     let saved = rt.shadow.sp();
     let obj = rt.alloc_ordinary_object();
     let res = (|| -> JsResult<JsValue> {
-        root_push(rt, obj)?;
+        rt.root_push(obj)?;
         let r = obj.as_object_ref().unwrap();
         let s_seg = rt.interner.intern("segment");
         let s_idx = rt.interner.intern("index");
         let s_inp = rt.interner.intern("input");
         let v_seg = rt.alloc_string(segment);
-        root_push(rt, v_seg)?;
+        rt.root_push(v_seg)?;
         let v_inp = rt.alloc_string(input);
         rt.define_own_data_property(r, s_seg, v_seg, PropertyAttrs::DATA_DEFAULT);
         rt.define_own_data_property(
@@ -2966,6 +2957,90 @@ fn make_segment_data_obj(
 // ---------------------------------------------------------------------------
 
 pub fn call_intl_native(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    match func {
+        IntlFn::GetCanonicalLocales
+        | IntlFn::SupportedValuesOf
+        | IntlFn::LocaleCtor
+        | IntlFn::LocaleToString
+        | IntlFn::LocaleMaximize
+        | IntlFn::LocaleMinimize
+        | IntlFn::LocaleGetBaseName
+        | IntlFn::LocaleGetLanguage
+        | IntlFn::LocaleGetScript
+        | IntlFn::LocaleGetRegion
+        | IntlFn::LocaleGetCalendar
+        | IntlFn::LocaleGetCollation
+        | IntlFn::LocaleGetHourCycle
+        | IntlFn::LocaleGetCaseFirst
+        | IntlFn::LocaleGetNumeric
+        | IntlFn::LocaleGetNumberingSystem => {
+            call_intl_locale(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::CollatorCtor
+        | IntlFn::CollatorSupportedLocalesOf
+        | IntlFn::CollatorGetCompare
+        | IntlFn::CollatorCompareCall
+        | IntlFn::CollatorResolvedOptions
+        | IntlFn::NumberFormatCtor
+        | IntlFn::NumberFormatSupportedLocalesOf
+        | IntlFn::NumberFormatGetFormat
+        | IntlFn::NumberFormatFormatCall
+        | IntlFn::NumberFormatFormatToParts
+        | IntlFn::NumberFormatFormatRange
+        | IntlFn::NumberFormatResolvedOptions => {
+            call_intl_collator_and_number(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::DateTimeFormatCtor
+        | IntlFn::DateTimeFormatSupportedLocalesOf
+        | IntlFn::DateTimeFormatGetFormat
+        | IntlFn::DateTimeFormatFormatCall
+        | IntlFn::DateTimeFormatFormatToParts
+        | IntlFn::DateTimeFormatFormatRange
+        | IntlFn::DateTimeFormatResolvedOptions => {
+            call_intl_datetime(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::PluralRulesCtor
+        | IntlFn::PluralRulesSupportedLocalesOf
+        | IntlFn::PluralRulesSelect
+        | IntlFn::PluralRulesSelectRange
+        | IntlFn::PluralRulesResolvedOptions
+        | IntlFn::ListFormatCtor
+        | IntlFn::ListFormatSupportedLocalesOf
+        | IntlFn::ListFormatFormat
+        | IntlFn::ListFormatFormatToParts
+        | IntlFn::ListFormatResolvedOptions
+        | IntlFn::RelativeTimeFormatCtor
+        | IntlFn::RelativeTimeFormatSupportedLocalesOf
+        | IntlFn::RelativeTimeFormatFormat
+        | IntlFn::RelativeTimeFormatFormatToParts
+        | IntlFn::RelativeTimeFormatResolvedOptions => {
+            call_intl_plural_list_relative(rt, func, this_arg, args, is_construct)
+        }
+        IntlFn::SegmenterCtor
+        | IntlFn::SegmenterSupportedLocalesOf
+        | IntlFn::SegmenterSegment
+        | IntlFn::SegmenterResolvedOptions
+        | IntlFn::SegmentsContaining
+        | IntlFn::SegmentsIterator
+        | IntlFn::SegmentIteratorNext
+        | IntlFn::StringLocaleCompare
+        | IntlFn::NumberToLocaleString
+        | IntlFn::BigIntToLocaleString
+        | IntlFn::DateToLocaleString
+        | IntlFn::DateToLocaleDateString
+        | IntlFn::DateToLocaleTimeString => {
+            call_intl_segmenter_and_proto(rt, func, this_arg, args, is_construct)
+        }
+    }
+}
+
+fn call_intl_locale(
     rt: &mut Runtime,
     func: IntlFn,
     this_arg: JsValue,
@@ -3048,7 +3123,7 @@ pub fn call_intl_native(
                 let opts = to_object_val(rt, arg(1))?;
                 let saved = rt.shadow.sp();
                 let res = (|| -> JsResult<()> {
-                    root_push(rt, opts)?;
+                    rt.root_push(opts)?;
                     if let Some(lang) = get_string_opt(rt, opts, "language")? {
                         if !(is_ascii_alpha(&lang) && (2..=8).contains(&lang.len())) {
                             rt.throw_range_error(&format!("Invalid language option: {lang}"));
@@ -3220,7 +3295,19 @@ pub fn call_intl_native(
                 .map_or(JsValue::UNDEFINED, |s| rt.alloc_string(s)))
         }
 
-        // ---- Intl.Collator ----
+        _ => unreachable!("unexpected IntlFn in call_intl_locale"),
+    }
+}
+
+fn call_intl_collator_and_number(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    _is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::CollatorCtor => {
             let data = build_collator(rt, arg(0), arg(1))?;
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.intl_collator_proto));
@@ -3273,7 +3360,7 @@ pub fn call_intl_native(
             };
             let obj = rt.alloc_ordinary_object();
             let saved = rt.shadow.sp();
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "usage", &cfg.usage);
@@ -3358,7 +3445,7 @@ pub fn call_intl_native(
             let cfg = clone_number_format(rt, nf_ref);
             let obj = rt.alloc_ordinary_object();
             let saved = rt.shadow.sp();
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "numberingSystem", &cfg.numbering_system);
@@ -3398,7 +3485,19 @@ pub fn call_intl_native(
             Ok(obj)
         }
 
-        // ---- Intl.DateTimeFormat ----
+        _ => unreachable!("unexpected IntlFn in call_intl_collator_and_number"),
+    }
+}
+
+fn call_intl_datetime(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    _is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::DateTimeFormatCtor => {
             let data = build_date_time_format(rt, arg(0), arg(1), 0)?;
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.intl_date_time_format_proto));
@@ -3498,7 +3597,7 @@ pub fn call_intl_native(
             let cfg = clone_dtf(rt, dtf_ref);
             let obj = rt.alloc_ordinary_object();
             let saved = rt.shadow.sp();
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "calendar", &cfg.calendar);
@@ -3540,7 +3639,19 @@ pub fn call_intl_native(
             Ok(obj)
         }
 
-        // ---- Intl.PluralRules ----
+        _ => unreachable!("unexpected IntlFn in call_intl_datetime"),
+    }
+}
+
+fn call_intl_plural_list_relative(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::PluralRulesCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Intl.PluralRules requires 'new'");
@@ -3625,7 +3736,7 @@ pub fn call_intl_native(
             let obj = rt.alloc_ordinary_object();
             let outer_saved = rt.shadow.sp();
             let res = (|| -> JsResult<JsValue> {
-                root_push(rt, obj)?;
+                rt.root_push(obj)?;
                 let r = obj.as_object_ref().unwrap();
                 set_str_prop(rt, r, "locale", &cfg.locale);
                 set_str_prop(rt, r, "type", &cfg.plural_type);
@@ -3713,7 +3824,7 @@ pub fn call_intl_native(
             let cfg = require_list_format(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
             let saved = rt.shadow.sp();
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "type", &cfg.list_type);
@@ -3801,7 +3912,7 @@ pub fn call_intl_native(
                 for (ty, v, u_opt) in parts {
                     let item_saved = rt.shadow.sp();
                     let obj = rt.alloc_ordinary_object();
-                    root_push(rt, obj)?;
+                    rt.root_push(obj)?;
                     let r = obj.as_object_ref().unwrap();
                     set_str_prop(rt, r, "type", &ty);
                     set_str_prop(rt, r, "value", &v);
@@ -3821,7 +3932,7 @@ pub fn call_intl_native(
             let cfg = require_rtf(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
             let saved = rt.shadow.sp();
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "style", &cfg.style);
@@ -3831,7 +3942,19 @@ pub fn call_intl_native(
             Ok(obj)
         }
 
-        // ---- Intl.Segmenter ----
+        _ => unreachable!("unexpected IntlFn in call_intl_plural_list_relative"),
+    }
+}
+
+fn call_intl_segmenter_and_proto(
+    rt: &mut Runtime,
+    func: IntlFn,
+    this_arg: JsValue,
+    args: &[JsValue],
+    is_construct: bool,
+) -> JsResult<JsValue> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+    match func {
         IntlFn::SegmenterCtor => {
             if !is_construct {
                 rt.throw_type_error("Constructor Intl.Segmenter requires 'new'");
@@ -3873,7 +3996,7 @@ pub fn call_intl_native(
             let cfg = require_segmenter(rt, this_arg)?;
             let obj = rt.alloc_ordinary_object();
             let saved = rt.shadow.sp();
-            root_push(rt, obj)?;
+            rt.root_push(obj)?;
             let r = obj.as_object_ref().unwrap();
             set_str_prop(rt, r, "locale", &cfg.locale);
             set_str_prop(rt, r, "granularity", cfg.granularity.as_str());
@@ -3937,7 +4060,7 @@ pub fn call_intl_native(
                 Some((gran, seg, idx, inp, wl)) => {
                     let val = make_segment_data_obj(rt, gran, &seg, idx, &inp, wl)?;
                     let saved = rt.shadow.sp();
-                    root_push(rt, val)?;
+                    rt.root_push(val)?;
                     let iter_res = rt.alloc_iter_result(val, false);
                     rt.shadow.pop_to(saved);
                     iter_res
@@ -4019,6 +4142,7 @@ pub fn call_intl_native(
             };
             Ok(rt.alloc_string(parts_to_string(&parts)))
         }
+        _ => unreachable!("unexpected IntlFn in call_intl_segmenter_and_proto"),
     }
 }
 
@@ -4055,11 +4179,11 @@ fn to_object_val(rt: &mut Runtime, v: JsValue) -> JsResult<JsValue> {
 fn alloc_bound_intl_fn(rt: &mut Runtime, target: GcRef, bound_this: JsValue, arity: u32) -> GcRef {
     let f = rt.heap.alloc_object(JsObject::new_function(
         Some(rt.intrinsics.function_proto),
-        JsFunction::Bound {
+        JsFunction::Bound(Box::new(crate::gc::BoundFnData {
             target,
             bound_this,
             bound_args: Vec::new(),
-        },
+        })),
     ));
     let sym_len = crate::intern::SYM_LENGTH;
     rt.define_own_data_property(

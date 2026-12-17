@@ -137,11 +137,12 @@ impl MmapRegion {
     /// Maps `len` bytes (`len > 0`) from an open file descriptor (`MAP_SHARED | MAP_POPULATE`),
     /// such as a Linux `io_uring` ring buffer at `IORING_OFF_*`.
     pub(crate) fn map_shared_fd(
-        fd: std::os::fd::RawFd,
+        fd: std::os::fd::BorrowedFd<'_>,
         offset: libc::off_t,
         len: usize,
         prot: Prot,
     ) -> Result<Self, MemoryError> {
+        use std::os::fd::AsRawFd;
         if len == 0 {
             return Err(MemoryError::LimitExceeded);
         }
@@ -153,7 +154,7 @@ impl MmapRegion {
                 len,
                 prot.to_libc(),
                 libc::MAP_SHARED | libc::MAP_POPULATE,
-                fd,
+                fd.as_raw_fd(),
                 offset,
             )
         };

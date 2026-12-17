@@ -131,25 +131,34 @@
       let waiter = null;
       let ended = false;
       let err = null;
-      this.on('data', (chunk) => {
+      const onData = (chunk) => {
         if (waiter) { const w = waiter; waiter = null; w.resolve({ value: chunk, done: false }); }
         else queue.push(chunk);
-      });
-      this.on('end', () => {
+      };
+      const onEnd = () => {
         ended = true;
         if (waiter) { const w = waiter; waiter = null; w.resolve({ value: undefined, done: true }); }
-      });
-      this.on('error', (e) => {
+      };
+      const onErr = (e) => {
         err = e; ended = true;
         if (waiter) { const w = waiter; waiter = null; w.reject(e); }
-      });
-      while (true) {
-        if (queue.length > 0) { yield queue.shift(); continue; }
-        if (err) throw err;
-        if (ended) return;
-        const next = await new Promise((resolve, reject) => { waiter = { resolve, reject }; });
-        if (next.done) return;
-        yield next.value;
+      };
+      this.on('data', onData);
+      this.once('end', onEnd);
+      this.once('error', onErr);
+      try {
+        while (true) {
+          if (queue.length > 0) { yield queue.shift(); continue; }
+          if (err) throw err;
+          if (ended) return;
+          const next = await new Promise((resolve, reject) => { waiter = { resolve, reject }; });
+          if (next.done) return;
+          yield next.value;
+        }
+      } finally {
+        this.off('data', onData);
+        this.off('end', onEnd);
+        this.off('error', onErr);
       }
     }
     static from(iterable, opts = {}) {
