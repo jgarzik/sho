@@ -4,7 +4,7 @@
 use crate::gc::{ArrayBufferData, JsFunction, JsObject, NativeFn, ObjectKind, PropertyAttrs};
 use crate::host::{
     HostModuleCallError, HostModuleVal, host_module_call, host_module_compile,
-    host_module_instantiate, host_module_unload,
+    host_module_instantiate_isolated, host_module_unload,
 };
 use crate::intern::{SYM_LENGTH, SYM_NAME, SYM_VALUE, SYM_WK_TO_STRING_TAG};
 use crate::runtime::Runtime;
@@ -658,7 +658,7 @@ fn instantiate_wasm_module_obj(rt: &mut Runtime, mod_ref: GcRef) -> JsResult<GcR
     };
     let func_export_count = exports.iter().filter(|e| e.kind == "function").count();
     let mut slots = vec![0u32; func_export_count];
-    if let Err(rc) = host_module_instantiate(mod_id, &mut slots) {
+    if let Err(rc) = host_module_instantiate_isolated(mod_id, &mut slots) {
         return Err(throw_wasm_error(
             rt,
             rt.intrinsics.wasm_link_error_proto,
@@ -1422,11 +1422,10 @@ fn unmarshal_wasm_val(rt: &mut Runtime, val: HostModuleVal) -> JsValue {
         HostModuleVal::I64(v) => rt.alloc_bigint(crate::bigint::JsBigInt::from_i64(v)),
         HostModuleVal::F32(v) => JsValue::from_number(f64::from(v)),
         HostModuleVal::F64(v) => JsValue::from_number(v),
-        // Per WebAssembly JS Interface spec: `ToJSValue(ref.null extern)` is `undefined`.
-        HostModuleVal::ExternRef(None) => JsValue::UNDEFINED,
-        HostModuleVal::ExternRef(Some(handle)) => rt
-            .lookup_wasm_externref(handle)
-            .unwrap_or(JsValue::UNDEFINED),
+        HostModuleVal::ExternRef(None) => JsValue::NULL,
+        HostModuleVal::ExternRef(Some(handle)) => {
+            rt.lookup_wasm_externref(handle).unwrap_or(JsValue::NULL)
+        }
         HostModuleVal::FuncRef(None) => JsValue::NULL,
         HostModuleVal::FuncRef(Some(slot)) => rt
             .wasm_funcref_wrappers
@@ -1468,8 +1467,7 @@ pub fn call_wasm_export_fn(
             WasmValType::F32 => HostModuleVal::F32(rt.to_number(a)? as f32),
             WasmValType::F64 => HostModuleVal::F64(rt.to_number(a)?),
             WasmValType::ExternRef => {
-                // Per WebAssembly JS Interface spec: `ToWebAssemblyValue(undefined, externref)` is `ref.null extern`.
-                if a.is_undefined() {
+                if a.is_null() {
                     HostModuleVal::ExternRef(None)
                 } else {
                     HostModuleVal::ExternRef(Some(rt.intern_wasm_externref(a)?))

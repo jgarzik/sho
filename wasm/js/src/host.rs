@@ -16,6 +16,8 @@ const OP_MODULE_COMPILE: u16 = 6;
 #[cfg(target_arch = "wasm32")]
 const OP_MODULE_INSTANTIATE: u16 = 7;
 #[cfg(target_arch = "wasm32")]
+const MODULE_INSTANTIATE_NO_ENV: u16 = 1;
+#[cfg(target_arch = "wasm32")]
 const OP_MODULE_UNLOAD: u16 = 8;
 #[cfg(target_arch = "wasm32")]
 const OP_CLOCK_NOW: u16 = 9;
@@ -197,9 +199,27 @@ pub fn host_module_compile(_wasm: &[u8]) -> Result<u32, i32> {
 /// `__indirect_function_table` and writing their table slot indices into `out_slots`.
 #[cfg(target_arch = "wasm32")]
 pub fn host_module_instantiate(mod_id: u32, out_slots: &mut [u32]) -> Result<usize, i32> {
+    host_module_instantiate_flags(mod_id, out_slots, 0)
+}
+
+/// Instantiates an untrusted user `WebAssembly.Module` with empty imports
+/// (`MODULE_INSTANTIATE_NO_ENV`), preventing access to the JS engine's `"env"`
+/// memory or internal runtime helpers.
+#[cfg(target_arch = "wasm32")]
+pub fn host_module_instantiate_isolated(mod_id: u32, out_slots: &mut [u32]) -> Result<usize, i32> {
+    host_module_instantiate_flags(mod_id, out_slots, MODULE_INSTANTIATE_NO_ENV)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn host_module_instantiate_flags(
+    mod_id: u32,
+    out_slots: &mut [u32],
+    flags: u16,
+) -> Result<usize, i32> {
     let byte_len = out_slots.len() * 4;
     let cqe = ring_submit_one(GuestSqe {
         opcode: OP_MODULE_INSTANTIATE,
+        flags,
         handle: mod_id,
         ptr: out_slots.as_mut_ptr() as u32,
         len: byte_len as u32,
@@ -219,6 +239,14 @@ pub fn host_module_instantiate(mod_id: u32, out_slots: &mut [u32]) -> Result<usi
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_module_instantiate(_mod_id: u32, _out_slots: &mut [u32]) -> Result<usize, i32> {
+    Err(-1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_module_instantiate_isolated(
+    _mod_id: u32,
+    _out_slots: &mut [u32],
+) -> Result<usize, i32> {
     Err(-1)
 }
 
