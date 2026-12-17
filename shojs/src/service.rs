@@ -8,16 +8,18 @@
 //! crates or ambient guest authority.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as GcmNonce};
+use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use cbc::{Decryptor as CbcDecryptor, Encryptor as CbcEncryptor};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
+use chacha20poly1305::ChaCha20Poly1305;
 use ctr::Ctr128BE;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use flate2::Compression;
@@ -36,13 +38,14 @@ use rustls::{
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use shoken::{ChannelEndpoint, DomainHandle, Kernel, Module};
+use shoken::{ChannelEndpoint, DomainHandle, Kernel};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
-use crate::SandboxPolicy;
+use crate::cli::JsModules;
+use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
-/// Maximum uncompressed payload produced by a single `zlib` operation (15 MiB,
-/// strictly within the 16 MiB `svc_rep` IPC channel frame limit).
+/// Maximum uncompressed/compressed payload produced by a single `zlib` call
+/// (15 MiB, strictly within the 16 MiB `svc_rep` IPC channel frame limit).
 const MAX_ZLIB_OUTPUT_BYTES: usize = 15 * 1024 * 1024;
 /// Maximum response frame size sent on `svc_rep` (16 MiB).
 const MAX_SVC_REPLY_BYTES: usize = 16 * 1024 * 1024;
@@ -61,37 +64,126 @@ const MAX_WORKERS: usize = 32;
 /// Default rustls plaintext buffer cap (4 MiB) so pre-handshake writes >64 KiB
 /// succeed while bounding host memory per session.
 const TLS_BUFFER_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes accumulated per `plain_out` / `cipher_out` buffer in a single
+/// `handle_tls_feed` call (4 MiB each, strictly bounded well inside 16 MiB IPC).
+const MAX_TLS_FEED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Bounded per-worker outbound message queue depth.
+const MAX_WORKER_OUTBOUND_QUEUE: usize = 1024;
 
 // Service request opcodes (u16 LE header).
-pub const SVC_ZLIB_OP: u16 = 1;
-pub const SVC_CRYPTO_HASH: u16 = 2;
-pub const SVC_CRYPTO_HMAC: u16 = 3;
-pub const SVC_CRYPTO_PBKDF2: u16 = 4;
-pub const SVC_CRYPTO_HKDF: u16 = 5;
-pub const SVC_CRYPTO_SCRYPT: u16 = 6;
-pub const SVC_CRYPTO_CIPHER: u16 = 7;
-pub const SVC_CRYPTO_KEYGEN: u16 = 8;
-pub const SVC_CRYPTO_SIGN: u16 = 9;
-pub const SVC_CRYPTO_VERIFY: u16 = 10;
-pub const SVC_CRYPTO_DH: u16 = 11;
-pub const SVC_ZLIB_OPEN: u16 = 12;
-pub const SVC_ZLIB_FEED: u16 = 13;
-pub const SVC_ZLIB_CLOSE: u16 = 14;
-pub const SVC_TLS_CLIENT_NEW: u16 = 20;
-pub const SVC_TLS_SERVER_NEW: u16 = 21;
-pub const SVC_TLS_FEED: u16 = 22;
-pub const SVC_TLS_CLOSE: u16 = 23;
-pub const SVC_WORKER_SPAWN: u16 = 30;
-pub const SVC_WORKER_POST: u16 = 31;
-pub const SVC_WORKER_TERMINATE: u16 = 32;
-pub const SVC_OS_INFO: u16 = 40;
-pub const SVC_CHDIR: u16 = 41;
-pub const SVC_REALPATH: u16 = 42;
+pub(crate) const SVC_ZLIB_OP: u16 = 1;
+pub(crate) const SVC_CRYPTO_HASH: u16 = 2;
+pub(crate) const SVC_CRYPTO_HMAC: u16 = 3;
+pub(crate) const SVC_CRYPTO_PBKDF2: u16 = 4;
+pub(crate) const SVC_CRYPTO_HKDF: u16 = 5;
+pub(crate) const SVC_CRYPTO_SCRYPT: u16 = 6;
+pub(crate) const SVC_CRYPTO_CIPHER: u16 = 7;
+pub(crate) const SVC_CRYPTO_KEYGEN: u16 = 8;
+pub(crate) const SVC_CRYPTO_SIGN: u16 = 9;
+pub(crate) const SVC_CRYPTO_VERIFY: u16 = 10;
+pub(crate) const SVC_CRYPTO_DH: u16 = 11;
+pub(crate) const SVC_ZLIB_OPEN: u16 = 12;
+pub(crate) const SVC_ZLIB_FEED: u16 = 13;
+pub(crate) const SVC_ZLIB_CLOSE: u16 = 14;
+pub(crate) const SVC_TLS_CLIENT_NEW: u16 = 20;
+pub(crate) const SVC_TLS_SERVER_NEW: u16 = 21;
+pub(crate) const SVC_TLS_FEED: u16 = 22;
+pub(crate) const SVC_TLS_CLOSE: u16 = 23;
+pub(crate) const SVC_WORKER_SPAWN: u16 = 30;
+pub(crate) const SVC_WORKER_POST: u16 = 31;
+pub(crate) const SVC_WORKER_TERMINATE: u16 = 32;
+pub(crate) const SVC_OS_INFO: u16 = 40;
+pub(crate) const SVC_CHDIR: u16 = 41;
+pub(crate) const SVC_REALPATH: u16 = 42;
 
 // Async event tags emitted on the parent domain's `evt_tx` channel.
-pub const EVT_WORKER_MSG: u8 = 1;
-pub const EVT_WORKER_EXIT: u8 = 2;
-pub const EVT_WORKER_ERR: u8 = 3;
+pub(crate) const EVT_WORKER_MSG: u8 = 1;
+pub(crate) const EVT_WORKER_EXIT: u8 = 2;
+pub(crate) const EVT_WORKER_ERR: u8 = 3;
+
+/// Cached process-wide WebPKI trust store built once on first TLS client use.
+fn default_root_certs() -> Arc<RootCertStore> {
+    static STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    Arc::clone(STORE.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(roots)
+    }))
+}
+
+/// Typed host service error converted into an error IPC frame at the broker boundary.
+#[derive(Debug)]
+struct ServiceError(String);
+
+impl ServiceError {
+    fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for ServiceError {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for ServiceError {
+    fn from(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+}
+
+/// Generic bounded session table keyed by non-zero `u32` handles with safe
+/// wraparound collision avoidance.
+struct SessionTable<T> {
+    entries: HashMap<u32, T>,
+    next_id: u32,
+    max_entries: usize,
+    limit_err: &'static str,
+}
+
+impl<T> SessionTable<T> {
+    fn new(max_entries: usize, limit_err: &'static str) -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_id: 1,
+            max_entries,
+            limit_err,
+        }
+    }
+
+    fn check_capacity(&self) -> Result<(), ServiceError> {
+        if self.entries.len() >= self.max_entries {
+            return Err(ServiceError::new(self.limit_err));
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, value: T) -> Result<u32, ServiceError> {
+        self.check_capacity()?;
+        let mut id = self.next_id;
+        while id == 0 || self.entries.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        self.next_id = id.wrapping_add(1).max(1);
+        self.entries.insert(id, value);
+        Ok(id)
+    }
+
+    fn get_mut(&mut self, id: u32) -> Option<&mut T> {
+        self.entries.get_mut(&id)
+    }
+
+    fn remove(&mut self, id: u32) -> Option<T> {
+        self.entries.remove(&id)
+    }
+}
 
 #[derive(Debug)]
 struct NoCertVerify {
@@ -150,82 +242,84 @@ enum TlsSession {
     Server(Box<ServerConnection>),
 }
 
+macro_rules! delegate_tls {
+    ($self:expr, $var:ident => $body:expr) => {
+        match $self {
+            Self::Client($var) => $body,
+            Self::Server($var) => $body,
+        }
+    };
+}
+
 impl TlsSession {
     fn read_tls(&mut self, rd: &mut dyn Read) -> io::Result<usize> {
-        match self {
-            Self::Client(c) => c.read_tls(rd),
-            Self::Server(s) => s.read_tls(rd),
-        }
+        delegate_tls!(self, c => c.read_tls(rd))
     }
 
     fn process_new_packets(&mut self) -> Result<rustls::IoState, rustls::Error> {
-        match self {
-            Self::Client(c) => c.process_new_packets(),
-            Self::Server(s) => s.process_new_packets(),
-        }
-    }
-
-    fn write_tls(&mut self, wr: &mut dyn Write) -> io::Result<usize> {
-        match self {
-            Self::Client(c) => c.write_tls(wr),
-            Self::Server(s) => s.write_tls(wr),
-        }
+        delegate_tls!(self, c => c.process_new_packets())
     }
 
     fn write_plain_some(&mut self, data: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Client(c) => c.writer().write(data),
-            Self::Server(s) => s.writer().write(data),
-        }
+        delegate_tls!(self, c => c.writer().write(data))
     }
 
     fn set_buffer_limit(&mut self, limit: Option<usize>) {
-        match self {
-            Self::Client(c) => c.set_buffer_limit(limit),
-            Self::Server(s) => s.set_buffer_limit(limit),
-        }
-    }
-
-    fn read_plain(&mut self, out: &mut Vec<u8>) -> (bool, io::Result<()>) {
-        let mut tmp = [0u8; 16 * 1024];
-        loop {
-            let res = match self {
-                Self::Client(c) => c.reader().read(&mut tmp),
-                Self::Server(s) => s.reader().read(&mut tmp),
-            };
-            match res {
-                Ok(0) => return (true, Ok(())),
-                Ok(n) => out.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return (false, Ok(())),
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return (true, Ok(())),
-                Err(e) => return (false, Err(e)),
-            }
-        }
+        delegate_tls!(self, c => c.set_buffer_limit(limit))
     }
 
     fn is_handshaking(&self) -> bool {
-        match self {
-            Self::Client(c) => c.is_handshaking(),
-            Self::Server(s) => s.is_handshaking(),
-        }
+        delegate_tls!(self, c => c.is_handshaking())
     }
 
     fn send_close_notify(&mut self) {
-        match self {
-            Self::Client(c) => c.send_close_notify(),
-            Self::Server(s) => s.send_close_notify(),
-        }
+        delegate_tls!(self, c => c.send_close_notify())
     }
 
     fn wants_write(&self) -> bool {
-        match self {
-            Self::Client(c) => c.wants_write(),
-            Self::Server(s) => s.wants_write(),
+        delegate_tls!(self, c => c.wants_write())
+    }
+
+    fn drain_tls_output(&mut self, out: &mut Vec<u8>, limit: usize) -> Result<(), ServiceError> {
+        let mut sink = BoundedSink::new(limit.saturating_sub(out.len()));
+        while self.wants_write() {
+            let n = delegate_tls!(self, c => c.write_tls(&mut sink))
+                .map_err(|e| ServiceError::new(format!("tls write_tls error: {e}")))?;
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&sink.buf);
+        Ok(())
+    }
+
+    fn read_plain_bounded(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<bool, ServiceError> {
+        let mut tmp = [0u8; 16 * 1024];
+        loop {
+            let res = delegate_tls!(self, c => c.reader().read(&mut tmp));
+            match res {
+                Ok(0) => return Ok(true),
+                Ok(n) => {
+                    if out.len().saturating_add(n) > limit {
+                        return Err(ServiceError::new(
+                            "tls plaintext output exceeds 4 MiB feed limit",
+                        ));
+                    }
+                    out.extend_from_slice(&tmp[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
+                Err(e) => return Err(ServiceError::new(format!("tls plain read error: {e}"))),
+            }
         }
     }
 }
 
-/// Bounded `Vec<u8>` sink preventing single-call decompression bombs in streaming zlib.
+/// Bounded `Vec<u8>` sink preventing single-call decompression/compression bombs.
 struct BoundedSink {
     buf: Vec<u8>,
     limit: usize,
@@ -242,14 +336,17 @@ impl BoundedSink {
     fn take(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buf)
     }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+    }
 }
 
 impl Write for BoundedSink {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if self.buf.len().saturating_add(data.len()) > self.limit {
-            return Err(io::Error::other(
-                "zlib stream chunk exceeds 15 MiB safety limit",
-            ));
+            self.buf.clear();
+            return Err(io::Error::other("output exceeds safety limit"));
         }
         self.buf.extend_from_slice(data);
         Ok(data.len())
@@ -269,8 +366,39 @@ enum ZlibStreamSession {
     DeflateDec(Box<flate2::write::DeflateDecoder<BoundedSink>>),
 }
 
+macro_rules! delegate_zlib_stream {
+    ($self:expr, $s:pat_param, $op_label:ident => $body:expr) => {
+        match $self {
+            Self::GzEnc($s) => {
+                let $op_label = "zlib write error";
+                $body
+            }
+            Self::GzDec($s) => {
+                let $op_label = "zlib decompress error";
+                $body
+            }
+            Self::ZlibEnc($s) => {
+                let $op_label = "zlib write error";
+                $body
+            }
+            Self::ZlibDec($s) => {
+                let $op_label = "zlib decompress error";
+                $body
+            }
+            Self::DeflateEnc($s) => {
+                let $op_label = "zlib write error";
+                $body
+            }
+            Self::DeflateDec($s) => {
+                let $op_label = "zlib decompress error";
+                $body
+            }
+        }
+    };
+}
+
 impl ZlibStreamSession {
-    fn open(mode: u8, level: Compression) -> Result<Self, String> {
+    fn open(mode: u8, level: Compression) -> Result<Self, ServiceError> {
         let sink = BoundedSink::new(MAX_ZLIB_OUTPUT_BYTES);
         match mode {
             0 => Ok(Self::GzEnc(Box::new(GzEncoder::new(sink, level)))),
@@ -283,137 +411,116 @@ impl ZlibStreamSession {
             5 => Ok(Self::DeflateDec(Box::new(
                 flate2::write::DeflateDecoder::new(sink),
             ))),
-            _ => Err(format!("unsupported zlib mode {mode}")),
+            _ => Err(ServiceError::new(format!("unsupported zlib mode {mode}"))),
         }
     }
 
-    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
-        match self {
-            Self::GzEnc(s) => {
-                s.write_all(chunk)
-                    .map_err(|e| format!("zlib write error: {e}"))?;
-                Ok(s.get_mut().take())
+    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, ServiceError> {
+        delegate_zlib_stream!(self, s, label => {
+            if let Err(e) = s.write_all(chunk) {
+                s.get_mut().clear();
+                return Err(ServiceError::new(format!("{label}: {e}")));
             }
-            Self::GzDec(s) => {
-                s.write_all(chunk)
-                    .map_err(|e| format!("zlib decompress error: {e}"))?;
-                Ok(s.get_mut().take())
-            }
-            Self::ZlibEnc(s) => {
-                s.write_all(chunk)
-                    .map_err(|e| format!("zlib write error: {e}"))?;
-                Ok(s.get_mut().take())
-            }
-            Self::ZlibDec(s) => {
-                s.write_all(chunk)
-                    .map_err(|e| format!("zlib decompress error: {e}"))?;
-                Ok(s.get_mut().take())
-            }
-            Self::DeflateEnc(s) => {
-                s.write_all(chunk)
-                    .map_err(|e| format!("zlib write error: {e}"))?;
-                Ok(s.get_mut().take())
-            }
-            Self::DeflateDec(s) => {
-                s.write_all(chunk)
-                    .map_err(|e| format!("zlib decompress error: {e}"))?;
-                Ok(s.get_mut().take())
-            }
-        }
+            Ok(s.get_mut().take())
+        })
     }
 
-    fn finish(self, tail: &[u8]) -> Result<Vec<u8>, String> {
-        match self {
-            Self::GzEnc(mut s) => {
-                if !tail.is_empty() {
-                    s.write_all(tail)
-                        .map_err(|e| format!("zlib write error: {e}"))?;
-                }
-                s.finish()
-                    .map(|sink| sink.buf)
-                    .map_err(|e| format!("zlib finish error: {e}"))
+    fn finish(self, tail: &[u8]) -> Result<Vec<u8>, ServiceError> {
+        delegate_zlib_stream!(self, mut s, label => {
+            if !tail.is_empty()
+                && let Err(e) = s.write_all(tail)
+            {
+                s.get_mut().clear();
+                return Err(ServiceError::new(format!("{label}: {e}")));
             }
-            Self::GzDec(mut s) => {
-                if !tail.is_empty() {
-                    s.write_all(tail)
-                        .map_err(|e| format!("zlib decompress error: {e}"))?;
-                }
-                s.finish()
-                    .map(|sink| sink.buf)
-                    .map_err(|e| format!("zlib finish error: {e}"))
+            s.finish()
+                .map(|sink| sink.buf)
+                .map_err(|e| ServiceError::new(format!("zlib finish error: {e}")))
+        })
+    }
+}
+
+/// RAII lease on the process-wide `active_workers` slot. Dropping the lease
+/// always decrements `active_workers` exactly once.
+pub(crate) struct ActiveWorkerLease {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveWorkerLease {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let prev = counter.fetch_add(1, Ordering::AcqRel);
+        if prev >= max {
+            counter.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self {
+            counter: Arc::clone(counter),
+        })
+    }
+}
+
+impl Drop for ActiveWorkerLease {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII handle owning a spawned `node:worker_threads` domain and all of its
+/// host-side helper threads so every thread is deterministically joined on
+/// worker completion, explicit `terminate()`, or parent domain shutdown.
+struct SpawnedWorker {
+    to_worker_queue: Option<mpsc::SyncSender<Vec<u8>>>,
+    domain: Option<DomainHandle>,
+    tx_thread: Option<JoinHandle<()>>,
+    driver_thread: Option<JoinHandle<()>>,
+    finished: Arc<AtomicBool>,
+}
+
+impl SpawnedWorker {
+    fn shutdown(&mut self, cancel: bool, domain_timeout: Duration) {
+        self.to_worker_queue.take();
+        if let Some(domain) = self.domain.take() {
+            if cancel {
+                domain.cancel();
             }
-            Self::ZlibEnc(mut s) => {
-                if !tail.is_empty() {
-                    s.write_all(tail)
-                        .map_err(|e| format!("zlib write error: {e}"))?;
-                }
-                s.finish()
-                    .map(|sink| sink.buf)
-                    .map_err(|e| format!("zlib finish error: {e}"))
-            }
-            Self::ZlibDec(mut s) => {
-                if !tail.is_empty() {
-                    s.write_all(tail)
-                        .map_err(|e| format!("zlib decompress error: {e}"))?;
-                }
-                s.finish()
-                    .map(|sink| sink.buf)
-                    .map_err(|e| format!("zlib finish error: {e}"))
-            }
-            Self::DeflateEnc(mut s) => {
-                if !tail.is_empty() {
-                    s.write_all(tail)
-                        .map_err(|e| format!("zlib write error: {e}"))?;
-                }
-                s.finish()
-                    .map(|sink| sink.buf)
-                    .map_err(|e| format!("zlib finish error: {e}"))
-            }
-            Self::DeflateDec(mut s) => {
-                if !tail.is_empty() {
-                    s.write_all(tail)
-                        .map_err(|e| format!("zlib decompress error: {e}"))?;
-                }
-                s.finish()
-                    .map(|sink| sink.buf)
-                    .map_err(|e| format!("zlib finish error: {e}"))
-            }
+            let _ = domain.join_timeout(domain_timeout);
+        }
+        if let Some(th) = self.tx_thread.take() {
+            let _ = th.join();
+        }
+        if let Some(th) = self.driver_thread.take() {
+            let _ = th.join();
         }
     }
 }
 
-const MAX_WORKER_OUTBOUND_QUEUE: usize = 1024;
-
-struct SpawnedWorker {
-    to_worker_queue: mpsc::SyncSender<Vec<u8>>,
-    handle: Option<DomainHandle>,
-    finished: Arc<AtomicBool>,
+impl Drop for SpawnedWorker {
+    fn drop(&mut self) {
+        let still_running = !self.finished.load(Ordering::Acquire);
+        self.shutdown(still_running, Duration::from_secs(2));
+    }
 }
 
 /// Shared launch context allowing a running domain to spawn `node:worker_threads`
 /// peer domains on the same `shoken::Kernel`.
 #[derive(Clone)]
-pub struct WorkerSpawnCtx {
-    pub kernel: Arc<Kernel>,
-    pub js_mod: Arc<Module>,
-    pub unicode_mod: Arc<Module>,
-    pub regexp_mod: Arc<Module>,
-    pub policy: SandboxPolicy,
-    pub fuel: u64,
-    pub conditions: Vec<String>,
+pub(crate) struct WorkerSpawnCtx {
+    pub(crate) kernel: Arc<Kernel>,
+    pub(crate) modules: JsModules,
+    pub(crate) policy: SandboxPolicy,
+    pub(crate) fuel: u64,
+    pub(crate) conditions: Vec<String>,
     /// Process-wide active worker counter shared across the entire worker tree.
-    pub active_workers: Arc<AtomicUsize>,
+    pub(crate) active_workers: Arc<AtomicUsize>,
 }
 
 /// Per-domain host service state running on a lightweight broker thread until
 /// the guest domain closes `svc_req_rx`.
-pub struct HostServiceBroker {
+pub(crate) struct HostServiceBroker {
     start: Instant,
     provider: Arc<CryptoProvider>,
-    tls_sessions: HashMap<u32, TlsSession>,
-    next_tls_id: u32,
-    zlib_sessions: HashMap<u32, ZlibStreamSession>,
-    next_zlib_id: u32,
+    tls_sessions: SessionTable<TlsSession>,
+    zlib_sessions: SessionTable<ZlibStreamSession>,
     workers: HashMap<u32, SpawnedWorker>,
     next_worker_id: u32,
     spawn_ctx: Option<WorkerSpawnCtx>,
@@ -422,7 +529,7 @@ pub struct HostServiceBroker {
 }
 
 impl HostServiceBroker {
-    pub fn new(
+    pub(crate) fn new(
         start: Instant,
         policy: SandboxPolicy,
         spawn_ctx: Option<WorkerSpawnCtx>,
@@ -431,10 +538,8 @@ impl HostServiceBroker {
         Self {
             start,
             provider: Arc::new(crate::tls_provider::provider()),
-            tls_sessions: HashMap::new(),
-            next_tls_id: 1,
-            zlib_sessions: HashMap::new(),
-            next_zlib_id: 1,
+            tls_sessions: SessionTable::new(MAX_TLS_SESSIONS, "too many concurrent TLS sessions"),
+            zlib_sessions: SessionTable::new(MAX_ZLIB_SESSIONS, "too many concurrent zlib streams"),
             workers: HashMap::new(),
             next_worker_id: 1,
             spawn_ctx,
@@ -445,7 +550,7 @@ impl HostServiceBroker {
 
     /// Serves service requests from `req_rx`, sending responses on `rep_tx`,
     /// until the guest closes `req_rx`.
-    pub fn run_loop(mut self, req_rx: ChannelEndpoint, rep_tx: ChannelEndpoint) {
+    pub(crate) fn run_loop(mut self, req_rx: ChannelEndpoint, rep_tx: ChannelEndpoint) {
         while let Ok(req) = req_rx.recv_blocking() {
             let mut resp = self.dispatch(&req);
             if resp.len() > MAX_SVC_REPLY_BYTES {
@@ -455,22 +560,16 @@ impl HostServiceBroker {
                 break;
             }
         }
-        // Clean up any lingering worker threads on domain shutdown.
-        for (_, mut w) in self.workers.drain() {
-            drop(w.to_worker_queue);
-            if let Some(h) = w.handle.take() {
-                h.cancel();
-                let _ = h.join_timeout(Duration::from_secs(2));
-            }
-        }
+        // Dropping `self.workers` triggers RAII `SpawnedWorker::drop` on every
+        // remaining worker, cancelling and joining all child domains & threads.
+        self.workers.clear();
     }
 
     fn dispatch(&mut self, req: &[u8]) -> Vec<u8> {
-        if req.len() < 2 {
+        let Some((hdr, body)) = req.split_at_checked(2) else {
             return err_frame("malformed service request");
-        }
-        let op = u16::from_le_bytes([req[0], req[1]]);
-        let body = &req[2..];
+        };
+        let op = u16::from_le_bytes([hdr[0], hdr[1]]);
         let res = match op {
             SVC_ZLIB_OP => handle_zlib(body),
             SVC_ZLIB_OPEN => self.handle_zlib_open(body),
@@ -496,50 +595,51 @@ impl HostServiceBroker {
             SVC_OS_INFO => Ok(self.handle_os_info()),
             SVC_CHDIR => self.handle_chdir(body),
             SVC_REALPATH => self.handle_realpath(body),
-            _ => Err(format!("unknown host service opcode {op}")),
+            _ => Err(ServiceError::new(format!(
+                "unknown host service opcode {op}"
+            ))),
         };
         match res {
             Ok(data) => ok_frame(&data),
-            Err(msg) => err_frame(&msg),
+            Err(err) => err_frame(&err.0),
         }
     }
 
-    fn handle_tls_client_new(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-        if self.tls_sessions.len() >= MAX_TLS_SESSIONS {
-            return Err("too many concurrent TLS sessions".to_owned());
-        }
+    fn handle_tls_client_new(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
+        self.tls_sessions.check_capacity()?;
         let mut r = SliceReader::new(body);
         let reject_unauth = r.read_u8()? != 0;
-        let sni_bytes = r.read_len16_bytes()?;
-        let sni_str = std::str::from_utf8(sni_bytes)
-            .map_err(|_| "invalid UTF-8 SNI")?
+        let sni_str = std::str::from_utf8(r.read_len16_bytes()?)
+            .map_err(|_| ServiceError::new("invalid UTF-8 SNI"))?
             .to_owned();
         let ca_pem = r.read_len32_bytes()?;
         let alpn_raw = r.read_len16_bytes()?;
 
         let mut config = if reject_unauth {
-            let mut roots = RootCertStore::empty();
-            if !ca_pem.is_empty() {
+            let roots = if !ca_pem.is_empty() {
                 // Pin strictly to the caller-supplied CA bundle (matching Node.js).
+                let mut custom = RootCertStore::empty();
                 let mut cursor = Cursor::new(ca_pem);
                 for cert in rustls_pemfile::certs(&mut cursor) {
-                    let cert = cert.map_err(|e| format!("invalid CA PEM: {e}"))?;
-                    roots
+                    let cert =
+                        cert.map_err(|e| ServiceError::new(format!("invalid CA PEM: {e}")))?;
+                    custom
                         .add(cert)
-                        .map_err(|e| format!("failed to add CA cert: {e}"))?;
+                        .map_err(|e| ServiceError::new(format!("failed to add CA cert: {e}")))?;
                 }
+                Arc::new(custom)
             } else {
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            }
+                default_root_certs()
+            };
             ClientConfig::builder_with_provider(Arc::clone(&self.provider))
                 .with_safe_default_protocol_versions()
-                .map_err(|e| format!("tls config error: {e}"))?
+                .map_err(|e| ServiceError::new(format!("tls config error: {e}")))?
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         } else {
             ClientConfig::builder_with_provider(Arc::clone(&self.provider))
                 .with_safe_default_protocol_versions()
-                .map_err(|e| format!("tls config error: {e}"))?
+                .map_err(|e| ServiceError::new(format!("tls config error: {e}")))?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoCertVerify {
                     provider: Arc::clone(&self.provider),
@@ -547,28 +647,20 @@ impl HostServiceBroker {
                 .with_no_client_auth()
         };
         if !alpn_raw.is_empty() {
-            config.alpn_protocols = alpn_raw
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_vec())
-                .collect();
+            config.alpn_protocols = parse_alpn_protocols(alpn_raw);
         }
-        let server_name =
-            ServerName::try_from(sni_str).map_err(|_| "invalid TLS servername/SNI".to_owned())?;
+        let server_name = ServerName::try_from(sni_str)
+            .map_err(|_| ServiceError::new("invalid TLS servername/SNI"))?;
         let conn = ClientConnection::new(Arc::new(config), server_name)
-            .map_err(|e| format!("tls client init failed: {e}"))?;
+            .map_err(|e| ServiceError::new(format!("tls client init failed: {e}")))?;
         let mut sess = TlsSession::Client(Box::new(conn));
         sess.set_buffer_limit(Some(TLS_BUFFER_LIMIT_BYTES));
-        let id = self.next_tls_id;
-        self.next_tls_id = self.next_tls_id.wrapping_add(1).max(1);
-        self.tls_sessions.insert(id, sess);
+        let id = self.tls_sessions.insert(sess)?;
         Ok(id.to_le_bytes().to_vec())
     }
 
-    fn handle_tls_server_new(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-        if self.tls_sessions.len() >= MAX_TLS_SESSIONS {
-            return Err("too many concurrent TLS sessions".to_owned());
-        }
+    fn handle_tls_server_new(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
+        self.tls_sessions.check_capacity()?;
         let mut r = SliceReader::new(body);
         let cert_pem = r.read_len32_bytes()?;
         let key_pem = r.read_len32_bytes()?;
@@ -577,39 +669,35 @@ impl HostServiceBroker {
         let mut cert_cur = Cursor::new(cert_pem);
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_cur)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("invalid server certificate PEM: {e}"))?;
+            .map_err(|e| ServiceError::new(format!("invalid server certificate PEM: {e}")))?;
         if certs.is_empty() {
-            return Err("no certificates found in server cert PEM".to_owned());
+            return Err(ServiceError::new(
+                "no certificates found in server cert PEM",
+            ));
         }
         let mut key_cur = Cursor::new(key_pem);
         let key = rustls_pemfile::private_key(&mut key_cur)
-            .map_err(|e| format!("invalid server private key PEM: {e}"))?
-            .ok_or_else(|| "no private key found in PEM".to_owned())?;
+            .map_err(|e| ServiceError::new(format!("invalid server private key PEM: {e}")))?
+            .ok_or_else(|| ServiceError::new("no private key found in PEM"))?;
 
         let mut config = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_safe_default_protocol_versions()
-            .map_err(|e| format!("tls server config error: {e}"))?
+            .map_err(|e| ServiceError::new(format!("tls server config error: {e}")))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .map_err(|e| format!("tls server cert/key mismatch: {e}"))?;
+            .map_err(|e| ServiceError::new(format!("tls server cert/key mismatch: {e}")))?;
         if !alpn_raw.is_empty() {
-            config.alpn_protocols = alpn_raw
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_vec())
-                .collect();
+            config.alpn_protocols = parse_alpn_protocols(alpn_raw);
         }
         let conn = ServerConnection::new(Arc::new(config))
-            .map_err(|e| format!("tls server init failed: {e}"))?;
+            .map_err(|e| ServiceError::new(format!("tls server init failed: {e}")))?;
         let mut sess = TlsSession::Server(Box::new(conn));
         sess.set_buffer_limit(Some(TLS_BUFFER_LIMIT_BYTES));
-        let id = self.next_tls_id;
-        self.next_tls_id = self.next_tls_id.wrapping_add(1).max(1);
-        self.tls_sessions.insert(id, sess);
+        let id = self.tls_sessions.insert(sess)?;
         Ok(id.to_le_bytes().to_vec())
     }
 
-    fn handle_tls_feed(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_tls_feed(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         let mut r = SliceReader::new(body);
         let id = r.read_u32()?;
         let plain_in = r.read_len32_bytes()?;
@@ -617,8 +705,8 @@ impl HostServiceBroker {
 
         let sess = self
             .tls_sessions
-            .get_mut(&id)
-            .ok_or_else(|| "unknown TLS session handle".to_owned())?;
+            .get_mut(id)
+            .ok_or_else(|| ServiceError::new("unknown TLS session handle"))?;
 
         let mut plain_out = Vec::new();
         let mut peer_eof = false;
@@ -628,56 +716,36 @@ impl HostServiceBroker {
             while (cur.position() as usize) < cipher_in.len() {
                 let n = sess
                     .read_tls(&mut cur)
-                    .map_err(|e| format!("tls read_tls error: {e}"))?;
+                    .map_err(|e| ServiceError::new(format!("tls read_tls error: {e}")))?;
                 if n == 0 {
                     break;
                 }
                 sess.process_new_packets()
-                    .map_err(|e| format!("tls handshake/decrypt error: {e}"))?;
-                let (eof, rres) = sess.read_plain(&mut plain_out);
-                rres.map_err(|e| format!("tls plain read error: {e}"))?;
-                if eof {
+                    .map_err(|e| ServiceError::new(format!("tls handshake/decrypt error: {e}")))?;
+                if sess.read_plain_bounded(&mut plain_out, MAX_TLS_FEED_OUTPUT_BYTES)? {
                     peer_eof = true;
                 }
             }
         }
         let mut cipher_out = Vec::new();
-        while sess.wants_write() {
-            let n = sess
-                .write_tls(&mut cipher_out)
-                .map_err(|e| format!("tls write_tls error: {e}"))?;
-            if n == 0 {
-                break;
-            }
-        }
+        sess.drain_tls_output(&mut cipher_out, MAX_TLS_FEED_OUTPUT_BYTES)?;
         if !plain_in.is_empty() {
             let mut off = 0usize;
             while off < plain_in.len() {
                 let written = sess
                     .write_plain_some(&plain_in[off..])
-                    .map_err(|e| format!("tls plain write error: {e}"))?;
+                    .map_err(|e| ServiceError::new(format!("tls plain write error: {e}")))?;
                 off += written;
-                while sess.wants_write() {
-                    let n = sess
-                        .write_tls(&mut cipher_out)
-                        .map_err(|e| format!("tls write_tls error: {e}"))?;
-                    if n == 0 {
-                        break;
-                    }
-                }
+                sess.drain_tls_output(&mut cipher_out, MAX_TLS_FEED_OUTPUT_BYTES)?;
                 if written == 0 {
-                    return Err("tls plain write error: buffer limit exceeded".to_owned());
+                    return Err(ServiceError::new(
+                        "tls plain write error: buffer limit exceeded",
+                    ));
                 }
             }
         }
-        while sess.wants_write() {
-            let n = sess
-                .write_tls(&mut cipher_out)
-                .map_err(|e| format!("tls write_tls error: {e}"))?;
-            if n == 0 {
-                break;
-            }
-        }
+        sess.drain_tls_output(&mut cipher_out, MAX_TLS_FEED_OUTPUT_BYTES)?;
+
         let handshake_done = u8::from(!sess.is_handshaking());
         let mut out = Vec::with_capacity(10 + plain_out.len() + cipher_out.len());
         out.push(handshake_done);
@@ -689,17 +757,13 @@ impl HostServiceBroker {
         Ok(out)
     }
 
-    fn handle_tls_close(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_tls_close(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         let mut r = SliceReader::new(body);
         let id = r.read_u32()?;
         let mut cipher_out = Vec::new();
-        if let Some(mut sess) = self.tls_sessions.remove(&id) {
+        if let Some(mut sess) = self.tls_sessions.remove(id) {
             sess.send_close_notify();
-            while sess.wants_write() {
-                if sess.write_tls(&mut cipher_out).unwrap_or(0) == 0 {
-                    break;
-                }
-            }
+            let _ = sess.drain_tls_output(&mut cipher_out, MAX_TLS_FEED_OUTPUT_BYTES);
         }
         Ok(cipher_out)
     }
@@ -712,30 +776,23 @@ impl HostServiceBroker {
             .collect();
         for id in done_ids {
             if let Some(mut w) = self.workers.remove(&id) {
-                drop(w.to_worker_queue);
-                if let Some(h) = w.handle.take() {
-                    let _ = h.join_timeout(Duration::from_millis(50));
-                }
+                w.shutdown(false, Duration::from_millis(50));
             }
         }
     }
 
-    fn handle_zlib_open(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
-        if self.zlib_sessions.len() >= MAX_ZLIB_SESSIONS {
-            return Err("too many concurrent zlib streams".to_owned());
-        }
+    fn handle_zlib_open(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
+        self.zlib_sessions.check_capacity()?;
         let mut r = SliceReader::new(body);
         let mode = r.read_u8()?;
         let level_u8 = r.read_u8()?;
         let level = Compression::new(u32::from(level_u8.min(9)));
         let sess = ZlibStreamSession::open(mode, level)?;
-        let id = self.next_zlib_id;
-        self.next_zlib_id = self.next_zlib_id.wrapping_add(1).max(1);
-        self.zlib_sessions.insert(id, sess);
+        let id = self.zlib_sessions.insert(sess)?;
         Ok(id.to_le_bytes().to_vec())
     }
 
-    fn handle_zlib_feed(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_zlib_feed(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         let mut r = SliceReader::new(body);
         let id = r.read_u32()?;
         let finish = r.read_u8()? != 0;
@@ -743,66 +800,58 @@ impl HostServiceBroker {
         if finish {
             let sess = self
                 .zlib_sessions
-                .remove(&id)
-                .ok_or_else(|| format!("unknown zlib session {id}"))?;
+                .remove(id)
+                .ok_or_else(|| ServiceError::new(format!("unknown zlib session {id}")))?;
             sess.finish(chunk)
         } else {
             let sess = self
                 .zlib_sessions
-                .get_mut(&id)
-                .ok_or_else(|| format!("unknown zlib session {id}"))?;
+                .get_mut(id)
+                .ok_or_else(|| ServiceError::new(format!("unknown zlib session {id}")))?;
             sess.feed(chunk)
         }
     }
 
-    fn handle_zlib_close(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_zlib_close(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         let mut r = SliceReader::new(body);
         let id = r.read_u32()?;
-        self.zlib_sessions.remove(&id);
+        self.zlib_sessions.remove(id);
         Ok(Vec::new())
     }
 
-    fn handle_worker_spawn(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_worker_spawn(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         self.reap_finished_workers();
         let Some(ctx) = self.spawn_ctx.clone() else {
-            return Err("worker_threads not enabled in this domain".to_owned());
+            return Err(ServiceError::new(
+                "worker_threads not enabled in this domain",
+            ));
         };
-        let prev = ctx.active_workers.fetch_add(1, Ordering::AcqRel);
-        if prev >= MAX_WORKERS || self.workers.len() >= MAX_WORKERS {
-            ctx.active_workers.fetch_sub(1, Ordering::AcqRel);
-            return Err("maximum concurrent worker_threads limit exceeded".to_owned());
+        if self.workers.len() >= MAX_WORKERS {
+            return Err(ServiceError::new(
+                "maximum concurrent worker_threads limit exceeded",
+            ));
         }
-        let res = self.handle_worker_spawn_inner(ctx.clone(), body);
-        if res.is_err() {
-            ctx.active_workers.fetch_sub(1, Ordering::AcqRel);
-        }
-        res
-    }
-
-    fn handle_worker_spawn_inner(
-        &mut self,
-        ctx: WorkerSpawnCtx,
-        body: &[u8],
-    ) -> Result<Vec<u8>, String> {
+        let lease = ActiveWorkerLease::try_acquire(&ctx.active_workers, MAX_WORKERS)
+            .ok_or_else(|| ServiceError::new("maximum concurrent worker_threads limit exceeded"))?;
         let Some(parent_evt) = self.parent_evt_tx.as_ref().and_then(|ep| ep.try_clone()) else {
-            return Err("parent worker event channel unavailable".to_owned());
+            return Err(ServiceError::new("parent worker event channel unavailable"));
         };
         let mut r = SliceReader::new(body);
         let is_eval = r.read_u8()? != 0;
         let code_or_path = std::str::from_utf8(r.read_len32_bytes()?)
-            .map_err(|_| "invalid UTF-8 worker entrypoint")?
+            .map_err(|_| ServiceError::new("invalid UTF-8 worker entrypoint"))?
             .to_owned();
         let worker_data_json = std::str::from_utf8(r.read_len32_bytes()?)
-            .map_err(|_| "invalid UTF-8 workerData")?
+            .map_err(|_| ServiceError::new("invalid UTF-8 workerData"))?
             .to_owned();
-        let worker_cwd = if r.pos < r.buf.len() {
+        let worker_cwd = if !r.is_empty() {
             let cwd_bytes = r.read_len32_bytes()?;
             if cwd_bytes.is_empty() {
                 None
             } else {
                 Some(
                     std::str::from_utf8(cwd_bytes)
-                        .map_err(|_| "invalid UTF-8 worker cwd")?
+                        .map_err(|_| ServiceError::new("invalid UTF-8 worker cwd"))?
                         .to_owned(),
                 )
             }
@@ -810,30 +859,21 @@ impl HostServiceBroker {
             None
         };
 
-        let worker_id = self.next_worker_id;
-        self.next_worker_id = self.next_worker_id.wrapping_add(1).max(1);
+        let mut worker_id = self.next_worker_id;
+        while worker_id == 0 || self.workers.contains_key(&worker_id) {
+            worker_id = worker_id.wrapping_add(1);
+        }
+        self.next_worker_id = worker_id.wrapping_add(1).max(1);
 
         let (to_worker_tx, from_parent_rx) = ctx.kernel.create_channel(64, 16 * 1024 * 1024);
         let (from_worker_tx, from_worker_rx) = ctx.kernel.create_channel(64, 16 * 1024 * 1024);
 
-        let active_counter = Arc::clone(&ctx.active_workers);
-        let domain_handle = crate::spawn_worker_domain(
-            ctx,
-            worker_id,
-            is_eval,
-            code_or_path,
-            worker_data_json,
-            worker_cwd,
-            from_parent_rx,
-            from_worker_tx,
-        )?;
-
-        // Dedicated bounded host-side outbound message pump so `worker.postMessage`
-        // can burst >64 messages before a booting worker drains them without
-        // blocking the broker thread or allowing unbounded host heap growth.
+        // Spawn bounded host-side outbound message pump BEFORE launching the
+        // worker domain so any failure here drops `lease` cleanly with no
+        // running domain to tear down.
         let (to_worker_queue, to_worker_rx) =
             mpsc::sync_channel::<Vec<u8>>(MAX_WORKER_OUTBOUND_QUEUE);
-        std::thread::Builder::new()
+        let tx_thread = std::thread::Builder::new()
             .name(format!("shojs-worker-tx-{worker_id}"))
             .spawn(move || {
                 while let Ok(msg) = to_worker_rx.recv() {
@@ -842,58 +882,43 @@ impl HostServiceBroker {
                     }
                 }
             })
-            .map_err(|e| format!("failed to spawn worker sender: {e}"))?;
+            .map_err(|e| ServiceError::new(format!("failed to spawn worker sender: {e}")))?;
 
-        // Forward worker->parent messages into the parent's unified event channel
-        // so the parent's `sho.ring_enter` wakes immediately with zero polling.
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_bg = Arc::clone(&finished);
-        let parent_evt_msg = parent_evt.try_clone();
-        std::thread::Builder::new()
-            .name(format!("shojs-worker-fwd-{worker_id}"))
-            .spawn(move || {
-                while let Ok(msg) = from_worker_rx.recv_blocking() {
-                    let mut frame = Vec::with_capacity(9 + msg.len());
-                    if let Some(rest) = msg.strip_prefix(b"\0WEXIT\n") {
-                        let code: i32 = std::str::from_utf8(rest)
-                            .ok()
-                            .and_then(|s| s.trim().parse().ok())
-                            .unwrap_or(1);
-                        frame.push(EVT_WORKER_EXIT);
-                        frame.extend_from_slice(&worker_id.to_le_bytes());
-                        frame.extend_from_slice(&code.to_le_bytes());
-                    } else if let Some(rest) = msg.strip_prefix(b"\0WERR\n") {
-                        frame.push(EVT_WORKER_ERR);
-                        frame.extend_from_slice(&worker_id.to_le_bytes());
-                        frame.extend_from_slice(rest);
-                    } else {
-                        frame.push(EVT_WORKER_MSG);
-                        frame.extend_from_slice(&worker_id.to_le_bytes());
-                        frame.extend_from_slice(&msg);
-                    }
-                    if let Some(tx) = &parent_evt_msg
-                        && tx.send_blocking(frame).is_err()
-                    {
-                        break;
-                    }
-                }
-                finished_bg.store(true, Ordering::Release);
-                active_counter.fetch_sub(1, Ordering::AcqRel);
-            })
-            .map_err(|e| format!("failed to spawn worker forwarder: {e}"))?;
+        let launched = match crate::runner::spawn_worker_domain(
+            ctx,
+            worker_id,
+            is_eval,
+            code_or_path,
+            worker_data_json,
+            worker_cwd,
+            from_parent_rx,
+            from_worker_tx,
+            from_worker_rx,
+            parent_evt,
+            lease,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(to_worker_queue);
+                let _ = tx_thread.join();
+                return Err(ServiceError::new(e));
+            }
+        };
 
         self.workers.insert(
             worker_id,
             SpawnedWorker {
-                to_worker_queue,
-                handle: Some(domain_handle),
-                finished,
+                to_worker_queue: Some(to_worker_queue),
+                domain: Some(launched.domain),
+                tx_thread: Some(tx_thread),
+                driver_thread: Some(launched.driver_thread),
+                finished: launched.finished,
             },
         );
         Ok(worker_id.to_le_bytes().to_vec())
     }
 
-    fn handle_worker_post(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_worker_post(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         self.reap_finished_workers();
         let mut r = SliceReader::new(body);
         let worker_id = r.read_u32()?;
@@ -901,29 +926,27 @@ impl HostServiceBroker {
         let w = self
             .workers
             .get(&worker_id)
-            .ok_or_else(|| format!("unknown worker id {worker_id}"))?;
-        w.to_worker_queue
-            .try_send(msg.to_vec())
-            .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => {
-                    "worker postMessage failed: outbound queue full".to_owned()
-                }
-                mpsc::TrySendError::Disconnected(_) => {
-                    "worker postMessage failed: worker channel closed".to_owned()
-                }
-            })?;
+            .ok_or_else(|| ServiceError::new(format!("unknown worker id {worker_id}")))?;
+        let tx = w
+            .to_worker_queue
+            .as_ref()
+            .ok_or_else(|| ServiceError::new("worker postMessage failed: worker channel closed"))?;
+        tx.try_send(msg.to_vec()).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => {
+                ServiceError::new("worker postMessage failed: outbound queue full")
+            }
+            mpsc::TrySendError::Disconnected(_) => {
+                ServiceError::new("worker postMessage failed: worker channel closed")
+            }
+        })?;
         Ok(Vec::new())
     }
 
-    fn handle_worker_terminate(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_worker_terminate(&mut self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         let mut r = SliceReader::new(body);
         let worker_id = r.read_u32()?;
         if let Some(mut w) = self.workers.remove(&worker_id) {
-            drop(w.to_worker_queue);
-            if let Some(h) = w.handle.take() {
-                h.cancel();
-                let _ = h.join_timeout(Duration::from_secs(2));
-            }
+            w.shutdown(true, Duration::from_secs(2));
         }
         Ok(Vec::new())
     }
@@ -933,13 +956,15 @@ impl HostServiceBroker {
         // SAFETY: `getppid`, `getuid`, `getgid` are trivial read-only Linux syscalls.
         let (ppid, uid, gid) = unsafe { (libc::getppid() as u32, libc::getuid(), libc::getgid()) };
         let hostname = read_hostname();
-        let (homedir, tmpdir) = if self.policy.deny_env {
-            (String::new(), "/tmp".to_owned())
+        let homedir = if self.policy.allows_env("HOME") {
+            std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned())
         } else {
-            (
-                std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned()),
-                std::env::temp_dir().to_string_lossy().into_owned(),
-            )
+            String::new()
+        };
+        let tmpdir = if self.policy.allows_env("TMPDIR") {
+            std::env::temp_dir().to_string_lossy().into_owned()
+        } else {
+            "/tmp".to_owned()
         };
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
@@ -957,71 +982,63 @@ impl HostServiceBroker {
         .into_bytes()
     }
 
-    fn handle_chdir(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_chdir(&self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         if self.policy.deny_fs {
-            return Err("EPERM: filesystem access denied by sandbox policy".to_owned());
+            return Err(ServiceError::new(
+                "EPERM: filesystem access denied by sandbox policy",
+            ));
         }
-        let target = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 chdir path")?;
+        let target =
+            std::str::from_utf8(body).map_err(|_| ServiceError::new("invalid UTF-8 chdir path"))?;
         let p = std::path::Path::new(target);
         // Check lexical confinement BEFORE hitting the host filesystem so
         // `chdir` cannot act as an existence oracle outside `--allow-read`.
-        if !self.policy.allow_read.is_empty() {
-            let lex = crate::normalize_lexical_path(p);
-            if !self
-                .policy
-                .allow_read
-                .iter()
-                .any(|root| lex.starts_with(root))
-            {
-                return Err("EPERM: directory outside allowed read roots".to_owned());
-            }
+        if !self.policy.allows_read(&normalize_lexical_path(p)) {
+            return Err(ServiceError::new(
+                "EPERM: directory outside allowed read roots",
+            ));
         }
-        let canon = std::fs::canonicalize(p).map_err(|e| format!("ENOENT: chdir failed: {e}"))?;
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| ServiceError::new(format!("ENOENT: chdir failed: {e}")))?;
         if !canon.is_dir() {
-            return Err("ENOTDIR: not a directory".to_owned());
+            return Err(ServiceError::new("ENOTDIR: not a directory"));
         }
-        if !self.policy.allow_read.is_empty()
-            && !self
-                .policy
-                .allow_read
-                .iter()
-                .any(|root| canon.starts_with(root))
-        {
-            return Err("EPERM: directory outside allowed read roots".to_owned());
+        if !self.policy.allows_read(&canon) {
+            return Err(ServiceError::new(
+                "EPERM: directory outside allowed read roots",
+            ));
         }
         Ok(canon.to_string_lossy().into_owned().into_bytes())
     }
 
-    fn handle_realpath(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+    fn handle_realpath(&self, body: &[u8]) -> Result<Vec<u8>, ServiceError> {
         if self.policy.deny_fs {
-            return Err("EACCES: filesystem access denied by sandbox policy".to_owned());
+            return Err(ServiceError::new(
+                "EACCES: filesystem access denied by sandbox policy",
+            ));
         }
-        let target = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 realpath target")?;
+        let target = std::str::from_utf8(body)
+            .map_err(|_| ServiceError::new("invalid UTF-8 realpath target"))?;
         let p = std::path::Path::new(target);
-        if !self.policy.allow_read.is_empty() {
-            let lex = crate::normalize_lexical_path(p);
-            if !self
-                .policy
-                .allow_read
-                .iter()
-                .any(|root| lex.starts_with(root))
-            {
-                return Err("EACCES: path outside allowed read roots".to_owned());
-            }
+        if !self.policy.allows_read(&normalize_lexical_path(p)) {
+            return Err(ServiceError::new("EACCES: path outside allowed read roots"));
         }
-        let canon =
-            std::fs::canonicalize(p).map_err(|e| format!("ENOENT: realpath failed: {e}"))?;
-        if !self.policy.allow_read.is_empty()
-            && !self
-                .policy
-                .allow_read
-                .iter()
-                .any(|root| canon.starts_with(root))
-        {
-            return Err("EACCES: resolved symlink escapes allowed read roots".to_owned());
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| ServiceError::new(format!("ENOENT: realpath failed: {e}")))?;
+        if !self.policy.allows_read(&canon) {
+            return Err(ServiceError::new(
+                "EACCES: resolved symlink escapes allowed read roots",
+            ));
         }
         Ok(canon.to_string_lossy().into_owned().into_bytes())
     }
+}
+
+fn parse_alpn_protocols(raw: &[u8]) -> Vec<Vec<u8>> {
+    raw.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_vec())
+        .collect()
 }
 
 fn ok_frame(payload: &[u8]) -> Vec<u8> {
@@ -1056,126 +1073,116 @@ fn json_escape_str(s: &str) -> String {
     out
 }
 
+/// Panic-free cursor over a service request payload.
 struct SliceReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    rest: &'a [u8],
 }
 
 impl<'a> SliceReader<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self { rest: buf }
     }
 
-    fn read_u8(&mut self) -> Result<u8, String> {
-        if self.pos >= self.buf.len() {
-            return Err("unexpected EOF in service request".to_owned());
-        }
-        let v = self.buf[self.pos];
-        self.pos += 1;
-        Ok(v)
+    fn is_empty(&self) -> bool {
+        self.rest.is_empty()
     }
 
-    fn read_u16(&mut self) -> Result<u16, String> {
-        if self.pos + 2 > self.buf.len() {
-            return Err("unexpected EOF in service request".to_owned());
-        }
-        let v = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-        self.pos += 2;
-        Ok(v)
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], ServiceError> {
+        let (head, tail) = self
+            .rest
+            .split_at_checked(n)
+            .ok_or_else(|| ServiceError::new("unexpected EOF in service request"))?;
+        self.rest = tail;
+        Ok(head)
     }
 
-    fn read_u32(&mut self) -> Result<u32, String> {
-        if self.pos + 4 > self.buf.len() {
-            return Err("unexpected EOF in service request".to_owned());
-        }
-        let v = u32::from_le_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
-        self.pos += 4;
-        Ok(v)
+    fn read_u8(&mut self) -> Result<u8, ServiceError> {
+        let (&first, tail) = self
+            .rest
+            .split_first()
+            .ok_or_else(|| ServiceError::new("unexpected EOF in service request"))?;
+        self.rest = tail;
+        Ok(first)
     }
 
-    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| "length overflow".to_owned())?;
-        if end > self.buf.len() {
-            return Err("unexpected EOF in service request".to_owned());
-        }
-        let s = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(s)
+    fn read_u16(&mut self) -> Result<u16, ServiceError> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn read_len8_str(&mut self) -> Result<&'a str, String> {
-        let n = self.read_u8()? as usize;
-        std::str::from_utf8(self.read_bytes(n)?).map_err(|_| "invalid UTF-8 string".to_owned())
+    fn read_u32(&mut self) -> Result<u32, ServiceError> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_len16_bytes(&mut self) -> Result<&'a [u8], String> {
-        let n = self.read_u16()? as usize;
+    fn read_len8_str(&mut self) -> Result<&'a str, ServiceError> {
+        let n = usize::from(self.read_u8()?);
+        std::str::from_utf8(self.read_bytes(n)?)
+            .map_err(|_| ServiceError::new("invalid UTF-8 string"))
+    }
+
+    fn read_len16_bytes(&mut self) -> Result<&'a [u8], ServiceError> {
+        let n = usize::from(self.read_u16()?);
         self.read_bytes(n)
     }
 
-    fn read_len32_bytes(&mut self) -> Result<&'a [u8], String> {
+    fn read_len32_bytes(&mut self) -> Result<&'a [u8], ServiceError> {
         let n = self.read_u32()? as usize;
         self.read_bytes(n)
     }
 
     fn read_rest(&mut self) -> &'a [u8] {
-        let s = &self.buf[self.pos..];
-        self.pos = self.buf.len();
-        s
+        std::mem::take(&mut self.rest)
     }
 }
 
-fn read_bounded<R: Read>(mut reader: R) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+fn read_bounded<R: Read>(mut reader: R) -> Result<Vec<u8>, ServiceError> {
+    let mut sink = BoundedSink::new(MAX_ZLIB_OUTPUT_BYTES);
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let n = reader
             .read(&mut chunk)
-            .map_err(|e| format!("zlib decompress error: {e}"))?;
+            .map_err(|e| ServiceError::new(format!("zlib decompress error: {e}")))?;
         if n == 0 {
-            return Ok(out);
+            return Ok(sink.buf);
         }
-        if out.len().saturating_add(n) > MAX_ZLIB_OUTPUT_BYTES {
-            return Err("zlib output exceeds 15 MiB safety limit".to_owned());
-        }
-        out.extend_from_slice(&chunk[..n]);
+        sink.write_all(&chunk[..n])
+            .map_err(|_| ServiceError::new("zlib output exceeds 15 MiB safety limit"))?;
     }
 }
 
-fn handle_zlib(body: &[u8]) -> Result<Vec<u8>, String> {
+fn compress_bounded<E: Write>(
+    mut enc: E,
+    input: &[u8],
+    label: &str,
+    finish: impl FnOnce(E) -> io::Result<BoundedSink>,
+) -> Result<Vec<u8>, ServiceError> {
+    enc.write_all(input)
+        .map_err(|e| ServiceError::new(format!("{label} write error: {e}")))?;
+    finish(enc)
+        .map(|sink| sink.buf)
+        .map_err(|e| ServiceError::new(format!("{label} finish error: {e}")))
+}
+
+fn handle_zlib(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let mode = r.read_u8()?;
     let level_u8 = r.read_u8()?;
     let input = r.read_rest();
     let level = Compression::new(u32::from(level_u8.min(9)));
+    let sink = BoundedSink::new(MAX_ZLIB_OUTPUT_BYTES);
     match mode {
-        0 => {
-            let mut enc = GzEncoder::new(Vec::new(), level);
-            enc.write_all(input)
-                .map_err(|e| format!("gzip write error: {e}"))?;
-            enc.finish().map_err(|e| format!("gzip finish error: {e}"))
-        }
+        0 => compress_bounded(GzEncoder::new(sink, level), input, "gzip", |e| e.finish()),
         1 => read_bounded(GzDecoder::new(input)),
-        2 => {
-            let mut enc = ZlibEncoder::new(Vec::new(), level);
-            enc.write_all(input)
-                .map_err(|e| format!("deflate write error: {e}"))?;
-            enc.finish()
-                .map_err(|e| format!("deflate finish error: {e}"))
-        }
+        2 => compress_bounded(ZlibEncoder::new(sink, level), input, "deflate", |e| {
+            e.finish()
+        }),
         3 => read_bounded(ZlibDecoder::new(input)),
-        4 => {
-            let mut enc = DeflateEncoder::new(Vec::new(), level);
-            enc.write_all(input)
-                .map_err(|e| format!("deflateRaw write error: {e}"))?;
-            enc.finish()
-                .map_err(|e| format!("deflateRaw finish error: {e}"))
-        }
+        4 => compress_bounded(DeflateEncoder::new(sink, level), input, "deflateRaw", |e| {
+            e.finish()
+        }),
         5 => read_bounded(DeflateDecoder::new(input)),
-        _ => Err(format!("unsupported zlib mode {mode}")),
+        _ => Err(ServiceError::new(format!("unsupported zlib mode {mode}"))),
     }
 }
 
@@ -1183,7 +1190,7 @@ fn normalize_hash_alg(alg: &str) -> String {
     alg.to_ascii_lowercase().replace('-', "")
 }
 
-fn handle_crypto_hash(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_hash(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let alg = normalize_hash_alg(r.read_len8_str()?);
     let data = r.read_rest();
@@ -1193,55 +1200,43 @@ fn handle_crypto_hash(body: &[u8]) -> Result<Vec<u8>, String> {
         "sha256" => Ok(Sha256::digest(data).to_vec()),
         "sha384" => Ok(Sha384::digest(data).to_vec()),
         "sha512" => Ok(Sha512::digest(data).to_vec()),
-        other => Err(format!("Digest method not supported: {other}")),
+        other => Err(ServiceError::new(format!(
+            "Digest method not supported: {other}"
+        ))),
     }
 }
 
-fn handle_crypto_hmac(body: &[u8]) -> Result<Vec<u8>, String> {
+fn run_hmac<M: Mac + KeyInit>(key: &[u8], data: &[u8]) -> Result<Vec<u8>, ServiceError> {
+    let mut mac =
+        <M as Mac>::new_from_slice(key).map_err(|_| ServiceError::new("invalid hmac key"))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn handle_crypto_hmac(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let alg = normalize_hash_alg(r.read_len8_str()?);
     let key = r.read_len32_bytes()?;
     let data = r.read_rest();
     match alg.as_str() {
-        "md5" => {
-            let mut m = <Hmac<Md5> as Mac>::new_from_slice(key).map_err(|_| "invalid hmac key")?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        "sha1" => {
-            let mut m = <Hmac<Sha1> as Mac>::new_from_slice(key).map_err(|_| "invalid hmac key")?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        "sha256" => {
-            let mut m =
-                <Hmac<Sha256> as Mac>::new_from_slice(key).map_err(|_| "invalid hmac key")?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        "sha384" => {
-            let mut m =
-                <Hmac<Sha384> as Mac>::new_from_slice(key).map_err(|_| "invalid hmac key")?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        "sha512" => {
-            let mut m =
-                <Hmac<Sha512> as Mac>::new_from_slice(key).map_err(|_| "invalid hmac key")?;
-            m.update(data);
-            Ok(m.finalize().into_bytes().to_vec())
-        }
-        other => Err(format!("HMAC digest not supported: {other}")),
+        "md5" => run_hmac::<Hmac<Md5>>(key, data),
+        "sha1" => run_hmac::<Hmac<Sha1>>(key, data),
+        "sha256" => run_hmac::<Hmac<Sha256>>(key, data),
+        "sha384" => run_hmac::<Hmac<Sha384>>(key, data),
+        "sha512" => run_hmac::<Hmac<Sha512>>(key, data),
+        other => Err(ServiceError::new(format!(
+            "HMAC digest not supported: {other}"
+        ))),
     }
 }
 
-fn handle_crypto_pbkdf2(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_pbkdf2(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let alg = normalize_hash_alg(r.read_len8_str()?);
     let iterations = r.read_u32()?;
     let keylen = r.read_u32()? as usize;
     if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS || keylen > MAX_KDF_KEYLEN {
-        return Err("invalid pbkdf2 parameters".to_owned());
+        return Err(ServiceError::new("invalid pbkdf2 parameters"));
     }
     let password = r.read_len32_bytes()?;
     let salt = r.read_rest();
@@ -1251,17 +1246,21 @@ fn handle_crypto_pbkdf2(body: &[u8]) -> Result<Vec<u8>, String> {
         "sha256" => pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut out),
         "sha384" => pbkdf2::pbkdf2_hmac::<Sha384>(password, salt, iterations, &mut out),
         "sha512" => pbkdf2::pbkdf2_hmac::<Sha512>(password, salt, iterations, &mut out),
-        other => return Err(format!("PBKDF2 digest not supported: {other}")),
+        other => {
+            return Err(ServiceError::new(format!(
+                "PBKDF2 digest not supported: {other}"
+            )));
+        }
     }
     Ok(out)
 }
 
-fn handle_crypto_hkdf(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_hkdf(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let alg = normalize_hash_alg(r.read_len8_str()?);
     let keylen = r.read_u32()? as usize;
     if keylen > 65_536 {
-        return Err("invalid hkdf keylen".to_owned());
+        return Err(ServiceError::new("invalid hkdf keylen"));
     }
     let ikm = r.read_len32_bytes()?;
     let salt = r.read_len32_bytes()?;
@@ -1271,22 +1270,26 @@ fn handle_crypto_hkdf(body: &[u8]) -> Result<Vec<u8>, String> {
     match alg.as_str() {
         "sha256" => Hkdf::<Sha256>::new(salt_opt, ikm)
             .expand(info, &mut out)
-            .map_err(|_| "hkdf keylen too large")?,
+            .map_err(|_| ServiceError::new("hkdf keylen too large"))?,
         "sha384" => Hkdf::<Sha384>::new(salt_opt, ikm)
             .expand(info, &mut out)
-            .map_err(|_| "hkdf keylen too large")?,
+            .map_err(|_| ServiceError::new("hkdf keylen too large"))?,
         "sha512" => Hkdf::<Sha512>::new(salt_opt, ikm)
             .expand(info, &mut out)
-            .map_err(|_| "hkdf keylen too large")?,
+            .map_err(|_| ServiceError::new("hkdf keylen too large"))?,
         "sha1" => Hkdf::<Sha1>::new(salt_opt, ikm)
             .expand(info, &mut out)
-            .map_err(|_| "hkdf keylen too large")?,
-        other => return Err(format!("HKDF digest not supported: {other}")),
+            .map_err(|_| ServiceError::new("hkdf keylen too large"))?,
+        other => {
+            return Err(ServiceError::new(format!(
+                "HKDF digest not supported: {other}"
+            )));
+        }
     }
     Ok(out)
 }
 
-fn handle_crypto_scrypt(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_scrypt(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let keylen = r.read_u32()? as usize;
     let n = r.read_u32()?;
@@ -1294,26 +1297,87 @@ fn handle_crypto_scrypt(body: &[u8]) -> Result<Vec<u8>, String> {
     let parallel = r.read_u32()?;
     if keylen > MAX_KDF_KEYLEN || !n.is_power_of_two() || n < 2 || block_size == 0 || parallel == 0
     {
-        return Err("invalid scrypt parameters".to_owned());
+        return Err(ServiceError::new("invalid scrypt parameters"));
     }
     let work_mem = 128u64
         .saturating_mul(u64::from(n))
         .saturating_mul(u64::from(block_size))
         .saturating_mul(u64::from(parallel));
     if work_mem > MAX_SCRYPT_MEMORY_BYTES {
-        return Err("scrypt memory limit exceeded (max 64 MiB)".to_owned());
+        return Err(ServiceError::new(
+            "scrypt memory limit exceeded (max 64 MiB)",
+        ));
     }
     let log_n = n.trailing_zeros() as u8;
     let password = r.read_len32_bytes()?;
     let salt = r.read_rest();
     let params = scrypt::Params::new(log_n, block_size, parallel, keylen)
-        .map_err(|e| format!("invalid scrypt params: {e}"))?;
+        .map_err(|e| ServiceError::new(format!("invalid scrypt params: {e}")))?;
     let mut out = vec![0u8; keylen];
-    scrypt::scrypt(password, salt, &params, &mut out).map_err(|e| format!("scrypt failed: {e}"))?;
+    scrypt::scrypt(password, salt, &params, &mut out)
+        .map_err(|e| ServiceError::new(format!("scrypt failed: {e}")))?;
     Ok(out)
 }
 
-fn handle_crypto_cipher(body: &[u8]) -> Result<Vec<u8>, String> {
+#[allow(clippy::too_many_arguments)]
+fn run_aead<C>(
+    encrypt: bool,
+    alg: &str,
+    key_len: usize,
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    tag: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>, ServiceError>
+where
+    C: Aead + KeyInit,
+    aead::Nonce<C>: From<[u8; 12]>,
+{
+    if key.len() != key_len || iv.len() != 12 {
+        return Err(ServiceError::new(format!(
+            "{alg} requires {key_len}-byte key and 12-byte iv"
+        )));
+    }
+    let cipher = C::new_from_slice(key).map_err(|_| ServiceError::new("invalid key"))?;
+    let iv_arr: [u8; 12] = iv
+        .try_into()
+        .map_err(|_| ServiceError::new("invalid 12-byte iv"))?;
+    let nonce: aead::Nonce<C> = iv_arr.into();
+    if encrypt {
+        let ct_tag = cipher
+            .encrypt(&nonce, Payload { msg: data, aad })
+            .map_err(|_| ServiceError::new(format!("{alg} encrypt failed")))?;
+        let split = ct_tag
+            .len()
+            .checked_sub(16)
+            .ok_or_else(|| ServiceError::new(format!("{alg} encrypt tag missing")))?;
+        let mut out = Vec::with_capacity(ct_tag.len());
+        out.extend_from_slice(&ct_tag[split..]);
+        out.extend_from_slice(&ct_tag[..split]);
+        Ok(out)
+    } else {
+        if tag.len() != 16 {
+            return Err(ServiceError::new(format!(
+                "{alg} decrypt requires 16-byte auth tag"
+            )));
+        }
+        let mut combined = Vec::with_capacity(data.len() + 16);
+        combined.extend_from_slice(data);
+        combined.extend_from_slice(tag);
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &combined,
+                    aad,
+                },
+            )
+            .map_err(|_| ServiceError::new("Unsupported state or unable to authenticate data"))
+    }
+}
+
+fn handle_crypto_cipher(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let encrypt = r.read_u8()? != 0;
     let alg = r.read_len8_str()?.to_ascii_lowercase();
@@ -1324,104 +1388,10 @@ fn handle_crypto_cipher(body: &[u8]) -> Result<Vec<u8>, String> {
     let data = r.read_rest();
 
     match alg.as_str() {
-        "aes-128-gcm" => {
-            if key.len() != 16 || iv.len() != 12 {
-                return Err("aes-128-gcm requires 16-byte key and 12-byte iv".to_owned());
-            }
-            let cipher = Aes128Gcm::new_from_slice(key).map_err(|_| "invalid key")?;
-            let nonce = GcmNonce::from_slice(iv);
-            if encrypt {
-                let ct_tag = cipher
-                    .encrypt(nonce, Payload { msg: data, aad })
-                    .map_err(|_| "aes-128-gcm encrypt failed")?;
-                let split = ct_tag.len() - 16;
-                let mut out = Vec::with_capacity(ct_tag.len());
-                out.extend_from_slice(&ct_tag[split..]);
-                out.extend_from_slice(&ct_tag[..split]);
-                Ok(out)
-            } else {
-                if tag.len() != 16 {
-                    return Err("aes-128-gcm decrypt requires 16-byte auth tag".to_owned());
-                }
-                let mut combined = Vec::with_capacity(data.len() + 16);
-                combined.extend_from_slice(data);
-                combined.extend_from_slice(tag);
-                cipher
-                    .decrypt(
-                        nonce,
-                        Payload {
-                            msg: &combined,
-                            aad,
-                        },
-                    )
-                    .map_err(|_| "Unsupported state or unable to authenticate data".to_owned())
-            }
-        }
-        "aes-256-gcm" => {
-            if key.len() != 32 || iv.len() != 12 {
-                return Err("aes-256-gcm requires 32-byte key and 12-byte iv".to_owned());
-            }
-            let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "invalid key")?;
-            let nonce = GcmNonce::from_slice(iv);
-            if encrypt {
-                let ct_tag = cipher
-                    .encrypt(nonce, Payload { msg: data, aad })
-                    .map_err(|_| "aes-256-gcm encrypt failed")?;
-                let split = ct_tag.len() - 16;
-                let mut out = Vec::with_capacity(ct_tag.len());
-                out.extend_from_slice(&ct_tag[split..]);
-                out.extend_from_slice(&ct_tag[..split]);
-                Ok(out)
-            } else {
-                if tag.len() != 16 {
-                    return Err("aes-256-gcm decrypt requires 16-byte auth tag".to_owned());
-                }
-                let mut combined = Vec::with_capacity(data.len() + 16);
-                combined.extend_from_slice(data);
-                combined.extend_from_slice(tag);
-                cipher
-                    .decrypt(
-                        nonce,
-                        Payload {
-                            msg: &combined,
-                            aad,
-                        },
-                    )
-                    .map_err(|_| "Unsupported state or unable to authenticate data".to_owned())
-            }
-        }
+        "aes-128-gcm" => run_aead::<Aes128Gcm>(encrypt, "aes-128-gcm", 16, key, iv, aad, tag, data),
+        "aes-256-gcm" => run_aead::<Aes256Gcm>(encrypt, "aes-256-gcm", 32, key, iv, aad, tag, data),
         "chacha20-poly1305" => {
-            if key.len() != 32 || iv.len() != 12 {
-                return Err("chacha20-poly1305 requires 32-byte key and 12-byte iv".to_owned());
-            }
-            let cipher = ChaCha20Poly1305::new_from_slice(key).map_err(|_| "invalid key")?;
-            let nonce = ChaChaNonce::from_slice(iv);
-            if encrypt {
-                let ct_tag = cipher
-                    .encrypt(nonce, Payload { msg: data, aad })
-                    .map_err(|_| "chacha20-poly1305 encrypt failed")?;
-                let split = ct_tag.len() - 16;
-                let mut out = Vec::with_capacity(ct_tag.len());
-                out.extend_from_slice(&ct_tag[split..]);
-                out.extend_from_slice(&ct_tag[..split]);
-                Ok(out)
-            } else {
-                if tag.len() != 16 {
-                    return Err("chacha20-poly1305 decrypt requires 16-byte auth tag".to_owned());
-                }
-                let mut combined = Vec::with_capacity(data.len() + 16);
-                combined.extend_from_slice(data);
-                combined.extend_from_slice(tag);
-                cipher
-                    .decrypt(
-                        nonce,
-                        Payload {
-                            msg: &combined,
-                            aad,
-                        },
-                    )
-                    .map_err(|_| "Unsupported state or unable to authenticate data".to_owned())
-            }
+            run_aead::<ChaCha20Poly1305>(encrypt, "chacha20-poly1305", 32, key, iv, aad, tag, data)
         }
         "aes-128-cbc" => run_aes_cbc::<aes::Aes128>(encrypt, key, iv, data, 16),
         "aes-192-cbc" => run_aes_cbc::<aes::Aes192>(encrypt, key, iv, data, 24),
@@ -1429,7 +1399,7 @@ fn handle_crypto_cipher(body: &[u8]) -> Result<Vec<u8>, String> {
         "aes-128-ctr" => run_stream_cipher::<Ctr128BE<aes::Aes128>>(key, iv, data, 16),
         "aes-192-ctr" => run_stream_cipher::<Ctr128BE<aes::Aes192>>(key, iv, data, 24),
         "aes-256-ctr" => run_stream_cipher::<Ctr128BE<aes::Aes256>>(key, iv, data, 32),
-        other => Err(format!("Unknown cipher: {other}")),
+        other => Err(ServiceError::new(format!("Unknown cipher: {other}"))),
     }
 }
 
@@ -1439,33 +1409,33 @@ fn run_aes_cbc<C>(
     iv: &[u8],
     data: &[u8],
     key_len: usize,
-) -> Result<Vec<u8>, String>
+) -> Result<Vec<u8>, ServiceError>
 where
     C: aes::cipher::BlockCipher + aes::cipher::BlockEncrypt + aes::cipher::BlockDecrypt + KeyInit,
     CbcEncryptor<C>: KeyIvInit,
     CbcDecryptor<C>: KeyIvInit,
 {
     if key.len() != key_len || iv.len() != 16 {
-        return Err("invalid AES-CBC key or iv length".to_owned());
+        return Err(ServiceError::new("invalid AES-CBC key or iv length"));
     }
     if encrypt {
-        let enc =
-            CbcEncryptor::<C>::new_from_slices(key, iv).map_err(|_| "invalid AES-CBC key/iv")?;
+        let enc = CbcEncryptor::<C>::new_from_slices(key, iv)
+            .map_err(|_| ServiceError::new("invalid AES-CBC key/iv"))?;
         let mut buf = vec![0u8; data.len() + 16];
         buf[..data.len()].copy_from_slice(data);
         let out_len = enc
             .encrypt_padded_mut::<aes::cipher::block_padding::Pkcs7>(&mut buf, data.len())
-            .map_err(|_| "AES-CBC pad error")?
+            .map_err(|_| ServiceError::new("AES-CBC pad error"))?
             .len();
         buf.truncate(out_len);
         Ok(buf)
     } else {
-        let dec =
-            CbcDecryptor::<C>::new_from_slices(key, iv).map_err(|_| "invalid AES-CBC key/iv")?;
+        let dec = CbcDecryptor::<C>::new_from_slices(key, iv)
+            .map_err(|_| ServiceError::new("invalid AES-CBC key/iv"))?;
         let mut buf = data.to_vec();
         let out_len = dec
             .decrypt_padded_mut::<aes::cipher::block_padding::Pkcs7>(&mut buf)
-            .map_err(|_| "bad decrypt (invalid PKCS#7 padding)")?
+            .map_err(|_| ServiceError::new("bad decrypt (invalid PKCS#7 padding)"))?
             .len();
         buf.truncate(out_len);
         Ok(buf)
@@ -1477,17 +1447,18 @@ fn run_stream_cipher<S: KeyIvInit + StreamCipher>(
     iv: &[u8],
     data: &[u8],
     key_len: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ServiceError> {
     if key.len() != key_len || iv.len() != 16 {
-        return Err("invalid AES-CTR key or iv length".to_owned());
+        return Err(ServiceError::new("invalid AES-CTR key or iv length"));
     }
-    let mut cipher = S::new_from_slices(key, iv).map_err(|_| "invalid AES-CTR key/iv")?;
+    let mut cipher =
+        S::new_from_slices(key, iv).map_err(|_| ServiceError::new("invalid AES-CTR key/iv"))?;
     let mut out = data.to_vec();
     cipher.apply_keystream(&mut out);
     Ok(out)
 }
 
-fn handle_crypto_keygen(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_keygen(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let kind = r.read_u8()?;
     match kind {
@@ -1511,59 +1482,60 @@ fn handle_crypto_keygen(body: &[u8]) -> Result<Vec<u8>, String> {
             out.extend_from_slice(pk.as_bytes());
             Ok(out)
         }
-        _ => Err(format!("unsupported keygen kind {kind}")),
+        _ => Err(ServiceError::new(format!("unsupported keygen kind {kind}"))),
     }
 }
 
-fn handle_crypto_sign(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_sign(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let kind = r.read_u8()?;
     if kind != 0 {
-        return Err("only Ed25519 signing is supported".to_owned());
+        return Err(ServiceError::new("only Ed25519 signing is supported"));
     }
     let priv_bytes = r.read_len32_bytes()?;
     let data = r.read_rest();
     let arr: [u8; 32] = priv_bytes
         .try_into()
-        .map_err(|_| "Ed25519 private key must be 32 bytes")?;
+        .map_err(|_| ServiceError::new("Ed25519 private key must be 32 bytes"))?;
     let sk = SigningKey::from_bytes(&arr);
     Ok(sk.sign(data).to_bytes().to_vec())
 }
 
-fn handle_crypto_verify(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_verify(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let kind = r.read_u8()?;
     if kind != 0 {
-        return Err("only Ed25519 verification is supported".to_owned());
+        return Err(ServiceError::new("only Ed25519 verification is supported"));
     }
     let pub_bytes = r.read_len32_bytes()?;
     let sig_bytes = r.read_len32_bytes()?;
     let data = r.read_rest();
     let pk_arr: [u8; 32] = pub_bytes
         .try_into()
-        .map_err(|_| "Ed25519 public key must be 32 bytes")?;
+        .map_err(|_| ServiceError::new("Ed25519 public key must be 32 bytes"))?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
-        .map_err(|_| "Ed25519 signature must be 64 bytes")?;
-    let vk = VerifyingKey::from_bytes(&pk_arr).map_err(|_| "invalid Ed25519 public key")?;
+        .map_err(|_| ServiceError::new("Ed25519 signature must be 64 bytes"))?;
+    let vk = VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|_| ServiceError::new("invalid Ed25519 public key"))?;
     let sig = Signature::from_bytes(&sig_arr);
     Ok(vec![u8::from(vk.verify(data, &sig).is_ok())])
 }
 
-fn handle_crypto_dh(body: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_crypto_dh(body: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut r = SliceReader::new(body);
     let kind = r.read_u8()?;
     if kind != 1 {
-        return Err("only X25519 key agreement is supported".to_owned());
+        return Err(ServiceError::new("only X25519 key agreement is supported"));
     }
     let priv_bytes = r.read_len32_bytes()?;
     let pub_bytes = r.read_rest();
     let sk_arr: [u8; 32] = priv_bytes
         .try_into()
-        .map_err(|_| "X25519 private key must be 32 bytes")?;
+        .map_err(|_| ServiceError::new("X25519 private key must be 32 bytes"))?;
     let pk_arr: [u8; 32] = pub_bytes
         .try_into()
-        .map_err(|_| "X25519 public key must be 32 bytes")?;
+        .map_err(|_| ServiceError::new("X25519 public key must be 32 bytes"))?;
     let sk = X25519Secret::from(sk_arr);
     let pk = X25519Public::from(pk_arr);
     Ok(sk.diffie_hellman(&pk).as_bytes().to_vec())
@@ -1599,7 +1571,9 @@ fn read_proc_rss_bytes() -> u64 {
         && let Some(rss_pages) = statm.split_whitespace().nth(1)
         && let Ok(pages) = rss_pages.parse::<u64>()
     {
-        return pages.saturating_mul(shoken::host_page_size() as u64);
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        return pages.saturating_mul(page_size);
     }
     0
 }
