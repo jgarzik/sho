@@ -16,13 +16,14 @@ Four products share one native engine and one guest completion-ring ABI:
   capability enforcement) native rather than extracting them into guest WASM.
   Strictly pure Rust with `libc` only, and default-deny on all capabilities.
 - **`sho-kit` (current directory: `wasm/`):** Collection of modular `.wasm`
-  components (`unicode`, `regexp`, `js`, and planned browser/stdlib modules
-  such as `crypto`, `streams`, `fetch`, `html`, `dom`, `css`, `layout`,
+  components (`unicode`, `regexp`, `js`, `dom`, `html`, `css`, and planned
+  browser/stdlib modules such as `crypto`, `streams`, `fetch`, `layout`,
   `storage`, `webidl`, and `wasi-adapter`). Decomposition follows efficiency:
   extract cohesive browser/JS subsystems into separate `.wasm` modules (~80%+
   of the browser stack) without splitting tight hot loops across linear
   memories unnecessarily. Modules default to zero-dependency pure Rust on
-  `wasm32-unknown-unknown` (see [doc/wasm-modules.md](doc/wasm-modules.md)).
+  `wasm32-unknown-unknown` (see [doc/wasm-modules.md](doc/wasm-modules.md) and
+  [doc/document-engine.md](doc/document-engine.md)).
 - **`shojs` (current crate: `sho-cli`, binary: `sho`):** Near-term
   Node.js-compatible CLI runtime linking `sho-lib` and `sho-kit`. Grants
   Node-compatible host capabilities by default so real scripts and HTTP servers
@@ -46,7 +47,7 @@ Four products share one native engine and one guest completion-ring ABI:
    |                                                             |
    |  +-------------------------------------------------------+  |
    |  | WASM userspace components (micro isolation: SFI)      |  |
-   |  | sho_js | sho_regexp | sho_unicode | guest .wasm mods  |  |
+   |  | sho_js | sho_regexp | sho_unicode | dom / html / css  |  |
    |  +-------------------------------------------------------+  |
    |                             |                               |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
@@ -274,6 +275,22 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   Annex B non-`u` syntax, and Core 1.0 scalar `rx_*` exports linked into
   `wasm/js` via `DomainSpec::linked_modules` (same `Store`, isolated linear
   memories, shared fuel, GC-swept handle reclamation).
+- `wasm/dom`, `wasm/html`, `wasm/css`: standalone zero-dependency
+  `wasm32-unknown-unknown` document-engine components linked inside one
+  `Store` (see [doc/document-engine.md](doc/document-engine.md)):
+  - `wasm/dom` owns generational `i64` DOM trees, `Send + Sync` reference-
+    counted `StringPool` interning, UTF-16 boundary conversion, live ranges
+    and iterators, shadow roots and `<slot>` assignment, bounded mutation
+    observer and reaction queues, event paths, and split `DomRead`/`DomMut`
+    traits for lock-free native multi-core reads.
+  - `wasm/html` implements the WHATWG HTML5 tokenizer (compile-time sorted
+    named character reference table) and iterative tree builder directly
+    against `"dom"`, with streaming script pauses, `document.write`
+    insertion, BOM and `<meta charset>` prescan, and element/attribute filters.
+  - `wasm/css` implements Selectors Level 4 matching, editable stylesheets,
+    cascade origins/layers/`@scope`/`@media`/`@supports`/`@container`/
+    `@property`, bounded `var()` and `:has()` budgets, and DOM-revision
+    computed-style caching directly against read-only `"dom"` queries.
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
   (`cdylib` + `rlib`) with zero external `wasm32` dependencies:
   - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,

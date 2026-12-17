@@ -21,16 +21,28 @@ Use `nice` for local builds and tests so interactive work stays responsive:
 
 ```bash
 nice cargo fmt --all --check
+nice cargo fmt --manifest-path wasm/dom/Cargo.toml --check
+nice cargo fmt --manifest-path wasm/html/Cargo.toml --check
+nice cargo fmt --manifest-path wasm/css/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/unicode/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/regexp/Cargo.toml --check
 nice cargo fmt --manifest-path wasm/js/Cargo.toml --check
 nice cargo clippy --workspace --release --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/dom/Cargo.toml --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/dom/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+nice cargo clippy --manifest-path wasm/html/Cargo.toml --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/html/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+nice cargo clippy --manifest-path wasm/css/Cargo.toml --locked --all-targets -- -D warnings
+nice cargo clippy --manifest-path wasm/css/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/unicode/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/regexp/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --all-targets -- -D warnings
 nice cargo clippy --manifest-path wasm/js/Cargo.toml --locked --target wasm32-unknown-unknown --release -- -D warnings
+nice cargo test --manifest-path wasm/dom/Cargo.toml --locked
+nice cargo test --manifest-path wasm/html/Cargo.toml --locked
+nice cargo test --manifest-path wasm/css/Cargo.toml --locked
 nice cargo test --manifest-path wasm/unicode/Cargo.toml --locked
 nice cargo test --manifest-path wasm/regexp/Cargo.toml --locked
 nice cargo test --manifest-path wasm/js/Cargo.toml --locked
@@ -60,6 +72,14 @@ nice cargo build --workspace --release --locked
 - Hash-locked upstream TC39 Test262 ECMAScript suites (`tests/test262.rs`,
   fetched and SHA-256-verified on first run into `~/.cache/sho/test262/`;
   set `SHO_OFFLINE=1` to require a warm cache).
+- Linked `wasm/{dom,html,css}` integration, WPT/html5lib compliance, Chromium
+  computed-value goldens, and randomized mutation/restyle suites
+  (`tests/document.rs`, fetched and SHA-256-verified on first run into
+  `~/.cache/sho/document/`; set `SHO_OFFLINE=1` to require a warm cache).
+
+`cargo test --manifest-path wasm/{dom,html,css}/Cargo.toml --locked` runs the
+native DOM arena/pool, HTML tokenizer/tree-builder, and CSS selector/cascade
+unit tests (see [doc/document-engine.md](doc/document-engine.md)).
 
 `cargo test --manifest-path wasm/unicode/Cargo.toml --locked` runs the Unicode
 17.0.0 property and case-folding lookup unit tests for `wasm/unicode`.
@@ -97,8 +117,9 @@ harness (`tools/bench-js` and `examples/js_bench.rs`).
   integration tests under `tests/`.
 - **Keep docs current.** Update affected documentation in the same commit as
   the code change. Wrap prose at 78–80 columns and use sentence-case headings.
-  For independent `sho-kit` `.wasm` module work (`html`, `css`, `dom`), follow
-  [doc/wasm-modules.md](doc/wasm-modules.md).
+  For `wasm/{dom,html,css}` interfaces see
+  [doc/document-engine.md](doc/document-engine.md); for new standalone
+  `sho-kit` `.wasm` modules follow [doc/wasm-modules.md](doc/wasm-modules.md).
 - **Commit cleanly on `updates`.** Use small, logical, bisectable commits
   that each build and pass all checks. Never amend commits. Never create
   changelog files; git history is the changelog.

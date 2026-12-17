@@ -2,9 +2,10 @@
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md); it applies to agents unchanged.
 Read [DESIGN.md](DESIGN.md) before changing architecture,
-[doc/roadmap.md](doc/roadmap.md) before selecting next work, and
-[doc/wasm-modules.md](doc/wasm-modules.md) before building standalone `sho-kit`
-`.wasm` modules (`html`, `css`, `dom`) in parallel.
+[doc/roadmap.md](doc/roadmap.md) before selecting next work,
+[doc/document-engine.md](doc/document-engine.md) before modifying
+`wasm/{dom,html,css}`, and [doc/wasm-modules.md](doc/wasm-modules.md) before
+building new standalone `sho-kit` `.wasm` modules.
 
 Rules that are easy to miss:
 

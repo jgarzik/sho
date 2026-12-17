@@ -15,8 +15,8 @@ The repository builds toward four deliverables:
 - **`sho-lib`** (currently crate `sho`): embeddable x86-64-v3 WebAssembly
   Core 3.0 engine and capability-checked `io_uring` microkernel.
 - **`sho-kit`** (currently `wasm/`): modular pure-Rust `.wasm` components
-  (JavaScript, RegExp, Unicode, and browser subsystems) culminating in a
-  browser.
+  (`js`, `regexp`, `unicode`, `dom`, `html`, `css`, and planned browser
+  subsystems) culminating in a browser.
 - **`shojs`** (near-term app; currently `sho-cli`, binary `sho`): Node.js-like
   CLI runtime targeting >80% Node.js core parity for drop-in execution and A/B
   testing and benchmarking against Node.js/V8.
@@ -107,12 +107,14 @@ target/release/sho --no-builtins module.wasm
 ```
 
 Run formatting, lints, and debug + release test suites (see
-[CONTRIBUTING.md](CONTRIBUTING.md) for the full `wasm/{unicode,regexp,js}`
-commands):
+[CONTRIBUTING.md](CONTRIBUTING.md) for the full `wasm/*` commands):
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --release --locked --all-targets -- -D warnings
+cargo test --manifest-path wasm/dom/Cargo.toml --locked
+cargo test --manifest-path wasm/html/Cargo.toml --locked
+cargo test --manifest-path wasm/css/Cargo.toml --locked
 cargo test --manifest-path wasm/unicode/Cargo.toml --locked
 cargo test --manifest-path wasm/regexp/Cargo.toml --locked
 cargo test --manifest-path wasm/js/Cargo.toml --locked
@@ -126,7 +128,8 @@ cargo test --workspace --release --locked
 |---|---|
 | Architects | [DESIGN.md](DESIGN.md): product family, WasmKit API, AOT, `io_uring`, JIT |
 | Contributors | [CONTRIBUTING.md](CONTRIBUTING.md): setup, tests, dependency policy |
-| WASM module authors | [doc/wasm-modules.md](doc/wasm-modules.md): parallel `html`/`css`/`dom` guide |
+| Document engine | [doc/document-engine.md](doc/document-engine.md): `dom`/`html`/`css` ABI |
+| WASM module authors | [doc/wasm-modules.md](doc/wasm-modules.md): standalone `sho-kit` guide |
 | Performance | [doc/benchmark.md](doc/benchmark.md): A/B harness and counters |
 | Planning | [doc/roadmap.md](doc/roadmap.md): open milestones and priorities |
 | Agents | [AGENTS.md](AGENTS.md): repository invariants |

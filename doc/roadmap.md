@@ -119,18 +119,19 @@ for multi-origin untrusted web content without changing guest WASM code:
 ## 6. `sho-kit` browser modules and `websho` headless browser
 
 Assemble the headless browser from modular `sho-kit` `.wasm` components (see
-[wasm-modules.md](wasm-modules.md) for the parallel development track for
-`wasm/html`, `wasm/css`, and `wasm/dom`):
+[document-engine.md](document-engine.md) for the implemented
+`wasm/{dom,html,css}` modules and [wasm-modules.md](wasm-modules.md) for new
+standalone `sho-kit` crates):
 
-- **Document and style components:** `wasm/html` (WHATWG HTML5 tokenizer and
-  tree builder), `wasm/dom` (arena DOM tree, mutation observers, events),
-  `wasm/css` (CSS Syntax 3, Selectors 4, cascade, computed values), and
-  `wasm/layout` (demand-driven box/flex/grid geometry for DOM queries and hit
-  testing).
+- **Document, style, and layout completion:** Expand `wasm/css` grammar and
+  computed-value coverage, evaluate native UTF-16 DOM internals where needed,
+  add extended fuzzing and performance targets, and build `wasm/layout`
+  (demand-driven box/flex/grid geometry for DOM queries and hit testing).
 - **Web platform services:** `wasm/fetch` (HTTP/1.1, HTTP/2, TLS, CORS/CORB,
   cookies), `wasm/storage` (origin-partitioned `localStorage`, IndexedDB, HTTP
   cache), `wasm/streams`, Web IDL bindings coordinating JS wrapper identity and
-  GC roots, and same-origin multi-realm shared-heap support (`iframe` /
+  GC roots (unlocking JS-driven DOM/CSS WPT and `scripted_*.dat` parser
+  suites), and same-origin multi-realm shared-heap support (`iframe` /
   `DOMParser`, deferred from Stages 1–5 while `shojs` uses single-realm +
   `ShadowRealm` isolation until `node:vm`).
 - **`websho` browser controller and protocol:** Browsing contexts,
