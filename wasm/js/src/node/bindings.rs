@@ -3808,14 +3808,14 @@ fn b_vm_run_in_context(
     res
 }
 
-fn b_ensure_tier_loaded(
+fn b_ensure_bundle_loaded(
     rt: &mut Runtime,
     _this: JsValue,
     args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let tier = arg_u32(rt, args, 0, 1)?;
-    crate::node::ensure_tier_loaded(rt, tier)?;
+    let bundle_id = arg_u32(rt, args, 0, 0)?;
+    crate::node::ensure_bundle_loaded(rt, bundle_id)?;
     Ok(JsValue::UNDEFINED)
 }
 
@@ -3842,7 +3842,7 @@ fn register_binding_fn(
 }
 
 /// Allocates the internal native binding object passed exclusively to the
-/// Node.js JS runtime bootstrap (`globals.js`, `tier1.js`, `tier2.js`).
+/// Node.js JS runtime bootstrap (`globals.js` and lazy per-module bundles).
 pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
@@ -3953,7 +3953,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "setNodeHook", b_set_node_hooks, 2);
     register_binding_fn(rt, r, "vmRunInThisContext", b_vm_run_in_this_context, 2);
     register_binding_fn(rt, r, "vmRunInContext", b_vm_run_in_context, 3);
-    register_binding_fn(rt, r, "ensureTierLoaded", b_ensure_tier_loaded, 1);
+    register_binding_fn(rt, r, "ensureBundleLoaded", b_ensure_bundle_loaded, 1);
 
     rt.shadow.pop_to(saved);
     Ok(obj)

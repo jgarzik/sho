@@ -255,9 +255,8 @@ pub struct NodeState {
     pub vm_lex_envs: HashMap<GcRef, Vec<(crate::value::SymId, JsValue, bool)>>,
     /// Set once the entry CommonJS file has been executed (so REPL/subsequent calls run normally).
     pub entry_ran: bool,
-    /// Lazy stdlib tier registration flags.
-    pub tier1_loaded: bool,
-    pub tier2_loaded: bool,
+    /// Bitmask of lazily loaded JS runtime bundles (bit `1 << bundle_id`).
+    pub loaded_bundles: u32,
     /// Uncaught exception captured during a nested microtask/`nextTick` drain
     /// to be surfaced by `drive_node_event_loop`.
     pub uncaught_error: Option<JsValue>,
@@ -302,8 +301,7 @@ impl NodeState {
             parent_port_refed: false,
             vm_lex_envs: HashMap::new(),
             entry_ran: false,
-            tier1_loaded: false,
-            tier2_loaded: false,
+            loaded_bundles: 0,
             uncaught_error: None,
             unhandled_rejections: Vec::new(),
         }
@@ -684,32 +682,47 @@ fn query_proc_info_stdio() -> (u32, u32, u32) {
 }
 
 const GLOBALS_JS: &str = include_str!("js/globals.js");
-const TIER1_JS: &str = include_str!("js/tier1.js");
-const TIER2_JS: &str = include_str!("js/tier2.js");
+const WEB_CORE_JS: &str = include_str!("js/web_core.js");
+const WEB_EXTRA_JS: &str = include_str!("js/web_extra.js");
+const PATH_JS: &str = include_str!("js/path.js");
+const FS_JS: &str = include_str!("js/fs.js");
+const STREAM_JS: &str = include_str!("js/stream.js");
+const UTIL_ASSERT_JS: &str = include_str!("js/util_assert.js");
+const MISC_T1_JS: &str = include_str!("js/misc_t1.js");
+const CRYPTO_ZLIB_JS: &str = include_str!("js/crypto_zlib.js");
+const NET_DNS_JS: &str = include_str!("js/net_dns.js");
+const TLS_HTTP_JS: &str = include_str!("js/tls_http.js");
+const PROC_JS: &str = include_str!("js/proc.js");
+const WORKER_VM_TEST_JS: &str = include_str!("js/worker_vm_test.js");
 
-/// Lazily compiles and registers Tier 1 (or Tier 2) built-in `node:*` modules
-/// on first `require()` / `import` so startup stays minimal for scripts that do
-/// not import them.
-pub fn ensure_tier_loaded(rt: &mut Runtime, tier: u32) -> JsResult<()> {
-    let already = match tier {
-        1 => rt.node.as_ref().is_none_or(|n| n.tier1_loaded),
-        2 => rt.node.as_ref().is_none_or(|n| n.tier2_loaded),
-        _ => true,
-    };
-    if already {
-        return Ok(());
-    }
-    let src = match tier {
-        1 => TIER1_JS,
-        2 => TIER2_JS,
+/// Lazily compiles and registers an individual Node/Web runtime bundle on first
+/// `require()` / `import` or Web global property access.
+pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
+    let src = match bundle_id {
+        1 => WEB_CORE_JS,
+        2 => WEB_EXTRA_JS,
+        3 => PATH_JS,
+        4 => FS_JS,
+        5 => STREAM_JS,
+        6 => UTIL_ASSERT_JS,
+        7 => MISC_T1_JS,
+        8 => CRYPTO_ZLIB_JS,
+        9 => NET_DNS_JS,
+        10 => TLS_HTTP_JS,
+        11 => PROC_JS,
+        12 => WORKER_VM_TEST_JS,
         _ => return Ok(()),
     };
+    let bit = 1u32 << bundle_id;
+    if rt
+        .node
+        .as_ref()
+        .is_none_or(|n| (n.loaded_bundles & bit) != 0)
+    {
+        return Ok(());
+    }
     if let Some(node) = rt.node.as_mut() {
-        if tier == 1 {
-            node.tier1_loaded = true;
-        } else if tier == 2 {
-            node.tier2_loaded = true;
-        }
+        node.loaded_bundles |= bit;
     }
     let (binding, internal) = match rt.node.as_ref() {
         Some(n) => (

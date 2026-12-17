@@ -4,23 +4,80 @@
   const g = globalThis;
   const boot = b.bootConfig();
 
-  const TIER1_MODULES = new Set([
-    'assert', 'assert/strict', 'events', 'fs', 'fs/promises', 'os', 'path',
-    'path/posix', 'path/win32', 'querystring', 'stream', 'stream/consumers',
-    'stream/promises', 'stream/web', 'string_decoder', 'timers', 'timers/promises',
-    'url', 'util', 'util/types',
-  ]);
-  const TIER2_MODULES = new Set([
-    'child_process', 'crypto', 'dns', 'dns/promises', 'http', 'https', 'net',
-    'test', 'tls', 'vm', 'worker_threads', 'zlib',
-  ]);
+  // Bundle IDs must match `wasm/js/src/node/mod.rs::ensure_bundle_loaded`.
+  const BUNDLE_WEB_CORE = 1;
+  const BUNDLE_WEB_EXTRA = 2;
+  const BUNDLE_PATH = 3;
+  const BUNDLE_FS = 4;
+  const BUNDLE_STREAM = 5;
+  const BUNDLE_UTIL_ASSERT = 6;
+  const BUNDLE_MISC_T1 = 7;
+  const BUNDLE_CRYPTO_ZLIB = 8;
+  const BUNDLE_NET_DNS = 9;
+  const BUNDLE_TLS_HTTP = 10;
+  const BUNDLE_PROC = 11;
+  const BUNDLE_WORKER_VM_TEST = 12;
 
-  // Internal shared registry for lazy Tier 1 / Tier 2 built-in modules.
+  const MODULE_BUNDLES = Object.assign(Object.create(null), {
+    path: BUNDLE_PATH,
+    'path/posix': BUNDLE_PATH,
+    'path/win32': BUNDLE_PATH,
+    fs: BUNDLE_FS,
+    'fs/promises': BUNDLE_FS,
+    stream: BUNDLE_STREAM,
+    'stream/consumers': BUNDLE_STREAM,
+    'stream/promises': BUNDLE_STREAM,
+    'stream/web': BUNDLE_STREAM,
+    events: BUNDLE_UTIL_ASSERT,
+    assert: BUNDLE_UTIL_ASSERT,
+    'assert/strict': BUNDLE_UTIL_ASSERT,
+    util: BUNDLE_UTIL_ASSERT,
+    'util/types': BUNDLE_UTIL_ASSERT,
+    os: BUNDLE_MISC_T1,
+    querystring: BUNDLE_MISC_T1,
+    url: BUNDLE_MISC_T1,
+    string_decoder: BUNDLE_MISC_T1,
+    timers: BUNDLE_MISC_T1,
+    'timers/promises': BUNDLE_MISC_T1,
+    crypto: BUNDLE_CRYPTO_ZLIB,
+    zlib: BUNDLE_CRYPTO_ZLIB,
+    dns: BUNDLE_NET_DNS,
+    'dns/promises': BUNDLE_NET_DNS,
+    net: BUNDLE_NET_DNS,
+    tls: BUNDLE_TLS_HTTP,
+    http: BUNDLE_TLS_HTTP,
+    https: BUNDLE_TLS_HTTP,
+    child_process: BUNDLE_PROC,
+    worker_threads: BUNDLE_WORKER_VM_TEST,
+    vm: BUNDLE_WORKER_VM_TEST,
+    test: BUNDLE_WORKER_VM_TEST,
+  });
+
+  // Internal shared registry for per-module lazy built-ins.
   const builtinFactories = Object.create(null);
   const builtinCache = Object.create(null);
   const internal = Object.create(null);
   internal.binding = b;
   internal.boot = boot;
+  internal.makeRingError = function makeRingError(status, syscall) {
+    const map = {
+      [-1]: ['EACCES', 'permission denied'],
+      [-2]: ['EBADF', 'bad file descriptor'],
+      [-3]: ['EFAULT', 'bad address'],
+      [-4]: ['EMFILE', 'resource limit exceeded'],
+      [-5]: ['ERANGE', 'buffer too small'],
+      [-6]: ['EINVAL', 'invalid argument'],
+      [-7]: ['ECANCELED', 'operation canceled'],
+      [-8]: ['ENOENT', 'no such file or directory'],
+      [-10]: ['EIO', 'i/o error'],
+    };
+    const [code, desc] = map[status] || ['EIO', 'i/o error'];
+    const err = new Error(`${code}: ${desc}, ${syscall}`);
+    err.code = code;
+    err.errno = status;
+    err.syscall = syscall;
+    return err;
+  };
   internal.registerBuiltin = function registerBuiltin(name, factory) {
     builtinFactories[name] = factory;
   };
@@ -29,11 +86,8 @@
     if (Object.prototype.hasOwnProperty.call(builtinCache, bare)) {
       return builtinCache[bare];
     }
-    if (TIER1_MODULES.has(bare)) b.ensureTierLoaded(1);
-    if (TIER2_MODULES.has(bare)) {
-      b.ensureTierLoaded(1);
-      b.ensureTierLoaded(2);
-    }
+    const bundleId = MODULE_BUNDLES[bare];
+    if (bundleId !== undefined) b.ensureBundleLoaded(bundleId);
     const factory = builtinFactories[bare];
     if (!factory) {
       const err = new Error(`No such built-in module: node:${bare}`);
@@ -47,11 +101,10 @@
   internal.hasBuiltin = function hasBuiltin(name) {
     const bare = name.startsWith('node:') ? name.slice(5) : name;
     return Object.prototype.hasOwnProperty.call(builtinFactories, bare)
-      || TIER1_MODULES.has(bare)
-      || TIER2_MODULES.has(bare);
+      || MODULE_BUNDLES[bare] !== undefined;
   };
   internal.builtinNames = function builtinNames() {
-    const all = new Set([...Object.keys(builtinFactories), ...TIER1_MODULES, ...TIER2_MODULES]);
+    const all = new Set([...Object.keys(builtinFactories), ...Object.keys(MODULE_BUNDLES)]);
     return Array.from(all).sort();
   };
 
@@ -237,7 +290,8 @@
 
     static from(value, encodingOrOffset, length) {
       if (typeof value === 'string') {
-        return makeBufFromBytes(b.encodeString(value, encodingOrOffset || 'utf8'));
+        const u8 = b.encodeString(value, encodingOrOffset || 'utf8');
+        return new Buffer(u8.buffer, u8.byteOffset, u8.byteLength);
       }
       if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
         const off = encodingOrOffset || 0;
@@ -1020,1219 +1074,40 @@
   g.console = defaultConsole;
 
   // -------------------------------------------------------------------------
-  // atob / btoa / TextEncoder / TextDecoder
+  // Lazy Web Platform Globals (compiled only on first property access)
   // -------------------------------------------------------------------------
-  g.btoa = function btoa(str) {
-    const s = String(str);
-    const bytes = new Uint8Array(s.length);
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      if (c > 0xff) throw new Error('InvalidCharacterError: The string to be encoded contains characters outside of the Latin1 range.');
-      bytes[i] = c;
-    }
-    return b.decodeBytes(bytes, 0, bytes.length, 'base64');
-  };
-  g.atob = function atob(str) {
-    const cleaned = String(str).replace(/[\t\n\f\r ]+/g, '');
-    if (cleaned.length % 4 === 1 || /[^A-Za-z0-9+/=]/.test(cleaned)) {
-      throw new Error('InvalidCharacterError: Invalid base64 string');
-    }
-    const bytes = b.encodeString(cleaned, 'base64');
-    return b.decodeBytes(bytes, 0, bytes.length, 'latin1');
-  };
-
-  class TextEncoder {
-    get encoding() { return 'utf-8'; }
-    encode(input = '') {
-      return b.encodeString(String(input), 'utf8');
-    }
-    encodeInto(source, destination) {
-      const src = String(source);
-      let read = 0;
-      let written = 0;
-      for (let i = 0; i < src.length; ) {
-        const cp = src.codePointAt(i);
-        const charLen = cp > 0xffff ? 2 : 1;
-        const needed = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-        if (written + needed > destination.length) break;
-        if (needed === 1) {
-          destination[written++] = cp;
-        } else if (needed === 2) {
-          destination[written++] = 0xc0 | (cp >> 6);
-          destination[written++] = 0x80 | (cp & 0x3f);
-        } else if (needed === 3) {
-          destination[written++] = 0xe0 | (cp >> 12);
-          destination[written++] = 0x80 | ((cp >> 6) & 0x3f);
-          destination[written++] = 0x80 | (cp & 0x3f);
-        } else {
-          destination[written++] = 0xf0 | (cp >> 18);
-          destination[written++] = 0x80 | ((cp >> 12) & 0x3f);
-          destination[written++] = 0x80 | ((cp >> 6) & 0x3f);
-          destination[written++] = 0x80 | (cp & 0x3f);
-        }
-        i += charLen;
-        read += charLen;
-      }
-      return { read, written };
-    }
+  function defineLazyGlobal(name, bundleId) {
+    Object.defineProperty(g, name, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        b.ensureBundleLoaded(bundleId);
+        return g[name];
+      },
+      set(val) {
+        Object.defineProperty(g, name, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+    });
   }
-
-  class TextDecoder {
-    constructor(label = 'utf-8', options = {}) {
-      const norm = String(label).trim().toLowerCase();
-      if (norm === 'utf-8' || norm === 'utf8' || norm === 'unicode-1-1-utf-8') this.encoding = 'utf-8';
-      else if (norm === 'latin1' || norm === 'iso-8859-1' || norm === 'windows-1252' || norm === 'ascii') this.encoding = 'windows-1252';
-      else if (norm === 'utf-16le' || norm === 'utf-16' || norm === 'ucs-2') this.encoding = 'utf-16le';
-      else if (norm === 'utf-16be') this.encoding = 'utf-16be';
-      else throw new RangeError(`The encoding label provided ('${label}') is invalid.`);
-      this.fatal = Boolean(options && options.fatal);
-      this.ignoreBOM = Boolean(options && options.ignoreBOM);
-      this._pending = new Uint8Array(0);
-      this._bomSeen = false;
-    }
-    decode(input, options) {
-      const stream = Boolean(options && options.stream);
-      let raw;
-      if (input === undefined || input === null) {
-        raw = new Uint8Array(0);
-      } else if (input instanceof ArrayBuffer) {
-        raw = new Uint8Array(input);
-      } else if (ArrayBuffer.isView(input)) {
-        raw = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      } else {
-        raw = new Uint8Array(input);
-      }
-      let bytes;
-      if (this._pending.length > 0) {
-        bytes = new Uint8Array(this._pending.length + raw.length);
-        bytes.set(this._pending, 0);
-        bytes.set(raw, this._pending.length);
-        this._pending = new Uint8Array(0);
-      } else {
-        bytes = raw;
-      }
-      if (!stream && bytes.length === 0) {
-        this._bomSeen = false;
-        return '';
-      }
-
-      let start = 0;
-      let end = bytes.length;
-      if (this.encoding === 'utf-8') {
-        if (stream && end > 0) {
-          // Hold back any incomplete trailing UTF-8 sequence (1..3 bytes).
-          let tailStart = end;
-          for (let back = 1; back <= 3 && back <= end; back++) {
-            const c = bytes[end - back];
-            if ((c & 0xc0) === 0x80) continue; // continuation byte
-            let need = 1;
-            if ((c & 0xe0) === 0xc0) need = 2;
-            else if ((c & 0xf0) === 0xe0) need = 3;
-            else if ((c & 0xf8) === 0xf0) need = 4;
-            if (back < need) tailStart = end - back;
-            break;
-          }
-          if (tailStart < end) {
-            this._pending = bytes.slice(tailStart, end);
-            end = tailStart;
-          }
-        }
-        if (!this._bomSeen && end >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-          if (!this.ignoreBOM) start = 3;
-          this._bomSeen = true;
-        } else if (end > 0) {
-          this._bomSeen = true;
-        }
-        if (this.fatal) {
-          let i = start;
-          while (i < end) {
-            const c = bytes[i];
-            if (c <= 0x7f) { i++; continue; }
-            if (c >= 0xc2 && c <= 0xdf && i + 1 < end && (bytes[i + 1] & 0xc0) === 0x80) { i += 2; continue; }
-            if (c >= 0xe0 && c <= 0xef && i + 2 < end && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
-              const cp = ((c & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
-              if (cp >= 0x800 && !(cp >= 0xd800 && cp <= 0xdfff)) { i += 3; continue; }
-            }
-            if (c >= 0xf0 && c <= 0xf4 && i + 3 < end && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
-              const cp = ((c & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
-              if (cp >= 0x10000 && cp <= 0x10ffff) { i += 4; continue; }
-            }
-            if (!stream) this._bomSeen = false;
-            throw new TypeError('The encoded data was not valid for encoding utf-8');
-          }
-        }
-        if (!stream) this._bomSeen = false;
-        return end > start ? b.decodeBytes(bytes, start, end, 'utf8') : '';
-      }
-      if (this.encoding === 'windows-1252') {
-        if (!stream) this._bomSeen = false;
-        return end > 0 ? b.decodeBytes(bytes, 0, end, 'latin1') : '';
-      }
-      if (stream && (end & 1) === 1) {
-        this._pending = bytes.slice(end - 1, end);
-        end -= 1;
-      }
-      if (this.encoding === 'utf-16le') {
-        if (!this._bomSeen && end >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
-          if (!this.ignoreBOM) start = 2;
-          this._bomSeen = true;
-        } else if (end >= 2) {
-          this._bomSeen = true;
-        }
-        if (!stream) this._bomSeen = false;
-        return end > start ? b.decodeBytes(bytes, start, end, 'utf16le') : '';
-      }
-      // utf-16be
-      if (!this._bomSeen && end >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-        if (!this.ignoreBOM) start = 2;
-        this._bomSeen = true;
-      } else if (end >= 2) {
-        this._bomSeen = true;
-      }
-      if (!stream) this._bomSeen = false;
-      let out = '';
-      for (let i = start; i + 1 < end; i += 2) {
-        out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
-      }
-      return out;
-    }
+  for (const name of [
+    'btoa', 'atob', 'TextEncoder', 'TextDecoder', 'URL', 'URLSearchParams',
+    'structuredClone', 'Event', 'CustomEvent', 'EventTarget', 'AbortSignal',
+    'AbortController', 'performance',
+  ]) {
+    defineLazyGlobal(name, BUNDLE_WEB_CORE);
   }
-  g.TextEncoder = TextEncoder;
-  g.TextDecoder = TextDecoder;
-
-  // -------------------------------------------------------------------------
-  // URL & URLSearchParams (WHATWG)
-  // -------------------------------------------------------------------------
-  function encodeQueryComponent(s) {
-    return encodeURIComponent(String(s))
-      .replace(/%20/g, '+')
-      .replace(/[!'()~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  for (const name of [
+    'crypto', 'CryptoKey', 'ReadableStream', 'WritableStream',
+    'TransformStream', 'CountQueuingStrategy', 'ByteLengthQueuingStrategy',
+    'Headers', 'Request', 'Response', 'fetch',
+  ]) {
+    defineLazyGlobal(name, BUNDLE_WEB_EXTRA);
   }
-  function decodeQueryComponent(s) {
-    try { return decodeURIComponent(String(s).replace(/\+/g, ' ')); } catch (_) { return String(s); }
-  }
-
-  class URLSearchParams {
-    constructor(init = '') {
-      this._pairs = [];
-      this._onChange = null;
-      if (init instanceof URLSearchParams) {
-        for (const [k, v] of init._pairs) this._pairs.push([k, v]);
-      } else if (typeof init === 'string') {
-        const q = init.startsWith('?') ? init.slice(1) : init;
-        if (q.length > 0) {
-          for (const part of q.split('&')) {
-            if (!part) continue;
-            const eq = part.indexOf('=');
-            if (eq === -1) this._pairs.push([decodeQueryComponent(part), '']);
-            else this._pairs.push([decodeQueryComponent(part.slice(0, eq)), decodeQueryComponent(part.slice(eq + 1))]);
-          }
-        }
-      } else if (Array.isArray(init)) {
-        for (const pair of init) {
-          if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError('Sequence item must be a [key, value] pair');
-          this._pairs.push([String(pair[0]), String(pair[1])]);
-        }
-      } else if (init && typeof init === 'object') {
-        for (const k of Object.keys(init)) this._pairs.push([k, String(init[k])]);
-      }
-    }
-    _notify() { if (this._onChange) this._onChange(); }
-    get size() { return this._pairs.length; }
-    append(name, value) { this._pairs.push([String(name), String(value)]); this._notify(); }
-    delete(name, value) {
-      const k = String(name);
-      const hasVal = value !== undefined;
-      const v = hasVal ? String(value) : null;
-      this._pairs = this._pairs.filter(([pk, pv]) => pk !== k || (hasVal && pv !== v));
-      this._notify();
-    }
-    get(name) {
-      const k = String(name);
-      for (const [pk, pv] of this._pairs) if (pk === k) return pv;
-      return null;
-    }
-    getAll(name) {
-      const k = String(name);
-      const out = [];
-      for (const [pk, pv] of this._pairs) if (pk === k) out.push(pv);
-      return out;
-    }
-    has(name, value) {
-      const k = String(name);
-      const hasVal = value !== undefined;
-      const v = hasVal ? String(value) : null;
-      return this._pairs.some(([pk, pv]) => pk === k && (!hasVal || pv === v));
-    }
-    set(name, value) {
-      const k = String(name);
-      const v = String(value);
-      let found = false;
-      const next = [];
-      for (const pair of this._pairs) {
-        if (pair[0] === k) {
-          if (!found) { next.push([k, v]); found = true; }
-        } else {
-          next.push(pair);
-        }
-      }
-      if (!found) next.push([k, v]);
-      this._pairs = next;
-      this._notify();
-    }
-    sort() {
-      this._pairs.sort((a, b2) => (a[0] < b2[0] ? -1 : a[0] > b2[0] ? 1 : 0));
-      this._notify();
-    }
-    toString() {
-      return this._pairs.map(([k, v]) => `${encodeQueryComponent(k)}=${encodeQueryComponent(v)}`).join('&');
-    }
-    *entries() { for (const p of this._pairs) yield [p[0], p[1]]; }
-    *keys() { for (const p of this._pairs) yield p[0]; }
-    *values() { for (const p of this._pairs) yield p[1]; }
-    [Symbol.iterator]() { return this.entries(); }
-    forEach(cb, thisArg) { for (const [k, v] of this._pairs) cb.call(thisArg, v, k, this); }
-  }
-
-  const DEFAULT_PORTS = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443', 'ftp:': '21' };
-
-  const URL_HEX = '0123456789ABCDEF';
-  function percentEncodeBytes(str, isUnsafeByte) {
-    // Fast scan: avoid allocation if already clean ASCII.
-    let needs = false;
-    for (let i = 0; i < str.length; i++) {
-      const c = str.charCodeAt(i);
-      if (c > 0x7f || isUnsafeByte(c)) { needs = true; break; }
-    }
-    if (!needs) return str;
-    const bytes = b.encodeString(str, 'utf8');
-    let out = '';
-    for (let i = 0; i < bytes.length; i++) {
-      const ch = bytes[i];
-      if (ch <= 0x7f && !isUnsafeByte(ch)) {
-        out += String.fromCharCode(ch);
-      } else {
-        out += '%' + URL_HEX[ch >> 4] + URL_HEX[ch & 0x0f];
-      }
-    }
-    return out;
-  }
-  // WHATWG URL path percent-encode set (C0 controls, space, ", #, <, >, ?, `, {, }, >=0x7f).
-  function isUnsafePathByte(c) {
-    return c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x23 || c === 0x3c || c === 0x3e || c === 0x3f || c === 0x60 || c === 0x7b || c === 0x7d;
-  }
-  // WHATWG URL query percent-encode set (C0 controls, space, ", #, <, >, >=0x7f; plus ' for special schemes).
-  function isUnsafeQueryByte(c) {
-    return c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x23 || c === 0x3c || c === 0x3e;
-  }
-  function encodeUrlPath(path) {
-    return percentEncodeBytes(path, isUnsafePathByte);
-  }
-  function encodeUrlQuery(search) {
-    if (!search || search === '?') return search;
-    return '?' + percentEncodeBytes(search.slice(1), isUnsafeQueryByte);
-  }
-
-  function normalizeUrlPath(path) {
-    const out = [];
-    const leadingSlash = path.startsWith('/');
-    const trailingSlash = path.endsWith('/') && path.length > 1;
-    const segs = path.split('/');
-    for (let i = 0; i < segs.length; i++) {
-      const seg = segs[i];
-      if (seg === '' || seg === '.') continue;
-      if (seg === '..') { if (out.length > 0) out.pop(); }
-      else out.push(encodeUrlPath(seg));
-    }
-    let res = (leadingSlash ? '/' : '') + out.join('/');
-    if (trailingSlash && !res.endsWith('/')) res += '/';
-    return res || (leadingSlash ? '/' : '');
-  }
-
-  function parseUrlParts(raw, base) {
-    let input = String(raw).trim();
-    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(input);
-    let protocol, rest;
-    if (schemeMatch) {
-      protocol = schemeMatch[1].toLowerCase() + ':';
-      rest = schemeMatch[2];
-    } else if (base !== undefined) {
-      const baseUrl = base instanceof URL ? base : new URL(String(base));
-      protocol = baseUrl.protocol;
-      if (input.startsWith('//')) {
-        rest = input;
-      } else if (input.startsWith('/')) {
-        rest = '//' + baseUrl.host + input;
-      } else if (input.startsWith('?')) {
-        rest = '//' + baseUrl.host + baseUrl.pathname + input;
-      } else if (input.startsWith('#')) {
-        rest = '//' + baseUrl.host + baseUrl.pathname + baseUrl.search + input;
-      } else {
-        const dir = baseUrl.pathname.slice(0, baseUrl.pathname.lastIndexOf('/') + 1) || '/';
-        rest = '//' + baseUrl.host + dir + input;
-      }
-    } else {
-      const err = new TypeError(`Invalid URL: ${raw}`);
-      err.code = 'ERR_INVALID_URL';
-      throw err;
-    }
-
-    let hash = '';
-    const hashIdx = rest.indexOf('#');
-    if (hashIdx !== -1) {
-      hash = rest.slice(hashIdx);
-      rest = rest.slice(0, hashIdx);
-    }
-    let search = '';
-    const qIdx = rest.indexOf('?');
-    if (qIdx !== -1) {
-      search = rest.slice(qIdx);
-      rest = rest.slice(0, qIdx);
-    }
-
-    let username = '';
-    let password = '';
-    let hostname = '';
-    let port = '';
-    let pathname = '';
-    const isSpecial = Object.prototype.hasOwnProperty.call(DEFAULT_PORTS, protocol) || protocol === 'file:';
-
-    if (rest.startsWith('//')) {
-      rest = rest.slice(2);
-      const slashIdx = rest.indexOf('/');
-      let authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-      pathname = slashIdx === -1 ? (isSpecial ? '/' : '') : rest.slice(slashIdx);
-      const atIdx = authority.lastIndexOf('@');
-      if (atIdx !== -1) {
-        const userinfo = authority.slice(0, atIdx);
-        authority = authority.slice(atIdx + 1);
-        const colon = userinfo.indexOf(':');
-        if (colon === -1) username = userinfo;
-        else { username = userinfo.slice(0, colon); password = userinfo.slice(colon + 1); }
-      }
-      if (authority.startsWith('[')) {
-        const close = authority.indexOf(']');
-        if (close === -1) throw new TypeError(`Invalid URL: ${raw}`);
-        hostname = authority.slice(0, close + 1).toLowerCase();
-        if (authority[close + 1] === ':') port = authority.slice(close + 2);
-      } else {
-        const colon = authority.lastIndexOf(':');
-        if (colon !== -1) {
-          hostname = authority.slice(0, colon).toLowerCase();
-          port = authority.slice(colon + 1);
-        } else {
-          hostname = authority.toLowerCase();
-        }
-      }
-      if (port && !/^\d+$/.test(port)) throw new TypeError(`Invalid URL port: ${raw}`);
-      if (port && DEFAULT_PORTS[protocol] === port) port = '';
-      if (pathname) pathname = normalizeUrlPath(pathname);
-    } else {
-      pathname = encodeUrlPath(rest);
-    }
-    if (search) search = encodeUrlQuery(search);
-
-    return { protocol, username, password, hostname, port, pathname, search, hash };
-  }
-
-  class URL {
-    constructor(input, base) {
-      const p = parseUrlParts(input, base);
-      this.protocol = p.protocol;
-      this.username = p.username;
-      this.password = p.password;
-      this.hostname = p.hostname;
-      this.port = p.port;
-      this.pathname = p.pathname;
-      this._search = p.search === '?' ? '' : p.search;
-      this.hash = p.hash === '#' ? '' : p.hash;
-      this._searchParams = new URLSearchParams(this._search);
-      this._searchParams._onChange = () => {
-        const s = this._searchParams.toString();
-        this._search = s ? '?' + s : '';
-      };
-    }
-    get host() { return this.port ? `${this.hostname}:${this.port}` : this.hostname; }
-    set host(v) {
-      const s = String(v);
-      const colon = s.lastIndexOf(':');
-      if (colon !== -1 && !s.endsWith(']')) {
-        this.hostname = s.slice(0, colon).toLowerCase();
-        const p = s.slice(colon + 1);
-        this.port = DEFAULT_PORTS[this.protocol] === p ? '' : p;
-      } else {
-        this.hostname = s.toLowerCase();
-      }
-    }
-    get origin() {
-      if (this.protocol === 'http:' || this.protocol === 'https:' || this.protocol === 'ws:' || this.protocol === 'wss:' || this.protocol === 'ftp:') {
-        return `${this.protocol}//${this.host}`;
-      }
-      return 'null';
-    }
-    get search() { return this._search; }
-    set search(v) {
-      const s = String(v);
-      this._search = s === '' || s === '?' ? '' : (s.startsWith('?') ? s : '?' + s);
-      const next = new URLSearchParams(this._search);
-      this._searchParams._pairs = next._pairs;
-    }
-    get searchParams() { return this._searchParams; }
-    get href() {
-      const auth = this.username ? (this.password ? `${this.username}:${this.password}@` : `${this.username}@`) : '';
-      const hasAuth = this.hostname || this.protocol === 'file:';
-      const authority = hasAuth ? `//${auth}${this.host}` : '';
-      return `${this.protocol}${authority}${this.pathname}${this._search}${this.hash}`;
-    }
-    set href(v) {
-      const p = parseUrlParts(v);
-      this.protocol = p.protocol;
-      this.username = p.username;
-      this.password = p.password;
-      this.hostname = p.hostname;
-      this.port = p.port;
-      this.pathname = p.pathname;
-      this.search = p.search;
-      this.hash = p.hash;
-    }
-    toString() { return this.href; }
-    toJSON() { return this.href; }
-    static canParse(url, base) {
-      try { new URL(url, base); return true; } catch (_) { return false; }
-    }
-    static parse(url, base) {
-      try { return new URL(url, base); } catch (_) { return null; }
-    }
-  }
-  g.URL = URL;
-  g.URLSearchParams = URLSearchParams;
-
-  // -------------------------------------------------------------------------
-  // structuredClone
-  // -------------------------------------------------------------------------
-  g.structuredClone = function structuredClone(value) {
-    const seen = new Map();
-    function clone(v) {
-      if (v === null || typeof v !== 'object') {
-        if (typeof v === 'function' || typeof v === 'symbol') {
-          throw new Error('DataCloneError: Value could not be cloned');
-        }
-        return v;
-      }
-      if (seen.has(v)) return seen.get(v);
-      if (v instanceof Date) return new Date(v.getTime());
-      if (v instanceof RegExp) return new RegExp(v.source, v.flags);
-      if (v instanceof ArrayBuffer) return v.slice(0);
-      if (Buffer.isBuffer(v)) return Buffer.from(v);
-      if (ArrayBuffer.isView(v)) {
-        const bufCopy = v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
-        return new v.constructor(bufCopy);
-      }
-      if (v instanceof Error) {
-        const e = new v.constructor(v.message);
-        if (v.stack) e.stack = v.stack;
-        return e;
-      }
-      if (Array.isArray(v)) {
-        const arr = new Array(v.length);
-        seen.set(v, arr);
-        for (let i = 0; i < v.length; i++) if (i in v) arr[i] = clone(v[i]);
-        return arr;
-      }
-      if (v instanceof Map) {
-        const m = new Map();
-        seen.set(v, m);
-        for (const [k, val] of v) m.set(clone(k), clone(val));
-        return m;
-      }
-      if (v instanceof Set) {
-        const s = new Set();
-        seen.set(v, s);
-        for (const val of v) s.add(clone(val));
-        return s;
-      }
-      const obj = {};
-      seen.set(v, obj);
-      for (const k of Object.keys(v)) obj[k] = clone(v[k]);
-      return obj;
-    }
-    return clone(value);
-  };
-
-  // -------------------------------------------------------------------------
-  // Event / CustomEvent / EventTarget / AbortController / AbortSignal
-  // -------------------------------------------------------------------------
-  class Event {
-    constructor(type, init = {}) {
-      this.type = String(type);
-      this.bubbles = Boolean(init && init.bubbles);
-      this.cancelable = Boolean(init && init.cancelable);
-      this.composed = Boolean(init && init.composed);
-      this.defaultPrevented = false;
-      this.target = null;
-      this.currentTarget = null;
-      this.timeStamp = b.perfNow();
-      this._stopImmediate = false;
-    }
-    preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
-    stopPropagation() {}
-    stopImmediatePropagation() { this._stopImmediate = true; }
-  }
-  class CustomEvent extends Event {
-    constructor(type, init = {}) {
-      super(type, init);
-      this.detail = init && 'detail' in init ? init.detail : null;
-    }
-  }
-  class EventTarget {
-    constructor() { this._listeners = new Map(); }
-    addEventListener(type, listener, options) {
-      if (!listener) return;
-      const once = Boolean(options && typeof options === 'object' && options.once);
-      const signal = options && typeof options === 'object' ? options.signal : null;
-      if (signal && signal.aborted) return;
-      let list = this._listeners.get(type);
-      if (!list) { list = []; this._listeners.set(type, list); }
-      if (list.some((e) => e.listener === listener)) return;
-      list.push({ listener, once });
-      if (signal) {
-        signal.addEventListener('abort', () => this.removeEventListener(type, listener), { once: true });
-      }
-    }
-    removeEventListener(type, listener) {
-      const list = this._listeners.get(type);
-      if (!list) return;
-      const idx = list.findIndex((e) => e.listener === listener);
-      if (idx !== -1) list.splice(idx, 1);
-    }
-    dispatchEvent(event) {
-      event.target = this;
-      event.currentTarget = this;
-      const list = this._listeners.get(event.type);
-      if (!list || list.length === 0) return !event.defaultPrevented;
-      const snapshot = list.slice();
-      for (const entry of snapshot) {
-        if (entry.once) this.removeEventListener(event.type, entry.listener);
-        if (typeof entry.listener === 'function') entry.listener.call(this, event);
-        else if (entry.listener && typeof entry.listener.handleEvent === 'function') entry.listener.handleEvent(event);
-        if (event._stopImmediate) break;
-      }
-      return !event.defaultPrevented;
-    }
-  }
-
-  class AbortSignal extends EventTarget {
-    constructor() {
-      super();
-      this.aborted = false;
-      this.reason = undefined;
-      this.onabort = null;
-    }
-    _triggerAbort(reason) {
-      if (this.aborted) return;
-      this.aborted = true;
-      if (reason !== undefined) {
-        this.reason = reason;
-      } else {
-        const err = new Error('This operation was aborted');
-        err.name = 'AbortError';
-        this.reason = err;
-      }
-      const ev = new Event('abort');
-      if (typeof this.onabort === 'function') this.onabort.call(this, ev);
-      this.dispatchEvent(ev);
-    }
-    throwIfAborted() {
-      if (this.aborted) throw this.reason;
-    }
-    static abort(reason) {
-      const s = new AbortSignal();
-      s._triggerAbort(reason);
-      return s;
-    }
-    static timeout(ms) {
-      const s = new AbortSignal();
-      const t = g.setTimeout(() => {
-        const err = new Error('The operation was aborted due to timeout');
-        err.name = 'TimeoutError';
-        s._triggerAbort(err);
-      }, ms);
-      t.unref();
-      return s;
-    }
-    static any(signals) {
-      const out = new AbortSignal();
-      for (const sig of signals) {
-        if (sig.aborted) { out._triggerAbort(sig.reason); return out; }
-        sig.addEventListener('abort', () => out._triggerAbort(sig.reason), { once: true });
-      }
-      return out;
-    }
-  }
-
-  class AbortController {
-    constructor() { this.signal = new AbortSignal(); }
-    abort(reason) { this.signal._triggerAbort(reason); }
-  }
-  g.Event = Event;
-  g.CustomEvent = CustomEvent;
-  g.EventTarget = EventTarget;
-  g.AbortSignal = AbortSignal;
-  g.AbortController = AbortController;
-
-  // -------------------------------------------------------------------------
-  // performance global
-  // -------------------------------------------------------------------------
-  const perfEntries = [];
-  const performanceObj = {
-    timeOrigin: b.timeOrigin(),
-    now() { return b.perfNow(); },
-    mark(name, options) {
-      const entry = {
-        name: String(name),
-        entryType: 'mark',
-        startTime: options && options.startTime !== undefined ? Number(options.startTime) : b.perfNow(),
-        duration: 0,
-        detail: options ? options.detail : null,
-      };
-      perfEntries.push(entry);
-      return entry;
-    },
-    measure(name, startMark, endMark) {
-      const findTime = (m, def) => {
-        if (m === undefined) return def;
-        if (typeof m === 'number') return m;
-        for (let i = perfEntries.length - 1; i >= 0; i--) {
-          if (perfEntries[i].name === m) return perfEntries[i].startTime;
-        }
-        return def;
-      };
-      const start = findTime(startMark, 0);
-      const end = findTime(endMark, b.perfNow());
-      const entry = { name: String(name), entryType: 'measure', startTime: start, duration: end - start };
-      perfEntries.push(entry);
-      return entry;
-    },
-    getEntries() { return perfEntries.slice(); },
-    getEntriesByName(name, type) { return perfEntries.filter((e) => e.name === name && (!type || e.entryType === type)); },
-    getEntriesByType(type) { return perfEntries.filter((e) => e.entryType === type); },
-    clearMarks(name) {
-      for (let i = perfEntries.length - 1; i >= 0; i--) {
-        if (perfEntries[i].entryType === 'mark' && (!name || perfEntries[i].name === name)) perfEntries.splice(i, 1);
-      }
-    },
-    clearMeasures(name) {
-      for (let i = perfEntries.length - 1; i >= 0; i--) {
-        if (perfEntries[i].entryType === 'measure' && (!name || perfEntries[i].name === name)) perfEntries.splice(i, 1);
-      }
-    },
-    toJSON() { return { timeOrigin: this.timeOrigin }; },
-  };
-  g.performance = performanceObj;
-
-  // -------------------------------------------------------------------------
-  // WebCrypto `crypto` global (getRandomValues, randomUUID, subtle)
-  // -------------------------------------------------------------------------
-  function normHashAlg(alg) {
-    const name = typeof alg === 'string' ? alg : (alg && alg.name ? alg.name : '');
-    const u = String(name).toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (u === 'sha1') return 'sha1';
-    if (u === 'sha256') return 'sha256';
-    if (u === 'sha384') return 'sha384';
-    if (u === 'sha512') return 'sha512';
-    throw new Error(`Unsupported digest algorithm: ${name}`);
-  }
-
-  class CryptoKey {
-    constructor(type, extractable, algorithm, usages, raw) {
-      this.type = type;
-      this.extractable = extractable;
-      this.algorithm = algorithm;
-      this.usages = usages.slice();
-      this._raw = raw;
-    }
-  }
-
-  const subtle = {
-    async digest(algorithm, data) {
-      const alg = normHashAlg(algorithm);
-      const out = b.cryptoHash(alg, data);
-      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-    },
-    async importKey(format, keyData, algorithm, extractable, usages) {
-      if (format !== 'raw') throw new Error(`Unsupported key format: ${format}`);
-      const algObj = typeof algorithm === 'string' ? { name: algorithm } : Object.assign({}, algorithm);
-      const raw = keyData instanceof ArrayBuffer ? new Uint8Array(keyData.slice(0)) : new Uint8Array(keyData.buffer.slice(keyData.byteOffset, keyData.byteOffset + keyData.byteLength));
-      const keyType = algObj.name === 'Ed25519' && usages.includes('verify') ? 'public' : 'secret';
-      return new CryptoKey(keyType, Boolean(extractable), algObj, usages || [], raw);
-    },
-    async exportKey(format, key) {
-      if (format !== 'raw') throw new Error(`Unsupported key format: ${format}`);
-      if (!key.extractable) throw new Error('Key is not extractable');
-      return key._raw.buffer.slice(key._raw.byteOffset, key._raw.byteOffset + key._raw.byteLength);
-    },
-    async generateKey(algorithm, extractable, usages) {
-      const algObj = typeof algorithm === 'string' ? { name: algorithm } : Object.assign({}, algorithm);
-      const name = String(algObj.name).toUpperCase();
-      if (name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
-        const len = (algObj.length || 256) / 8;
-        return new CryptoKey('secret', Boolean(extractable), algObj, usages || [], b.randomBytes(len));
-      }
-      if (name === 'HMAC') {
-        const len = algObj.length ? algObj.length / 8 : 32;
-        return new CryptoKey('secret', Boolean(extractable), algObj, usages || [], b.randomBytes(len));
-      }
-      if (name === 'ED25519') {
-        const kp = b.cryptoKeygen(0);
-        return {
-          publicKey: new CryptoKey('public', true, { name: 'Ed25519' }, ['verify'], kp.publicKey),
-          privateKey: new CryptoKey('private', Boolean(extractable), { name: 'Ed25519' }, ['sign'], kp.privateKey),
-        };
-      }
-      throw new Error(`Unsupported algorithm: ${algObj.name}`);
-    },
-    async sign(algorithm, key, data) {
-      const algName = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
-      if (algName === 'HMAC') {
-        const out = b.cryptoHmac(normHashAlg(key.algorithm.hash || 'SHA-256'), key._raw, data);
-        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-      }
-      if (algName === 'ED25519') {
-        const out = b.cryptoSign(0, key._raw, data);
-        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-      }
-      throw new Error(`Unsupported sign algorithm: ${algName}`);
-    },
-    async verify(algorithm, key, signature, data) {
-      const algName = (typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase();
-      if (algName === 'HMAC') {
-        const expected = b.cryptoHmac(normHashAlg(key.algorithm.hash || 'SHA-256'), key._raw, data);
-        const sig = signature instanceof ArrayBuffer ? new Uint8Array(signature) : new Uint8Array(signature.buffer, signature.byteOffset, signature.byteLength);
-        if (expected.length !== sig.length) return false;
-        let diff = 0;
-        for (let i = 0; i < expected.length; i++) diff |= expected[i] ^ sig[i];
-        return diff === 0;
-      }
-      if (algName === 'ED25519') {
-        return b.cryptoVerify(0, key._raw, data, signature);
-      }
-      throw new Error(`Unsupported verify algorithm: ${algName}`);
-    },
-    async encrypt(algorithm, key, data) {
-      const name = String(algorithm.name).toUpperCase();
-      const bits = key._raw.length * 8;
-      if (name === 'AES-GCM') {
-        const cipherName = bits === 128 ? 'aes-128-gcm' : 'aes-256-gcm';
-        const res = b.cryptoCipher(true, cipherName, key._raw, algorithm.iv, algorithm.additionalData || null, null, data);
-        // Service returns [16-byte tag][ciphertext]; WebCrypto returns [ciphertext][tag].
-        const out = new Uint8Array(res.length);
-        const ctLen = res.length - 16;
-        out.set(res.subarray(16), 0);
-        out.set(res.subarray(0, 16), ctLen);
-        return out.buffer;
-      }
-      if (name === 'AES-CBC') {
-        const cipherName = bits === 128 ? 'aes-128-cbc' : bits === 192 ? 'aes-192-cbc' : 'aes-256-cbc';
-        const res = b.cryptoCipher(true, cipherName, key._raw, algorithm.iv, null, null, data);
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      if (name === 'AES-CTR') {
-        const cipherName = bits === 128 ? 'aes-128-ctr' : bits === 192 ? 'aes-192-ctr' : 'aes-256-ctr';
-        const res = b.cryptoCipher(true, cipherName, key._raw, algorithm.counter, null, null, data);
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      throw new Error(`Unsupported encrypt algorithm: ${name}`);
-    },
-    async decrypt(algorithm, key, data) {
-      const name = String(algorithm.name).toUpperCase();
-      const bits = key._raw.length * 8;
-      if (name === 'AES-GCM') {
-        const cipherName = bits === 128 ? 'aes-128-gcm' : 'aes-256-gcm';
-        const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        const ct = bytes.subarray(0, bytes.length - 16);
-        const tag = bytes.subarray(bytes.length - 16);
-        const res = b.cryptoCipher(false, cipherName, key._raw, algorithm.iv, algorithm.additionalData || null, tag, ct);
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      if (name === 'AES-CBC') {
-        const cipherName = bits === 128 ? 'aes-128-cbc' : bits === 192 ? 'aes-192-cbc' : 'aes-256-cbc';
-        const res = b.cryptoCipher(false, cipherName, key._raw, algorithm.iv, null, null, data);
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      if (name === 'AES-CTR') {
-        const cipherName = bits === 128 ? 'aes-128-ctr' : bits === 192 ? 'aes-192-ctr' : 'aes-256-ctr';
-        const res = b.cryptoCipher(false, cipherName, key._raw, algorithm.counter, null, null, data);
-        return res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength);
-      }
-      throw new Error(`Unsupported decrypt algorithm: ${name}`);
-    },
-    async deriveBits(algorithm, baseKey, length) {
-      const name = String(algorithm.name).toUpperCase();
-      const byteLen = length / 8;
-      if (name === 'PBKDF2') {
-        const out = b.cryptoPbkdf2(normHashAlg(algorithm.hash), baseKey._raw, algorithm.salt, algorithm.iterations, byteLen);
-        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-      }
-      if (name === 'HKDF') {
-        const out = b.cryptoHkdf(normHashAlg(algorithm.hash), baseKey._raw, algorithm.salt, algorithm.info, byteLen);
-        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
-      }
-      throw new Error(`Unsupported deriveBits algorithm: ${name}`);
-    },
-  };
-
-  function randomUUID() {
-    const r = b.randomBytes(16);
-    r[6] = (r[6] & 0x0f) | 0x40;
-    r[8] = (r[8] & 0x3f) | 0x80;
-    const h = b.decodeBytes(r, 0, 16, 'hex');
-    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-  }
-
-  const webCrypto = {
-    subtle,
-    randomUUID,
-    getRandomValues(typedArray) {
-      if (!ArrayBuffer.isView(typedArray)) throw new TypeError('Expected TypedArray');
-      if (typedArray.byteLength > 65536) throw new Error('QuotaExceededError: max 65536 bytes');
-      b.randomFill(typedArray, 0, typedArray.byteLength);
-      return typedArray;
-    },
-  };
-  g.crypto = webCrypto;
-  g.CryptoKey = CryptoKey;
-  internal.webCrypto = webCrypto;
-
-  // -------------------------------------------------------------------------
-  // Web Streams (`ReadableStream`, `WritableStream`, `TransformStream`)
-  // -------------------------------------------------------------------------
-  class CountQueuingStrategy {
-    constructor({ highWaterMark }) { this.highWaterMark = highWaterMark; }
-    size() { return 1; }
-  }
-  class ByteLengthQueuingStrategy {
-    constructor({ highWaterMark }) { this.highWaterMark = highWaterMark; }
-    size(chunk) { return chunk ? chunk.byteLength : 0; }
-  }
-
-  class ReadableStream {
-    constructor(underlyingSource = {}, strategy = {}) {
-      this._queue = [];
-      this._waiters = [];
-      this._closed = false;
-      this._errored = false;
-      this._error = undefined;
-      this._locked = false;
-      this._source = underlyingSource;
-      this._strategy = strategy;
-      const controller = {
-        get desiredSize() { return 1; },
-        enqueue: (chunk) => {
-          if (this._closed || this._errored) return;
-          if (this._waiters.length > 0) {
-            const w = this._waiters.shift();
-            w.resolve({ value: chunk, done: false });
-          } else {
-            this._queue.push(chunk);
-          }
-        },
-        close: () => {
-          if (this._closed) return;
-          this._closed = true;
-          while (this._waiters.length > 0) {
-            this._waiters.shift().resolve({ value: undefined, done: true });
-          }
-        },
-        error: (err) => {
-          this._errored = true;
-          this._error = err;
-          while (this._waiters.length > 0) {
-            this._waiters.shift().reject(err);
-          }
-        },
-      };
-      this._controller = controller;
-      if (underlyingSource && typeof underlyingSource.start === 'function') {
-        Promise.resolve(underlyingSource.start(controller)).catch((e) => controller.error(e));
-      }
-    }
-    get locked() { return this._locked; }
-    getReader() {
-      if (this._locked) throw new TypeError('ReadableStream is locked');
-      this._locked = true;
-      const self = this;
-      return {
-        read() {
-          if (self._queue.length > 0) return Promise.resolve({ value: self._queue.shift(), done: false });
-          if (self._errored) return Promise.reject(self._error);
-          if (self._closed) return Promise.resolve({ value: undefined, done: true });
-          return new Promise((resolve, reject) => {
-            self._waiters.push({ resolve, reject });
-            if (self._source && typeof self._source.pull === 'function') {
-              Promise.resolve(self._source.pull(self._controller)).catch((e) => self._controller.error(e));
-            }
-          });
-        },
-        releaseLock() { self._locked = false; },
-        cancel(reason) {
-          self._closed = true;
-          self._queue.length = 0;
-          if (self._source && typeof self._source.cancel === 'function') {
-            return Promise.resolve(self._source.cancel(reason));
-          }
-          return Promise.resolve();
-        },
-      };
-    }
-    async pipeTo(dest) {
-      const reader = this.getReader();
-      const writer = dest.getWriter();
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          await writer.write(value);
-        }
-        await writer.close();
-      } catch (err) {
-        await writer.abort(err);
-        throw err;
-      } finally {
-        reader.releaseLock();
-        writer.releaseLock();
-      }
-    }
-    pipeThrough(transform) {
-      this.pipeTo(transform.writable).catch(() => {});
-      return transform.readable;
-    }
-    async *[Symbol.asyncIterator]() {
-      const reader = this.getReader();
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) return;
-          yield value;
-        }
-      } finally {
-        reader.releaseLock();
-      }
-    }
-  }
-
-  class WritableStream {
-    constructor(underlyingSink = {}) {
-      this._sink = underlyingSink;
-      this._locked = false;
-      this._closed = false;
-      const controller = { error: () => {} };
-      if (underlyingSink && typeof underlyingSink.start === 'function') {
-        underlyingSink.start(controller);
-      }
-      this._controller = controller;
-    }
-    get locked() { return this._locked; }
-    getWriter() {
-      if (this._locked) throw new TypeError('WritableStream is locked');
-      this._locked = true;
-      const self = this;
-      return {
-        ready: Promise.resolve(),
-        async write(chunk) {
-          if (self._sink && typeof self._sink.write === 'function') {
-            await self._sink.write(chunk, self._controller);
-          }
-        },
-        async close() {
-          self._closed = true;
-          if (self._sink && typeof self._sink.close === 'function') {
-            await self._sink.close();
-          }
-        },
-        async abort(reason) {
-          self._closed = true;
-          if (self._sink && typeof self._sink.abort === 'function') {
-            await self._sink.abort(reason);
-          }
-        },
-        releaseLock() { self._locked = false; },
-      };
-    }
-  }
-
-  class TransformStream {
-    constructor(transformer = {}) {
-      let readableController;
-      this.readable = new ReadableStream({
-        start(c) { readableController = c; },
-      });
-      this.writable = new WritableStream({
-        start() {
-          if (transformer && typeof transformer.start === 'function') {
-            return transformer.start(readableController);
-          }
-        },
-        write(chunk) {
-          if (transformer && typeof transformer.transform === 'function') {
-            return transformer.transform(chunk, readableController);
-          }
-          readableController.enqueue(chunk);
-        },
-        close() {
-          const done = transformer && typeof transformer.flush === 'function'
-            ? Promise.resolve(transformer.flush(readableController))
-            : Promise.resolve();
-          return done.then(() => readableController.close());
-        },
-      });
-    }
-  }
-  g.ReadableStream = ReadableStream;
-  g.WritableStream = WritableStream;
-  g.TransformStream = TransformStream;
-  g.CountQueuingStrategy = CountQueuingStrategy;
-  g.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
-
-  // -------------------------------------------------------------------------
-  // Fetch API (`Headers`, `Request`, `Response`, `fetch`)
-  // -------------------------------------------------------------------------
-  class Headers {
-    constructor(init) {
-      this._map = new Map();
-      if (init instanceof Headers) {
-        for (const [k, v] of init.entries()) this.append(k, v);
-      } else if (Array.isArray(init)) {
-        for (const [k, v] of init) this.append(k, v);
-      } else if (init && typeof init === 'object') {
-        for (const k of Object.keys(init)) this.append(k, init[k]);
-      }
-    }
-    append(name, value) {
-      const k = String(name).toLowerCase();
-      const v = String(value);
-      const list = this._map.get(k);
-      if (list) list.push(v);
-      else this._map.set(k, [v]);
-    }
-    set(name, value) {
-      this._map.set(String(name).toLowerCase(), [String(value)]);
-    }
-    get(name) {
-      const list = this._map.get(String(name).toLowerCase());
-      return list ? list.join(', ') : null;
-    }
-    getSetCookie() {
-      const list = this._map.get('set-cookie');
-      return list ? list.slice() : [];
-    }
-    has(name) { return this._map.has(String(name).toLowerCase()); }
-    delete(name) { this._map.delete(String(name).toLowerCase()); }
-    *entries() {
-      const keys = Array.from(this._map.keys()).sort();
-      for (const k of keys) yield [k, this._map.get(k).join(', ')];
-    }
-    *keys() { for (const [k] of this.entries()) yield k; }
-    *values() { for (const [, v] of this.entries()) yield v; }
-    [Symbol.iterator]() { return this.entries(); }
-    forEach(cb, thisArg) { for (const [k, v] of this.entries()) cb.call(thisArg, v, k, this); }
-  }
-
-  function bodyToBuffer(body) {
-    if (body === null || body === undefined) return Buffer.alloc(0);
-    if (Buffer.isBuffer(body)) return body;
-    if (typeof body === 'string') return Buffer.from(body, 'utf8');
-    if (body instanceof URLSearchParams) return Buffer.from(body.toString(), 'utf8');
-    if (body instanceof ArrayBuffer) return Buffer.from(body);
-    if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-    return Buffer.from(String(body), 'utf8');
-  }
-
-  class Request {
-    constructor(input, init = {}) {
-      if (input instanceof Request) {
-        this.url = input.url;
-        this.method = (init.method || input.method || 'GET').toUpperCase();
-        this.headers = new Headers(init.headers || input.headers);
-        this._bodyBytes = init.body !== undefined ? bodyToBuffer(init.body) : input._bodyBytes;
-        this.signal = init.signal || input.signal || null;
-      } else {
-        this.url = String(input);
-        this.method = (init.method || 'GET').toUpperCase();
-        this.headers = new Headers(init.headers);
-        this._bodyBytes = init.body !== undefined ? bodyToBuffer(init.body) : null;
-        this.signal = init.signal || null;
-      }
-      this.bodyUsed = false;
-    }
-    async arrayBuffer() {
-      this.bodyUsed = true;
-      const buf = this._bodyBytes || Buffer.alloc(0);
-      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    }
-    async bytes() { this.bodyUsed = true; return new Uint8Array(this._bodyBytes || Buffer.alloc(0)); }
-    async text() { this.bodyUsed = true; return (this._bodyBytes || Buffer.alloc(0)).toString('utf8'); }
-    async json() { return JSON.parse(await this.text()); }
-    clone() { return new Request(this); }
-  }
-
-  class Response {
-    constructor(body = null, init = {}) {
-      this.status = init.status !== undefined ? Number(init.status) : 200;
-      this.statusText = init.statusText !== undefined ? String(init.statusText) : '';
-      this.headers = new Headers(init.headers);
-      this.url = init.url || '';
-      this.redirected = Boolean(init.redirected);
-      this.type = 'default';
-      this.bodyUsed = false;
-      this._bodyBytes = body === null || body === undefined ? Buffer.alloc(0) : bodyToBuffer(body);
-      this.body = body === null || body === undefined ? null : new ReadableStream({
-        start: (c) => {
-          if (this._bodyBytes.length > 0) c.enqueue(new Uint8Array(this._bodyBytes));
-          c.close();
-        },
-      });
-    }
-    get ok() { return this.status >= 200 && this.status < 300; }
-    async arrayBuffer() {
-      this.bodyUsed = true;
-      return this._bodyBytes.buffer.slice(this._bodyBytes.byteOffset, this._bodyBytes.byteOffset + this._bodyBytes.byteLength);
-    }
-    async bytes() { this.bodyUsed = true; return new Uint8Array(this._bodyBytes); }
-    async text() { this.bodyUsed = true; return this._bodyBytes.toString('utf8'); }
-    async json() { return JSON.parse(await this.text()); }
-    clone() {
-      return new Response(this._bodyBytes, {
-        status: this.status,
-        statusText: this.statusText,
-        headers: this.headers,
-        url: this.url,
-        redirected: this.redirected,
-      });
-    }
-    static json(data, init = {}) {
-      const h = new Headers(init.headers);
-      if (!h.has('content-type')) h.set('content-type', 'application/json');
-      return new Response(JSON.stringify(data), Object.assign({}, init, { headers: h }));
-    }
-    static redirect(url, status = 302) {
-      return new Response(null, { status, headers: { location: String(url) } });
-    }
-    static error() {
-      const r = new Response(null, { status: 0 });
-      r.type = 'error';
-      return r;
-    }
-  }
-  g.Headers = Headers;
-  g.Request = Request;
-  g.Response = Response;
-  g.fetch = async function fetch(input, init) {
-    if (typeof internal.fetchTransport !== 'function') {
-      // Lazily load http module which wires `internal.fetchTransport`.
-      internal.loadBuiltin('http');
-    }
-    return internal.fetchTransport(input, init);
-  };
 
   // -------------------------------------------------------------------------
   // CommonJS Module Loader (`require`, `Module`, `package.json`, `node_modules`)
@@ -2555,7 +1430,7 @@
   internal.registerBuiltin('process', () => proc);
   internal.registerBuiltin('console', () => defaultConsole);
   internal.registerBuiltin('module', () => CjsModule);
-  internal.registerBuiltin('perf_hooks', () => ({ performance: performanceObj }));
+  internal.registerBuiltin('perf_hooks', () => ({ performance: g.performance }));
 
   // Install script-scope `require`, `module`, `exports`, `__filename`, `__dirname`
   // for `-e`, `-p`, stdin, and REPL sessions (matching Node.js).
