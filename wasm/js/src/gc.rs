@@ -408,6 +408,7 @@ pub enum NativeFn {
     MathClz32,
     MathImul,
     MathFround,
+    MathF16round,
     MathSin,
     MathCos,
     MathTan,
@@ -613,6 +614,12 @@ pub enum NativeFn {
     ArrayBufferIsView,
     ArrayBufferSpecies,
     ArrayBufferProtoByteLength,
+    ArrayBufferProtoMaxByteLength,
+    ArrayBufferProtoResizable,
+    ArrayBufferProtoDetached,
+    ArrayBufferProtoResize,
+    ArrayBufferProtoTransfer,
+    ArrayBufferProtoTransferToFixedLength,
     ArrayBufferProtoSlice,
     SharedArrayBufferCtor,
     SharedArrayBufferProtoByteLength,
@@ -644,6 +651,7 @@ pub enum NativeFn {
     DataViewGetUint16,
     DataViewGetInt32,
     DataViewGetUint32,
+    DataViewGetFloat16,
     DataViewGetFloat32,
     DataViewGetFloat64,
     DataViewGetBigInt64,
@@ -654,6 +662,7 @@ pub enum NativeFn {
     DataViewSetUint16,
     DataViewSetInt32,
     DataViewSetUint32,
+    DataViewSetFloat16,
     DataViewSetFloat32,
     DataViewSetFloat64,
     DataViewSetBigInt64,
@@ -679,6 +688,8 @@ pub enum NativeFn {
     TypedArrayProtoReduceRight,
     TypedArrayProtoFind,
     TypedArrayProtoFindIndex,
+    TypedArrayProtoFindLast,
+    TypedArrayProtoFindLastIndex,
     TypedArrayProtoEvery,
     TypedArrayProtoSome,
     TypedArrayProtoIncludes,
@@ -686,7 +697,10 @@ pub enum NativeFn {
     TypedArrayProtoLastIndexOf,
     TypedArrayProtoJoin,
     TypedArrayProtoReverse,
+    TypedArrayProtoToReversed,
     TypedArrayProtoSort,
+    TypedArrayProtoToSorted,
+    TypedArrayProtoWith,
     TypedArrayProtoAt,
     TypedArrayProtoKeys,
     TypedArrayProtoValues,
@@ -1088,7 +1102,7 @@ pub enum WeakKey {
     Symbol(u32),
 }
 
-/// Element type for the 11 ECMAScript TypedArray constructors.
+/// Element type for the 12 ECMAScript TypedArray constructors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypedArrayKind {
     Int8,
@@ -1098,6 +1112,7 @@ pub enum TypedArrayKind {
     Uint16,
     Int32,
     Uint32,
+    Float16,
     Float32,
     Float64,
     BigInt64,
@@ -1109,7 +1124,7 @@ impl TypedArrayKind {
     pub const fn elem_size(self) -> usize {
         match self {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
@@ -1125,6 +1140,7 @@ impl TypedArrayKind {
             Self::Uint16 => "Uint16Array",
             Self::Int32 => "Int32Array",
             Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
             Self::Float32 => "Float32Array",
             Self::Float64 => "Float64Array",
             Self::BigInt64 => "BigInt64Array",
@@ -1151,14 +1167,17 @@ impl TypedArrayKind {
             Self::Float64 => 8,
             Self::BigInt64 => 9,
             Self::BigUint64 => 10,
+            Self::Float16 => 11,
         }
     }
 }
 
-/// Backing byte buffer for ES6 `ArrayBuffer`.
+/// Backing byte buffer for ES6/ES2024 `ArrayBuffer` (fixed or resizable).
 #[derive(Clone, Debug)]
 pub struct ArrayBufferData {
     pub data: Vec<u8>,
+    pub max_byte_length: usize,
+    pub resizable: bool,
     pub detached: bool,
 }
 
@@ -1170,21 +1189,23 @@ pub struct SharedArrayBufferData {
     pub growable: bool,
 }
 
-/// Internal slots of ES6 `DataView`.
+/// Internal slots of ES6/ES2024 `DataView` (fixed or length-tracking).
 #[derive(Clone, Copy, Debug)]
 pub struct DataViewData {
     pub buffer: GcRef,
     pub byte_offset: usize,
     pub byte_length: usize,
+    pub auto_length: bool,
 }
 
-/// Internal slots of an ES6 integer-indexed `%TypedArray%` view.
+/// Internal slots of an ES6/ES2024 integer-indexed `%TypedArray%` view.
 #[derive(Clone, Copy, Debug)]
 pub struct TypedArrayData {
     pub buffer: GcRef,
     pub kind: TypedArrayKind,
     pub byte_offset: usize,
     pub length: usize,
+    pub auto_length: bool,
 }
 
 /// Registration cell inside an ES2021 `FinalizationRegistry`.

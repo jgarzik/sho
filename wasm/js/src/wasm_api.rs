@@ -360,7 +360,11 @@ fn extract_buffer_source(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
             Ok(ab.data.clone())
         }
         ObjectKind::DataView(dv) => {
-            let (buf, off, len) = (dv.buffer, dv.byte_offset, dv.byte_length);
+            let Some(len) = crate::typed_array::data_view_live_byte_len(&rt.heap, *dv) else {
+                rt.throw_type_error("Buffer view is detached or out of bounds");
+                return Err(JsThrow);
+            };
+            let (buf, off) = (dv.buffer, dv.byte_offset);
             let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(buf).kind else {
                 rt.throw_type_error("Invalid DataView buffer");
                 return Err(JsThrow);
@@ -372,7 +376,11 @@ fn extract_buffer_source(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
             Ok(ab.data[off..off + len].to_vec())
         }
         ObjectKind::TypedArray(ta) => {
-            let (buf, off, len) = (ta.buffer, ta.byte_offset, ta.length * ta.kind.elem_size());
+            let Some(live_len) = crate::typed_array::typed_array_live_len(&rt.heap, *ta) else {
+                rt.throw_type_error("Buffer view is detached or out of bounds");
+                return Err(JsThrow);
+            };
+            let (buf, off, len) = (ta.buffer, ta.byte_offset, live_len * ta.kind.elem_size());
             let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(buf).kind else {
                 rt.throw_type_error("Invalid TypedArray buffer");
                 return Err(JsThrow);
@@ -958,8 +966,11 @@ pub fn wasm_module_custom_sections(
         if name == target {
             rt.maybe_gc();
             let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
+            let max_byte_length = data.len();
             ab_obj.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
                 data,
+                max_byte_length,
+                resizable: false,
                 detached: false,
             });
             let ab_ref = rt.heap.alloc_object(ab_obj);
@@ -1013,6 +1024,8 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
     let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     ab.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
         data: vec![0u8; byte_len],
+        max_byte_length: byte_len,
+        resizable: false,
         detached: false,
     });
     let buf_ref = rt.heap.alloc_object(ab);
@@ -1073,8 +1086,11 @@ pub fn wasm_memory_grow(
     };
     data.resize((new_pages as usize) * 65536, 0);
     let mut new_ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
+    let max_byte_length = data.len();
     new_ab.kind = ObjectKind::ArrayBuffer(ArrayBufferData {
         data,
+        max_byte_length,
+        resizable: false,
         detached: false,
     });
     let new_buf = rt.heap.alloc_object(new_ab);

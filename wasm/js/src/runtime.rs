@@ -204,8 +204,8 @@ pub struct Intrinsics {
     pub shared_array_buffer_proto: GcRef,
     pub data_view_proto: GcRef,
     pub typed_array_proto: GcRef,
-    pub typed_array_protos: [GcRef; 11],
-    pub typed_array_ctors: [GcRef; 11],
+    pub typed_array_protos: [GcRef; 12],
+    pub typed_array_ctors: [GcRef; 12],
     pub iterator_proto: GcRef,
     pub iterator_ctor: GcRef,
     pub iterator_helper_proto: GcRef,
@@ -588,7 +588,7 @@ impl Runtime {
             data_view_proto,
             typed_array_proto,
             typed_array_protos,
-            typed_array_ctors: [object_proto; 11],
+            typed_array_ctors: [object_proto; 12],
             iterator_proto,
             iterator_ctor: object_proto,
             iterator_helper_proto,
@@ -2458,10 +2458,10 @@ impl Runtime {
                 return true;
             }
         }
-        if let ObjectKind::TypedArray(ta) = &obj.kind
+        if let ObjectKind::TypedArray(ta) = obj.kind
             && let Some(key_str) = self.interner.try_get(key)
             && let Some(idx) = parse_array_index_str(key_str)
-            && idx < ta.length
+            && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
         {
             return true;
         }
@@ -2819,7 +2819,8 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                for i in 0..ta.length {
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
+                for i in 0..len {
                     array_indices.push(i);
                 }
             }
@@ -2945,7 +2946,8 @@ impl Runtime {
                 }
             }
             ObjectKind::TypedArray(ta) => {
-                for i in 0..ta.length {
+                let len = crate::typed_array::typed_array_effective_len(&self.heap, *ta);
+                for i in 0..len {
                     idx_keys.push((i, JsString::from(i.to_string())));
                 }
             }
@@ -3067,7 +3069,9 @@ impl Runtime {
                 .enumerate()
                 .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
                 .collect(),
-            ObjectKind::TypedArray(ta) => (0..ta.length).collect(),
+            ObjectKind::TypedArray(ta) => {
+                (0..crate::typed_array::typed_array_effective_len(&self.heap, *ta)).collect()
+            }
             ObjectKind::HostObject(data) => {
                 let data = *data;
                 if let Some(own_keys_fn) = self
@@ -3561,7 +3565,7 @@ impl Runtime {
             if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < ta.length
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();
@@ -3594,7 +3598,7 @@ impl Runtime {
             if let ObjectKind::TypedArray(ta) = self.heap.get_object(obj_ref).kind
                 && let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && idx < ta.length
+                && idx < crate::typed_array::typed_array_effective_len(&self.heap, ta)
             {
                 let val = crate::typed_array::read_typed_array_elem(self, obj_ref, idx);
                 let d = self.alloc_ordinary_object();

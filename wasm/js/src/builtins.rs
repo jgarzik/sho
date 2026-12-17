@@ -531,6 +531,7 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
         ("clz32", NativeFn::MathClz32, 1),
         ("imul", NativeFn::MathImul, 2),
         ("fround", NativeFn::MathFround, 1),
+        ("f16round", NativeFn::MathF16round, 1),
         ("sin", NativeFn::MathSin, 1),
         ("cos", NativeFn::MathCos, 1),
         ("tan", NativeFn::MathTan, 1),
@@ -4297,6 +4298,9 @@ pub fn call_native(
         NativeFn::MathFround => Ok(JsValue::from_number(
             f64::from(rt.to_number(arg(0))? as f32),
         )),
+        NativeFn::MathF16round => Ok(JsValue::from_number(crate::typed_array::f16_round(
+            rt.to_number(arg(0))?,
+        ))),
         NativeFn::MathSin => Ok(JsValue::from_number(rt.to_number(arg(0))?.sin())),
         NativeFn::MathCos => Ok(JsValue::from_number(rt.to_number(arg(0))?.cos())),
         NativeFn::MathTan => Ok(JsValue::from_number(rt.to_number(arg(0))?.tan())),
@@ -5400,6 +5404,12 @@ pub fn call_native(
         | NativeFn::ArrayBufferIsView
         | NativeFn::ArrayBufferSpecies
         | NativeFn::ArrayBufferProtoByteLength
+        | NativeFn::ArrayBufferProtoMaxByteLength
+        | NativeFn::ArrayBufferProtoResizable
+        | NativeFn::ArrayBufferProtoDetached
+        | NativeFn::ArrayBufferProtoResize
+        | NativeFn::ArrayBufferProtoTransfer
+        | NativeFn::ArrayBufferProtoTransferToFixedLength
         | NativeFn::ArrayBufferProtoSlice
         | NativeFn::DataViewCtor
         | NativeFn::DataViewProtoBuffer
@@ -5411,6 +5421,7 @@ pub fn call_native(
         | NativeFn::DataViewGetUint16
         | NativeFn::DataViewGetInt32
         | NativeFn::DataViewGetUint32
+        | NativeFn::DataViewGetFloat16
         | NativeFn::DataViewGetFloat32
         | NativeFn::DataViewGetFloat64
         | NativeFn::DataViewGetBigInt64
@@ -5421,6 +5432,7 @@ pub fn call_native(
         | NativeFn::DataViewSetUint16
         | NativeFn::DataViewSetInt32
         | NativeFn::DataViewSetUint32
+        | NativeFn::DataViewSetFloat16
         | NativeFn::DataViewSetFloat32
         | NativeFn::DataViewSetFloat64
         | NativeFn::DataViewSetBigInt64
@@ -5446,6 +5458,8 @@ pub fn call_native(
         | NativeFn::TypedArrayProtoReduceRight
         | NativeFn::TypedArrayProtoFind
         | NativeFn::TypedArrayProtoFindIndex
+        | NativeFn::TypedArrayProtoFindLast
+        | NativeFn::TypedArrayProtoFindLastIndex
         | NativeFn::TypedArrayProtoEvery
         | NativeFn::TypedArrayProtoSome
         | NativeFn::TypedArrayProtoIncludes
@@ -5453,7 +5467,10 @@ pub fn call_native(
         | NativeFn::TypedArrayProtoLastIndexOf
         | NativeFn::TypedArrayProtoJoin
         | NativeFn::TypedArrayProtoReverse
+        | NativeFn::TypedArrayProtoToReversed
         | NativeFn::TypedArrayProtoSort
+        | NativeFn::TypedArrayProtoToSorted
+        | NativeFn::TypedArrayProtoWith
         | NativeFn::TypedArrayProtoAt
         | NativeFn::TypedArrayProtoKeys
         | NativeFn::TypedArrayProtoValues
@@ -6198,7 +6215,9 @@ fn length_of_array_like_u64(rt: &mut Runtime, obj: JsValue) -> JsResult<u64> {
     if let Some(r) = obj.as_object_ref() {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len() as u64),
-            ObjectKind::TypedArray(ta) => return Ok(ta.length as u64),
+            ObjectKind::TypedArray(ta) => {
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta) as u64);
+            }
             _ => {}
         }
     }
@@ -6217,7 +6236,9 @@ fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
     if let Some(r) = obj.as_object_ref() {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len()),
-            ObjectKind::TypedArray(ta) => return Ok(ta.length),
+            ObjectKind::TypedArray(ta) => {
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta));
+            }
             _ => {}
         }
     }
@@ -6302,7 +6323,9 @@ fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<
             let sym = rt.interner.intern(&idx.to_string());
             crate::proxy::mop_has_property(rt, obj_ref, sym)
         }
-        ObjectKind::TypedArray(ta) => Ok(idx < ta.length),
+        ObjectKind::TypedArray(ta) => {
+            Ok(idx < crate::typed_array::typed_array_effective_len(&rt.heap, *ta))
+        }
         ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
             let s_ref = inner.as_string_ref().unwrap();
             if idx < rt.heap.get_string(s_ref).utf16_len() {
@@ -6688,7 +6711,7 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     let target_val = JsValue::from_object(target_ref);
     let len = match &rt.heap.get_object(target_ref).kind {
         ObjectKind::Array(elems) => elems.len(),
-        ObjectKind::TypedArray(ta) => ta.length,
+        ObjectKind::TypedArray(ta) => crate::typed_array::typed_array_effective_len(&rt.heap, *ta),
         _ => {
             let lv = rt.get_property_sym(target_val, SYM_LENGTH)?;
             let lf = rt.to_number(lv)?;

@@ -4710,3 +4710,110 @@ fn es2020_to_es2025_modern_core_builtins() {
     ]);
     assert_eq!(replies[1], "[true,true,true,true,true,true]");
 }
+
+#[test]
+fn es2023_to_es2025_resizable_buffer_float16_and_typed_array() {
+    let reply = eval_one(
+        r#"
+        // 1. ResizableArrayBuffer + length-tracking TypedArray & DataView + transfer
+        const rab = new ArrayBuffer(4, { maxByteLength: 16 });
+        const fixedAb = new ArrayBuffer(4);
+        const taAuto = new Uint16Array(rab);
+        const taSubAuto = taAuto.subarray(1);
+        const taFixed = new Uint16Array(rab, 0, 2);
+        const dvAuto = new DataView(rab);
+        const dvFixed = new DataView(rab, 0, 4);
+        taAuto[0] = 11;
+        taAuto[1] = 22;
+        rab.resize(10);
+        const afterGrow =
+            rab.byteLength === 10 &&
+            rab.maxByteLength === 16 &&
+            rab.resizable === true &&
+            fixedAb.resizable === false &&
+            taAuto.length === 5 &&
+            taSubAuto.length === 4 &&
+            taFixed.length === 2 &&
+            dvAuto.byteLength === 10 &&
+            taAuto[0] === 11 && taAuto[1] === 22 && taAuto[2] === 0;
+        rab.resize(2);
+        let dvOobErr = false;
+        try { dvFixed.byteLength; } catch (e) { dvOobErr = e instanceof TypeError; }
+        const afterShrink =
+            taAuto.length === 1 &&
+            taSubAuto.length === 0 &&
+            taFixed.length === 0 &&
+            taFixed.byteLength === 0 &&
+            dvAuto.byteLength === 2 &&
+            dvOobErr;
+
+        rab.resize(4);
+        taAuto[0] = 0x1234;
+        const xfer = rab.transfer(6);
+        const xferFixed = xfer.transferToFixedLength(4);
+        const xferOk =
+            rab.detached === true &&
+            rab.byteLength === 0 &&
+            rab.maxByteLength === 0 &&
+            xfer.detached === true &&
+            xferFixed.detached === false &&
+            xferFixed.resizable === false &&
+            xferFixed.byteLength === 4 &&
+            new Uint16Array(xferFixed)[0] === 0x1234;
+
+        // 2. Float16Array, Math.f16round, DataView getFloat16/setFloat16
+        const f16 = new Float16Array([1.5, -0, 65504, 65520, 1.0009765625, 5.960464477539063e-8, NaN]);
+        const dv16 = new DataView(new ArrayBuffer(4));
+        dv16.setFloat16(0, 3.5, true);
+        dv16.setFloat16(2, -2.25, false);
+        let atomicsF16Err = false;
+        try { Atomics.load(f16, 0); } catch (e) { atomicsF16Err = e instanceof TypeError; }
+        const f16Ok = [
+            Float16Array.BYTES_PER_ELEMENT === 2,
+            f16[0] === 1.5,
+            Object.is(f16[1], -0),
+            f16[2] === 65504,
+            f16[3] === Infinity,
+            f16[4] === 1.0009765625,
+            f16[5] === 5.960464477539063e-8,
+            Number.isNaN(f16[6]),
+            Math.f16round(1.337) === 1.3369140625,
+            Object.is(Math.f16round(-0), -0),
+            Math.f16round(100000) === Infinity,
+            dv16.getFloat16(0, true) === 3.5,
+            dv16.getFloat16(2, false) === -2.25,
+            atomicsF16Err,
+        ].every(Boolean);
+
+        // 3. ES2023 TypedArray.prototype.{toReversed, toSorted, with, findLast, findLastIndex}
+        const orig = new Int32Array([3, 1, 4, 1, 5]);
+        const rev = orig.toReversed();
+        const srt = orig.toSorted();
+        const srtDesc = orig.toSorted((a, b) => b - a);
+        const w = orig.with(-1, 99);
+        const bi = new BigInt64Array([10n, 20n, 30n]);
+        const biW = bi.with(1, 77n);
+        let withOobErr = false;
+        try { orig.with(10, 1); } catch (e) { withOobErr = e instanceof RangeError; }
+        const taEs2023Ok = [
+            orig.join(",") === "3,1,4,1,5",
+            rev instanceof Int32Array && rev.join(",") === "5,1,4,1,3",
+            srt instanceof Int32Array && srt.join(",") === "1,1,3,4,5",
+            srtDesc.join(",") === "5,4,3,1,1",
+            w instanceof Int32Array && w.join(",") === "3,1,4,1,99",
+            biW instanceof BigInt64Array && biW[1] === 77n && bi[1] === 20n,
+            orig.findLast((x) => x < 4) === 1,
+            orig.findLastIndex((x) => x === 1) === 3,
+            orig.findLast((x) => x > 100) === undefined,
+            orig.findLastIndex((x) => x > 100) === -1,
+            withOobErr,
+        ].every(Boolean);
+
+        JSON.stringify({ afterGrow, afterShrink, xferOk, f16Ok, taEs2023Ok });
+        "#,
+    );
+    assert_eq!(
+        reply,
+        r#"{"afterGrow":true,"afterShrink":true,"xferOk":true,"f16Ok":true,"taEs2023Ok":true}"#
+    );
+}
