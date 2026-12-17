@@ -211,9 +211,9 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   submitting 32-byte `GuestSqe`s and reaping 16-byte `GuestCqe`s (`OP_LOG`,
   `OP_IPC_SEND`, `OP_IPC_RECV`, `OP_TIMEOUT`, `OP_CANCEL`,
   `OP_MODULE_COMPILE`, `OP_MODULE_INSTANTIATE`, `OP_MODULE_UNLOAD`,
-  `OP_CLOCK_NOW`). Pending SQEs persist across calls with kernel-owned
-  transfer buffers (guest memory pointers are never handed to Linux
-  `io_uring`), and unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`).
+  `OP_CLOCK_NOW`, `OP_MODULE_CALL`). Pending SQEs persist across calls with
+  kernel-owned transfer buffers (guest memory pointers are never handed to
+  Linux `io_uring`), and unreaped CQEs are bounded (`MAX_READY_GUEST_CQES`).
   `OP_IPC_RECV` keeps oversized messages queued atomically, returning
   `RING_EBUFFER_TOO_SMALL` (`-5`) with exact required byte length in
   `GuestCqe.aux`.
@@ -222,11 +222,14 @@ IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG`) built over RAII
   inside the kernel (`OP_MODULE_COMPILE`), instantiate them linked strictly
   against the calling instance's own exports under `"env"` while appending
   exported functions into its growable `__indirect_function_table` for
-  zero-IPC native `call_indirect` (`OP_MODULE_INSTANTIATE`), and null/recycle
-  table slots on `OP_MODULE_UNLOAD` (while pinning physical `CodeArena`s
-  until domain teardown to prevent UAF). Dynamic modules enforce per-domain
-  module-count, binary-size, and cumulative native-code quotas and charge
-  domain fuel.
+  zero-IPC native `call_indirect` (`OP_MODULE_INSTANTIATE`), invoke any live
+  table slot with arbitrary dynamically typed signatures (`i32`, `i64`, `f32`,
+  `f64`, `externref`, `funcref`, multi-value returns, and catchable traps via
+  `RING_ETRAP` / `-9`) through `OP_MODULE_CALL`, and null/recycle table slots
+  on `OP_MODULE_UNLOAD` (while pinning physical `CodeArena`s until domain
+  teardown to prevent UAF). Dynamic modules enforce configurable per-domain
+  module-count, binary-size, cumulative native-code, and dynamic-instance
+  count/byte quotas on `DomainSpec` and charge domain fuel.
 - **Live logging and fault isolation.** `OP_LOG` enforces per-message byte,
   total byte, and entry-count quotas (`RING_ELIMIT`), buffering into
   `DomainOutcome::logs` or streaming live through `DomainSpec::log_sink`.
@@ -267,18 +270,26 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   linked into `sho_js.wasm` via `DomainSpec::linked_modules` (same `Store`,
   isolated linear memories, shared fuel, GC-swept handle reclamation).
 - `wasm/js`: standalone `wasm32-unknown-unknown` compiled JS-to-WASM engine
-  (`sho_js.wasm`) with zero external `wasm32` dependencies:
+  (`cdylib` + `rlib`) with zero external `wasm32` dependencies:
   - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,
     50-bit `Int50`, WTF-16 strings, arbitrary-precision `BigInt`), compact
     8-byte object property slots with hidden-class shapes and symbol keys, a
     fixed linear-memory shadow root stack, and an arena mark-sweep GC with
     ephemeron `WeakMap`/`WeakSet` collection, `WeakRef`/`FinalizationRegistry`,
     and byte-budget triggers.
+  - **Host extension interface (`wasm/js/src/ext.rs`):** exposes domain-agnostic
+    opaque host objects (`HostClassId` + `u64` payload), host functions and
+    constructors, dynamic indexed/named property hooks (`get`, `set`, `has`,
+    `delete`, `own_keys` with expando/prototype fallthrough), cross-graph GC
+    tracing and finalization hooks, and microtask/script checkpoints for `shojs`
+    and embedding `sho-kit` modules.
   - **Compilation and async runtime:** compiles scripts, ES modules (live
     bindings, cycles, dynamic `import()`), direct `eval`, state-machine
     generators, and `async`/`await` + async iteration into dynamic WebAssembly
     modules over `sho.ring_enter`, alongside `Promise` microtasks, `OP_TIMEOUT`
-    timers, `ShadowRealm` isolation, and the `WebAssembly` JS API.
+    timers, `ShadowRealm` isolation, and the `WebAssembly` JS API (including
+    `externref`, `funcref`, multi-value returns, and catchable traps over
+    `OP_MODULE_CALL`).
   - **Standard library and explicit boundaries:** implements standard
     ECMAScript built-ins (classes with public/private fields, private
     methods/accessors, `#x in obj`, and `static` blocks; `Proxy`/`Reflect` MOP;

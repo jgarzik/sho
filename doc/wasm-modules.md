@@ -69,7 +69,10 @@ build-time `sho::aot`:
   structured diagnostics without trapping the domain.
 - **Clean Rust library API:** Expose idiomatic Rust types and functions via
   the `rlib` target alongside the `extern "C"` WASM ABI so host unit tests and
-  fuzzers can exercise the engine directly without going through FFI.
+  fuzzers can exercise the engine directly without going through FFI. `wasm/js`
+  likewise builds as `["cdylib", "rlib"]` and provides a generic host extension
+  interface (`wasm/js/src/ext.rs`) with opaque host objects, host functions,
+  property hooks, cross-graph GC tracing/finalization, and script checkpoints.
 
 ## Parallel track specifications
 
