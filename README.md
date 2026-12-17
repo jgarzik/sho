@@ -1,37 +1,37 @@
 # sho
 
 `sho` is a pure-Rust, x86-64-v3 Linux 6.1+ WebAssembly Core 3.0 microkernel,
-modular `.wasm` component toolkit, and embeddable runtime substrate. The core
-engine compiles WebAssembly directly to position-independent x86-64-v3 machine
-code with zero external WASM or compiler crates in the runtime, hosting
-isolated guest components (including `sho_js.wasm`, a pure-Rust JavaScript
-engine that compiles standard ECMAScript directly to WebAssembly at runtime) on
-a preemptive, `io_uring`-backed SMP scheduler.
+modular `.wasm` component toolkit, and embeddable runtime substrate. Its core
+engine (`shoken`) compiles WebAssembly directly to position-independent
+x86-64-v3 machine code with zero external WASM or compiler crates, hosting
+isolated `shomado` guest components (including `shomado_js.wasm`, a pure-Rust
+JavaScript engine that compiles standard ECMAScript directly to WebAssembly at
+runtime) on a preemptive, `io_uring`-backed SMP scheduler.
 
 ## Product family
 
-The repository builds toward four deliverables:
+The repository builds four deliverables:
 
-- **`sho-lib`** (currently crate `sho`): embeddable x86-64-v3 WebAssembly
+- **`shoken` (root crate `shoken`):** Embeddable x86-64-v3 WebAssembly
   Core 3.0 engine and capability-checked `io_uring` microkernel.
-- **`sho-kit`** (currently `wasm/`): modular pure-Rust `.wasm` components
-  (`js`, `regexp`, `unicode`, `dom`, `html`, `css`, and planned browser
-  subsystems) culminating in a browser.
-- **`shojs`** (near-term app; currently `sho-cli`, binary `sho`): Node.js-like
-  CLI runtime targeting >80% Node.js core parity for drop-in execution and A/B
-  testing and benchmarking against Node.js/V8.
-- **`websho`** (long-term app): headless web browser assembled from `sho-lib`
-  and `sho-kit`, controlled over high-speed WebSockets and Protocol Buffers.
+- **`shomado` (`wasm/`):** Modular pure-Rust `.wasm` browser and runtime
+  components (`shomado-js`, `shomado-regexp`, `shomado-unicode`, `shomado-dom`,
+  `shomado-html`, `shomado-css`, and planned browser subsystems).
+- **`shojs` (`shojs/`, binary `shojs`):** Node.js-like CLI runtime targeting
+  >80% Node.js core parity for drop-in execution, A/B compatibility testing,
+  and benchmarking against Node.js/V8.
+- **`websho` (planned app):** Headless web browser assembled from `shoken` and
+  `shomado`, controlled over high-speed WebSockets and Protocol Buffers.
 
 ## Highlights
 
-Specializing for `x86-64-v3` Linux 6.1+ lets `sho` use hardware instructions
+Specializing for `x86-64-v3` Linux 6.1+ lets `shoken` use hardware instructions
 and kernel primitives directly:
 
 - Single-pass 100% PIC x86-64-v3 emitter with no interpreter, lowering scalar
   and v128 Fixed-Width + Relaxed SIMD (`SSE4.2`/`AVX2`/`FMA3`) directly to
   native machine code for both runtime JIT (`Engine::compile`) and
-  zero-cold-start compiled-in ELF modules (`sho::aot`).
+  zero-cold-start compiled-in ELF modules (`shoken::aot`).
 - 8 GiB `PROT_NONE` guard-page slabs for zero-branch 32-bit linear memory
   bounds checking, bounded `PROT_NONE` slabs with branchless Spectre v1
   `cmov` index clamping for Memory64, 64-bit Table64 bounds enforcement, W^X
@@ -66,12 +66,12 @@ and kernel primitives directly:
 
 ## Goals
 
-- Maintain a small, auditable, pure-Rust WebAssembly engine library (`sho-lib`,
-  currently `sho`) with minimal runtime dependencies (`libc` only).
+- Maintain a small, auditable, pure-Rust WebAssembly engine library (`shoken`)
+  with minimal runtime dependencies (`libc` only).
 - Deliver `shojs` as a near-term Node.js stand-in (>80% Node.js core parity)
   with native Linux `io_uring` filesystem and networking performance that can
   be A/B tested and benchmarked head-to-head against Node.js/V8.
-- Assemble `sho-kit` as a modular suite of zero-dependency pure-Rust `.wasm`
+- Assemble `shomado` as a modular suite of zero-dependency pure-Rust `.wasm`
   components that power both `shojs` and the long-term `websho` headless
   browser (controlled via high-speed WebSockets and Protocol Buffers).
 - Eliminate cold-start overhead for built-in components by compiling them at
@@ -101,9 +101,9 @@ modules), execute a raw `.wasm` module, or launch the interactive REPL:
 
 ```bash
 cargo build --workspace --release --locked
-target/release/sho -p 'const sq = x => x * x; console.log("hi"); sq(7)'
-target/release/sho app.mjs
-target/release/sho --no-builtins module.wasm
+target/release/shojs -p 'const sq = x => x * x; console.log("hi"); sq(7)'
+target/release/shojs app.mjs
+target/release/shojs --no-builtins module.wasm
 ```
 
 Run formatting, lints, and debug + release test suites (see
@@ -129,7 +129,7 @@ cargo test --workspace --release --locked
 | Architects | [DESIGN.md](DESIGN.md): product family, WasmKit API, AOT, `io_uring`, JIT |
 | Contributors | [CONTRIBUTING.md](CONTRIBUTING.md): setup, tests, dependency policy |
 | Document engine | [doc/document-engine.md](doc/document-engine.md): `dom`/`html`/`css` ABI |
-| WASM module authors | [doc/wasm-modules.md](doc/wasm-modules.md): standalone `sho-kit` guide |
+| WASM module authors | [doc/wasm-modules.md](doc/wasm-modules.md): standalone `shomado` guide |
 | Performance | [doc/benchmark.md](doc/benchmark.md): A/B harness and counters |
 | Planning | [doc/roadmap.md](doc/roadmap.md): open milestones and priorities |
 | Agents | [AGENTS.md](AGENTS.md): repository invariants |

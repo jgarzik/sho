@@ -1,60 +1,61 @@
 # Architecture and design
 
-`sho` separates the trusted native execution kernel (`sho-lib`, currently the
-root `sho` crate) from modular WebAssembly components (`sho-kit`, currently
-`wasm/`) and end-user applications (`shojs`, currently `sho-cli`, and the
-planned `websho` headless browser). The kernel knows nothing about JavaScript
-or browser protocols; those live as isolated WebAssembly components.
+`sho` separates the trusted native execution kernel (`shoken`) from modular
+WebAssembly browser and runtime components (`shomado`, under `wasm/`) and
+end-user applications (`shojs` and the planned `websho` headless browser).
+The kernel knows nothing about JavaScript or browser protocols; those live as
+isolated WebAssembly components.
 
 ## Product family and boundaries
 
-Four products share one native engine and one guest completion-ring ABI:
+Four deliverables share one native engine and one guest completion-ring ABI:
 
-- **`sho-lib` (current crate: `sho`):** Reusable x86-64-v3 Linux 6.1+
+- **`shoken` (root crate `shoken`):** Reusable x86-64-v3 Linux 6.1+
   WebAssembly Core 3.0 JIT/AOT engine and `io_uring` microkernel. Keeps
   hardware- and OS-coupled primitives (JIT, AOT, SMP fibers, `io_uring`,
   capability enforcement) native rather than extracting them into guest WASM.
   Strictly pure Rust with `libc` only, and default-deny on all capabilities.
-- **`sho-kit` (current directory: `wasm/`):** Collection of modular `.wasm`
-  components (`unicode`, `regexp`, `js`, `dom`, `html`, `css`, and planned
-  browser/stdlib modules such as `crypto`, `streams`, `fetch`, `layout`,
-  `storage`, `webidl`, and `wasi-adapter`). Decomposition follows efficiency:
-  extract cohesive browser/JS subsystems into separate `.wasm` modules (~80%+
-  of the browser stack) without splitting tight hot loops across linear
-  memories unnecessarily. Modules default to zero-dependency pure Rust on
+- **`shomado` (`wasm/`):** Collection of modular `.wasm` components
+  (`shomado-unicode`, `shomado-regexp`, `shomado-js`, `shomado-dom`,
+  `shomado-html`, `shomado-css`, and planned browser/stdlib modules such as
+  `crypto`, `streams`, `fetch`, `layout`, `storage`, `webidl`, and
+  `wasi-adapter`). Decomposition follows efficiency: extract cohesive
+  browser/JS subsystems into separate `.wasm` modules (~80%+ of the browser
+  stack) without splitting tight hot loops across linear memories
+  unnecessarily. Modules default to zero-dependency pure Rust on
   `wasm32-unknown-unknown` (see [doc/wasm-modules.md](doc/wasm-modules.md) and
   [doc/document-engine.md](doc/document-engine.md)).
-- **`shojs` (current crate: `sho-cli`, binary: `sho`):** Near-term
-  Node.js-compatible CLI runtime linking `sho-lib` and `sho-kit`. Grants
-  Node-compatible host capabilities by default so real scripts and HTTP servers
-  run as drop-in stand-ins for A/B testing against Node.js/V8, while exposing
-  opt-in sandboxing flags (`--deny-*`, `--allow-*`, `--fuel`) backed by
-  `sho-lib`'s default-deny `CapTable`.
+- **`shojs` (`shojs/`, binary `shojs`):** Near-term Node.js-compatible CLI
+  runtime linking `shoken` and `shomado`. Grants Node-compatible host
+  capabilities by default so real scripts and HTTP servers run as drop-in
+  stand-ins for A/B testing against Node.js/V8, while exposing opt-in
+  sandboxing flags (`--deny-*`, `--allow-*`, `--fuel`) backed by `shoken`'s
+  default-deny `CapTable`.
 - **`websho` (planned app):** Long-term headless web browser assembled from
-  `sho-lib` and `sho-kit`, controlled externally over high-speed WebSockets and
+  `shoken` and `shomado`, controlled externally over high-speed WebSockets and
   Protocol Buffers.
 
 ## System overview
 
 ```text
-                sho-cli / downstream Rust embedders
-                                 |
-          Curated WasmKit facade (Engine, Module, Store,
-                  Kernel, CompletionRing, sho::aot)
-                                 |
+                  shojs / downstream Rust embedders
+                                  |
+           Curated WasmKit facade (Engine, Module, Store,
+                  Kernel, CompletionRing, shoken::aot)
+                                  |
    +-------------------------------------------------------------+
    | OS process boundary (macro isolation)                       |
    |                                                             |
    |  +-------------------------------------------------------+  |
-   |  | WASM userspace components (micro isolation: SFI)      |  |
-   |  | sho_js | sho_regexp | sho_unicode | dom / html / css  |  |
+   |  | shomado WASM components (micro isolation: SFI)        |  |
+   |  | js | regexp | unicode | dom | html | css              |  |
    |  +-------------------------------------------------------+  |
    |                             |                               |
    |        Sole persistent guest ABI: `sho.ring_enter`          |
    |   (OP_LOG, OP_IPC_*, OP_TIMEOUT/CANCEL, OP_MODULE_*, CTL)   |
    |                             |                               |
    |  +-------------------------------------------------------+  |
-   |  | sho kernel (pure-Rust x86-64-v3 Linux 6.1+)           |  |
+   |  | shoken kernel (pure-Rust x86-64-v3 Linux 6.1+)        |  |
    |  |   Core 3.0 decoder & validator -> 100% PIC x86-64-v3  |  |
    |  |   Dynamic W^X JIT | Static ELF `.text`/`.rodata` AOT  |  |
    |  |   8 GiB / Memory64 guard slabs | EH unwind | traps    |  |
@@ -82,7 +83,7 @@ transport.
 
 ## Native 100% PIC x86-64-v3 engine and compiled-in AOT
 
-`sho` executes WebAssembly directly via a single-pass pure-Rust x86-64-v3
+`shoken` executes WebAssembly directly via a single-pass pure-Rust x86-64-v3
 baseline emitter with no interpreter:
 
 - **Decoder and validator.** Bounded binary reader implementing the complete
@@ -137,11 +138,11 @@ baseline emitter with no interpreter:
 - **Unified `Module` backing (dynamic JIT + static AOT).** `Module`
   (`Arc<Module>`) wraps either a runtime-compiled W^X `CodeArena::Mmap`
   (`Engine::compile`) or a zero-cold-start `CodeArena::Static` emitted by
-  `sho::aot::emit_builtin` and loaded with `sho::include_builtin!`. Build-time
-  AOT places PIC code in ELF `.text.sho_builtin_<name>`, linker-relocated
-  `func_ptrs` in `.data.rel.ro`, and pre-sorted exports, folded constants, and
-  passive segment blobs in `.rodata` (`Cow::Borrowed` at instantiation,
-  verified against `AOT_ABI_VERSION`).
+  `shoken::aot::emit_builtin` and loaded with `shoken::include_builtin!`.
+  Build-time AOT places PIC code in ELF `.text.shoken_builtin_<name>`,
+  linker-relocated `func_ptrs` in `.data.rel.ro`, and pre-sorted exports,
+  folded constants, and passive segment blobs in `.rodata` (`Cow::Borrowed` at
+  instantiation, verified against `AOT_ABI_VERSION`).
 - **RAII memory and zero-allocation host ABI.** All `mmap`, `mprotect`, and
   `munmap` syscalls go through an RAII `MmapRegion` with a W^X `Prot` enum (no
   `RWX` variant) under `#![deny(unsafe_op_in_unsafe_fn)]`. Host callbacks
@@ -250,11 +251,11 @@ exhausted slots permanently and rejecting handles with bit 31 set).
 
 Workspace layout avoids hyper-splitting while isolating guest components:
 
-- `sho` (root library crate): curated top-level WasmKit embedding facade,
-  `sho::aot`, `binary`, `types`, and `validate`; low-level engine and kernel
+- `shoken` (root library crate): curated top-level WasmKit embedding facade,
+  `shoken::aot`, `binary`, `types`, and `validate`; low-level engine and kernel
   modules remain `pub(crate)`.
-- `sho-cli`: thin Node-compatible CLI (`sho [OPTIONS] [ENTRY] [ARGS]...`)
-  depending on `sho` in `[dependencies]` and `[build-dependencies]`,
+- `shojs`: thin Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
+  depending on `shoken` in `[dependencies]` and `[build-dependencies]`,
   compiling `wasm/unicode`, `wasm/regexp`, and `wasm/js` into ELF
   `.text`/`.rodata` at build time with `--no-builtins` / `--no-builtin` /
   `--builtin` controls, raw `.wasm` and `.mjs` / `--input-type module`
@@ -304,7 +305,7 @@ Workspace layout avoids hyper-splitting while isolating guest components:
     constructors, dynamic indexed/named property hooks (`get`, `set`, `has`,
     `delete`, `own_keys` with expando/prototype fallthrough), cross-graph GC
     tracing and finalization hooks, and microtask/script checkpoints for `shojs`
-    and embedding `sho-kit` modules.
+    and embedding `shomado` modules.
   - **Compilation and async runtime:** compiles scripts, ES modules (live
     bindings, cycles, dynamic `import()`), direct `eval`, ES6
     `NamedEvaluation`, state-machine generators, and `async`/`await` + async

@@ -1,9 +1,9 @@
 # Benchmarking
 
 `sho` includes an A/B benchmarking harness (`tools/bench-js` and
-`examples/js_bench.rs`) that compares `sho` against Node.js (V8) across cold
-startup, persistent eval, steady-state JS execution, and identical raw `.wasm`
-kernels.
+`examples/js_bench.rs`) that compares `shojs` and `shoken` against Node.js
+(V8) across cold startup, persistent eval, steady-state JS execution, and
+identical raw `.wasm` kernels.
 
 ## Methodology
 
@@ -14,16 +14,16 @@ and verifies byte-exact output equality on every case before recording timings.
 Four matched comparison modes separate startup, compilation, WASM JIT, and JS
 runtime overhead:
 
-1. **`cold` (CLI end-to-end):** Runs `sho <file.js>` vs `node <file.js>` per
+1. **`cold` (CLI end-to-end):** Runs `shojs <file.js>` vs `node <file.js>` per
    round and records median wall-clock latency plus peak RSS (`ru_maxrss`).
 2. **`warm` (persistent runtime eval):** Reuses one warm runtime (`eval_ipc` vs
    indirect `(0, eval)`) to measure fresh parse, compile, and execute cost.
 3. **`steady` (hot pre-compiled execution):** Compiles setup once, warms up
    both engines, and times `N` inner calls per round (normalized ms/call).
 4. **`wasm` (Layer-A raw WebAssembly isolation):** Executes identical Core 1.0
-   `.wasm` binaries on `sho`'s x86-64-v3 JIT vs Node's `WebAssembly` engine to
-   separate Layer A (`sho` WASM -> x64 JIT) from Layer B (`wasm/js` compiler,
-   ABI, runtime, and GC).
+   `.wasm` binaries on `shoken`'s x86-64-v3 JIT vs Node's `WebAssembly` engine
+   to separate Layer A (`shoken` WASM -> x64 JIT) from Layer B (`wasm/js`
+   compiler, ABI, runtime, and GC).
 
 As `shojs` adds native `io_uring` filesystem and networking support (see
 [roadmap.md](roadmap.md)), the A/B harness extends to matched Node.js HTTP
@@ -54,9 +54,9 @@ Captured on an idle Intel Core Ultra 9 285K (pinned to P-core `cpu2`,
 `scaling_governor=powersave`), Linux `6.8.0-155-generic` (`x86-64-v3`), Node.js
 `v26.15.0`, at `sho` commit `cb585fe`:
 
-- **Cold CLI:** `sho` beats Node.js on 17 of 18 cases (geomean `0.33x` of Node
-  latency, `16.5 MiB` vs `46–57 MiB` RSS; `sho -p "1 + 2"` takes `1.86 ms` AOT
-  vs `18.07 ms` for `node -p`).
+- **Cold CLI:** `shojs` beats Node.js on 17 of 18 cases (geomean `0.33x` of
+  Node latency, `16.5 MiB` vs `46–57 MiB` RSS; `shojs -p "1 + 2"` takes
+  `1.86 ms` AOT vs `18.07 ms` for `node -p`).
 - **Layer-A raw WASM:** Geomean `2.13x` of V8 TurboFan WASM; tight loop and
   memory kernels (`wasm_numeric_loop_1m`, `wasm_mem_sum_100k`) run at `1.03x`
   of V8 while keeping exact fuel metering and zero-branch guard-page SFI.
