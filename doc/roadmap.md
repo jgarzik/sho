@@ -27,10 +27,21 @@ head-to-head with Node.js/V8:
 - **Tier-2 optimizing JIT:** Pure-Rust SSA optimizing tier (register
   allocation, constant folding, redundant check elimination) for hot guest
   functions and build-time `shoken::aot` artifacts.
-- **JavaScript engine optimizations:** Monomorphic inline caches for
-  property/method lookups, lazy compilation for inner functions, fast
-  direct-call specialization, unboxed numeric locals in hot loops, and
-  zero-copy `Buffer`/HTTP parser fast paths.
+- **JavaScript engine optimizations:**
+  - **Pre-compiled / snapshotted Node builtins:** Pre-compile or snapshot
+    `globals.js` and lazy `node:*` bundles at build time to eliminate the
+    remaining ~18 ms cold parse/emit/JIT cost on `shojs` startup.
+  - **Inline caches and fast compilation:** Monomorphic/polymorphic inline
+    caches for property/method lookups, lazy compilation for inner functions,
+    fast direct-call specialization, unboxed numeric locals in hot loops, and
+    zero-copy `Buffer`/HTTP parser fast paths.
+  - **Guest Wasm allocator:** Replace `dlmalloc` for short-lived AST, IR,
+    Wasm-emit, and JS runtime scratch allocations in `shomado_js.wasm` with a
+    custom arena/bump allocator (profiling showed `dlmalloc` taking 15–25% of
+    CPU time on short runs).
+  - **Filesystem sync path overhead:** Reduce per-file `OP_FS_*` ring/path
+    overhead for high-count synchronous `fs` workloads (`writeFileSync`,
+    `readFileSync`, `unlinkSync`).
 - **Authenticated disk code cache:** Key cached native artifacts for dynamic
   `.wasm` by module hash, compiler build, CPU feature level, and
   `AOT_ABI_VERSION`.

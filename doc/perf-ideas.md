@@ -51,7 +51,13 @@ correctness, W^X, or SFI isolation.
    hash table on `Shape.props` above ~8 keys and box cold `ObjectKind`
    payloads out of the inline `HeapObj` enum so hot object headers stay in one
    cache line.
-8. **Zero-copy `Buffer` and HTTP parser fast paths.** Once `sho.ring_enter`
-   exposes async `io_uring` socket/file I/O for `shojs`, route `Buffer` slices
+8. **Zero-copy `Buffer` and HTTP parser fast paths.** Route `Buffer` slices
    and HTTP/1.1 header parsing directly over shared linear-memory buffers to
-   minimize copies between kernel completions and JS handlers.
+   minimize copies between `sho.ring_enter` completions and JS handlers.
+9. **Pre-compiled or snapshotted Node builtins.** Pre-compile or snapshot
+   `globals.js` and lazy `node:*` bundles at build time to remove the
+   remaining ~18 ms parse/emit/JIT startup floor on `shojs`.
+10. **Custom guest Wasm arena allocator.** Replace `dlmalloc` for short-lived
+    AST, IR, Wasm-emit, and compiler scratch allocations in `shomado_js.wasm`
+    with an arena/bump allocator (profiling showed `dlmalloc` taking 15–25% of
+    CPU time on short runs).

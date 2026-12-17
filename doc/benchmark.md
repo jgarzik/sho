@@ -67,6 +67,19 @@ Captured on an idle Intel Core Ultra 9 285K (pinned to P-core `cpu2`,
   on numeric, string, JSON, array, and `Map`/`Set` workloads; `48–98x` on
   monomorphic object/closure/FP workloads without property inline caches).
 
+### Node.js workload A/B snapshot
+
+Captured with `python3 scripts/bench_vs_node.py --runs 5 --warmup 1` on the
+same x86-64-v3 Linux host (`shojs` release vs `node v26.15.0`):
+
+| Workload | `shojs` (ms) | `node` (ms) | `shojs / node` |
+| :--- | ---: | ---: | ---: |
+| Cold startup (`print ok`) | 21.53 | 17.42 | 1.24x |
+| JS compute + JSON (5k objects) | 30.72 | 24.46 | 1.26x |
+| FS sync write/read/rm (100 files) | 51.41 | 22.91 | 2.24x |
+| Crypto SHA-256 + Zlib gzip (50x) | 27.75 | 28.77 | 0.96x |
+| HTTP/1.1 loopback server + `fetch` (50 reqs) | 88.09 | 70.93 | 1.24x |
+
 ### Cold CLI and steady JS
 
 | Benchmark | Cold `sho` | Cold `sho/node` | Steady `sho` | Steady `sho/node` | Dyn x64 |
