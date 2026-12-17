@@ -158,7 +158,7 @@ pub(crate) struct Cli {
     #[arg(
         long = "workers",
         value_name = "N",
-        default_value_t = 2,
+        default_value_t = 1,
         value_parser = parse_workers
     )]
     pub(crate) workers: usize,

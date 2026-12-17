@@ -901,6 +901,7 @@ pub fn synthesize_evaluated_module_record(
 pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool> {
     // 1. Built-in `node:*` module
     if let Some(bare) = spec.strip_prefix("node:") {
+        crate::node::ensure_node_globals_loaded(rt)?;
         let loader_fn = rt
             .node
             .as_ref()
@@ -974,6 +975,7 @@ pub fn load_node_esm_or_synthetic(rt: &mut Runtime, spec: &str) -> JsResult<bool
     let is_cjs =
         spec.ends_with(".cjs") || (spec.ends_with(".js") && !nearest_package_is_esm(rt, spec));
     if is_cjs {
+        crate::node::ensure_node_globals_loaded(rt)?;
         let req_fn = rt
             .node
             .as_ref()

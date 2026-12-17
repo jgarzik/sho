@@ -1341,6 +1341,17 @@
       loadCjsModule(pre, preloadMod, false);
     }
   });
+  b.setNodeHook('adoptMainModule', (mod, req) => {
+    Object.setPrototypeOf(mod, CjsModule.prototype);
+    CjsModule._main = mod;
+    CjsModule._cache[mod.filename] = mod;
+    const realReq = makeRequireFunction(mod);
+    Object.defineProperty(req, 'resolve', { value: realReq.resolve, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(req, 'cache', { value: CjsModule._cache, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(req, 'extensions', { value: CjsModule._extensions, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(req, 'main', { value: mod, writable: true, enumerable: true, configurable: true });
+    return realReq;
+  });
   b.setNodeHook('runCjsFile', (absPath, src) => {
     const resolved = posixNormalize(absPath);
     const mod = new CjsModule(resolved, null);
