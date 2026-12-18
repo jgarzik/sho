@@ -287,7 +287,14 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
     let mut cancel_timer: Option<Arc<AtomicBool>> = None;
     {
         let mut rs = lock_unpoisoned(ring_state);
-        if let Some(pos) = rs.pending.iter().position(|p| p.user_data() == target) {
+        if let Some(pos) = rs.pending.iter().position(|p| {
+            p.user_data() == target
+                && !matches!(
+                    p,
+                    PendingGuestSqe::AsyncIo { cancelled, .. }
+                        if cancelled.load(Ordering::SeqCst)
+                )
+        }) {
             // For zero-copy guest-DMA ops (`Read`/`Write`/`Recv`/`Send`), leave
             // the entry in `rs.pending` and defer `RING_ECANCELED` until the
             // real `io_uring` CQE is reaped so the guest cannot reuse its
