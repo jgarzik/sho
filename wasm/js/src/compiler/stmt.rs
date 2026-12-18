@@ -216,7 +216,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Stmt::Break(label) => self.compile_break_continue(label.as_deref(), true),
             Stmt::Continue(label) => self.compile_break_continue(label.as_deref(), false),
             Stmt::Return(arg) => {
-                if let Some(expr) = arg {
+                if self.is_fast_reg {
+                    if let Some(expr) = arg {
+                        self.compile_expr_i64(expr)?;
+                        self.body.local_set(self.l_ret_val);
+                    } else {
+                        self.body.i64_const(super::V_UNDEFINED as i64);
+                        self.body.local_set(self.l_ret_val);
+                    }
+                    if self.has_try {
+                        self.body.local_get(self.l_faddr);
+                        self.body.local_get(self.l_ret_val);
+                        self.body.i64_store(3, self.ret_tmp_slot * 8);
+                    }
+                } else if let Some(expr) = arg {
                     let tmp = self.alloc_slot();
                     self.compile_expr(expr, tmp)?;
                     self.emit_copy_rel_to_rel(tmp, self.ret_tmp_slot);
@@ -379,12 +392,33 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 let mark = self.save_temps();
                 let tmp = self.alloc_slot();
+                let prev_fn_idx = self.mc.funcs.len();
                 if let Pattern::Ident(name) = &d.pat {
                     self.compile_expr_named(init, tmp, name)?;
                 } else {
                     self.compile_expr(init, tmp)?;
                 }
                 self.compile_pattern_bind(&d.pat, tmp, true)?;
+                if kind == VarKind::Const
+                    && !self.is_script
+                    && !self.has_direct_eval
+                    && !self.is_direct_eval
+                    && !self.is_suspendable()
+                    && let Pattern::Ident(name) = &d.pat
+                    && matches!(init, Expr::Arrow(_) | Expr::Function(_))
+                    && let Some((fast_wasm_fn_idx, param_count)) =
+                        self.mc.fast_wasm_fns.get(prev_fn_idx).copied().flatten()
+                {
+                    let env_depth = self.outer_envs.len() + self.local_envs.len();
+                    self.scopes.last_mut().unwrap().direct_fns.insert(
+                        name.clone(),
+                        super::DirectFnInfo {
+                            fast_wasm_fn_idx,
+                            param_count,
+                            env_depth,
+                        },
+                    );
+                }
                 self.restore_temps(mark);
             } else if kind == VarKind::Let {
                 let mark = self.save_temps();

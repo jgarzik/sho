@@ -957,9 +957,13 @@ pub struct CompiledFnData {
     pub table_slot: u32,
     /// Raw `GcRef.0` for captured lexical environment, or `u32::MAX` if `None`.
     pub env_raw: u32,
-    pub arity: u32,
-    pub name: SymId,
+    /// Table slot of the fast register-ABI entry point, or `u32::MAX` if none.
+    pub fast_table_slot: u32,
+    pub arity: u16,
+    /// Fast register-ABI arity (`0..=3`), or `0xFF` if no fast entry exists.
+    pub fast_arity: u8,
     pub flags: u8,
+    pub name: SymId,
 }
 
 impl CompiledFnData {
@@ -1837,7 +1841,9 @@ pub const FUNC_TAG_COMPILED: u32 = 0;
 pub const OBJ_OFF_FN_SCRIPT_ID: u32 = 80;
 pub const OBJ_OFF_FN_TABLE_SLOT: u32 = 84;
 pub const OBJ_OFF_FN_ENV_RAW: u32 = 88;
-pub const OBJ_OFF_FN_FLAGS: u32 = 100;
+pub const OBJ_OFF_FN_FAST_TABLE_SLOT: u32 = 92;
+pub const OBJ_OFF_FN_FAST_ARITY: u32 = 98;
+pub const OBJ_OFF_FN_FLAGS: u32 = 99;
 pub const OBJ_OFF_PROTO_RAW: u32 = 104;
 pub const ENV_SLOT_SHIFT: u32 = 6; // 64-byte EnvArenaSlot stride
 pub const ENV_OFF_SLOTS_PTR: u32 = 0;
@@ -2144,6 +2150,11 @@ const _: () = {
     assert!(fn_base + offset_of!(CompiledFnData, script_id) == OBJ_OFF_FN_SCRIPT_ID as usize);
     assert!(fn_base + offset_of!(CompiledFnData, table_slot) == OBJ_OFF_FN_TABLE_SLOT as usize);
     assert!(fn_base + offset_of!(CompiledFnData, env_raw) == OBJ_OFF_FN_ENV_RAW as usize);
+    assert!(
+        fn_base + offset_of!(CompiledFnData, fast_table_slot)
+            == OBJ_OFF_FN_FAST_TABLE_SLOT as usize
+    );
+    assert!(fn_base + offset_of!(CompiledFnData, fast_arity) == OBJ_OFF_FN_FAST_ARITY as usize);
     assert!(fn_base + offset_of!(CompiledFnData, flags) == OBJ_OFF_FN_FLAGS as usize);
     assert!(offset_of!(JsObject, proto_raw) == OBJ_OFF_PROTO_RAW as usize);
     assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));

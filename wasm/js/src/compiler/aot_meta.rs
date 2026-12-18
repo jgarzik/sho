@@ -8,12 +8,13 @@ use crate::js_string::JsString;
 use super::{CompiledProgram, PendingFuncMeta};
 
 const META_MAGIC: &[u8; 4] = b"SJSM";
-const META_VERSION: u8 = 2;
+const META_VERSION: u8 = 3;
 
 /// Decoded metadata for an AOT-compiled [`CompiledProgram`] (everything except
 /// the WebAssembly binary itself, which is already compiled to native ELF code).
 pub struct DecodedProgramMeta {
     pub funcs: Vec<PendingFuncMeta>,
+    pub num_exports: u32,
     pub const_strings: Vec<JsString>,
     pub const_syms: Vec<JsString>,
     pub const_shapes: Vec<Vec<u32>>,
@@ -137,6 +138,7 @@ pub fn encode_program_meta(prog: &CompiledProgram) -> Vec<u8> {
     let len_off = enc.buf.len();
     enc.u32(0); // patched with total byte length below
 
+    enc.u32(prog.num_exports);
     enc.u32(prog.funcs.len() as u32);
     for f in &prog.funcs {
         enc.u32(f.arity);
@@ -147,6 +149,9 @@ pub fn encode_program_meta(prog: &CompiledProgram) -> Vec<u8> {
             | (u8::from(f.is_async) << 4)
             | (u8::from(f.has_direct_eval) << 5);
         enc.u8(flags);
+        enc.u8(f.fast_arity);
+        enc.u32(f.export_idx);
+        enc.u32(f.fast_export_idx);
         enc.str(&f.name);
     }
 
@@ -224,15 +229,24 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
     }
     let mut dec = Dec::new(&buf[9..total_len]);
 
+    let num_exports = dec.u32()?;
     let func_count = dec.u32()? as usize;
-    if func_count == 0 {
+    if func_count == 0 || num_exports < func_count as u32 {
         return None;
     }
     let mut funcs = Vec::with_capacity(func_count.min(4096));
     for _ in 0..func_count {
         let arity = dec.u32()?;
         let flags = dec.u8()?;
+        let fast_arity = dec.u8()?;
+        let export_idx = dec.u32()?;
+        let fast_export_idx = dec.u32()?;
         let name = dec.str()?;
+        if export_idx >= num_exports
+            || (fast_export_idx != u32::MAX && fast_export_idx >= num_exports)
+        {
+            return None;
+        }
         funcs.push(PendingFuncMeta {
             arity,
             is_arrow: (flags & 1) != 0,
@@ -241,6 +255,9 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
             is_generator: (flags & 8) != 0,
             is_async: (flags & 16) != 0,
             has_direct_eval: (flags & 32) != 0,
+            fast_arity,
+            export_idx,
+            fast_export_idx,
             name,
         });
     }
@@ -325,6 +342,7 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
 
     Some(DecodedProgramMeta {
         funcs,
+        num_exports,
         const_strings,
         const_syms,
         const_shapes,

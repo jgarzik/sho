@@ -10,12 +10,12 @@
 use crate::ast::{AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, UnaryOp};
 use crate::value::{
     JsValue, TAG_OBJECT, TAG_STRING, TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS,
-    V_INT_LO, V_NULL, V_TAG_BASE,
+    V_INT_LO, V_NULL, V_TAG_BASE, V_UNDEFINED,
 };
 
 use super::capture::is_anonymous_fn_def;
 use super::expr::{binop_code, emit_math_unary_f64_op};
-use super::{FuncCompiler, P_RT, SymRef, VarStorage};
+use super::{ABRUPT_THROW, FuncCompiler, P_FAST_THIS, P_RT, SymRef, VarStorage};
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// Returns true if evaluating `expr` is guaranteed not to allocate on the
@@ -30,7 +30,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         wasm_local: Some(_),
                         tdz: false,
                         ..
-                    } | VarStorage::UnboxedInt { .. }
+                    } | VarStorage::FastParam { .. }
+                        | VarStorage::UnboxedInt { .. }
                         | VarStorage::UnboxedF64 { .. }
                 )
             ),
@@ -481,6 +482,26 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i64_const(V_NULL as i64);
                 Ok(())
             }
+            Expr::This if self.is_fast_reg && !self.uses_captured_this => {
+                self.body.local_get(P_FAST_THIS);
+                Ok(())
+            }
+            Expr::Conditional { test, cons, alt } => {
+                let res_loc = self.alloc_i64_temp();
+                self.compile_cond_i32(test)?;
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.compile_expr_i64(cons)?;
+                self.body.local_set(res_loc);
+                self.body.else_op();
+                self.compile_expr_i64(alt)?;
+                self.body.local_set(res_loc);
+                self.body.end();
+                self.wasm_depth -= 1;
+                self.body.local_get(res_loc);
+                self.free_i64_temp(res_loc);
+                Ok(())
+            }
             Expr::Ident(name) => {
                 if let Some(storage) = self.resolve_var(name) {
                     match storage {
@@ -491,6 +512,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             ..
                         } => {
                             self.emit_read_local_to_stack(name, slot, Some(loc), tdz);
+                            return Ok(());
+                        }
+                        VarStorage::FastParam { wasm_local, .. } => {
+                            self.body.local_get(wasm_local);
                             return Ok(());
                         }
                         VarStorage::UnboxedInt { wasm_local, .. } => {
@@ -602,10 +627,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.compile_expr_i64(lhs)?;
                 self.body.local_set(l_val);
                 if !self.expr_cannot_gc(rhs) && !self.expr_is_const_local(lhs) {
-                    let root = self.alloc_slot();
-                    self.body.local_get(self.l_faddr);
-                    self.body.local_get(l_val);
-                    self.body.i64_store(3, root * 8);
+                    self.emit_root_i64_across_gc(l_val);
                 }
                 self.compile_expr_i64(rhs)?;
                 self.body.local_set(r_val);
@@ -830,6 +852,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         _ => {}
                     }
                 }
+                let res_loc = self.alloc_i64_temp();
+                if self.try_emit_fast_reg_call_val(expr, callee, args, Some(res_loc))? {
+                    self.body.local_get(res_loc);
+                    self.free_i64_temp(res_loc);
+                    return Ok(());
+                }
+                self.free_i64_temp(res_loc);
                 let mark = self.save_temps();
                 let tmp = self.alloc_slot();
                 self.compile_expr(expr, tmp)?;
@@ -912,10 +941,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.compile_expr_i64(lhs)?;
                 self.body.local_set(l_val);
                 if !self.expr_cannot_gc(rhs) && !self.expr_is_const_local(lhs) {
-                    let root = self.alloc_slot();
-                    self.body.local_get(self.l_faddr);
-                    self.body.local_get(l_val);
-                    self.body.i64_store(3, root * 8);
+                    self.emit_root_i64_across_gc(l_val);
                 }
                 self.compile_expr_i64(rhs)?;
                 self.body.local_set(r_val);
@@ -1387,6 +1413,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     && let [CallArg::Expr(arg_expr)] = args.as_slice()
                 {
                     self.emit_array_push_fast_val(obj, prop, args, arg_expr, None)?;
+                    return Ok(());
+                }
+                if self.try_emit_fast_reg_call_val(expr, callee, args, None)? {
                     return Ok(());
                 }
             }
@@ -2013,6 +2042,315 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    /// Attempts to lower a non-optional `Expr::Call` directly in WASM `i64`
+    /// registers without `ShadowStack` argument/return marshaling:
+    /// 1. Direct static WASM `call_defined` for non-reassigned same-script
+    ///    functions (`function fib(n) ...`, `const f = (x) => ...`).
+    /// 2. Register-ABI `call_indirect` (`(rt, env, this, a0..a_{k-1}) -> i64`)
+    ///    for dynamic same-script closures and methods (`f(1)`, `o.step(k)`).
+    fn try_emit_fast_reg_call_val(
+        &mut self,
+        full_expr: &Expr,
+        callee: &Expr,
+        args: &[CallArg],
+        res_loc: Option<u32>,
+    ) -> Result<bool, String> {
+        if self.is_suspendable() || self.has_direct_eval || self.is_direct_eval {
+            return Ok(false);
+        }
+        // Only handle calls without spread arguments.
+        let mut expr_args: Vec<&Expr> = Vec::with_capacity(args.len());
+        for a in args {
+            let CallArg::Expr(e) = a else {
+                return Ok(false);
+            };
+            expr_args.push(e);
+        }
+
+        // Path 1: Direct static WASM `call_defined` to a statically known,
+        // non-reassigned same-script fast register-ABI function (`hops == 0`).
+        if let Expr::Ident(name) = callee
+            && let Some(info) = self.resolve_direct_fn(name)
+        {
+            let cur_env_depth = self.outer_envs.len() + self.local_envs.len();
+            if info.env_depth == 0 || info.env_depth == cur_env_depth {
+                let k = usize::from(info.param_count);
+                let mark = self.save_temps();
+                self.body.local_get(P_RT);
+                self.body.i32_load(2, crate::gc::RT_OFF_FAST_CALL_DISABLED);
+                self.body.i32_eqz();
+                self.body.if_void();
+                self.wasm_depth += 1;
+
+                let mut arg_locs = Vec::with_capacity(k);
+                for j in 0..k {
+                    let loc = self.alloc_i64_temp();
+                    if let Some(&arg_e) = expr_args.get(j) {
+                        self.compile_expr_i64(arg_e)?;
+                        self.body.local_set(loc);
+                        let later_can_gc =
+                            expr_args[j + 1..].iter().any(|e| !self.expr_cannot_gc(e));
+                        if later_can_gc && !self.expr_is_const_local(arg_e) {
+                            self.emit_root_i64_across_gc(loc);
+                        }
+                    } else {
+                        self.body.i64_const(V_UNDEFINED as i64);
+                        self.body.local_set(loc);
+                    }
+                    arg_locs.push(loc);
+                }
+                for &extra in expr_args.iter().skip(k) {
+                    self.compile_expr_discard(extra)?;
+                }
+
+                self.body.local_get(P_RT);
+                if info.env_depth == 0 {
+                    self.body.i32_const(-1);
+                } else {
+                    self.body.local_get(self.l_cur_env);
+                }
+                self.body.i64_const(V_UNDEFINED as i64);
+                for &loc in &arg_locs {
+                    self.body.local_get(loc);
+                }
+                self.body.call_defined(info.fast_wasm_fn_idx);
+                let out_loc = res_loc.unwrap_or(self.l_tmp_i64_a);
+                self.body.local_tee(out_loc);
+                self.body.i64_const(V_EMPTY as i64);
+                self.body.i64_eq();
+                self.body.if_void();
+                self.wasm_depth += 1;
+                self.body.i32_const(ABRUPT_THROW);
+                self.body.local_set(self.l_abrupt);
+                let target = self.nearest_unwind_depth();
+                self.body.br(self.wasm_depth - target);
+                self.body.end();
+                self.wasm_depth -= 1;
+
+                for loc in arg_locs.into_iter().rev() {
+                    self.free_i64_temp(loc);
+                }
+
+                self.body.else_op();
+                let mark_slow = self.save_temps();
+                let tmp = self.alloc_slot();
+                self.compile_expr(full_expr, tmp)?;
+                if let Some(dst_loc) = res_loc {
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_load(3, tmp * 8);
+                    self.body.local_set(dst_loc);
+                }
+                self.restore_temps(mark_slow);
+
+                self.body.end();
+                self.wasm_depth -= 1;
+                self.restore_temps(mark);
+                return Ok(true);
+            }
+        }
+
+        // Path 2: Register-ABI `call_indirect` for dynamic calls with `argc <= 3`.
+        let argc = expr_args.len();
+        if argc > 3 {
+            return Ok(false);
+        }
+        // Preserve direct `eval(...)` syntax and super/optional/computed/private member calls.
+        if matches!(callee, Expr::Ident(s) if s == "eval") {
+            return Ok(false);
+        }
+        let member_named = match callee {
+            Expr::Member {
+                obj,
+                prop: MemberProp::Named(prop_name),
+                optional: false,
+            } => Some((obj.as_ref(), prop_name.as_str())),
+            Expr::Member { .. } | Expr::SuperMember(_) => return Ok(false),
+            _ => None,
+        };
+
+        self.mc.wasm.enable_table_import();
+        let mark = self.save_temps();
+        let this_loc = self.alloc_i64_temp();
+        let callee_loc = self.alloc_i64_temp();
+        let mut arg_locs = Vec::with_capacity(argc);
+        let args_can_gc = expr_args.iter().any(|e| !self.expr_cannot_gc(e));
+
+        let callee_rooted = if let Some((obj_expr, prop_name)) = member_named {
+            let sym = self.mc.intern_sym(prop_name);
+            self.compile_expr_i64(obj_expr)?;
+            self.body.local_set(this_loc);
+            if !self.expr_is_const_local(obj_expr) {
+                self.emit_root_i64_across_gc(this_loc);
+            }
+            self.emit_get_prop_ic_val(this_loc, sym, callee_loc);
+            if args_can_gc {
+                self.emit_root_i64_across_gc(callee_loc);
+            }
+            args_can_gc
+        } else {
+            let is_const = self.expr_is_const_local(callee);
+            self.compile_expr_i64(callee)?;
+            self.body.local_set(callee_loc);
+            if !is_const && args_can_gc {
+                self.emit_root_i64_across_gc(callee_loc);
+            }
+            self.body.i64_const(V_UNDEFINED as i64);
+            self.body.local_set(this_loc);
+            is_const || args_can_gc
+        };
+
+        for (j, &arg_e) in expr_args.iter().enumerate() {
+            let loc = self.alloc_i64_temp();
+            self.compile_expr_i64(arg_e)?;
+            self.body.local_set(loc);
+            let later_can_gc = expr_args[j + 1..].iter().any(|e| !self.expr_cannot_gc(e));
+            if later_can_gc && !self.expr_is_const_local(arg_e) {
+                self.emit_root_i64_across_gc(loc);
+            }
+            arg_locs.push(loc);
+        }
+
+        self.body.block_void();
+        self.wasm_depth += 1;
+
+        // 1. Check `rt.fast_call_disabled == 0 && hi32(callee_loc) == TAG_OBJECT`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_FAST_CALL_DISABLED);
+        self.body.i32_eqz();
+        self.body.local_get(callee_loc);
+        self.body.i64_const(32);
+        self.body.i64_shr_u();
+        self.body.i32_wrap_i64();
+        self.body.i32_const(TAG_OBJECT as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + ((callee_loc as i32) << OBJ_SLOT_SHIFT)`.
+        self.body.local_get(P_RT);
+        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.local_get(callee_loc);
+        self.body.i32_wrap_i64();
+        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
+        self.body.i32_shl();
+        self.body.i32_add();
+        self.body.local_tee(self.l_tmp_i32_a);
+
+        // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && script_id == MY_SCRIPT && fast_arity == argc`.
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
+        self.body.i32_const(crate::gc::OBJ_KIND_FUNCTION as i32);
+        self.body.i32_eq();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
+        self.body.i32_eqz();
+        self.body.i32_and();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
+        self.body.i32_const(self.mc.script_id as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FAST_ARITY);
+        self.body.i32_const(argc as i32);
+        self.body.i32_eq();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        // Keep `callee_loc` (and its captured `JsEnv`) GC-rooted if not already rooted
+        // and the callee carries a live environment (`env_raw != u32::MAX`).
+        let mut env_loaded = false;
+        if !callee_rooted {
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
+            self.body.local_tee(self.l_tmp_i32_b);
+            self.body.i32_const(-1);
+            self.body.i32_ne();
+            self.body.if_void();
+            self.wasm_depth += 1;
+            self.emit_root_i64_across_gc(callee_loc);
+            self.body.end();
+            self.wasm_depth -= 1;
+            env_loaded = true;
+        }
+
+        // 4. Direct register-ABI `call_indirect` into `$fn_fast`!
+        self.body.local_get(P_RT);
+        if env_loaded {
+            self.body.local_get(self.l_tmp_i32_b);
+        } else {
+            self.body.local_get(self.l_tmp_i32_a);
+            self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
+        }
+        self.body.local_get(this_loc);
+        for &loc in &arg_locs {
+            self.body.local_get(loc);
+        }
+        self.body.local_get(self.l_tmp_i32_a);
+        self.body.i32_load(2, crate::gc::OBJ_OFF_FN_FAST_TABLE_SLOT);
+        self.body.call_indirect(self.mc.fast_reg_types[argc], 0);
+        let out_loc = res_loc.unwrap_or(self.l_tmp_i64_a);
+        self.body.local_tee(out_loc);
+        self.body.i64_const(V_EMPTY as i64);
+        self.body.i64_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.local_set(self.l_abrupt);
+        let target = self.nearest_unwind_depth();
+        self.body.br(self.wasm_depth - target);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.br(2); // exit fast-arity if (0), tag if (1), $done (2)
+
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // Cold fallback: materialize ShadowStack slots for already-evaluated
+        // callee/this/args and dispatch via `emit_call_fast` -> `js_rt_call`.
+        let mark_slow = self.save_temps();
+        let callee_slot = self.alloc_slot();
+        let this_slot = self.alloc_slot();
+        let args_base = if argc > 0 {
+            self.alloc_temp_block(argc as u32)
+        } else {
+            self.alloc_slot()
+        };
+        let dst_slot = self.alloc_slot();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(callee_loc);
+        self.body.i64_store(3, callee_slot * 8);
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(this_loc);
+        self.body.i64_store(3, this_slot * 8);
+        for (j, &loc) in arg_locs.iter().enumerate() {
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(loc);
+            self.body.i64_store(3, (args_base + j as u32) * 8);
+        }
+        self.emit_call_fast(callee_slot, this_slot, args_base, argc as u32, dst_slot);
+        if let Some(dst_loc) = res_loc {
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, dst_slot * 8);
+            self.body.local_set(dst_loc);
+        }
+        self.restore_temps(mark_slow);
+
+        self.body.end(); // $done
+        self.wasm_depth -= 1;
+
+        for loc in arg_locs.into_iter().rev() {
+            self.free_i64_temp(loc);
+        }
+        self.free_i64_temp(callee_loc);
+        self.free_i64_temp(this_loc);
+        self.restore_temps(mark);
+        Ok(true)
+    }
+
     /// Emits an inline `call_indirect` fast path for same-script compiled JS
     /// functions (zero `js_rt_call` ABI overhead), falling back to `js_rt_call`
     /// while dynamic scripts await Tier-2 promotion, inside `new` constructors,
@@ -2363,35 +2701,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.br(2);
         self.body.end();
 
-        // 4b. Polymorphic / prototype-chain / compiled-getter helper.
+        // 4b. Register-passing polymorphic / prototype-chain / compiled-getter helper
+        //     (zero `ShadowStack` slots allocated on own-data, proto-data, or fast getter hit!).
         if !self.is_suspendable() {
             let poly_fn = self.mc.ensure_ic_get_poly();
-            let mark_poly = self.save_temps();
-            let obj_slot = self.alloc_slot();
-            let dst_slot = self.alloc_slot();
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(obj_val);
-            self.body.i64_store(3, obj_slot * 8);
             self.body.local_get(P_RT);
             self.body.local_get(self.l_ic_base);
             self.body.i32_const(ic_off as i32);
             self.body.i32_add();
-            self.emit_abs_slot(obj_slot);
-            self.emit_abs_slot(dst_slot);
+            self.body.local_get(obj_val);
             self.body.call_defined(poly_fn);
-            self.body.local_tee(self.l_tmp_i32_b);
-            self.body.i32_eqz();
-            self.body.if_void();
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, dst_slot * 8);
-            self.body.local_set(res_loc);
-            self.body.br(2); // exits inner if (0), outer if (1), $done (2)
-            self.body.end();
-            self.body.local_get(self.l_tmp_i32_b);
-            self.body.i32_const(1);
-            self.body.i32_eq();
+            self.body.local_tee(res_loc);
+            self.body.i64_const(super::V_POLY_THROW as i64);
+            self.body.i64_eq();
             self.emit_check_throw();
-            self.restore_temps(mark_poly);
+            self.body.local_get(res_loc);
+            self.body.i64_const(V_EMPTY as i64);
+            self.body.i64_ne();
+            self.body.br_if(1); // hit! exits outer if (0) -> $done (1)
         }
 
         self.body.end(); // outer if

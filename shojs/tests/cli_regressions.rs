@@ -2964,3 +2964,193 @@ console.log('T5G_FAST_BUILTINS_OK');
         "T5G_FAST_BUILTINS_OK\n"
     );
 }
+
+#[test]
+fn track5h_fast_reg_abi_direct_calls_and_lazy_frame_invariants() {
+    let dir = TempDir::new("shojs_t5h");
+    let script = dir.path().join("t5h.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert');
+
+// 1. Direct static recursion, mutual recursion, `const` arrow/fn direct calls, and shadowing.
+function testDirectAndShadowing() {
+  function fib(n) {
+    return n <= 1 ? n : fib(n - 1) + fib(n - 2);
+  }
+  function isEven(n) {
+    return n === 0 ? true : isOdd(n - 1);
+  }
+  function isOdd(n) {
+    return n === 0 ? false : isEven(n - 1);
+  }
+  const add3 = (a, b, c) => a + b + c;
+  assert.strictEqual(fib(15), 610);
+  assert.strictEqual(isEven(20), true);
+  assert.strictEqual(isOdd(21), true);
+  assert.strictEqual(add3(10, 20, 30), 60);
+
+  // Missing and extra args on direct static calls (side effects of extra args preserved).
+  let extraSide = 0;
+  function pair(a, b) { return [a, b]; }
+  assert.deepStrictEqual(pair(7), [7, undefined]);
+  assert.deepStrictEqual(pair(1, 2, (extraSide = 99)), [1, 2]);
+  assert.strictEqual(extraSide, 99);
+
+  // Lexical block and parameter shadowing must override direct static binding.
+  {
+    let fib = (x) => x * 100;
+    assert.strictEqual(fib(4), 400);
+  }
+  function withParamShadow(fib) {
+    return fib(5);
+  }
+  assert.strictEqual(withParamShadow((x) => x + 10), 15);
+  assert.strictEqual(fib(10), 55);
+}
+testDirectAndShadowing();
+
+// 2. Reassigned function declaration must NOT be statically devirtualized.
+function testReassignedFunc() {
+  function f(x) { return x + 1; }
+  assert.strictEqual(f(10), 11);
+  f = (x) => x * 10;
+  assert.strictEqual(f(10), 100);
+}
+testReassignedFunc();
+
+// 3. Lazy-frame GC rooting stress: GC-ref parameters + GC-ref return values across recursive calls.
+function testLazyFrameGcRooting() {
+  function treeStr(n) {
+    if (n <= 1) {
+      let s = '';
+      for (let i = 0; i < 8; i++) s += 'ab';
+      return { tag: s, v: n };
+    }
+    const l = treeStr(n - 1);
+    const r = treeStr(n - 2);
+    return { tag: l.tag.slice(0, 8) + r.tag.slice(0, 8), v: l.v + r.v };
+  }
+  const res = treeStr(11);
+  assert.strictEqual(res.tag.length, 16);
+  assert.strictEqual(res.v, 89);
+
+  // Lazy-frame function called with object valueOf triggering GC mid-evaluation.
+  function fibObj(n) {
+    return n <= 1 ? +n : fibObj(n - 1) + fibObj(n - 2);
+  }
+  let allocs = [];
+  const boxed = {
+    valueOf() {
+      for (let i = 0; i < 100; i++) allocs.push({ i, s: 'gc_' + i });
+      allocs = [];
+      return 6;
+    }
+  };
+  assert.strictEqual(fibObj(boxed), 8);
+}
+testLazyFrameGcRooting();
+
+// 4. Stack overflow protection on direct static recursion.
+function testStackOverflow() {
+  function inf(n) { return inf(n + 1); }
+  assert.throws(() => inf(0), RangeError);
+}
+testStackOverflow();
+
+// 5. Indirect register-ABI calls: closures, wrong-arity fallback, non-callable throws, and evaluation order.
+function mkCounter(start) {
+  let acc = start;
+  return (x) => { acc += x; return acc; };
+}
+const inc = mkCounter(10);
+assert.strictEqual(inc(5), 15);
+assert.strictEqual(inc(3), 18);
+// Wrong-arity indirect call falls back cleanly to standard ABI thunk.
+assert.strictEqual(Number.isNaN(inc()), true);
+let extraArgRan = 0;
+const inc2 = mkCounter(1);
+assert.strictEqual(inc2(4, (extraArgRan = 1)), 5);
+assert.strictEqual(extraArgRan, 1);
+// Non-callable throws TypeError.
+const notFn = 42;
+assert.throws(() => notFn(1), TypeError);
+// Null member call throws BEFORE evaluating arguments (ECMA-262 order).
+let argEvaluated = false;
+const nul = null;
+assert.throws(() => nul.foo((argEvaluated = true)), TypeError);
+assert.strictEqual(argEvaluated, false);
+
+// 6. Class constructors still require `new`; polymorphic fast getters handle throw & self-deletion.
+class CtorCheck {
+  constructor(x) { this.x = x; }
+  get v() {
+    if (this.x < 0) throw new RangeError('neg');
+    return this.x + 1;
+  }
+  step(k) { return this.v + k; }
+}
+assert.throws(() => CtorCheck(1), TypeError);
+const objs = [
+  new CtorCheck(1),
+  { x: 2, a: 1, __proto__: CtorCheck.prototype },
+  { b: 2, x: 3, __proto__: CtorCheck.prototype },
+  { c: 3, x: -5, __proto__: CtorCheck.prototype },
+];
+assert.strictEqual(objs[0].step(10), 12);
+assert.strictEqual(objs[1].step(10), 13);
+assert.strictEqual(objs[2].step(10), 14);
+assert.throws(() => objs[3].step(10), RangeError);
+
+// Self-deleting getter on prototype.
+const delProto = {
+  get boom() {
+    delete delProto.boom;
+    return 777;
+  }
+};
+const delObj = Object.create(delProto);
+assert.strictEqual(delObj.boom, 777);
+assert.strictEqual(delObj.boom, undefined);
+
+// 7. `finally { break; }` return override inside fast-reg function.
+function fastFinallyBreak(x) {
+  while (true) {
+    try { return x + 1; } finally { break; }
+  }
+}
+assert.strictEqual(fastFinallyBreak(10), undefined);
+
+// 8. `new.target` isolation when a constructor calls a direct-call helper.
+function testNewTargetIsolation() {
+  function readNewTarget() { return new.target; }
+  function helper(x) { return readNewTarget() === undefined ? x + 1 : -1; }
+  function MyCtor(x) {
+    this.nt = new.target === MyCtor;
+    this.v = helper(x);
+  }
+  const inst = new MyCtor(41);
+  assert.strictEqual(inst.nt, true);
+  assert.strictEqual(inst.v, 42);
+}
+testNewTargetIsolation();
+
+console.log('T5H_FAST_REG_CALL_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5h_fast_reg_abi_direct_calls_and_lazy_frame_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "T5H_FAST_REG_CALL_OK\n"
+    );
+}

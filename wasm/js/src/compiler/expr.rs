@@ -109,6 +109,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Expr::This => {
                 if self.uses_captured_this {
                     self.emit_var_get("$this", dst)
+                } else if self.is_fast_reg {
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(super::P_FAST_THIS);
+                    self.body.i64_store(3, dst * 8);
+                    Ok(())
                 } else if self.is_suspendable() {
                     self.emit_copy_rel_to_rel(self.gen_this_slot, dst);
                     Ok(())
@@ -494,9 +499,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Function(func) => {
                 let env_snap = self.all_envs_snapshot();
-                let child = self
-                    .mc
-                    .compile_nested_function(func, &env_snap, true, true)?;
+                let direct_snap = self.all_direct_fns_snapshot();
+                let child = self.mc.compile_nested_function_full(
+                    func,
+                    &env_snap,
+                    &direct_snap,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    None,
+                )?;
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
                 self.body.i32_const(self.mc.script_id as i32);
@@ -508,13 +522,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             Expr::Arrow(func) => {
                 let env_snap = self.all_envs_snapshot();
-                let child = self.mc.compile_nested_function_ex(
+                let direct_snap = self.all_direct_fns_snapshot();
+                let child = self.mc.compile_nested_function_full(
                     func,
                     &env_snap,
+                    &direct_snap,
                     false,
                     false,
                     self.in_static_class_member,
                     false,
+                    false,
+                    None,
                 )?;
                 let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
                 self.body.local_get(P_RT);
@@ -1320,13 +1338,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             &default_ctor
         };
         let env_snap = self.all_envs_snapshot();
-        let ctor_idx = self.mc.compile_nested_function_ex(
+        let direct_snap = self.all_direct_fns_snapshot();
+        let ctor_idx = self.mc.compile_nested_function_full(
             ctor_node,
             &env_snap,
+            &direct_snap,
             true,
             false,
             false,
             !has_super && needs_instance_init,
+            true,
+            None,
         )?;
         let f_mk = self.mc.import_fn("js_rt_make_closure", 5, false);
         self.body.local_get(P_RT);

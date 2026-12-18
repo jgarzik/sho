@@ -48,6 +48,8 @@ pub type DirectEvalCompilerFn =
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledFuncMeta {
     pub table_slot: u32,
+    pub fast_table_slot: u32,
+    pub fast_arity: u8,
     pub arity: u32,
     pub is_arrow: bool,
     pub is_constructor: bool,
@@ -2070,9 +2072,11 @@ impl Runtime {
                 script_id,
                 table_slot: meta.table_slot,
                 env_raw: env.map_or(u32::MAX, |r| r.0),
-                arity: meta.arity,
-                name: meta.name_sym,
+                fast_table_slot: meta.fast_table_slot,
+                arity: meta.arity.min(u32::from(u16::MAX)) as u16,
+                fast_arity: meta.fast_arity,
                 flags,
+                name: meta.name_sym,
             }),
         );
         if meta.is_generator {
@@ -2132,6 +2136,8 @@ impl Runtime {
         let name_str = self.heap.alloc_string(name.to_owned());
         let meta = CompiledFuncMeta {
             table_slot,
+            fast_table_slot: u32::MAX,
+            fast_arity: 0xFF,
             arity,
             is_arrow,
             is_constructor,

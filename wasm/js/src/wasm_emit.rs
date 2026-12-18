@@ -251,8 +251,16 @@ impl FuncBody {
         self.op(0x49);
     }
 
+    pub fn i32_gt_u(&mut self) {
+        self.op(0x4B);
+    }
+
     pub fn i32_le_u(&mut self) {
         self.op(0x4D);
+    }
+
+    pub fn i32_ge_u(&mut self) {
+        self.op(0x4F);
     }
 
     pub fn i32_add(&mut self) {
@@ -534,6 +542,13 @@ impl WasmModuleBuilder {
         let idx = self.import_funcs.len() as u32;
         self.import_funcs.push((name.to_owned(), type_idx));
         idx
+    }
+
+    pub fn export_count(&self) -> u32 {
+        self.defined_funcs
+            .iter()
+            .filter(|(name, _, _)| !name.is_empty())
+            .count() as u32
     }
 
     pub fn reserve_defined_func(&mut self, export_name: String, type_idx: u32) -> usize {
