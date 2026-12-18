@@ -28,7 +28,7 @@ use crate::trap::TrapSite;
 use crate::validate::ValidatedModule;
 
 use self::thunks::{
-    emit_clif_to_t1_tramp, emit_fuel_tramp_clif, emit_t1_import_stub_bytes,
+    emit_clif_import_stub, emit_clif_to_t1_tramp, emit_fuel_tramp_clif, emit_t1_import_stub_bytes,
     emit_t1_to_clif_fast_thunk, emit_t1_to_clif_general_thunk, uses_fast_t1_to_clif_thunk,
 };
 use self::translate::{
@@ -303,8 +303,18 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
 
     for (import_idx, slot) in clif_body_offsets.iter_mut().enumerate().take(num_imported) {
         let ft = validated.func_type(import_idx as u32);
-        pb.ctx.func = build_import_stub_ir(import_idx as u32, ft, &mut fb_ctx, frontend_config);
-        *slot = pb.emit_clif_func()?;
+        if let Some((stub_bytes, patch_rel)) = emit_clif_import_stub(import_idx as u32, ft) {
+            let stub_off = pb.emit_raw(&stub_bytes)?;
+            pb.relocs.push(PendingReloc {
+                site_off: stub_off + patch_rel,
+                addend: -4,
+                target: RelocTargetId::ClifToT1,
+            });
+            *slot = stub_off;
+        } else {
+            pb.ctx.func = build_import_stub_ir(import_idx as u32, ft, &mut fb_ctx, frontend_config);
+            *slot = pb.emit_clif_func()?;
+        }
     }
 
     for local_idx in 0..num_local {
@@ -917,6 +927,154 @@ mod tests {
             (499..=505).contains(&fstore.fuel_consumed()),
             "leaf loop trapping on fcvt must charge exact loop fuel (~499 back-edges) without forfeiting budget, consumed={}",
             fstore.fuel_consumed()
+        );
+    }
+
+    #[test]
+    fn hand_emitted_clif_import_stubs_dispatch_clif_t1_host_and_fallback() {
+        // Exercises all 3 dispatch paths in `emit_clif_import_stub` (Cranelift fast
+        // tail-jump, T1 slow path, Host slow path including trap + mixed scalar args)
+        // plus the >5-int fallback to `build_import_stub_ir`.
+        let callee_wat = r#"
+        (module
+          (func (export "mix_f64") (param i32 i64 f32 f64 i32) (result f64)
+            (f64.add
+              (f64.add (f64.convert_i32_u (local.get 0)) (f64.convert_i64_s (local.get 1)))
+              (f64.add
+                (f64.promote_f32 (local.get 2))
+                (f64.add (local.get 3) (f64.convert_i32_u (local.get 4))))))
+          (func (export "ret_f32") (param i32 f32) (result f32)
+            (f32.add (f32.convert_i32_s (local.get 0)) (local.get 1)))
+          (func (export "ret_void") (param i32))
+          (func (export "six_ints") (param i32 i32 i32 i32 i32 i32) (result i32)
+            (i32.add
+              (i32.add (i32.add (local.get 0) (local.get 1)) (i32.add (local.get 2) (local.get 3)))
+              (i32.add (local.get 4) (local.get 5)))))
+        "#;
+        let caller_wat = r#"
+        (module
+          (import "clif" "mix_f64" (func $c_mix (param i32 i64 f32 f64 i32) (result f64)))
+          (import "t1" "mix_f64" (func $t_mix (param i32 i64 f32 f64 i32) (result f64)))
+          (import "t1" "ret_f32" (func $t_f32 (param i32 f32) (result f32)))
+          (import "t1" "ret_void" (func $t_void (param i32)))
+          (import "host" "mix_f64" (func $h_mix (param i32 i64 f32 f64 i32) (result f64)))
+          (import "host" "ret_i64" (func $h_i64 (param i32 f64) (result i64)))
+          (import "host" "trap_fn" (func $h_trap (param i32) (result i32)))
+          (import "clif" "six_ints" (func $c_six (param i32 i32 i32 i32 i32 i32) (result i32)))
+          (func (export "call_clif") (param i32 i64 f32 f64 i32) (result f64)
+            (call $c_mix (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))
+          (func (export "tail_clif") (param i32 i64 f32 f64 i32) (result f64)
+            (return_call $c_mix (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)))
+          (func (export "call_t1") (param i32 i64 f32 f64 i32) (result f64)
+            (call $t_void (local.get 0))
+            (f64.add
+              (call $t_mix (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4))
+              (f64.promote_f32 (call $t_f32 (local.get 0) (local.get 2)))))
+          (func (export "call_host") (param i32 i64 f32 f64 i32) (result f64)
+            (f64.add
+              (call $h_mix (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4))
+              (f64.convert_i64_s (call $h_i64 (local.get 0) (local.get 3)))))
+          (func (export "call_host_trap") (param i32) (result i32)
+            (call $h_trap (local.get 0)))
+          (func (export "call_six") (param i32) (result i32)
+            (call $c_six (local.get 0) (i32.const 2) (i32.const 3) (i32.const 4) (i32.const 5) (i32.const 6))))
+        "#;
+        let callee_clif = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&wat_bytes(callee_wat)).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+        let callee_t1 = CompiledModule::compile(
+            validate_module(decode_module(&wat_bytes(callee_wat)).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let caller_clif = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&wat_bytes(caller_wat)).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+
+        let mut store = Store::new(InstanceConfig::default());
+        let clif_id = store.instantiate(callee_clif, &Imports::new()).unwrap();
+        let t1_id = store.instantiate(callee_t1, &Imports::new()).unwrap();
+
+        let mut imps = Imports::new();
+        imps.add_instance("clif", &store, clif_id);
+        imps.add_instance("t1", &store, t1_id);
+        imps.add_func(
+            "host",
+            "mix_f64",
+            vec![
+                ValType::I32,
+                ValType::I64,
+                ValType::F32,
+                ValType::F64,
+                ValType::I32,
+            ],
+            vec![ValType::F64],
+            |_ctx, args, rets| {
+                let sum = f64::from(args[0].as_i32().unwrap() as u32)
+                    + (args[1].as_i64().unwrap() as f64)
+                    + f64::from(args[2].as_f32().unwrap())
+                    + args[3].as_f64().unwrap()
+                    + f64::from(args[4].as_i32().unwrap() as u32);
+                rets[0] = Val::F64(sum);
+                Ok(())
+            },
+        );
+        imps.add_func(
+            "host",
+            "ret_i64",
+            vec![ValType::I32, ValType::F64],
+            vec![ValType::I64],
+            |_ctx, args, rets| {
+                let v = i64::from(args[0].as_i32().unwrap()) + (args[1].as_f64().unwrap() as i64);
+                rets[0] = Val::I64(v);
+                Ok(())
+            },
+        );
+        imps.add_func(
+            "host",
+            "trap_fn",
+            vec![ValType::I32],
+            vec![ValType::I32],
+            |_ctx, _args, _rets| Err(crate::runtime::HostError::new("boom")),
+        );
+
+        let caller_id = store.instantiate(caller_clif, &imps).unwrap();
+        // Use a negative i32 (`-1i32` = `u32::MAX`) to prove `i32` zero-extension
+        // in the hand-emitted slow path (`u32::MAX` instead of sign-extended garbage).
+        let args = [
+            Val::I32(-1),
+            Val::I64(100),
+            Val::F32(1.5),
+            Val::F64(2.25),
+            Val::I32(7),
+        ];
+        let expected_mix = f64::from(u32::MAX) + 100.0 + 1.5 + 2.25 + 7.0;
+        assert_eq!(
+            store.call(caller_id, "call_clif", &args).unwrap(),
+            vec![Val::F64(expected_mix)]
+        );
+        assert_eq!(
+            store.call(caller_id, "tail_clif", &args).unwrap(),
+            vec![Val::F64(expected_mix)]
+        );
+        assert_eq!(
+            store.call(caller_id, "call_t1", &args).unwrap(),
+            vec![Val::F64(expected_mix + f64::from(-1.0f32 + 1.5f32))]
+        );
+        assert_eq!(
+            store.call(caller_id, "call_host", &args).unwrap(),
+            vec![Val::F64(expected_mix + (-1 + 2) as f64)]
+        );
+        assert!(matches!(
+            store.call(caller_id, "call_host_trap", &[Val::I32(0)]),
+            Err(crate::runtime::LinkError::Trap(Trap::HostError(_)))
+        ));
+        assert_eq!(
+            store.call(caller_id, "call_six", &[Val::I32(10)]).unwrap(),
+            vec![Val::I32(30)]
         );
     }
 }

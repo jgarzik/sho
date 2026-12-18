@@ -5,8 +5,8 @@ use std::mem::offset_of;
 
 use crate::binary::{FuncType, ValType};
 use crate::compile::emit_import_stub;
-use crate::runtime::{RuntimeHelpers, StoreRuntime, VmCtx};
-use crate::x64::{Asm, Reg, Xmm};
+use crate::runtime::{ResolvedFunc, RuntimeHelpers, StoreRuntime, VmCtx};
+use crate::x64::{Asm, Cc, Reg, Xmm};
 
 /// Baseline T1 scalar argument registers (first 6 parameters).
 const T1_ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
@@ -56,6 +56,14 @@ pub(super) fn uses_fast_t1_to_clif_thunk(ft: &FuncType) -> bool {
     if ft.results.len() > 1 {
         return false;
     }
+    if ft.results.first().is_some_and(|ty| {
+        !matches!(
+            ty,
+            ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64
+        )
+    }) {
+        return false;
+    }
     let mut ints = 0usize;
     let mut flts = 0usize;
     for &ty in &ft.params {
@@ -66,6 +74,174 @@ pub(super) fn uses_fast_t1_to_clif_thunk(ft: &FuncType) -> bool {
         }
     }
     ints <= CLIF_INT_REGS.len() && flts <= CLIF_FLT_REGS.len()
+}
+
+/// Emits a 100% PIC Cranelift `CallConv::Tail` import dispatcher stub for
+/// `import_idx` when `ft` satisfies [`uses_fast_t1_to_clif_thunk`] (no stack
+/// arguments, at most one scalar result), bypassing Cranelift IR/egraph/regalloc2.
+///
+/// Fast path (Cranelift->Cranelift) is a 6-instruction zero-frame tail jump;
+/// slow path handles T1 WASM callees (`clif_to_t1_tramp`) and host callbacks
+/// (`helpers.call_host`). Returns `Some((bytes, clif_to_t1_patch_off))` on
+/// success, or `None` when the signature or offset requires `build_import_stub_ir`.
+pub(super) fn emit_clif_import_stub(import_idx: u32, ft: &FuncType) -> Option<(Vec<u8>, usize)> {
+    if !uses_fast_t1_to_clif_thunk(ft) {
+        return None;
+    }
+    let rf_size = std::mem::size_of::<ResolvedFunc>();
+    let base_bytes = (import_idx as usize).checked_mul(rf_size)?;
+    // Verify `base_off + any field offset` fits in `i32`.
+    let _end = i32::try_from(base_bytes.checked_add(rf_size)?).ok()?;
+    let base_off = base_bytes as i32;
+
+    let mut asm = Asm::with_capacity(160);
+    let slow_lbl = asm.label();
+    let host_lbl = asm.label();
+    let done_lbl = asm.label();
+
+    // Fast path: Cranelift -> Cranelift tail jump (zero stack frame).
+    // Entry: `rdi = vmctx`, `rsi..r9` = int args, `xmm0..xmm7` = float args,
+    // `rsp % 16 == 8`.
+    asm.load64(Reg::R10, Reg::Rdi, offset_of!(VmCtx, import_targets) as i32);
+    asm.load64(
+        Reg::Rax,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, clif_entry_ptr) as i32,
+    );
+    asm.test_rr64(Reg::Rax, Reg::Rax);
+    asm.jcc(Cc::E, slow_lbl);
+    asm.load64(
+        Reg::Rdi,
+        Reg::R10,
+        base_off + offset_of!(ResolvedFunc, vmctx) as i32,
+    );
+    asm.jmp_r(Reg::Rax);
+
+    // Slow path: Cranelift -> T1 WASM or Host callback.
+    // Entry `rsp % 16 == 8`. `push rbp` (0) + `push rbx` (8) + `push r12` (0)
+    // yields 16-byte stack alignment (`rsp % 16 == 0`) for System V calls.
+    asm.bind(slow_lbl);
+    asm.push(Reg::Rbp);
+    asm.mov_rr64(Reg::Rbp, Reg::Rsp);
+    asm.push(Reg::Rbx);
+    asm.push(Reg::R12);
+    asm.mov_rr64(Reg::Rbx, Reg::Rdi);
+    if base_off == 0 {
+        asm.mov_rr64(Reg::R12, Reg::R10);
+    } else {
+        asm.lea_mem(Reg::R12, Reg::R10, base_off);
+    }
+
+    // Spill register parameters into `store_rt.call_args[0..N]` (`ValSlot`s).
+    if !ft.params.is_empty() {
+        asm.load64(Reg::R10, Reg::Rbx, offset_of!(VmCtx, store_rt) as i32);
+        asm.load64(
+            Reg::R10,
+            Reg::R10,
+            offset_of!(StoreRuntime, call_args) as i32,
+        );
+        let mut int_idx = 0usize;
+        let mut flt_idx = 0usize;
+        for (param_idx, &ty) in ft.params.iter().enumerate() {
+            let slot_off = (param_idx as i32) * VAL_SLOT_BYTES;
+            match ty {
+                ValType::I32 => {
+                    // Zero-extend 32-bit arg (upper 32 bits in CallConv::Tail may be undef).
+                    asm.mov_rr32(Reg::Rax, CLIF_INT_REGS[int_idx]);
+                    asm.store64(Reg::R10, slot_off, Reg::Rax);
+                    int_idx += 1;
+                }
+                ValType::I64 => {
+                    asm.store64(Reg::R10, slot_off, CLIF_INT_REGS[int_idx]);
+                    int_idx += 1;
+                }
+                ValType::F32 => {
+                    asm.movd_rx(Reg::Rax, CLIF_FLT_REGS[flt_idx]);
+                    asm.store64(Reg::R10, slot_off, Reg::Rax);
+                    flt_idx += 1;
+                }
+                ValType::F64 => {
+                    asm.movq_rx(Reg::Rax, CLIF_FLT_REGS[flt_idx]);
+                    asm.store64(Reg::R10, slot_off, Reg::Rax);
+                    flt_idx += 1;
+                }
+                _ => unreachable!("fast import stub only accepts i32/i64/f32/f64"),
+            }
+        }
+    }
+
+    // Branch on `callee_vmctx != 0` (T1 WASM) vs `0` (Host callback).
+    asm.load64(Reg::Rdi, Reg::R12, offset_of!(ResolvedFunc, vmctx) as i32);
+    asm.test_rr64(Reg::Rdi, Reg::Rdi);
+    asm.jcc(Cc::E, host_lbl);
+
+    // T1 WASM callee: `clif_to_t1_tramp(rdi = callee_vmctx, rsi = entry_ptr, rdx = mem0_base)`.
+    asm.load64(
+        Reg::Rsi,
+        Reg::R12,
+        offset_of!(ResolvedFunc, entry_ptr) as i32,
+    );
+    asm.load64(
+        Reg::Rdx,
+        Reg::R12,
+        offset_of!(ResolvedFunc, mem0_base) as i32,
+    );
+    let clif_to_t1_patch_off = asm.call_rel32_placeholder();
+    asm.jmp(done_lbl);
+
+    // Host callback: `helpers.call_host(rdi = vmctx, esi = func_addr, rdx = prev_fp, rcx = ra, r8d = 1)`.
+    asm.bind(host_lbl);
+    asm.mov_rr64(Reg::Rdi, Reg::Rbx);
+    asm.load32(
+        Reg::Rsi,
+        Reg::R12,
+        offset_of!(ResolvedFunc, func_addr) as i32,
+    );
+    asm.load64(Reg::Rdx, Reg::Rbp, 0);
+    asm.load64(Reg::Rcx, Reg::Rbp, 8);
+    asm.mov_ri32(Reg::R8, 1);
+    asm.load64(Reg::Rax, Reg::Rbx, offset_of!(VmCtx, helpers) as i32);
+    asm.load64(
+        Reg::Rax,
+        Reg::Rax,
+        offset_of!(RuntimeHelpers, call_host) as i32,
+    );
+    asm.call_r(Reg::Rax);
+
+    // Reload scalar return value from `store_rt.call_rets[0]` (fresh load in case
+    // re-entrant instantiation grew `Store::call_rets`).
+    asm.bind(done_lbl);
+    if let Some(&ret_ty) = ft.results.first() {
+        asm.load64(Reg::R10, Reg::Rbx, offset_of!(VmCtx, store_rt) as i32);
+        asm.load64(
+            Reg::R10,
+            Reg::R10,
+            offset_of!(StoreRuntime, call_rets) as i32,
+        );
+        match ret_ty {
+            ValType::I32 => asm.load32(Reg::Rax, Reg::R10, 0),
+            ValType::I64 => asm.load64(Reg::Rax, Reg::R10, 0),
+            ValType::F32 => {
+                asm.load32(Reg::Rax, Reg::R10, 0);
+                asm.movd_xr(Xmm::Xmm0, Reg::Rax);
+            }
+            ValType::F64 => {
+                asm.load64(Reg::Rax, Reg::R10, 0);
+                asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            }
+            _ => unreachable!("fast import stub only accepts scalar results"),
+        }
+    }
+
+    asm.pop(Reg::R12);
+    asm.pop(Reg::Rbx);
+    asm.pop(Reg::Rbp);
+    asm.ret();
+
+    let bytes = asm
+        .try_into_bytes()
+        .expect("clif_import_stub has no unbound labels");
+    Some((bytes, clif_to_t1_patch_off))
 }
 
 /// Emits the shared `CallConv::PreserveAll` fuel-refill trampoline called by
