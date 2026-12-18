@@ -289,13 +289,16 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   modules remain `pub(crate)`.
 - `shojs`: Node-compatible CLI (`shojs [OPTIONS] [ENTRY] [ARGS]...`)
   depending on `shoken` plus audited pure-Rust crypto/TLS/zlib crates (zero
-  C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`, and
-  `wasm/js` into ELF `.text`/`.rodata` at build time, runs a pure-Rust
-  `HostServiceBroker` (`shojs/src/service.rs`) with an in-repo `rustls`
-  `CryptoProvider` (`shojs/src/tls_provider.rs`, `rsa 0.10`) over bounded IPC
-  for TLS 1.2/1.3, RustCrypto, `flate2`, OS metadata, and `node:worker_threads`
-  SMP domains, launches all script/module/REPL/worker domains through a unified
-  RAII `NodeDomain` (`shojs/src/runner.rs`), and maps
+  C/`*-sys` on Linux x86-64). Compiles `wasm/unicode`, `wasm/regexp`,
+  `wasm/js`, and all 13 lazy Node/Web JS runtime bundles into Cranelift-optimized
+  ELF `.text`/`.rodata` at build time (attached via
+  `DomainSpec::with_lazy_precompiled_module` and loaded on demand over
+  `WASM_CTL_LOAD_PRECOMPILED`), runs a pure-Rust `HostServiceBroker`
+  (`shojs/src/service.rs`) with an in-repo `rustls` `CryptoProvider`
+  (`shojs/src/tls_provider.rs`, `rsa 0.10`) over bounded IPC for TLS 1.2/1.3,
+  RustCrypto, `flate2`, OS metadata, and `node:worker_threads` SMP domains,
+  launches all script/module/REPL/worker domains through a unified RAII
+  `NodeDomain` (`shojs/src/runner.rs`), and maps
   `--deny-*`/`--allow-*`/`--env-file`/`--fuel` flags onto `shoken`'s
   default-deny `CapTable` (`shojs/src/sandbox.rs`). Supports CommonJS
   (`require`, `package.json` `exports`/`imports`/`main`/`type`,
@@ -340,10 +343,10 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,
     50-bit `Int50`, WTF-16 strings, arbitrary-precision `BigInt`), five dense
     typed GC arenas (`objects`, `strings`, `envs`, `bigints`, `accessors`) with
-    cold-boxed `ObjectKind`/`JsFunction` payloads, compact 8-byte property
-    slots with hidden-class shapes and dictionary-mode (`DictProps`) fallback
-    for large or mutated objects, a fixed linear-memory shadow root stack
-    managed via RAII `ShadowScope` / `GcInhibitGuard`, and an iterative
+    cold-boxed `ObjectKind`/`JsFunction` payloads, 4-slot inline `PropSlots`
+    with heap spillover, hidden-class shapes and dictionary-mode (`DictProps`)
+    fallback for large or mutated objects, a fixed linear-memory shadow root
+    stack managed via RAII `ShadowScope` / `GcInhibitGuard`, and an iterative
     mark-sweep GC with ephemeron `WeakMap`/`WeakSet` collection,
     `WeakRef`/`FinalizationRegistry`, and byte-budget triggers.
   - **Host extension interface (`wasm/js/src/ext.rs`) and opt-in Node host
@@ -360,12 +363,15 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   - **Compilation and async runtime:** compiles scripts, ES modules (live
     bindings, cycles, dynamic `import()`), direct `eval`, ES6
     `NamedEvaluation`, state-machine generators, and `async`/`await` + async
-    iteration into dynamic WebAssembly modules over `sho.ring_enter`, alongside
-    `Promise` microtasks, `OP_TIMEOUT` timers, `ShadowRealm` isolation, and the
-    `WebAssembly` JS API (full `importObject` linking with re-entrant JS
-    callbacks, host-backed shared `Memory`/`Table`/`Global`, synthesized
-    `funcref` wrappers, GC-reclaimed `externref` handles, multi-value returns,
-    and catchable traps over `OP_MODULE_CALL` and `OP_WASM_CTL`).
+    iteration into dynamic WebAssembly modules over `sho.ring_enter` using a
+    5-parameter register-only call/IC ABI, 4-way polymorphic property ICs, and
+    automatic Tier-1 -> Cranelift Tier-2 promotion (`WASM_CTL_OPTIMIZE_MODULE`)
+    for hot scripts, alongside `Promise` microtasks, `OP_TIMEOUT` timers,
+    `ShadowRealm` isolation, and the `WebAssembly` JS API (full `importObject`
+    linking with re-entrant JS callbacks, host-backed shared
+    `Memory`/`Table`/`Global`, synthesized `funcref` wrappers, GC-reclaimed
+    `externref` handles, multi-value returns, and catchable traps over
+    `OP_MODULE_CALL` and `OP_WASM_CTL`).
   - **Standard library and explicit boundaries:** implements ES2025 standard
     ECMAScript built-ins (classes with public/private fields, private
     methods/accessors, `#x in obj`, and `static` blocks; `Proxy`/`Reflect` MOP;

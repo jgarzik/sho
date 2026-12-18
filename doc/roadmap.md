@@ -19,29 +19,25 @@ architecture lives in [DESIGN.md](../DESIGN.md).
   binary Core 3.0 spec compliance) and >90% full standard ECMA-262 JavaScript
   (CI-gated on upstream Test262) are achieved.
 
-## 1. Optimizing compilation tier and JS/HTTP performance
+## 1. Steady-state JS throughput and disk code cache
 
-Build on 100% PIC codegen, `shoken::aot`, and native `io_uring` I/O to compete
-head-to-head with Node.js/V8:
+`shojs` beats Node.js on cold CLI and end-to-end Node workloads via build-time
+Cranelift AOT (`shomado_{unicode,regexp,js}` plus all 13 Node/Web JS runtime
+bundles) and dynamic Tier-1 -> Cranelift Tier-2 promotion. Remaining work
+targets the steady-state gap against V8 TurboFan (see
+[perf-ideas.md](perf-ideas.md)):
 
-- **Tier-2 optimizing JIT:** Pure-Rust SSA optimizing tier (register
-  allocation, constant folding, redundant check elimination) for hot guest
-  functions and build-time `shoken::aot` artifacts.
-- **JavaScript engine optimizations:**
-  - **Pre-compiled / snapshotted Node builtins:** Pre-compile or snapshot
-    `globals.js` and lazy `node:*` bundles at build time to eliminate the
-    remaining ~18 ms cold parse/emit/JIT cost on `shojs` startup.
-  - **Inline caches and fast compilation:** Monomorphic/polymorphic inline
-    caches for property/method lookups, lazy compilation for inner functions,
-    fast direct-call specialization, unboxed numeric locals in hot loops, and
-    zero-copy `Buffer`/HTTP parser fast paths.
-  - **Guest Wasm allocator:** Replace `dlmalloc` for short-lived AST, IR,
-    Wasm-emit, and JS runtime scratch allocations in `shomado_js.wasm` with a
-    custom arena/bump allocator (profiling showed `dlmalloc` taking 15–25% of
-    CPU time on short runs).
-  - **Filesystem sync path overhead:** Reduce per-file `OP_FS_*` ring/path
-    overhead for high-count synchronous `fs` workloads (`writeFileSync`,
-    `readFileSync`, `unlinkSync`).
+- **JavaScript engine steady-state optimizations:**
+  - **Inline WASM ICs and direct calls:** Emit inline shape/slot checks for
+    monomorphic property accesses, direct WASM-to-WASM JS call fast paths,
+    unboxed numeric locals in hot loops, lazy per-function compilation, dense
+    unboxed numeric arrays, and zero-copy HTTP header parsing.
+  - **Guest Wasm arena allocator:** Replace `dlmalloc` for short-lived AST,
+    IR, Wasm-emit, and compiler scratch allocations in `shomado_js.wasm` with
+    a custom arena/bump allocator.
+- **Native Cranelift & dynamic JIT improvements:** Fast `call_indirect`
+  dispatch, hand-emitted PIC import dispatch stubs for dynamic tier-up, and
+  ping-pong dynamic `WxArena` allocation.
 - **Authenticated disk code cache:** Key cached native artifacts for dynamic
   `.wasm` by module hash, compiler build, CPU feature level, and
   `AOT_ABI_VERSION`.
