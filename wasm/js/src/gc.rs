@@ -106,6 +106,8 @@ pub struct ShapeProp {
 pub struct Shape {
     pub props: Vec<ShapeProp>,
     pub next_slot: u32,
+    /// Cached array-index key check: `0` = unchecked, `1` = none, `2` = has index keys.
+    pub has_index_props: u8,
     transitions: Vec<(SymId, PropertyAttrs, ShapeId)>,
 }
 
@@ -251,11 +253,13 @@ impl ShapeTable {
                 Shape {
                     props: Vec::new(),
                     next_slot: 0,
+                    has_index_props: 1,
                     transitions: Vec::new(),
                 },
                 Shape {
                     props: Vec::new(),
                     next_slot: 0,
+                    has_index_props: 0,
                     transitions: Vec::new(),
                 },
             ],
@@ -265,6 +269,11 @@ impl ShapeTable {
     #[inline]
     pub fn get(&self, id: ShapeId) -> &Shape {
         &self.shapes[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, id: ShapeId) -> &mut Shape {
+        &mut self.shapes[id.0 as usize]
     }
 
     #[inline]
@@ -304,6 +313,7 @@ impl ShapeTable {
         self.shapes.push(Shape {
             props,
             next_slot: slot + 1,
+            has_index_props: 0,
             transitions: Vec::new(),
         });
         // Cap transition fan-out on dictionary-like shapes to keep shape table bounded.
@@ -324,6 +334,7 @@ impl ShapeTable {
     ) -> ShapeId {
         let mut props = self.shapes[from.0 as usize].props.clone();
         let next_slot = self.shapes[from.0 as usize].next_slot;
+        let has_index_props = self.shapes[from.0 as usize].has_index_props;
         if let Some(p) = props.iter_mut().find(|p| p.key == key) {
             p.attrs = new_attrs;
         }
@@ -331,6 +342,7 @@ impl ShapeTable {
         self.shapes.push(Shape {
             props,
             next_slot,
+            has_index_props,
             transitions: Vec::new(),
         });
         new_id
@@ -356,10 +368,12 @@ impl ShapeTable {
             return from;
         }
         let next_slot = cur.next_slot;
+        let has_index_props = cur.has_index_props;
         let new_id = ShapeId(self.shapes.len() as u32);
         self.shapes.push(Shape {
             props,
             next_slot,
+            has_index_props,
             transitions: Vec::new(),
         });
         new_id
@@ -1550,6 +1564,9 @@ pub struct JsObject {
     pub frozen_elements: bool,
     /// True once any canonical array-index property has been defined on this object.
     pub has_index_props: bool,
+    /// True once this object has been installed as the prototype of any other object;
+    /// mutations to such objects bump `Runtime::proto_epoch` to invalidate prototype ICs.
+    pub is_proto: bool,
     pub kind: ObjectKind,
     pub private_slots: Option<Box<PrivateStorage>>,
 }
@@ -1569,6 +1586,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             has_index_props: false,
+            is_proto: false,
             kind: ObjectKind::Ordinary,
             private_slots: None,
         }
@@ -1584,6 +1602,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             has_index_props: false,
+            is_proto: false,
             kind: ObjectKind::Array(elems),
             private_slots: None,
         }
@@ -1599,6 +1618,7 @@ impl JsObject {
             sealed_elements: false,
             frozen_elements: false,
             has_index_props: false,
+            is_proto: false,
             kind: ObjectKind::Function(func),
             private_slots: None,
         }
@@ -2029,6 +2049,9 @@ impl Heap {
                 self.bytes_since_gc = self.bytes_since_gc.saturating_add(512 * 1024);
             }
             _ => {}
+        }
+        if let Some(p) = obj.proto {
+            self.objects.get_mut(p).is_proto = true;
         }
         self.total_allocated += 1;
         self.objects.alloc(obj)

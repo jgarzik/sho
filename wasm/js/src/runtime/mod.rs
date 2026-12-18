@@ -60,6 +60,59 @@ pub struct CompiledFuncMeta {
 /// Per-site tagged template literal pool entry: `(cooked_strings, raw_strings, cached_frozen_obj)`.
 pub type TemplateSiteEntry = (Vec<Option<GcRef>>, Vec<GcRef>, Option<GcRef>);
 
+/// Single entry in a 4-way polymorphic property inline cache.
+///
+/// For GET sites:
+/// - `holder_ref == 0`: own non-accessor data property on an `ObjectKind::Ordinary`
+///   receiver matching `shape_id >= 2`, stored at `receiver.slots[slot]`.
+/// - `holder_ref != 0`: inherited non-accessor data property on `GcRef(holder_ref)`
+///   at `holder.slots[slot]` when `proto_epoch == rt.proto_epoch`, receiver matches
+///   `shape_id` and `proto == Some(GcRef(proto_ref))`.
+///
+/// For SET sites:
+/// - `holder_ref == 0`: existing writable own data property on non-prototype
+///   `ObjectKind::Ordinary` receiver matching `shape_id >= 2`, at `receiver.slots[slot]`.
+/// - `holder_ref != 0`: shape transition (`shape_id -> ShapeId(holder_ref)`) appending
+///   a new own data property when `proto_epoch == rt.proto_epoch`, `extensible`,
+///   `!is_proto`, and `proto == Some(GcRef(proto_ref))`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PropIcEntry {
+    pub shape_id: u32,
+    pub slot: u32,
+    pub holder_ref: u32,
+    pub proto_ref: u32,
+    pub proto_epoch: u32,
+}
+
+/// 4-way polymorphic inline cache for a compiled JS named property get/set site.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PropIc {
+    pub entries: [PropIcEntry; 4],
+    pub next_evict: u8,
+}
+
+impl PropIc {
+    #[inline]
+    pub fn insert(&mut self, entry: PropIcEntry) {
+        // Update an existing slot for the same receiver shape if present.
+        for e in &mut self.entries {
+            if e.shape_id == entry.shape_id && e.proto_ref == entry.proto_ref {
+                *e = entry;
+                return;
+            }
+        }
+        for e in &mut self.entries {
+            if e.shape_id == 0 && e.holder_ref == 0 {
+                *e = entry;
+                return;
+            }
+        }
+        let idx = (self.next_evict & 3) as usize;
+        self.entries[idx] = entry;
+        self.next_evict = self.next_evict.wrapping_add(1);
+    }
+}
+
 /// Active dynamically compiled JS-to-WASM script registered in this realm.
 #[derive(Clone, Debug)]
 pub struct CompiledScript {
@@ -71,6 +124,8 @@ pub struct CompiledScript {
     pub const_syms: Vec<SymId>,
     /// Per-script runtime-constructed shape pool for portable AOT-compiled scripts.
     pub const_shapes: Vec<crate::value::ShapeId>,
+    /// Per-site 4-way polymorphic property inline caches.
+    pub prop_ics: Vec<PropIc>,
     /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
     pub const_bigints: Vec<GcRef>,
     /// Per-script GC-rooted tagged template literal sites (cached frozen objects).
@@ -420,6 +475,9 @@ pub struct Runtime {
     gc_inhibit: u32,
     /// Monotonic counter allocating unique ES2022 class private brand IDs.
     pub next_private_brand: u32,
+    /// Monotonic epoch bumped on prototype mutations, `setPrototypeOf`, and GC
+    /// sweeps to invalidate prototype-chain and shape-transition property ICs.
+    pub proto_epoch: u32,
     /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
     pub kept_objects: Vec<WeakKey>,
     /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
@@ -825,6 +883,7 @@ impl Runtime {
             reentrant_shadow_realms: Vec::new(),
             gc_inhibit: 0,
             next_private_brand: 1,
+            proto_epoch: 1,
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
             wasm_externrefs: Vec::new(),
@@ -1394,6 +1453,7 @@ impl Runtime {
             on_gc_trace(&mut tracer);
         }
         let freed = self.heap.collect(&roots, &self.host_classes);
+        self.bump_proto_epoch();
         let dead_hosts = std::mem::take(&mut self.heap.dead_host_objects);
         for data in dead_hosts {
             if let Some(finalize) = self
@@ -1524,6 +1584,26 @@ impl Runtime {
         self.maybe_gc();
         self.heap
             .alloc_object(JsObject::new_ordinary(Some(self.intrinsics.object_proto)))
+    }
+
+    /// Invalidates all prototype-chain and shape-transition property ICs.
+    #[inline]
+    pub fn bump_proto_epoch(&mut self) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
+        if self.proto_epoch == 0 {
+            self.proto_epoch = 1;
+        }
+    }
+
+    /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
+    /// bumps `proto_epoch` so cached prototype ICs never observe stale chains.
+    #[inline]
+    pub fn set_object_proto(&mut self, obj_ref: GcRef, proto: Option<GcRef>) {
+        if let Some(p) = proto {
+            self.heap.get_object_mut(p).is_proto = true;
+        }
+        self.heap.get_object_mut(obj_ref).proto = proto;
+        self.bump_proto_epoch();
     }
 
     pub fn alloc_object_with_proto(&mut self, proto: Option<GcRef>) -> GcRef {
@@ -3169,7 +3249,7 @@ impl Runtime {
                                 match self.get_property_sym(new_target, SYM_PROTOTYPE) {
                                     Ok(nt_proto) => {
                                         if let Some(p_ref) = nt_proto.as_object_ref() {
-                                            self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                                            self.set_object_proto(obj_ref, Some(p_ref));
                                         }
                                         Ok(v)
                                     }
@@ -3206,7 +3286,7 @@ impl Runtime {
                                 match self.get_property_sym(new_target, SYM_PROTOTYPE) {
                                     Ok(nt_proto) => {
                                         if let Some(p_ref) = nt_proto.as_object_ref() {
-                                            self.heap.get_object_mut(obj_ref).proto = Some(p_ref);
+                                            self.set_object_proto(obj_ref, Some(p_ref));
                                         }
                                         Ok(v)
                                     }

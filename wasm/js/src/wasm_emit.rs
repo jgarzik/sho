@@ -319,6 +319,19 @@ impl FuncBody {
         self.op(0xA2);
     }
 
+    pub fn if_f64(&mut self) {
+        self.op(0x04);
+        self.op(0x7C);
+    }
+
+    pub fn i64_rem_s(&mut self) {
+        self.op(0x81);
+    }
+
+    pub fn f64_reinterpret_i64(&mut self) {
+        self.op(0xBF);
+    }
+
     pub fn f64_div(&mut self) {
         self.op(0xA3);
     }

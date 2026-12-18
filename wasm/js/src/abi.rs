@@ -902,11 +902,18 @@ pub extern "C" fn js_rt_new_object_shape(
             slots.push(rt.shadow.get(base + i));
         }
         let shape = ShapeId(shape_id);
-        let has_index_props = rt.shapes.get(shape).props.iter().any(|p| {
-            rt.interner
-                .try_get(p.key)
-                .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
-        });
+        let cached = rt.shapes.get(shape).has_index_props;
+        let has_index_props = if cached != 0 {
+            cached == 2
+        } else {
+            let has = rt.shapes.get(shape).props.iter().any(|p| {
+                rt.interner
+                    .try_get(p.key)
+                    .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
+            });
+            rt.shapes.get_mut(shape).has_index_props = if has { 2 } else { 1 };
+            has
+        };
         let r = rt.heap.alloc_object(JsObject {
             shape,
             proto: Some(rt.intrinsics.object_proto),
@@ -916,6 +923,7 @@ pub extern "C" fn js_rt_new_object_shape(
             sealed_elements: false,
             frozen_elements: false,
             has_index_props,
+            is_proto: false,
             kind: ObjectKind::Ordinary,
             private_slots: None,
         });
@@ -1098,6 +1106,316 @@ pub extern "C" fn js_rt_define_accessor(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn js_rt_get_prop_ic(
+    rt_ptr: u32,
+    ic_packed: u64,
+    obj_slot: u32,
+    sym: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let script_id = (ic_packed >> 32) as usize;
+        let ic_idx = (ic_packed as u32) as usize;
+        let obj_val = rt.shadow.get(obj_slot as usize);
+        if let Some(obj_ref) = obj_val.as_object_ref() {
+            let obj = rt.heap.get_object(obj_ref);
+            let shape_id = obj.shape.0;
+            let is_ordinary = matches!(obj.kind, ObjectKind::Ordinary);
+            if let Some(script) = rt.scripts.get(script_id).and_then(Option::as_ref)
+                && let Some(ic) = script.prop_ics.get(ic_idx)
+            {
+                if is_ordinary && shape_id >= 2 {
+                    // Ultra-fast monomorphic check on entry 0 (zero loop overhead).
+                    let e0 = ic.entries[0];
+                    if e0.shape_id == shape_id && e0.holder_ref == 0 {
+                        let val = obj.slots[e0.slot as usize];
+                        rt.shadow.set(dst as usize, val);
+                        return 0;
+                    }
+                    for e in &ic.entries[1..] {
+                        if e.shape_id == shape_id && e.holder_ref == 0 {
+                            let val = obj.slots[e.slot as usize];
+                            rt.shadow.set(dst as usize, val);
+                            return 0;
+                        }
+                    }
+                }
+                if sym == crate::intern::SYM_LENGTH.0
+                    && let ObjectKind::Array(elems) = &obj.kind
+                {
+                    rt.shadow
+                        .set(dst as usize, JsValue::from_number(elems.len() as f64));
+                    return 0;
+                }
+                if matches!(
+                    obj.kind,
+                    ObjectKind::Ordinary
+                        | ObjectKind::Array(_)
+                        | ObjectKind::Map(_)
+                        | ObjectKind::Set(_)
+                        | ObjectKind::Promise(_)
+                        | ObjectKind::Function(_)
+                ) && let Some(proto_ref) = obj.proto
+                {
+                    let cur_epoch = rt.proto_epoch;
+                    let proto_raw = proto_ref.0;
+                    for e in &ic.entries {
+                        if e.holder_ref != 0
+                            && e.proto_epoch == cur_epoch
+                            && e.shape_id == shape_id
+                            && e.proto_ref == proto_raw
+                        {
+                            let val =
+                                rt.heap.get_object(GcRef(e.holder_ref)).slots[e.slot as usize];
+                            rt.shadow.set(dst as usize, val);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Slow path + IC populate.
+        let key = SymId(sym);
+        match rt.get_property_sym(obj_val, key) {
+            Ok(v) => {
+                rt.shadow.set(dst as usize, v);
+                if let Some(obj_ref) = obj_val.as_object_ref() {
+                    let obj = rt.heap.get_object(obj_ref);
+                    let shape_id = obj.shape.0;
+                    if matches!(obj.kind, ObjectKind::Ordinary)
+                        && shape_id >= 2
+                        && let Some(prop) = rt.shapes.lookup(obj.shape, key)
+                    {
+                        if !prop.attrs.is_accessor() {
+                            let entry = crate::runtime::PropIcEntry {
+                                shape_id,
+                                slot: prop.slot,
+                                holder_ref: 0,
+                                proto_ref: 0,
+                                proto_epoch: 0,
+                            };
+                            rt.scripts[script_id]
+                                .as_mut()
+                                .expect("script registered")
+                                .prop_ics[ic_idx]
+                                .insert(entry);
+                        }
+                        return 0;
+                    }
+                    let proto_cacheable_kind = matches!(obj.kind, ObjectKind::Ordinary)
+                        || (matches!(
+                            obj.kind,
+                            ObjectKind::Array(_)
+                                | ObjectKind::Map(_)
+                                | ObjectKind::Set(_)
+                                | ObjectKind::Promise(_)
+                                | ObjectKind::Function(_)
+                        ) && key != crate::intern::SYM_LENGTH
+                            && !rt
+                                .interner
+                                .try_get(key)
+                                .is_some_and(|s| crate::value::parse_array_index_str(s).is_some()));
+                    if proto_cacheable_kind
+                        && !obj.is_dict()
+                        && obj.lookup_prop(&rt.shapes, key).is_none()
+                        && let Some(first_proto) = obj.proto
+                    {
+                        let mut cur = Some(first_proto);
+                        let mut hops = 0usize;
+                        while let Some(p_ref) = cur {
+                            if hops > 16 {
+                                break;
+                            }
+                            hops += 1;
+                            let pobj = rt.heap.get_object(p_ref);
+                            if !matches!(
+                                pobj.kind,
+                                ObjectKind::Ordinary
+                                    | ObjectKind::Array(_)
+                                    | ObjectKind::Function(_)
+                            ) {
+                                break;
+                            }
+                            if let Some(prop) = pobj.lookup_prop(&rt.shapes, key) {
+                                if !prop.attrs.is_accessor() && !pobj.is_dict() {
+                                    let entry = crate::runtime::PropIcEntry {
+                                        shape_id,
+                                        slot: prop.slot,
+                                        holder_ref: p_ref.0,
+                                        proto_ref: first_proto.0,
+                                        proto_epoch: rt.proto_epoch,
+                                    };
+                                    rt.scripts[script_id]
+                                        .as_mut()
+                                        .expect("script registered")
+                                        .prop_ics[ic_idx]
+                                        .insert(entry);
+                                }
+                                break;
+                            }
+                            cur = pobj.proto;
+                        }
+                    }
+                }
+                0
+            }
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_set_prop_ic(
+    rt_ptr: u32,
+    ic_packed: u64,
+    obj_slot: u32,
+    sym_strict: u64,
+    val_slot: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        let script_id = (ic_packed >> 32) as usize;
+        let ic_idx = (ic_packed as u32) as usize;
+        let sym = sym_strict as u32;
+        let strict = (sym_strict >> 32) != 0;
+        let obj_val = rt.shadow.get(obj_slot as usize);
+        let val = rt.shadow.get(val_slot as usize);
+        if let Some(obj_ref) = obj_val.as_object_ref() {
+            let (shape_id, is_ordinary, is_proto, extensible, proto_raw) = {
+                let obj = rt.heap.get_object(obj_ref);
+                (
+                    obj.shape.0,
+                    matches!(obj.kind, ObjectKind::Ordinary),
+                    obj.is_proto,
+                    obj.extensible,
+                    obj.proto.map_or(0, |p| p.0),
+                )
+            };
+            if is_ordinary && !is_proto {
+                let hit = rt
+                    .scripts
+                    .get(script_id)
+                    .and_then(Option::as_ref)
+                    .and_then(|s| s.prop_ics.get(ic_idx))
+                    .and_then(|ic| {
+                        if shape_id >= 2 {
+                            let e0 = ic.entries[0];
+                            if e0.shape_id == shape_id && e0.holder_ref == 0 {
+                                return Some((0u32, e0.slot));
+                            }
+                            for e in &ic.entries[1..] {
+                                if e.shape_id == shape_id && e.holder_ref == 0 {
+                                    return Some((0u32, e.slot));
+                                }
+                            }
+                        }
+                        if extensible && proto_raw != 0 {
+                            let cur_epoch = rt.proto_epoch;
+                            for e in &ic.entries {
+                                if e.holder_ref != 0
+                                    && e.proto_epoch == cur_epoch
+                                    && e.shape_id == shape_id
+                                    && e.proto_ref == proto_raw
+                                {
+                                    return Some((e.holder_ref, e.slot));
+                                }
+                            }
+                        }
+                        None
+                    });
+                if let Some((new_shape, slot)) = hit {
+                    let obj = rt.heap.get_object_mut(obj_ref);
+                    if new_shape == 0 {
+                        obj.slots[slot as usize] = val;
+                    } else {
+                        obj.shape = ShapeId(new_shape);
+                        let s = slot as usize;
+                        if s == obj.slots.len() {
+                            obj.slots.push(val);
+                        } else {
+                            if s >= obj.slots.len() {
+                                obj.slots.resize(s + 1, JsValue::EMPTY);
+                            }
+                            obj.slots[s] = val;
+                        }
+                    }
+                    return 0;
+                }
+            }
+        }
+
+        // Slow path + IC populate.
+        let key = SymId(sym);
+        let before = obj_val.as_object_ref().map(|r| {
+            let o = rt.heap.get_object(r);
+            (
+                r,
+                o.shape.0,
+                matches!(o.kind, ObjectKind::Ordinary),
+                o.is_proto,
+                o.extensible,
+                o.proto.map_or(0, |p| p.0),
+            )
+        });
+        match rt.set_property_sym(obj_val, key, val, strict) {
+            Ok(true) => {
+                if let Some((obj_ref, old_shape, is_ord, is_proto, extensible, proto_raw)) = before
+                    && is_ord
+                    && !is_proto
+                    && key != crate::intern::SYM_PROTO
+                {
+                    let obj = rt.heap.get_object(obj_ref);
+                    let new_shape = obj.shape.0;
+                    if new_shape >= 2
+                        && let Some(prop) = rt.shapes.lookup(obj.shape, key)
+                        && prop.attrs.writable()
+                        && !prop.attrs.is_accessor()
+                    {
+                        if new_shape == old_shape {
+                            let entry = crate::runtime::PropIcEntry {
+                                shape_id: new_shape,
+                                slot: prop.slot,
+                                holder_ref: 0,
+                                proto_ref: 0,
+                                proto_epoch: 0,
+                            };
+                            rt.scripts[script_id]
+                                .as_mut()
+                                .expect("script registered")
+                                .prop_ics[ic_idx]
+                                .insert(entry);
+                        } else if extensible
+                            && proto_raw != 0
+                            && obj.proto.map_or(0, |p| p.0) == proto_raw
+                            && !rt
+                                .interner
+                                .try_get(key)
+                                .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
+                        {
+                            let entry = crate::runtime::PropIcEntry {
+                                shape_id: old_shape,
+                                slot: prop.slot,
+                                holder_ref: new_shape,
+                                proto_ref: proto_raw,
+                                proto_epoch: rt.proto_epoch,
+                            };
+                            rt.scripts[script_id]
+                                .as_mut()
+                                .expect("script registered")
+                                .prop_ics[ic_idx]
+                                .insert(entry);
+                        }
+                    }
+                }
+                0
+            }
+            Ok(false) => 0,
+            Err(JsThrow) => 1,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn js_rt_get_prop(rt_ptr: u32, obj_slot: u32, sym: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
@@ -1134,6 +1452,16 @@ pub extern "C" fn js_rt_get_elem(rt_ptr: u32, obj_slot: u32, key_slot: u32, dst:
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
         let key = rt.shadow.get(key_slot as usize);
+        if let Some(i) = key.as_int()
+            && i >= 0
+            && let Some(obj_ref) = obj.as_object_ref()
+            && let ObjectKind::Array(elems) = &rt.heap.get_object(obj_ref).kind
+            && let Some(&v) = elems.get(i as usize)
+            && !v.is_empty()
+        {
+            rt.shadow.set(dst as usize, v);
+            return 0;
+        }
         match rt.get_property_val(obj, key) {
             Ok(v) => {
                 rt.shadow.set(dst as usize, v);
@@ -1156,6 +1484,21 @@ pub extern "C" fn js_rt_set_elem(
         let obj = rt.shadow.get(obj_slot as usize);
         let key = rt.shadow.get(key_slot as usize);
         let val = rt.shadow.get(val_slot as usize);
+        if let Some(i) = key.as_int()
+            && i >= 0
+            && let Some(obj_ref) = obj.as_object_ref()
+        {
+            let o = rt.heap.get_object_mut(obj_ref);
+            if !o.frozen_elements
+                && !o.is_proto
+                && let ObjectKind::Array(elems) = &mut o.kind
+                && let Some(slot) = elems.get_mut(i as usize)
+                && !slot.is_empty()
+            {
+                *slot = val;
+                return 0;
+            }
+        }
         to_status(rt.set_property_val(obj, key, val, strict != 0).map(|_| ()))
     })
 }
@@ -1222,15 +1565,15 @@ pub extern "C" fn js_rt_setup_class(
                     return 1;
                 };
                 if let Some(ctor_proto_ref) = ctor_proto_val.as_object_ref() {
-                    rt.heap.get_object_mut(ctor_proto_ref).proto = sup_proto_ref;
+                    rt.set_object_proto(ctor_proto_ref, sup_proto_ref);
                 }
-                rt.heap.get_object_mut(ctor_ref).proto = Some(sup_ref);
+                rt.set_object_proto(ctor_ref, Some(sup_ref));
             } else {
                 let Ok(ctor_proto_val) = rt.get_property_sym(ctor, SYM_PROTOTYPE) else {
                     return 1;
                 };
                 if let Some(ctor_proto_ref) = ctor_proto_val.as_object_ref() {
-                    rt.heap.get_object_mut(ctor_proto_ref).proto = None;
+                    rt.set_object_proto(ctor_proto_ref, None);
                 }
             }
         }

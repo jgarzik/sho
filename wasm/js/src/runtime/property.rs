@@ -32,10 +32,13 @@ impl Runtime {
             .interner
             .try_get(key)
             .is_some_and(|s| parse_array_index_str(s).is_some());
-        let (is_dict, shape) = {
+        let (is_dict, shape, is_proto) = {
             let obj = self.heap.get_object(obj_ref);
-            (obj.is_dict(), obj.shape)
+            (obj.is_dict(), obj.shape, obj.is_proto)
         };
+        if is_proto {
+            self.bump_proto_epoch();
+        }
         if is_dict {
             let obj = self.heap.get_object_mut(obj_ref);
             let dict = obj.dict.as_deref_mut().expect("dict mode");
@@ -105,10 +108,13 @@ impl Runtime {
             .try_get(key)
             .is_some_and(|s| parse_array_index_str(s).is_some());
         let acc_attrs = PropertyAttrs::accessor(attrs.enumerable(), attrs.configurable());
-        let (is_dict, shape) = {
+        let (is_dict, shape, is_proto) = {
             let obj = self.heap.get_object(obj_ref);
-            (obj.is_dict(), obj.shape)
+            (obj.is_dict(), obj.shape, obj.is_proto)
         };
+        if is_proto {
+            self.bump_proto_epoch();
+        }
         if is_dict {
             let existing = self.heap.get_object(obj_ref).lookup_prop(&self.shapes, key);
             if let Some(prop) = existing {
@@ -610,7 +616,7 @@ impl Runtime {
                 return Ok(true);
             };
             if self.heap.get_object(obj_ref).extensible {
-                self.heap.get_object_mut(obj_ref).proto = new_proto;
+                self.set_object_proto(obj_ref, new_proto);
             }
             return Ok(true);
         }
@@ -755,7 +761,11 @@ impl Runtime {
                     return Ok(false);
                 }
                 if same_receiver {
+                    let is_proto = self.heap.get_object(obj_ref).is_proto;
                     self.heap.get_object_mut(obj_ref).slots[prop.slot as usize] = new_val;
+                    if is_proto {
+                        self.bump_proto_epoch();
+                    }
                     return Ok(true);
                 }
                 return self.ordinary_set_on_receiver(receiver, key, new_val, strict);
@@ -1131,10 +1141,14 @@ impl Runtime {
             }
             return Ok(false);
         }
+        let is_proto = self.heap.get_object(obj_ref).is_proto;
         let obj = self.heap.get_object_mut(obj_ref);
         let deleted_slot = obj.to_dict_mode(&self.shapes).delete(key);
         if let Some(s) = deleted_slot {
             obj.slots[s] = JsValue::EMPTY;
+        }
+        if is_proto {
+            self.bump_proto_epoch();
         }
         Ok(true)
     }
@@ -2518,7 +2532,9 @@ impl Runtime {
     }
 
     pub fn get_global_binding(&mut self, name: SymId) -> JsResult<JsValue> {
-        if let Some(&(val, _)) = self.global_lex.get(&name) {
+        if !self.global_lex.is_empty()
+            && let Some(&(val, _)) = self.global_lex.get(&name)
+        {
             if val.is_empty() {
                 let s = self.interner.get(name).into_owned();
                 self.throw_reference_error(&format!("Cannot access '{s}' before initialization"));
@@ -2526,8 +2542,20 @@ impl Runtime {
             }
             return Ok(val);
         }
-        if self.has_property_sym(self.global_obj, name) {
-            return self.get_property_sym(JsValue::from_object(self.global_obj), name);
+        // Single-pass own data property fast path on `globalThis` (avoids double lookup).
+        let global_ref = self.global_obj;
+        let obj = self.heap.get_object(global_ref);
+        if matches!(obj.kind, ObjectKind::Ordinary)
+            && let Some(prop) = obj.lookup_prop(&self.shapes, name)
+            && !prop.attrs.is_accessor()
+        {
+            let val = obj.slots[prop.slot as usize];
+            if !val.is_special_slot() {
+                return Ok(val);
+            }
+        }
+        if self.has_property_sym(global_ref, name) {
+            return self.get_property_sym(JsValue::from_object(global_ref), name);
         }
         let s = self.interner.get(name).into_owned();
         self.throw_reference_error(&format!("{s} is not defined"));

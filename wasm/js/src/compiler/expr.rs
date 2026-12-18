@@ -1602,13 +1602,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         match prop {
             MemberProp::Named(name) => {
                 let sym = self.mc.intern_sym(name);
-                let f = self.mc.import_fn("js_rt_get_prop", 4, true);
-                self.body.local_get(P_RT);
-                self.emit_abs_slot(obj_slot);
-                self.emit_sym_ref(sym);
-                self.emit_abs_slot(dst);
-                self.body.call(f);
-                self.emit_check_throw();
+                self.emit_get_prop_ic(obj_slot, sym, dst);
                 Ok(())
             }
             MemberProp::Computed(key_expr) => {
@@ -1810,16 +1804,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let code = binop_code(op);
 
         let fast_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div);
+        let fast_mod = op == BinOp::Mod;
         let fast_cmp = matches!(
             op,
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::StrictEq | BinOp::StrictNeq
+            BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::StrictEq
+                | BinOp::StrictNeq
+                | BinOp::Eq
+                | BinOp::Neq
         );
         let fast_bit = matches!(
             op,
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
         );
 
-        if fast_arith || fast_cmp || fast_bit {
+        if fast_arith || fast_mod || fast_cmp || fast_bit {
             // Load both 64-bit NaN-boxed words once.
             self.body.local_get(self.l_faddr);
             self.body.i64_load(3, l_off);
@@ -1977,12 +1979,59 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.body.f64_div();
                     self.body.f64_store(3, d_off);
                 }
+                BinOp::Mod => {
+                    // Int50 % Int50: if divisor != 0, compute signed remainder;
+                    // preserve JS `-0.0` when `a < 0 && a % b == 0`.
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.local_tee(self.l_tmp_i64_b);
+                    self.body.i64_const(0);
+                    self.body.i64_ne();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_sub();
+                    self.body.local_tee(self.l_tmp_i64_a);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_rem_s();
+                    self.body.local_tee(self.l_tmp_i64_b);
+                    self.body.i64_const(0);
+                    self.body.i64_eq();
+                    self.body.local_get(self.l_tmp_i64_a);
+                    self.body.i64_const(0x8000_0000_0000_0000u64 as i64);
+                    self.body.i64_ge_u();
+                    self.body.i32_and();
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_const(0x8000_0000_0000_0000u64 as i64);
+                    self.body.i64_store(3, d_off);
+                    self.body.else_op();
+                    self.body.local_get(self.l_faddr);
+                    self.body.local_get(self.l_tmp_i64_b);
+                    self.body.i64_const(V_INT_BIAS as i64);
+                    self.body.i64_add();
+                    self.body.i64_store(3, d_off);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                    self.body.else_op();
+                    // x % 0 === NaN
+                    self.body.local_get(self.l_faddr);
+                    self.body.i64_const(f64::NAN.to_bits() as i64);
+                    self.body.i64_store(3, d_off);
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                }
                 BinOp::Lt
                 | BinOp::Le
                 | BinOp::Gt
                 | BinOp::Ge
                 | BinOp::StrictEq
-                | BinOp::StrictNeq => {
+                | BinOp::StrictNeq
+                | BinOp::Eq
+                | BinOp::Neq => {
                     // Biased Int50 preserves signed ordering under raw u64 comparison!
                     self.body.local_get(self.l_faddr);
                     self.body.local_get(self.l_tmp_i64_a);
@@ -1992,8 +2041,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         BinOp::Le => self.body.i64_le_u(),
                         BinOp::Gt => self.body.i64_gt_u(),
                         BinOp::Ge => self.body.i64_ge_u(),
-                        BinOp::StrictEq => self.body.i64_eq(),
-                        BinOp::StrictNeq => self.body.i64_ne(),
+                        BinOp::StrictEq | BinOp::Eq => self.body.i64_eq(),
+                        BinOp::StrictNeq | BinOp::Neq => self.body.i64_ne(),
                         _ => unreachable!(),
                     }
                     self.body.i64_extend_i32_u();
@@ -2039,23 +2088,53 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.else_op();
 
             if fast_arith || fast_cmp {
-                // ---- Fast path 2: Both operands are unbiased f64 ----
+                // ---- Fast path 2: Both operands are Numbers (f64/f64, Int50/f64, or f64/Int50) ----
+                // Single unsigned range check: `(v - V_TAG_BASE) >= (V_INT_LO - V_TAG_BASE)` is
+                // true iff `v < V_TAG_BASE` (unbiased f64) OR `v >= V_INT_LO` (Int50).
+                const NON_NUM_SPAN: u64 = V_INT_LO - V_TAG_BASE;
                 self.body.local_get(self.l_tmp_i64_a);
                 self.body.i64_const(V_TAG_BASE as i64);
-                self.body.i64_lt_u();
+                self.body.i64_sub();
+                self.body.i64_const(NON_NUM_SPAN as i64);
+                self.body.i64_ge_u();
                 self.body.local_get(self.l_tmp_i64_b);
                 self.body.i64_const(V_TAG_BASE as i64);
-                self.body.i64_lt_u();
+                self.body.i64_sub();
+                self.body.i64_const(NON_NUM_SPAN as i64);
+                self.body.i64_ge_u();
                 self.body.i32_and();
                 self.body.if_void();
                 self.wasm_depth += 1;
 
+                self.body.local_get(self.l_faddr);
+                // Convert `l_tmp_i64_a` (known f64 or Int50) to f64 in registers.
+                self.body.local_get(self.l_tmp_i64_a);
+                self.body.i64_const(V_INT_LO as i64);
+                self.body.i64_ge_u();
+                self.body.if_f64();
+                self.body.local_get(self.l_tmp_i64_a);
+                self.body.i64_const(V_INT_BIAS as i64);
+                self.body.i64_sub();
+                self.body.f64_convert_i64_s();
+                self.body.else_op();
+                self.body.local_get(self.l_tmp_i64_a);
+                self.body.f64_reinterpret_i64();
+                self.body.end();
+                // Convert `l_tmp_i64_b` (known f64 or Int50) to f64 in registers.
+                self.body.local_get(self.l_tmp_i64_b);
+                self.body.i64_const(V_INT_LO as i64);
+                self.body.i64_ge_u();
+                self.body.if_f64();
+                self.body.local_get(self.l_tmp_i64_b);
+                self.body.i64_const(V_INT_BIAS as i64);
+                self.body.i64_sub();
+                self.body.f64_convert_i64_s();
+                self.body.else_op();
+                self.body.local_get(self.l_tmp_i64_b);
+                self.body.f64_reinterpret_i64();
+                self.body.end();
+
                 if fast_arith {
-                    self.body.local_get(self.l_faddr);
-                    self.body.local_get(self.l_faddr);
-                    self.body.f64_load(3, l_off);
-                    self.body.local_get(self.l_faddr);
-                    self.body.f64_load(3, r_off);
                     match op {
                         BinOp::Add => self.body.f64_add(),
                         BinOp::Sub => self.body.f64_sub(),
@@ -2065,18 +2144,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     }
                     self.body.f64_store(3, d_off);
                 } else {
-                    self.body.local_get(self.l_faddr);
-                    self.body.local_get(self.l_faddr);
-                    self.body.f64_load(3, l_off);
-                    self.body.local_get(self.l_faddr);
-                    self.body.f64_load(3, r_off);
                     match op {
                         BinOp::Lt => self.body.f64_lt(),
                         BinOp::Le => self.body.f64_le(),
                         BinOp::Gt => self.body.f64_gt(),
                         BinOp::Ge => self.body.f64_ge(),
-                        BinOp::StrictEq => self.body.f64_eq(),
-                        BinOp::StrictNeq => self.body.f64_ne(),
+                        BinOp::StrictEq | BinOp::Eq => self.body.f64_eq(),
+                        BinOp::StrictNeq | BinOp::Neq => self.body.f64_ne(),
                         _ => unreachable!(),
                     }
                     self.body.i64_extend_i32_u();
@@ -2147,24 +2221,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 match prop {
                     MemberProp::Named(name) => {
                         let sym = self.mc.intern_sym(name);
-                        let f_get = self.mc.import_fn("js_rt_get_prop", 4, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_sym_ref(sym);
-                        self.emit_abs_slot(old_num);
-                        self.body.call(f_get);
-                        self.emit_check_throw();
-
+                        self.emit_get_prop_ic(obj_slot, sym, old_num);
                         self.emit_to_number_and_add(old_num, new_num, delta);
-
-                        let f_set = self.mc.import_fn("js_rt_set_prop", 5, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_sym_ref(sym);
-                        self.emit_abs_slot(new_num);
-                        self.body.i32_const(i32::from(self.is_strict));
-                        self.body.call(f_set);
-                        self.emit_check_throw();
+                        self.emit_set_prop_ic(obj_slot, sym, new_num);
                     }
                     MemberProp::Computed(key_expr) => {
                         let key_slot = self.alloc_slot();
@@ -2295,14 +2354,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         MemberProp::Named(name) => {
                             self.compile_expr(right, dst)?;
                             let sym = self.mc.intern_sym(name);
-                            let f = self.mc.import_fn("js_rt_set_prop", 5, true);
-                            self.body.local_get(P_RT);
-                            self.emit_abs_slot(obj_slot);
-                            self.emit_sym_ref(sym);
-                            self.emit_abs_slot(dst);
-                            self.body.i32_const(i32::from(self.is_strict));
-                            self.body.call(f);
-                            self.emit_check_throw();
+                            self.emit_set_prop_ic(obj_slot, sym, dst);
                         }
                         MemberProp::Computed(key_expr) => {
                             let key_slot = self.alloc_slot();
@@ -2351,13 +2403,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 match prop {
                     MemberProp::Named(name) => {
                         let sym = self.mc.intern_sym(name);
-                        let f_get = self.mc.import_fn("js_rt_get_prop", 4, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_sym_ref(sym);
-                        self.emit_abs_slot(cur_slot);
-                        self.body.call(f_get);
-                        self.emit_check_throw();
+                        self.emit_get_prop_ic(obj_slot, sym, cur_slot);
 
                         self.emit_compound_rhs(
                             op,
@@ -2366,14 +2412,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             rhs_slot,
                             dst,
                             |this, val_slot| {
-                                let f_set = this.mc.import_fn("js_rt_set_prop", 5, true);
-                                this.body.local_get(P_RT);
-                                this.emit_abs_slot(obj_slot);
-                                this.emit_sym_ref(sym);
-                                this.emit_abs_slot(val_slot);
-                                this.body.i32_const(i32::from(this.is_strict));
-                                this.body.call(f_set);
-                                this.emit_check_throw();
+                                this.emit_set_prop_ic(obj_slot, sym, val_slot);
                                 Ok(())
                             },
                         )?;
@@ -2551,14 +2590,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 match prop {
                     MemberProp::Named(name) => {
                         let sym = self.mc.intern_sym(name);
-                        let f = self.mc.import_fn("js_rt_set_prop", 5, true);
-                        self.body.local_get(P_RT);
-                        self.emit_abs_slot(obj_slot);
-                        self.emit_sym_ref(sym);
-                        self.emit_abs_slot(src);
-                        self.body.i32_const(i32::from(self.is_strict));
-                        self.body.call(f);
-                        self.emit_check_throw();
+                        self.emit_set_prop_ic(obj_slot, sym, src);
                     }
                     MemberProp::Computed(key_expr) => {
                         let key_slot = self.alloc_slot();

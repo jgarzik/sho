@@ -319,6 +319,7 @@ pub(super) fn call_object_native(
         NativeFn::ObjectFreeze => {
             let v = arg(0);
             if let Some(obj_ref) = v.as_object_ref() {
+                let is_proto = rt.heap.get_object(obj_ref).is_proto;
                 if rt.heap.get_object(obj_ref).is_dict() {
                     let obj = rt.heap.get_object_mut(obj_ref);
                     if let Some(dict) = obj.dict.as_deref_mut() {
@@ -335,6 +336,9 @@ pub(super) fn call_object_native(
                     obj.extensible = false;
                     obj.sealed_elements = true;
                     obj.frozen_elements = true;
+                }
+                if is_proto {
+                    rt.bump_proto_epoch();
                 }
             }
             Ok(v)
@@ -358,6 +362,7 @@ pub(super) fn call_object_native(
         NativeFn::ObjectSeal => {
             let v = arg(0);
             if let Some(obj_ref) = v.as_object_ref() {
+                let is_proto = rt.heap.get_object(obj_ref).is_proto;
                 if rt.heap.get_object(obj_ref).is_dict() {
                     let obj = rt.heap.get_object_mut(obj_ref);
                     if let Some(dict) = obj.dict.as_deref_mut() {
@@ -372,6 +377,9 @@ pub(super) fn call_object_native(
                     obj.shape = sealed_shape;
                     obj.extensible = false;
                     obj.sealed_elements = true;
+                }
+                if is_proto {
+                    rt.bump_proto_epoch();
                 }
             }
             Ok(v)

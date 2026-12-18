@@ -135,14 +135,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     match prop {
                         MemberProp::Named(name) => {
                             let sym = self.mc.intern_sym(name);
-                            let f = self.mc.import_fn("js_rt_set_prop", 5, true);
-                            self.body.local_get(P_RT);
-                            self.emit_abs_slot(obj_slot);
-                            self.emit_sym_ref(sym);
-                            self.emit_abs_slot(effective);
-                            self.body.i32_const(i32::from(self.is_strict));
-                            self.body.call(f);
-                            self.emit_check_throw();
+                            self.emit_set_prop_ic(obj_slot, sym, effective);
                         }
                         MemberProp::Computed(_) => {
                             let ks = key_or_priv.unwrap();

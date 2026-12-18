@@ -82,6 +82,7 @@ pub struct CompiledProgram {
     pub const_bigints: Vec<crate::bigint::JsBigInt>,
     pub template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     pub env_metas: Vec<Vec<(String, bool)>>,
+    pub prop_ic_count: u32,
 }
 
 fn reserve_script_id(rt: &mut Runtime) -> u32 {
@@ -213,6 +214,7 @@ fn instantiate_and_run_compiled(
         const_strings,
         const_syms,
         const_shapes,
+        prop_ics: vec![crate::runtime::PropIc::default(); compiled.prop_ic_count as usize],
         const_bigints,
         template_sites,
         env_metas,
@@ -381,6 +383,7 @@ pub fn eval_precompiled_script(
         const_strings,
         const_syms,
         const_shapes,
+        prop_ics: vec![crate::runtime::PropIc::default(); meta.prop_ic_count as usize],
         const_bigints,
         template_sites,
         env_metas,
@@ -596,6 +599,7 @@ pub fn compile_and_instantiate_module(
         const_strings,
         const_syms: Vec::new(),
         const_shapes: Vec::new(),
+        prop_ics: vec![crate::runtime::PropIc::default(); compiled.prop_ic_count as usize],
         const_bigints,
         template_sites,
         env_metas,
@@ -662,6 +666,7 @@ struct ModuleCompiler<'a> {
     const_bigints_map: crate::fxhash::FxHashMap<crate::bigint::JsBigInt, u32>,
     template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     env_metas: Vec<Vec<(String, bool)>>,
+    prop_ic_count: u32,
     module_imports: Vec<String>,
     module_ns_imports: Vec<String>,
 }
@@ -696,6 +701,7 @@ impl<'a> ModuleCompiler<'a> {
             const_bigints_map: Default::default(),
             template_sites: Vec::new(),
             env_metas: Vec::new(),
+            prop_ic_count: 0,
             module_imports: Vec::new(),
             module_ns_imports: Vec::new(),
         }
@@ -711,7 +717,14 @@ impl<'a> ModuleCompiler<'a> {
             const_bigints: self.const_bigints,
             template_sites: self.template_sites,
             env_metas: self.env_metas,
+            prop_ic_count: self.prop_ic_count,
         }
+    }
+
+    pub(super) fn alloc_prop_ic(&mut self) -> u32 {
+        let idx = self.prop_ic_count;
+        self.prop_ic_count += 1;
+        idx
     }
 
     fn import_fn(&mut self, name: &str, n_i32_params: usize, has_i32_result: bool) -> u32 {
@@ -719,6 +732,20 @@ impl<'a> ModuleCompiler<'a> {
             name,
             FuncSig {
                 params: vec![WasmType::I32; n_i32_params],
+                results: if has_i32_result {
+                    vec![WasmType::I32]
+                } else {
+                    Vec::new()
+                },
+            },
+        )
+    }
+
+    fn import_fn_sig(&mut self, name: &str, params: &[WasmType], has_i32_result: bool) -> u32 {
+        self.wasm.import_func(
+            name,
+            FuncSig {
+                params: params.to_vec(),
                 results: if has_i32_result {
                     vec![WasmType::I32]
                 } else {
@@ -2065,6 +2092,73 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.call(f);
             }
         }
+    }
+
+    /// Emits a 5-parameter `js_rt_get_prop_ic(rt, (script_id<<32)|ic, obj, sym, dst)` call
+    /// so every argument stays in x86-64 GP registers with zero stack spills.
+    pub(super) fn emit_get_prop_ic(&mut self, obj_slot: u32, sym: SymRef, dst_slot: u32) {
+        let ic = self.mc.alloc_prop_ic();
+        let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
+        let f = self.mc.import_fn_sig(
+            "js_rt_get_prop_ic",
+            &[
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+                WasmType::I32,
+                WasmType::I32,
+            ],
+            true,
+        );
+        self.body.local_get(P_RT);
+        self.body.i64_const(ic_packed as i64);
+        self.emit_abs_slot(obj_slot);
+        self.emit_sym_ref(sym);
+        self.emit_abs_slot(dst_slot);
+        self.body.call(f);
+        self.emit_check_throw();
+    }
+
+    /// Emits a 5-parameter `js_rt_set_prop_ic(rt, (script_id<<32)|ic, obj, sym|(strict<<32), val)` call
+    /// so every argument stays in x86-64 GP registers with zero stack spills.
+    pub(super) fn emit_set_prop_ic(&mut self, obj_slot: u32, sym: SymRef, val_slot: u32) {
+        let ic = self.mc.alloc_prop_ic();
+        let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
+        let strict_hi = if self.is_strict { 1u64 << 32 } else { 0u64 };
+        let f = self.mc.import_fn_sig(
+            "js_rt_set_prop_ic",
+            &[
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+                WasmType::I64,
+                WasmType::I32,
+            ],
+            true,
+        );
+        self.body.local_get(P_RT);
+        self.body.i64_const(ic_packed as i64);
+        self.emit_abs_slot(obj_slot);
+        match sym {
+            SymRef::Direct(id) => {
+                self.body.i64_const((strict_hi | (id as u64)) as i64);
+            }
+            SymRef::Portable(idx) => {
+                let fs = self.mc.import_fn("js_rt_script_sym", 3, true);
+                self.body.local_get(P_RT);
+                self.body.i32_const(self.mc.script_id as i32);
+                self.body.i32_const(idx as i32);
+                self.body.call(fs);
+                self.body.i64_extend_i32_u();
+                if strict_hi != 0 {
+                    self.body.i64_const(strict_hi as i64);
+                    self.body.i64_or();
+                }
+            }
+        }
+        self.emit_abs_slot(val_slot);
+        self.body.call(f);
+        self.emit_check_throw();
     }
 
     fn env_hops(&self, env_idx: usize) -> u32 {

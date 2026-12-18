@@ -1644,3 +1644,110 @@ assert.strictEqual(created, path.join({work:?}, 'rel_dir'));
     );
     assert_eq!(String::from_utf8(out2.stdout).unwrap(), "T4_REV_OK\n");
 }
+
+#[test]
+fn track4d1_inline_numeric_and_prop_ic_invalidation() {
+    let dir = TempDir::new("shojs_t4d1");
+    let script = dir.path().join("ic_and_num.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert');
+
+// 1. Mixed Int50/f64 arithmetic, comparisons, ==/!=, and inline `%` edge cases.
+let one = 1, half = 0.5, neg4 = -4, two = 2, zero = 0, seven = 7, three = 3;
+assert.strictEqual(one + half, 1.5);
+assert.strictEqual(half + one, 1.5);
+assert.strictEqual(one - half, 0.5);
+assert.strictEqual(half - one, -0.5);
+assert.strictEqual(two * half, 1);
+assert.strictEqual(one / half, 2);
+assert.strictEqual(one < 1.5, true);
+assert.strictEqual(1.5 > one, true);
+assert.strictEqual(one == 1.0, true);
+assert.strictEqual(one != 1.5, true);
+assert.strictEqual(-0.0 == zero, true);
+assert.strictEqual(NaN == NaN, false);
+assert.strictEqual(NaN != NaN, true);
+assert.strictEqual(5 % 11, 5);
+assert.strictEqual(Object.is(neg4 % two, -0), true);
+assert.strictEqual(Number.isNaN(one % zero), true);
+assert.strictEqual((-seven) % three, -1);
+
+// 2. Own-property GET/SET IC invalidation on freeze, accessor redefinition, and delete.
+function getX(o) { return o.x; }
+function setX(o, v) { o.x = v; }
+const a = { x: 10, y: 20 };
+for (let i = 0; i < 5; i++) {
+  assert.strictEqual(getX(a), 10 + i);
+  setX(a, 10 + i + 1);
+}
+Object.freeze(a);
+assert.throws(() => setX(a, 99), TypeError);
+assert.strictEqual(getX(a), 15);
+
+const b = { x: 1, y: 2 };
+assert.strictEqual(getX(b), 1);
+let getterHits = 0, setterHits = 0;
+Object.defineProperty(b, 'x', {
+  get() { getterHits++; return 77; },
+  set(v) { setterHits += v; },
+  configurable: true,
+});
+assert.strictEqual(getX(b), 77);
+setX(b, 5);
+assert.strictEqual(getterHits, 1);
+assert.strictEqual(setterHits, 5);
+
+// 3. Prototype-chain GET IC invalidation on prototype mutation & setPrototypeOf.
+function readP(o) { return o.p; }
+const proto1 = { p: 'v1' };
+const proto2 = { p: 'v2' };
+const inst = Object.create(proto1);
+for (let i = 0; i < 5; i++) assert.strictEqual(readP(inst), 'v1');
+proto1.p = 'v1_updated';
+assert.strictEqual(readP(inst), 'v1_updated');
+Object.setPrototypeOf(inst, proto2);
+assert.strictEqual(readP(inst), 'v2');
+
+// 4. Shape-transition SET IC invalidation when setter is added to Object.prototype.
+function addFresh(o, v) { o.freshIcKey = v; }
+for (let i = 0; i < 5; i++) {
+  const o = {};
+  addFresh(o, i);
+  assert.strictEqual(o.freshIcKey, i);
+}
+let protoSetVal = 0;
+Object.defineProperty(Object.prototype, 'freshIcKey', {
+  set(v) { protoSetVal = v; },
+  configurable: true,
+});
+const oAfter = {};
+addFresh(oAfter, 42);
+delete Object.prototype.freshIcKey;
+assert.strictEqual(protoSetVal, 42);
+assert.strictEqual(Object.prototype.hasOwnProperty.call(oAfter, 'freshIcKey'), false);
+
+// 5. Array fast-index get/set respects Object.freeze.
+const arr = [1, 2, 3];
+for (let i = 0; i < 3; i++) arr[i] = i + 10;
+assert.strictEqual(arr[2], 12);
+Object.freeze(arr);
+assert.throws(() => { arr[0] = 99; }, TypeError);
+assert.strictEqual(arr[0], 10);
+
+console.log('T4D1_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track4d1_inline_numeric_and_prop_ic_invalidation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D1_OK\n");
+}

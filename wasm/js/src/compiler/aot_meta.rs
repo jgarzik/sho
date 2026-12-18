@@ -8,7 +8,7 @@ use crate::js_string::JsString;
 use super::{CompiledProgram, PendingFuncMeta};
 
 const META_MAGIC: &[u8; 4] = b"SJSM";
-const META_VERSION: u8 = 1;
+const META_VERSION: u8 = 2;
 
 /// Decoded metadata for an AOT-compiled [`CompiledProgram`] (everything except
 /// the WebAssembly binary itself, which is already compiled to native ELF code).
@@ -20,6 +20,7 @@ pub struct DecodedProgramMeta {
     pub const_bigints: Vec<JsBigInt>,
     pub template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     pub env_metas: Vec<Vec<(String, bool)>>,
+    pub prop_ic_count: u32,
 }
 
 struct Enc {
@@ -203,6 +204,8 @@ pub fn encode_program_meta(prog: &CompiledProgram) -> Vec<u8> {
         }
     }
 
+    enc.u32(prog.prop_ic_count);
+
     let total_len = enc.buf.len() as u32;
     enc.buf[len_off..len_off + 4].copy_from_slice(&total_len.to_le_bytes());
     enc.buf
@@ -312,6 +315,8 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
         env_metas.push(entries);
     }
 
+    let prop_ic_count = dec.u32()?;
+
     if dec.pos != dec.data.len() {
         return None;
     }
@@ -324,5 +329,6 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
         const_bigints,
         template_sites,
         env_metas,
+        prop_ic_count,
     })
 }
