@@ -122,10 +122,14 @@ pub(crate) fn can_compile_with_cranelift(validated: &ValidatedModule) -> bool {
     true
 }
 
-/// Constructs an x86-64-v3 Cranelift ISA configured for 100% PIC `opt_level=speed`
-/// emission with preserved frame pointers and no `probestack` (`SIGILL`/`SIGFPE`
-/// traps recover via sorted `TrapSite` tables).
-fn build_isa() -> Result<OwnedTargetIsa, CompileError> {
+/// Returns the process-wide cached x86-64-v3 Cranelift ISA configured for
+/// 100% PIC `opt_level=speed` emission with preserved frame pointers and no
+/// `probestack` (`SIGILL`/`SIGFPE` traps recover via sorted `TrapSite` tables).
+fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
+    static ISA: std::sync::OnceLock<OwnedTargetIsa> = std::sync::OnceLock::new();
+    if let Some(isa) = ISA.get() {
+        return Ok(isa.as_ref());
+    }
     let mut flag_builder = settings::builder();
     for (k, v) in [
         ("opt_level", "speed"),
@@ -145,9 +149,10 @@ fn build_isa() -> Result<OwnedTargetIsa, CompileError> {
     isa_builder
         .enable("x86-64-v3")
         .map_err(|_| CompileError::LimitExceeded("cranelift x86-64-v3 preset"))?;
-    isa_builder
+    let built = isa_builder
         .finish(flags)
-        .map_err(|_| CompileError::LimitExceeded("cranelift isa finish"))
+        .map_err(|_| CompileError::LimitExceeded("cranelift isa finish"))?;
+    Ok(ISA.get_or_init(|| built).as_ref())
 }
 
 enum RelocTargetId {
@@ -183,7 +188,7 @@ pub(crate) fn compile_to_pic_cranelift(
             "module uses features not supported by Cranelift Phase-1 backend",
         ));
     }
-    let isa = build_isa()?;
+    let isa = cached_isa()?;
     let frontend_config = isa.frontend_config();
     let module = validated.module();
     let num_imported = validated.num_imported_funcs();
@@ -290,7 +295,7 @@ pub(crate) fn compile_to_pic_cranelift(
             &mut relocs,
             &mut ctx,
             &mut ctrl_plane,
-            &*isa,
+            isa,
             config.max_code_bytes,
         )?;
     }
@@ -304,7 +309,7 @@ pub(crate) fn compile_to_pic_cranelift(
             &mut relocs,
             &mut ctx,
             &mut ctrl_plane,
-            &*isa,
+            isa,
             config.max_code_bytes,
         )?;
     }
@@ -359,7 +364,7 @@ pub(crate) fn compile_to_pic_cranelift(
                 &mut relocs,
                 &mut ctx,
                 &mut ctrl_plane,
-                &*isa,
+                isa,
                 config.max_code_bytes,
             )?;
             align_code(&mut code, 16);

@@ -145,6 +145,11 @@ pub struct CompiledScript {
     pub module_meta: Option<GcRef>,
     /// Canonical module specifier for lexical dynamic `import()` resolution.
     pub module_specifier: Option<String>,
+    /// Invocation counter for dynamic Tier-1 -> Cranelift Tier-2 promotion
+    /// (`u32::MAX` once promoted or already Cranelift AOT).
+    pub hotness: u32,
+    /// Call count at which this dynamic script promotes to Cranelift Tier-2.
+    pub tier_up_threshold: u32,
 }
 
 /// Target of an ES module export entry.
@@ -447,6 +452,10 @@ pub struct Runtime {
     pub direct_eval_compiler: Option<DirectEvalCompilerFn>,
     /// Active dynamically compiled JS scripts indexed by `script_id`.
     pub scripts: Vec<Option<CompiledScript>>,
+    /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
+    pub unoptimized_scripts: u32,
+    /// Low-overhead sampling counter for intra-script tier-up accounting.
+    tier_up_sample: u32,
     /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
     pub active_scripts: Vec<u32>,
     /// Stack of active `new.target` values for non-arrow calls/constructions (GC-rooted).
@@ -905,6 +914,8 @@ impl Runtime {
             eval_compiler: None,
             direct_eval_compiler: None,
             scripts: Vec::new(),
+            unoptimized_scripts: 0,
+            tier_up_sample: 0,
             active_scripts: Vec::new(),
             new_target_stack: Vec::new(),
             module_sources: HashMap::default(),
@@ -1598,6 +1609,9 @@ impl Runtime {
             if let Some(script) = slot
                 && live_ids.binary_search(&sid).is_err()
             {
+                if script.hotness < script.tier_up_threshold {
+                    self.unoptimized_scripts = self.unoptimized_scripts.saturating_sub(1);
+                }
                 let _ = host_module_unload(script.mod_id);
                 *slot = None;
             }
@@ -3811,6 +3825,28 @@ impl Runtime {
         Ok(())
     }
 
+    /// Counts weighted invocations of a dynamic Tier-1 script and promotes its
+    /// module to Cranelift Tier-2 x86-64-v3 code once `tier_up_threshold` is
+    /// reached. One-shot short scripts stay on Tier-1; long-running loops and
+    /// repeatedly entered user scripts/modules promote automatically.
+    #[cold]
+    #[inline(never)]
+    fn maybe_tier_up_script(&mut self, script_id: u32, weight: u32) {
+        let Some(Some(script)) = self.scripts.get_mut(script_id as usize) else {
+            return;
+        };
+        if script.hotness >= script.tier_up_threshold {
+            return;
+        }
+        script.hotness = script.hotness.saturating_add(weight);
+        if script.hotness >= script.tier_up_threshold {
+            script.hotness = u32::MAX;
+            let mod_id = script.mod_id;
+            self.unoptimized_scripts = self.unoptimized_scripts.saturating_sub(1);
+            let _ = crate::host::host_module_optimize(mod_id);
+        }
+    }
+
     /// Invokes a dynamically compiled JS-to-WASM function via `call_indirect`
     /// with all arguments, `this`, and return slot precisely GC-rooted on `self.shadow`.
     /// Invokes a compiled JS function whose `this` and `args` are ALREADY rooted
@@ -3826,6 +3862,9 @@ impl Runtime {
         argc: u32,
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
+        if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+            self.maybe_tier_up_script(script_id, 1);
+        }
         let saved_sp = self.shadow.sp();
         let Some(ret_slot) = self.shadow.push(JsValue::UNDEFINED) else {
             self.throw_range_error("Maximum call stack size exceeded");
@@ -3888,6 +3927,26 @@ impl Runtime {
             self.throw_range_error("Maximum call stack size exceeded");
             return 1;
         }
+        let pushed_script = self.active_scripts.last().copied() != Some(script_id);
+        if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+            if pushed_script {
+                let weight = if let Some(&caller_sid) = self.active_scripts.last()
+                    && caller_sid >= crate::compiler::NUM_AOT_NODE_BUNDLES
+                    && !self.active_scripts.contains(&script_id)
+                {
+                    65_536
+                } else {
+                    1
+                };
+                self.maybe_tier_up_script(script_id, weight);
+            } else {
+                let sample = self.tier_up_sample.wrapping_add(1);
+                self.tier_up_sample = sample;
+                if (sample & 255) == 0 {
+                    self.maybe_tier_up_script(script_id, 256);
+                }
+            }
+        }
         let saved_sp = self.shadow.sp();
         let eff_this_slot = if !is_strict && this_arg.is_nullish() {
             let Some(s) = self.shadow.push(JsValue::from_object(self.global_obj)) else {
@@ -3926,7 +3985,6 @@ impl Runtime {
         if !is_arrow {
             self.new_target_stack.push(JsValue::UNDEFINED);
         }
-        let pushed_script = self.active_scripts.last().copied() != Some(script_id);
         if pushed_script {
             self.active_scripts.push(script_id);
         }
@@ -3971,6 +4029,9 @@ impl Runtime {
         args: &[JsValue],
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
+        if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
+            self.maybe_tier_up_script(script_id, 1);
+        }
         let saved_sp = self.shadow.sp();
         // Reserve [ret_slot, this_slot, args[0..argc]] on the shadow stack.
         let Some(ret_slot) = self.shadow.push(JsValue::UNDEFINED) else {

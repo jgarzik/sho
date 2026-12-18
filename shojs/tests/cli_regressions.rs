@@ -1751,3 +1751,80 @@ console.log('T4D1_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D1_OK\n");
 }
+
+#[test]
+fn track4d2_dynamic_cranelift_tier_up_and_5param_call_abi() {
+    let tmp = TempDir::new("t4d2");
+    let script = tmp.path().join("t4d2.js");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+
+// 1. Closure metadata & prototype invariants via cached shapes (`alloc_compiled_fn_meta`).
+function makeAdder(base) {
+  let acc = base;
+  return function addTo(x) {
+    acc += x;
+    return acc;
+  };
+}
+const a1 = makeAdder(10);
+const a2 = makeAdder(100);
+assert.strictEqual(a1.name, 'addTo');
+assert.strictEqual(a1.length, 1);
+assert.strictEqual(a1.prototype.constructor, a1);
+assert.notStrictEqual(a1.prototype, a2.prototype);
+assert.strictEqual(a1(5), 15);
+assert.strictEqual(a2(7), 107);
+assert.strictEqual(a1(3), 18);
+
+// 2. Intra-script >262,144 calls triggers sampled Tier-1 -> Cranelift Tier-2 promotion mid-run.
+function step(x, y) {
+  return (x + y) | 0;
+}
+let total = 0;
+for (let i = 0; i < 270000; i++) {
+  total = step(total, i & 7);
+}
+assert.strictEqual(total, 945000);
+
+// 3. Cross-script re-entry (>=4 times) triggers promotion and preserves exceptions + `super()`.
+globalThis.__hotLib = function hotLib(n) {
+  if (n < 0) throw new RangeError('neg:' + n);
+  return n * 3 + 1;
+};
+for (let i = 0; i < 8; i++) {
+  assert.strictEqual(eval('globalThis.__hotLib(' + i + ')'), i * 3 + 1);
+}
+assert.throws(() => eval('globalThis.__hotLib(-5)'), /neg:-5/);
+delete globalThis.__hotLib;
+
+class Base {
+  constructor(a, b, c) {
+    this.sum = a + b + c;
+  }
+}
+class Derived extends Base {
+  constructor(a, b, c) {
+    super(a, b, c);
+    this.sum *= 2;
+  }
+}
+assert.strictEqual(new Derived(2, 3, 4).sum, 18);
+
+console.log('T4D2_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track4d2_dynamic_cranelift_tier_up_and_5param_call_abi failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T4D2_OK\n");
+}

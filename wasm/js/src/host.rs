@@ -142,6 +142,8 @@ const WASM_CTL_INSTANTIATE: u16 = 16;
 #[cfg(target_arch = "wasm32")]
 const WASM_CTL_RES_FREE: u16 = 17;
 #[cfg(target_arch = "wasm32")]
+const WASM_CTL_OPTIMIZE_MODULE: u16 = 18;
+#[cfg(target_arch = "wasm32")]
 const WASM_CTL_LOAD_PRECOMPILED: u16 = 19;
 
 const MODULE_CALL_TAG_I32: u8 = 0;
@@ -454,6 +456,29 @@ pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_module_compile(_wasm: &[u8]) -> Result<u32, i32> {
     Err(-1)
+}
+
+/// Promotes a dynamically compiled Tier-1 module (`mod_id`) to Cranelift Tier-2
+/// optimized x86-64-v3 machine code via `WASM_CTL_OPTIMIZE_MODULE`, updating
+/// live function table slots in place.
+#[cfg(target_arch = "wasm32")]
+pub fn host_module_optimize(mod_id: u32) -> Result<bool, i32> {
+    let cqe = ring_submit_one(GuestSqe {
+        opcode: OP_WASM_CTL,
+        flags: WASM_CTL_OPTIMIZE_MODULE,
+        handle: mod_id,
+        ..GuestSqe::default()
+    });
+    if cqe.status == 0 {
+        Ok(cqe.aux != 0)
+    } else {
+        Err(cqe.status)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_module_optimize(_mod_id: u32) -> Result<bool, i32> {
+    Ok(false)
 }
 
 /// Loads a host-provided precompiled AOT bundle (`bundle_id`) via

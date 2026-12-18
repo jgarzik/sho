@@ -212,6 +212,12 @@ fn instantiate_and_run_compiled(
         })
         .collect();
     let single_func_only = funcs.len() == 1;
+    let (hotness, tier_up_threshold) = if single_func_only {
+        (u32::MAX, u32::MAX)
+    } else {
+        rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
+        (0, 262_144)
+    };
     let entry_slot = funcs[0].table_slot;
     rt.scripts[script_id as usize] = Some(CompiledScript {
         mod_id,
@@ -229,6 +235,8 @@ fn instantiate_and_run_compiled(
         import_ns_names: mod_ctx.import_ns_names,
         module_meta: mod_ctx.module_meta,
         module_specifier: mod_ctx.module_specifier,
+        hotness,
+        tier_up_threshold,
     });
 
     let res = rt.invoke_compiled(script_id, entry_slot, this_val, &[], env);
@@ -384,6 +392,9 @@ pub fn eval_precompiled_script(
         rt.scripts.resize(needed, None);
     }
     if let Some(prev) = rt.scripts[script_id as usize].take() {
+        if prev.hotness < prev.tier_up_threshold {
+            rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_sub(1);
+        }
         let _ = host_module_unload(prev.mod_id);
     }
     let entry_slot = funcs[0].table_slot;
@@ -403,6 +414,8 @@ pub fn eval_precompiled_script(
         import_ns_names: Vec::new(),
         module_meta: None,
         module_specifier: None,
+        hotness: u32::MAX,
+        tier_up_threshold: u32::MAX,
     });
 
     let global_this = JsValue::from_object(rt.global_obj);
@@ -608,6 +621,8 @@ pub fn compile_and_instantiate_module(
         .collect();
     let init_slot = funcs[0].table_slot;
     let entry_slot = funcs[1].table_slot;
+    let tier_up_threshold = 262_144;
+    rt.unoptimized_scripts = rt.unoptimized_scripts.saturating_add(1);
     rt.scripts[script_id as usize] = Some(CompiledScript {
         mod_id,
         funcs,
@@ -627,6 +642,8 @@ pub fn compile_and_instantiate_module(
         import_ns_names: ns_imports.iter().map(|i| i.local_name.clone()).collect(),
         module_meta: meta_obj,
         module_specifier: Some(specifier.to_owned()),
+        hotness: 0,
+        tier_up_threshold,
     });
     Ok((script_id, init_slot, entry_slot))
 }
