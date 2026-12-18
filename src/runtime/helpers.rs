@@ -831,7 +831,9 @@ pub(crate) unsafe extern "C" fn rt_memory_fill(
                 let chunk = take_bulk_chunk(ctx, count - done, FUEL_BYTES_PER_UNIT)?;
                 let store = VmCtx::store_mut(ctx);
                 let mem = &mut store.memories[m_addr].mem;
-                mem.as_mut_slice()[start + done..start + done + chunk].fill(val as u8);
+                if !mem.fill_raw(start + done, val as u8, chunk) {
+                    return Err(TrapCode::MemoryOutOfBounds);
+                }
                 done += chunk;
             }
             Ok(())

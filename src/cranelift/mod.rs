@@ -176,75 +176,61 @@ fn align_code(code: &mut Vec<u8>, align: usize) {
     }
 }
 
-/// Compiles `validated` with Cranelift (`opt_level=speed`, x86-64-v3, 100% PIC)
-/// into a flat [`PicCompilation`] artifact consumable by both `shoken::aot` and
-/// runtime W^X [`CodeArena::publish`].
-pub(crate) fn compile_to_pic_cranelift(
-    validated: &ValidatedModule,
-    config: CompileConfig,
-) -> Result<PicCompilation, CompileError> {
-    if !can_compile_with_cranelift(validated) {
-        return Err(CompileError::LimitExceeded(
-            "module uses features not supported by Cranelift Phase-1 backend",
-        ));
-    }
-    let isa = cached_isa()?;
-    let frontend_config = isa.frontend_config();
-    let module = validated.module();
-    let num_imported = validated.num_imported_funcs();
-    let num_local = module.codes.len();
-    let total_funcs = num_imported + num_local;
+struct PicBuilder<'a> {
+    code: Vec<u8>,
+    traps: Vec<TrapSite>,
+    relocs: Vec<PendingReloc>,
+    ctx: Context,
+    ctrl_plane: ControlPlane,
+    isa: &'a dyn isa::TargetIsa,
+    max_code_bytes: usize,
+}
 
-    let mut code = Vec::with_capacity(4096.max(num_local * 128));
-    let mut traps: Vec<TrapSite> = Vec::new();
-    let mut relocs: Vec<PendingReloc> = Vec::new();
-
-    // 1. Emit shared per-module PIC trampolines at the start of `code`.
-    let fuel_tramp_off = code.len();
-    code.extend_from_slice(&emit_fuel_tramp_clif());
-    align_code(&mut code, 16);
-
-    let clif_to_t1_off = code.len();
-    code.extend_from_slice(&emit_clif_to_t1_tramp());
-    align_code(&mut code, 16);
-    if code.len() > config.max_code_bytes {
-        return Err(CompileError::LimitExceeded("emitted code size"));
+impl<'a> PicBuilder<'a> {
+    fn new(isa: &'a dyn isa::TargetIsa, capacity: usize, max_code_bytes: usize) -> Self {
+        Self {
+            code: Vec::with_capacity(capacity),
+            traps: Vec::new(),
+            relocs: Vec::new(),
+            ctx: Context::new(),
+            ctrl_plane: ControlPlane::default(),
+            isa,
+            max_code_bytes: max_code_bytes.min(i32::MAX as usize),
+        }
     }
 
-    // 2. Compile Cranelift `CallConv::Tail` bodies for all functions:
-    //    - `0..num_imported`: Cranelift import dispatchers
-    //    - `num_imported..total_funcs`: local WASM function bodies
-    let mut clif_body_offsets: Vec<usize> = vec![0; total_funcs];
-    let mut fb_ctx = FunctionBuilderContext::new();
-    let mut ctx = Context::new();
-    let mut ctrl_plane = ControlPlane::default();
+    fn emit_raw(&mut self, bytes: &[u8]) -> Result<usize, CompileError> {
+        align_code(&mut self.code, 16);
+        let base_off = self.code.len();
+        if base_off + bytes.len() > self.max_code_bytes {
+            return Err(CompileError::LimitExceeded("emitted code size"));
+        }
+        self.code.extend_from_slice(bytes);
+        Ok(base_off)
+    }
 
-    let emit_clif_func = |code: &mut Vec<u8>,
-                          traps: &mut Vec<TrapSite>,
-                          relocs: &mut Vec<PendingReloc>,
-                          ctx: &mut Context,
-                          ctrl_plane: &mut ControlPlane,
-                          isa: &dyn isa::TargetIsa,
-                          max_code_bytes: usize|
-     -> Result<usize, CompileError> {
-        align_code(code, 16);
-        let base_off = code.len();
-        let _ = ctx
-            .compile(isa, ctrl_plane)
+    fn emit_clif_func(&mut self) -> Result<usize, CompileError> {
+        align_code(&mut self.code, 16);
+        let base_off = self.code.len();
+        let _ = self
+            .ctx
+            .compile(self.isa, &mut self.ctrl_plane)
             .map_err(|_| CompileError::LimitExceeded("cranelift function compilation failed"))?;
-        let compiled = ctx
+        let compiled = self
+            .ctx
             .compiled_code()
             .expect("compiled_code populated after compile");
         let bytes = compiled.code_buffer();
-        if base_off + bytes.len() > max_code_bytes {
+        if base_off + bytes.len() > self.max_code_bytes {
             return Err(CompileError::LimitExceeded("emitted code size"));
         }
-        code.extend_from_slice(bytes);
+        self.code.extend_from_slice(bytes);
 
         for t in compiled.buffer.traps() {
             let pc_off = u32::try_from(base_off + (t.offset as usize))
                 .map_err(|_| CompileError::LimitExceeded("trap pc offset"))?;
-            traps.push(TrapSite::new(pc_off, map_clif_trap(t.code) as u8));
+            self.traps
+                .push(TrapSite::new(pc_off, map_clif_trap(t.code) as u8));
         }
 
         for r in compiled.buffer.relocs() {
@@ -255,7 +241,7 @@ pub(crate) fn compile_to_pic_cranelift(
             }
             let target = match &r.target {
                 FinalizedRelocTarget::ExternalName(ExternalName::User(name_ref)) => {
-                    let uname = &ctx.func.params.user_named_funcs()[*name_ref];
+                    let uname = &self.ctx.func.params.user_named_funcs()[*name_ref];
                     match uname.namespace {
                         NS_WASM_FUNC => RelocTargetId::WasmFunc(uname.index),
                         NS_FUEL_TRAMP => RelocTargetId::FuelTramp,
@@ -276,42 +262,55 @@ pub(crate) fn compile_to_pic_cranelift(
                     ));
                 }
             };
-            relocs.push(PendingReloc {
+            self.relocs.push(PendingReloc {
                 site_off: base_off + (r.offset as usize),
                 addend: r.addend,
                 target,
             });
         }
-        ctx.clear();
+        self.ctx.clear();
         Ok(base_off)
-    };
+    }
+}
+
+/// Compiles `validated` with Cranelift (`opt_level=speed`, x86-64-v3, 100% PIC)
+/// into a flat [`PicCompilation`] artifact consumable by both `shoken::aot` and
+/// runtime W^X [`CodeArena::publish`].
+///
+/// Caller must have already verified `can_compile_with_cranelift(validated)`.
+pub(crate) fn compile_to_pic_cranelift_unchecked(
+    validated: &ValidatedModule,
+    config: CompileConfig,
+) -> Result<PicCompilation, CompileError> {
+    let isa = cached_isa()?;
+    let frontend_config = isa.frontend_config();
+    let module = validated.module();
+    let num_imported = validated.num_imported_funcs();
+    let num_local = module.codes.len();
+    let total_funcs = num_imported + num_local;
+
+    let mut pb = PicBuilder::new(isa, 4096.max(num_local * 128), config.max_code_bytes);
+
+    // 1. Emit shared per-module PIC trampolines at the start of `code`.
+    let fuel_tramp_off = pb.emit_raw(&emit_fuel_tramp_clif())?;
+    let clif_to_t1_off = pb.emit_raw(&emit_clif_to_t1_tramp())?;
+
+    // 2. Compile Cranelift `CallConv::Tail` bodies for all functions:
+    //    - `0..num_imported`: Cranelift import dispatchers
+    //    - `num_imported..total_funcs`: local WASM function bodies
+    let mut clif_body_offsets: Vec<usize> = vec![0; total_funcs];
+    let mut fb_ctx = FunctionBuilderContext::new();
 
     for (import_idx, slot) in clif_body_offsets.iter_mut().enumerate().take(num_imported) {
         let ft = validated.func_type(import_idx as u32);
-        ctx.func = build_import_stub_ir(import_idx as u32, ft, &mut fb_ctx, frontend_config);
-        *slot = emit_clif_func(
-            &mut code,
-            &mut traps,
-            &mut relocs,
-            &mut ctx,
-            &mut ctrl_plane,
-            isa,
-            config.max_code_bytes,
-        )?;
+        pb.ctx.func = build_import_stub_ir(import_idx as u32, ft, &mut fb_ctx, frontend_config);
+        *slot = pb.emit_clif_func()?;
     }
 
     for local_idx in 0..num_local {
         let func_idx = num_imported + local_idx;
-        ctx.func = translate_function(validated, local_idx, &mut fb_ctx, frontend_config);
-        clif_body_offsets[func_idx] = emit_clif_func(
-            &mut code,
-            &mut traps,
-            &mut relocs,
-            &mut ctx,
-            &mut ctrl_plane,
-            isa,
-            config.max_code_bytes,
-        )?;
+        pb.ctx.func = translate_function(validated, local_idx, &mut fb_ctx, frontend_config);
+        clif_body_offsets[func_idx] = pb.emit_clif_func()?;
     }
 
     // 3. Emit T1-ABI entry points (`func_offsets`) and `clif_deltas`:
@@ -322,14 +321,8 @@ pub(crate) fn compile_to_pic_cranelift(
     let mut clif_deltas: Vec<i32> = Vec::with_capacity(total_funcs);
 
     for import_idx in 0..num_imported {
-        align_code(&mut code, 16);
-        let stub_off = code.len();
         let ft = validated.func_type(import_idx as u32);
-        let stub_bytes = emit_t1_import_stub_bytes(import_idx as u32, &ft.params);
-        if stub_off + stub_bytes.len() > config.max_code_bytes {
-            return Err(CompileError::LimitExceeded("emitted code size"));
-        }
-        code.extend_from_slice(&stub_bytes);
+        let stub_off = pb.emit_raw(&emit_t1_import_stub_bytes(import_idx as u32, &ft.params))?;
         func_offsets.push(CodeOffset(stub_off));
         clif_deltas.push(0);
     }
@@ -337,58 +330,31 @@ pub(crate) fn compile_to_pic_cranelift(
     for local_idx in 0..num_local {
         let func_idx = num_imported + local_idx;
         let ft = validated.func_type(func_idx as u32);
-        if uses_fast_t1_to_clif_thunk(ft) {
-            align_code(&mut code, 16);
-            let thunk_off = code.len();
-            let (thunk_bytes, patch_rel) = emit_t1_to_clif_fast_thunk(ft);
-            if thunk_off + thunk_bytes.len() > config.max_code_bytes {
-                return Err(CompileError::LimitExceeded("emitted code size"));
-            }
-            code.extend_from_slice(&thunk_bytes);
-            relocs.push(PendingReloc {
-                site_off: thunk_off + patch_rel,
-                addend: -4,
-                target: RelocTargetId::WasmFunc(func_idx as u32),
-            });
-            let delta = i32::try_from(clif_body_offsets[func_idx] as isize - thunk_off as isize)
-                .map_err(|_| CompileError::LimitExceeded("clif_delta out of i32 range"))?;
-            debug_assert_ne!(delta, 0);
-            func_offsets.push(CodeOffset(thunk_off));
-            clif_deltas.push(delta);
+        let (thunk_bytes, patch_rel, reloc_target) = if uses_fast_t1_to_clif_thunk(ft) {
+            let (bytes, patch) = emit_t1_to_clif_fast_thunk(ft);
+            (bytes, patch, RelocTargetId::WasmFunc(func_idx as u32))
         } else {
-            ctx.func =
+            pb.ctx.func =
                 build_general_t1_bridge_ir(func_idx as u32, ft, &mut fb_ctx, frontend_config);
-            let bridge_off = emit_clif_func(
-                &mut code,
-                &mut traps,
-                &mut relocs,
-                &mut ctx,
-                &mut ctrl_plane,
-                isa,
-                config.max_code_bytes,
-            )?;
-            align_code(&mut code, 16);
-            let thunk_off = code.len();
-            let (thunk_bytes, patch_rel) = emit_t1_to_clif_general_thunk(ft);
-            if thunk_off + thunk_bytes.len() > config.max_code_bytes {
-                return Err(CompileError::LimitExceeded("emitted code size"));
-            }
-            code.extend_from_slice(&thunk_bytes);
-            relocs.push(PendingReloc {
-                site_off: thunk_off + patch_rel,
-                addend: -4,
-                target: RelocTargetId::DirectOffset(bridge_off),
-            });
-            let delta = i32::try_from(clif_body_offsets[func_idx] as isize - thunk_off as isize)
-                .map_err(|_| CompileError::LimitExceeded("clif_delta out of i32 range"))?;
-            debug_assert_ne!(delta, 0);
-            func_offsets.push(CodeOffset(thunk_off));
-            clif_deltas.push(delta);
-        }
+            let bridge_off = pb.emit_clif_func()?;
+            let (bytes, patch) = emit_t1_to_clif_general_thunk(ft);
+            (bytes, patch, RelocTargetId::DirectOffset(bridge_off))
+        };
+        let thunk_off = pb.emit_raw(&thunk_bytes)?;
+        pb.relocs.push(PendingReloc {
+            site_off: thunk_off + patch_rel,
+            addend: -4,
+            target: reloc_target,
+        });
+        let delta = i32::try_from(clif_body_offsets[func_idx] as isize - thunk_off as isize)
+            .map_err(|_| CompileError::LimitExceeded("clif_delta out of i32 range"))?;
+        debug_assert_ne!(delta, 0);
+        func_offsets.push(CodeOffset(thunk_off));
+        clif_deltas.push(delta);
     }
 
     // 4. Patch all intra-module PC-relative call relocations in place.
-    for r in relocs {
+    for r in pb.relocs {
         let target_off = match r.target {
             RelocTargetId::WasmFunc(idx) => clif_body_offsets[idx as usize],
             RelocTargetId::FuelTramp => fuel_tramp_off,
@@ -398,16 +364,16 @@ pub(crate) fn compile_to_pic_cranelift(
         let disp = (target_off as i64) - (r.site_off as i64) + r.addend;
         let rel32 = i32::try_from(disp)
             .map_err(|_| CompileError::LimitExceeded("PIC rel32 branch displacement overflow"))?;
-        code[r.site_off..r.site_off + 4].copy_from_slice(&rel32.to_le_bytes());
+        pb.code[r.site_off..r.site_off + 4].copy_from_slice(&rel32.to_le_bytes());
     }
 
-    traps.sort_unstable_by_key(|t| t.pc_off);
+    pb.traps.sort_unstable_by_key(|t| t.pc_off);
 
     Ok(PicCompilation {
-        code,
+        code: pb.code,
         func_offsets,
         clif_deltas,
-        traps,
+        traps: pb.traps,
         fuel_in_r13: false,
         try_tables: Vec::new(),
         try_spans: Vec::new(),
@@ -442,7 +408,14 @@ impl CompiledModule {
         if !can_compile_with_cranelift(&validated) {
             return Ok(None);
         }
-        let pic = compile_to_pic_cranelift(&validated, config)?;
+        Self::publish_cranelift_validated(validated, config).map(Some)
+    }
+
+    fn publish_cranelift_validated(
+        validated: ValidatedModule,
+        config: CompileConfig,
+    ) -> Result<Arc<Self>, CompileError> {
+        let pic = compile_to_pic_cranelift_unchecked(&validated, config)?;
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
         let func_ptrs: Box<[*const u8]> = pic
             .func_offsets
@@ -450,7 +423,7 @@ impl CompiledModule {
             .map(|&off| arena.ptr_at(off))
             .collect();
 
-        Ok(Some(Self::from_parts(
+        Ok(Self::from_parts(
             arena,
             CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
                 validated,
@@ -465,7 +438,7 @@ impl CompiledModule {
                 stack_maps: pic.stack_maps,
                 stack_map_offsets: pic.stack_map_offsets,
             })),
-        )))
+        ))
     }
 
     /// Compiles an already-validated module with Cranelift (`opt_level=speed`,
@@ -477,10 +450,7 @@ impl CompiledModule {
         if !can_compile_with_cranelift(&validated) {
             return Self::compile_with_config(validated, config);
         }
-        match Self::compile_cranelift_only_with_config(validated, config)? {
-            Some(m) => Ok(m),
-            None => unreachable!("checked can_compile_with_cranelift above"),
-        }
+        Self::publish_cranelift_validated(validated, config)
     }
 }
 
@@ -804,5 +774,149 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res, vec![Val::I32(107), Val::I32(203)]);
+    }
+
+    #[test]
+    fn cranelift_cross_tier_eh_preserves_r14_r15_and_leaf_trunc_charges_fuel() {
+        // 1. Cross-tier EH: Cranelift outer (live r14/r15) -> T1 try_table ->
+        //    Cranelift inner (clobbers r14/r15) -> T1 throw.
+        let inner_wat = r#"
+        (module
+          (import "env" "do_throw" (func $do_throw (param i64) (result i64)))
+          (func (export "clif_inner") (param $a i64) (param $b i64) (result i64)
+            (local $v1 i64) (local $v2 i64) (local $v3 i64) (local $v4 i64)
+            (local $v5 i64) (local $v6 i64) (local $v7 i64) (local $v8 i64)
+            (local.set $v1 (i64.add (local.get $a) (i64.const 11)))
+            (local.set $v2 (i64.add (local.get $b) (i64.const 22)))
+            (local.set $v3 (i64.mul (local.get $v1) (i64.const 3)))
+            (local.set $v4 (i64.mul (local.get $v2) (i64.const 5)))
+            (local.set $v5 (i64.xor (local.get $v3) (local.get $v4)))
+            (local.set $v6 (i64.add (local.get $v5) (i64.const 77)))
+            (local.set $v7 (i64.sub (local.get $v6) (local.get $a)))
+            (local.set $v8 (i64.add (local.get $v7) (local.get $b)))
+            (i64.add
+              (call $do_throw (local.get $v8))
+              (i64.add (i64.add (local.get $v1) (local.get $v2))
+                (i64.add (i64.add (local.get $v3) (local.get $v4))
+                  (i64.add (i64.add (local.get $v5) (local.get $v6))
+                    (i64.add (local.get $v7) (local.get $v8))))))))
+        "#;
+        let thrower_wat = r#"
+        (module
+          (tag $e (export "e") (param i64))
+          (func (export "do_throw") (param i64) (result i64)
+            (throw $e (local.get 0))))
+        "#;
+        let catcher_wat = r#"
+        (module
+          (import "thrower" "e" (tag $e (param i64)))
+          (import "inner" "clif_inner" (func $clif_inner (param i64 i64) (result i64)))
+          (func (export "t1_catch") (param $x i64) (result i64)
+            (block $caught (result i64)
+              (try_table (catch $e $caught)
+                (return (call $clif_inner (local.get $x) (i64.const 99999))))
+              (unreachable))))
+        "#;
+        let outer_wat = r#"
+        (module
+          (import "mid" "t1_catch" (func $t1_catch (param i64) (result i64)))
+          (func (export "clif_outer") (param $x i64) (result i64)
+            (local $a i64) (local $b i64) (local $c i64) (local $d i64)
+            (local $e i64) (local $f i64) (local $g i64) (local $h i64)
+            (local.set $a (i64.add (local.get $x) (i64.const 1000)))
+            (local.set $b (i64.add (local.get $x) (i64.const 2000)))
+            (local.set $c (i64.add (local.get $x) (i64.const 3000)))
+            (local.set $d (i64.add (local.get $x) (i64.const 4000)))
+            (local.set $e (i64.add (local.get $x) (i64.const 5000)))
+            (local.set $f (i64.add (local.get $x) (i64.const 6000)))
+            (local.set $g (i64.add (local.get $x) (i64.const 7000)))
+            (local.set $h (i64.add (local.get $x) (i64.const 8000)))
+            (i64.add
+              (call $t1_catch (local.get $x))
+              (i64.add
+                (i64.add (i64.add (local.get $a) (local.get $b))
+                  (i64.add (local.get $c) (local.get $d)))
+                (i64.add (i64.add (local.get $e) (local.get $f))
+                  (i64.add (local.get $g) (local.get $h)))))))
+        "#;
+        let inner_mod = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&wat_bytes(inner_wat)).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+        let thrower_mod = CompiledModule::compile(
+            validate_module(decode_module(&wat_bytes(thrower_wat)).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let catcher_mod = CompiledModule::compile(
+            validate_module(decode_module(&wat_bytes(catcher_wat)).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let outer_mod = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&wat_bytes(outer_wat)).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+
+        let mut store = Store::new(InstanceConfig::default());
+        let thrower_id = store.instantiate(thrower_mod, &Imports::new()).unwrap();
+        let mut inner_imps = Imports::new();
+        inner_imps.add_instance("env", &store, thrower_id);
+        let inner_id = store.instantiate(inner_mod, &inner_imps).unwrap();
+        let mut catcher_imps = Imports::new();
+        catcher_imps.add_instance("thrower", &store, thrower_id);
+        catcher_imps.add_instance("inner", &store, inner_id);
+        let catcher_id = store.instantiate(catcher_mod, &catcher_imps).unwrap();
+        let mut outer_imps = Imports::new();
+        outer_imps.add_instance("mid", &store, catcher_id);
+        let outer_id = store.instantiate(outer_mod, &outer_imps).unwrap();
+
+        let x = 7i64;
+        let v1 = x + 11;
+        let v2 = 99999i64 + 22;
+        let v3 = v1 * 3;
+        let v4 = v2 * 5;
+        let v5 = v3 ^ v4;
+        let v6 = v5 + 77;
+        let v7 = v6 - x;
+        let v8 = v7 + 99999;
+        let expected_outer = v8 + (1..=8).map(|k| x + k * 1000).sum::<i64>();
+        let got = store.call(outer_id, "clif_outer", &[Val::I64(x)]).unwrap();
+        assert_eq!(got, vec![Val::I64(expected_outer)]);
+
+        // 2. Pure leaf-loop Cranelift function trapping on `i32.trunc_f64_s(NaN)`
+        //    must charge fuel for the completed loop iterations (no 0-fuel bypass).
+        let trunc_wat = r#"
+        (module
+          (func (export "loop_trunc") (param $n i32) (param $f f64) (result i32)
+            (local $i i32)
+            (loop $lp
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $lp (i32.lt_u (local.get $i) (local.get $n))))
+            (i32.trunc_f64_s (local.get $f))))
+        "#;
+        let trunc_mod = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&wat_bytes(trunc_wat)).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+        let cfg = InstanceConfig {
+            fuel_budget: 10_000,
+            ..InstanceConfig::default()
+        };
+        let mut fstore = Store::new(cfg);
+        let tid = fstore.instantiate(trunc_mod, &Imports::new()).unwrap();
+        let err = fstore
+            .call(tid, "loop_trunc", &[Val::I32(500), Val::F64(f64::NAN)])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            crate::runtime::LinkError::Trap(Trap::InvalidConversionToInteger)
+        );
+        assert!(
+            fstore.fuel_consumed() >= 500,
+            "leaf loop trapping on fcvt must charge fuel, consumed={}",
+            fstore.fuel_consumed()
+        );
     }
 }

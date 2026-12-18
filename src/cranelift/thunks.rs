@@ -122,20 +122,28 @@ pub(super) fn emit_fuel_tramp_clif() -> Vec<u8> {
         .to_vec()
 }
 
+const VAL_SLOT_BYTES: i32 = std::mem::size_of::<crate::runtime::ValSlot>() as i32;
+const _: () = assert!(VAL_SLOT_BYTES == 16);
+
 /// Emits the shared `CallConv::SystemV` Cranelift→T1 bridge:
 /// `extern "C" fn(rdi = callee_vmctx, rsi = callee_entry, rdx = callee_mem0)`.
 ///
 /// Caller has already written all arguments to `store_rt.call_args[0..N]` and
 /// reads results from `store_rt.call_rets[0..M]` after return.
 pub(super) fn emit_clif_to_t1_tramp() -> Vec<u8> {
-    let mut asm = Asm::with_capacity(160);
-    // Entry `rsp % 16 == 8`. Save rbp + 3 callee-saved regs (4 pushes -> `rsp % 16 == 8`).
+    let mut asm = Asm::with_capacity(192);
+    // Entry `rsp % 16 == 8`. Save rbp + 5 callee-saved regs (VMCTX/rbx, MEM0/r12,
+    // FUEL/r13, r14, r15 -> 6 pushes = 48 B -> `rsp % 16 == 8`). Saving r14/r15
+    // prevents cross-tier EH unwinding (`Cranelift -> T1(try_table) -> Cranelift -> throw`)
+    // from clobbering the outer Cranelift caller's callee-saved r14/r15.
     // Subtract 8 B before `call` so callee sees `rsp % 16 == 8`.
     asm.push(Reg::Rbp);
     asm.mov_rr64(Reg::Rbp, Reg::Rsp);
     asm.push(VMCTX);
     asm.push(MEM0);
     asm.push(FUEL);
+    asm.push(Reg::R14);
+    asm.push(Reg::R15);
     asm.sub_ri64(Reg::Rsp, 8);
 
     asm.mov_rr64(VMCTX, Reg::Rdi);
@@ -155,7 +163,7 @@ pub(super) fn emit_clif_to_t1_tramp() -> Vec<u8> {
         offset_of!(StoreRuntime, call_args) as i32,
     );
     for (i, &r) in T1_ARG_REGS.iter().enumerate() {
-        asm.load64(r, Reg::R10, (i as i32) * 16);
+        asm.load64(r, Reg::R10, (i as i32) * VAL_SLOT_BYTES);
     }
 
     asm.call_r(Reg::R11);
@@ -175,6 +183,8 @@ pub(super) fn emit_clif_to_t1_tramp() -> Vec<u8> {
     asm.store64(Reg::R10, 0, Reg::Rax);
 
     asm.add_ri64(Reg::Rsp, 8);
+    asm.pop(Reg::R15);
+    asm.pop(Reg::R14);
     asm.pop(FUEL);
     asm.pop(MEM0);
     asm.pop(VMCTX);
@@ -344,7 +354,7 @@ pub(super) fn emit_t1_to_clif_fast_thunk(ft: &FuncType) -> (Vec<u8>, usize) {
 
 /// Emits a general T1→Cranelift entry thunk for arbitrary signatures (>5 int
 /// params, >8 float params, or multi-value returns) that delegates to a
-/// Cranelift-compiled `CallConv::SystemV` bridge `fn(vmctx, call_args, call_rets)`.
+/// Cranelift-compiled `CallConv::SystemV` bridge `fn(vmctx, call_args)`.
 /// Returns `(bytes, call_rel32_patch_offset)`.
 pub(super) fn emit_t1_to_clif_general_thunk(ft: &FuncType) -> (Vec<u8>, usize) {
     let mut asm = Asm::with_capacity(128);
@@ -366,7 +376,7 @@ pub(super) fn emit_t1_to_clif_general_thunk(ft: &FuncType) -> (Vec<u8>, usize) {
         offset_of!(StoreRuntime, call_args) as i32,
     );
     for (i, &r) in T1_ARG_REGS.iter().take(ft.params.len()).enumerate() {
-        asm.store64(Reg::R11, (i as i32) * 16, r);
+        asm.store64(Reg::R11, (i as i32) * VAL_SLOT_BYTES, r);
     }
 
     // Call `clif_general_bridge(rdi = vmctx, rsi = call_args)`.

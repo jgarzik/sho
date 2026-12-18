@@ -202,7 +202,16 @@ impl MmapRegion {
     /// Monotonically enables `PROT_READ | PROT_WRITE` on newly grown linear-memory
     /// pages `[offset, offset + len)`. Never revokes permissions on already-mapped
     /// pages, so concurrent pinned `io_uring` DMA on earlier ranges stays valid.
-    pub(crate) fn protect_grow_rw(&self, offset: usize, len: usize) -> Result<(), MemoryError> {
+    ///
+    /// # Safety
+    /// The caller must guarantee `[offset, offset + len)` is currently mapped
+    /// `PROT_NONE` (unaccessible guard/reserve pages) and not aliased by any
+    /// executable or active Rust slice reference.
+    pub(crate) unsafe fn protect_grow_rw(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), MemoryError> {
         let end = offset.checked_add(len).ok_or(MemoryError::LimitExceeded)?;
         if end > self.len {
             return Err(MemoryError::LimitExceeded);
@@ -463,7 +472,9 @@ impl LinearMemory {
         })
     }
 
-    /// Unmaps the underlying virtual memory slab and resets pages to 0.
+    /// Releases this handle's reference to the virtual memory slab and resets
+    /// `pages` to 0. The underlying OS mapping is unmapped once all pinned
+    /// `Arc<MmapRegion>` DMA references have dropped.
     pub(crate) fn release(&mut self) {
         self.region = None;
         self.pages = 0;
@@ -492,6 +503,10 @@ impl LinearMemory {
     }
 
     /// Returns an immutable slice over the committed linear memory bytes.
+    ///
+    /// Callers must ensure no concurrent kernel `io_uring` DMA is mutating
+    /// memory while this slice is live; kernel/runtime paths with active DMA
+    /// should use [`Self::read_raw`] / [`Self::write_raw`] instead.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match &self.region {
@@ -502,6 +517,10 @@ impl LinearMemory {
     }
 
     /// Returns a mutable slice over the committed linear memory bytes.
+    ///
+    /// Callers must ensure no concurrent kernel `io_uring` DMA overlaps this
+    /// borrow; kernel/runtime paths with active DMA should use
+    /// [`Self::write_raw`] / [`Self::fill_raw`] instead.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let len = self.byte_len();
@@ -558,7 +577,7 @@ impl LinearMemory {
     /// Copies `src` into `[offset, offset + src.len())` via raw pointer copy
     /// without forming a whole-memory mutable slice borrow.
     #[inline]
-    pub(crate) fn write_raw(&self, offset: usize, src: &[u8]) -> bool {
+    pub(crate) fn write_raw(&mut self, offset: usize, src: &[u8]) -> bool {
         let Some(end) = offset.checked_add(src.len()) else {
             return false;
         };
@@ -577,7 +596,30 @@ impl LinearMemory {
         true
     }
 
-    /// Copies `len` bytes within this linear memory, handling overlapping ranges safely.
+    /// Fills `[offset, offset + len)` with `val` via raw pointer write without
+    /// forming a whole-memory mutable slice borrow.
+    #[inline]
+    pub(crate) fn fill_raw(&mut self, offset: usize, val: u8, len: usize) -> bool {
+        let Some(end) = offset.checked_add(len) else {
+            return false;
+        };
+        if end > self.byte_len() {
+            return false;
+        }
+        let Some(region) = self.region.as_ref() else {
+            return len == 0;
+        };
+        if len > 0 {
+            // SAFETY: `[offset, end)` is committed writable memory owned by `self`.
+            unsafe {
+                ptr::write_bytes(region.as_ptr().add(offset), val, len);
+            }
+        }
+        true
+    }
+
+    /// Copies `len` bytes within this linear memory via raw pointer copy
+    /// (handling overlapping ranges safely without forming whole-memory slices).
     #[inline]
     pub fn copy_within_bytes(&mut self, src: usize, dst: usize, len: usize) -> bool {
         let byte_len = self.byte_len();
@@ -590,11 +632,21 @@ impl LinearMemory {
         if src_end > byte_len || dst_end > byte_len {
             return false;
         }
-        self.as_mut_slice().copy_within(src..src_end, dst);
+        if len > 0 {
+            let Some(region) = self.region.as_ref() else {
+                return false;
+            };
+            // SAFETY: Both `[src, src_end)` and `[dst, dst_end)` lie inside
+            // committed `ReadWrite` memory; `ptr::copy` permits overlap.
+            unsafe {
+                ptr::copy(region.as_ptr().add(src), region.as_ptr().add(dst), len);
+            }
+        }
         true
     }
 
-    /// Copies `len` bytes from another linear memory at `src` into `self` at `dst`.
+    /// Copies `len` bytes from another linear memory at `src` into `self` at `dst`
+    /// via raw pointer copy without forming whole-memory slices.
     #[inline]
     pub fn copy_from_memory(&mut self, other: &Self, src: usize, dst: usize, len: usize) -> bool {
         let Some(src_end) = src.checked_add(len) else {
@@ -603,13 +655,20 @@ impl LinearMemory {
         let Some(dst_end) = dst.checked_add(len) else {
             return false;
         };
-        let Some(src_slice) = other.as_slice().get(src..src_end) else {
+        if src_end > other.byte_len() || dst_end > self.byte_len() {
             return false;
-        };
-        let Some(dst_slice) = self.as_mut_slice().get_mut(dst..dst_end) else {
-            return false;
-        };
-        dst_slice.copy_from_slice(src_slice);
+        }
+        if len > 0 {
+            let (Some(src_reg), Some(dst_reg)) = (other.region.as_ref(), self.region.as_ref())
+            else {
+                return false;
+            };
+            // SAFETY: `self` and `other` are distinct `LinearMemory` allocations
+            // (`&mut self` vs `&Self`) with validated committed ranges.
+            unsafe {
+                ptr::copy_nonoverlapping(src_reg.as_ptr().add(src), dst_reg.as_ptr().add(dst), len);
+            }
+        }
         true
     }
 
@@ -628,7 +687,9 @@ impl LinearMemory {
             let add_bytes = usize::try_from(delta)
                 .ok()?
                 .checked_mul(PAGE_SIZE as usize)?;
-            region.protect_grow_rw(old_bytes, add_bytes).ok()?;
+            // SAFETY: `[old_bytes, old_bytes + add_bytes)` are currently unmapped
+            // `PROT_NONE` reserve pages past the active linear memory end.
+            unsafe { region.protect_grow_rw(old_bytes, add_bytes) }.ok()?;
             self.pages = new_pages;
         }
         Some(old_pages)

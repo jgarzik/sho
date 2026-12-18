@@ -177,8 +177,11 @@ fn fiber_code() -> &'static FiberCode {
 /// Saves the current stack pointer into `*save_rsp` and resumes `load_rsp`.
 ///
 /// # Safety
-/// `save_rsp` must be valid for writes and `load_rsp` must point to a suspended
-/// frame created by [`FiberStack::init_frame`] or a prior [`fiber_switch`].
+/// - `save_rsp` must be valid for writes and `load_rsp` must point to a suspended
+///   frame created by [`FiberStack::init_frame`] or a prior [`fiber_switch`].
+/// - The owning [`FiberStack`] must outlive any suspended frame on it.
+/// - Thread-local state (such as `ACTIVE_TRAP_FRAME`, MXCSR, and x87 FCW) is NOT
+///   switched; callers must manage [`crate::trap::TrapFrameGuard`] across switches.
 #[inline]
 pub unsafe fn fiber_switch(save_rsp: *mut usize, load_rsp: usize) {
     // SAFETY: Guaranteed by caller.
