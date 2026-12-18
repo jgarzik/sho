@@ -342,13 +342,15 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   (`cdylib` + `rlib`) with zero external `wasm32` dependencies:
   - **Value model and GC:** 64-bit NaN-boxed `JsValue` ABI (IEEE-754 `f64`,
     50-bit `Int50`, WTF-16 strings, arbitrary-precision `BigInt`), five dense
-    typed GC arenas (`objects`, `strings`, `envs`, `bigints`, `accessors`) with
-    cold-boxed `ObjectKind`/`JsFunction` payloads, 4-slot inline `PropSlots`
-    with heap spillover, hidden-class shapes and dictionary-mode (`DictProps`)
-    fallback for large or mutated objects, a fixed linear-memory shadow root
-    stack managed via RAII `ShadowScope` / `GcInhibitGuard`, and an iterative
-    mark-sweep GC with ephemeron `WeakMap`/`WeakSet` collection,
-    `WeakRef`/`FinalizationRegistry`, and byte-budget triggers.
+    typed GC arenas (`objects` at 128B stride, `strings` at 32B stride, `envs`
+    at 64B stride, `bigints`, `accessors`) with stable linear-memory base
+    pointers in `Runtime`'s `#[repr(C)]` header, cold-boxed `ObjectKind`/
+    `JsFunction` payloads, 4-slot inline `PropSlots` with heap spillover,
+    hidden-class shapes and dictionary-mode (`DictProps`) fallback for large or
+    mutated objects, a fixed linear-memory shadow root stack managed via RAII
+    `ShadowScope` / `GcInhibitGuard`, and an iterative mark-sweep GC with
+    ephemeron `WeakMap`/`WeakSet` collection, `WeakRef`/`FinalizationRegistry`,
+    and byte-budget triggers.
   - **Host extension interface (`wasm/js/src/ext.rs`) and opt-in Node host
     (`wasm/js/src/node/`):** exposes domain-agnostic opaque host objects
     (`HostClassId` + `u64` payload), host functions and constructors, dynamic
@@ -363,15 +365,18 @@ Workspace layout avoids hyper-splitting while isolating guest components:
   - **Compilation and async runtime:** compiles scripts, ES modules (live
     bindings, cycles, dynamic `import()`), direct `eval`, ES6
     `NamedEvaluation`, state-machine generators, and `async`/`await` + async
-    iteration into dynamic WebAssembly modules over `sho.ring_enter` using a
-    5-parameter register-only call/IC ABI, 4-way polymorphic property ICs, and
-    automatic Tier-1 -> Cranelift Tier-2 promotion (`WASM_CTL_OPTIMIZE_MODULE`)
-    for hot scripts, alongside `Promise` microtasks, `OP_TIMEOUT` timers,
-    `ShadowRealm` isolation, and the `WebAssembly` JS API (full `importObject`
-    linking with re-entrant JS callbacks, host-backed shared
-    `Memory`/`Table`/`Global`, synthesized `funcref` wrappers, GC-reclaimed
-    `externref` handles, multi-value returns, and catchable traps over
-    `OP_MODULE_CALL` and `OP_WASM_CTL`).
+    iteration into dynamic WebAssembly modules over `sho.ring_enter` using WASM
+    SSA register locals (with static unboxed `i64`/`f64` inference), inline
+    monomorphic and shared 4-way polymorphic/prototype/getter property ICs,
+    inline dense array, `Math`, and string fast paths, fast register-ABI entry
+    points (`(rt, env, this, a0..a_{k-1}) -> i64`) with direct static calls and
+    lazy `ShadowStack` frames, and automatic Tier-1 -> Cranelift Tier-2
+    promotion (`WASM_CTL_OPTIMIZE_MODULE`) for hot scripts, alongside `Promise`
+    microtasks, `OP_TIMEOUT` timers, `ShadowRealm` isolation, and the
+    `WebAssembly` JS API (full `importObject` linking with re-entrant JS
+    callbacks, host-backed shared `Memory`/`Table`/`Global`, synthesized
+    `funcref` wrappers, GC-reclaimed `externref` handles, multi-value returns,
+    and catchable traps over `OP_MODULE_CALL` and `OP_WASM_CTL`).
   - **Standard library and explicit boundaries:** implements ES2025 standard
     ECMAScript built-ins (classes with public/private fields, private
     methods/accessors, `#x in obj`, and `static` blocks; `Proxy`/`Reflect` MOP;

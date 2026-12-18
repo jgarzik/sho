@@ -28,10 +28,10 @@ targets the steady-state gap against V8 TurboFan (see
 [perf-ideas.md](perf-ideas.md)):
 
 - **JavaScript engine steady-state optimizations:**
-  - **Inline WASM ICs and direct calls:** Emit inline shape/slot checks for
-    monomorphic property accesses, direct WASM-to-WASM JS call fast paths,
-    unboxed numeric locals in hot loops, lazy per-function compilation, dense
-    unboxed numeric arrays, and zero-copy HTTP header parsing.
+  - **Further JS specialization:** Loop-invariant property-shape/slot CSE,
+    inline `Map`/`Set` fast paths, top-level global lexical cells, lazy
+    per-function compilation, dense unboxed numeric arrays, and zero-copy HTTP
+    header parsing.
   - **Guest Wasm arena allocator:** Replace `dlmalloc` for short-lived AST,
     IR, Wasm-emit, and compiler scratch allocations in `shomado_js.wasm` with
     a custom arena/bump allocator.
