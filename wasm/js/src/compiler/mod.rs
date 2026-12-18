@@ -3857,24 +3857,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Load element and check `!= V_EMPTY` (non-hole).
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
-        self.body.local_get(self.l_tmp_i64_a);
-        self.body.i32_wrap_i64();
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.i64_load(3, 0);
-        self.body.local_tee(self.l_tmp_i64_b);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.if_void();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(self.l_tmp_i64_b);
-        self.body.i64_store(3, dst_slot * 8);
-        self.body.br(3);
-        self.body.end();
+        // 4. Load element (`ARRAY_ELEM_I32` 4-byte or `BOXED`/`F64` 8-byte + non-hole check).
+        self.emit_dense_array_get_body(self.l_tmp_i64_a, None, Some(dst_slot));
 
         self.body.end();
         self.body.end();
@@ -3945,25 +3929,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Compute element address and store iff existing slot `!= V_EMPTY`.
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
-        self.body.local_get(self.l_tmp_i64_a);
-        self.body.i32_wrap_i64();
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_b);
-        self.body.i64_load(3, 0);
-        self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_ne();
-        self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_b);
+        // 4. Store element (`ARRAY_ELEM_I32`, `BOXED`, or `F64`), falling back on holes/transitions.
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, val_slot * 8);
-        self.body.i64_store(3, 0);
-        self.body.br(3);
-        self.body.end();
+        self.body.local_set(self.l_tmp_i64_b);
+        self.emit_dense_array_set_body(self.l_tmp_i64_a, self.l_tmp_i64_b);
 
         self.body.end();
         self.body.end();

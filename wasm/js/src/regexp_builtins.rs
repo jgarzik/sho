@@ -439,8 +439,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
             for (g_idx, name) in &named_groups {
                 let captured = match &rt.heap.get_object(arr_ref).kind {
                     ObjectKind::Array(elems) => elems
-                        .get(usize::from(*g_idx))
-                        .copied()
+                        .get_val(usize::from(*g_idx))
                         .unwrap_or(JsValue::UNDEFINED),
                     _ => JsValue::UNDEFINED,
                 };
@@ -476,8 +475,7 @@ pub fn regexp_builtin_exec(rt: &mut Runtime, rx_val: JsValue, s_val: JsValue) ->
                 for (g_idx, name) in &named_groups {
                     let pair = match &rt.heap.get_object(ind_ref).kind {
                         ObjectKind::Array(elems) => elems
-                            .get(usize::from(*g_idx))
-                            .copied()
+                            .get_val(usize::from(*g_idx))
                             .unwrap_or(JsValue::UNDEFINED),
                         _ => JsValue::UNDEFINED,
                     };
@@ -853,7 +851,7 @@ pub fn regexp_proto_replace(
         let mut next_source_pos = 0usize;
         for r_idx in 0..results_count {
             let result = match &rt.heap.get_object(results_ref).kind {
-                ObjectKind::Array(elems) => elems[r_idx],
+                ObjectKind::Array(elems) => elems.get_val(r_idx).unwrap_or(JsValue::UNDEFINED),
                 _ => JsValue::UNDEFINED,
             };
             let iter_sp = rt.shadow.sp();

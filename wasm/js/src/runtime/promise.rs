@@ -301,7 +301,10 @@ impl Runtime {
             }
         };
         let (resolve, reject) = match &self.heap.get_object(cap_ref).kind {
-            ObjectKind::Array(e) => (e[0], e[1]),
+            ObjectKind::Array(e) => (
+                e.get_val(0).unwrap_or(JsValue::UNDEFINED),
+                e.get_val(1).unwrap_or(JsValue::UNDEFINED),
+            ),
             _ => (JsValue::UNDEFINED, JsValue::UNDEFINED),
         };
         self.shadow.pop_to(saved_sp);

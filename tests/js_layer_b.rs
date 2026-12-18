@@ -314,3 +314,78 @@ fn promise_direct_then_respects_species_subclass_multi_listeners_and_rejection()
         r#"["isMy:true","sp:1","a:10","b:11","c:12","mp:21","boom:ok"]"#
     );
 }
+
+#[test]
+fn dense_unboxed_numeric_arrays_transitions_and_edge_cases() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // 1. I32 push, read, write, truthiness (`if (a[i])`), boundaries.
+            const a = [];
+            a.push(0);
+            a.push(1);
+            a.push(-2147483648);
+            a.push(2147483647);
+            let truthyCount = 0;
+            for (let i = 0; i < a.length; i++) {
+                if (a[i]) truthyCount++;
+            }
+            const i32Bounds = [a[0], a[1], a[2], a[3], truthyCount];
+
+            // 2. I32 -> F64 transition on -0.0, i32 overflow, NaN, float.
+            const b = [];
+            for (let i = 0; i < 4; i++) b.push(i);
+            b[1] = -0;
+            b.push(2147483648); // i32::MAX + 1
+            b.push(-2147483649); // i32::MIN - 1
+            b.push(NaN);
+            b.push(3.5);
+            b[0] = 7; // Int50 write into F64 array
+            let bTruthy = 0;
+            for (let i = 0; i < b.length; i++) {
+                if (b[i]) bTruthy++;
+            }
+            const f64Ok = [
+                b[0],
+                Object.is(b[1], -0),
+                b[4] === 2147483648,
+                b[5] === -2147483649,
+                Number.isNaN(b[6]),
+                b[7],
+                bTruthy,
+            ];
+
+            // 3. F64 -> BOXED transition + hole deletion + sparse write.
+            b.push("hello");
+            delete b[2];
+            const holeCheck = [2 in b, b[2] === undefined, b[8]];
+
+            // 4. Sparse map preserves holes, dense numeric map stays exact.
+            const sparse = [1, , 3];
+            const mappedSparse = sparse.map(x => x * 10);
+            const sparseOk = [0 in mappedSparse, 1 in mappedSparse, 2 in mappedSparse, mappedSparse[0], mappedSparse[2]];
+            const denseMap = [1, 2, 3, 4].filter(x => (x & 1) === 0).map(x => x * 2.5);
+
+            // 5. fill() on fresh array + frozen numeric array rejects writes.
+            const filled = new Array(5).fill(9);
+            filled[2] = 0;
+            Object.freeze(filled);
+            let frozeThrew = false;
+            try {
+                (function() {
+                    "use strict";
+                    filled[0] = 99;
+                })();
+            } catch (e) {
+                frozeThrew = e instanceof TypeError;
+            }
+
+            return JSON.stringify({ i32Bounds, f64Ok, holeCheck, sparseOk, denseMap, filled, frozeThrew });
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"i32Bounds":[0,1,-2147483648,2147483647,3],"f64Ok":[7,true,true,true,true,3.5,6],"holeCheck":[false,true,"hello"],"sparseOk":[true,false,true,10,30],"denseMap":[5,10],"filled":[9,9,0,9,9],"frozeThrew":true}"#
+    );
+}

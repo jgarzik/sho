@@ -203,7 +203,7 @@ pub(super) fn b_http_validate_header(
     {
         let mut i = 0usize;
         while let Some(item) = match &rt.heap.get_object(r).kind {
-            ObjectKind::Array(arr) => arr.as_slice().get(i).copied(),
+            ObjectKind::Array(arr) => arr.get_val(i),
             _ => None,
         } {
             i += 1;
@@ -875,9 +875,11 @@ pub(super) fn b_http_format_head(
         let mut i = 0usize;
         while let Some((k_val, v_val)) = match &rt.heap.get_object(arr_ref).kind {
             ObjectKind::Array(arr) => {
-                let s = arr.as_slice();
-                if i + 1 < s.len() {
-                    Some((s[i], s[i + 1]))
+                if i + 1 < arr.len() {
+                    Some((
+                        arr.get_val(i).unwrap_or(JsValue::UNDEFINED),
+                        arr.get_val(i + 1).unwrap_or(JsValue::UNDEFINED),
+                    ))
                 } else {
                     None
                 }
@@ -897,7 +899,7 @@ pub(super) fn b_http_format_head(
                 {
                     let mut j = 0usize;
                     while let Some(item) = match &rt.heap.get_object(vr).kind {
-                        ObjectKind::Array(varr) => varr.as_slice().get(j).copied(),
+                        ObjectKind::Array(varr) => varr.get_val(j),
                         _ => None,
                     } {
                         j += 1;

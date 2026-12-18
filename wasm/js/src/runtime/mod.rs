@@ -3487,7 +3487,7 @@ impl Runtime {
                         if index >= elems.len() {
                             elems.resize(index + 1, JsValue::UNDEFINED);
                         }
-                        elems[index] = stored_val;
+                        elems.set_val(index, stored_val);
                     }
                     let rem = match &mut self.heap.get_object_mut(remaining_cell).kind {
                         ObjectKind::PromiseAllCounter(c) => {
@@ -3577,7 +3577,10 @@ impl Runtime {
                 let res_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 let rej_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
                 let already_set = match &self.heap.get_object(cap_arr).kind {
-                    ObjectKind::Array(e) => !e[0].is_undefined() || !e[1].is_undefined(),
+                    ObjectKind::Array(e) => {
+                        !e.get_val(0).unwrap_or(JsValue::UNDEFINED).is_undefined()
+                            || !e.get_val(1).unwrap_or(JsValue::UNDEFINED).is_undefined()
+                    }
                     _ => true,
                 };
                 if already_set {
@@ -3585,8 +3588,8 @@ impl Runtime {
                     Err(JsThrow)
                 } else {
                     if let ObjectKind::Array(e) = &mut self.heap.get_object_mut(cap_arr).kind {
-                        e[0] = res_arg;
-                        e[1] = rej_arg;
+                        e.set_val(0, res_arg);
+                        e.set_val(1, rej_arg);
                     }
                     Ok(JsValue::UNDEFINED)
                 }
@@ -4197,7 +4200,15 @@ impl Runtime {
                 return Err(JsThrow);
             }
             if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
-                if idx >= elems.len() {
+                if idx == elems.len() {
+                    if elems.try_reserve(1).is_err() {
+                        self.throw_range_error("Invalid array length");
+                        return Err(JsThrow);
+                    }
+                    elems.push(val);
+                    return Ok(());
+                }
+                if idx > elems.len() {
                     let add = (idx + 1) - elems.len();
                     if elems.try_reserve(add).is_err() {
                         self.throw_range_error("Invalid array length");
@@ -4205,7 +4216,7 @@ impl Runtime {
                     }
                     elems.resize(idx + 1, JsValue::EMPTY);
                 }
-                elems[idx] = val;
+                elems.set_val(idx, val);
             }
             return Ok(());
         }
@@ -4476,6 +4487,10 @@ impl Runtime {
         let env_raw = cf.env_raw;
         let script_id = cf.script_id;
         let table_slot = cf.table_slot;
+        let fast_table_slot = cf.fast_table_slot;
+        let fast_arity = cf.fast_arity;
+        let eff_this_bits = eff_this.to_bits();
+        let arr_val_bits = arr_val.to_bits();
         let mut status = 0i32;
 
         for i in 0..len {
@@ -4491,8 +4506,7 @@ impl Runtime {
                     && o.proto_raw == self.fast_array_proto
                     && let ObjectKind::Array(elems) = &o.kind
                 {
-                    if i < elems.len() {
-                        let v = elems[i];
+                    if let Some(v) = elems.get_val(i) {
                         if v.is_empty() { None } else { Some(Ok(v)) }
                     } else {
                         None
@@ -4521,6 +4535,33 @@ impl Runtime {
             if self.unoptimized_scripts != 0 && script_id >= crate::compiler::NUM_AOT_NODE_BUNDLES {
                 self.maybe_tier_up_script(script_id, false, 1);
             }
+            #[cfg(target_arch = "wasm32")]
+            if self.fast_call_disabled == 0 && fast_table_slot != u32::MAX && fast_arity <= 3 {
+                if item.as_gc_root().is_some() {
+                    self.shadow.set(arg0_slot, item);
+                }
+                let rt_ptr = (self as *mut Runtime) as usize as u32;
+                let raw = unsafe {
+                    crate::host::call_compiled_fast(
+                        fast_table_slot,
+                        fast_arity,
+                        rt_ptr,
+                        env_raw,
+                        eff_this_bits,
+                        item.to_bits(),
+                        JsValue::from_i64(i as i64).to_bits(),
+                        arr_val_bits,
+                    )
+                };
+                if raw == crate::value::V_EMPTY {
+                    status = 1;
+                    break;
+                }
+                on_result(self, i, item, JsValue::from_bits(raw));
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = (fast_table_slot, fast_arity, eff_this_bits, arr_val_bits);
             self.shadow.set(arg0_slot, item);
             self.shadow.set(arg1_slot, JsValue::from_i64(i as i64));
             self.shadow.set(ret_slot, JsValue::UNDEFINED);

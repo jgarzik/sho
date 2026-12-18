@@ -1862,12 +1862,11 @@ pub extern "C" fn js_rt_get_elem(rt_ptr: u32, obj_slot: u32, key_slot: u32, dst:
             && let Some(obj_ref) = obj.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(obj_ref).kind
             && (i as u64) < (elems.len() as u64)
+            && let Some(v) = elems.get_val(i as usize)
+            && !v.is_empty()
         {
-            let v = elems[i as usize];
-            if !v.is_empty() {
-                rt.shadow.set(dst as usize, v);
-                return 0;
-            }
+            rt.shadow.set(dst as usize, v);
+            return 0;
         }
         match rt.get_property_val(obj, key) {
             Ok(v) => {
@@ -1899,12 +1898,10 @@ pub extern "C" fn js_rt_set_elem(
                 && !o.is_proto
                 && let ObjectKind::Array(elems) = &mut o.kind
                 && (i as u64) < (elems.len() as u64)
+                && elems.get_val(i as usize).is_some_and(|v| !v.is_empty())
             {
-                let slot = &mut elems[i as usize];
-                if !slot.is_empty() {
-                    *slot = val;
-                    return 0;
-                }
+                elems.set_val(i as usize, val);
+                return 0;
             }
         }
         to_status(rt.set_property_val(obj, key, val, strict != 0).map(|_| ()))
@@ -2848,10 +2845,7 @@ pub extern "C" fn js_rt_array_get_unchecked(rt_ptr: u32, arr_slot: u32, idx: u32
         let val = if let Some(r) = arr.as_object_ref()
             && let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind
         {
-            elems
-                .get(idx as usize)
-                .copied()
-                .unwrap_or(JsValue::UNDEFINED)
+            elems.get_val(idx as usize).unwrap_or(JsValue::UNDEFINED)
         } else {
             JsValue::UNDEFINED
         };

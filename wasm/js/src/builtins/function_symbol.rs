@@ -169,8 +169,8 @@ pub(super) fn call_function_symbol_native(
                 if let Some(arr_ref) = arg_arr.as_object_ref() {
                     if let ObjectKind::Array(elems) = &rt.heap.get_object(arr_ref).kind {
                         let cloned: Vec<JsValue> = elems
-                            .iter()
-                            .map(|&v| if v.is_empty() { JsValue::UNDEFINED } else { v })
+                            .iter_vals()
+                            .map(|v| if v.is_empty() { JsValue::UNDEFINED } else { v })
                             .collect();
                         if let ObjectKind::Array(dst) = &mut rt.heap.get_object_mut(args_ref).kind {
                             *dst = cloned.into();

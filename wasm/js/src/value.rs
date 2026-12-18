@@ -108,6 +108,9 @@ pub const TAG_EMPTY: u32 = 0xFFF9_000A;
 pub const V_INT_LO: u64 = 0xFFFC_0000_0000_0000;
 /// Bias added to signed 50-bit integers: `encoded = (i as u64).wrapping_add(V_INT_BIAS)`.
 pub const V_INT_BIAS: u64 = 0xFFFE_0000_0000_0000;
+/// Lowest NaN-boxed `Int50` bit pattern representing a signed `i32` (`i32::MIN`).
+/// A `JsValue` `v` is an exact signed `i32` iff `v.wrapping_sub(V_I32_LO) < 0x1_0000_0000`.
+pub const V_I32_LO: u64 = V_INT_BIAS.wrapping_sub(0x8000_0000);
 /// Minimum representable `Int50` (`-2^49 = -562_949_953_421_312`).
 pub const INT50_MIN: i64 = -(1i64 << 49);
 /// Maximum representable `Int50` (`2^49 - 1 = +562_949_953_421_311`).
@@ -160,6 +163,15 @@ impl JsValue {
     #[inline]
     pub const fn from_bool(b: bool) -> Self {
         if b { Self::TRUE } else { Self::FALSE }
+    }
+
+    #[inline]
+    pub const fn as_i32_exact(self) -> Option<i32> {
+        if self.0.wrapping_sub(V_I32_LO) < 0x1_0000_0000 {
+            Some(self.0 as i32)
+        } else {
+            None
+        }
     }
 
     #[inline]

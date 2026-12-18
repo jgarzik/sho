@@ -356,7 +356,7 @@ impl Runtime {
                     }
                     if let Some(key_str) = self.interner.try_get(key)
                         && let Some(idx) = parse_array_index_str(key_str)
-                        && let Some(&elem) = elems.get(idx)
+                        && let Some(elem) = elems.get_val(idx)
                         && !elem.is_empty()
                     {
                         return Ok(elem);
@@ -430,7 +430,7 @@ impl Runtime {
                         }
                         if let Some(key_str) = self.interner.try_get(key)
                             && let Some(idx) = parse_array_index_str(key_str)
-                            && let Some(&elem) = elems.get(idx)
+                            && let Some(elem) = elems.get_val(idx)
                             && !elem.is_empty()
                         {
                             return Ok(elem);
@@ -535,7 +535,7 @@ impl Runtime {
             if let Some(obj_ref) = val.as_object_ref() {
                 match &self.heap.get_object(obj_ref).kind {
                     ObjectKind::Array(elems) => {
-                        if let Some(&v) = elems.get(idx)
+                        if let Some(v) = elems.get_val(idx)
                             && !v.is_empty()
                         {
                             return Ok(v);
@@ -734,10 +734,13 @@ impl Runtime {
                     if new_len < elems.len() {
                         if sealed_elements {
                             // Cannot delete non-configurable elements on a sealed array.
-                            let min_len = elems
-                                .iter()
-                                .rposition(|v| !v.is_empty())
-                                .map_or(0, |last| last + 1);
+                            let min_len = match elems.as_boxed_slice() {
+                                Some(slice) => slice
+                                    .iter()
+                                    .rposition(|v| !v.is_empty())
+                                    .map_or(0, |last| last + 1),
+                                None => elems.len(),
+                            };
                             if new_len < min_len {
                                 elems.truncate(min_len);
                                 if strict {
@@ -1010,7 +1013,7 @@ impl Runtime {
         let (extensible, frozen_elements, proto, needs_proto_check) = {
             let o = self.heap.get_object(obj_ref);
             let missing = match &o.kind {
-                ObjectKind::Array(elems) => idx >= elems.len() || elems[idx].is_empty(),
+                ObjectKind::Array(elems) => elems.get_val(idx).is_none_or(JsValue::is_empty),
                 _ => false,
             };
             (
@@ -1068,7 +1071,8 @@ impl Runtime {
                         let p = self.heap.get_object(p_ref);
                         let readonly_exotic = match &p.kind {
                             ObjectKind::Array(elems) => {
-                                p.frozen_elements && idx < elems.len() && !elems[idx].is_empty()
+                                p.frozen_elements
+                                    && elems.get_val(idx).is_some_and(|v| !v.is_empty())
                             }
                             ObjectKind::BoxedPrimitive(v) => v
                                 .as_string_ref()
@@ -1131,7 +1135,22 @@ impl Runtime {
             return Ok(false);
         }
         if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind {
-            if idx >= elems.len() {
+            if idx == elems.len() {
+                if !extensible {
+                    if strict {
+                        self.throw_type_error("Cannot add element to non-extensible array");
+                        return Err(JsThrow);
+                    }
+                    return Ok(false);
+                }
+                if elems.try_reserve(1).is_err() {
+                    self.throw_range_error("Invalid array length");
+                    return Err(JsThrow);
+                }
+                elems.push(new_val);
+                return Ok(true);
+            }
+            if idx > elems.len() {
                 if !extensible {
                     if strict {
                         self.throw_type_error("Cannot add element to non-extensible array");
@@ -1145,14 +1164,14 @@ impl Runtime {
                     return Err(JsThrow);
                 }
                 elems.resize(idx + 1, JsValue::EMPTY);
-            } else if elems[idx].is_empty() && !extensible {
+            } else if elems.get_val(idx).is_some_and(JsValue::is_empty) && !extensible {
                 if strict {
                     self.throw_type_error("Cannot add element to non-extensible array");
                     return Err(JsThrow);
                 }
                 return Ok(false);
             }
-            elems[idx] = new_val;
+            elems.set_val(idx, new_val);
         }
         Ok(true)
     }
@@ -1250,8 +1269,7 @@ impl Runtime {
                     o.frozen_elements || o.sealed_elements
                 };
                 if let ObjectKind::Array(elems) = &mut self.heap.get_object_mut(obj_ref).kind
-                    && idx < elems.len()
-                    && !elems[idx].is_empty()
+                    && elems.get_val(idx).is_some_and(|v| !v.is_empty())
                 {
                     if non_configurable {
                         if strict {
@@ -1262,7 +1280,7 @@ impl Runtime {
                         }
                         return Ok(false);
                     }
-                    elems[idx] = JsValue::EMPTY;
+                    elems.set_val(idx, JsValue::EMPTY);
                 }
                 return Ok(true);
             }
@@ -1309,7 +1327,7 @@ impl Runtime {
             }
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
-                && elems.get(idx).is_some_and(|v| !v.is_empty())
+                && elems.get_val(idx).is_some_and(|v| !v.is_empty())
             {
                 return true;
             }
@@ -1750,10 +1768,14 @@ impl Runtime {
         match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
                 is_array = true;
-                for (i, v) in elems.iter().enumerate() {
-                    if !v.is_empty() {
-                        array_indices.push(i);
+                if let Some(slice) = elems.as_boxed_slice() {
+                    for (i, v) in slice.iter().enumerate() {
+                        if !v.is_empty() {
+                            array_indices.push(i);
+                        }
                     }
+                } else {
+                    array_indices.extend(0..elems.len());
                 }
             }
             ObjectKind::TypedArray(ta) => {
@@ -1885,7 +1907,7 @@ impl Runtime {
         let mut host_syms = Vec::new();
         match &self.heap.get_object(obj_ref).kind {
             ObjectKind::Array(elems) => {
-                for (i, v) in elems.iter().enumerate() {
+                for (i, v) in elems.iter_vals().enumerate() {
                     if !v.is_empty() {
                         idx_keys.push((i, JsString::from(i.to_string())));
                     }
@@ -2015,11 +2037,17 @@ impl Runtime {
         let mut idx_keys: Vec<(usize, SymId)> = Vec::new();
         let mut host_syms = Vec::new();
         let live_indices: Vec<usize> = match &self.heap.get_object(obj_ref).kind {
-            ObjectKind::Array(elems) => elems
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
-                .collect(),
+            ObjectKind::Array(elems) => {
+                if let Some(slice) = elems.as_boxed_slice() {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| (!v.is_empty()).then_some(i))
+                        .collect()
+                } else {
+                    (0..elems.len()).collect()
+                }
+            }
             ObjectKind::TypedArray(ta) => {
                 (0..crate::typed_array::typed_array_effective_len(&self.heap, **ta)).collect()
             }
@@ -2294,8 +2322,7 @@ impl Runtime {
                 } else {
                     match &self.heap.get_object(obj_ref).kind {
                         ObjectKind::Array(elems) => elems
-                            .get(idx)
-                            .copied()
+                            .get_val(idx)
                             .filter(|v| !v.is_empty())
                             .unwrap_or(JsValue::UNDEFINED),
                         _ => JsValue::UNDEFINED,
@@ -2484,7 +2511,7 @@ impl Runtime {
                 }
                 if let Some(key_str) = self.interner.try_get(key)
                     && let Some(idx) = parse_array_index_str(key_str)
-                    && let Some(&val) = elems.get(idx)
+                    && let Some(val) = elems.get_val(idx)
                     && !val.is_empty()
                 {
                     let d = self.alloc_ordinary_object();
