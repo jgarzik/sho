@@ -131,9 +131,11 @@
   // -------------------------------------------------------------------------
   class Socket extends Duplex {
     constructor(opts = {}) {
-      super();
+      super({ highWaterMark: opts.highWaterMark || 65536 });
       this._fd = opts.fd || 0;
       this._recvUd = 0;
+      this._recvSize = 16384;
+      this._onRecv = null;
       this._refed = true;
       this._connecting = false;
       this._closed = false;
@@ -202,28 +204,34 @@
     unref() { this._refed = false; if (this._recvUd) b.ioSetRef(this._recvUd, false); return this; }
     _startRecv() {
       if (!this._fd || this._closed || this.destroyed || this._recvUd) return;
-      this._recvUd = b.netRecv(this._fd, 16384, (status, data, osErrno) => {
-        this._recvUd = 0;
-        if (this._closed || this.destroyed) return;
-        if (status < 0) {
-          if (status !== -7 && status !== -2) {
-            this.destroy(makeRingError(status, 'read', osErrno));
+      if (!this._onRecv) {
+        this._onRecv = (status, data, osErrno) => {
+          this._recvUd = 0;
+          if (this._closed || this.destroyed) return;
+          if (status < 0) {
+            if (status !== -7 && status !== -2) {
+              this.destroy(makeRingError(status, 'read', osErrno));
+            }
+            return;
           }
-          return;
-        }
-        if (status === 0) {
-          this._clearTimeout();
-          this.push(null);
-          if (!this._allowHalfOpen) this.end();
-          return;
-        }
-        this._resetTimeout();
-        this.bytesRead += status;
-        this.push(internal.wrapBuf(data));
-        if (!this._closed && !this.destroyed && !this._ended) {
-          this._startRecv();
-        }
-      }, this._refed);
+          if (status === 0) {
+            this._clearTimeout();
+            this.push(null);
+            if (!this._allowHalfOpen) this.end();
+            return;
+          }
+          if (status >= this._recvSize && this._recvSize < 65536) {
+            this._recvSize = 65536;
+          }
+          this._resetTimeout();
+          this.bytesRead += status;
+          this.push(data);
+          if (!this._closed && !this.destroyed && !this._ended) {
+            this._startRecv();
+          }
+        };
+      }
+      this._recvUd = b.netRecv(this._fd, this._recvSize, this._onRecv, this._refed);
     }
     connect(opts, hostArg, cbArg) {
       let port, host, pathOpt, cb, familyOpt = 0, autoSelectFamily = true, customLookup = null;
@@ -277,8 +285,8 @@
             this._connecting = false;
             this._refreshAddrs();
             this._resetTimeout();
-            this.emit('connect');
-            this.emit('ready');
+            this._emit0('connect');
+            this._emit0('ready');
             this._startRecv();
             this._flushPending();
           });
@@ -344,6 +352,18 @@
       }
       return this;
     }
+    _sendRest(buf, off, cb) {
+      if (!this._fd || this._closed) { cb(new Error('Socket closed during write')); return; }
+      b.netSend(this._fd, buf.subarray(off), (status, osErrno) => {
+        if (status < 0) { cb(makeRingError(status, 'write', osErrno)); return; }
+        if (this._timeoutMs > 0) this._resetTimeout();
+        this.bytesWritten += status;
+        const nextOff = off + status;
+        if (nextOff < buf.length && status > 0) this._sendRest(buf, nextOff, cb);
+        else if (nextOff < buf.length) cb(makeRingError(-10, 'write'));
+        else cb();
+      });
+    }
     _write(chunk, encoding, cb) {
       if (this._connecting) {
         this.once('connect', () => this._write(chunk, encoding, cb));
@@ -352,21 +372,30 @@
       if (!this._fd || this._closed) { cb(new Error('Socket is closed')); return; }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8');
       if (buf.length === 0) { cb(); return; }
-      let off = 0;
-      const sendNext = () => {
-        if (!this._fd || this._closed) { cb(new Error('Socket closed during write')); return; }
-        const slice = off === 0 ? buf : buf.subarray(off);
-        b.netSend(this._fd, slice, (status, osErrno) => {
-          if (status < 0) { cb(makeRingError(status, 'write', osErrno)); return; }
-          this._resetTimeout();
-          this.bytesWritten += status;
-          off += status;
-          if (off < buf.length && status > 0) sendNext();
-          else if (off < buf.length) cb(makeRingError(-10, 'write'));
-          else cb();
-        });
-      };
-      sendNext();
+      b.netSend(this._fd, buf, (status, osErrno) => {
+        if (status < 0) { cb(makeRingError(status, 'write', osErrno)); return; }
+        if (this._timeoutMs > 0) this._resetTimeout();
+        this.bytesWritten += status;
+        if (status < buf.length && status > 0) this._sendRest(buf, status, cb);
+        else if (status < buf.length) cb(makeRingError(-10, 'write'));
+        else cb();
+      });
+    }
+    _writev(batch, cb) {
+      if (this._connecting) {
+        this.once('connect', () => this._writev(batch, cb));
+        return;
+      }
+      const bufs = [];
+      for (let i = 0; i < batch.length; i++) {
+        const item = batch[i];
+        const d = item.data;
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d, item.encoding || 'utf8');
+        if (buf.length > 0) bufs.push(buf);
+      }
+      if (bufs.length === 0) { cb(); return; }
+      const combined = bufs.length === 1 ? bufs[0] : b.bufConcat(bufs);
+      this._write(combined, 'buffer', cb);
     }
     _final(cb) {
       if (this._fd && !this._closed) {
@@ -465,7 +494,7 @@
           return;
         }
         const sock = new Socket({ fd: clientFd, allowHalfOpen: this._opts.allowHalfOpen });
-        this.emit('connection', sock);
+        this._emit1('connection', sock);
         if (!more && this.listening && this._fd) {
           this._armAccept();
         }

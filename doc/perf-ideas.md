@@ -42,8 +42,11 @@ correctness, W^X, or SFI isolation.
 6. **Shape property hash index.** Add an open-addressed hash table on
    `Shape.props` for medium shape-mode objects (~8–64 keys) to avoid linear
    property scans below the `DictProps` transition threshold.
-7. **Zero-copy HTTP parser fast path.** Parse HTTP/1.1 headers directly over
-   linear-memory buffers to minimize string allocations in `tls_http.js`.
-8. **Custom guest Wasm arena allocator.** Replace `dlmalloc` for short-lived
+7. **Custom guest Wasm arena allocator.** Replace `dlmalloc` for short-lived
    AST, IR, Wasm-emit, and compiler scratch allocations in `shomado_js.wasm`
    with an arena/bump allocator.
+8. **TLS/HTTPS streaming fast path and small-packet TCP/HTTP runtime tuning.**
+   Eliminate remaining IPC/copy overhead on TLS/HTTPS streams (deferred from
+   plain TCP/HTTP/FS tuning) and further trim per-request `ClientRequest` /
+   `ServerResponse` / `IncomingMessage` JS object overhead on `http_keepalive_rps`
+   and `tcp_ping_pong_rtt`.

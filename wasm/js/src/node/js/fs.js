@@ -30,10 +30,26 @@
       this.mtimeMs = raw.mtimeMs;
       this.ctimeMs = raw.ctimeMs;
       this.birthtimeMs = raw.birthtimeMs;
-      this.atime = new Date(raw.atimeMs);
-      this.mtime = new Date(raw.mtimeMs);
-      this.ctime = new Date(raw.ctimeMs);
-      this.birthtime = new Date(raw.birthtimeMs);
+    }
+    get atime() {
+      const d = new Date(this.atimeMs);
+      Object.defineProperty(this, 'atime', { value: d, writable: true, enumerable: true, configurable: true });
+      return d;
+    }
+    get mtime() {
+      const d = new Date(this.mtimeMs);
+      Object.defineProperty(this, 'mtime', { value: d, writable: true, enumerable: true, configurable: true });
+      return d;
+    }
+    get ctime() {
+      const d = new Date(this.ctimeMs);
+      Object.defineProperty(this, 'ctime', { value: d, writable: true, enumerable: true, configurable: true });
+      return d;
+    }
+    get birthtime() {
+      const d = new Date(this.birthtimeMs);
+      Object.defineProperty(this, 'birthtime', { value: d, writable: true, enumerable: true, configurable: true });
+      return d;
     }
     isFile() { return (this.mode & 0o170000) === 0o100000; }
     isDirectory() { return (this.mode & 0o170000) === 0o040000; }
@@ -43,6 +59,7 @@
     isBlockDevice() { return (this.mode & 0o170000) === 0o060000; }
     isCharacterDevice() { return (this.mode & 0o170000) === 0o020000; }
   }
+  b.setNodeHook('statsProto', Stats.prototype);
 
   class Dirent {
     constructor(name, type, parentPath) {
@@ -93,7 +110,7 @@
 
   function statSync(p, opts) {
     try {
-      return new Stats(b.fsStatSync(toPathStr(p), false));
+      return b.fsStatSync(toPathStr(p), false);
     } catch (err) {
       if (opts && opts.throwIfNoEntry === false && err.code === 'ENOENT') return undefined;
       throw err;
@@ -102,7 +119,7 @@
 
   function lstatSync(p, opts) {
     try {
-      return new Stats(b.fsStatSync(toPathStr(p), true));
+      return b.fsStatSync(toPathStr(p), true);
     } catch (err) {
       if (opts && opts.throwIfNoEntry === false && err.code === 'ENOENT') return undefined;
       throw err;
@@ -110,7 +127,7 @@
   }
 
   function fstatSync(fd) {
-    return new Stats(b.fsFstatSync(fd));
+    return b.fsFstatSync(fd);
   }
 
   function existsSync(p) {
@@ -210,7 +227,10 @@
     const dir = toPathStr(p);
     const withTypes = Boolean(opts && typeof opts === 'object' && opts.withFileTypes);
     const recursive = Boolean(opts && typeof opts === 'object' && opts.recursive);
-    const raw = b.fsReaddirSync(dir);
+    if (!withTypes && !recursive) {
+      return b.fsReaddirSync(dir, false);
+    }
+    const raw = b.fsReaddirSync(dir, true);
     raw.sort((a, b2) => (a.name < b2.name ? -1 : a.name > b2.name ? 1 : 0));
     const out = [];
     for (const entry of raw) {
@@ -353,7 +373,7 @@
           return;
         }
         pos += status;
-        stream.push(internal.wrapBuf(data));
+        stream.push(data);
         if (!stream._paused && !stream.destroyed && !stream._ended) {
           stream._read();
         }
@@ -388,6 +408,7 @@
 
     const { Writable } = internal.loadBuiltin('stream');
     const stream = new Writable({
+      highWaterMark: (opts && opts.highWaterMark) || 65536,
       write(chunk, _enc, cb) {
         ensureOpen((err) => {
           if (err) { cb(err); return; }
@@ -487,29 +508,28 @@
 
   const fsPromises = {
     constants: fsConstants,
-    readFile: async (p, opts) => {
+    readFile: (p, opts) => new Promise((resolve, reject) => {
       const pathStr = toPathStr(p);
       const enc = typeof opts === 'string' ? opts : (opts && opts.encoding ? opts.encoding : null);
-      const fd = b.fsOpenSync(pathStr, 'r', 0o666);
-      const chunks = [];
-      try {
-        while (true) {
-          const chunk = await new Promise((resolve, reject) => {
-            b.fsReadAsync(fd, 65536, null, (status, data, osErrno) => {
-              if (status < 0) reject(internal.makeRingError(status, 'read', osErrno));
-              else if (status === 0) resolve(null);
-              else resolve(internal.wrapBuf(data));
-            }, true);
-          });
-          if (chunk === null) break;
-          chunks.push(chunk);
+      const wantUtf8 = enc === 'utf8' || enc === 'utf-8';
+      b.fsReadFileAsync(pathStr, wantUtf8, (status, data, osErrno) => {
+        if (status < 0) {
+          const err = internal.makeRingError(status, 'open', osErrno);
+          err.path = pathStr;
+          reject(err);
+          return;
         }
-      } finally {
-        b.fsCloseSync(fd);
-      }
-      const out = Buffer.concat(chunks);
-      return enc ? out.toString(enc) : out;
-    },
+        if (enc && !wantUtf8) {
+          try {
+            resolve(b.decodeBytes(data, 0, data.length, enc));
+          } catch (err) {
+            reject(err);
+          }
+        } else {
+          resolve(data);
+        }
+      });
+    }),
     writeFile: async (p, data, opts) => { writeFileSync(p, data, opts); },
     appendFile: async (p, data, opts) => { appendFileSync(p, data, opts); },
     stat: (p) => new Promise((resolve, reject) => {
@@ -517,7 +537,7 @@
         if (status < 0) {
           reject(internal.makeRingError(status, 'stat', osErrno));
         } else {
-          resolve(new Stats(raw));
+          resolve(raw);
         }
       });
     }),
@@ -526,7 +546,7 @@
         if (status < 0) {
           reject(internal.makeRingError(status, 'lstat', osErrno));
         } else {
-          resolve(new Stats(raw));
+          resolve(raw);
         }
       });
     }),

@@ -151,7 +151,7 @@
   // -------------------------------------------------------------------------
   class EventEmitter {
     constructor() {
-      this._events = Object.create(null);
+      this._events = null;
       this._maxListeners = undefined;
     }
     setMaxListeners(n) {
@@ -242,8 +242,8 @@
       return Reflect.ownKeys(this._events);
     }
     emit(type, ...args) {
-      if (!this._events) this._events = Object.create(null);
-      const list = this._events[type];
+      const ev = this._events;
+      const list = ev && ev[type];
       if (!list || list.length === 0) {
         if (type === 'error') {
           const err = args[0];
@@ -252,10 +252,65 @@
         }
         return false;
       }
+      if (list.length === 1) {
+        list[0].apply(this, args);
+        return true;
+      }
       const copy = list.slice();
       for (let i = 0; i < copy.length; i++) {
         copy[i].apply(this, args);
       }
+      return true;
+    }
+    _emit0(type) {
+      const ev = this._events;
+      const list = ev && ev[type];
+      if (!list || list.length === 0) {
+        if (type === 'error') throw new Error('Unhandled error.');
+        return false;
+      }
+      if (list.length === 1) {
+        list[0].call(this);
+        return true;
+      }
+      const copy = list.slice();
+      for (let i = 0; i < copy.length; i++) copy[i].call(this);
+      return true;
+    }
+    _emit1(type, a1) {
+      const ev = this._events;
+      const list = ev && ev[type];
+      if (!list || list.length === 0) {
+        if (type === 'error') {
+          if (a1 instanceof Error) throw a1;
+          throw new Error(`Unhandled error.${a1 !== undefined ? ` (${String(a1)})` : ''}`);
+        }
+        return false;
+      }
+      if (list.length === 1) {
+        list[0].call(this, a1);
+        return true;
+      }
+      const copy = list.slice();
+      for (let i = 0; i < copy.length; i++) copy[i].call(this, a1);
+      return true;
+    }
+    _emit2(type, a1, a2) {
+      const ev = this._events;
+      const list = ev && ev[type];
+      if (!list || list.length === 0) {
+        if (type === 'error') {
+          if (a1 instanceof Error) throw a1;
+          throw new Error(`Unhandled error.${a1 !== undefined ? ` (${String(a1)})` : ''}`);
+        }
+        return false;
+      }
+      if (list.length === 1) {
+        list[0].call(this, a1, a2);
+        return true;
+      }
+      const copy = list.slice();
+      for (let i = 0; i < copy.length; i++) copy[i].call(this, a1, a2);
       return true;
     }
   }
@@ -311,7 +366,7 @@
       if (typeof size !== 'number' || size < 0 || !Number.isFinite(size)) {
         throw new RangeError('The value of "size" is out of range');
       }
-      const buf = new Buffer(size | 0);
+      const buf = b.bufAlloc(size | 0);
       if (fill !== undefined && size > 0) {
         buf.fill(fill, 0, buf.length, encoding);
       }
@@ -319,11 +374,17 @@
     }
 
     static allocUnsafe(size) {
-      return Buffer.alloc(size);
+      if (typeof size !== 'number' || size < 0 || !Number.isFinite(size)) {
+        throw new RangeError('The value of "size" is out of range');
+      }
+      return b.bufAlloc(size | 0);
     }
 
     static allocUnsafeSlow(size) {
-      return Buffer.alloc(size);
+      if (typeof size !== 'number' || size < 0 || !Number.isFinite(size)) {
+        throw new RangeError('The value of "size" is out of range');
+      }
+      return b.bufAlloc(size | 0);
     }
 
     static from(value, encodingOrOffset, length) {
@@ -359,7 +420,7 @@
 
     static byteLength(string, encoding) {
       if (typeof string === 'string') {
-        return b.encodeString(string, encoding || 'utf8').byteLength;
+        return b.byteLength(string, encoding);
       }
       if (ArrayBuffer.isView(string)) return string.byteLength;
       if (string instanceof ArrayBuffer) return string.byteLength;
@@ -368,25 +429,7 @@
     }
 
     static concat(list, totalLength) {
-      if (!Array.isArray(list)) throw new TypeError('The "list" argument must be an instance of Array');
-      let len = 0;
-      if (totalLength === undefined) {
-        for (let i = 0; i < list.length; i++) len += list[i].byteLength;
-      } else {
-        len = totalLength | 0;
-      }
-      const out = new Buffer(len);
-      let pos = 0;
-      for (let i = 0; i < list.length && pos < len; i++) {
-        const item = list[i];
-        const view = item instanceof Uint8Array
-          ? item
-          : new Uint8Array(item.buffer, item.byteOffset, item.byteLength);
-        const take = Math.min(view.length, len - pos);
-        out.set(take === view.length ? view : view.subarray(0, take), pos);
-        pos += take;
-      }
-      return out;
+      return b.bufConcat(list, totalLength);
     }
 
     static compare(a, b2) {
@@ -492,23 +535,7 @@
         encoding = byteOffset;
         byteOffset = 0;
       }
-      let start = byteOffset === undefined ? 0 : (byteOffset | 0);
-      if (start < 0) start = Math.max(0, this.length + start);
-      if (typeof val === 'number') {
-        const needle = val & 0xff;
-        for (let i = start; i < this.length; i++) if (this[i] === needle) return i;
-        return -1;
-      }
-      const pat = typeof val === 'string' ? b.encodeString(val, encoding || 'utf8') : val;
-      if (pat.length === 0) return Math.min(start, this.length);
-      if (pat.length > this.length) return -1;
-      outer: for (let i = start; i <= this.length - pat.length; i++) {
-        for (let j = 0; j < pat.length; j++) {
-          if (this[i + j] !== pat[j]) continue outer;
-        }
-        return i;
-      }
-      return -1;
+      return b.bufIndexOf(this, val, byteOffset === undefined ? 0 : (byteOffset | 0), encoding);
     }
 
     lastIndexOf(val, byteOffset, encoding) {

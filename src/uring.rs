@@ -28,6 +28,9 @@ const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 // `io_uring_enter` flags.
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 
+// `io_uring_sqe.flags`.
+const IOSQE_ASYNC: u8 = 1 << 4;
+
 // `sq_ring->flags`.
 const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 const IORING_SQ_TASKRUN: u32 = 1 << 2;
@@ -52,7 +55,6 @@ const IORING_OP_ACCEPT: u8 = 13;
 const IORING_OP_ASYNC_CANCEL: u8 = 14;
 const IORING_OP_CONNECT: u8 = 16;
 const IORING_OP_CLOSE: u8 = 19;
-const IORING_OP_STATX: u8 = 21;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
 const IORING_OP_SEND: u8 = 26;
@@ -539,6 +541,9 @@ impl IoUring {
     }
 
     /// Enqueues an `IORING_OP_OPENAT2` opening `path` beneath `dir_fd` with `how`.
+    /// When `async_wq` is `true`, sets `IOSQE_ASYNC` so Linux dispatches the
+    /// open directly to `io-wq` (blocking off the worker thread with full POSIX
+    /// FIFO semantics while remaining cancellable via `IORING_OP_ASYNC_CANCEL`).
     ///
     /// # Safety
     /// `path` and `how` must remain valid at stable addresses until the CQE is reaped.
@@ -547,10 +552,12 @@ impl IoUring {
         dir_fd: RawFd,
         path: *const libc::c_char,
         how: *const crate::io::OpenHow,
+        async_wq: bool,
         user_data: u64,
     ) -> Result<(), RingFull> {
         self.push_sqe(IoUringSqe {
             opcode: IORING_OP_OPENAT2,
+            flags: if async_wq { IOSQE_ASYNC } else { 0 },
             fd: dir_fd,
             addr: path as u64,
             len: std::mem::size_of::<crate::io::OpenHow>() as u32,
@@ -603,32 +610,6 @@ impl IoUring {
             addr: buf as u64,
             len,
             off_or_addr2: offset,
-            user_data,
-            ..IoUringSqe::default()
-        })
-    }
-
-    /// Enqueues an `IORING_OP_STATX` writing into `statx_buf`.
-    ///
-    /// # Safety
-    /// `path` and `statx_buf` must remain valid at stable addresses and `dir_fd`
-    /// must stay open until the CQE is reaped.
-    pub unsafe fn push_statx(
-        &mut self,
-        dir_fd: RawFd,
-        path: *const libc::c_char,
-        at_flags: u32,
-        mask: u32,
-        statx_buf: *mut libc::statx,
-        user_data: u64,
-    ) -> Result<(), RingFull> {
-        self.push_sqe(IoUringSqe {
-            opcode: IORING_OP_STATX,
-            fd: dir_fd,
-            addr: path as u64,
-            len: mask,
-            off_or_addr2: statx_buf as u64,
-            op_flags: at_flags,
             user_data,
             ..IoUringSqe::default()
         })

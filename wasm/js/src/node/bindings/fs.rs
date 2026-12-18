@@ -1,21 +1,24 @@
 //! Capability-based filesystem bindings (`OP_FS_*` sync + async).
 
+use crate::gc::ObjectKind;
 use crate::host::{
     FS_FSYNC_DATA, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL, FS_OPEN_READ,
-    FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, GuestSqe,
-    MAX_IO_CHUNK_BYTES, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR,
-    OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE, RING_EIO, RING_EPERM,
-    RING_OK, host_ring_submit_one,
+    FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, GuestCqe,
+    GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_FSYNC, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ,
+    OP_FS_READDIR, OP_FS_RENAME, OP_FS_STAT, OP_FS_UNLINK, OP_FS_WRITE, OP_IO_CLOSE, RING_EIO,
+    RING_EPERM, RING_OK, host_ring_submit_one,
 };
-use crate::node::{PendingAsyncOp, RingFd, StatRecord, submit_async_op};
+use crate::node::{
+    PendingAsyncOp, RingFd, StatRecord, flush_queued_sqes_nonblocking, queue_fire_and_forget_sqe,
+    submit_async_op,
+};
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue};
 
-use super::encoding::target_js_byte_len;
 use super::{
-    alloc_buffer, arg_bool, arg_str, arg_u32, cqe_err, extract_bytes, on_async_read_cb,
-    on_async_stat_cb, on_async_status_cb, resolve_cap_for_js, set_prop, stat_to_js_object,
-    throw_sys_error, write_into_js_bytes,
+    alloc_buffer, arg_bool, arg_str, arg_u32, borrow_js_bytes, cqe_err, extract_bytes,
+    invoke_js_cb, js_buf_slice, js_buf_slice_mut, on_async_read_cb, on_async_stat_cb,
+    on_async_status_cb, resolve_cap_for_js, set_prop, stat_to_js_object, throw_sys_error,
 };
 
 // ---------------------------------------------------------------------------
@@ -83,6 +86,11 @@ pub(super) fn b_fs_close_sync(
     if fd == 0 {
         return Ok(JsValue::UNDEFINED);
     }
+    // Flush any queued async SQEs (e.g. `OP_CANCEL` or `OP_NET_SHUTDOWN` on
+    // this descriptor) before synchronously closing `fd` so ordering is exact.
+    if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+        flush_queued_sqes_nonblocking(rt);
+    }
     let cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_IO_CLOSE,
         handle: fd,
@@ -110,29 +118,33 @@ pub(super) fn b_fs_read_sync(
     } else {
         rt.to_number(pos_v)?.max(0.0) as u64
     };
-    let Some(cap) = target_js_byte_len(rt, target) else {
+    let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) else {
         rt.throw_type_error("Expected Uint8Array or Buffer");
         return Err(JsThrow);
     };
+    let cap = base_end - base;
     if len == 0 || offset >= cap {
         return Ok(JsValue::from_i32(0));
     }
     let read_len = len.min(cap - offset);
-    let mut tmp = vec![0u8; read_len];
-    let cqe = host_ring_submit_one(GuestSqe {
-        opcode: OP_FS_READ,
-        handle: fd,
-        ptr: tmp.as_mut_ptr() as u32,
-        len: tmp.len() as u32,
-        arg: file_off,
-        ..GuestSqe::default()
-    });
+    // Zero-copy direct DMA into the target JS Buffer / TypedArray backing store.
+    // `host_ring_submit_one` is synchronous and cannot re-enter JS or trigger GC.
+    let cqe = {
+        let slice = js_buf_slice_mut(rt, buf_ref, base + offset, base + offset + read_len);
+        host_ring_submit_one(GuestSqe {
+            opcode: OP_FS_READ,
+            handle: fd,
+            ptr: slice.as_mut_ptr() as u32,
+            len: slice.len() as u32,
+            arg: file_off,
+            ..GuestSqe::default()
+        })
+    };
     if cqe.status < 0 {
         return Err(throw_sys_error(rt, cqe_err(cqe), "read", None));
     }
-    let n = (cqe.status as usize).min(tmp.len());
-    let written = write_into_js_bytes(rt, target, offset, &tmp[..n])?;
-    Ok(JsValue::from_number(written as f64))
+    let n = (cqe.status as usize).min(read_len);
+    Ok(JsValue::from_number(n as f64))
 }
 
 pub(super) fn b_fs_write_sync(
@@ -142,12 +154,14 @@ pub(super) fn b_fs_write_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
-    let bytes = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
-    let offset = (arg_u32(rt, args, 2, 0)? as usize).min(bytes.len());
-    let req_len = if args.get(3).is_none_or(|v| v.is_undefined() || v.is_null()) {
-        bytes.len() - offset
+    let data_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // Coerce all numeric arguments BEFORE borrowing `data_val` so hostile
+    // `valueOf()` hooks cannot detach/resize `data_val`'s backing ArrayBuffer.
+    let raw_offset = arg_u32(rt, args, 2, 0)? as usize;
+    let raw_req_len = if args.get(3).is_none_or(|v| v.is_undefined() || v.is_null()) {
+        None
     } else {
-        (arg_u32(rt, args, 3, 0)? as usize).min(bytes.len() - offset)
+        Some(arg_u32(rt, args, 3, 0)? as usize)
     };
     let pos_v = args.get(4).copied().unwrap_or(JsValue::NULL);
     let file_off = if pos_v.is_null() || pos_v.is_undefined() {
@@ -155,32 +169,53 @@ pub(super) fn b_fs_write_sync(
     } else {
         rt.to_number(pos_v)?.max(0.0) as u64
     };
-    let slice = &bytes[offset..offset + req_len];
-    let mut total = 0usize;
-    let mut cur_off = file_off;
-    while total < slice.len() {
-        let chunk = (slice.len() - total).min(MAX_IO_CHUNK_BYTES);
-        let cqe = host_ring_submit_one(GuestSqe {
-            opcode: OP_FS_WRITE,
-            handle: fd,
-            ptr: slice[total..].as_ptr() as u32,
-            len: chunk as u32,
-            arg: cur_off,
-            ..GuestSqe::default()
-        });
-        if cqe.status < 0 {
-            return Err(throw_sys_error(rt, cqe_err(cqe), "write", None));
+    let borrowed = borrow_js_bytes(rt, data_val);
+    let owned: Vec<u8>;
+    let total_len = if let Some((_, base, end)) = borrowed {
+        owned = Vec::new();
+        end - base
+    } else {
+        owned = extract_bytes(rt, data_val)?;
+        owned.len()
+    };
+    let offset = raw_offset.min(total_len);
+    let req_len = raw_req_len.map_or(total_len - offset, |r| r.min(total_len - offset));
+    let write_res: Result<usize, GuestCqe> = (|| {
+        let slice = if let Some((buf_ref, base, _)) = borrowed {
+            js_buf_slice(rt, buf_ref, base + offset, base + offset + req_len)
+        } else {
+            &owned[offset..offset + req_len]
+        };
+        let mut total = 0usize;
+        let mut cur_off = file_off;
+        while total < slice.len() {
+            let chunk = (slice.len() - total).min(MAX_IO_CHUNK_BYTES);
+            let cqe = host_ring_submit_one(GuestSqe {
+                opcode: OP_FS_WRITE,
+                handle: fd,
+                ptr: slice[total..].as_ptr() as u32,
+                len: chunk as u32,
+                arg: cur_off,
+                ..GuestSqe::default()
+            });
+            if cqe.status < 0 {
+                return Err(cqe);
+            }
+            let n = cqe.status as usize;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            if cur_off != u64::MAX {
+                cur_off = cur_off.saturating_add(n as u64);
+            }
         }
-        let n = cqe.status as usize;
-        if n == 0 {
-            break;
-        }
-        total += n;
-        if cur_off != u64::MAX {
-            cur_off = cur_off.saturating_add(n as u64);
-        }
+        Ok(total)
+    })();
+    match write_res {
+        Ok(total) => Ok(JsValue::from_number(total as f64)),
+        Err(cqe) => Err(throw_sys_error(rt, cqe_err(cqe), "write", None)),
     }
-    Ok(JsValue::from_number(total as f64))
 }
 
 pub(super) fn b_fs_read_file_sync(
@@ -233,9 +268,13 @@ pub(super) fn b_fs_write_file_sync(
     let mode = u64::from(arg_u32(rt, args, 3, 0o666)?);
     // Validate and convert `data_val` BEFORE opening/truncating the target file
     // so invalid data throws TypeError without clobbering existing files.
+    let borrowed = borrow_js_bytes(rt, data_val);
     let ascii_sref: Option<crate::value::GcRef>;
     let owned_buf: Vec<u8>;
-    if let Some(sref) = data_val.as_string_ref()
+    if borrowed.is_some() {
+        ascii_sref = None;
+        owned_buf = Vec::new();
+    } else if let Some(sref) = data_val.as_string_ref()
         && rt.heap.get_string(sref).as_ascii_str().is_some()
     {
         ascii_sref = Some(sref);
@@ -258,8 +297,10 @@ pub(super) fn b_fs_write_file_sync(
         return Err(throw_sys_error(rt, cqe_err(open_cqe), "open", Some(&raw)));
     }
     let fd = RingFd::new(open_cqe.aux);
-    // Zero-copy fast path for pure-ASCII strings (no intermediate Vec/Uint8Array).
-    let slice: &[u8] = if let Some(sref) = ascii_sref {
+    // Zero-copy fast path for Buffers/TypedArrays and pure-ASCII strings.
+    let slice: &[u8] = if let Some((buf_ref, start, end)) = borrowed {
+        js_buf_slice(rt, buf_ref, start, end)
+    } else if let Some(sref) = ascii_sref {
         rt.heap
             .get_string(sref)
             .as_ascii_str()
@@ -346,6 +387,11 @@ pub(super) fn b_fs_readdir_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let raw = arg_str(rt, args, 0)?;
+    // Defaults to `true` (returning `{name, type}` objects) when omitted;
+    // `false` skips object allocation and returns a sorted `Array<string>`.
+    let with_types = args
+        .get(1)
+        .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "scandir")?;
     let open_cqe = host_ring_submit_one(GuestSqe {
         opcode: OP_FS_OPENAT,
@@ -365,9 +411,18 @@ pub(super) fn b_fs_readdir_sync(
         ));
     }
     let fd = RingFd::new(open_cqe.aux);
+    let mut buf = rt
+        .node
+        .as_mut()
+        .map(|n| std::mem::take(&mut n.readdir_scratch))
+        .unwrap_or_default();
+    if buf.len() < 64 * 1024 {
+        buf.resize(64 * 1024, 0);
+    }
     let mut entries: Vec<(String, u8)> = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut names_only: Vec<String> = Vec::new();
     let mut cookie: u64 = 0;
+    let mut read_err: Option<GuestCqe> = None;
     loop {
         let cqe = host_ring_submit_one(GuestSqe {
             opcode: OP_FS_READDIR,
@@ -378,7 +433,8 @@ pub(super) fn b_fs_readdir_sync(
             ..GuestSqe::default()
         });
         if cqe.status < 0 {
-            return Err(throw_sys_error(rt, cqe_err(cqe), "scandir", Some(&raw)));
+            read_err = Some(cqe);
+            break;
         }
         let n = (cqe.status as usize).min(buf.len());
         if n == 0 || cqe.aux == 0 {
@@ -397,26 +453,52 @@ pub(super) fn b_fs_readdir_sync(
             let name = String::from_utf8_lossy(&buf[pos..pos + name_len]).into_owned();
             pos += name_len;
             last_off = d_off;
-            entries.push((name, d_type));
+            if with_types {
+                entries.push((name, d_type));
+            } else {
+                names_only.push(name);
+            }
         }
         if last_off == cookie || last_off == 0 {
             break;
         }
         cookie = last_off;
     }
+    if let Some(node) = rt.node.as_mut() {
+        node.readdir_scratch = buf;
+    }
     drop(fd);
+    if let Some(cqe) = read_err {
+        return Err(throw_sys_error(rt, cqe_err(cqe), "scandir", Some(&raw)));
+    }
     let mut rt = rt.shadow_scope();
-    let mut vals = Vec::with_capacity(entries.len());
+    if !with_types {
+        names_only.sort_unstable();
+        let arr_val = rt.alloc_array(Vec::with_capacity(names_only.len()));
+        rt.root(arr_val)?;
+        let arr_ref = arr_val.as_object_ref().expect("array");
+        for name in names_only {
+            let ns = rt.alloc_string(name);
+            if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
+                arr.push(ns);
+            }
+        }
+        return Ok(arr_val);
+    }
+    let arr_val = rt.alloc_array(Vec::with_capacity(entries.len()));
+    rt.root(arr_val)?;
+    let arr_ref = arr_val.as_object_ref().expect("array");
     for (name, d_type) in entries {
         let o_ref = rt.alloc_ordinary_ref();
         let o = JsValue::from_object(o_ref);
-        rt.root(o)?;
+        if let ObjectKind::Array(arr) = &mut rt.heap.get_object_mut(arr_ref).kind {
+            arr.push(o);
+        }
         let ns = rt.alloc_string(name);
         set_prop(&mut rt, o_ref, "name", ns);
         set_prop(&mut rt, o_ref, "type", JsValue::from_i32(i32::from(d_type)));
-        vals.push(o);
     }
-    Ok(rt.alloc_array(vals))
+    Ok(arr_val)
 }
 
 pub(super) fn b_fs_mkdir_sync(
@@ -533,7 +615,10 @@ pub(super) fn b_fs_read_async(
     let refed = args
         .get(4)
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
-    let mut buf = vec![0u8; max_len].into_boxed_slice();
+    let mut buf = rt
+        .node
+        .as_mut()
+        .map_or_else(|| vec![0u8; max_len], |n| n.take_read_buf(max_len));
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
     let ud = submit_async_op(
@@ -563,6 +648,235 @@ pub(super) fn b_fs_read_async(
     Ok(JsValue::from_number(ud as f64))
 }
 
+#[inline]
+fn pack_read_file_tag(fd: u32, total: usize, want_utf8: bool) -> u64 {
+    u64::from(fd) | (((total as u64) & 0x7FFF_FFFF) << 32) | (u64::from(want_utf8) << 63)
+}
+
+#[inline]
+fn unpack_read_file_tag(tag: u64) -> (u32, usize, bool) {
+    let fd = (tag & 0xFFFF_FFFF) as u32;
+    let total = ((tag >> 32) & 0x7FFF_FFFF) as usize;
+    let want_utf8 = ((tag >> 63) & 1) != 0;
+    (fd, total, want_utf8)
+}
+
+fn on_async_read_file_open(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    if cqe.status != RING_OK {
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::NULL,
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
+        );
+    }
+    let fd = cqe.aux;
+    let want_utf8 = op.tag != 0;
+    // Start with a 32 KiB pooled buffer: reads <= 32 KiB files in a single read
+    // + EOF check while staying comfortably within MAX_DOMAIN_INFLIGHT_IO_BYTES
+    // under 128+ concurrent `fs.promises.readFile` fan-outs.
+    let mut buf = rt
+        .node
+        .as_mut()
+        .map_or_else(|| vec![0u8; 32 * 1024], |n| n.take_read_buf(32 * 1024));
+    let ptr = buf.as_mut_ptr() as u32;
+    let len = buf.len() as u32;
+    let cb = op.js_cb;
+    submit_async_op(
+        rt,
+        GuestSqe {
+            opcode: OP_FS_READ,
+            handle: fd,
+            ptr,
+            len,
+            arg: u64::MAX,
+            ..GuestSqe::default()
+        },
+        PendingAsyncOp {
+            user_data: 0,
+            refed: true,
+            multishot: false,
+            buf,
+            aux_buf: Box::new([]),
+            desc: Box::new([]),
+            js_cb: cb,
+            js_aux: JsValue::UNDEFINED,
+            js_extra: JsValue::UNDEFINED,
+            tag: pack_read_file_tag(fd, 0, want_utf8),
+            on_complete: on_async_read_file_chunk,
+        },
+    );
+    Ok(())
+}
+
+fn on_async_read_file_chunk(
+    rt: &mut Runtime,
+    _ud: u64,
+    cqe: GuestCqe,
+    op: &mut PendingAsyncOp,
+) -> JsResult<()> {
+    let (fd, mut total, want_utf8) = unpack_read_file_tag(op.tag);
+    if cqe.status < 0 {
+        queue_fire_and_forget_sqe(
+            rt,
+            GuestSqe {
+                opcode: OP_IO_CLOSE,
+                handle: fd,
+                ..GuestSqe::default()
+            },
+        );
+        let buf = std::mem::take(&mut op.buf);
+        if let Some(node) = rt.node.as_mut() {
+            node.recycle_read_buf(buf);
+        }
+        return invoke_js_cb(
+            rt,
+            op.js_cb,
+            &[
+                JsValue::from_i32(cqe.status),
+                JsValue::NULL,
+                JsValue::from_i32(cqe_err(cqe)),
+            ],
+        );
+    }
+    let n = (cqe.status as usize).min(op.buf.len().saturating_sub(total));
+    if n > 0 {
+        total += n;
+        let mut buf = std::mem::take(&mut op.buf);
+        if total == buf.len() {
+            let grow = buf.len().clamp(64 * 1024, MAX_IO_CHUNK_BYTES);
+            buf.resize(total + grow, 0);
+        }
+        let rem = (buf.len() - total).min(MAX_IO_CHUNK_BYTES);
+        let ptr = buf[total..].as_mut_ptr() as u32;
+        let cb = op.js_cb;
+        submit_async_op(
+            rt,
+            GuestSqe {
+                opcode: OP_FS_READ,
+                handle: fd,
+                ptr,
+                len: rem as u32,
+                arg: u64::MAX,
+                ..GuestSqe::default()
+            },
+            PendingAsyncOp {
+                user_data: 0,
+                refed: true,
+                multishot: false,
+                buf,
+                aux_buf: Box::new([]),
+                desc: Box::new([]),
+                js_cb: cb,
+                js_aux: JsValue::UNDEFINED,
+                js_extra: JsValue::UNDEFINED,
+                tag: pack_read_file_tag(fd, total, want_utf8),
+                on_complete: on_async_read_file_chunk,
+            },
+        );
+        return Ok(());
+    }
+
+    // EOF reached: queue fire-and-forget close and deliver Buffer or UTF-8 string.
+    queue_fire_and_forget_sqe(
+        rt,
+        GuestSqe {
+            opcode: OP_IO_CLOSE,
+            handle: fd,
+            ..GuestSqe::default()
+        },
+    );
+    let mut buf = std::mem::take(&mut op.buf);
+    let result_val = if want_utf8 {
+        if total == 0 {
+            if let Some(node) = rt.node.as_mut() {
+                node.recycle_read_buf(buf);
+            }
+            rt.alloc_string(String::new())
+        } else if total.saturating_mul(2) >= buf.capacity() {
+            buf.truncate(total);
+            let s = match String::from_utf8(buf) {
+                Ok(valid) => valid,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            };
+            rt.alloc_string(s)
+        } else {
+            let s = String::from_utf8_lossy(&buf[..total]).into_owned();
+            if let Some(node) = rt.node.as_mut() {
+                node.recycle_read_buf(buf);
+            }
+            rt.alloc_string(s)
+        }
+    } else if total == 0 {
+        if let Some(node) = rt.node.as_mut() {
+            node.recycle_read_buf(buf);
+        }
+        alloc_buffer(rt, Vec::new())?
+    } else if total.saturating_mul(2) >= buf.capacity() {
+        buf.truncate(total);
+        alloc_buffer(rt, buf)?
+    } else {
+        let out = buf[..total].to_vec();
+        if let Some(node) = rt.node.as_mut() {
+            node.recycle_read_buf(buf);
+        }
+        alloc_buffer(rt, out)?
+    };
+    invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(0), result_val])
+}
+
+/// Fully batched async `fs.promises.readFile`: queues `OP_FS_OPENAT` ->
+/// `OP_FS_READ` (into a single pooled `Vec<u8>`) -> fire-and-forget
+/// `OP_IO_CLOSE` with zero sync syscalls and zero per-chunk JS Promises.
+pub(super) fn b_fs_read_file_async(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let raw = arg_str(rt, args, 0)?;
+    let want_utf8 = arg_bool(rt, args, 1);
+    let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "open")?;
+    let path_box = rel.into_bytes().into_boxed_slice();
+    let ptr = path_box.as_ptr() as u32;
+    let len = path_box.len() as u32;
+    let ud = submit_async_op(
+        rt,
+        GuestSqe {
+            opcode: OP_FS_OPENAT,
+            flags: FS_OPEN_READ,
+            handle: dir_h,
+            ptr,
+            len,
+            arg: 0o666,
+            ..GuestSqe::default()
+        },
+        PendingAsyncOp {
+            user_data: 0,
+            refed: true,
+            multishot: false,
+            buf: Vec::new(),
+            aux_buf: path_box,
+            desc: Box::new([]),
+            js_cb: cb,
+            js_aux: JsValue::UNDEFINED,
+            js_extra: JsValue::UNDEFINED,
+            tag: u64::from(want_utf8),
+            on_complete: on_async_read_file_open,
+        },
+    );
+    Ok(JsValue::from_number(ud as f64))
+}
+
 pub(super) fn b_fs_write_async(
     rt: &mut Runtime,
     _this: JsValue,
@@ -570,7 +884,7 @@ pub(super) fn b_fs_write_async(
     _: bool,
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
-    let data = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let buf = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let pos_v = args.get(2).copied().unwrap_or(JsValue::NULL);
     let file_off = if pos_v.is_null() || pos_v.is_undefined() {
         u64::MAX
@@ -578,7 +892,6 @@ pub(super) fn b_fs_write_async(
         rt.to_number(pos_v)?.max(0.0) as u64
     };
     let cb = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
-    let buf = data.into_boxed_slice();
     let ptr = buf.as_ptr() as u32;
     let len = buf.len().min(MAX_IO_CHUNK_BYTES) as u32;
     let ud = submit_async_op(
@@ -618,7 +931,7 @@ pub(super) fn b_fs_stat_async(
     let follow = !arg_bool(rt, args, 1);
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "stat")?;
-    let mut out = vec![0u8; FS_STAT_RECORD_SIZE].into_boxed_slice();
+    let mut out = vec![0u8; FS_STAT_RECORD_SIZE];
     let is_dot = rel == ".";
     let path_box = if is_dot {
         Box::new([])

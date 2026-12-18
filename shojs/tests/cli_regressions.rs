@@ -3312,3 +3312,597 @@ fn large_script_exceeding_1mib_dynamic_wasm_compiles_and_runs() {
     // Each f_i returns (10 + 20 + 1 + 3 + i) = 34 + i; sum_{i=0..499} (34 + i) = 500*34 + 499*500/2 = 141750.
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "141750\n");
 }
+
+#[test]
+fn io_phase0_shape_leak_proto_epoch_duplex_close_and_fd_cap_regressions() {
+    let dir = TempDir::new("shojs_io_p0");
+    let script = dir.path().join("p0.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const { Duplex } = require('node:stream');
+
+// 1. Constructing non-prototype subclasses (`new Buffer(...)`) interleaved with
+//    multi-property class constructors must not leak uncached Shape chains or OOM.
+for (let i = 0; i < 6000; i++) {
+  new Duplex();
+  Buffer.from('ok');
+}
+
+// 2. Real prototype mutation (`Object.setPrototypeOf` on a prototype object) MUST
+//    still invalidate prototype-chain ICs.
+const grandProtoA = { tag: 'A' };
+const grandProtoB = { tag: 'B' };
+const midProto = Object.create(grandProtoA);
+const leaf = Object.create(midProto);
+function readTag(o) { return o.tag; }
+assert.strictEqual(readTag(leaf), 'A');
+assert.strictEqual(readTag(leaf), 'A');
+Object.setPrototypeOf(midProto, grandProtoB);
+assert.strictEqual(readTag(leaf), 'B');
+
+// 3. Duplex must not emit `close` when only writable side finishes while readable is open.
+const events = [];
+const dup = new Duplex({
+  read() {},
+  write(chunk, enc, cb) { cb(); },
+});
+dup.on('finish', () => events.push('finish'));
+dup.on('end', () => events.push('end'));
+dup.on('close', () => events.push('close'));
+dup.end('hi');
+assert.deepStrictEqual(events, ['finish']);
+dup.resume();
+dup.push(null);
+
+// 4. Open >256 simultaneous fds (exercises shojs CapTable max_open_fds = 4096).
+const fpath = path.join(process.argv[2], 'fdcap.txt');
+fs.writeFileSync(fpath, 'x');
+const fds = [];
+for (let i = 0; i < 300; i++) fds.push(fs.openSync(fpath, 'r'));
+assert.strictEqual(fds.length, 300);
+for (const fd of fds) fs.closeSync(fd);
+
+// 5. >1600 HTTP keep-alive requests must complete without hitting 64 MiB linear-memory OOM.
+(async () => {
+  const srv = http.createServer((req, res) => {
+    const body = JSON.stringify({ ok: true, url: req.url });
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  function reqOnce(i) {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path: '/p/' + i, method: 'GET', headers: { Connection: 'keep-alive' } }, (res) => {
+        let n = 0;
+        res.on('data', (c) => { n += c.length; });
+        res.on('end', () => resolve(n));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+  let total = 0;
+  for (let i = 0; i < 1800; i++) total += await reqOnce(i);
+  await new Promise((r) => srv.close(r));
+  assert.ok(total > 40000, 'expected > 40000 bytes, got ' + total);
+  assert.deepStrictEqual(events, ['finish', 'end', 'close']);
+  console.log('IO_PHASE0_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(
+        &[script.to_str().unwrap(), dir.path().to_str().unwrap()],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "io_phase0_shape_leak_proto_epoch_duplex_close_and_fd_cap_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE0_OK\n");
+}
+
+#[test]
+fn io_phase2_batched_sqes_buffers_stats_and_backpressure_regressions() {
+    let dir = TempDir::new("io-phase2-reg");
+    let script = dir.path().join("phase2.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const { Writable } = require('node:stream');
+
+const root = process.argv[2];
+
+// 1. Native Buffer.alloc / Buffer.concat / Buffer.prototype.indexOf edge cases.
+const a = Buffer.alloc(4, 0x41);
+const b = Buffer.from('hello\r\nworld\r\n');
+const joined = Buffer.concat([a, b]);
+assert.strictEqual(joined.length, 18);
+assert.strictEqual(joined.indexOf('\r\n'), 9);
+assert.strictEqual(joined.indexOf('\r\n', 10), 16);
+assert.strictEqual(joined.indexOf('\r\n', -2), 16);
+assert.strictEqual(joined.indexOf(0x77), 11); // 'w'
+assert.strictEqual(joined.indexOf(Buffer.from('world')), 11);
+assert.strictEqual(joined.indexOf('missing'), -1);
+assert.strictEqual(joined.indexOf('', 5), 5);
+assert.strictEqual(joined.indexOf('', 999), 18);
+assert.strictEqual(Buffer.concat([a, b], 6).toString('ascii'), 'AAAAhe');
+
+// 2. Direct Stats prototype + lazy memoized Date getters + fast readdirSync.
+const sub = path.join(root, 'readdir_test');
+fs.mkdirSync(sub);
+fs.writeFileSync(path.join(sub, 'b.txt'), 'beta');
+fs.writeFileSync(path.join(sub, 'a.txt'), 'alpha');
+fs.writeFileSync(path.join(sub, 'empty.txt'), '');
+fs.writeFileSync(path.join(sub, 'big.bin'), Buffer.alloc(100000, 0x5a));
+assert.deepStrictEqual(fs.readdirSync(sub), ['a.txt', 'b.txt', 'big.bin', 'empty.txt']);
+const dirents = fs.readdirSync(sub, { withFileTypes: true });
+assert.strictEqual(dirents.length, 4);
+assert.ok(dirents.every((d) => d.isFile()));
+const st = fs.statSync(path.join(sub, 'big.bin'));
+assert.ok(st instanceof fs.Stats);
+assert.ok(st.isFile());
+assert.strictEqual(st.size, 100000);
+assert.ok(st.mtime instanceof Date);
+assert.strictEqual(st.mtime, st.mtime); // memoized own property on first read
+const fd = fs.openSync(path.join(sub, 'a.txt'), 'r');
+const fst = fs.fstatSync(fd);
+assert.strictEqual(fst.size, 5);
+const rdBuf = Buffer.alloc(16);
+const nRead = fs.readSync(fd, rdBuf, 2, 10, 0);
+assert.strictEqual(nRead, 5);
+assert.strictEqual(rdBuf.subarray(2, 7).toString('utf8'), 'alpha');
+fs.closeSync(fd);
+
+// 3. Writable backpressure + highWaterMark + drain + O(1) queue over 1200 chunks.
+const written = [];
+let drained = 0;
+const w = new Writable({
+  highWaterMark: 32,
+  write(chunk, _enc, cb) {
+    written.push(chunk.toString('ascii'));
+    process.nextTick(cb);
+  },
+});
+w.on('drain', () => { drained++; });
+let sawBackpressure = false;
+for (let i = 0; i < 64; i++) {
+  if (!w.write('x'.repeat(16))) sawBackpressure = true;
+}
+assert.ok(sawBackpressure);
+
+// 4. Batched async fs.promises.readFile (Buffer, utf8, latin1, empty, >64KiB, ENOENT)
+//    + >300 concurrent pending SQEs across TCP sockets.
+(async () => {
+  await new Promise((r) => w.end(r));
+  assert.strictEqual(written.length, 64);
+  assert.ok(drained >= 1);
+
+  const [bufBig, txtA, emptyBuf, latinB] = await Promise.all([
+    fs.promises.readFile(path.join(sub, 'big.bin')),
+    fs.promises.readFile(path.join(sub, 'a.txt'), 'utf8'),
+    fs.promises.readFile(path.join(sub, 'empty.txt')),
+    fs.promises.readFile(path.join(sub, 'b.txt'), 'latin1'),
+  ]);
+  assert.ok(Buffer.isBuffer(bufBig) && bufBig.length === 100000 && bufBig[99999] === 0x5a);
+  assert.strictEqual(txtA, 'alpha');
+  assert.ok(Buffer.isBuffer(emptyBuf) && emptyBuf.length === 0);
+  assert.strictEqual(latinB, 'beta');
+
+  let enoentOk = false;
+  try {
+    await fs.promises.readFile(path.join(sub, 'does_not_exist.txt'));
+  } catch (e) {
+    enoentOk = e.code === 'ENOENT' && typeof e.path === 'string' && e.path.endsWith('does_not_exist.txt');
+  }
+  assert.ok(enoentOk);
+
+  // Concurrent 120 TCP sockets (>256 concurrent in-flight SQEs under batching) + immediate cancel path.
+  const srv = net.createServer((s) => { s.on('data', (d) => s.write(d)); });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const payload = Buffer.alloc(64, 0x33);
+  await Promise.all(Array.from({ length: 120 }, () => new Promise((resolve, reject) => {
+    const c = net.connect(port, '127.0.0.1', () => c.write(payload));
+    let got = 0;
+    c.on('data', (d) => {
+      got += d.length;
+      if (got >= payload.length) { c.destroy(); resolve(); }
+    });
+    c.on('error', reject);
+  })));
+  await new Promise((r) => srv.close(r));
+  console.log('IO_PHASE2_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(
+        &[script.to_str().unwrap(), dir.path().to_str().unwrap()],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "io_phase2_batched_sqes_buffers_stats_and_backpressure_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE2_OK\n");
+}
+
+#[test]
+fn io_phase3_http_native_parser_chunked_writev_and_smuggling_regressions() {
+    let dir = TempDir::new("io-phase3-reg");
+    let script = dir.path().join("phase3.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const net = require('node:net');
+
+(async () => {
+  // 1. Header validation rejects invalid names/values without regexes.
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/chunked') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Set-Cookie': ['a=1', 'b=2'] });
+      for (let i = 0; i < 8; i++) res.write(`chunk-${i};`);
+      res.end();
+      return;
+    }
+    if (req.url === '/echo') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': body.length });
+        res.end(body);
+      });
+      return;
+    }
+    assert.throws(() => res.setHeader('Bad Header', 'v'), TypeError);
+    assert.throws(() => res.setHeader('X-Ok', 'bad\r\nInject: 1'), TypeError);
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  // 2. Chunked response with cork + _writev coalescing + multi Set-Cookie.
+  const chunkRes = await new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/chunked' }, (res) => {
+      const parts = [];
+      res.on('data', (c) => parts.push(c));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        cookies: res.headers['set-cookie'],
+        body: Buffer.concat(parts).toString('utf8'),
+      }));
+    });
+    req.on('error', reject);
+  });
+  assert.strictEqual(chunkRes.status, 200);
+  assert.deepStrictEqual(chunkRes.cookies, ['a=1', 'b=2']);
+  assert.strictEqual(chunkRes.body, 'chunk-0;chunk-1;chunk-2;chunk-3;chunk-4;chunk-5;chunk-6;chunk-7;');
+
+  // 3. Raw TCP client tests: smuggling rejection (TE + CL), conflicting duplicate CL,
+  //    pipelined requests in one TCP write, and chunked request with extensions + trailers.
+  const sendRaw = (wire) => new Promise((resolve, reject) => {
+    const s = net.connect(port, '127.0.0.1', () => s.write(wire));
+    const chunks = [];
+    s.on('data', (c) => chunks.push(c));
+    s.on('end', () => resolve(Buffer.concat(chunks).toString('latin1')));
+    s.on('error', reject);
+  });
+
+  const smuggle = await sendRaw(
+    'POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n'
+  );
+  assert.ok(smuggle.startsWith('HTTP/1.1 400 '), 'expected 400 on TE+CL, got: ' + smuggle);
+
+  const dupCl = await sendRaw(
+    'POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc'
+  );
+  assert.ok(dupCl.startsWith('HTTP/1.1 400 '), 'expected 400 on conflicting CL, got: ' + dupCl);
+
+  const chunkedReq = await sendRaw(
+    'POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n' +
+    '5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: done\r\n\r\n'
+  );
+  assert.ok(chunkedReq.endsWith('\r\n\r\nhello world'), 'chunked req body mismatch: ' + chunkedReq);
+
+  const pipelined = await sendRaw(
+    'GET /a HTTP/1.1\r\nHost: localhost\r\n\r\nGET /b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'
+  );
+  assert.strictEqual(pipelined.split('HTTP/1.1 200 OK').length - 1, 2);
+
+  // 4. Socket cork/uncork + _writev coalescing preserves exact byte order and callback order.
+  const echoSrv = net.createServer((s) => s.on('data', (d) => s.write(d)));
+  await new Promise((r) => echoSrv.listen(0, '127.0.0.1', r));
+  const echoPort = echoSrv.address().port;
+  const cbOrder = [];
+  const echoed = await new Promise((resolve, reject) => {
+    const c = net.connect(echoPort, '127.0.0.1', () => {
+      c.cork();
+      c.write('one-', () => cbOrder.push(1));
+      c.write('two-', () => cbOrder.push(2));
+      c.write('three', () => cbOrder.push(3));
+      c.uncork();
+    });
+    const got = [];
+    c.on('data', (d) => {
+      got.push(d);
+      const total = got.reduce((a, b) => a + b.length, 0);
+      if (total >= 13) { c.destroy(); resolve(Buffer.concat(got).toString('ascii')); }
+    });
+    c.on('error', reject);
+  });
+  assert.strictEqual(echoed, 'one-two-three');
+  assert.deepStrictEqual(cbOrder, [1, 2, 3]);
+  await new Promise((r) => echoSrv.close(r));
+
+  await new Promise((r) => srv.close(r));
+  console.log('IO_PHASE3_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "io_phase3_http_native_parser_chunked_writev_and_smuggling_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE3_OK\n");
+}
+
+#[test]
+fn io_self_review_regressions() {
+    let tmp = TempDir::new("io-self-review");
+    let big_dir = tmp.path().join("many_files");
+    fs::create_dir_all(&big_dir).unwrap();
+    for i in 0..300 {
+        fs::write(big_dir.join(format!("f_{i:04}.txt")), "x").unwrap();
+    }
+    let sample_file = tmp.path().join("sample.txt");
+    fs::write(&sample_file, "hello-self-review").unwrap();
+
+    let script = tmp.path().join("self_review.cjs");
+    fs::write(
+        &script,
+        format!(
+            r#"
+const assert = require('node:assert');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+
+const SAMPLE = {sample:?};
+const BIG_DIR = {big_dir:?};
+
+(async () => {{
+  // #2: Timer coexisting with idle async I/O must NOT spin at 100% CPU after an I/O wakeup.
+  let ioWoke = false;
+  const idleSrv = net.createServer((s) => s.on('data', (d) => s.write(d)));
+  await new Promise((r) => idleSrv.listen(0, '127.0.0.1', r));
+  const timerStart = Date.now();
+  await new Promise((resolve, reject) => {{
+    const t = setTimeout(() => resolve(), 80);
+    const cli = net.connect(idleSrv.address().port, '127.0.0.1', () => cli.write('ping'));
+    cli.on('data', () => {{
+      ioWoke = true;
+      cli.destroy();
+    }});
+    cli.on('error', (e) => {{ clearTimeout(t); reject(e); }});
+  }});
+  assert.strictEqual(ioWoke, true);
+  assert.ok(Date.now() - timerStart >= 60, 'timer must fire at due time, not spin/early-exit');
+  await new Promise((r) => idleSrv.close(r));
+
+  // #4: Continuous setImmediate loop must NOT starve in-flight async I/O.
+  let immTicks = 0;
+  let stopImm = false;
+  function pumpImm() {{
+    if (stopImm) return;
+    immTicks++;
+    setImmediate(pumpImm);
+  }}
+  setImmediate(pumpImm);
+  const readDuringImm = await fs.promises.readFile(SAMPLE, 'utf8');
+  stopImm = true;
+  assert.strictEqual(readDuringImm, 'hello-self-review');
+  assert.ok(immTicks >= 1, 'setImmediate should have ticked alongside I/O');
+
+  // #3, #5, #7, #10, #11: HTTP framing, removeHeader dedup, smuggling/splitting rejection,
+  // and keep-alive reuse when chaining from res.on('end').
+  let srvConns = 0;
+  const srv = http.createServer((req, res) => {{
+    if (req.url === '/explicit-chunked') {{
+      res.setHeader('Transfer-Encoding', 'chunked');
+      res.end('chunked-via-end');
+      return;
+    }}
+    if (req.url === '/remove-hdr') {{
+      res.setHeader('X-Dup', 'first');
+      res.removeHeader('X-Dup');
+      res.setHeader('X-Dup', 'second');
+      res.end('ok');
+      return;
+    }}
+    if (req.url === '/split') {{
+      res.statusMessage = 'OK\r\nX-Injected: evil';
+      try {{
+        res.end('bad');
+      }} catch (e) {{
+        res.statusMessage = 'OK';
+        res.end('CAUGHT:' + e.name);
+      }}
+      return;
+    }}
+    if (req.url === '/many-hdrs') {{
+      res.end(String(Object.keys(req.headers).length));
+      return;
+    }}
+    if (req.url === '/drain-body') {{
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => res.end(Buffer.concat(chunks)));
+      return;
+    }}
+    res.end('ka:' + req.url);
+  }});
+  srv.on('connection', () => {{ srvConns++; }});
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  // #3: Explicit Transfer-Encoding: chunked + res.end(body) decodes cleanly.
+  const explicitChunked = await new Promise((resolve, reject) => {{
+    http.get({{ host: '127.0.0.1', port, path: '/explicit-chunked', headers: {{ Connection: 'close' }} }}, (res) => {{
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    }}).on('error', reject);
+  }});
+  assert.strictEqual(explicitChunked, 'chunked-via-end');
+
+  // #7: removeHeader + re-setHeader emits the header exactly once on the wire.
+  const sendRaw = (wire) => new Promise((resolve, reject) => {{
+    const s = net.connect(port, '127.0.0.1', () => s.write(wire));
+    const chunks = [];
+    s.on('data', (c) => chunks.push(c));
+    s.on('end', () => resolve(Buffer.concat(chunks).toString('latin1')));
+    s.on('error', reject);
+  }});
+  const rawRm = await sendRaw('GET /remove-hdr HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  assert.strictEqual(rawRm.split('X-Dup:').length - 1, 1, 'X-Dup must appear once: ' + rawRm);
+  assert.ok(rawRm.includes('X-Dup: second\r\n'), 'X-Dup value mismatch: ' + rawRm);
+
+  // ClientRequest.removeHeader + setHeader must also emit once.
+  const reqTest = http.request({{ host: '127.0.0.1', port, path: '/remove-hdr', headers: {{ 'X-Cli': 'a', Connection: 'close' }} }});
+  reqTest.removeHeader('X-Cli');
+  reqTest.setHeader('X-Cli', 'b');
+  const cliRmRes = await new Promise((resolve, reject) => {{
+    reqTest.on('response', (res) => {{
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    }});
+    reqTest.on('error', reject);
+    reqTest.end();
+  }});
+  assert.strictEqual(cliRmRes, 200);
+
+  // #10: Response splitting via statusMessage rejected.
+  const splitRes = await sendRaw('GET /split HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  assert.ok(!splitRes.includes('X-Injected:'), 'must not inject header: ' + splitRes);
+  assert.ok(splitRes.includes('CAUGHT:TypeError'), 'expected TypeError on statusMessage CRLF: ' + splitRes);
+
+  // #5: RFC 9110/9112 smuggling & malformed header rejections.
+  const badReqs = [
+    'GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length : 0\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost: localhost\r\nGarbageNoColon\r\n\r\n',
+    'GET / HTTP/1.1\r\nHost: localhost\r\nX-Bare: a\nb\r\n\r\n',
+    'POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n',
+    'POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\nContent-Length: 0\r\n\r\n',
+  ];
+  for (const bad of badReqs) {{
+    const resp = await sendRaw(bad);
+    assert.ok(resp.startsWith('HTTP/1.1 400 '), 'expected 400 for malformed req, got: ' + JSON.stringify(resp));
+  }}
+
+  // #10: Oversized unterminated chunk-size line rejected with 400.
+  const hugeChunkLine = await sendRaw(
+    'POST /drain-body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n' + '1'.repeat(70000)
+  );
+  assert.ok(hugeChunkLine.startsWith('HTTP/1.1 400 '), 'expected 400 on huge chunk header: ' + hugeChunkLine);
+
+  // #11: Chained keep-alive requests from inside res.on('end') reuse the same socket.
+  const beforeConns = srvConns;
+  await new Promise((resolve, reject) => {{
+    let left = 5;
+    function next() {{
+      http.get({{ host: '127.0.0.1', port, path: '/ka-' + left }}, (res) => {{
+        res.resume();
+        res.on('end', () => {{
+          left--;
+          if (left === 0) resolve();
+          else next();
+        }});
+      }}).on('error', reject);
+    }}
+    next();
+  }});
+  assert.strictEqual(srvConns - beforeConns, 1, 'chained res.on(end) requests must reuse 1 keep-alive socket');
+
+  // #12: Many directory entries and many HTTP headers (O(1) shadow-stack slots).
+  const dirEntries = fs.readdirSync(BIG_DIR);
+  assert.strictEqual(dirEntries.length, 300);
+  const dirWithTypes = fs.readdirSync(BIG_DIR, {{ withFileTypes: true }});
+  assert.strictEqual(dirWithTypes.length, 300);
+  let manyHdrsWire = 'GET /many-hdrs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n';
+  for (let i = 0; i < 200; i++) manyHdrsWire += `X-H-${{i}}: v${{i}}\r\n`;
+  manyHdrsWire += '\r\n';
+  const manyHdrsRes = await sendRaw(manyHdrsWire);
+  assert.ok(manyHdrsRes.endsWith('\r\n\r\n202'), 'expected 202 headers, got: ' + manyHdrsRes);
+
+  // #6: Buffer allocation caps throw RangeError (not OOM abort) + coercion safety.
+  assert.throws(() => Buffer.alloc(512 * 1024 * 1024), RangeError);
+  assert.throws(() => Buffer.concat([Buffer.alloc(1)], 512 * 1024 * 1024), RangeError);
+  const hay = Buffer.from('abcdef');
+  assert.strictEqual(hay.indexOf('cd', 0, {{ toString() {{ return 'utf8'; }} }}), 2);
+
+  // #13: fs.promises.readFile rejects (never throws synchronously) on bad path/encoding,
+  //      and reads non-seekable /proc/self/cmdline cleanly.
+  let badPathSyncThrew = false;
+  let badPathProm;
+  try {{
+    badPathProm = fs.promises.readFile(12345);
+  }} catch (_) {{
+    badPathSyncThrew = true;
+  }}
+  assert.strictEqual(badPathSyncThrew, false, 'fs.promises.readFile must reject, not throw synchronously');
+  await assert.rejects(badPathProm);
+  await assert.rejects(fs.promises.readFile(SAMPLE, 'not-a-real-encoding'));
+  const cmdline = await fs.promises.readFile('/proc/self/cmdline', 'utf8');
+  assert.ok(cmdline.length > 0, 'non-seekable /proc/self/cmdline must read without ESPIPE');
+
+  await new Promise((r) => srv.close(r));
+  console.log('IO_SELF_REVIEW_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"#,
+            sample = sample_file.to_str().unwrap(),
+            big_dir = big_dir.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "io_self_review_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "IO_SELF_REVIEW_OK\n"
+    );
+}

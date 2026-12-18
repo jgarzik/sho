@@ -37,16 +37,50 @@ impl<'a> HostCaller<'a> {
         Some(self.store.memories[addr].mem.as_mut_slice())
     }
 
+    /// Returns the committed byte length of linear memory `0` without forming a
+    /// whole-memory `&[u8]` slice (safe alongside concurrent pinned `io_uring` DMA).
+    #[inline]
+    pub(crate) fn memory_byte_len(&self) -> Option<usize> {
+        let inst_id = self.caller_inst_id?;
+        let addr = *self.store.instances.get(inst_id)?.memory_ids.first()? as usize;
+        Some(self.store.memories[addr].mem.byte_len())
+    }
+
+    /// Pins `[ptr, ptr + len)` in linear memory `0` for zero-copy `io_uring` DMA,
+    /// returning the lifetime-extending `Arc<MmapRegion>` and raw guest address.
+    #[inline]
+    pub(crate) fn pin_guest_range(
+        &self,
+        ptr: u32,
+        len: usize,
+    ) -> Option<(std::sync::Arc<crate::memory::MmapRegion>, *mut u8)> {
+        let inst_id = self.caller_inst_id?;
+        let addr = *self.store.instances.get(inst_id)?.memory_ids.first()? as usize;
+        self.store.memories[addr].mem.pin_range(ptr as usize, len)
+    }
+
+    /// Reads `len` raw bytes from linear memory `0` starting at `ptr` into `dst`.
+    #[inline]
+    pub(crate) fn read_bytes_into(&self, ptr: u32, dst: &mut [u8]) -> Result<(), GuestMemoryError> {
+        let inst_id = self.caller_inst_id.ok_or(GuestMemoryError::MissingMemory)?;
+        let addr = *self
+            .store
+            .instances
+            .get(inst_id)
+            .and_then(|i| i.memory_ids.first())
+            .ok_or(GuestMemoryError::MissingMemory)? as usize;
+        if self.store.memories[addr].mem.read_raw(ptr as usize, dst) {
+            Ok(())
+        } else {
+            Err(GuestMemoryError::OutOfBounds)
+        }
+    }
+
     /// Reads `len` raw bytes from linear memory `0` starting at `ptr`.
     pub(crate) fn read_bytes(&self, ptr: u32, len: usize) -> Result<Vec<u8>, GuestMemoryError> {
-        let mem = self.memory(0).ok_or(GuestMemoryError::OutOfBounds)?;
-        let start = ptr as usize;
-        let end = start
-            .checked_add(len)
-            .ok_or(GuestMemoryError::OutOfBounds)?;
-        mem.get(start..end)
-            .map(<[u8]>::to_vec)
-            .ok_or(GuestMemoryError::OutOfBounds)
+        let mut out = vec![0u8; len];
+        self.read_bytes_into(ptr, &mut out)?;
+        Ok(out)
     }
 
     /// Reads a UTF-8 slice from linear memory `0`.
@@ -62,16 +96,18 @@ impl<'a> HostCaller<'a> {
 
     /// Writes `data` into linear memory `0` at `ptr`, checking bounds.
     pub fn write_bytes(&mut self, ptr: u32, data: &[u8]) -> Result<(), GuestMemoryError> {
-        let mem = self.memory_mut(0).ok_or(GuestMemoryError::MissingMemory)?;
-        let start = ptr as usize;
-        let end = start
-            .checked_add(data.len())
-            .ok_or(GuestMemoryError::PointerOverflow)?;
-        let dst = mem
-            .get_mut(start..end)
-            .ok_or(GuestMemoryError::OutOfBounds)?;
-        dst.copy_from_slice(data);
-        Ok(())
+        let inst_id = self.caller_inst_id.ok_or(GuestMemoryError::MissingMemory)?;
+        let addr = *self
+            .store
+            .instances
+            .get(inst_id)
+            .and_then(|i| i.memory_ids.first())
+            .ok_or(GuestMemoryError::MissingMemory)? as usize;
+        if self.store.memories[addr].mem.write_raw(ptr as usize, data) {
+            Ok(())
+        } else {
+            Err(GuestMemoryError::OutOfBounds)
+        }
     }
 
     /// Charges `units` of execution fuel from the running store, yielding on

@@ -522,13 +522,13 @@ pub(super) fn handle_guest_net_send(
                 aux: 0,
             }));
         }
-        if !validate_guest_range(caller, sqe.ptr, len) {
+        let Some((mem_pin, guest_ptr)) = caller.pin_guest_range(sqe.ptr, len) else {
             return Ok(Some(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_EFAULT,
                 aux: 0,
             }));
-        }
+        };
         let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
             return Ok(Some(GuestCqe {
                 user_data: sqe.user_data,
@@ -537,16 +537,11 @@ pub(super) fn handle_guest_net_send(
             }));
         };
         caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
-        let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, len) else {
-            return Ok(Some(GuestCqe {
-                user_data: sqe.user_data,
-                status: RING_EFAULT,
-                aux: 0,
-            }));
-        };
         let raw_fd = fd.as_raw_fd();
-        let buf = bytes.into_boxed_slice();
-        let resources = IoOpResources::Send { _fd: fd, _buf: buf };
+        let resources = IoOpResources::Send {
+            _fd: fd,
+            _mem: mem_pin,
+        };
         return Ok(submit_worker_io(
             ring_state,
             caps,
@@ -554,15 +549,13 @@ pub(super) fn handle_guest_net_send(
             Some(handle),
             Some(buf_guard),
             resources,
-            |ring, res, io_id| {
-                let IoOpResources::Send { _buf, .. } = res else {
-                    unreachable!()
-                };
-                // SAFETY: `_buf` and `_fd` remain pinned in `in_flight` until CQE.
+            |ring, _res, io_id| {
+                // SAFETY: `_mem` (`Arc<MmapRegion>`) and `_fd` remain pinned in
+                // `in_flight` until CQE, and `[guest_ptr, guest_ptr + len)` is committed.
                 unsafe {
                     ring.push_send(
                         raw_fd,
-                        _buf.as_ptr(),
+                        guest_ptr.cast_const(),
                         len as u32,
                         libc::MSG_NOSIGNAL as u32,
                         io_id,
@@ -742,13 +735,13 @@ pub(super) fn handle_guest_net_recv(
                 aux: 0,
             });
         }
-        if !validate_guest_range(caller, sqe.ptr, len) {
+        let Some((mem_pin, guest_ptr)) = caller.pin_guest_range(sqe.ptr, len) else {
             return Some(GuestCqe {
                 user_data: sqe.user_data,
                 status: RING_EFAULT,
                 aux: 0,
             });
-        }
+        };
         let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
             return Some(GuestCqe {
                 user_data: sqe.user_data,
@@ -756,11 +749,9 @@ pub(super) fn handle_guest_net_recv(
                 aux: 0,
             });
         };
-        let buf = vec![0u8; len].into_boxed_slice();
         let resources = IoOpResources::Recv {
             _fd: fd,
-            buf,
-            dst_ptr: sqe.ptr,
+            _mem: mem_pin,
         };
         return submit_worker_io(
             ring_state,
@@ -769,12 +760,10 @@ pub(super) fn handle_guest_net_recv(
             Some(handle),
             Some(buf_guard),
             resources,
-            |ring, res, io_id| {
-                let IoOpResources::Recv { buf, .. } = res else {
-                    unreachable!()
-                };
-                // SAFETY: `buf` and `_fd` remain pinned in `in_flight` until CQE.
-                unsafe { ring.push_recv(raw_fd, buf.as_mut_ptr(), len as u32, 0, io_id) }
+            |ring, _res, io_id| {
+                // SAFETY: `_mem` (`Arc<MmapRegion>`) and `_fd` remain pinned in
+                // `in_flight` until CQE, and `[guest_ptr, guest_ptr + len)` is committed.
+                unsafe { ring.push_recv(raw_fd, guest_ptr, len as u32, 0, io_id) }
             },
         )
         .err();

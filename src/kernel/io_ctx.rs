@@ -76,10 +76,13 @@ impl Drop for BlockingOpGuard {
     }
 }
 
-/// Completed kernel-side async I/O result waiting for guest memory copy inside `ring_enter`.
+/// Completed kernel-side async I/O result waiting for guest delivery inside `ring_enter`.
 pub(super) enum CompletedIo {
-    /// Ready CQE requiring no guest memory writes.
+    /// Ready CQE requiring no guest memory writes or additional fuel.
     Cqe(GuestCqe),
+    /// Ready CQE from zero-copy pinned guest linear-memory DMA; charges fuel
+    /// proportional to `fuel_bytes` inside `ring_enter` without any host copy.
+    DirectCqe { cqe: GuestCqe, fuel_bytes: usize },
     /// Copy `data` into guest linear memory at `dst_ptr`, then emit `GuestCqe { status, aux }`.
     CopyBytes {
         user_data: u64,
@@ -202,19 +205,11 @@ pub(super) enum IoOpResources {
     },
     Read {
         _fd: Arc<TrackedFd>,
-        buf: Box<[u8]>,
-        dst_ptr: u32,
+        _mem: Arc<crate::memory::MmapRegion>,
     },
     Write {
         _fd: Arc<TrackedFd>,
-        _buf: Box<[u8]>,
-    },
-    Statx {
-        _base_fd: Arc<TrackedFd>,
-        _parent_fd: Option<OwnedFd>,
-        _path: CString,
-        statx: Box<libc::statx>,
-        dst_ptr: u32,
+        _mem: Arc<crate::memory::MmapRegion>,
     },
     MkdirAt {
         _base_fd: Arc<TrackedFd>,
@@ -267,12 +262,11 @@ pub(super) enum IoOpResources {
     },
     Send {
         _fd: Arc<TrackedFd>,
-        _buf: Box<[u8]>,
+        _mem: Arc<crate::memory::MmapRegion>,
     },
     Recv {
         _fd: Arc<TrackedFd>,
-        buf: Box<[u8]>,
-        dst_ptr: u32,
+        _mem: Arc<crate::memory::MmapRegion>,
     },
     SendMsg {
         _fd: Arc<TrackedFd>,
@@ -319,6 +313,7 @@ pub(super) struct WorkerIoCtx {
     pub(super) worker_id: usize,
     pub(super) ring: IoUring,
     pub(super) in_flight: HashMap<u64, InFlightIo>,
+    pub(super) sleep_epoch: u64,
 }
 
 impl WorkerIoCtx {
@@ -327,6 +322,7 @@ impl WorkerIoCtx {
             worker_id,
             ring,
             in_flight: HashMap::new(),
+            sleep_epoch: 0,
         }
     }
 
@@ -396,9 +392,25 @@ impl WorkerIoCtx {
     }
 
     pub(super) fn drain_cqes(&mut self, shared: &KernelShared) {
-        let mut cqes = Vec::new();
-        self.ring.drain_cqes(|cqe| cqes.push(cqe));
-        for cqe in cqes {
+        let mut stack_cqes = [IoUringCqe {
+            user_data: 0,
+            res: 0,
+            flags: 0,
+        }; 64];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<IoUringCqe> = Vec::new();
+        self.ring.drain_cqes(|cqe| {
+            if stack_len < stack_cqes.len() {
+                stack_cqes[stack_len] = cqe;
+                stack_len += 1;
+            } else {
+                overflow.push(cqe);
+            }
+        });
+        for &cqe in &stack_cqes[..stack_len] {
+            self.handle_cqe(shared, cqe);
+        }
+        for cqe in overflow {
             self.handle_cqe(shared, cqe);
         }
     }
@@ -606,20 +618,17 @@ impl WorkerIoCtx {
                     }
                 }
             }
-            IoOpResources::Read { buf, dst_ptr, .. } | IoOpResources::Recv { buf, dst_ptr, .. } => {
+            IoOpResources::Read { .. } | IoOpResources::Recv { .. } => {
                 if cqe.res < 0 {
                     CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
                 } else {
-                    let n = cqe.res as usize;
-                    let mut data = Vec::from(buf);
-                    data.truncate(n);
-                    CompletedIo::CopyBytes {
-                        user_data: entry.user_data,
-                        dst_ptr,
-                        data,
-                        status: cqe.res,
-                        aux: cqe.res as u32,
-                        _buf_guard: entry.buf_guard,
+                    CompletedIo::DirectCqe {
+                        cqe: GuestCqe {
+                            user_data: entry.user_data,
+                            status: cqe.res,
+                            aux: cqe.res as u32,
+                        },
+                        fuel_bytes: cqe.res as usize,
                     }
                 }
             }
@@ -634,21 +643,6 @@ impl WorkerIoCtx {
                         status: cqe.res,
                         aux: cqe.res as u32,
                     })
-                }
-            }
-            IoOpResources::Statx { statx, dst_ptr, .. } => {
-                if cqe.res < 0 {
-                    CompletedIo::Cqe(os_errno_to_cqe(entry.user_data, -cqe.res))
-                } else {
-                    let encoded = encode_statx_record(&statx);
-                    CompletedIo::CopyBytes {
-                        user_data: entry.user_data,
-                        dst_ptr,
-                        data: encoded.to_vec(),
-                        status: RING_OK,
-                        aux: FS_STAT_RECORD_SIZE as u32,
-                        _buf_guard: None,
-                    }
                 }
             }
             IoOpResources::Socket {
@@ -856,7 +850,7 @@ impl WorkerIoCtx {
                 if let Some(pos) = rs.pending.iter().position(
                     |p| matches!(p, PendingGuestSqe::AsyncIo { io_id: id, .. } if *id == io_id),
                 ) {
-                    rs.pending.remove(pos);
+                    rs.pending.swap_remove(pos);
                 }
                 rs.completed_io.push_back(completed);
                 false
@@ -869,7 +863,7 @@ impl WorkerIoCtx {
             return;
         }
         if let Some(slot) = entry.domain_slot.upgrade() {
-            shared.wake_domain(&slot);
+            shared.wake_domain_on_worker(&slot, self.worker_id);
         }
     }
 
@@ -930,7 +924,6 @@ pub(super) struct BlockingPool {
 
 #[derive(Clone, Copy)]
 pub(super) enum BlockingPoolKind {
-    Fs,
     Dns,
 }
 

@@ -37,6 +37,7 @@
       this._objectMode = Boolean(opts.objectMode || opts.readableObjectMode);
       this._encoding = opts.encoding || null;
       this._buf = [];
+      this._bufHead = 0;
       this._ended = false;
       this._flowing = false;
       this._reading = false;
@@ -51,7 +52,7 @@
     push(chunk, encoding) {
       if (chunk === null) {
         this._ended = true;
-        if (this._flowing && this._buf.length === 0) this._emitEnd();
+        if (this._flowing && this._bufHead >= this._buf.length) this._emitEnd();
         return false;
       }
       let item = chunk;
@@ -60,39 +61,54 @@
         else if (item instanceof Uint8Array && !Buffer.isBuffer(item)) item = Buffer.from(item);
         if (this._encoding) item = item.toString(this._encoding);
       }
-      if (this._flowing && !this._paused && this._buf.length === 0) {
-        this.emit('data', item);
+      if (this._flowing && !this._paused && this._bufHead >= this._buf.length) {
+        this._emit1('data', item);
         return true;
       }
       this._buf.push(item);
       if (this._flowing && !this._paused) this._drainBuf();
-      else this.emit('readable');
+      else this._emit0('readable');
       return true;
     }
     _drainBuf() {
-      while (this._flowing && !this._paused && this._buf.length > 0) {
-        this.emit('data', this._buf.shift());
+      while (this._flowing && !this._paused && this._bufHead < this._buf.length) {
+        const chunk = this._buf[this._bufHead];
+        this._buf[this._bufHead] = undefined;
+        this._bufHead++;
+        this._emit1('data', chunk);
       }
-      if (this._ended && this._buf.length === 0) this._emitEnd();
+      if (this._bufHead >= this._buf.length) {
+        this._buf.length = 0;
+        this._bufHead = 0;
+      }
+      if (this._ended && this._bufHead >= this._buf.length) this._emitEnd();
     }
     _emitEnd() {
       if (this.readableEnded) return;
       this.readableEnded = true;
       this.readable = false;
-      this.emit('end');
-      this.emit('close');
+      this._emit0('end');
+      if (!(this instanceof Duplex) || this.writableFinished) {
+        this._emit0('close');
+      }
     }
     read() {
-      if (this._buf.length === 0 && !this._ended && !this._reading) {
+      if (this._bufHead >= this._buf.length && !this._ended && !this._reading) {
         this._reading = true;
         try { this._read(16384); } finally { this._reading = false; }
       }
-      if (this._buf.length === 0) {
+      if (this._bufHead >= this._buf.length) {
         if (this._ended) this._emitEnd();
         return null;
       }
-      const chunk = this._buf.shift();
-      if (this._ended && this._buf.length === 0) g.process.nextTick(() => this._emitEnd());
+      const chunk = this._buf[this._bufHead];
+      this._buf[this._bufHead] = undefined;
+      this._bufHead++;
+      if (this._bufHead >= this._buf.length) {
+        this._buf.length = 0;
+        this._bufHead = 0;
+      }
+      if (this._ended && this._bufHead >= this._buf.length) g.process.nextTick(() => this._emitEnd());
       return chunk;
     }
     pause() { this._paused = true; this._flowing = false; return this; }
@@ -192,7 +208,11 @@
       this._destroyImpl = opts.destroy || null;
       this._corked = 0;
       this._pending = [];
+      this._pendingHead = 0;
       this._writing = false;
+      this._highWaterMark = opts.writableHighWaterMark || opts.highWaterMark || 16384;
+      this._bufferedBytes = 0;
+      this._needDrain = false;
     }
     _write(chunk, encoding, cb) {
       if (this._writeImpl) this._writeImpl.call(this, chunk, encoding, cb);
@@ -210,24 +230,97 @@
     write(chunk, encoding, cb) {
       if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
       let data = chunk;
-      if (!this._objectMode && typeof data === 'string') data = Buffer.from(data, encoding || 'utf8');
-      this._pending.push({ data, encoding: encoding || 'utf8', cb });
-      if (this._corked === 0) this._flushPending();
+      const enc = encoding || 'utf8';
+      if (!this._objectMode && typeof data === 'string') data = Buffer.from(data, enc);
+      const sz = this._objectMode ? 1 : (data ? (data.byteLength || data.length || 0) : 0);
+      this._bufferedBytes += sz;
+      if (!this._writing && this._corked === 0 && this._pendingHead >= this._pending.length) {
+        this._writing = true;
+        this._write(data, enc, (err) => {
+          this._writing = false;
+          this._bufferedBytes -= sz;
+          if (this._bufferedBytes < 0) this._bufferedBytes = 0;
+          if (err) {
+            if (cb) cb(err);
+            this._emit1('error', err);
+            return;
+          }
+          if (cb) cb();
+          this._flushPending();
+        });
+      } else {
+        this._pending.push({ data, encoding: enc, cb, sz });
+        if (this._corked === 0) this._flushPending();
+      }
+      if (this._bufferedBytes > this._highWaterMark) {
+        this._needDrain = true;
+        return false;
+      }
       return true;
     }
     _flushPending() {
       if (this._writing || this._corked > 0) return;
-      const item = this._pending.shift();
-      if (!item) {
+      const avail = this._pending.length - this._pendingHead;
+      if (avail <= 0) {
+        this._pending.length = 0;
+        this._pendingHead = 0;
+        if (this._needDrain && this._bufferedBytes <= this._highWaterMark) {
+          this._needDrain = false;
+          this._emit0('drain');
+        }
         if (this.writableEnded && !this.writableFinished) this._finish();
         return;
+      }
+      if (avail >= 2 && typeof this._writev === 'function') {
+        const batch = [];
+        let batchBytes = 0;
+        const maxBatchBytes = 131072;
+        while (this._pendingHead < this._pending.length) {
+          const next = this._pending[this._pendingHead];
+          if (batch.length > 0 && batchBytes + next.sz > maxBatchBytes) break;
+          this._pending[this._pendingHead] = undefined;
+          this._pendingHead++;
+          batch.push(next);
+          batchBytes += next.sz;
+        }
+        if (this._pendingHead >= this._pending.length) {
+          this._pending.length = 0;
+          this._pendingHead = 0;
+        }
+        this._writing = true;
+        this._writev(batch, (err) => {
+          this._writing = false;
+          this._bufferedBytes -= batchBytes;
+          if (this._bufferedBytes < 0) this._bufferedBytes = 0;
+          if (err) {
+            for (let i = 0; i < batch.length; i++) {
+              if (batch[i].cb) batch[i].cb(err);
+            }
+            this._emit1('error', err);
+            return;
+          }
+          for (let i = 0; i < batch.length; i++) {
+            if (batch[i].cb) batch[i].cb();
+          }
+          this._flushPending();
+        });
+        return;
+      }
+      const item = this._pending[this._pendingHead];
+      this._pending[this._pendingHead] = undefined;
+      this._pendingHead++;
+      if (this._pendingHead >= this._pending.length) {
+        this._pending.length = 0;
+        this._pendingHead = 0;
       }
       this._writing = true;
       this._write(item.data, item.encoding, (err) => {
         this._writing = false;
+        this._bufferedBytes -= item.sz;
+        if (this._bufferedBytes < 0) this._bufferedBytes = 0;
         if (err) {
           if (item.cb) item.cb(err);
-          this.emit('error', err);
+          this._emit1('error', err);
           return;
         }
         if (item.cb) item.cb();
@@ -247,11 +340,13 @@
     _finish() {
       if (this.writableFinished) return;
       this._final((err) => {
-        if (err) { this.emit('error', err); return; }
+        if (err) { this._emit1('error', err); return; }
         this.writableFinished = true;
         this.writable = false;
-        this.emit('finish');
-        this.emit('close');
+        this._emit0('finish');
+        if (!(this instanceof Duplex) || this.readableEnded) {
+          this._emit0('close');
+        }
       });
     }
     destroy(err) {
@@ -279,7 +374,11 @@
       this._finalImpl = opts.final || null;
       this._corked = 0;
       this._pending = [];
+      this._pendingHead = 0;
       this._writing = false;
+      this._highWaterMark = opts.writableHighWaterMark || opts.highWaterMark || 16384;
+      this._bufferedBytes = 0;
+      this._needDrain = false;
     }
   }
   for (const m of ['_write', '_final', 'cork', 'uncork', 'write', '_flushPending', 'end', '_finish']) {

@@ -1018,7 +1018,10 @@ pub(crate) enum CapResource {
         fd: Arc<TrackedFd>,
         is_host_root: bool,
     },
-    File(Arc<TrackedFd>),
+    File {
+        fd: Arc<TrackedFd>,
+        is_reg: bool,
+    },
     Pipe(Arc<TrackedFd>),
     Socket {
         fd: Arc<TrackedFd>,
@@ -1049,7 +1052,7 @@ impl CapResource {
                     sys_io::kill_and_reap_pidfd(pidfd.as_raw_fd());
                 }
             }
-            Self::Dir { .. } | Self::File(_) | Self::Pipe(_) | Self::Socket { .. } => {}
+            Self::Dir { .. } | Self::File { .. } | Self::Pipe(_) | Self::Socket { .. } => {}
         }
     }
 }
@@ -1360,11 +1363,31 @@ impl CapTable {
         self.insert_dir_fd(child_fd, attenuated).map(Ok)
     }
 
-    /// Inserts an already-open regular file `OwnedFd` with `rights`.
+    /// Inserts an already-open file `OwnedFd` with `rights`, caching whether
+    /// it is a regular file (`S_ISREG`) so special files/FIFOs never block
+    /// synchronous fast paths.
     pub fn insert_file_fd(&mut self, fd: OwnedFd, rights: Rights) -> Result<CapHandle, CapError> {
+        let is_reg = sys_io::fd_is_regular_file(fd.as_raw_fd());
+        self.insert_file_fd_with_reg(fd, rights, is_reg)
+    }
+
+    /// Inserts an already-open file `OwnedFd` when `is_reg` (`S_ISREG`) was
+    /// already determined by the caller (avoids a duplicate `fstat`).
+    pub(crate) fn insert_file_fd_with_reg(
+        &mut self,
+        fd: OwnedFd,
+        rights: Rights,
+        is_reg: bool,
+    ) -> Result<CapHandle, CapError> {
         let masked = rights.intersection(Rights::FS_ALL);
         let tracked = self.wrap_fd(fd)?;
-        self.insert_resource(CapResource::File(tracked), masked)
+        self.insert_resource(
+            CapResource::File {
+                fd: tracked,
+                is_reg,
+            },
+            masked,
+        )
     }
 
     /// Inserts a pipe or stream `OwnedFd` with `rights` (`FS_READ` and/or `FS_WRITE`).
@@ -1517,7 +1540,7 @@ impl CapTable {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Dir { fd, .. }
-            | CapResource::File(fd)
+            | CapResource::File { fd, .. }
             | CapResource::Pipe(fd)
             | CapResource::Socket { fd, .. }
             | CapResource::Process { pidfd: fd, .. } => Ok(fd.as_raw_fd()),
@@ -1561,15 +1584,17 @@ impl CapTable {
         }
     }
 
-    /// Clones the `Arc<TrackedFd>` of a readable/writable file or pipe capability.
+    /// Clones the `Arc<TrackedFd>` of a file or pipe stream capability, returning
+    /// `(fd, is_regular_file)`.
     pub(crate) fn get_stream_fd(
         &self,
         handle: CapHandle,
         required: Rights,
-    ) -> Result<Arc<TrackedFd>, CapError> {
+    ) -> Result<(Arc<TrackedFd>, bool), CapError> {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
-            CapResource::File(fd) | CapResource::Pipe(fd) => Ok(Arc::clone(fd)),
+            CapResource::File { fd, is_reg } => Ok((Arc::clone(fd), *is_reg)),
+            CapResource::Pipe(fd) => Ok((Arc::clone(fd), false)),
             _ => Err(CapError::WrongResourceType),
         }
     }
@@ -1584,7 +1609,7 @@ impl CapTable {
         let slot = self.validate_slot(handle, required)?;
         match slot.resource.as_ref().expect("checked present") {
             CapResource::Dir { fd, is_host_root } => Ok((Arc::clone(fd), true, *is_host_root)),
-            CapResource::File(fd) => Ok((Arc::clone(fd), false, false)),
+            CapResource::File { fd, .. } => Ok((Arc::clone(fd), false, false)),
             _ => Err(CapError::WrongResourceType),
         }
     }
@@ -1688,7 +1713,7 @@ impl CapTable {
     ) -> Result<CloseFdOutcome, CapError> {
         let res = self.remove_slot(handle, true)?;
         let (arc_fd, is_socket) = match res {
-            CapResource::Dir { fd, .. } | CapResource::File(fd) | CapResource::Pipe(fd) => {
+            CapResource::Dir { fd, .. } | CapResource::File { fd, .. } | CapResource::Pipe(fd) => {
                 (fd, false)
             }
             CapResource::Socket { fd, .. } => (fd, true),

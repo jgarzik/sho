@@ -136,7 +136,7 @@ pub struct PendingAsyncOp {
     /// When `true`, remains registered across `RING_MORE` CQEs (multishot accept).
     pub multishot: bool,
     /// Primary pinned byte buffer (e.g., recv/read/stat/dns output or send payload).
-    pub buf: Box<[u8]>,
+    pub buf: Vec<u8>,
     /// Secondary pinned byte buffer (e.g., sockaddr or descriptor bytes).
     pub aux_buf: Box<[u8]>,
     /// Optional 16-byte descriptor buffer (kept pinned until CQE).
@@ -372,8 +372,23 @@ pub struct NodeState {
     pub next_immediate_id: u32,
     pub next_async_ud: u64,
     pub async_ops: FxHashMap<u64, PendingAsyncOp>,
+    /// Deferred async SQEs queued during the current JS turn and flushed in one
+    /// batched `sho.ring_enter` call (or when reaching 128 entries).
+    pub queued_sqes: Vec<GuestSqe>,
+    /// Small free-list pool of reusable read/recv buffers (eliminates repeated
+    /// 16–64 KiB heap allocations and zero-fill faults across steady-state I/O).
+    pub read_buf_pool: Vec<Vec<u8>>,
+    /// Reusable 64 KiB scratch buffer for synchronous `OP_FS_READDIR`.
+    pub readdir_scratch: Vec<u8>,
+    /// Cached hidden-class `ShapeId` for 14-field `fs.Stats` objects.
+    pub stats_shape: Option<crate::value::ShapeId>,
+    /// Cached hidden-class `ShapeId` for 11-field `httpParseHead` result objects.
+    pub http_head_shape: Option<crate::value::ShapeId>,
     /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
     pub armed_timer_ud: Option<u64>,
+    /// Deadline (epoch ms) corresponding to `armed_timer_ud`, kept armed across
+    /// I/O wakeups so timers do not cancel/re-arm on every network event.
+    pub armed_timer_due_ms: Option<i64>,
     /// Cached JS references (`binding`, `internal`, hooks, `workerEventHandler`).
     pub roots: FxHashMap<String, JsValue>,
     /// `evt_rx` async recv `user_data` if currently armed.
@@ -430,7 +445,13 @@ impl NodeState {
             next_immediate_id: 1,
             next_async_ud: 1,
             async_ops: FxHashMap::default(),
+            queued_sqes: Vec::with_capacity(32),
+            read_buf_pool: Vec::with_capacity(16),
+            readdir_scratch: Vec::new(),
+            stats_shape: None,
+            http_head_shape: None,
             armed_timer_ud: None,
+            armed_timer_due_ms: None,
             roots: FxHashMap::default(),
             evt_rx_ud: None,
             parent_rx_ud: None,
@@ -556,13 +577,14 @@ impl NodeState {
     /// longest matching preopened directory capability, returning `(dir_handle, rel_path)`.
     /// Returns `Err(libc::EPERM = 1)` if no granted directory covers the path.
     pub fn resolve_dir_cap(&self, raw_path: &str) -> Result<(u32, String), i32> {
-        let abs = if raw_path.starts_with('/') {
-            normalize_posix_path(raw_path)
+        let abs_cow: std::borrow::Cow<'_, str> = if raw_path.starts_with('/') {
+            normalize_posix_path_cow(raw_path)
         } else if self.cwd == "/" {
-            normalize_posix_path(&format!("/{raw_path}"))
+            std::borrow::Cow::Owned(normalize_posix_path(&format!("/{raw_path}")))
         } else {
-            normalize_posix_path(&format!("{}/{raw_path}", self.cwd))
+            std::borrow::Cow::Owned(normalize_posix_path(&format!("{}/{raw_path}", self.cwd)))
         };
+        let abs = abs_cow.as_ref();
         for (handle, mount) in &self.boot.dirs {
             if mount == "/" {
                 let rel = abs.trim_start_matches('/');
@@ -575,7 +597,7 @@ impl NodeState {
                     },
                 ));
             }
-            if abs == *mount {
+            if abs == mount.as_str() {
                 return Ok((*handle, ".".to_owned()));
             }
             if let Some(rest) = abs.strip_prefix(mount.as_str())
@@ -594,6 +616,31 @@ impl NodeState {
         Err(1) // EPERM
     }
 
+    /// Borrows a buffer of exact length `len` from the reusable read pool,
+    /// allocating a fresh zeroed buffer only on pool miss.
+    pub fn take_read_buf(&mut self, len: usize) -> Vec<u8> {
+        if let Some(pos) = self.read_buf_pool.iter().position(|b| b.capacity() >= len) {
+            let mut b = self.read_buf_pool.swap_remove(pos);
+            if b.len() < len {
+                b.resize(len, 0);
+            } else {
+                b.truncate(len);
+            }
+            return b;
+        }
+        vec![0u8; len]
+    }
+
+    /// Returns a reusable read/recv buffer to the pool (bounded to 16 entries).
+    pub fn recycle_read_buf(&mut self, buf: Vec<u8>) {
+        if self.read_buf_pool.len() < 16
+            && buf.capacity() >= 16 * 1024
+            && buf.capacity() <= 128 * 1024
+        {
+            self.read_buf_pool.push(buf);
+        }
+    }
+
     /// Synchronously reads an entire file via `OP_FS_OPENAT` + `OP_FS_READ` + `OP_IO_CLOSE`.
     pub fn fs_read_file_sync(&self, path: &str) -> Result<Vec<u8>, i32> {
         let (dir_h, rel) = self.resolve_dir_cap(path)?;
@@ -610,28 +657,22 @@ impl NodeState {
             return Err(cqe_to_errno(cqe));
         }
         let fd = RingFd::new(cqe.aux);
-        let mut out = Vec::new();
-        // Start with an 8 KiB stack buffer to avoid 64 KiB guest+host zero-fill
-        // on small files, scaling up to 64 KiB heap chunks only for larger files.
-        let mut small = [0u8; 8 * 1024];
-        let mut large: Vec<u8> = Vec::new();
-        let mut off = 0u64;
+        // Read directly into `out` (zero intermediate copy for small files <= 16 KiB).
+        let mut out = vec![0u8; 16 * 1024];
+        let mut off = 0usize;
         loop {
-            let (ptr, cap) = if large.is_empty() {
-                (small.as_mut_ptr() as u32, small.len() as u32)
-            } else {
-                (
-                    large.as_mut_ptr() as u32,
-                    large.len().min(MAX_IO_CHUNK_BYTES) as u32,
-                )
-            };
+            if off == out.len() {
+                let grow = (out.len()).clamp(64 * 1024, MAX_IO_CHUNK_BYTES);
+                out.resize(off + grow, 0);
+            }
+            let cap = (out.len() - off).min(MAX_IO_CHUNK_BYTES);
             let rcqe = host_ring_submit_one(GuestSqe {
                 opcode: OP_FS_READ,
                 flags: 0,
                 handle: fd.raw(),
-                ptr,
-                len: cap,
-                arg: off,
+                ptr: out[off..].as_mut_ptr() as u32,
+                len: cap as u32,
+                arg: off as u64,
                 user_data: 0,
             });
             if rcqe.status < 0 {
@@ -641,16 +682,9 @@ impl NodeState {
             if n == 0 {
                 break;
             }
-            if large.is_empty() {
-                out.extend_from_slice(&small[..n]);
-                if n == small.len() {
-                    large = vec![0u8; 64 * 1024];
-                }
-            } else {
-                out.extend_from_slice(&large[..n]);
-            }
-            off += n as u64;
+            off += n;
         }
+        out.truncate(off);
         Ok(out)
     }
 
@@ -725,8 +759,57 @@ impl NodeState {
     }
 }
 
+/// Returns `true` if `path` is already a canonical normalized absolute POSIX path
+/// (starts with `/`, no `//`, no `.` or `..` segments, no trailing `/` unless `"/"`).
+#[inline]
+fn is_clean_abs_posix_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.is_empty() || b[0] != b'/' {
+        return false;
+    }
+    if b.len() == 1 {
+        return true;
+    }
+    if b[b.len() - 1] == b'/' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' {
+            let next = i + 1;
+            if next < b.len() {
+                if b[next] == b'/' {
+                    return false;
+                }
+                if b[next] == b'.' {
+                    if next + 1 == b.len() || b[next + 1] == b'/' {
+                        return false;
+                    }
+                    if b[next + 1] == b'.' && (next + 2 == b.len() || b[next + 2] == b'/') {
+                        return false;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Zero-allocation fast path for `normalize_posix_path` on already-clean absolute paths.
+pub fn normalize_posix_path_cow(path: &str) -> std::borrow::Cow<'_, str> {
+    if is_clean_abs_posix_path(path) {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(normalize_posix_path(path))
+    }
+}
+
 /// Normalizes a POSIX path lexically (collapsing `//`, `.`, and `..`).
 pub fn normalize_posix_path(path: &str) -> String {
+    if is_clean_abs_posix_path(path) {
+        return path.to_owned();
+    }
     let is_abs = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in path.split('/') {
@@ -1896,49 +1979,74 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             break;
         }
 
-        // 1. Fire all currently due timers.
-        let now = host_clock_now_ms();
+        // 1. Fire all currently due timers (skip `OP_CLOCK_NOW` when no timers exist).
         let mut fired_timer = false;
-        while let Some(idx) = find_earliest_due_timer(&rt.timers, now) {
-            fired_timer = true;
-            let entry = rt.timers.remove(idx);
-            rt.async_waiters.retain(|w| w.timer_id != Some(entry.id));
-            if let Some(iv) = entry.interval_ms {
-                rt.timers.push(TimerEntry {
-                    id: entry.id,
-                    callback: entry.callback,
-                    args: entry.args.clone(),
-                    due_ms: now.saturating_add(iv),
-                    interval_ms: Some(iv),
-                    refed: entry.refed,
-                });
-            }
-            let res = invoke_timer_entry(rt, &entry);
-            capture_callback_result(rt, res)?;
-            drain_turn_queues(rt)?;
-            if rt.node.as_ref().is_some_and(|n| n.exited) {
-                return Ok(());
+        if !rt.timers.is_empty() {
+            let now = host_clock_now_ms();
+            while let Some(idx) = find_earliest_due_timer(&rt.timers, now) {
+                fired_timer = true;
+                let entry = rt.timers.remove(idx);
+                rt.async_waiters.retain(|w| w.timer_id != Some(entry.id));
+                if let Some(iv) = entry.interval_ms {
+                    rt.timers.push(TimerEntry {
+                        id: entry.id,
+                        callback: entry.callback,
+                        args: entry.args.clone(),
+                        due_ms: now.saturating_add(iv),
+                        interval_ms: Some(iv),
+                        refed: entry.refed,
+                    });
+                }
+                let res = invoke_timer_entry(rt, &entry);
+                capture_callback_result(rt, res)?;
+                drain_turn_queues(rt)?;
+                if rt.node.as_ref().is_some_and(|n| n.exited) {
+                    return Ok(());
+                }
             }
         }
 
-        // 2. Drain any stashed or ready non-blocking `sho.ring_enter` CQEs.
+        // 2. Drain any stashed CQEs; when timers or immediates will keep this
+        //    turn busy, flush queued SQEs or perform a non-blocking poll so
+        //    ready I/O completions are never starved by `setImmediate`/0ms timer loops.
         stashed.clear();
         host_drain_stashed_cqes(&mut stashed);
-        let has_async = rt
+        let has_immediates = rt
+            .node
+            .as_ref()
+            .is_some_and(|n| !n.immediate_queue.is_empty());
+        let has_queued = rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty());
+        let has_inflight_io = rt
             .node
             .as_ref()
             .is_some_and(|n| !n.async_ops.is_empty() || n.armed_timer_ud.is_some());
-        if has_async {
-            let n = host_ring_enter(&[], &mut cqes, 0);
-            if n > 0 {
-                stashed.extend_from_slice(&cqes[..(n as usize).min(cqes.len())]);
+        if stashed.is_empty() && (fired_timer || has_immediates) {
+            if has_queued {
+                flush_queued_sqes_nonblocking(rt);
+                host_drain_stashed_cqes(&mut stashed);
+            } else if has_inflight_io {
+                let n = host_ring_enter(&[], &mut cqes, 0);
+                if n > 0 {
+                    let count = (n as usize).min(cqes.len());
+                    stashed.extend_from_slice(&cqes[..count]);
+                }
             }
         }
         let mut dispatched_cqe = false;
         if !stashed.is_empty() {
-            dispatched_cqe = true;
             for i in 0..stashed.len() {
                 let cqe = stashed[i];
+                if let Some(node) = rt.node.as_mut()
+                    && node.armed_timer_ud == Some(cqe.user_data)
+                {
+                    node.armed_timer_ud = None;
+                    node.armed_timer_due_ms = None;
+                    continue;
+                }
+                if cqe.user_data == 0 {
+                    continue;
+                }
+                dispatched_cqe = true;
                 let res = dispatch_async_cqe(rt, cqe);
                 let step = capture_callback_result(rt, res).and_then(|()| drain_turn_queues(rt));
                 if step.is_err() || rt.node.as_ref().is_some_and(|n| n.exited) {
@@ -2005,6 +2113,11 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             continue;
         }
         if !has_refed_timers && !has_refed_io {
+            // Flush any trailing fire-and-forget SQEs (e.g. `OP_IO_CLOSE`) before
+            // firing lifecycle hooks or returning to REPL/exit.
+            if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+                flush_queued_sqes_nonblocking(rt);
+            }
             // Fire `process.emit('beforeExit')` once when the loop empties; if
             // listeners schedule new work, continue looping.
             let is_repl = rt.node.as_ref().is_some_and(|n| n.boot.mode == "repl");
@@ -2025,54 +2138,143 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 }
                 invoke_node_lifecycle_hook(rt, "emitExit")?;
             }
-            break;
-        }
-
-        // 5. Park in `sho.ring_enter(..., min_complete=1)` with the earliest
-        //    timer's `OP_TIMEOUT` armed alongside active async I/O.
-        let mut sqes = Vec::new();
-        let next_due = rt.timers.iter().map(|t| t.due_ms).min();
-        let mut armed_ud: Option<u64> = None;
-        if let Some(due_ms) = next_due {
-            let now2 = host_clock_now_ms();
-            if due_ms <= now2 {
-                continue;
-            }
-            let wait_ns = ((due_ms - now2) as u64).saturating_mul(1_000_000);
-            if let Some(node) = rt.node.as_mut() {
-                if let Some(prev) = node.armed_timer_ud.take() {
-                    sqes.push(GuestSqe {
-                        opcode: OP_CANCEL,
-                        arg: prev,
-                        user_data: 0,
-                        ..GuestSqe::default()
-                    });
-                }
-                let ud = node.alloc_async_ud();
-                node.armed_timer_ud = Some(ud);
-                armed_ud = Some(ud);
-                sqes.push(GuestSqe {
-                    opcode: OP_TIMEOUT,
-                    arg: wait_ns,
-                    user_data: ud,
+            if let Some(node) = rt.node.as_mut()
+                && let Some(prev) = node.armed_timer_ud.take()
+            {
+                node.armed_timer_due_ms = None;
+                node.queued_sqes.push(GuestSqe {
+                    opcode: OP_CANCEL,
+                    arg: prev,
+                    user_data: 0,
                     ..GuestSqe::default()
                 });
             }
+            if rt.node.as_ref().is_some_and(|n| !n.queued_sqes.is_empty()) {
+                flush_queued_sqes_nonblocking(rt);
+            }
+            break;
         }
+
+        // 5. Park in `sho.ring_enter(..., min_complete=1)`, flushing all queued
+        //    async SQEs and keeping any matching `OP_TIMEOUT` armed persistently
+        //    across turns (only cancelling/re-arming when the earliest deadline
+        //    changes, and flushing synchronous `OP_CANCEL` SQEs non-blockingly
+        //    before parking so `user_data == 0` completions never spin the loop).
+        let mut sqes = rt
+            .node
+            .as_mut()
+            .map(|n| std::mem::take(&mut n.queued_sqes))
+            .unwrap_or_default();
+        let next_due = rt.timers.iter().map(|t| t.due_ms).min();
+        if let Some(due_ms) = next_due {
+            let now2 = host_clock_now_ms();
+            if due_ms <= now2 {
+                if let Some(node) = rt.node.as_mut() {
+                    node.queued_sqes = sqes;
+                }
+                continue;
+            }
+            let already_armed = rt.node.as_ref().is_some_and(|n| {
+                n.armed_timer_ud.is_some() && n.armed_timer_due_ms == Some(due_ms)
+            });
+            if !already_armed {
+                let wait_ns = ((due_ms - now2) as u64).saturating_mul(1_000_000);
+                if let Some(node) = rt.node.as_mut() {
+                    if let Some(prev) = node.armed_timer_ud.take() {
+                        node.armed_timer_due_ms = None;
+                        sqes.push(GuestSqe {
+                            opcode: OP_CANCEL,
+                            arg: prev,
+                            user_data: 0,
+                            ..GuestSqe::default()
+                        });
+                    }
+                    let ud = node.alloc_async_ud();
+                    node.armed_timer_ud = Some(ud);
+                    node.armed_timer_due_ms = Some(due_ms);
+                    sqes.push(GuestSqe {
+                        opcode: OP_TIMEOUT,
+                        arg: wait_ns,
+                        user_data: ud,
+                        ..GuestSqe::default()
+                    });
+                }
+            }
+        } else if let Some(node) = rt.node.as_mut()
+            && let Some(prev) = node.armed_timer_ud.take()
+        {
+            node.armed_timer_due_ms = None;
+            sqes.push(GuestSqe {
+                opcode: OP_CANCEL,
+                arg: prev,
+                user_data: 0,
+                ..GuestSqe::default()
+            });
+        }
+        // Flush synchronous fire-and-forget `OP_CANCEL` SQEs non-blockingly so
+        // their immediate `user_data == 0` CQE never short-circuits `min_complete=1`.
+        if sqes
+            .iter()
+            .any(|s| s.opcode == OP_CANCEL && s.user_data == 0)
+        {
+            let mut cancels = Vec::new();
+            let mut remaining = Vec::with_capacity(sqes.len());
+            for s in sqes {
+                if s.opcode == OP_CANCEL && s.user_data == 0 {
+                    cancels.push(s);
+                } else {
+                    remaining.push(s);
+                }
+            }
+            sqes = remaining;
+            let cn = host_ring_enter(&cancels, &mut cqes, 0);
+            if cn > 0 {
+                let ccount = (cn as usize).min(cqes.len());
+                let keep: Vec<GuestCqe> = cqes[..ccount]
+                    .iter()
+                    .copied()
+                    .filter(|c| c.user_data != 0)
+                    .collect();
+                if !keep.is_empty() {
+                    host_stash_cqes(&keep);
+                    if let Some(node) = rt.node.as_mut() {
+                        node.queued_sqes = sqes;
+                    }
+                    continue;
+                }
+            }
+        }
+        let cur_armed_ud = rt.node.as_ref().and_then(|n| n.armed_timer_ud);
         let n = host_ring_enter(&sqes, &mut cqes, 1);
         if n < 0 {
+            if !sqes.is_empty() {
+                let synth: Vec<GuestCqe> = sqes
+                    .iter()
+                    .filter(|s| s.user_data != 0 && cur_armed_ud != Some(s.user_data))
+                    .map(|s| GuestCqe {
+                        user_data: s.user_data,
+                        status: n,
+                        aux: 0,
+                    })
+                    .collect();
+                if !synth.is_empty() {
+                    host_stash_cqes(&synth);
+                }
+            }
             break;
         }
         let count = (n as usize).min(cqes.len());
-        let mut saw_timer = false;
         for (i, &cqe) in cqes[..count].iter().enumerate() {
-            if armed_ud == Some(cqe.user_data) {
-                saw_timer = true;
+            if cur_armed_ud == Some(cqe.user_data) {
                 if let Some(node) = rt.node.as_mut()
-                    && node.armed_timer_ud == armed_ud
+                    && node.armed_timer_ud == cur_armed_ud
                 {
                     node.armed_timer_ud = None;
+                    node.armed_timer_due_ms = None;
                 }
+                continue;
+            }
+            if cqe.user_data == 0 {
                 continue;
             }
             let res = dispatch_async_cqe(rt, cqe);
@@ -2081,14 +2283,10 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 if i + 1 < count {
                     host_unstash_cqes_front(&cqes[i + 1..count]);
                 }
-                if let Some(ud) = armed_ud
-                    && !saw_timer
+                if let Some(node) = rt.node.as_mut()
+                    && let Some(ud) = node.armed_timer_ud.take()
                 {
-                    if let Some(node) = rt.node.as_mut()
-                        && node.armed_timer_ud == Some(ud)
-                    {
-                        node.armed_timer_ud = None;
-                    }
+                    node.armed_timer_due_ms = None;
                     let _ = host_ring_submit_one(GuestSqe {
                         opcode: OP_CANCEL,
                         arg: ud,
@@ -2098,21 +2296,6 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 step?;
                 return Ok(());
             }
-        }
-        // Cancel the timeout SQE if an I/O CQE woke us before the timer expired.
-        if let Some(ud) = armed_ud
-            && !saw_timer
-        {
-            if let Some(node) = rt.node.as_mut()
-                && node.armed_timer_ud == Some(ud)
-            {
-                node.armed_timer_ud = None;
-            }
-            let _ = host_ring_submit_one(GuestSqe {
-                opcode: OP_CANCEL,
-                arg: ud,
-                ..GuestSqe::default()
-            });
         }
     }
     Ok(())
@@ -2239,9 +2422,38 @@ pub fn strip_shebang(src: &str) -> &str {
     }
 }
 
-/// Submits an async `sho.ring_enter` SQE and registers `op` in `NodeState::async_ops`.
-/// If `host_ring_enter` returns an immediate error (`n < 0`), keeps `op` registered
-/// and stashes a synthetic error CQE so the JS callback always fires with the error.
+/// Flushes all queued async SQEs non-blockingly (`min_complete = 0`), stashing
+/// any ready completions (or synthetic error CQEs on negative `ring_enter` return).
+pub fn flush_queued_sqes_nonblocking(rt: &mut Runtime) {
+    let sqes = match rt.node.as_mut() {
+        Some(node) if !node.queued_sqes.is_empty() => std::mem::take(&mut node.queued_sqes),
+        _ => return,
+    };
+    let mut cqes = [GuestCqe::default(); 64];
+    let n = host_ring_enter(&sqes, &mut cqes, 0);
+    if n < 0 {
+        let synth: Vec<GuestCqe> = sqes
+            .iter()
+            .filter(|s| s.user_data != 0)
+            .map(|s| GuestCqe {
+                user_data: s.user_data,
+                status: n,
+                aux: 0,
+            })
+            .collect();
+        if !synth.is_empty() {
+            host_stash_cqes(&synth);
+        }
+        return;
+    }
+    if n > 0 {
+        host_stash_cqes(&cqes[..(n as usize).min(cqes.len())]);
+    }
+}
+
+/// Queues an async `sho.ring_enter` SQE in `NodeState::queued_sqes` and registers
+/// `op` in `NodeState::async_ops`. Flushes early once 128 SQEs are buffered so
+/// batches always remain comfortably below `MAX_BATCH_SQES` (256).
 pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsyncOp) -> u64 {
     let Some(node) = rt.node.as_mut() else {
         return 0;
@@ -2250,20 +2462,24 @@ pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsync
     sqe.user_data = ud;
     op.user_data = ud;
     node.async_ops.insert(ud, op);
-    let mut cqes = [GuestCqe::default(); 8];
-    let n = host_ring_enter(&[sqe], &mut cqes, 0);
-    if n < 0 {
-        host_stash_cqes(&[GuestCqe {
-            user_data: ud,
-            status: n,
-            aux: 0,
-        }]);
-        return ud;
-    }
-    if n > 0 {
-        host_stash_cqes(&cqes[..(n as usize).min(cqes.len())]);
+    node.queued_sqes.push(sqe);
+    if node.queued_sqes.len() >= 128 {
+        flush_queued_sqes_nonblocking(rt);
     }
     ud
+}
+
+/// Queues a fire-and-forget SQE (`user_data = 0`, e.g., `OP_IO_CLOSE` or
+/// `OP_CANCEL`) into `NodeState::queued_sqes`.
+pub fn queue_fire_and_forget_sqe(rt: &mut Runtime, mut sqe: GuestSqe) {
+    let Some(node) = rt.node.as_mut() else {
+        return;
+    };
+    sqe.user_data = 0;
+    node.queued_sqes.push(sqe);
+    if node.queued_sqes.len() >= 128 {
+        flush_queued_sqes_nonblocking(rt);
+    }
 }
 
 /// Resolves symlinks for `abs_path` via the host broker's `SVC_REALPATH`
@@ -2283,7 +2499,7 @@ pub fn arm_ipc_recv_with_size(
     on_complete: AsyncIoCallback,
 ) -> u64 {
     let cap = buf_size.clamp(4096, 16 * 1024 * 1024);
-    let mut buf = vec![0u8; cap].into_boxed_slice();
+    let mut buf = vec![0u8; cap];
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
     let op = PendingAsyncOp {
@@ -2348,7 +2564,7 @@ mod tests {
             user_data: 0,
             refed: true,
             multishot: false,
-            buf: Box::new([]),
+            buf: Vec::new(),
             aux_buf: Box::new([]),
             desc: Box::new([]),
             js_cb: JsValue::UNDEFINED,
@@ -2361,6 +2577,7 @@ mod tests {
         // On non-wasm32 host tests, `host_ring_enter` returns `RING_ECLOSED` (< 0).
         let ud = submit_async_op(&mut rt, GuestSqe::default(), op);
         assert_ne!(ud, 0, "submit_async_op must return the allocated user_data");
+        flush_queued_sqes_nonblocking(&mut rt);
         assert!(
             rt.node
                 .as_ref()

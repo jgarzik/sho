@@ -82,10 +82,19 @@ impl Runtime {
             if is_index {
                 obj.has_index_props = true;
             }
-        } else {
-            let (new_shape, slot) = self.shapes.transition_add(shape, key, attrs);
+        } else if let Some((new_shape, slot)) = self.shapes.try_transition_add(shape, key, attrs) {
             let obj = self.heap.get_object_mut(obj_ref);
             obj.shape = new_shape;
+            if slot >= obj.slots.len() {
+                obj.slots.resize(slot + 1, JsValue::EMPTY);
+            }
+            obj.slots[slot] = val;
+            if is_index {
+                obj.has_index_props = true;
+            }
+        } else {
+            let obj = self.heap.get_object_mut(obj_ref);
+            let slot = obj.to_dict_mode(&self.shapes).add(key, attrs);
             if slot >= obj.slots.len() {
                 obj.slots.resize(slot + 1, JsValue::EMPTY);
             }
@@ -208,15 +217,26 @@ impl Runtime {
         } else {
             self.maybe_gc_with_extra(&[getter, setter], &[GcRoot::Object(obj_ref)]);
             let acc_ref = self.heap.alloc_accessor(getter, setter);
-            let (new_shape, slot) = self.shapes.transition_add(shape, key, acc_attrs);
-            let obj = self.heap.get_object_mut(obj_ref);
-            obj.shape = new_shape;
-            if slot >= obj.slots.len() {
-                obj.slots.resize(slot + 1, JsValue::EMPTY);
-            }
-            obj.slots[slot] = JsValue::from_accessor(acc_ref);
-            if is_index {
-                obj.has_index_props = true;
+            if let Some((new_shape, slot)) = self.shapes.try_transition_add(shape, key, acc_attrs) {
+                let obj = self.heap.get_object_mut(obj_ref);
+                obj.shape = new_shape;
+                if slot >= obj.slots.len() {
+                    obj.slots.resize(slot + 1, JsValue::EMPTY);
+                }
+                obj.slots[slot] = JsValue::from_accessor(acc_ref);
+                if is_index {
+                    obj.has_index_props = true;
+                }
+            } else {
+                let obj = self.heap.get_object_mut(obj_ref);
+                let slot = obj.to_dict_mode(&self.shapes).add(key, acc_attrs);
+                if slot >= obj.slots.len() {
+                    obj.slots.resize(slot + 1, JsValue::EMPTY);
+                }
+                obj.slots[slot] = JsValue::from_accessor(acc_ref);
+                if is_index {
+                    obj.has_index_props = true;
+                }
             }
         }
     }
