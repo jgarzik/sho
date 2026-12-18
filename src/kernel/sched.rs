@@ -123,7 +123,7 @@ const SLEEP_CLAIMED: u64 = 1u64 << 63;
 
 /// RAII guard advancing a worker's sleep epoch to an awake even state
 /// whenever the worker leaves its sleep-preparation / wait block.
-struct SleepArmGuard<'a> {
+pub(super) struct SleepArmGuard<'a> {
     state: &'a AtomicU64,
     awake_val: u64,
 }
@@ -148,7 +148,7 @@ pub(super) struct WorkerQueue {
 }
 
 impl WorkerQueue {
-    fn arm_sleep(&self, sleep_epoch: &mut u64) -> SleepArmGuard<'_> {
+    pub(super) fn arm_sleep(&self, sleep_epoch: &mut u64) -> SleepArmGuard<'_> {
         *sleep_epoch = sleep_epoch.wrapping_add(2) & !(SLEEP_ARMED | SLEEP_CLAIMED);
         let awake_val = sleep_epoch.wrapping_add(2) & !(SLEEP_ARMED | SLEEP_CLAIMED);
         self.sleep_state
@@ -197,7 +197,6 @@ pub(super) struct KernelShared {
     pub(super) timers: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
     pub(super) next_timer_seq: AtomicU64,
     pub(super) next_io_id: AtomicU64,
-    pub(super) fs_blocking_pool: OnceLock<BlockingPool>,
     pub(super) dns_blocking_pool: OnceLock<BlockingPool>,
     pub(super) shutdown: AtomicBool,
     pub(super) next_domain_id: AtomicU64,
@@ -218,9 +217,6 @@ impl KernelShared {
 
     pub(super) fn blocking_pool(&self, kind: BlockingPoolKind) -> &BlockingPool {
         match kind {
-            BlockingPoolKind::Fs => self
-                .fs_blocking_pool
-                .get_or_init(|| BlockingPool::new("sho-fs-helper", self.workers.len())),
             BlockingPoolKind::Dns => self
                 .dns_blocking_pool
                 .get_or_init(|| BlockingPool::new("sho-dns-helper", self.workers.len())),
@@ -264,10 +260,15 @@ impl KernelShared {
         }
     }
 
+    pub(super) fn enqueue_on_worker(&self, worker_id: usize, slot: Arc<DomainSlot>) {
+        let idx = worker_id % self.workers.len();
+        lock_unpoisoned(&self.workers[idx].local).push_back(slot);
+        self.wake_any_sleeping_worker(idx);
+    }
+
     pub(super) fn enqueue(&self, slot: Arc<DomainSlot>) {
         let home = slot.home_worker % self.workers.len();
-        lock_unpoisoned(&self.workers[home].local).push_back(slot);
-        self.wake_any_sleeping_worker(home);
+        self.enqueue_on_worker(home, slot);
     }
 
     /// Re-enqueues a domain onto the currently awake `current_worker` after a
@@ -329,6 +330,12 @@ impl KernelShared {
     }
 
     pub(super) fn wake_domain(&self, slot: &Arc<DomainSlot>) {
+        self.wake_domain_on_worker(slot, slot.home_worker);
+    }
+
+    /// Wakes `slot` onto `preferred_worker` (preserving `SINGLE_ISSUER | DEFER_TASKRUN`
+    /// worker affinity when an I/O completion arrives on the worker that owns the ring).
+    pub(super) fn wake_domain_on_worker(&self, slot: &Arc<DomainSlot>, preferred_worker: usize) {
         let should_enqueue = {
             let mut st = lock_unpoisoned(&slot.state);
             match *st {
@@ -347,7 +354,7 @@ impl KernelShared {
             }
         };
         if should_enqueue {
-            self.enqueue(Arc::clone(slot));
+            self.enqueue_on_worker(preferred_worker, Arc::clone(slot));
         }
     }
 
@@ -371,6 +378,10 @@ impl KernelShared {
         self.workers
             .iter()
             .any(|w| !lock_unpoisoned(&w.local).is_empty())
+    }
+
+    pub(super) fn has_pending_timers(&self) -> bool {
+        !lock_unpoisoned(&self.timers).is_empty()
     }
 
     pub(super) fn has_live_domains(&self) -> bool {
@@ -495,7 +506,6 @@ impl Kernel {
             timers: Mutex::new(BinaryHeap::new()),
             next_timer_seq: AtomicU64::new(1),
             next_io_id: AtomicU64::new(1),
-            fs_blocking_pool: OnceLock::new(),
             dns_blocking_pool: OnceLock::new(),
             shutdown: AtomicBool::new(false),
             next_domain_id: AtomicU64::new(1),
@@ -657,9 +667,6 @@ impl Drop for Kernel {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        if let Some(pool) = self.shared.fs_blocking_pool.get() {
-            pool.shutdown(false);
-        }
         // Detach DNS helper threads on shutdown so a hung libc `getaddrinfo`
         // lookup never deadlocks `Kernel::drop`.
         if let Some(pool) = self.shared.dns_blocking_pool.get() {
@@ -676,7 +683,6 @@ pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Ar
     ready.wait();
 
     let mut timer_seq: u64 = 1;
-    let mut sleep_epoch: u64 = 0;
     loop {
         io_ctx.drain_pending_cancels(&shared);
         let _ = io_ctx.ring.flush_deferred();
@@ -693,7 +699,7 @@ pub(super) fn worker_loop(worker_id: usize, shared: Arc<KernelShared>, ready: Ar
         let _ = io_ctx.ring.flush_deferred();
         io_ctx.drain_cqes(&shared);
 
-        let sleep_guard = shared.workers[worker_id].arm_sleep(&mut sleep_epoch);
+        let sleep_guard = shared.workers[worker_id].arm_sleep(&mut io_ctx.sleep_epoch);
         if !lock_unpoisoned(&shared.workers[worker_id].pending_cancels).is_empty() {
             continue;
         }

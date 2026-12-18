@@ -94,6 +94,67 @@ pub(super) fn poll_current_worker_io() {
     });
 }
 
+/// Fast-path direct `io_uring_enter(to_submit, 1, GETEVENTS)` without fiber
+/// yield/resume when the current worker has no other runnable domains, no
+/// pending kernel timers, no pending cancels, and all of this domain's pending
+/// ops are `AsyncIo` owned by this worker.
+///
+/// Arms `WorkerQueue::arm_sleep` before entering `submit_and_wait(1)` so any
+/// concurrent `DomainHandle::cancel()`, `Kernel::spawn()`, or cross-worker
+/// wakeup breaks out immediately via `IORING_OP_MSG_RING`.
+pub(super) fn try_solo_wait_current_worker_io(
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    min_complete: usize,
+) -> bool {
+    ACTIVE_FIBER.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return false;
+        };
+        // SAFETY: `worker_io` is exclusively owned by this worker OS thread.
+        let io_ctx = unsafe { &mut *ctx.worker_io };
+        let worker_id = io_ctx.worker_id;
+        if ctx.slot.cancelled.load(Ordering::SeqCst)
+            || ctx.shared.has_any_runnable()
+            || ctx.shared.has_pending_timers()
+            || !lock_unpoisoned(&ctx.shared.workers[worker_id].pending_cancels).is_empty()
+        {
+            return false;
+        }
+        let solo_eligible = {
+            let rs = lock_unpoisoned(ring_state);
+            rs.ready_cqes.len() < min_complete
+                && rs.completed_io.is_empty()
+                && !rs.pending.is_empty()
+                && rs.pending.iter().all(|op| {
+                    matches!(op, PendingGuestSqe::AsyncIo { owner_worker, .. } if *owner_worker == worker_id)
+                })
+        };
+        if !solo_eligible {
+            return false;
+        }
+        let sleep_guard = ctx.shared.workers[worker_id].arm_sleep(&mut io_ctx.sleep_epoch);
+        if ctx.slot.cancelled.load(Ordering::SeqCst)
+            || ctx.shared.has_any_runnable()
+            || ctx.shared.has_pending_timers()
+            || !lock_unpoisoned(&ctx.shared.workers[worker_id].pending_cancels).is_empty()
+        {
+            drop(sleep_guard);
+            return false;
+        }
+        if io_ctx.ring.has_cqe() {
+            drop(sleep_guard);
+            let _ = io_ctx.ring.submit();
+            io_ctx.drain_cqes(&ctx.shared);
+            return true;
+        }
+        let _ = io_ctx.ring.submit_and_wait(1);
+        drop(sleep_guard);
+        io_ctx.drain_cqes(&ctx.shared);
+        true
+    })
+}
+
 /// Cancels an in-flight `io_uring` op owned by `owner_worker` (directly if local,
 /// or via `pending_cancels` + `IORING_OP_MSG_RING` if owned by another worker).
 pub(super) fn cancel_worker_io(owner_worker: usize, io_id: u64) {
@@ -511,20 +572,27 @@ pub(super) fn handle_guest_fs_read(
             aux: 0,
         }));
     }
-    if !validate_guest_range(caller, sqe.ptr, len) {
-        return Ok(Some(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        }));
-    }
     if len == 0 {
+        if !validate_guest_range(caller, sqe.ptr, 0) {
+            return Ok(Some(GuestCqe {
+                user_data: sqe.user_data,
+                status: RING_EFAULT,
+                aux: 0,
+            }));
+        }
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: 0,
             aux: 0,
         }));
     }
+    let Some((mem_pin, guest_ptr)) = caller.pin_guest_range(sqe.ptr, len) else {
+        return Ok(Some(GuestCqe {
+            user_data: sqe.user_data,
+            status: RING_EFAULT,
+            aux: 0,
+        }));
+    };
     let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -534,11 +602,9 @@ pub(super) fn handle_guest_fs_read(
     };
     let raw_fd = fd.as_raw_fd();
     let offset = sqe.arg;
-    let buf = vec![0u8; len].into_boxed_slice();
     let resources = IoOpResources::Read {
         _fd: fd,
-        buf,
-        dst_ptr: sqe.ptr,
+        _mem: mem_pin,
     };
     match submit_worker_io(
         ring_state,
@@ -547,12 +613,11 @@ pub(super) fn handle_guest_fs_read(
         Some(handle),
         Some(buf_guard),
         resources,
-        |ring, res, io_id| {
-            let IoOpResources::Read { buf, .. } = res else {
-                unreachable!()
-            };
-            // SAFETY: `buf` and `_fd` remain pinned in `in_flight` until CQE.
-            unsafe { ring.push_read(raw_fd, buf.as_mut_ptr(), len as u32, offset, io_id) }
+        |ring, _res, io_id| {
+            // SAFETY: `_mem` (`Arc<MmapRegion>`) and `_fd` remain pinned in
+            // `in_flight` until the kernel CQE is reaped, and `[guest_ptr, guest_ptr + len)`
+            // was bounds-checked against committed linear memory.
+            unsafe { ring.push_read(raw_fd, guest_ptr, len as u32, offset, io_id) }
         },
     ) {
         Ok(()) => Ok(None),
@@ -585,13 +650,13 @@ pub(super) fn handle_guest_fs_write(
             aux: 0,
         }));
     }
-    if !validate_guest_range(caller, sqe.ptr, len) {
+    let Some((mem_pin, guest_ptr)) = caller.pin_guest_range(sqe.ptr, len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EFAULT,
             aux: 0,
         }));
-    }
+    };
     let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -600,13 +665,6 @@ pub(super) fn handle_guest_fs_write(
         }));
     };
     caller.consume_fuel(len.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64)?;
-    let Some(bytes) = read_guest_bytes_checked(caller, sqe.ptr, len) else {
-        return Ok(Some(GuestCqe {
-            user_data: sqe.user_data,
-            status: RING_EFAULT,
-            aux: 0,
-        }));
-    };
     if len == 0 {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
@@ -616,8 +674,10 @@ pub(super) fn handle_guest_fs_write(
     }
     let raw_fd = fd.as_raw_fd();
     let offset = sqe.arg;
-    let buf = bytes.into_boxed_slice();
-    let resources = IoOpResources::Write { _fd: fd, _buf: buf };
+    let resources = IoOpResources::Write {
+        _fd: fd,
+        _mem: mem_pin,
+    };
     match submit_worker_io(
         ring_state,
         caps,
@@ -625,12 +685,10 @@ pub(super) fn handle_guest_fs_write(
         Some(handle),
         Some(buf_guard),
         resources,
-        |ring, res, io_id| {
-            let IoOpResources::Write { _buf, .. } = res else {
-                unreachable!()
-            };
-            // SAFETY: `_buf` and `_fd` remain pinned in `in_flight` until CQE.
-            unsafe { ring.push_write(raw_fd, _buf.as_ptr(), len as u32, offset, io_id) }
+        |ring, _res, io_id| {
+            // SAFETY: `_mem` (`Arc<MmapRegion>`) and `_fd` remain pinned in
+            // `in_flight` until CQE, and `[guest_ptr, guest_ptr + len)` is committed.
+            unsafe { ring.push_write(raw_fd, guest_ptr.cast_const(), len as u32, offset, io_id) }
         },
     ) {
         Ok(()) => Ok(None),
@@ -641,7 +699,6 @@ pub(super) fn handle_guest_fs_write(
 pub(super) fn handle_guest_fs_stat(
     caller: &mut HostCaller<'_>,
     caps: &Arc<Mutex<CapTable>>,
-    ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
 ) -> Result<Option<GuestCqe>, Trap> {
     if sqe.len != 16 {
@@ -651,13 +708,14 @@ pub(super) fn handle_guest_fs_stat(
             aux: 0,
         }));
     }
-    let Some(desc) = read_guest_bytes_checked(caller, sqe.ptr, 16) else {
+    let mut desc = [0u8; 16];
+    if caller.read_bytes_into(sqe.ptr, &mut desc).is_err() {
         return Ok(Some(GuestCqe {
             user_data: sqe.user_data,
             status: RING_EFAULT,
             aux: 0,
         }));
-    };
+    }
     let path_ptr = u32::from_le_bytes(desc[0..4].try_into().unwrap());
     let path_len = u32::from_le_bytes(desc[4..8].try_into().unwrap()) as usize;
     let out_ptr = u32::from_le_bytes(desc[8..12].try_into().unwrap());
@@ -684,8 +742,8 @@ pub(super) fn handle_guest_fs_stat(
             Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
         };
 
-    let (parent_fd, cpath, at_flags) = if path_len == 0 {
-        (None, CString::new("").unwrap(), libc::AT_EMPTY_PATH as u32)
+    let stx_res = if path_len == 0 {
+        crate::io::statx_raw(base_fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
     } else {
         if !is_dir {
             return Ok(Some(GuestCqe::err(sqe.user_data, RING_EINVAL)));
@@ -703,162 +761,109 @@ pub(super) fn handle_guest_fs_stat(
                     Ok(v) => v,
                     Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
                 };
-            (pfd, leaf, libc::AT_SYMLINK_NOFOLLOW as u32)
+            let target_fd = pfd.as_ref().map_or(base_fd.as_raw_fd(), |f| f.as_raw_fd());
+            crate::io::statx_raw(target_fd, &leaf, libc::AT_SYMLINK_NOFOLLOW)
         } else {
-            // Validate confinement directly from `base_fd` via
-            // `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | O_PATH)` so valid
-            // intra-jail symlinks (e.g. `sub/link -> ../ok.txt`) resolve cleanly while
-            // any escaping symlink is rejected with `EXDEV`.
+            // Fast path for a single-component relative name (no `/`, not `..`):
+            // `statx(AT_SYMLINK_NOFOLLOW)` is strictly confined to `base_fd`; if the
+            // entry is not a symlink (the common case), `lstat == stat` in 1 syscall!
             let full_cpath = match validate_guest_rel_path(&path_bytes) {
                 Ok(p) => p,
                 Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
             };
-            let how = OpenHow {
-                flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
-                mode: 0,
-                resolve: dir_resolve_flag_for(is_host_root) | RESOLVE_NO_MAGICLINKS,
-            };
-            let resolved = match crate::io::openat2_raw(base_fd.as_raw_fd(), &full_cpath, &how) {
-                Ok(fd) => fd,
-                Err(errno) => return Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
-            };
-            let target_fd = resolved.as_raw_fd();
-            // SAFETY: `libc::statx` is POD and zero-initialized before kernel fill.
-            let statx: Box<libc::statx> = Box::new(unsafe { std::mem::zeroed() });
-            let empty = CString::new("").unwrap();
-            let resources = IoOpResources::Statx {
-                _base_fd: base_fd,
-                _parent_fd: Some(resolved),
-                _path: empty,
-                statx,
-                dst_ptr: out_ptr,
-            };
-            return match submit_worker_io(
-                ring_state,
-                caps,
-                sqe.user_data,
-                Some(base_handle),
-                None,
-                resources,
-                |ring, res, io_id| {
-                    let IoOpResources::Statx { _path, statx, .. } = res else {
-                        unreachable!()
-                    };
-                    // SAFETY: `_path`, `statx`, and `_parent_fd` stay pinned until CQE.
-                    unsafe {
-                        ring.push_statx(
-                            target_fd,
-                            _path.as_ptr(),
-                            libc::AT_EMPTY_PATH as u32,
-                            libc::STATX_BASIC_STATS | libc::STATX_BTIME,
-                            &raw mut **statx,
-                            io_id,
-                        )
+            let is_single_safe =
+                !path_bytes.contains(&b'/') && path_bytes != b".." && path_bytes != b".";
+            let single_try = if is_single_safe {
+                match crate::io::statx_raw(
+                    base_fd.as_raw_fd(),
+                    &full_cpath,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) {
+                    Ok(stx) if (u32::from(stx.stx_mode) & libc::S_IFMT) != libc::S_IFLNK => {
+                        Some(Ok(stx))
                     }
-                },
-            ) {
-                Ok(()) => Ok(None),
-                Err(cqe) => Ok(Some(cqe)),
+                    Ok(_) => None, // Symlink: resolve safely beneath `base_fd` via `openat2`.
+                    Err(e) => Some(Err(e)),
+                }
+            } else {
+                None
             };
+            if let Some(res) = single_try {
+                res
+            } else {
+                // Validate confinement directly from `base_fd` via
+                // `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | O_PATH)` so valid
+                // intra-jail symlinks resolve cleanly while escaping symlinks fail `EXDEV`.
+                let how = OpenHow {
+                    flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+                    mode: 0,
+                    resolve: dir_resolve_flag_for(is_host_root) | RESOLVE_NO_MAGICLINKS,
+                };
+                match crate::io::openat2_raw(base_fd.as_raw_fd(), &full_cpath, &how) {
+                    Ok(resolved) => {
+                        crate::io::statx_raw(resolved.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+                    }
+                    Err(errno) => Err(errno),
+                }
+            }
         }
     };
 
-    let target_fd = parent_fd
-        .as_ref()
-        .map_or(base_fd.as_raw_fd(), |f| f.as_raw_fd());
-    // SAFETY: `libc::statx` is POD and zero-initialized before kernel fill.
-    let statx: Box<libc::statx> = Box::new(unsafe { std::mem::zeroed() });
-    let resources = IoOpResources::Statx {
-        _base_fd: base_fd,
-        _parent_fd: parent_fd,
-        _path: cpath,
-        statx,
-        dst_ptr: out_ptr,
-    };
-    match submit_worker_io(
-        ring_state,
-        caps,
-        sqe.user_data,
-        Some(base_handle),
-        None,
-        resources,
-        |ring, res, io_id| {
-            let IoOpResources::Statx { _path, statx, .. } = res else {
-                unreachable!()
-            };
-            // SAFETY: `_path`, `statx`, and directory fd stay pinned until CQE.
-            unsafe {
-                ring.push_statx(
-                    target_fd,
-                    _path.as_ptr(),
-                    at_flags,
-                    libc::STATX_BASIC_STATS | libc::STATX_BTIME,
-                    &raw mut **statx,
-                    io_id,
-                )
+    match stx_res {
+        Ok(stx) => {
+            let encoded = encode_statx_record(&stx);
+            if caller.write_bytes(out_ptr, &encoded).is_err() {
+                Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)))
+            } else {
+                Ok(Some(GuestCqe::new(
+                    sqe.user_data,
+                    RING_OK,
+                    FS_STAT_RECORD_SIZE as u32,
+                )))
             }
-        },
-    ) {
-        Ok(()) => Ok(None),
-        Err(cqe) => Ok(Some(cqe)),
+        }
+        Err(errno) => Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
     }
 }
 
 pub(super) fn handle_guest_fs_readdir(
     caller: &mut HostCaller<'_>,
     caps: &Arc<Mutex<CapTable>>,
-    ring_state: &Arc<Mutex<DomainRingState>>,
     sqe: &GuestSqe,
-) -> Option<GuestCqe> {
+) -> Result<Option<GuestCqe>, Trap> {
     let dir_handle = CapHandle::from_raw(sqe.handle);
     let (dir_fd, _, _) = match lock_unpoisoned(caps).get_dir_fd(dir_handle, Rights::FS_READ) {
         Ok(v) => v,
-        Err(e) => return Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e))),
+        Err(e) => return Ok(Some(GuestCqe::err(sqe.user_data, cap_err_to_status(e)))),
     };
     let len = sqe.len as usize;
     if len == 0 || len > MAX_IO_CHUNK_BYTES {
-        return Some(GuestCqe::err(
+        return Ok(Some(GuestCqe::err(
             sqe.user_data,
             if len == 0 { RING_EINVAL } else { RING_ELIMIT },
-        ));
+        )));
     }
     if !validate_guest_range(caller, sqe.ptr, len) {
-        return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
+        return Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)));
     }
-    let Some(buf_guard) = lock_unpoisoned(ring_state).reserve_io_buf(len) else {
-        return Some(GuestCqe::err(sqe.user_data, RING_ELIMIT));
-    };
-    let user_data = sqe.user_data;
-    let dst_ptr = sqe.ptr;
-    let cookie = sqe.arg;
-    submit_blocking_io(
-        ring_state,
-        BlockingPoolKind::Fs,
-        user_data,
-        Some(dir_handle),
-        move || match read_dir_entries(dir_fd.as_raw_fd(), cookie, len) {
-            Ok((data, count)) => {
-                let n = data.len() as i32;
-                CompletedIo::CopyBytes {
-                    user_data,
-                    dst_ptr,
-                    data,
-                    status: n,
-                    aux: count,
-                    _buf_guard: Some(buf_guard),
-                }
+    match read_dir_entries(dir_fd.as_raw_fd(), sqe.arg, len) {
+        Ok((data, count)) => {
+            let fuel_units = data.len().div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+            caller.consume_fuel(fuel_units)?;
+            let n = data.len() as i32;
+            if caller.write_bytes(sqe.ptr, &data).is_err() {
+                Ok(Some(GuestCqe::err(sqe.user_data, RING_EFAULT)))
+            } else {
+                Ok(Some(GuestCqe::new(sqe.user_data, n, count)))
             }
-            Err(BlockingReadError::BufferTooSmall(needed)) => CompletedIo::Cqe(GuestCqe::new(
-                user_data,
-                RING_EBUFFER_TOO_SMALL,
-                needed.min(u32::MAX as usize) as u32,
-            )),
-            Err(BlockingReadError::Errno(errno)) => {
-                CompletedIo::Cqe(os_errno_to_cqe(user_data, errno))
-            }
-        },
-    )
-    .err()
+        }
+        Err(BlockingReadError::BufferTooSmall(needed)) => Ok(Some(GuestCqe::new(
+            sqe.user_data,
+            RING_EBUFFER_TOO_SMALL,
+            needed.min(u32::MAX as usize) as u32,
+        ))),
+        Err(BlockingReadError::Errno(errno)) => Ok(Some(os_errno_to_cqe(sqe.user_data, errno))),
+    }
 }
 
 pub(super) fn handle_guest_fs_mkdir(

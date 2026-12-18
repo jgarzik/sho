@@ -1,7 +1,7 @@
 //! Pure-Rust Linux 6.1+ OS I/O primitives (`openat2`, `pidfd`, path confinement)
 //! built strictly over `libc`.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -204,7 +204,7 @@ pub(crate) fn kill_and_reap_pidfd(pidfd: RawFd) {
 }
 
 /// Executes `openat2(2)` with `how` and returns the fresh `OwnedFd` or positive Linux errno.
-pub(crate) fn openat2_raw(dir_fd: RawFd, path: &CString, how: &OpenHow) -> Result<OwnedFd, i32> {
+pub(crate) fn openat2_raw(dir_fd: RawFd, path: &CStr, how: &OpenHow) -> Result<OwnedFd, i32> {
     // SAFETY: `path` is NUL-terminated and `how` has exact `struct open_how` layout.
     let fd = unsafe {
         libc::syscall(
@@ -222,6 +222,33 @@ pub(crate) fn openat2_raw(dir_fd: RawFd, path: &CString, how: &OpenHow) -> Resul
     } else {
         // SAFETY: `openat2` returned a valid owned file descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    }
+}
+
+/// Executes Linux `statx(2)` directly into a stack `libc::statx` struct.
+pub(crate) fn statx_raw(
+    dir_fd: RawFd,
+    path: &CStr,
+    flags: libc::c_int,
+) -> Result<libc::statx, i32> {
+    // SAFETY: `libc::statx` is POD and zero-initialized before kernel fill.
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid `dir_fd`, NUL-terminated `path`, and writable `stx` pointer.
+    let rc = unsafe {
+        libc::statx(
+            dir_fd,
+            path.as_ptr(),
+            flags,
+            libc::STATX_BASIC_STATS | libc::STATX_BTIME,
+            &raw mut stx,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    } else {
+        Ok(stx)
     }
 }
 
@@ -331,13 +358,12 @@ pub(crate) fn read_dir_entries(
 ) -> Result<(Vec<u8>, u32), BlockingReadError> {
     // Open an independent directory descriptor via `openat2(dir_fd, ".", O_RDONLY|O_DIRECTORY)`
     // so concurrent `readdir` calls never clobber a shared dirfd offset.
-    let dot = CString::new(".").unwrap();
     let how = OpenHow {
         flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
         mode: 0,
         resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
     };
-    let iter_fd = openat2_raw(dir_fd, &dot, &how).map_err(BlockingReadError::Errno)?;
+    let iter_fd = openat2_raw(dir_fd, c".", &how).map_err(BlockingReadError::Errno)?;
     if cookie != 0 {
         // Seek directly to the kernel `d_off` cookie returned by the previous batch so
         // concurrent inserts/unlinks between pages never shift or skip remaining entries.
@@ -351,8 +377,8 @@ pub(crate) fn read_dir_entries(
             ));
         }
     }
-    let mut raw_buf = vec![0u8; 8192];
-    let mut out = Vec::new();
+    let mut raw_buf = [0u8; 8192];
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
     let mut count: u32 = 0;
 
     loop {

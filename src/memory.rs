@@ -12,6 +12,7 @@
 
 use std::fmt;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 
 use crate::binary::{MAX_MEM32_PAGES, PAGE_SIZE};
 
@@ -113,9 +114,12 @@ pub(crate) struct MmapRegion {
     len: usize,
 }
 
-// SAFETY: An `MmapRegion` exclusively owns its anonymous mapping and has no
-// thread affinity; moving it across threads is safe.
+// SAFETY: An `MmapRegion` owns its anonymous mapping and has no thread affinity;
+// moving or sharing an `Arc<MmapRegion>` across threads is safe because base/len
+// are immutable, `protect_grow_rw` only monotonically enables `PROT_READ|PROT_WRITE`,
+// and `munmap` runs strictly in `Drop` when the last owner is released.
 unsafe impl Send for MmapRegion {}
+unsafe impl Sync for MmapRegion {}
 
 impl MmapRegion {
     /// Reserves `len` bytes (`len > 0`) with initial `prot` and mapping `kind`.
@@ -187,6 +191,31 @@ impl MmapRegion {
                 self.base.as_ptr().add(offset).cast::<libc::c_void>(),
                 len,
                 prot.to_libc(),
+            )
+        };
+        if rc != 0 {
+            return Err(MemoryError::MprotectFailed(last_errno()));
+        }
+        Ok(())
+    }
+
+    /// Monotonically enables `PROT_READ | PROT_WRITE` on newly grown linear-memory
+    /// pages `[offset, offset + len)`. Never revokes permissions on already-mapped
+    /// pages, so concurrent pinned `io_uring` DMA on earlier ranges stays valid.
+    pub(crate) fn protect_grow_rw(&self, offset: usize, len: usize) -> Result<(), MemoryError> {
+        let end = offset.checked_add(len).ok_or(MemoryError::LimitExceeded)?;
+        if end > self.len {
+            return Err(MemoryError::LimitExceeded);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `[self.base + offset, self.base + end)` lies inside the mapping.
+        let rc = unsafe {
+            libc::mprotect(
+                self.base.as_ptr().add(offset).cast::<libc::c_void>(),
+                len,
+                Prot::ReadWrite.to_libc(),
             )
         };
         if rc != 0 {
@@ -363,7 +392,7 @@ impl CodeArena {
 /// `hard_cap_pages` plus a 64 KiB `PROT_NONE` guard tail so the base pointer never
 /// moves while explicit Spectre-v1-clamped software bounds checks enforce 64-bit limits.
 pub struct LinearMemory {
-    region: Option<MmapRegion>,
+    region: Option<Arc<MmapRegion>>,
     pages: u64,
     max_pages: u64,
 }
@@ -428,7 +457,7 @@ impl LinearMemory {
         }
 
         Ok(Self {
-            region: Some(region),
+            region: Some(Arc::new(region)),
             pages: initial_pages,
             max_pages: effective_max,
         })
@@ -443,15 +472,13 @@ impl LinearMemory {
 
     #[inline]
     pub fn base_ptr(&self) -> *mut u8 {
-        self.region
-            .as_ref()
-            .map_or(ptr::null_mut(), MmapRegion::as_ptr)
+        self.region.as_ref().map_or(ptr::null_mut(), |r| r.as_ptr())
     }
 
     /// Total reserved virtual address slab length in bytes (committed + guard pages).
     #[inline]
     pub fn slab_len(&self) -> usize {
-        self.region.as_ref().map_or(0, MmapRegion::len)
+        self.region.as_ref().map_or(0, |r| r.len())
     }
 
     #[inline]
@@ -478,11 +505,76 @@ impl LinearMemory {
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         let len = self.byte_len();
-        match &mut self.region {
-            // SAFETY: `[0, len)` is committed `Prot::ReadWrite` and uniquely borrowed.
-            Some(r) => unsafe { r.as_mut_slice(0, len) },
+        match &self.region {
+            // SAFETY: `[0, len)` is committed `Prot::ReadWrite` and `&mut self`
+            // serializes host Rust slice borrows; pinned `io_uring` regions keep
+            // the backing mapping alive via `Arc<MmapRegion>`.
+            Some(r) => unsafe { std::slice::from_raw_parts_mut(r.as_ptr(), len) },
             None => &mut [],
         }
+    }
+
+    /// Validates `[offset, offset + len)` lies inside committed linear memory and
+    /// returns a lifetime-pinning `Arc<MmapRegion>` alongside the raw pointer to
+    /// `base + offset` for zero-copy `io_uring` DMA.
+    #[inline]
+    pub(crate) fn pin_range(
+        &self,
+        offset: usize,
+        len: usize,
+    ) -> Option<(Arc<MmapRegion>, *mut u8)> {
+        let end = offset.checked_add(len)?;
+        if end > self.byte_len() {
+            return None;
+        }
+        let region = Arc::clone(self.region.as_ref()?);
+        // SAFETY: `end <= self.byte_len() <= region.len()`.
+        let ptr = unsafe { region.as_ptr().add(offset) };
+        Some((region, ptr))
+    }
+
+    /// Copies `dst.len()` bytes out of `[offset, offset + dst.len())` via raw
+    /// pointer copy without forming a whole-memory slice borrow.
+    #[inline]
+    pub(crate) fn read_raw(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.byte_len() {
+            return false;
+        }
+        let Some(region) = self.region.as_ref() else {
+            return dst.is_empty();
+        };
+        if !dst.is_empty() {
+            // SAFETY: `[offset, end)` is committed readable memory disjoint from `dst`.
+            unsafe {
+                ptr::copy_nonoverlapping(region.as_ptr().add(offset), dst.as_mut_ptr(), dst.len());
+            }
+        }
+        true
+    }
+
+    /// Copies `src` into `[offset, offset + src.len())` via raw pointer copy
+    /// without forming a whole-memory mutable slice borrow.
+    #[inline]
+    pub(crate) fn write_raw(&self, offset: usize, src: &[u8]) -> bool {
+        let Some(end) = offset.checked_add(src.len()) else {
+            return false;
+        };
+        if end > self.byte_len() {
+            return false;
+        }
+        let Some(region) = self.region.as_ref() else {
+            return src.is_empty();
+        };
+        if !src.is_empty() {
+            // SAFETY: `[offset, end)` is committed writable memory disjoint from `src`.
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), region.as_ptr().add(offset), src.len());
+            }
+        }
+        true
     }
 
     /// Copies `len` bytes within this linear memory, handling overlapping ranges safely.
@@ -528,7 +620,7 @@ impl LinearMemory {
         if new_pages > self.max_pages {
             return None;
         }
-        let region = self.region.as_mut()?;
+        let region = self.region.as_ref()?;
         if delta > 0 {
             let old_bytes = usize::try_from(old_pages)
                 .ok()?
@@ -536,7 +628,7 @@ impl LinearMemory {
             let add_bytes = usize::try_from(delta)
                 .ok()?
                 .checked_mul(PAGE_SIZE as usize)?;
-            region.protect(old_bytes, add_bytes, Prot::ReadWrite).ok()?;
+            region.protect_grow_rw(old_bytes, add_bytes).ok()?;
             self.pages = new_pages;
         }
         Some(old_pages)

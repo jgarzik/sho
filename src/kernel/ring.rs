@@ -197,23 +197,47 @@ pub(super) fn register_kernel_abi(
                 return Ok(());
             }
 
-            // Copy all submitted SQEs from guest linear memory upfront.
-            let mut batch = Vec::with_capacity(sq_len);
+            // Copy all submitted SQEs from guest linear memory upfront without
+            // heap allocation for the common `<= 32` batch size.
+            let mut stack_batch = [GuestSqe::default(); 32];
+            let mut heap_batch: Vec<GuestSqe> = Vec::new();
             if sq_len > 0 {
-                let Some(mem) = caller.memory(0) else {
-                    rets[0] = Val::I32(RING_EFAULT);
-                    return Ok(());
-                };
-                let start = sq_ptr as usize;
-                let bytes = &mem[start..start + sq_bytes_len];
-                for chunk in bytes.as_chunks::<{ std::mem::size_of::<GuestSqe>() }>().0 {
-                    batch.push(GuestSqe::from_le_bytes(chunk));
+                let mut raw_buf_stack = [0u8; 32 * std::mem::size_of::<GuestSqe>()];
+                if sq_len <= stack_batch.len() {
+                    if caller
+                        .read_bytes_into(sq_ptr, &mut raw_buf_stack[..sq_bytes_len])
+                        .is_err()
+                    {
+                        rets[0] = Val::I32(RING_EFAULT);
+                        return Ok(());
+                    }
+                    for (dst, chunk) in stack_batch[..sq_len].iter_mut().zip(
+                        raw_buf_stack[..sq_bytes_len]
+                            .as_chunks::<{ std::mem::size_of::<GuestSqe>() }>()
+                            .0,
+                    ) {
+                        *dst = GuestSqe::from_le_bytes(chunk);
+                    }
+                } else {
+                    let Ok(bytes) = caller.read_bytes(sq_ptr, sq_bytes_len) else {
+                        rets[0] = Val::I32(RING_EFAULT);
+                        return Ok(());
+                    };
+                    heap_batch.reserve(sq_len);
+                    for chunk in bytes.as_chunks::<{ std::mem::size_of::<GuestSqe>() }>().0 {
+                        heap_batch.push(GuestSqe::from_le_bytes(chunk));
+                    }
                 }
             }
+            let batch_slice: &[GuestSqe] = if sq_len <= stack_batch.len() {
+                &stack_batch[..sq_len]
+            } else {
+                &heap_batch
+            };
 
             // 1. Process newly submitted SQEs immediately (arming unfinished ones persistently).
             let mut submitted_uring_ops = false;
-            for sqe in batch {
+            for &sqe in batch_slice {
                 if caller.is_cancelled() {
                     caller.mark_cancelled();
                     rets[0] = Val::I32(RING_ECLOSED);
@@ -747,7 +771,7 @@ pub(super) fn register_kernel_abi(
                             return Ok(());
                         }
                     },
-                    OP_FS_STAT => match handle_guest_fs_stat(caller, &caps, &ring_state, &sqe) {
+                    OP_FS_STAT => match handle_guest_fs_stat(caller, &caps, &sqe) {
                         Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
                         Err(trap) => {
@@ -756,12 +780,15 @@ pub(super) fn register_kernel_abi(
                             return Ok(());
                         }
                     },
-                    OP_FS_READDIR => {
-                        if let Some(cqe) = handle_guest_fs_readdir(caller, &caps, &ring_state, &sqe)
-                        {
-                            lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
+                    OP_FS_READDIR => match handle_guest_fs_readdir(caller, &caps, &sqe) {
+                        Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
+                        Ok(None) => {}
+                        Err(trap) => {
+                            caller.set_pending_trap(trap.code());
+                            rets[0] = Val::I32(RING_ECLOSED);
+                            return Ok(());
                         }
-                    }
+                    },
                     OP_FS_MKDIR => match handle_guest_fs_mkdir(caller, &caps, &ring_state, &sqe) {
                         Ok(Some(cqe)) => lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe),
                         Ok(None) => submitted_uring_ops = true,
@@ -904,7 +931,7 @@ pub(super) fn register_kernel_abi(
             }
 
             // 2. Poll persistent pending SQEs once (even when min_complete == 0) and
-            //    park the fiber until `ready_cqes.len() >= min_complete` or no pending SQEs remain.
+            //    wait until `ready_cqes.len() >= min_complete` or no pending SQEs remain.
             let mut need_io_poll = submitted_uring_ops;
             loop {
                 if caller.is_cancelled() {
@@ -913,9 +940,23 @@ pub(super) fn register_kernel_abi(
                     return Ok(());
                 }
 
-                // Poll current worker `io_uring` once when new ops were submitted
+                // Fast path: when blocking (`min_complete > 0`) on a solo worker with
+                // only worker-local `AsyncIo` pending, submit staged SQEs AND wait in a
+                // single `io_uring_enter(to_submit, 1, GETEVENTS)` with zero fiber switches!
+                let solo_waited = if min_complete > 0
+                    && try_solo_wait_current_worker_io(&ring_state, min_complete)
+                {
+                    need_io_poll = false;
+                    true
+                } else {
+                    false
+                };
+
+                // Otherwise poll current worker `io_uring` once when new ops were submitted
                 // or when existing pending ops may have completions ready.
-                if need_io_poll || !lock_unpoisoned(&ring_state).pending.is_empty() {
+                if !solo_waited
+                    && (need_io_poll || !lock_unpoisoned(&ring_state).pending.is_empty())
+                {
                     poll_current_worker_io();
                     need_io_poll = false;
                 }
@@ -923,12 +964,31 @@ pub(super) fn register_kernel_abi(
                 // Drain any completed async/blocking I/O into guest linear memory before deciding to block.
                 let drained_io: Vec<CompletedIo> = {
                     let mut rs = lock_unpoisoned(&ring_state);
-                    rs.completed_io.drain(..).collect()
+                    if rs.completed_io.is_empty() {
+                        Vec::new()
+                    } else {
+                        rs.completed_io.drain(..).collect()
+                    }
                 };
                 if !drained_io.is_empty() {
+                    let mut new_cqes_stack = [GuestCqe::default(); 32];
+                    let mut new_cqes_len = 0usize;
+                    let mut new_cqes_heap: Vec<GuestCqe> = Vec::new();
                     for item in drained_io {
                         let cqe = match item {
                             CompletedIo::Cqe(cqe) => cqe,
+                            CompletedIo::DirectCqe { cqe, fuel_bytes } => {
+                                if fuel_bytes > 0 {
+                                    let fuel_units =
+                                        fuel_bytes.div_ceil(FUEL_BYTES_PER_UNIT).max(1) as u64;
+                                    if let Err(trap) = caller.consume_fuel(fuel_units) {
+                                        caller.set_pending_trap(trap.code());
+                                        rets[0] = Val::I32(RING_ECLOSED);
+                                        return Ok(());
+                                    }
+                                }
+                                cqe
+                            }
                             CompletedIo::CopyBytes {
                                 user_data,
                                 dst_ptr,
@@ -992,18 +1052,48 @@ pub(super) fn register_kernel_abi(
                                 }
                             }
                         };
-                        lock_unpoisoned(&ring_state).ready_cqes.push_back(cqe);
+                        if new_cqes_len < new_cqes_stack.len() {
+                            new_cqes_stack[new_cqes_len] = cqe;
+                            new_cqes_len += 1;
+                        } else {
+                            new_cqes_heap.push(cqe);
+                        }
+                    }
+                    let mut rs = lock_unpoisoned(&ring_state);
+                    rs.ready_cqes
+                        .extend(new_cqes_stack[..new_cqes_len].iter().copied());
+                    if !new_cqes_heap.is_empty() {
+                        rs.ready_cqes.extend(new_cqes_heap);
                     }
                 }
 
-                let need_block = {
+                let (need_block, has_non_io_pending, ready_ok_or_done) = {
                     let rs = lock_unpoisoned(&ring_state);
-                    if rs.pending.is_empty() && rs.completed_io.is_empty() {
+                    let non_io = rs.pending.iter().any(|op| {
+                        !matches!(
+                            op,
+                            PendingGuestSqe::AsyncIo { .. } | PendingGuestSqe::BlockingIo { .. }
+                        )
+                    });
+                    let done = (rs.pending.is_empty() && rs.completed_io.is_empty())
+                        || rs.ready_cqes.len() >= min_complete;
+                    let nb = if rs.pending.is_empty() && rs.completed_io.is_empty() {
                         false
                     } else {
                         rs.ready_cqes.len() < min_complete
-                    }
+                    };
+                    (nb, non_io, done)
                 };
+
+                // Fast exit when no IPC/Timer pending ops need polling and we don't need to block.
+                if !has_non_io_pending && (!need_block || ready_ok_or_done) {
+                    break;
+                }
+                // If we only have worker-local AsyncIo pending and still need more CQEs,
+                // loop straight back to the solo direct-wait fast path when eligible!
+                if !has_non_io_pending && solo_waited {
+                    continue;
+                }
 
                 // If `min_complete == 0`, still do a single non-blocking poll of any
                 // previously armed persistent SQEs so ready completions surface immediately!
@@ -1239,26 +1329,41 @@ pub(super) fn register_kernel_abi(
                 }
             }
 
-            // 3. Reap up to `cq_cap` ready CQEs into guest linear memory.
-            let mut to_write = Vec::new();
-            {
+            // 3. Reap up to `cq_cap` ready CQEs into guest linear memory without heap
+            //    allocation for the common `<= 64` completion batch.
+            let mut stack_cqes = [0u8; 64 * std::mem::size_of::<GuestCqe>()];
+            let mut heap_cqes: Vec<u8> = Vec::new();
+            let count = {
                 let mut rs = lock_unpoisoned(&ring_state);
                 let count = rs.ready_cqes.len().min(cq_cap);
-                to_write.reserve(count);
-                for _ in 0..count {
-                    if let Some(cqe) = rs.ready_cqes.pop_front() {
-                        to_write.push(cqe);
+                if count <= 64 {
+                    for i in 0..count {
+                        let cqe = rs.ready_cqes.pop_front().expect("checked len");
+                        let off = i * std::mem::size_of::<GuestCqe>();
+                        stack_cqes[off..off + std::mem::size_of::<GuestCqe>()]
+                            .copy_from_slice(&cqe.to_le_bytes());
+                    }
+                } else {
+                    heap_cqes.reserve(count * std::mem::size_of::<GuestCqe>());
+                    for _ in 0..count {
+                        let cqe = rs.ready_cqes.pop_front().expect("checked len");
+                        heap_cqes.extend_from_slice(&cqe.to_le_bytes());
                     }
                 }
-            }
-            for (i, cqe) in to_write.iter().enumerate() {
-                let offset = cq_ptr + (i * std::mem::size_of::<GuestCqe>()) as u32;
-                if caller.write_bytes(offset, &cqe.to_le_bytes()).is_err() {
+                count
+            };
+            if count > 0 {
+                let bytes = if count <= 64 {
+                    &stack_cqes[..count * std::mem::size_of::<GuestCqe>()]
+                } else {
+                    &heap_cqes
+                };
+                if caller.write_bytes(cq_ptr, bytes).is_err() {
                     rets[0] = Val::I32(RING_EFAULT);
                     return Ok(());
                 }
             }
-            rets[0] = Val::I32(to_write.len() as i32);
+            rets[0] = Val::I32(count as i32);
             Ok(())
         },
     );
