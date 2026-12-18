@@ -164,6 +164,11 @@ impl NodeDomain {
         spec.caps = caps;
         spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
         spec.log_sink = Some(cfg.log_sink);
+        // Node.js-style CLI sessions routinely compile large user JS files (e.g.
+        // WPT `testharness.js` or bundled libraries) whose inline-IC WASM output
+        // exceeds the conservative micro-domain kernel defaults.
+        spec.max_dynamic_module_bytes = 16 * 1024 * 1024;
+        spec.max_dynamic_code_bytes = 64 * 1024 * 1024;
         if cfg.unlimited_logs {
             spec.max_log_total_bytes = usize::MAX;
             spec.max_log_entries = usize::MAX;

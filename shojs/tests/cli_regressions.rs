@@ -3280,3 +3280,35 @@ console.log('T5_REVIEW_10_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5_REVIEW_10_OK\n");
 }
+
+#[test]
+fn large_script_exceeding_1mib_dynamic_wasm_compiles_and_runs() {
+    let dir = TempDir::new("shojs_large_dyn");
+    let script = dir.path().join("large.js");
+    // 500 functions with inline property/array/length fast paths produce >1 MiB
+    // of dynamic WASM bytecode (previously rejected with RING_ELIMIT / status -4
+    // when DEFAULT_MAX_DYNAMIC_MODULE_BYTES was 1 MiB).
+    let mut src = String::with_capacity(64 * 1024);
+    for i in 0..500 {
+        src.push_str(&format!(
+            "function f{i}(a, b) {{ return a.x + b.y + a[0] + b.length + {i}; }}\n"
+        ));
+    }
+    src.push_str("const a = [1, 2]; a.x = 10; const b = [3, 4, 5]; b.y = 20;\n");
+    src.push_str("let total = 0;\n");
+    for i in 0..500 {
+        src.push_str(&format!("total += f{i}(a, b);\n"));
+    }
+    src.push_str("console.log(total);\n");
+    fs::write(&script, src).unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "large_script_exceeding_1mib_dynamic_wasm_compiles_and_runs failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Each f_i returns (10 + 20 + 1 + 3 + i) = 34 + i; sum_{i=0..499} (34 + i) = 500*34 + 499*500/2 = 141750.
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "141750\n");
+}
