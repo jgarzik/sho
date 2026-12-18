@@ -1734,12 +1734,13 @@ pub enum ObjectKind {
     Ordinary = 0,
     Array(JsArray) = 1,
     Function(JsFunction) = 2,
+    Map(Box<MapData>) = 3,
+    Set(Box<SetData>) = 4,
+    Promise(Box<PromiseData>) = 5,
     Error {
         name: SymId,
     },
     BoxedPrimitive(JsValue),
-    Map(Box<MapData>),
-    Set(Box<SetData>),
     WeakMap(Box<FxHashMap<WeakKey, JsValue>>),
     WeakSet(Box<FxHashSet<WeakKey>>),
     WeakRef(Option<WeakKey>),
@@ -1758,7 +1759,6 @@ pub enum ObjectKind {
     AsyncFrame(Box<AsyncFrameData>),
     AsyncGenerator(Box<AsyncGeneratorData>),
     AsyncFromSyncIterator(AsyncFromSyncIterData),
-    Promise(Box<PromiseData>),
     Proxy(Box<ProxyData>),
     Date(f64),
     ArrayBuffer(Box<ArrayBufferData>),
@@ -1795,15 +1795,16 @@ const _: () = {
 };
 
 /// Compile-time `wasm32` layout constants shared with compiled JS-to-WASM
-/// inline monomorphic property IC, dense array, `Math`, `JsEnv`, and
+/// inline polymorphic property IC, dense array, `Math`, `JsEnv`, and
 /// `call_indirect` fast paths (verified below by `const assert!`).
 pub const RT_OFF_IC_TABLE_PTR: u32 = 12;
 pub const RT_OFF_FAST_MATH_VALID: u32 = 16;
 pub const RT_OFF_CALL_DEPTH: u32 = 20;
 pub const RT_OFF_FAST_CALL_DISABLED: u32 = 24;
 pub const RT_OFF_GLOBAL_OBJ: u32 = 28;
-pub const RT_OFF_OBJECTS_PTR: u32 = 32;
-pub const RT_OFF_ENVS_PTR: u32 = 64;
+pub const RT_OFF_PROTO_EPOCH: u32 = 32;
+pub const RT_OFF_OBJECTS_PTR: u32 = 40;
+pub const RT_OFF_ENVS_PTR: u32 = 72;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;
@@ -1813,6 +1814,9 @@ pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
 pub const OBJ_OFF_KIND_TAG: u32 = 64;
 pub const OBJ_KIND_ARRAY: u32 = 1;
 pub const OBJ_KIND_FUNCTION: u32 = 2;
+/// Maximum `ObjectKind` discriminant eligible for prototype-chain property IC
+/// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5`).
+pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 5;
 pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
 pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
 pub const OBJ_OFF_FUNC_TAG: u32 = 72;
@@ -1821,8 +1825,24 @@ pub const OBJ_OFF_FN_SCRIPT_ID: u32 = 80;
 pub const OBJ_OFF_FN_TABLE_SLOT: u32 = 84;
 pub const OBJ_OFF_FN_ENV_RAW: u32 = 88;
 pub const OBJ_OFF_FN_FLAGS: u32 = 100;
+pub const OBJ_OFF_PROTO_RAW: u32 = 104;
 pub const ENV_SLOT_SHIFT: u32 = 6; // 64-byte EnvArenaSlot stride
 pub const ENV_OFF_SLOTS_PTR: u32 = 0;
+pub const FAST_IC_STRIDE: u32 = 72;
+pub const FAST_IC_ENTRY_STRIDE: u32 = 16;
+pub const FAST_IC_ENTRIES_BYTES: u32 = 64;
+pub const FAST_IC_OFF_SHAPE: u32 = 0;
+pub const FAST_IC_OFF_PROTO_REF: u32 = 4;
+pub const FAST_IC_OFF_HOLDER_REF: u32 = 8;
+pub const FAST_IC_OFF_SLOT_KIND: u32 = 12;
+pub const FAST_IC_OFF_PROTO_EPOCH: u32 = 64;
+/// High bit set on `FastIcEntry::shape` for prototype-chain entries so Entry 0
+/// own-data checks (`obj.shape == entry0.shape`) never match proto entries
+/// without loading `slot_kind` first.
+pub const FAST_IC_SHAPE_PROTO_BIT: u32 = 0x8000_0000;
+pub const FAST_IC_KIND_OWN_DATA: u32 = 0;
+pub const FAST_IC_KIND_PROTO_DATA: u32 = 1;
+pub const FAST_IC_KIND_PROTO_GETTER: u32 = 2;
 
 /// Maximum own property slots stored inline inside [`JsObject`] without a
 /// separate heap allocation. Covers small object literals (`{ a, b, c }`,
@@ -2056,7 +2076,10 @@ pub struct JsObject {
     pub frozen_elements: bool,
     pub slots: PropSlots,
     pub kind: ObjectKind,
-    pub proto: Option<GcRef>,
+    /// Direct prototype object handle (`u32::MAX` for `null` prototype), stored
+    /// as a raw `u32` so inline prototype-chain property ICs can verify it in
+    /// one `i32.load`.
+    pub proto_raw: u32,
     pub dict: Option<Box<DictProps>>,
     pub private_slots: Option<Box<PrivateStorage>>,
     /// True once any canonical array-index property has been defined on this object.
@@ -2096,6 +2119,7 @@ const _: () = {
     assert!(fn_base + offset_of!(CompiledFnData, table_slot) == OBJ_OFF_FN_TABLE_SLOT as usize);
     assert!(fn_base + offset_of!(CompiledFnData, env_raw) == OBJ_OFF_FN_ENV_RAW as usize);
     assert!(fn_base + offset_of!(CompiledFnData, flags) == OBJ_OFF_FN_FLAGS as usize);
+    assert!(offset_of!(JsObject, proto_raw) == OBJ_OFF_PROTO_RAW as usize);
     assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<JsEnv>() <= (1usize << ENV_SLOT_SHIFT));
@@ -2108,6 +2132,20 @@ const _: () = {
 };
 
 impl JsObject {
+    #[inline]
+    pub fn proto(&self) -> Option<GcRef> {
+        if self.proto_raw == u32::MAX {
+            None
+        } else {
+            Some(GcRef(self.proto_raw))
+        }
+    }
+
+    #[inline]
+    pub fn set_proto_raw(&mut self, proto: Option<GcRef>) {
+        self.proto_raw = proto.map_or(u32::MAX, |p| p.0);
+    }
+
     pub fn new_ordinary(proto: Option<GcRef>) -> Self {
         Self {
             shape: ShapeTable::EMPTY,
@@ -2117,7 +2155,7 @@ impl JsObject {
             frozen_elements: false,
             slots: PropSlots::new(),
             kind: ObjectKind::Ordinary,
-            proto,
+            proto_raw: proto.map_or(u32::MAX, |p| p.0),
             dict: None,
             private_slots: None,
             has_index_props: false,
@@ -2135,7 +2173,7 @@ impl JsObject {
             frozen_elements: false,
             slots: PropSlots::new(),
             kind: ObjectKind::Array(JsArray::from(elems)),
-            proto,
+            proto_raw: proto.map_or(u32::MAX, |p| p.0),
             dict: None,
             private_slots: None,
             has_index_props: false,
@@ -2153,7 +2191,7 @@ impl JsObject {
             frozen_elements: false,
             slots: PropSlots::new(),
             kind: ObjectKind::Function(func),
-            proto,
+            proto_raw: proto.map_or(u32::MAX, |p| p.0),
             dict: None,
             private_slots: None,
             has_index_props: false,
@@ -2820,7 +2858,7 @@ impl Heap {
             }
             _ => {}
         }
-        if let Some(p) = obj.proto {
+        if let Some(p) = obj.proto() {
             let p_obj = self.objects.get_mut(p);
             if !p_obj.is_proto {
                 p_obj.is_proto = true;
@@ -3004,7 +3042,7 @@ impl Heap {
                     }
                     MarkWork::Object(r) => {
                         if let Some(obj) = self.objects.get_opt(r) {
-                            if let Some(p) = obj.proto {
+                            if let Some(p) = obj.proto() {
                                 children.push(GcRoot::Object(p));
                             }
                             for &v in &obj.slots {

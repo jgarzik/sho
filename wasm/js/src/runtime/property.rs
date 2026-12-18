@@ -467,7 +467,7 @@ impl Runtime {
             }
             let (prop_opt, proto) = {
                 let o = self.heap.get_object(obj_ref);
-                (o.lookup_prop(&self.shapes, key), o.proto)
+                (o.lookup_prop(&self.shapes, key), o.proto())
             };
             if let Some(prop) = prop_opt {
                 let slot = self.heap.get_object(obj_ref).slots[prop.slot as usize];
@@ -486,7 +486,7 @@ impl Runtime {
                 return Ok(match self.prototype_for_value(receiver) {
                     Some(p) => {
                         if let Some(recv_ref) = receiver.as_object_ref() {
-                            match self.heap.get_object(recv_ref).proto {
+                            match self.heap.get_object(recv_ref).proto() {
                                 Some(rp) => JsValue::from_object(rp),
                                 None => JsValue::NULL,
                             }
@@ -791,7 +791,7 @@ impl Runtime {
         }
 
         // Check prototype chain for inherited setters, Proxy traps, or non-writable data properties.
-        let mut cur = self.heap.get_object(obj_ref).proto;
+        let mut cur = self.heap.get_object(obj_ref).proto();
         let mut hops = 0usize;
         while let Some(proto_ref) = cur {
             if hops > 512 {
@@ -850,7 +850,7 @@ impl Runtime {
             }
             let (prop_opt, next_proto) = {
                 let o = self.heap.get_object(proto_ref);
-                (o.lookup_prop(&self.shapes, key), o.proto)
+                (o.lookup_prop(&self.shapes, key), o.proto())
             };
             if let Some(prop) = prop_opt {
                 let slot = self.heap.get_object(proto_ref).slots[prop.slot as usize];
@@ -1209,7 +1209,7 @@ impl Runtime {
             if self.has_own_property(r, key) {
                 return true;
             }
-            cur = self.heap.get_object(r).proto;
+            cur = self.heap.get_object(r).proto();
         }
         false
     }
@@ -1452,7 +1452,7 @@ impl Runtime {
             self.throw_type_error("Function has non-object prototype in instanceof check");
             return Err(JsThrow);
         };
-        let mut cur = self.heap.get_object(lhs_ref).proto;
+        let mut cur = self.heap.get_object(lhs_ref).proto();
         let mut hops = 0usize;
         while let Some(p) = cur {
             if p == target_proto {
@@ -1462,7 +1462,7 @@ impl Runtime {
                 break;
             }
             hops += 1;
-            cur = self.heap.get_object(p).proto;
+            cur = self.heap.get_object(p).proto();
         }
         Ok(false)
     }
@@ -1510,7 +1510,7 @@ impl Runtime {
                 return false;
             }
             hops += 1;
-            cur = self.heap.get_object(p).proto;
+            cur = self.heap.get_object(p).proto();
         }
         false
     }
@@ -1526,7 +1526,7 @@ impl Runtime {
                 return true;
             }
             hops += 1;
-            cur = self.heap.get_object(p).proto;
+            cur = self.heap.get_object(p).proto();
         }
         false
     }

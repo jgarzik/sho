@@ -1085,7 +1085,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     pub(super) fn emit_get_prop_ic_val(&mut self, obj_val: u32, sym: SymRef, res_loc: u32) {
         let ic = self.mc.alloc_prop_ic();
         self.used_prop_ic = true;
-        let ic_off = ic * 8;
+        let ic_off = ic * crate::gc::FAST_IC_STRIDE;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
         let f = self.mc.import_fn_sig(
             "js_rt_get_prop_ic",
@@ -1110,6 +1110,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(TAG_OBJECT as i32);
         self.body.i32_eq();
         self.body.if_void();
+        self.wasm_depth += 1;
 
         // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + ((obj_val as i32) << OBJ_SLOT_SHIFT)`.
         self.body.local_get(P_RT);
@@ -1138,11 +1139,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.end();
         }
 
-        // 3. `obj.shape == mono_ic[ic].shape && obj.kind_tag == 0 (Ordinary)`.
+        // 3. Monomorphic Entry 0 own-data hit (proto entries set high bit on shape):
+        //    `obj.shape == fast_ic[ic].entries[0].shape && obj.kind_tag == 0`.
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.local_get(self.l_ic_base);
-        self.body.i32_load(2, ic_off);
+        self.body.i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SHAPE);
         self.body.i32_eq();
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
@@ -1150,7 +1152,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Hit: load `slots[mono_ic[ic].slot]` straight into `res_loc`.
+        // 4. Hit: load `slots[slot]` straight into `res_loc`.
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
         self.body.local_tee(self.l_tmp_i32_b);
@@ -1160,16 +1162,49 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_tmp_i32_b);
         self.body.select();
         self.body.local_get(self.l_ic_base);
-        self.body.i32_load(2, ic_off + 4);
+        self.body
+            .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
         self.body.i32_const(3);
         self.body.i32_shl();
         self.body.i32_add();
         self.body.i64_load(3, 0);
         self.body.local_set(res_loc);
         self.body.br(2);
+        self.body.end();
 
-        self.body.end();
-        self.body.end();
+        // 4b. Polymorphic / prototype-chain / compiled-getter helper.
+        if !self.is_suspendable() {
+            let poly_fn = self.mc.ensure_ic_get_poly();
+            let mark_poly = self.save_temps();
+            let obj_slot = self.alloc_slot();
+            let dst_slot = self.alloc_slot();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(obj_val);
+            self.body.i64_store(3, obj_slot * 8);
+            self.body.local_get(P_RT);
+            self.body.local_get(self.l_ic_base);
+            self.body.i32_const(ic_off as i32);
+            self.body.i32_add();
+            self.emit_abs_slot(obj_slot);
+            self.emit_abs_slot(dst_slot);
+            self.body.call_defined(poly_fn);
+            self.body.local_tee(self.l_tmp_i32_b);
+            self.body.i32_eqz();
+            self.body.if_void();
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, dst_slot * 8);
+            self.body.local_set(res_loc);
+            self.body.br(2); // exits inner if (0), outer if (1), $done (2)
+            self.body.end();
+            self.body.local_get(self.l_tmp_i32_b);
+            self.body.i32_const(1);
+            self.body.i32_eq();
+            self.emit_check_throw();
+            self.restore_temps(mark_poly);
+        }
+
+        self.body.end(); // outer if
+        self.wasm_depth -= 1;
 
         // 5. Cold miss path: materialize shadow slots on demand.
         let mark = self.save_temps();
@@ -1197,7 +1232,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     pub(super) fn emit_set_prop_ic_val(&mut self, obj_val: u32, sym: SymRef, val_loc: u32) {
         let ic = self.mc.alloc_prop_ic();
         self.used_prop_ic = true;
-        let ic_off = ic * 8;
+        let ic_off = ic * crate::gc::FAST_IC_STRIDE;
         let ic_packed = ((self.mc.script_id as u64) << 32) | (ic as u64);
         let strict_hi = if self.is_strict { 1u64 << 32 } else { 0u64 };
         let f = self.mc.import_fn_sig(
@@ -1234,10 +1269,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_add();
         self.body.local_tee(self.l_tmp_i32_a);
 
-        // 3. `obj.shape == mono_ic[ic].shape && (obj.kind_tag | obj.is_proto) == 0`.
+        // 3. Monomorphic Entry 0 own-writable hit (proto entries set high bit on shape).
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.local_get(self.l_ic_base);
-        self.body.i32_load(2, ic_off);
+        self.body.i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SHAPE);
         self.body.i32_eq();
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
@@ -1248,7 +1283,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         self.body.if_void();
 
-        // 4. Hit: store `val_loc` straight into `slots[mono_ic[ic].slot]`.
+        // 4. Hit: store `val_loc` straight into `slots[slot]`.
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
         self.body.local_tee(self.l_tmp_i32_b);
@@ -1258,15 +1293,40 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_tmp_i32_b);
         self.body.select();
         self.body.local_get(self.l_ic_base);
-        self.body.i32_load(2, ic_off + 4);
+        self.body
+            .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
         self.body.i32_const(3);
         self.body.i32_shl();
         self.body.i32_add();
         self.body.local_get(val_loc);
         self.body.i64_store(3, 0);
         self.body.br(2);
-
         self.body.end();
+
+        // 4b. Polymorphic own-writable SET helper.
+        if !self.is_suspendable() {
+            let poly_fn = self.mc.ensure_ic_set_poly();
+            let mark_poly = self.save_temps();
+            let obj_slot = self.alloc_slot();
+            let val_slot = self.alloc_slot();
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(obj_val);
+            self.body.i64_store(3, obj_slot * 8);
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(val_loc);
+            self.body.i64_store(3, val_slot * 8);
+            self.body.local_get(P_RT);
+            self.body.local_get(self.l_ic_base);
+            self.body.i32_const(ic_off as i32);
+            self.body.i32_add();
+            self.emit_abs_slot(obj_slot);
+            self.emit_abs_slot(val_slot);
+            self.body.call_defined(poly_fn);
+            self.body.i32_eqz();
+            self.body.br_if(1);
+            self.restore_temps(mark_poly);
+        }
+
         self.body.end();
 
         // 5. Cold miss path.

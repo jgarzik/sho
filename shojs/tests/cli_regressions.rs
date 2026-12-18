@@ -2494,3 +2494,145 @@ console.log('T5D_CALL_ENV_OK');
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5D_CALL_ENV_OK\n");
 }
+
+#[test]
+fn track5e_polymorphic_proto_and_getter_ic_invariants() {
+    let dir = TempDir::new("shojs_t5e");
+    let script = dir.path().join("t5e_poly_ic.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require('node:assert');
+
+// 1. 4-shape polymorphic own GET/SET + 5th shape eviction round-trip.
+const shapes = [
+  { x: 1 },
+  { a: 0, x: 2 },
+  { a: 0, b: 0, x: 3 },
+  { a: 0, b: 0, c: 0, x: 4 },
+  { a: 0, b: 0, c: 0, d: 0, x: 5 },
+];
+function readX(o) { return o.x; }
+function writeX(o, v) { o.x = v; }
+for (let r = 0; r < 50; r++) {
+  for (let i = 0; i < 4; i++) {
+    writeX(shapes[i], r + i);
+    assert.strictEqual(readX(shapes[i]), r + i);
+  }
+}
+// 5th shape forces eviction & re-population cleanly.
+writeX(shapes[4], 999);
+assert.strictEqual(readX(shapes[4]), 999);
+assert.strictEqual(readX(shapes[0]), 49);
+
+// 2. Prototype-chain inherited data + multi-hop + compiled getter across 4 shapes.
+class Base {
+  constructor(x) { this.x = x; }
+  get val() { return this.x * 10 + 1; }
+  step(k) { return this.val + k; }
+}
+class Child extends Base {}
+const poly = [
+  new Base(1),
+  new Child(2),
+  { a: 1, x: 3, __proto__: Base.prototype },
+  { a: 1, b: 2, x: 4, __proto__: Child.prototype },
+];
+let sum = 0;
+for (let i = 0; i < 200; i++) {
+  const o = poly[i & 3];
+  sum += o.step(i & 7);
+}
+assert.strictEqual(sum, 200 * (26) + 200 * 3.5);
+
+// 3. Getter exception unwinding restores call_depth & shadow.sp cleanly.
+let shouldThrow = false;
+const ThrowProto = {
+  get boom() {
+    if (shouldThrow) throw new RangeError('getter_boom');
+    return this.v + 5;
+  },
+};
+const tp = { v: 10, __proto__: ThrowProto };
+function readBoom(o) { return o.boom; }
+for (let i = 0; i < 20; i++) assert.strictEqual(readBoom(tp), 15);
+shouldThrow = true;
+for (let i = 0; i < 200; i++) {
+  assert.throws(() => readBoom(tp), RangeError);
+}
+shouldThrow = false;
+assert.strictEqual(readBoom(tp), 15);
+
+// 4. Getter deleting itself from prototype and triggering GC mid-body (GC rooting!).
+const SelfDelProto = {};
+Object.defineProperty(SelfDelProto, 'selfDel', {
+  configurable: true,
+  get() {
+    const captured = 'alive_' + this.id;
+    delete SelfDelProto.selfDel;
+    for (let i = 0; i < 3000; i++) { const tmp = { a: i, s: 'gc_' + i }; }
+    return captured;
+  },
+});
+const sdObj = { id: 77, __proto__: SelfDelProto };
+function readSelfDel(o) { return o.selfDel; }
+// Warm up first with a non-deleting proto, then test live deletion + GC.
+const WarmProto = { get selfDel() { return 'warm_' + this.id; } };
+const wObj = { id: 1, __proto__: WarmProto };
+for (let i = 0; i < 10; i++) assert.strictEqual(readSelfDel(wObj), 'warm_1');
+assert.strictEqual(readSelfDel(sdObj), 'alive_77');
+assert.strictEqual(readSelfDel(sdObj), undefined);
+
+// 5. Prototype mutation, getter redefinition, instance shadowing, and setPrototypeOf invalidation.
+const MutProto = { tag: 'v1', get dyn() { return 'g1'; } };
+const AltProto = { tag: 'alt', get dyn() { return 'g_alt'; } };
+const mo = { id: 1, __proto__: MutProto };
+function getTag(o) { return o.tag; }
+function getDyn(o) { return o.dyn; }
+for (let i = 0; i < 10; i++) {
+  assert.strictEqual(getTag(mo), 'v1');
+  assert.strictEqual(getDyn(mo), 'g1');
+}
+MutProto.tag = 'v2';
+assert.strictEqual(getTag(mo), 'v2');
+Object.defineProperty(MutProto, 'dyn', { configurable: true, get() { return 'g2'; } });
+assert.strictEqual(getDyn(mo), 'g2');
+Object.setPrototypeOf(mo, AltProto);
+assert.strictEqual(getTag(mo), 'alt');
+assert.strictEqual(getDyn(mo), 'g_alt');
+mo.tag = 'own_shadow';
+assert.strictEqual(getTag(mo), 'own_shadow');
+
+// 6. Null-proto objects, dictionary-mode objects (>64 props), and Proxy receivers.
+const nullObj = Object.create(null);
+nullObj.tag = 'null_proto';
+assert.strictEqual(getTag(nullObj), 'null_proto');
+
+const dictObj = {};
+for (let i = 0; i < 80; i++) dictObj['k' + i] = i;
+dictObj.tag = 'dict_val';
+assert.strictEqual(getTag(dictObj), 'dict_val');
+dictObj.tag = 'dict_val2';
+assert.strictEqual(getTag(dictObj), 'dict_val2');
+
+let proxyGets = 0;
+const prox = new Proxy(mo, {
+  get(t, p, r) { proxyGets++; return Reflect.get(t, p, r); },
+});
+assert.strictEqual(getTag(prox), 'own_shadow');
+assert.strictEqual(proxyGets, 1);
+
+console.log('T5E_POLY_IC_OK');
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "track5e_polymorphic_proto_and_getter_ic_invariants failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "T5E_POLY_IC_OK\n");
+}

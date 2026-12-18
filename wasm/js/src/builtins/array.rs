@@ -1566,7 +1566,7 @@ fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
 /// chains this completes in two pointer dereferences with zero allocations.
 #[inline]
 fn proto_chain_has_indexed_or_exotic(rt: &Runtime, obj_ref: GcRef) -> bool {
-    let mut cur = rt.heap.get_object(obj_ref).proto;
+    let mut cur = rt.heap.get_object(obj_ref).proto();
     let mut hops = 0usize;
     while let Some(r) = cur {
         if hops > 512 {
@@ -1585,7 +1585,7 @@ fn proto_chain_has_indexed_or_exotic(rt: &Runtime, obj_ref: GcRef) -> bool {
             ObjectKind::BoxedPrimitive(inner) if inner.is_string() => return true,
             _ => {}
         }
-        cur = o.proto;
+        cur = o.proto();
     }
     false
 }
@@ -1594,7 +1594,7 @@ fn proto_chain_has_indexed_or_exotic(rt: &Runtime, obj_ref: GcRef) -> bool {
 /// (which could intercept `HasProperty` for keys never yet interned).
 #[inline]
 fn proto_chain_has_proxy_or_host(rt: &Runtime, obj_ref: GcRef) -> bool {
-    let mut cur = rt.heap.get_object(obj_ref).proto;
+    let mut cur = rt.heap.get_object(obj_ref).proto();
     let mut hops = 0usize;
     while let Some(r) = cur {
         if hops > 512 {
@@ -1605,7 +1605,7 @@ fn proto_chain_has_proxy_or_host(rt: &Runtime, obj_ref: GcRef) -> bool {
         if matches!(o.kind, ObjectKind::Proxy(_) | ObjectKind::HostObject(_)) {
             return true;
         }
-        cur = o.proto;
+        cur = o.proto();
     }
     false
 }

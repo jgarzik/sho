@@ -64,7 +64,7 @@ pub(super) fn b_vm_run_in_context(
 
     let mut rt = rt.shadow_scope();
     let saved_global = rt.global_obj;
-    let orig_proto = rt.heap.get_object(sandbox_ref).proto;
+    let orig_proto = rt.heap.get_object(sandbox_ref).proto();
     // Root `sandbox_val`, `saved_global`, `orig_proto`, and every GC-managed
     // binding in both `saved_lex` and `ctx_lex` BEFORE any allocation or swap
     // so GC cannot collect them while `global_obj`/`global_lex`/`proto` change.

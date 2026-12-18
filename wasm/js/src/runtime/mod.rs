@@ -142,22 +142,131 @@ impl PropIc {
     }
 }
 
-/// Compact 8-byte monomorphic property inline cache entry read directly by
-/// inline compiled JS-to-WASM property GET/SET fast paths.
+/// Single 16-byte entry in a 4-way inline property cache read directly by
+/// compiled JS-to-WASM property GET/SET fast paths and `$__ic_{get,set}_poly`.
+///
+/// `slot_kind` encodes `(kind << 16) | slot`:
+/// - `FAST_IC_KIND_OWN_DATA` (`0`): own non-accessor data property on
+///   `ObjectKind::Ordinary` receiver matching `shape` (for SET, also `!is_proto`).
+/// - `FAST_IC_KIND_PROTO_DATA` (`1`): inherited non-accessor data property on
+///   `GcRef(holder_ref)` at `holder.slots[slot]` when `ic.proto_epoch == rt.proto_epoch`,
+///   `obj.kind_tag <= OBJ_KIND_MAX_PROTO_CACHEABLE`, `obj.shape == shape`, and
+///   `obj.proto_raw == proto_ref`.
+/// - `FAST_IC_KIND_PROTO_GETTER` (`2`): inherited compiled JS getter function
+///   `GcRef(holder_ref)` with the same receiver/prototype/epoch guard.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct MonoIc {
+pub struct FastIcEntry {
     pub shape: u32,
-    pub slot: u32,
+    pub proto_ref: u32,
+    pub holder_ref: u32,
+    pub slot_kind: u32,
 }
 
-impl Default for MonoIc {
+impl Default for FastIcEntry {
     #[inline]
     fn default() -> Self {
         Self {
             shape: PROP_IC_EMPTY_SHAPE,
-            slot: 0,
+            proto_ref: PROP_IC_NO_PROTO,
+            holder_ref: PROP_IC_NO_HOLDER,
+            slot_kind: 0,
         }
+    }
+}
+
+/// Fixed-address 72-byte 4-way inline property cache site indexed directly
+/// from compiled JS-to-WASM code (allocated once per script, never resized).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastIc {
+    pub entries: [FastIcEntry; 4],
+    pub proto_epoch: u32,
+    pub next_evict: u32,
+}
+
+impl Default for FastIc {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            entries: [FastIcEntry::default(); 4],
+            proto_epoch: 0,
+            next_evict: 0,
+        }
+    }
+}
+
+impl FastIc {
+    #[inline]
+    pub fn insert_own(&mut self, shape: u32, slot: u32) {
+        if slot > u16::MAX as u32 || (shape & crate::gc::FAST_IC_SHAPE_PROTO_BIT) != 0 {
+            return;
+        }
+        let entry = FastIcEntry {
+            shape,
+            proto_ref: PROP_IC_NO_PROTO,
+            holder_ref: PROP_IC_NO_HOLDER,
+            slot_kind: slot,
+        };
+        for e in &mut self.entries {
+            if e.shape == shape {
+                *e = entry;
+                return;
+            }
+        }
+        for e in &mut self.entries {
+            if e.shape == PROP_IC_EMPTY_SHAPE {
+                *e = entry;
+                return;
+            }
+        }
+        let idx = (self.next_evict & 3) as usize;
+        self.entries[idx] = entry;
+        self.next_evict = self.next_evict.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn insert_proto(
+        &mut self,
+        epoch: u32,
+        shape: u32,
+        proto_ref: u32,
+        holder_ref: u32,
+        slot_kind: u32,
+    ) {
+        if (shape & crate::gc::FAST_IC_SHAPE_PROTO_BIT) != 0 {
+            return;
+        }
+        if self.proto_epoch != epoch {
+            for e in &mut self.entries {
+                if (e.shape & crate::gc::FAST_IC_SHAPE_PROTO_BIT) != 0 {
+                    *e = FastIcEntry::default();
+                }
+            }
+            self.proto_epoch = epoch;
+        }
+        let tagged_shape = shape | crate::gc::FAST_IC_SHAPE_PROTO_BIT;
+        let entry = FastIcEntry {
+            shape: tagged_shape,
+            proto_ref,
+            holder_ref,
+            slot_kind,
+        };
+        for e in &mut self.entries {
+            if e.shape == tagged_shape && e.proto_ref == proto_ref {
+                *e = entry;
+                return;
+            }
+        }
+        for e in &mut self.entries {
+            if e.shape == PROP_IC_EMPTY_SHAPE {
+                *e = entry;
+                return;
+            }
+        }
+        let idx = (self.next_evict & 3) as usize;
+        self.entries[idx] = entry;
+        self.next_evict = self.next_evict.wrapping_add(1);
     }
 }
 
@@ -174,9 +283,9 @@ pub struct CompiledScript {
     pub const_shapes: Vec<crate::value::ShapeId>,
     /// Per-site 4-way polymorphic property inline caches.
     pub prop_ics: Vec<PropIc>,
-    /// Fixed-address per-site monomorphic fast-path ICs indexed directly from
+    /// Fixed-address per-site 4-way fast-path ICs indexed directly from
     /// compiled JS-to-WASM code (allocated once per script, never resized).
-    pub mono_ics: Vec<MonoIc>,
+    pub fast_ics: Vec<FastIc>,
     /// Per-script GC-rooted BigInt literal pool (released automatically on unload).
     pub const_bigints: Vec<GcRef>,
     /// Per-script GC-rooted tagged template literal sites (cached frozen objects).
@@ -493,7 +602,13 @@ pub struct Runtime {
     pub fast_call_disabled: u32,
     /// Global object reference (offset 28 = `RT_OFF_GLOBAL_OBJ` on `wasm32`).
     pub global_obj: GcRef,
-    /// Kept at offset 32 (`RT_OFF_OBJECTS_PTR` = 32, `RT_OFF_ENVS_PTR` = 64)
+    /// Monotonic epoch bumped on prototype mutations, `setPrototypeOf`, and GC
+    /// sweeps to invalidate prototype-chain and shape-transition property ICs
+    /// (offset 32 = `RT_OFF_PROTO_EPOCH` on `wasm32`).
+    pub proto_epoch: u32,
+    /// Alignment pad keeping `heap` 8-byte aligned at offset 40 on `wasm32`.
+    _hdr_pad: u32,
+    /// Kept at offset 40 (`RT_OFF_OBJECTS_PTR` = 40, `RT_OFF_ENVS_PTR` = 72)
     /// so inline property ICs, array ops, `JsEnv`, and `call_indirect` fast
     /// paths index GC arenas directly.
     pub heap: Heap,
@@ -567,9 +682,6 @@ pub struct Runtime {
     gc_inhibit: u32,
     /// Monotonic counter allocating unique ES2022 class private brand IDs.
     pub next_private_brand: u32,
-    /// Monotonic epoch bumped on prototype mutations, `setPrototypeOf`, and GC
-    /// sweeps to invalidate prototype-chain and shape-transition property ICs.
-    pub proto_epoch: u32,
     /// ECMA-262 `[[KeptAlive]]` weak-ref targets kept strongly alive for the current turn.
     pub kept_objects: Vec<WeakKey>,
     /// Active ES2024 `Atomics.waitAsync` waiters for same-agent `Atomics.notify` wakeups.
@@ -651,10 +763,15 @@ const _: () = {
         offset_of!(Runtime, fast_call_disabled) == crate::gc::RT_OFF_FAST_CALL_DISABLED as usize
     );
     assert!(offset_of!(Runtime, global_obj) == crate::gc::RT_OFF_GLOBAL_OBJ as usize);
+    assert!(offset_of!(Runtime, proto_epoch) == crate::gc::RT_OFF_PROTO_EPOCH as usize);
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
-    assert!(std::mem::size_of::<MonoIc>() == 8);
-    assert!(offset_of!(MonoIc, shape) == 0);
-    assert!(offset_of!(MonoIc, slot) == 4);
+    assert!(std::mem::size_of::<FastIcEntry>() == crate::gc::FAST_IC_ENTRY_STRIDE as usize);
+    assert!(std::mem::size_of::<FastIc>() == crate::gc::FAST_IC_STRIDE as usize);
+    assert!(offset_of!(FastIcEntry, shape) == crate::gc::FAST_IC_OFF_SHAPE as usize);
+    assert!(offset_of!(FastIcEntry, proto_ref) == crate::gc::FAST_IC_OFF_PROTO_REF as usize);
+    assert!(offset_of!(FastIcEntry, holder_ref) == crate::gc::FAST_IC_OFF_HOLDER_REF as usize);
+    assert!(offset_of!(FastIcEntry, slot_kind) == crate::gc::FAST_IC_OFF_SLOT_KIND as usize);
+    assert!(offset_of!(FastIc, proto_epoch) == crate::gc::FAST_IC_OFF_PROTO_EPOCH as usize);
 };
 
 /// RAII guard that restores `Runtime::shadow` to its entry stack pointer on drop,
@@ -994,6 +1111,8 @@ impl Runtime {
             call_depth: 0,
             fast_call_disabled: 0,
             global_obj,
+            proto_epoch: 1,
+            _hdr_pad: 0,
             heap,
             shapes,
             interner,
@@ -1030,7 +1149,6 @@ impl Runtime {
             reentrant_shadow_realms: Vec::new(),
             gc_inhibit: 0,
             next_private_brand: 1,
-            proto_epoch: 1,
             kept_objects: Vec::new(),
             async_waiters: Vec::new(),
             wasm_externrefs: Vec::new(),
@@ -1691,7 +1809,7 @@ impl Runtime {
     }
 
     /// Installs `script` at `script_id` and updates `script_ic_ptrs` /
-    /// `fast_ic_ptrs` so inline compiled JS property ICs resolve its `mono_ics`.
+    /// `fast_ic_ptrs` so inline compiled JS property ICs resolve its `fast_ics`.
     pub fn register_script(&mut self, script_id: u32, script: CompiledScript) {
         let idx = script_id as usize;
         if self.scripts.len() <= idx {
@@ -1700,10 +1818,10 @@ impl Runtime {
         if self.script_ic_ptrs.len() <= idx {
             self.script_ic_ptrs.resize(idx + 1, 0);
         }
-        let ic_ptr = if script.mono_ics.is_empty() {
+        let ic_ptr = if script.fast_ics.is_empty() {
             0
         } else {
-            script.mono_ics.as_ptr() as usize as u32
+            script.fast_ics.as_ptr() as usize as u32
         };
         self.scripts[idx] = Some(script);
         self.script_ic_ptrs[idx] = ic_ptr;
@@ -1819,7 +1937,7 @@ impl Runtime {
         if let Some(p) = proto {
             self.heap.get_object_mut(p).is_proto = true;
         }
-        self.heap.get_object_mut(obj_ref).proto = proto;
+        self.heap.get_object_mut(obj_ref).set_proto_raw(proto);
         self.bump_proto_epoch();
     }
 
