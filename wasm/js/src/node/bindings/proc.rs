@@ -187,7 +187,7 @@ pub(super) fn b_proc_wait_async(
             user_data: 0,
             refed,
             multishot: false,
-            buf: Box::new([]),
+            buf: Vec::new(),
             aux_buf: Box::new([]),
             desc: Box::new([]),
             js_cb: cb,

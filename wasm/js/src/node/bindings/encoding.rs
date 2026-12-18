@@ -7,8 +7,8 @@ use crate::typed_array::typed_array_live_len;
 use crate::value::{JsResult, JsThrow, JsValue};
 
 use super::{
-    alloc_uint8_array, arg_f64, arg_str, arg_u32, extract_bytes, throw_msg_error, throw_sys_error,
-    write_into_js_bytes,
+    alloc_buffer, alloc_uint8_array, arg_f64, arg_str, arg_u32, borrow_js_bytes, extract_bytes,
+    js_buf_slice, throw_msg_error, throw_sys_error, write_into_js_bytes,
 };
 
 // ---------------------------------------------------------------------------
@@ -204,22 +204,200 @@ pub(super) fn b_decode_bytes(
     args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let bytes = extract_bytes(rt, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
-    let start = (arg_f64(rt, args, 1, 0.0)? as isize).max(0) as usize;
-    let end = if args.get(2).is_none_or(|v| v.is_undefined()) {
-        bytes.len()
-    } else {
-        (arg_f64(rt, args, 2, bytes.len() as f64)? as isize).max(0) as usize
-    };
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let enc = if args.get(3).is_none_or(|v| v.is_undefined()) {
         "utf8".to_owned()
     } else {
         arg_str(rt, args, 3)?
     };
-    let lo = start.min(bytes.len());
-    let hi = end.min(bytes.len()).max(lo);
+    let start_arg = (arg_f64(rt, args, 1, 0.0)? as isize).max(0) as usize;
+    let end_arg = if args.get(2).is_none_or(|v| v.is_undefined()) {
+        None
+    } else {
+        Some((arg_f64(rt, args, 2, 0.0)? as isize).max(0) as usize)
+    };
+    if let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) {
+        let len = base_end - base;
+        let lo = start_arg.min(len);
+        let hi = end_arg.unwrap_or(len).min(len).max(lo);
+        let slice = js_buf_slice(rt, buf_ref, base + lo, base + hi);
+        let s = decode_bytes_to_string(slice, &enc).map_err(|e| throw_msg_error(rt, e))?;
+        return Ok(rt.alloc_string(s));
+    }
+    let bytes = extract_bytes(rt, target)?;
+    let lo = start_arg.min(bytes.len());
+    let hi = end_arg.unwrap_or(bytes.len()).min(bytes.len()).max(lo);
     let s = decode_bytes_to_string(&bytes[lo..hi], &enc).map_err(|e| throw_msg_error(rt, e))?;
     Ok(rt.alloc_string(s))
+}
+
+#[inline]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    if nlen == 1 {
+        return haystack.iter().position(|&b| b == first);
+    }
+    let last_idx = nlen - 1;
+    let last = needle[last_idx];
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        // Fast scan for first byte, then check last byte before inner slice compare.
+        let rel = haystack[i..=limit].iter().position(|&b| b == first)?;
+        i += rel;
+        if haystack[i + last_idx] == last && haystack[i..i + nlen] == *needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn b_buf_index_of(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let raw_off = arg_f64(rt, args, 2, 0.0)? as isize;
+    let Some((buf_ref, base, base_end)) = borrow_js_bytes(rt, target) else {
+        return Ok(JsValue::from_i32(-1));
+    };
+    let len = base_end - base;
+    let start = if raw_off < 0 {
+        (len as isize + raw_off).max(0) as usize
+    } else {
+        raw_off as usize
+    };
+    if val.is_number() {
+        let needle = [(rt.to_number(val)? as i64 & 0xff) as u8];
+        if start >= len {
+            return Ok(JsValue::from_i32(-1));
+        }
+        let hay = js_buf_slice(rt, buf_ref, base + start, base_end);
+        let pos = find_bytes(hay, &needle).map_or(-1i32, |p| (start + p) as i32);
+        return Ok(JsValue::from_i32(pos));
+    }
+    if let Some(sref) = val.as_string_ref() {
+        let enc_is_default = args.get(3).is_none_or(|v| v.is_undefined());
+        if enc_is_default && let Some(ascii) = rt.heap.get_string(sref).as_ascii_str() {
+            let needle = ascii.as_bytes();
+            if needle.is_empty() {
+                return Ok(JsValue::from_i32(start.min(len) as i32));
+            }
+            if start > len || needle.len() > len - start {
+                return Ok(JsValue::from_i32(-1));
+            }
+            let hay = js_buf_slice(rt, buf_ref, base + start, base_end);
+            let pos = find_bytes(hay, needle).map_or(-1i32, |p| (start + p) as i32);
+            return Ok(JsValue::from_i32(pos));
+        }
+        let enc = if enc_is_default {
+            "utf8".to_owned()
+        } else {
+            arg_str(rt, args, 3)?
+        };
+        let s = rt.to_string_rust(val)?;
+        let needle = encode_string_bytes(&s, &enc).map_err(|e| throw_msg_error(rt, e))?;
+        if needle.is_empty() {
+            return Ok(JsValue::from_i32(start.min(len) as i32));
+        }
+        if start > len || needle.len() > len - start {
+            return Ok(JsValue::from_i32(-1));
+        }
+        let hay = js_buf_slice(rt, buf_ref, base + start, base_end);
+        let pos = find_bytes(hay, &needle).map_or(-1i32, |p| (start + p) as i32);
+        return Ok(JsValue::from_i32(pos));
+    }
+    if let Some((n_ref, n_base, n_end)) = borrow_js_bytes(rt, val) {
+        let nlen = n_end - n_base;
+        if nlen == 0 {
+            return Ok(JsValue::from_i32(start.min(len) as i32));
+        }
+        if start > len || nlen > len - start {
+            return Ok(JsValue::from_i32(-1));
+        }
+        let hay = js_buf_slice(rt, buf_ref, base + start, base_end);
+        let needle = js_buf_slice(rt, n_ref, n_base, n_end);
+        let pos = find_bytes(hay, needle).map_or(-1i32, |p| (start + p) as i32);
+        return Ok(JsValue::from_i32(pos));
+    }
+    Ok(JsValue::from_i32(-1))
+}
+
+pub(super) fn b_buf_alloc(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let size = arg_f64(rt, args, 0, 0.0)?;
+    if !size.is_finite() || size < 0.0 {
+        rt.throw_range_error("The value of \"size\" is out of range");
+        return Err(JsThrow);
+    }
+    let n = size as usize;
+    alloc_buffer(rt, vec![0u8; n])
+}
+
+pub(super) fn b_buf_concat(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let list_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(arr_ref) = list_val.as_object_ref() else {
+        rt.throw_type_error("The \"list\" argument must be an instance of Array");
+        return Err(JsThrow);
+    };
+    let elems: Vec<JsValue> = match &rt.heap.get_object(arr_ref).kind {
+        ObjectKind::Array(v) => v.to_vec(),
+        _ => {
+            rt.throw_type_error("The \"list\" argument must be an instance of Array");
+            return Err(JsThrow);
+        }
+    };
+    let mut slices = Vec::with_capacity(elems.len());
+    let mut sum = 0usize;
+    for item in elems {
+        if let Some((bref, lo, hi)) = borrow_js_bytes(rt, item) {
+            sum = sum.saturating_add(hi - lo);
+            slices.push((bref, lo, hi));
+        } else {
+            rt.throw_type_error(
+                "The \"list\" argument must contain Buffer or Uint8Array instances",
+            );
+            return Err(JsThrow);
+        }
+    }
+    let total = if args.get(1).is_none_or(|v| v.is_undefined()) {
+        sum
+    } else {
+        (arg_f64(rt, args, 1, sum as f64)? as isize).max(0) as usize
+    };
+    let mut out = vec![0u8; total];
+    let mut pos = 0usize;
+    for (bref, lo, hi) in slices {
+        if pos >= total {
+            break;
+        }
+        let avail = hi - lo;
+        let take = avail.min(total - pos);
+        let src = js_buf_slice(rt, bref, lo, lo + take);
+        out[pos..pos + take].copy_from_slice(src);
+        pos += take;
+    }
+    alloc_buffer(rt, out)
 }
 
 pub(super) fn b_random_bytes(

@@ -9,7 +9,7 @@ use crate::host::{
     OP_DNS_RESOLVE, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV,
     OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT, RING_OK, host_ring_submit_one,
 };
-use crate::node::{PendingAsyncOp, RingFd, submit_async_op};
+use crate::node::{PendingAsyncOp, RingFd, queue_fire_and_forget_sqe, submit_async_op};
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue};
 
@@ -265,7 +265,7 @@ pub(super) fn b_net_accept_start(
             user_data: 0,
             refed,
             multishot: true,
-            buf: Box::new([]),
+            buf: Vec::new(),
             aux_buf: Box::new([]),
             desc: Box::new([]),
             js_cb: cb,
@@ -306,7 +306,7 @@ pub(super) fn b_net_connect(
         return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
     }
     let fd = sock_cqe.aux;
-    let buf = addr_wire.into_boxed_slice();
+    let buf = addr_wire;
     let ptr = buf.as_ptr() as u32;
     let len = buf.len() as u32;
     let ud = submit_async_op(
@@ -351,7 +351,10 @@ pub(super) fn b_net_recv(
     let refed = args
         .get(3)
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
-    let mut buf = vec![0u8; max_len].into_boxed_slice();
+    let mut buf = rt
+        .node
+        .as_mut()
+        .map_or_else(|| vec![0u8; max_len], |n| n.take_read_buf(max_len));
     let ptr = buf.as_mut_ptr() as u32;
     let len = buf.len() as u32;
     let ud = submit_async_op(
@@ -387,9 +390,8 @@ pub(super) fn b_net_send(
     _: bool,
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
-    let data = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
+    let buf = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let buf = data.into_boxed_slice();
     let ptr = buf.as_ptr() as u32;
     let len = buf.len().min(MAX_IO_CHUNK_BYTES) as u32;
     let ud = submit_async_op(
@@ -443,7 +445,7 @@ pub(super) fn b_net_shutdown(
             user_data: 0,
             refed: false,
             multishot: false,
-            buf: Box::new([]),
+            buf: Vec::new(),
             aux_buf: Box::new([]),
             desc: Box::new([]),
             js_cb: cb,
@@ -492,23 +494,36 @@ pub(super) fn b_io_cancel(
     if ud == 0 {
         return Ok(JsValue::UNDEFINED);
     }
-    // Disarm the JS callback and unref the op WITHOUT dropping `op.buf` yet so
-    // any in-flight kernel `io_uring` completion cannot write into freed linear
-    // memory; `dispatch_async_cqe` reclaims `op` once the terminal CQE arrives.
-    if let Some(node) = rt.node.as_mut()
-        && let Some(op) = node.async_ops.get_mut(&ud)
-    {
-        op.refed = false;
-        op.multishot = false;
-        op.js_cb = JsValue::UNDEFINED;
-        op.js_aux = JsValue::UNDEFINED;
-        op.js_extra = JsValue::UNDEFINED;
+    if let Some(node) = rt.node.as_mut() {
+        // Fast path: if the SQE is still queued and has not been submitted to
+        // the host yet, drop it locally with zero ring syscall.
+        if let Some(pos) = node.queued_sqes.iter().position(|s| s.user_data == ud) {
+            node.queued_sqes.remove(pos);
+            if let Some(op) = node.async_ops.remove(&ud) {
+                node.recycle_read_buf(op.buf);
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
+        // Already submitted to host: disarm the JS callback and unref the op
+        // WITHOUT dropping `op.buf` yet so any in-flight kernel `io_uring`
+        // completion cannot write into freed linear memory; `dispatch_async_cqe`
+        // reclaims `op` once the terminal CQE arrives.
+        if let Some(op) = node.async_ops.get_mut(&ud) {
+            op.refed = false;
+            op.multishot = false;
+            op.js_cb = JsValue::UNDEFINED;
+            op.js_aux = JsValue::UNDEFINED;
+            op.js_extra = JsValue::UNDEFINED;
+        }
     }
-    let _ = host_ring_submit_one(GuestSqe {
-        opcode: OP_CANCEL,
-        arg: ud,
-        ..GuestSqe::default()
-    });
+    queue_fire_and_forget_sqe(
+        rt,
+        GuestSqe {
+            opcode: OP_CANCEL,
+            arg: ud,
+            ..GuestSqe::default()
+        },
+    );
     Ok(JsValue::UNDEFINED)
 }
 
@@ -538,7 +553,7 @@ pub(super) fn b_dns_resolve(
     let family = arg_u32(rt, args, 1, 0)? as u16; // 0=any, 1=IPv4, 2=IPv6
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let host_box = host.into_bytes().into_boxed_slice();
-    let mut out = vec![0u8; 4096].into_boxed_slice();
+    let mut out = vec![0u8; 4096];
     let mut desc = vec![0u8; 16].into_boxed_slice();
     desc[0..4].copy_from_slice(&(host_box.as_ptr() as u32).to_le_bytes());
     desc[4..8].copy_from_slice(&(host_box.len() as u32).to_le_bytes());

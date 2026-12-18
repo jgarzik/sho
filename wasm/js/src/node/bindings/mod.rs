@@ -12,12 +12,15 @@ mod proc;
 mod svc;
 mod vm;
 
-use encoding::{b_decode_bytes, b_encode_string, b_random_bytes, b_random_fill};
+use encoding::{
+    b_buf_alloc, b_buf_concat, b_buf_index_of, b_decode_bytes, b_encode_string, b_random_bytes,
+    b_random_fill,
+};
 use fs::{
     b_fs_close_sync, b_fs_fstat_sync, b_fs_fsync_sync, b_fs_mkdir_sync, b_fs_open_sync,
-    b_fs_read_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_sync, b_fs_rename_sync,
-    b_fs_stat_async, b_fs_stat_sync, b_fs_unlink_sync, b_fs_write_async, b_fs_write_file_sync,
-    b_fs_write_sync,
+    b_fs_read_async, b_fs_read_file_async, b_fs_read_file_sync, b_fs_read_sync, b_fs_readdir_sync,
+    b_fs_rename_sync, b_fs_stat_async, b_fs_stat_sync, b_fs_unlink_sync, b_fs_write_async,
+    b_fs_write_file_sync, b_fs_write_sync,
 };
 use net::{
     b_dns_resolve, b_io_cancel, b_io_set_ref, b_net_accept_start, b_net_addr, b_net_connect,
@@ -105,6 +108,80 @@ fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResul
     let ta_ref = rt.heap.alloc_object(ta_obj);
     rt.shadow.pop_to(saved);
     Ok(JsValue::from_object(ta_ref))
+}
+
+/// Zero-copy slice reference into a JS `TypedArray`, `DataView`, `ArrayBuffer`,
+/// or `SharedArrayBuffer` backing storage: `(buffer_gc_ref, start, end)`.
+pub(super) fn borrow_js_bytes(rt: &Runtime, val: JsValue) -> Option<(GcRef, usize, usize)> {
+    let r = val.as_object_ref()?;
+    match &rt.heap.get_object(r).kind {
+        ObjectKind::TypedArray(ta) => {
+            let ta = **ta;
+            let len = typed_array_live_len(&rt.heap, ta)?;
+            let byte_len = len * ta.kind.elem_size();
+            let start = ta.byte_offset;
+            let end = start + byte_len;
+            match &rt.heap.get_object(ta.buffer).kind {
+                ObjectKind::ArrayBuffer(ab) if !ab.detached && end <= ab.data.len() => {
+                    Some((ta.buffer, start, end))
+                }
+                ObjectKind::SharedArrayBuffer(sab) if end <= sab.data.len() => {
+                    Some((ta.buffer, start, end))
+                }
+                _ => None,
+            }
+        }
+        ObjectKind::DataView(dv) => {
+            let dv = **dv;
+            match &rt.heap.get_object(dv.buffer).kind {
+                ObjectKind::ArrayBuffer(ab) if !ab.detached => {
+                    let end = if dv.auto_length {
+                        ab.data.len()
+                    } else {
+                        (dv.byte_offset + dv.byte_length).min(ab.data.len())
+                    };
+                    Some((dv.buffer, dv.byte_offset.min(end), end))
+                }
+                ObjectKind::SharedArrayBuffer(sab) => {
+                    let end = if dv.auto_length {
+                        sab.data.len()
+                    } else {
+                        (dv.byte_offset + dv.byte_length).min(sab.data.len())
+                    };
+                    Some((dv.buffer, dv.byte_offset.min(end), end))
+                }
+                _ => None,
+            }
+        }
+        ObjectKind::ArrayBuffer(ab) if !ab.detached => Some((r, 0, ab.data.len())),
+        ObjectKind::SharedArrayBuffer(sab) => Some((r, 0, sab.data.len())),
+        _ => None,
+    }
+}
+
+/// Borrows the raw byte slice of `buf_ref` at `[start..end]`.
+#[inline]
+pub(super) fn js_buf_slice(rt: &Runtime, buf_ref: GcRef, start: usize, end: usize) -> &[u8] {
+    match &rt.heap.get_object(buf_ref).kind {
+        ObjectKind::ArrayBuffer(ab) => &ab.data[start..end],
+        ObjectKind::SharedArrayBuffer(sab) => &sab.data[start..end],
+        _ => &[],
+    }
+}
+
+/// Borrows a mutable byte slice of `buf_ref` at `[start..end]`.
+#[inline]
+pub(super) fn js_buf_slice_mut(
+    rt: &mut Runtime,
+    buf_ref: GcRef,
+    start: usize,
+    end: usize,
+) -> &mut [u8] {
+    match &mut rt.heap.get_object_mut(buf_ref).kind {
+        ObjectKind::ArrayBuffer(ab) => &mut ab.data[start..end],
+        ObjectKind::SharedArrayBuffer(sab) => &mut sab.data[start..end],
+        _ => &mut [],
+    }
 }
 
 /// Extracts a byte slice copy from a `TypedArray`, `DataView`, `ArrayBuffer`,
@@ -334,27 +411,19 @@ pub(super) fn set_prop(rt: &mut Runtime, obj: GcRef, name: &str, val: JsValue) {
 }
 
 pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<JsValue> {
-    let obj = rt.alloc_ordinary_object();
-    let r = obj.as_object_ref().unwrap();
+    let proto = rt
+        .node
+        .as_ref()
+        .and_then(|n| n.roots.get("statsProto").copied())
+        .and_then(|v| v.as_object_ref())
+        .unwrap_or(rt.intrinsics.object_proto);
+    let r = rt.alloc_object_with_proto(Some(proto));
+    let obj = JsValue::from_object(r);
     let saved = rt.shadow.sp();
     if rt.shadow.push(obj).is_none() {
         rt.throw_range_error("Maximum call stack size exceeded");
         return Err(JsThrow);
     }
-    set_prop(rt, r, "dev", JsValue::from_number(st.dev as f64));
-    set_prop(rt, r, "ino", JsValue::from_number(st.ino as f64));
-    set_prop(rt, r, "mode", JsValue::from_number(f64::from(st.mode)));
-    set_prop(rt, r, "nlink", JsValue::from_number(f64::from(st.nlink)));
-    set_prop(rt, r, "uid", JsValue::from_number(f64::from(st.uid)));
-    set_prop(rt, r, "gid", JsValue::from_number(f64::from(st.gid)));
-    set_prop(rt, r, "size", JsValue::from_number(st.size as f64));
-    set_prop(
-        rt,
-        r,
-        "blksize",
-        JsValue::from_number(f64::from(st.blksize)),
-    );
-    set_prop(rt, r, "blocks", JsValue::from_number(st.blocks as f64));
     let atime_ms = (st.atime_sec as f64) * 1000.0 + f64::from(st.atime_nsec) / 1e6;
     let mtime_ms = (st.mtime_sec as f64) * 1000.0 + f64::from(st.mtime_nsec) / 1e6;
     let btime_ms = if st.btime_sec > 0 {
@@ -362,10 +431,51 @@ pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<Js
     } else {
         mtime_ms
     };
-    set_prop(rt, r, "atimeMs", JsValue::from_number(atime_ms));
-    set_prop(rt, r, "mtimeMs", JsValue::from_number(mtime_ms));
-    set_prop(rt, r, "ctimeMs", JsValue::from_number(mtime_ms));
-    set_prop(rt, r, "birthtimeMs", JsValue::from_number(btime_ms));
+    // Build/reuse a single cached hidden-class shape for all 14 Stats fields
+    // so every statSync/fstatSync fills slots directly with zero interning/transitions.
+    let stats_shape = {
+        let mut s = crate::gc::ShapeTable::EMPTY;
+        for name in [
+            "dev",
+            "ino",
+            "mode",
+            "nlink",
+            "uid",
+            "gid",
+            "rdev",
+            "size",
+            "blksize",
+            "blocks",
+            "atimeMs",
+            "mtimeMs",
+            "ctimeMs",
+            "birthtimeMs",
+        ] {
+            let sym = rt.interner.intern(name);
+            let (next, _) = rt
+                .shapes
+                .transition_add(s, sym, PropertyAttrs::DATA_DEFAULT);
+            s = next;
+        }
+        s
+    };
+    let o = rt.heap.get_object_mut(r);
+    o.shape = stats_shape;
+    o.slots.resize(14, JsValue::UNDEFINED);
+    o.slots[0] = JsValue::from_number(st.dev as f64);
+    o.slots[1] = JsValue::from_number(st.ino as f64);
+    o.slots[2] = JsValue::from_number(f64::from(st.mode));
+    o.slots[3] = JsValue::from_number(f64::from(st.nlink));
+    o.slots[4] = JsValue::from_number(f64::from(st.uid));
+    o.slots[5] = JsValue::from_number(f64::from(st.gid));
+    o.slots[6] = JsValue::from_i32(0);
+    o.slots[7] = JsValue::from_number(st.size as f64);
+    o.slots[8] = JsValue::from_number(f64::from(st.blksize));
+    o.slots[9] = JsValue::from_number(st.blocks as f64);
+    o.slots[10] = JsValue::from_number(atime_ms);
+    o.slots[11] = JsValue::from_number(mtime_ms);
+    o.slots[12] = JsValue::from_number(mtime_ms);
+    o.slots[13] = JsValue::from_number(btime_ms);
     rt.shadow.pop_to(saved);
     Ok(obj)
 }
@@ -596,6 +706,10 @@ pub(super) fn on_async_read_cb(
     op: &mut PendingAsyncOp,
 ) -> JsResult<()> {
     if cqe.status < 0 {
+        let buf = std::mem::take(&mut op.buf);
+        if let Some(node) = rt.node.as_mut() {
+            node.recycle_read_buf(buf);
+        }
         return invoke_js_cb(
             rt,
             op.js_cb,
@@ -607,7 +721,28 @@ pub(super) fn on_async_read_cb(
         );
     }
     let n = (cqe.status as usize).min(op.buf.len());
-    let chunk = alloc_uint8_array(rt, op.buf[..n].to_vec())?;
+    let data = if n == 0 {
+        let buf = std::mem::take(&mut op.buf);
+        if let Some(node) = rt.node.as_mut() {
+            node.recycle_read_buf(buf);
+        }
+        Vec::new()
+    } else if n.saturating_mul(2) >= op.buf.capacity() {
+        // Zero-copy handoff: move the filled Vec directly into JS Buffer storage!
+        let mut buf = std::mem::take(&mut op.buf);
+        buf.truncate(n);
+        buf
+    } else {
+        // Small packet (e.g. 64 B ping-pong or small HTTP header): copy only `n`
+        // bytes so we don't pin a 64 KiB ArrayBuffer, and recycle `op.buf` to the pool!
+        let out = op.buf[..n].to_vec();
+        let buf = std::mem::take(&mut op.buf);
+        if let Some(node) = rt.node.as_mut() {
+            node.recycle_read_buf(buf);
+        }
+        out
+    };
+    let chunk = alloc_buffer(rt, data)?;
     invoke_js_cb(rt, op.js_cb, &[JsValue::from_i32(n as i32), chunk])
 }
 
@@ -1305,9 +1440,12 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "clearImmediate", b_clear_immediate, 1);
     register_binding_fn(rt, r, "setImmediateRef", b_set_immediate_ref, 2);
 
-    // Encoding / Random
+    // Encoding / Buffer / Random
     register_binding_fn(rt, r, "encodeString", b_encode_string, 2);
     register_binding_fn(rt, r, "decodeBytes", b_decode_bytes, 4);
+    register_binding_fn(rt, r, "bufIndexOf", b_buf_index_of, 4);
+    register_binding_fn(rt, r, "bufConcat", b_buf_concat, 2);
+    register_binding_fn(rt, r, "bufAlloc", b_buf_alloc, 1);
     register_binding_fn(rt, r, "randomBytes", b_random_bytes, 1);
     register_binding_fn(rt, r, "randomFill", b_random_fill, 3);
 
@@ -1328,6 +1466,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     register_binding_fn(rt, r, "fsRealpathSync", b_fs_realpath_sync, 1);
     register_binding_fn(rt, r, "fsIsDirWritable", b_fs_is_dir_writable, 1);
     register_binding_fn(rt, r, "fsReadAsync", b_fs_read_async, 5);
+    register_binding_fn(rt, r, "fsReadFileAsync", b_fs_read_file_async, 3);
     register_binding_fn(rt, r, "fsWriteAsync", b_fs_write_async, 4);
     register_binding_fn(rt, r, "fsStatAsync", b_fs_stat_async, 3);
 

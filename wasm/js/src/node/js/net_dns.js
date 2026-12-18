@@ -134,6 +134,7 @@
       super();
       this._fd = opts.fd || 0;
       this._recvUd = 0;
+      this._recvSize = 16384;
       this._refed = true;
       this._connecting = false;
       this._closed = false;
@@ -202,7 +203,8 @@
     unref() { this._refed = false; if (this._recvUd) b.ioSetRef(this._recvUd, false); return this; }
     _startRecv() {
       if (!this._fd || this._closed || this.destroyed || this._recvUd) return;
-      this._recvUd = b.netRecv(this._fd, 16384, (status, data, osErrno) => {
+      const reqSize = this._recvSize;
+      this._recvUd = b.netRecv(this._fd, reqSize, (status, data, osErrno) => {
         this._recvUd = 0;
         if (this._closed || this.destroyed) return;
         if (status < 0) {
@@ -217,9 +219,12 @@
           if (!this._allowHalfOpen) this.end();
           return;
         }
+        if (status >= reqSize && this._recvSize < 65536) {
+          this._recvSize = 65536;
+        }
         this._resetTimeout();
         this.bytesRead += status;
-        this.push(internal.wrapBuf(data));
+        this.push(data);
         if (!this._closed && !this.destroyed && !this._ended) {
           this._startRecv();
         }
@@ -277,8 +282,8 @@
             this._connecting = false;
             this._refreshAddrs();
             this._resetTimeout();
-            this.emit('connect');
-            this.emit('ready');
+            this._emit0('connect');
+            this._emit0('ready');
             this._startRecv();
             this._flushPending();
           });
@@ -465,7 +470,7 @@
           return;
         }
         const sock = new Socket({ fd: clientFd, allowHalfOpen: this._opts.allowHalfOpen });
-        this.emit('connection', sock);
+        this._emit1('connection', sock);
         if (!more && this.listening && this._fd) {
           this._armAccept();
         }

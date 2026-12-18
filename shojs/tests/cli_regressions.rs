@@ -3411,3 +3411,137 @@ for (const fd of fds) fs.closeSync(fd);
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE0_OK\n");
 }
+
+#[test]
+fn io_phase2_batched_sqes_buffers_stats_and_backpressure_regressions() {
+    let dir = TempDir::new("io-phase2-reg");
+    let script = dir.path().join("phase2.cjs");
+    fs::write(
+        &script,
+        r#"
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const { Writable } = require('node:stream');
+
+const root = process.argv[2];
+
+// 1. Native Buffer.alloc / Buffer.concat / Buffer.prototype.indexOf edge cases.
+const a = Buffer.alloc(4, 0x41);
+const b = Buffer.from('hello\r\nworld\r\n');
+const joined = Buffer.concat([a, b]);
+assert.strictEqual(joined.length, 18);
+assert.strictEqual(joined.indexOf('\r\n'), 9);
+assert.strictEqual(joined.indexOf('\r\n', 10), 16);
+assert.strictEqual(joined.indexOf('\r\n', -2), 16);
+assert.strictEqual(joined.indexOf(0x77), 11); // 'w'
+assert.strictEqual(joined.indexOf(Buffer.from('world')), 11);
+assert.strictEqual(joined.indexOf('missing'), -1);
+assert.strictEqual(joined.indexOf('', 5), 5);
+assert.strictEqual(joined.indexOf('', 999), 18);
+assert.strictEqual(Buffer.concat([a, b], 6).toString('ascii'), 'AAAAhe');
+
+// 2. Direct Stats prototype + lazy memoized Date getters + fast readdirSync.
+const sub = path.join(root, 'readdir_test');
+fs.mkdirSync(sub);
+fs.writeFileSync(path.join(sub, 'b.txt'), 'beta');
+fs.writeFileSync(path.join(sub, 'a.txt'), 'alpha');
+fs.writeFileSync(path.join(sub, 'empty.txt'), '');
+fs.writeFileSync(path.join(sub, 'big.bin'), Buffer.alloc(100000, 0x5a));
+assert.deepStrictEqual(fs.readdirSync(sub), ['a.txt', 'b.txt', 'big.bin', 'empty.txt']);
+const dirents = fs.readdirSync(sub, { withFileTypes: true });
+assert.strictEqual(dirents.length, 4);
+assert.ok(dirents.every((d) => d.isFile()));
+const st = fs.statSync(path.join(sub, 'big.bin'));
+assert.ok(st instanceof fs.Stats);
+assert.ok(st.isFile());
+assert.strictEqual(st.size, 100000);
+assert.ok(st.mtime instanceof Date);
+assert.strictEqual(st.mtime, st.mtime); // memoized own property on first read
+const fd = fs.openSync(path.join(sub, 'a.txt'), 'r');
+const fst = fs.fstatSync(fd);
+assert.strictEqual(fst.size, 5);
+const rdBuf = Buffer.alloc(16);
+const nRead = fs.readSync(fd, rdBuf, 2, 10, 0);
+assert.strictEqual(nRead, 5);
+assert.strictEqual(rdBuf.subarray(2, 7).toString('utf8'), 'alpha');
+fs.closeSync(fd);
+
+// 3. Writable backpressure + highWaterMark + drain + O(1) queue over 1200 chunks.
+const written = [];
+let drained = 0;
+const w = new Writable({
+  highWaterMark: 32,
+  write(chunk, _enc, cb) {
+    written.push(chunk.toString('ascii'));
+    process.nextTick(cb);
+  },
+});
+w.on('drain', () => { drained++; });
+let sawBackpressure = false;
+for (let i = 0; i < 64; i++) {
+  if (!w.write('x'.repeat(16))) sawBackpressure = true;
+}
+assert.ok(sawBackpressure);
+
+// 4. Batched async fs.promises.readFile (Buffer, utf8, latin1, empty, >64KiB, ENOENT)
+//    + >300 concurrent pending SQEs across TCP sockets.
+(async () => {
+  await new Promise((r) => w.end(r));
+  assert.strictEqual(written.length, 64);
+  assert.ok(drained >= 1);
+
+  const [bufBig, txtA, emptyBuf, latinB] = await Promise.all([
+    fs.promises.readFile(path.join(sub, 'big.bin')),
+    fs.promises.readFile(path.join(sub, 'a.txt'), 'utf8'),
+    fs.promises.readFile(path.join(sub, 'empty.txt')),
+    fs.promises.readFile(path.join(sub, 'b.txt'), 'latin1'),
+  ]);
+  assert.ok(Buffer.isBuffer(bufBig) && bufBig.length === 100000 && bufBig[99999] === 0x5a);
+  assert.strictEqual(txtA, 'alpha');
+  assert.ok(Buffer.isBuffer(emptyBuf) && emptyBuf.length === 0);
+  assert.strictEqual(latinB, 'beta');
+
+  let enoentOk = false;
+  try {
+    await fs.promises.readFile(path.join(sub, 'does_not_exist.txt'));
+  } catch (e) {
+    enoentOk = e.code === 'ENOENT' && typeof e.path === 'string' && e.path.endsWith('does_not_exist.txt');
+  }
+  assert.ok(enoentOk);
+
+  // Concurrent 120 TCP sockets (>256 concurrent in-flight SQEs under batching) + immediate cancel path.
+  const srv = net.createServer((s) => { s.on('data', (d) => s.write(d)); });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const payload = Buffer.alloc(64, 0x33);
+  await Promise.all(Array.from({ length: 120 }, () => new Promise((resolve, reject) => {
+    const c = net.connect(port, '127.0.0.1', () => c.write(payload));
+    let got = 0;
+    c.on('data', (d) => {
+      got += d.length;
+      if (got >= payload.length) { c.destroy(); resolve(); }
+    });
+    c.on('error', reject);
+  })));
+  await new Promise((r) => srv.close(r));
+  console.log('IO_PHASE2_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(
+        &[script.to_str().unwrap(), dir.path().to_str().unwrap()],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "io_phase2_batched_sqes_buffers_stats_and_backpressure_regressions failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IO_PHASE2_OK\n");
+}

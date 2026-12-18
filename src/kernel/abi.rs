@@ -14,7 +14,7 @@ pub const DEFAULT_MAX_LOG_ENTRIES: usize = 4_096;
 pub const MAX_BATCH_SQES: usize = 256;
 
 /// Maximum number of persistent in-flight `GuestSqe`s retained per domain.
-pub const MAX_PENDING_GUEST_SQES: usize = 256;
+pub const MAX_PENDING_GUEST_SQES: usize = 4_096;
 
 /// Maximum number of unreaped `GuestCqe`s buffered per domain before rejecting
 /// new submissions with [`RING_ELIMIT`] (prevents unbounded host RAM growth).
