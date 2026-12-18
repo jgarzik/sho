@@ -847,7 +847,7 @@ impl WxArenaPool {
                 .ok_or(MemoryError::LimitExceeded)?;
             let step = u.len().max(1);
             let next = cursor.checked_add(step).ok_or(MemoryError::LimitExceeded)?;
-            cursor = (next + 15) & !15;
+            cursor = next.checked_add(15).ok_or(MemoryError::LimitExceeded)? & !15;
         }
 
         if cursor > self.inner.config.max_pooled_bytes {

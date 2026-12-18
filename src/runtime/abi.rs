@@ -103,7 +103,7 @@ pub struct Table {
     pub(crate) canon_elem_type: CanonRefType,
     pub is_64: bool,
     pub max: Option<u64>,
-    pub elems: Vec<RawVal>,
+    elems: Vec<RawVal>,
     /// Parallel direct-dispatch array populated for function-hierarchy tables.
     pub(crate) dispatch: Vec<IndirectDispatchEntry>,
     pub(crate) has_dispatch: bool,
@@ -145,6 +145,11 @@ impl Table {
             view,
             released: false,
         }
+    }
+
+    #[inline]
+    pub(super) fn elems(&self) -> &[RawVal] {
+        &self.elems
     }
 
     #[inline]
@@ -244,18 +249,28 @@ impl Table {
         additional: usize,
         exact: bool,
     ) -> Result<(), std::collections::TryReserveError> {
-        if exact {
-            self.elems.try_reserve_exact(additional)?;
-            if self.has_dispatch {
-                self.dispatch.try_reserve_exact(additional)?;
-            }
+        let res = if exact {
+            self.elems.try_reserve_exact(additional).and_then(|()| {
+                if self.has_dispatch {
+                    self.dispatch.try_reserve_exact(additional)
+                } else {
+                    Ok(())
+                }
+            })
         } else {
-            self.elems.try_reserve(additional)?;
-            if self.has_dispatch {
-                self.dispatch.try_reserve(additional)?;
-            }
-        }
-        Ok(())
+            self.elems.try_reserve(additional).and_then(|()| {
+                if self.has_dispatch {
+                    self.dispatch.try_reserve(additional)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        // `try_reserve` may reallocate `elems` (or both buffers) without changing `len`,
+        // even when `dispatch` reservation subsequently fails; always resync `TableView`
+        // so JIT code never observes dangling pointers.
+        self.sync_view();
+        res
     }
 
     pub(super) fn resize_elems(

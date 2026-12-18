@@ -228,7 +228,7 @@ impl Store {
                 &self.types,
                 CanonStorageType::Val(CanonValType::Ref(tab.canon_elem_type)),
             ) {
-                for &raw in &tab.elems {
+                for &raw in tab.elems() {
                     self.gc.mark_raw(raw);
                 }
             }
@@ -351,7 +351,7 @@ impl Store {
             .get(table_addr as usize)
             .filter(|t| !t.released)
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-        let old_len = tab.elems.len();
+        let old_len = tab.elems().len();
         let new_len = (old_len as u64)
             .checked_add(u64::from(delta))
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
@@ -372,6 +372,15 @@ impl Store {
         self.total_table_elements = new_total;
         self.sync_runtime_pointers();
         Ok(old_len as u32)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserve_table_capacity(
+        &mut self,
+        th: TableHandle,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.tables[th.id as usize].try_reserve_elems(additional, false)
     }
 
     #[inline]

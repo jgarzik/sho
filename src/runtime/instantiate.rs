@@ -106,7 +106,7 @@ impl Store {
             .resolve_ref_type(expected_tt.elem_type, store_type_ids)
             .expect("validated table import elem type");
         if t.canon_elem_type != expected_crt
-            || !limits_match(t.is_64, t.elems.len() as u64, t.max, expected_tt.limits)
+            || !limits_match(t.is_64, t.elems().len() as u64, t.max, expected_tt.limits)
         {
             return Err(mismatch());
         }
@@ -644,7 +644,7 @@ impl Store {
                 for (t_addr, off, values) in &prepared.active_elems {
                     let is_imported = *t_addr < base_tables;
                     let table_len = if is_imported {
-                        self.tables[*t_addr].elems.len()
+                        self.tables[*t_addr].elems().len()
                     } else {
                         local_table_specs[*t_addr - base_tables].0
                     };
@@ -685,7 +685,7 @@ impl Store {
                     let t_idx = seg.table_idx as usize;
                     let is_imported = t_idx < imported_tables.len();
                     let table_len = if is_imported {
-                        self.tables[imported_tables[t_idx] as usize].elems.len()
+                        self.tables[imported_tables[t_idx] as usize].elems().len()
                     } else {
                         local_table_specs[t_idx - imported_tables.len()].0
                     };
@@ -1271,7 +1271,7 @@ pub(super) fn apply_active_elem(
     let end = off
         .checked_add(values.len())
         .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
-    if end > tab.elems.len() {
+    if end > tab.elems().len() {
         return Err(LinkError::Trap(Trap::UndefinedElement));
     }
     tab.copy_elems_from(off, values, func_entries);

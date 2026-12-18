@@ -15,7 +15,7 @@
 use crate::aot::AOT_ABI_VERSION;
 use crate::compile::{CompileConfig, PicCompilation};
 use crate::memory::CodeOffset;
-use crate::trap::TrapSite;
+use crate::trap::{TrapCode, TrapSite};
 
 const CACHE_MAGIC: [u8; 8] = *b"SHOCACHE";
 const CACHE_FORMAT_VERSION: u32 = 1;
@@ -231,6 +231,7 @@ pub(crate) fn decode_cached_pic(
     bytes: &[u8],
     expected_key: &CodeCacheKey,
     expected_funcs: usize,
+    num_imported: usize,
     max_code_bytes: usize,
 ) -> Option<PicCompilation> {
     if bytes.len() < HEADER_BYTES {
@@ -263,6 +264,11 @@ pub(crate) fn decode_cached_pic(
     if tier != expected_key.tier || fuel_in_r13_byte > 1 || pad != 0 {
         return None;
     }
+    // Cranelift frames never save VMCTX at `[rbp - 8]` or pin fuel in `r13`;
+    // accepting `fuel_in_r13 = true` would corrupt frame walking on exceptions.
+    if tier == CACHE_TIER_CRANELIFT && fuel_in_r13_byte != 0 {
+        return None;
+    }
     let fuel_in_r13 = fuel_in_r13_byte != 0;
 
     let code_len = read_u32(80) as usize;
@@ -274,6 +280,7 @@ pub(crate) fn decode_cached_pic(
         || code_len > max_code_bytes
         || func_len != expected_funcs
         || delta_len != expected_funcs
+        || num_imported > expected_funcs
     {
         return None;
     }
@@ -301,9 +308,12 @@ pub(crate) fn decode_cached_pic(
     }
 
     let mut clif_deltas = Vec::with_capacity(delta_len);
-    for &off in &func_offsets {
+    for (idx, &off) in func_offsets.iter().enumerate() {
         let delta = i32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
         pos += 4;
+        if idx < num_imported && delta != 0 {
+            return None;
+        }
         if delta != 0 {
             let target = (off.0 as i64).checked_add(i64::from(delta))?;
             if target < 0 || (target as usize) >= code_len {
@@ -322,7 +332,10 @@ pub(crate) fn decode_cached_pic(
         if (pc_off as usize) >= code_len {
             return None;
         }
-        if prev_pc.is_some_and(|p| pc_off < p) {
+        if TrapCode::from_u64(u64::from(trap_code)) == TrapCode::None {
+            return None;
+        }
+        if prev_pc.is_some_and(|p| pc_off <= p) {
             return None;
         }
         prev_pc = Some(pc_off);
@@ -415,7 +428,7 @@ mod tests {
             stack_map_offsets: Vec::new(),
         };
         let encoded = encode_cached_pic(&key, &pic).expect("encode");
-        let decoded = decode_cached_pic(&encoded, &key, 2, 1024).expect("decode");
+        let decoded = decode_cached_pic(&encoded, &key, 2, 1, 1024).expect("decode");
         assert_eq!(decoded.code, pic.code);
         assert_eq!(decoded.func_offsets, pic.func_offsets);
         assert_eq!(decoded.clif_deltas, pic.clif_deltas);
@@ -425,28 +438,55 @@ mod tests {
         // Wrong ABI version must fail open.
         let mut wrong_abi = key.clone();
         wrong_abi.abi_version ^= 1;
-        assert!(decode_cached_pic(&encoded, &wrong_abi, 2, 1024).is_none());
+        assert!(decode_cached_pic(&encoded, &wrong_abi, 2, 1, 1024).is_none());
 
         // Wrong CPU mask must fail open.
         let mut wrong_cpu = key.clone();
         wrong_cpu.cpu_features ^= 1;
-        assert!(decode_cached_pic(&encoded, &wrong_cpu, 2, 1024).is_none());
+        assert!(decode_cached_pic(&encoded, &wrong_cpu, 2, 1, 1024).is_none());
 
         // Wrong func count or max_code_bytes must fail open.
-        assert!(decode_cached_pic(&encoded, &key, 3, 1024).is_none());
-        assert!(decode_cached_pic(&encoded, &key, 2, 4).is_none());
+        assert!(decode_cached_pic(&encoded, &key, 3, 1, 1024).is_none());
+        assert!(decode_cached_pic(&encoded, &key, 2, 1, 4).is_none());
 
         // Trailing garbage or truncation must fail open.
         let mut extra = encoded.clone();
         extra.push(0);
-        assert!(decode_cached_pic(&extra, &key, 2, 1024).is_none());
-        assert!(decode_cached_pic(&encoded[..encoded.len() - 1], &key, 2, 1024).is_none());
+        assert!(decode_cached_pic(&extra, &key, 2, 1, 1024).is_none());
+        assert!(decode_cached_pic(&encoded[..encoded.len() - 1], &key, 2, 1, 1024).is_none());
 
-        // Out-of-bounds func_offset or clif_delta must fail open.
+        // Out-of-bounds func_offset must fail open.
         let mut bad_off = encoded.clone();
         let off_pos = HEADER_BYTES + pic.code.len();
         bad_off[off_pos..off_pos + 4].copy_from_slice(&999u32.to_le_bytes());
-        assert!(decode_cached_pic(&bad_off, &key, 2, 1024).is_none());
+        assert!(decode_cached_pic(&bad_off, &key, 2, 1, 1024).is_none());
+
+        // Cranelift tier with `fuel_in_r13 = true` must fail open.
+        let mut bad_fuel = encoded.clone();
+        bad_fuel[77] = 1;
+        assert!(decode_cached_pic(&bad_fuel, &key, 2, 1, 1024).is_none());
+
+        // TrapCode::None (0 or > max) must fail open.
+        let mut bad_trap = encoded.clone();
+        let trap_code_pos = bad_trap.len() - 1;
+        bad_trap[trap_code_pos] = 0;
+        assert!(decode_cached_pic(&bad_trap, &key, 2, 1, 1024).is_none());
+        bad_trap[trap_code_pos] = 255;
+        assert!(decode_cached_pic(&bad_trap, &key, 2, 1, 1024).is_none());
+
+        // Non-zero clif_delta on an imported function slot must fail open.
+        let mut bad_imp_delta = encoded.clone();
+        let delta0_pos = HEADER_BYTES + pic.code.len() + 2 * 4;
+        bad_imp_delta[delta0_pos..delta0_pos + 4].copy_from_slice(&1i32.to_le_bytes());
+        assert!(decode_cached_pic(&bad_imp_delta, &key, 2, 1, 1024).is_none());
+
+        // Duplicate trap pc_off must fail open.
+        let dup_pic = PicCompilation {
+            traps: vec![TrapSite::new(3, 1), TrapSite::new(3, 1)],
+            ..pic
+        };
+        let dup_encoded = encode_cached_pic(&key, &dup_pic).expect("encode dup");
+        assert!(decode_cached_pic(&dup_encoded, &key, 2, 1, 1024).is_none());
     }
 
     #[test]

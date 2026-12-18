@@ -452,14 +452,16 @@ impl CompiledModule {
         cache: Option<&dyn CodeCache>,
         wasm_hash: Option<[u8; 32]>,
     ) -> Result<Arc<Self>, CompileError> {
-        let total_funcs = validated.num_imported_funcs() + validated.module().codes.len();
+        let num_imported = validated.num_imported_funcs();
+        let total_funcs = num_imported + validated.module().codes.len();
         let cache_key = match (cache, wasm_hash) {
             (Some(_), Some(hash)) => Some(CodeCacheKey::for_cranelift(hash, config)),
             _ => None,
         };
         let pic = if let (Some(c), Some(key)) = (cache, cache_key.as_ref())
             && let Some(raw) = c.load(key)
-            && let Some(decoded) = decode_cached_pic(&raw, key, total_funcs, config.max_code_bytes)
+            && let Some(decoded) =
+                decode_cached_pic(&raw, key, total_funcs, num_imported, config.max_code_bytes)
         {
             decoded
         } else {
@@ -1291,6 +1293,44 @@ mod tests {
         assert_eq!(
             store.call(id, "call1", &[Val::I32(5), Val::I32(5)]),
             Err(crate::runtime::LinkError::Trap(Trap::UninitializedElement))
+        );
+    }
+
+    #[test]
+    fn table_try_reserve_syncs_view_before_reentrant_call_indirect() {
+        // Regression for UAF finding: `Table::try_reserve_elems` can reallocate
+        // `elems`/`dispatch` without changing `len`. Calling `call_indirect` after
+        // a failed or in-flight reserve (e.g., during `WASM_CTL_INSTANTIATE`'s
+        // `start` function or error return) must never read freed memory.
+        let wat = r#"
+        (module
+          (type $f (func (param i32) (result i32)))
+          (table $t (export "t") 2 funcref)
+          (func $f0 (type $f) (i32.add (local.get 0) (i32.const 7)))
+          (elem (table $t) (i32.const 0) func $f0 $f0)
+          (func (export "call0") (param i32) (result i32)
+            (call_indirect $t (type $f) (local.get 0) (i32.const 0))))
+        "#;
+        let m = CompiledModule::compile_optimized_with_config(
+            validate_module(decode_module(&wat_bytes(wat)).unwrap()).unwrap(),
+            CompileConfig::default(),
+        )
+        .unwrap();
+        let mut store = Store::new(InstanceConfig::default());
+        let id = store.instantiate(m, &Imports::new()).unwrap();
+        assert_eq!(
+            store.call(id, "call0", &[Val::I32(35)]).unwrap(),
+            vec![Val::I32(42)]
+        );
+        // Force table backing reallocation via `try_reserve_elems` without growing len,
+        // then invoke `call_indirect` directly (verifies `TableView` pointers synced).
+        let crate::runtime::ExternVal::Table(th) = store.export(id, "t").unwrap() else {
+            panic!("expected table export");
+        };
+        store.test_reserve_table_capacity(th, 1024).unwrap();
+        assert_eq!(
+            store.call(id, "call0", &[Val::I32(100)]).unwrap(),
+            vec![Val::I32(107)]
         );
     }
 }

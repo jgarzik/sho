@@ -74,10 +74,14 @@ pub(super) fn handle_guest_module_compile(
         ..CompileConfig::default()
     };
     let want_opt = (sqe.flags & MODULE_COMPILE_OPTIMIZE) != 0;
-    // Hash input bytes only when a code cache is configured so later Tier-2
-    // promotion (`WASM_CTL_OPTIMIZE_MODULE`) can key the disk cache without
-    // touching the filesystem during baseline T1 compilation.
-    let wasm_hash = code_cache.as_ref().map(|c| c.hash_wasm(&wasm_bytes));
+    // Hash input bytes only for baseline T1 compiles when a code cache is
+    // configured (used later on `WASM_CTL_OPTIMIZE_MODULE`); `want_opt` hashes
+    // once inside `from_bytes_optimized_with_cache` instead of hashing twice.
+    let wasm_hash = if !want_opt {
+        code_cache.as_ref().map(|c| c.hash_wasm(&wasm_bytes))
+    } else {
+        None
+    };
     let compile_res = if want_opt {
         let cache_for_opt = code_cache.clone();
         run_on_compiler_stack(move || {

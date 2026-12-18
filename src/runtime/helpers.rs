@@ -579,7 +579,7 @@ pub(crate) unsafe extern "C" fn rt_resolve_indirect(
                 let tab = &store.tables[t_addr];
                 let slot = usize::try_from(elem_idx)
                     .ok()
-                    .and_then(|i| tab.elems.get(i).copied());
+                    .and_then(|i| tab.elems().get(i).copied());
                 match slot {
                     None => return Err(TrapCode::UndefinedElement),
                     Some(raw) if raw.is_null_ref() => return Err(TrapCode::UninitializedElement),
@@ -902,7 +902,7 @@ pub(crate) unsafe extern "C" fn rt_table_get(ctx: *mut VmCtx, table_idx: u32, id
             let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
             usize::try_from(idx)
                 .ok()
-                .and_then(|i| store.tables[t_addr].elems.get(i))
+                .and_then(|i| store.tables[t_addr].elems().get(i))
                 .map(|v| v.as_u64())
                 .ok_or(TrapCode::UndefinedElement)
         })
@@ -918,7 +918,7 @@ pub(crate) unsafe extern "C" fn rt_table_set(ctx: *mut VmCtx, table_idx: u32, id
             let Ok(i) = usize::try_from(idx) else {
                 return Err(TrapCode::UndefinedElement);
             };
-            if i >= store.tables[t_addr].elems.len() {
+            if i >= store.tables[t_addr].elems().len() {
                 return Err(TrapCode::UndefinedElement);
             }
             store.tables[t_addr].set_elem(i, RawVal(val), &store.func_entries);
@@ -931,7 +931,7 @@ pub(crate) unsafe extern "C" fn rt_table_size(ctx: *mut VmCtx, table_idx: u32) -
     let inst_id = unsafe { (*ctx).instance_id as usize };
     let store = unsafe { VmCtx::store(ctx) };
     let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
-    store.tables[t_addr].elems.len() as u64
+    store.tables[t_addr].elems().len() as u64
 }
 
 pub(crate) unsafe extern "C" fn rt_table_grow(
@@ -947,7 +947,7 @@ pub(crate) unsafe extern "C" fn rt_table_grow(
                 let store = VmCtx::store(ctx);
                 let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
                 let tab = &store.tables[t_addr];
-                let old = tab.elems.len() as u64;
+                let old = tab.elems().len() as u64;
                 if delta == 0 {
                     return Ok(old as i64);
                 }
@@ -1000,7 +1000,7 @@ pub(crate) unsafe extern "C" fn rt_table_fill(
                 let inst_id = (*ctx).instance_id as usize;
                 let store = VmCtx::store(ctx);
                 let t_addr = store.instances[inst_id].table_ids[table_idx as usize] as usize;
-                let tab_len = store.tables[t_addr].elems.len() as u64;
+                let tab_len = store.tables[t_addr].elems().len() as u64;
                 if !matches!(dst.checked_add(len), Some(end) if end <= tab_len) {
                     return Err(TrapCode::UndefinedElement);
                 }
@@ -1041,8 +1041,8 @@ pub(crate) unsafe extern "C" fn rt_table_copy(
                 let inst = &store.instances[inst_id];
                 let d_addr = inst.table_ids[dst_tab as usize] as usize;
                 let s_addr = inst.table_ids[src_tab as usize] as usize;
-                let d_len = store.tables[d_addr].elems.len() as u64;
-                let s_len = store.tables[s_addr].elems.len() as u64;
+                let d_len = store.tables[d_addr].elems().len() as u64;
+                let s_len = store.tables[s_addr].elems().len() as u64;
                 let ok = matches!(
                     (dst.checked_add(len), src.checked_add(len)),
                     (Some(de), Some(se)) if de <= d_len && se <= s_len
@@ -1128,7 +1128,7 @@ pub(crate) unsafe extern "C" fn rt_table_init(
                     .as_deref()
                     .map_or(0, <[RawVal]>::len) as u64;
                 let t_addr = inst.table_ids[table_idx as usize] as usize;
-                let d_len = store.tables[t_addr].elems.len() as u64;
+                let d_len = store.tables[t_addr].elems().len() as u64;
                 let ok = matches!(
                     (dst.checked_add(len_u64), src_u64.checked_add(len_u64)),
                     (Some(de), Some(se)) if de <= d_len && se <= seg_len

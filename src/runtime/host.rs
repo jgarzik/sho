@@ -280,9 +280,9 @@ impl<'a> HostCaller<'a> {
     ) {
         for &(table_addr, slot_idx) in slots {
             if let Some(tab) = self.store.tables.get_mut(table_addr as usize)
-                && (slot_idx as usize) < tab.elems.len()
+                && (slot_idx as usize) < tab.elems().len()
             {
-                let prev = tab.elems[slot_idx as usize];
+                let prev = tab.elems()[slot_idx as usize];
                 if prev != RawVal::NULL_REF {
                     let func_addr = prev.0 as u32;
                     if funcref_slot_cache.get(&(table_addr, func_addr)) == Some(&slot_idx) {
@@ -304,7 +304,7 @@ impl<'a> HostCaller<'a> {
         };
         let table_addr = find_caller_funcref_table(self.store, caller_inst)?;
         let tab = self.store.tables.get(table_addr as usize)?;
-        let raw = *tab.elems.get(table_slot as usize)?;
+        let raw = *tab.elems().get(table_slot as usize)?;
         if raw == RawVal::NULL_REF {
             return None;
         }
@@ -444,7 +444,7 @@ impl<'a> HostCaller<'a> {
         let target_raw = RawVal(u64::from(func_addr));
         if let Some(&existing_slot) = funcref_slot_cache.get(&(table_addr, func_addr)) {
             let tab = &self.store.tables[table_addr as usize];
-            if tab.elems.get(existing_slot as usize) == Some(&target_raw) {
+            if tab.elems().get(existing_slot as usize) == Some(&target_raw) {
                 return Ok(existing_slot);
             }
             funcref_slot_cache.remove(&(table_addr, func_addr));
@@ -470,7 +470,7 @@ impl<'a> HostCaller<'a> {
     ) -> Option<u32> {
         let table_addr = find_caller_funcref_table(self.store, target_inst)?;
         let tab = self.store.tables.get(table_addr as usize)?;
-        let raw = *tab.elems.get(table_slot as usize)?;
+        let raw = *tab.elems().get(table_slot as usize)?;
         if raw == RawVal::NULL_REF {
             return None;
         }
@@ -640,7 +640,7 @@ impl<'a> HostCaller<'a> {
         if tab.released {
             return None;
         }
-        Some(tab.elems.len() as u32)
+        Some(tab.elems().len() as u32)
     }
 
     pub(crate) fn dynamic_table_get(&self, h: TableHandle, idx: u32) -> Result<Val, LinkError> {
@@ -654,7 +654,7 @@ impl<'a> HostCaller<'a> {
             .filter(|t| !t.released)
             .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
         let raw = *tab
-            .elems
+            .elems()
             .get(idx as usize)
             .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
         Ok(self.store.slot_to_val(
@@ -679,7 +679,7 @@ impl<'a> HostCaller<'a> {
                 .get(h.id as usize)
                 .filter(|t| !t.released)
                 .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-            (tab.elem_type, tab.canon_elem_type, tab.elems.len())
+            (tab.elem_type, tab.canon_elem_type, tab.elems().len())
         };
         if (idx as usize) >= len {
             return Err(LinkError::Trap(Trap::UndefinedElement));
@@ -845,7 +845,7 @@ impl<'a> HostCaller<'a> {
         if tab.released {
             return;
         }
-        let elems = tab.elems.len() as u32;
+        let elems = tab.elems().len() as u32;
         tab.released = true;
         tab.clear_all();
         self.store.total_table_elements = self.store.total_table_elements.saturating_sub(elems);
@@ -900,7 +900,7 @@ impl<'a> HostCaller<'a> {
             let growth_needed = num_exported_funcs.saturating_sub(reusable);
             if growth_needed > 0 {
                 let tab = &mut self.store.tables[addr as usize];
-                let new_len = (tab.elems.len() as u64)
+                let new_len = (tab.elems().len() as u64)
                     .checked_add(growth_needed as u64)
                     .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
                 if new_len > u64::from(u32::MAX) || tab.max.is_some_and(|m| new_len > m) {
@@ -948,7 +948,7 @@ impl<'a> HostCaller<'a> {
             let growth_needed = exported_func_count.saturating_sub(reusable);
             if growth_needed > 0 {
                 let tab = &mut self.store.tables[table_addr as usize];
-                let new_len = (tab.elems.len() as u64)
+                let new_len = (tab.elems().len() as u64)
                     .checked_add(growth_needed as u64)
                     .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
                 if new_len > u64::from(u32::MAX) || tab.max.is_some_and(|m| new_len > m) {
@@ -982,7 +982,7 @@ impl<'a> HostCaller<'a> {
                             );
                             slot_idx
                         } else {
-                            let slot_idx = tab.elems.len() as u32;
+                            let slot_idx = tab.elems().len() as u32;
                             tab.push_elem(RawVal(u64::from(h.id)), &self.store.func_entries);
                             self.store.total_table_elements += 1;
                             slot_idx

@@ -1,22 +1,27 @@
 //! Authenticated persistent disk code cache for `shojs` Cranelift Tier-2 artifacts.
 //!
 //! Uses `sha2::Sha256` and `hmac::Hmac<Sha256>` with a per-user `0600` 32-byte
-//! key stored in `<cache_dir>/key` (directory mode `0700`, `O_NOFOLLOW` on all
-//! opens). Writes are atomic (`O_CREAT | O_EXCL | O_NOFOLLOW` temp file +
-//! `rename`), bounded by byte and file-count caps with oldest-mtime eviction,
-//! and strictly fail-open on any I/O, permission, corruption, or MAC error.
+//! key stored in `<cache_dir>/key` inside a verified `0700` user-owned
+//! directory pinned via an `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` directory fd.
+//! All file operations use `*at(dir_fd, ...)` (`openat`/`linkat`/`renameat`/
+//! `unlinkat` with `O_NOFOLLOW`), preventing post-init path TOCTOU and symlink
+//! substitution. Reads are strictly length-capped via `Read::take`, writes are
+//! atomic (`O_CREAT | O_EXCL | O_NOFOLLOW` temp file + `renameat`), cache usage
+//! is bounded with oldest-mtime eviction, and all errors fail open.
 //!
 //! Initialization is lazy (`OnceLock`) on the first `load()` or `store()` call
 //! so cold tiny scripts that stay on baseline T1 pay zero filesystem overhead.
 
 use std::env;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::ffi::{CStr, CString};
+use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
@@ -36,9 +41,10 @@ const ID_DOMAIN: &[u8] = b"shojs-code-cache-v1-id";
 const MAC_DOMAIN: &[u8] = b"shojs-code-cache-v1-mac";
 
 struct CacheState {
-    dir: PathBuf,
+    dir_fd: OwnedFd,
     mac_key: [u8; KEY_BYTES],
     exe_stamp: [u8; 32],
+    euid: u32,
 }
 
 /// Persistent HMAC-SHA256 authenticated disk cache implementing [`shoken::CodeCache`].
@@ -89,7 +95,7 @@ impl DiskCodeCache {
             .as_ref()
     }
 
-    fn entry_path(st: &CacheState, key: &CodeCacheKey) -> PathBuf {
+    fn entry_name(st: &CacheState, key: &CodeCacheKey) -> CString {
         let mut hasher = Sha256::new();
         hasher.update(ID_DOMAIN);
         hasher.update(st.exe_stamp);
@@ -101,7 +107,7 @@ impl DiskCodeCache {
             let _ = write!(name, "{b:02x}");
         }
         name.push_str(".shocache");
-        st.dir.join(name)
+        CString::new(name).expect("hex filename contains no interior NUL")
     }
 
     fn compute_mac(st: &CacheState, key: &CodeCacheKey, payload: &[u8]) -> [u8; MAC_BYTES] {
@@ -129,38 +135,23 @@ impl DiskCodeCache {
     }
 
     fn evict_if_needed(&self, st: &CacheState) {
-        let Ok(entries) = fs::read_dir(&st.dir) else {
+        let dir_fd = st.dir_fd.as_raw_fd();
+        let Some(entries) = list_shocache_entries(dir_fd) else {
             return;
         };
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        for ent in entries.flatten() {
-            let path = ent.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("shocache") {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let size = meta.len();
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            total_bytes = total_bytes.saturating_add(size);
-            files.push((path, size, mtime));
-        }
-        if files.len() <= self.max_entries && total_bytes <= self.max_total_bytes {
+        let mut total_bytes: u64 = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.1));
+        if entries.len() <= self.max_entries && total_bytes <= self.max_total_bytes {
             return;
         }
+        let mut files = entries;
         // Evict oldest-mtime entries first until within both byte and count caps.
-        files.sort_unstable_by_key(|&(_, _, mtime)| mtime);
+        files.sort_unstable_by_key(|e| (e.2, e.3));
         let mut remaining_count = files.len();
-        for (path, size, _) in files {
+        for (name, size, _, _) in files {
             if remaining_count <= self.max_entries && total_bytes <= self.max_total_bytes {
                 break;
             }
-            if fs::remove_file(&path).is_ok() {
+            if unlink_at(dir_fd, &name) {
                 remaining_count -= 1;
                 total_bytes = total_bytes.saturating_sub(size);
             }
@@ -178,29 +169,35 @@ impl CodeCache for DiskCodeCache {
 
     fn load(&self, key: &CodeCacheKey) -> Option<Vec<u8>> {
         let st = self.init_state()?;
-        let path = Self::entry_path(st, key);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .ok()?;
+        let dir_fd = st.dir_fd.as_raw_fd();
+        let name = Self::entry_name(st, key);
+        let file = open_file_at(
+            dir_fd,
+            &name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )?;
         let meta = file.metadata().ok()?;
-        if !meta.is_file() {
+        if !meta.is_file() || meta.uid() != st.euid {
             return None;
         }
         let len = usize::try_from(meta.len()).ok()?;
-        if !(MAC_BYTES..=MAC_BYTES + MAX_ENTRY_BYTES).contains(&len) {
+        let max_total = MAC_BYTES + MAX_ENTRY_BYTES;
+        if !(MAC_BYTES..=max_total).contains(&len) {
             return None;
         }
+        // Strictly cap bytes read even if the file grows concurrently after fstat.
         let mut buf = Vec::with_capacity(len);
-        file.read_to_end(&mut buf).ok()?;
-        if buf.len() < MAC_BYTES {
+        file.take((max_total + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if !(MAC_BYTES..=max_total).contains(&buf.len()) {
             return None;
         }
         let (tag, payload) = buf.split_at(MAC_BYTES);
         if !Self::verify_mac(st, key, tag, payload) {
             // Tampered or key-rotated entry: remove best-effort and fail open.
-            let _ = fs::remove_file(&path);
+            let _ = unlink_at(dir_fd, &name);
             return None;
         }
         Some(payload.to_vec())
@@ -213,18 +210,21 @@ impl CodeCache for DiskCodeCache {
         let Some(st) = self.init_state() else {
             return;
         };
+        let dir_fd = st.dir_fd.as_raw_fd();
         let tag = Self::compute_mac(st, key, artifact);
-        let final_path = Self::entry_path(st, key);
+        let final_name = Self::entry_name(st, key);
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = st.dir.join(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_name = CString::new(format!(".tmp.{}.{seq}", std::process::id()))
+            .expect("tmp filename contains no interior NUL");
 
         let write_ok = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp_path)?;
+            let mut file = open_file_at(
+                dir_fd,
+                &tmp_name,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+            .ok_or_else(std::io::Error::last_os_error)?;
             file.write_all(&tag)?;
             file.write_all(artifact)?;
             file.flush()?;
@@ -232,11 +232,11 @@ impl CodeCache for DiskCodeCache {
         })();
 
         if write_ok.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = unlink_at(dir_fd, &tmp_name);
             return;
         }
-        if fs::rename(&tmp_path, &final_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
+        if !rename_at(dir_fd, &tmp_name, &final_name) {
+            let _ = unlink_at(dir_fd, &tmp_name);
             return;
         }
         self.evict_if_needed(st);
@@ -285,46 +285,157 @@ fn current_exe_stamp() -> [u8; 32] {
     out
 }
 
-fn init_cache_state(dir: &Path, tmp_seq: &AtomicU64) -> Option<CacheState> {
-    // Reject symlinks on the cache directory itself and create with 0700.
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return None;
-            }
-        }
-        Err(_) => {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .ok()?;
-        }
+fn open_verified_dir_fd(dir: &Path, euid: u32) -> Option<OwnedFd> {
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path; returned fd is checked >= 0.
+    let raw = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
     }
+    // SAFETY: `raw` is a newly opened valid file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `owned` is a valid open fd and `st` is writable.
+    if unsafe { libc::fstat(owned.as_raw_fd(), &raw mut st) } != 0 {
+        return None;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return None;
+    }
+    if st.st_uid != euid || (st.st_mode & 0o077) != 0 {
+        return None;
+    }
+    Some(owned)
+}
 
-    let key_path = dir.join(KEY_FILE_NAME);
-    let mac_key = load_or_create_key(dir, &key_path, tmp_seq)?;
+fn open_file_at(
+    dir_fd: RawFd,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> Option<File> {
+    // SAFETY: `dir_fd` is a pinned open directory fd and `name` is NUL-terminated.
+    let raw = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, mode) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a newly opened valid file descriptor.
+    Some(unsafe { File::from_raw_fd(raw) })
+}
+
+fn unlink_at(dir_fd: RawFd, name: &CStr) -> bool {
+    // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+    unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) == 0 }
+}
+
+fn rename_at(dir_fd: RawFd, from: &CStr, to: &CStr) -> bool {
+    // SAFETY: `dir_fd` is valid and both names are NUL-terminated.
+    unsafe { libc::renameat(dir_fd, from.as_ptr(), dir_fd, to.as_ptr()) == 0 }
+}
+
+fn link_at(dir_fd: RawFd, from: &CStr, to: &CStr) -> bool {
+    // SAFETY: `dir_fd` is valid and both names are NUL-terminated.
+    unsafe { libc::linkat(dir_fd, from.as_ptr(), dir_fd, to.as_ptr(), 0) == 0 }
+}
+
+/// Lists regular `*.shocache` entries inside pinned `dir_fd` returning
+/// `(name, byte_size, mtime_sec, mtime_nsec)`.
+fn list_shocache_entries(dir_fd: RawFd) -> Option<Vec<(CString, u64, i64, i64)>> {
+    // Duplicate `dir_fd` so `fdopendir` / `closedir` does not close the pinned handle.
+    // SAFETY: `dir_fd` is a valid open directory descriptor.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return None;
+    }
+    // SAFETY: `dup_fd` is exclusively owned and transferred to `fdopendir`.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        // SAFETY: `fdopendir` failed, so we still own `dup_fd`.
+        unsafe { libc::close(dup_fd) };
+        return None;
+    }
+    // `F_DUPFD_CLOEXEC` shares the open file description's directory offset
+    // with `dir_fd`; rewind so repeated eviction scans always read from entry 0.
+    // SAFETY: `dirp` is a valid open `DIR*`.
+    unsafe { libc::rewinddir(dirp) };
+    let mut out = Vec::new();
+    loop {
+        // SAFETY: `dirp` is a valid open `DIR*`.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` in a returned `dirent` is NUL-terminated.
+        let cname = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if !cname.to_bytes().ends_with(b".shocache") {
+            continue;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` and `cname` are valid; `AT_SYMLINK_NOFOLLOW` avoids symlinks.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                cname.as_ptr(),
+                &raw mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            continue;
+        }
+        out.push((
+            cname.to_owned(),
+            st.st_size.max(0) as u64,
+            st.st_mtime,
+            st.st_mtime_nsec,
+        ));
+    }
+    // SAFETY: `dirp` is valid and closes `dup_fd` as well.
+    unsafe { libc::closedir(dirp) };
+    Some(out)
+}
+
+fn init_cache_state(dir: &Path, tmp_seq: &AtomicU64) -> Option<CacheState> {
+    // SAFETY: `geteuid()` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+
+    // Create missing directories with 0700, then ALWAYS open and verify via
+    // `O_DIRECTORY | O_NOFOLLOW` + `fstat` (catches pre-existing 0755/0777 dirs,
+    // foreign owners, and symlink races during create).
+    if fs::symlink_metadata(dir).is_err() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .ok()?;
+    }
+    let dir_fd = open_verified_dir_fd(dir, euid)?;
+    let mac_key = load_or_create_key(dir_fd.as_raw_fd(), euid, tmp_seq)?;
     let exe_stamp = current_exe_stamp();
     Some(CacheState {
-        dir: dir.to_path_buf(),
+        dir_fd,
         mac_key,
         exe_stamp,
+        euid,
     })
 }
 
-fn read_verified_key(key_path: &Path) -> Option<[u8; KEY_BYTES]> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(key_path)
-        .ok()?;
+fn read_verified_key(dir_fd: RawFd, key_name: &CStr, euid: u32) -> Option<[u8; KEY_BYTES]> {
+    let mut file = open_file_at(
+        dir_fd,
+        key_name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() != KEY_BYTES as u64 {
         return None;
     }
-    // Verify current effective UID owns the key file and no group/other bits are set.
-    // SAFETY: `geteuid()` has no preconditions.
-    let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
         return None;
     }
@@ -333,8 +444,9 @@ fn read_verified_key(key_path: &Path) -> Option<[u8; KEY_BYTES]> {
     Some(key)
 }
 
-fn load_or_create_key(dir: &Path, key_path: &Path, tmp_seq: &AtomicU64) -> Option<[u8; KEY_BYTES]> {
-    if let Some(k) = read_verified_key(key_path) {
+fn load_or_create_key(dir_fd: RawFd, euid: u32, tmp_seq: &AtomicU64) -> Option<[u8; KEY_BYTES]> {
+    let key_name = CString::new(KEY_FILE_NAME).expect("static key name");
+    if let Some(k) = read_verified_key(dir_fd, &key_name, euid) {
         return Some(k);
     }
 
@@ -342,33 +454,32 @@ fn load_or_create_key(dir: &Path, key_path: &Path, tmp_seq: &AtomicU64) -> Optio
     OsRng.fill_bytes(&mut fresh);
 
     let seq = tmp_seq.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".key.tmp.{}.{seq}", std::process::id()));
+    let tmp_name =
+        CString::new(format!(".key.tmp.{}.{seq}", std::process::id())).expect("tmp key name");
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)?;
+        let mut f = open_file_at(
+            dir_fd,
+            &tmp_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+        .ok_or_else(std::io::Error::last_os_error)?;
         f.write_all(&fresh)?;
         f.flush()?;
         Ok(())
     })();
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return read_verified_key(key_path);
+        let _ = unlink_at(dir_fd, &tmp_name);
+        return read_verified_key(dir_fd, &key_name, euid);
     }
 
-    // Use `hard_link` so concurrent first-run processes never overwrite a winning key.
-    match fs::hard_link(&tmp_path, key_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&tmp_path);
-            Some(fresh)
-        }
-        Err(_) => {
-            let _ = fs::remove_file(&tmp_path);
-            read_verified_key(key_path)
-        }
+    // Use `linkat` so concurrent first-run processes never overwrite a winning key.
+    let linked = link_at(dir_fd, &tmp_name, &key_name);
+    let _ = unlink_at(dir_fd, &tmp_name);
+    if linked {
+        Some(fresh)
+    } else {
+        read_verified_key(dir_fd, &key_name, euid)
     }
 }
 
@@ -384,8 +495,8 @@ mod tests {
         let dir = env::temp_dir().join(format!(
             "shojs-code-cache-test-{label}-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -410,8 +521,10 @@ mod tests {
         let wasm = minimal_add_wasm();
         let engine = Engine::new().with_code_cache(cache.clone());
 
-        // Cold compile creates key (0600) and stores authenticated cache file.
+        // Cold compile creates 0700 dir, 0600 key, and stores authenticated cache file.
         let m1 = engine.compile_optimized(&wasm).expect("cold compile");
+        let dir_meta = fs::metadata(&dir).expect("dir created");
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
         let key_meta = fs::metadata(dir.join(KEY_FILE_NAME)).expect("key created");
         assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
 
@@ -443,7 +556,6 @@ mod tests {
 
         let key = CodeCacheKey::for_cranelift(cache.hash_wasm(&wasm), engine.config());
         assert!(cache.load(&key).is_none(), "tampered MAC must return None");
-        // Recompile succeeds fail-open and re-populates a valid authenticated entry.
         let m3 = engine
             .compile_optimized(&wasm)
             .expect("fail-open recompile");
@@ -455,6 +567,36 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_cache_rejects_world_readable_dir_and_symlink_dir() {
+        // 1. Pre-existing 0755 directory must fail open (refuse to write key/entries).
+        let open_dir = temp_cache_dir("mode755");
+        fs::create_dir_all(&open_dir).unwrap();
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = DiskCodeCache::new(open_dir.clone());
+        let key = CodeCacheKey::for_cranelift([0x11; 32], shoken::CompileConfig::default());
+        cache.store(&key, b"payload");
+        assert!(cache.load(&key).is_none());
+        assert!(!open_dir.join(KEY_FILE_NAME).exists());
+        let _ = fs::remove_dir_all(&open_dir);
+
+        // 2. Symlink cache directory must fail open (O_NOFOLLOW rejects it).
+        let target_dir = temp_cache_dir("sym_target");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&target_dir)
+            .unwrap();
+        let link_dir = temp_cache_dir("sym_link");
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        let sym_cache = DiskCodeCache::new(link_dir.clone());
+        sym_cache.store(&key, b"payload");
+        assert!(sym_cache.load(&key).is_none());
+        assert!(!target_dir.join(KEY_FILE_NAME).exists());
+        let _ = fs::remove_file(&link_dir);
+        let _ = fs::remove_dir_all(&target_dir);
     }
 
     #[test]
