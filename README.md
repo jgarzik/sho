@@ -1,21 +1,22 @@
 # sho
 
-`sho` is a fast, pure-Rust WebAssembly Core 3.0 runtime and Node.js-compatible
-JavaScript platform built specifically for `>= x86-64-v3` hardware. By
-targeting modern x86-64 instructions and native OS async I/O directly (Linux
-6.1+ `io_uring` today, with native Windows I/O planned)—with zero C/C++ runtime
-dependencies—`sho` delivers instant startup, high-throughput I/O, and
-capability-based sandboxing in a small, auditable codebase.
+`sho` aims to be the fastest WebAssembly kernel, Node.js-style engine, and
+WASM-based browser for `>= x86-64-v3` hardware.
+
+By targeting modern x86-64 instructions and native OS async I/O directly
+(`io_uring`, soon Windows `IOCP + RIO`), with zero C/C++ runtime dependencies,
+`sho` delivers instant startup, high-throughput I/O, and capability-based
+sandboxing in a small, auditable codebase.
 
 ## Why sho
 
-- **Instant startup, native speed:** Built-in components compile ahead of time
-  into ELF `.text` via Cranelift, while runtime code pairs a single-pass
+- **Instant startup, native speed:** Runtime code pairs a single-pass
   x86-64-v3 baseline JIT with optimizing Tier-2 compilation and an
   authenticated disk code cache.
-- **Native Linux `io_uring` and multicore scaling:** Isolated WebAssembly
-  domains run on preemptive fibers across work-stealing SMP workers backed
-  directly by per-core `io_uring` rings.
+- **Native async I/O and multicore scaling:** Isolated WebAssembly domains run
+  on preemptive fibers across work-stealing SMP workers backed directly by
+  per-core native async I/O (`io_uring` on Linux 6.1+, with Windows
+  `IOCP + RIO` planned).
 - **Default-deny capability security:** Strict single-mapping W^X memory,
   hardware guard pages, and fine-grained filesystem, network, process, and
   environment sandboxing (`--deny-*` / `--allow-*`).
@@ -28,7 +29,7 @@ capability-based sandboxing in a small, auditable codebase.
 
 | Component | Path | Purpose |
 |---|---|---|
-| `shoken` | root crate | Embeddable WebAssembly Core 3.0 engine and `io_uring` microkernel |
+| `shoken` | root crate | Embeddable WASM Core 3.0 engine and high performance I/O microkernel |
 | `shomado` | `wasm/` | Modular pure-Rust `.wasm` components (JS, RegExp, Unicode, DOM, HTML, CSS) |
 | `shojs` | `shojs/` | Node.js-compatible CLI runtime with CommonJS/ESM, `node:*` APIs, and sandboxing |
 | `websho` | planned | Headless browser assembled from `shoken` + `shomado`, controlled via WebSocket + Protobuf |
