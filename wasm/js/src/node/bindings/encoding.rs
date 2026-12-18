@@ -198,6 +198,44 @@ pub(super) fn b_encode_string(
     alloc_uint8_array(rt, bytes)
 }
 
+pub(super) fn b_byte_length(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let enc_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let is_utf8 = enc_val.is_undefined()
+        || enc_val.as_string_ref().is_some_and(|sr| {
+            rt.heap
+                .get_string(sr)
+                .as_ascii_str()
+                .is_some_and(|e| e.eq_ignore_ascii_case("utf8") || e.eq_ignore_ascii_case("utf-8"))
+        });
+    if let Some(sref) = val.as_string_ref() {
+        let js_str = rt.heap.get_string(sref);
+        if is_utf8 {
+            if let Some(ascii) = js_str.as_ascii_str() {
+                return Ok(JsValue::from_i32(ascii.len() as i32));
+            }
+            let s = rt.to_string_rust(val)?;
+            return Ok(JsValue::from_number(s.len() as f64));
+        }
+        let enc = arg_str(rt, args, 1)?;
+        let s = rt.to_string_rust(val)?;
+        let bytes = encode_string_bytes(&s, &enc).map_err(|e| throw_msg_error(rt, e))?;
+        return Ok(JsValue::from_number(bytes.len() as f64));
+    }
+    let s = rt.to_string_rust(val)?;
+    if is_utf8 {
+        return Ok(JsValue::from_number(s.len() as f64));
+    }
+    let enc = arg_str(rt, args, 1)?;
+    let bytes = encode_string_bytes(&s, &enc).map_err(|e| throw_msg_error(rt, e))?;
+    Ok(JsValue::from_number(bytes.len() as f64))
+}
+
 pub(super) fn b_decode_bytes(
     rt: &mut Runtime,
     _this: JsValue,

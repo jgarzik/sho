@@ -230,11 +230,28 @@
     write(chunk, encoding, cb) {
       if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
       let data = chunk;
-      if (!this._objectMode && typeof data === 'string') data = Buffer.from(data, encoding || 'utf8');
+      const enc = encoding || 'utf8';
+      if (!this._objectMode && typeof data === 'string') data = Buffer.from(data, enc);
       const sz = this._objectMode ? 1 : (data ? (data.byteLength || data.length || 0) : 0);
       this._bufferedBytes += sz;
-      this._pending.push({ data, encoding: encoding || 'utf8', cb, sz });
-      if (this._corked === 0) this._flushPending();
+      if (!this._writing && this._corked === 0 && this._pendingHead >= this._pending.length) {
+        this._writing = true;
+        this._write(data, enc, (err) => {
+          this._writing = false;
+          this._bufferedBytes -= sz;
+          if (this._bufferedBytes < 0) this._bufferedBytes = 0;
+          if (err) {
+            if (cb) cb(err);
+            this._emit1('error', err);
+            return;
+          }
+          if (cb) cb();
+          this._flushPending();
+        });
+      } else {
+        this._pending.push({ data, encoding: enc, cb, sz });
+        if (this._corked === 0) this._flushPending();
+      }
       if (this._bufferedBytes > this._highWaterMark) {
         this._needDrain = true;
         return false;

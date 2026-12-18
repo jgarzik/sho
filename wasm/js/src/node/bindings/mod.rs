@@ -14,8 +14,8 @@ mod svc;
 mod vm;
 
 use encoding::{
-    b_buf_alloc, b_buf_concat, b_buf_index_of, b_decode_bytes, b_encode_string, b_random_bytes,
-    b_random_fill,
+    b_buf_alloc, b_buf_concat, b_buf_index_of, b_byte_length, b_decode_bytes, b_encode_string,
+    b_random_bytes, b_random_fill,
 };
 use fs::{
     b_fs_close_sync, b_fs_fstat_sync, b_fs_fsync_sync, b_fs_mkdir_sync, b_fs_open_sync,
@@ -436,9 +436,11 @@ pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<Js
     } else {
         mtime_ms
     };
-    // Build/reuse a single cached hidden-class shape for all 14 Stats fields
-    // so every statSync/fstatSync fills slots directly with zero interning/transitions.
-    let stats_shape = {
+    // Reuse a cached hidden-class shape for all 14 Stats fields so every
+    // statSync/fstatSync fills slots directly with zero interning/transitions.
+    let stats_shape = if let Some(cached) = rt.node.as_ref().and_then(|n| n.stats_shape) {
+        cached
+    } else {
         let mut s = crate::gc::ShapeTable::EMPTY;
         for name in [
             "dev",
@@ -461,6 +463,9 @@ pub(super) fn stat_to_js_object(rt: &mut Runtime, st: StatRecord) -> JsResult<Js
                 .shapes
                 .transition_add(s, sym, PropertyAttrs::DATA_DEFAULT);
             s = next;
+        }
+        if let Some(node) = rt.node.as_mut() {
+            node.stats_shape = Some(s);
         }
         s
     };
@@ -536,13 +541,12 @@ pub(super) fn resolve_cap_for_js(
     raw: &str,
     syscall: &str,
 ) -> JsResult<(u32, String, String)> {
-    let abs = resolve_abs_path(rt, raw);
     let res = match rt.node.as_ref() {
-        Some(node) => node.resolve_dir_cap(&abs),
+        Some(node) => node.resolve_dir_cap(raw),
         None => Err(RING_EPERM),
     };
     match res {
-        Ok((dir_h, rel)) => Ok((dir_h, rel, abs)),
+        Ok((dir_h, rel)) => Ok((dir_h, rel, String::new())),
         Err(code) => Err(throw_sys_error(rt, code, syscall, Some(raw))),
     }
 }
@@ -1447,6 +1451,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
 
     // Encoding / Buffer / Random
     register_binding_fn(rt, r, "encodeString", b_encode_string, 2);
+    register_binding_fn(rt, r, "byteLength", b_byte_length, 2);
     register_binding_fn(rt, r, "decodeBytes", b_decode_bytes, 4);
     register_binding_fn(rt, r, "bufIndexOf", b_buf_index_of, 4);
     register_binding_fn(rt, r, "bufConcat", b_buf_concat, 2);

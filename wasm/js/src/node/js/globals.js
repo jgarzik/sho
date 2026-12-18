@@ -151,7 +151,7 @@
   // -------------------------------------------------------------------------
   class EventEmitter {
     constructor() {
-      this._events = Object.create(null);
+      this._events = null;
       this._maxListeners = undefined;
     }
     setMaxListeners(n) {
@@ -242,8 +242,8 @@
       return Reflect.ownKeys(this._events);
     }
     emit(type, ...args) {
-      if (!this._events) this._events = Object.create(null);
-      const list = this._events[type];
+      const ev = this._events;
+      const list = ev && ev[type];
       if (!list || list.length === 0) {
         if (type === 'error') {
           const err = args[0];
@@ -420,7 +420,7 @@
 
     static byteLength(string, encoding) {
       if (typeof string === 'string') {
-        return b.encodeString(string, encoding || 'utf8').byteLength;
+        return b.byteLength(string, encoding);
       }
       if (ArrayBuffer.isView(string)) return string.byteLength;
       if (string instanceof ArrayBuffer) return string.byteLength;

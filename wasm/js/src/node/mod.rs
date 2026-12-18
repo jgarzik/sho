@@ -380,6 +380,10 @@ pub struct NodeState {
     pub read_buf_pool: Vec<Vec<u8>>,
     /// Reusable 64 KiB scratch buffer for synchronous `OP_FS_READDIR`.
     pub readdir_scratch: Vec<u8>,
+    /// Cached hidden-class `ShapeId` for 14-field `fs.Stats` objects.
+    pub stats_shape: Option<crate::value::ShapeId>,
+    /// Cached hidden-class `ShapeId` for 11-field `httpParseHead` result objects.
+    pub http_head_shape: Option<crate::value::ShapeId>,
     /// Active `OP_TIMEOUT` user_data currently armed in kernel ring for timers.
     pub armed_timer_ud: Option<u64>,
     /// Cached JS references (`binding`, `internal`, hooks, `workerEventHandler`).
@@ -441,6 +445,8 @@ impl NodeState {
             queued_sqes: Vec::with_capacity(32),
             read_buf_pool: Vec::with_capacity(16),
             readdir_scratch: Vec::new(),
+            stats_shape: None,
+            http_head_shape: None,
             armed_timer_ud: None,
             roots: FxHashMap::default(),
             evt_rx_ud: None,
@@ -567,13 +573,14 @@ impl NodeState {
     /// longest matching preopened directory capability, returning `(dir_handle, rel_path)`.
     /// Returns `Err(libc::EPERM = 1)` if no granted directory covers the path.
     pub fn resolve_dir_cap(&self, raw_path: &str) -> Result<(u32, String), i32> {
-        let abs = if raw_path.starts_with('/') {
-            normalize_posix_path(raw_path)
+        let abs_cow: std::borrow::Cow<'_, str> = if raw_path.starts_with('/') {
+            normalize_posix_path_cow(raw_path)
         } else if self.cwd == "/" {
-            normalize_posix_path(&format!("/{raw_path}"))
+            std::borrow::Cow::Owned(normalize_posix_path(&format!("/{raw_path}")))
         } else {
-            normalize_posix_path(&format!("{}/{raw_path}", self.cwd))
+            std::borrow::Cow::Owned(normalize_posix_path(&format!("{}/{raw_path}", self.cwd)))
         };
+        let abs = abs_cow.as_ref();
         for (handle, mount) in &self.boot.dirs {
             if mount == "/" {
                 let rel = abs.trim_start_matches('/');
@@ -586,7 +593,7 @@ impl NodeState {
                     },
                 ));
             }
-            if abs == *mount {
+            if abs == mount.as_str() {
                 return Ok((*handle, ".".to_owned()));
             }
             if let Some(rest) = abs.strip_prefix(mount.as_str())
@@ -748,8 +755,57 @@ impl NodeState {
     }
 }
 
+/// Returns `true` if `path` is already a canonical normalized absolute POSIX path
+/// (starts with `/`, no `//`, no `.` or `..` segments, no trailing `/` unless `"/"`).
+#[inline]
+fn is_clean_abs_posix_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.is_empty() || b[0] != b'/' {
+        return false;
+    }
+    if b.len() == 1 {
+        return true;
+    }
+    if b[b.len() - 1] == b'/' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' {
+            let next = i + 1;
+            if next < b.len() {
+                if b[next] == b'/' {
+                    return false;
+                }
+                if b[next] == b'.' {
+                    if next + 1 == b.len() || b[next + 1] == b'/' {
+                        return false;
+                    }
+                    if b[next + 1] == b'.' && (next + 2 == b.len() || b[next + 2] == b'/') {
+                        return false;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Zero-allocation fast path for `normalize_posix_path` on already-clean absolute paths.
+pub fn normalize_posix_path_cow(path: &str) -> std::borrow::Cow<'_, str> {
+    if is_clean_abs_posix_path(path) {
+        std::borrow::Cow::Borrowed(path)
+    } else {
+        std::borrow::Cow::Owned(normalize_posix_path(path))
+    }
+}
+
 /// Normalizes a POSIX path lexically (collapsing `//`, `.`, and `..`).
 pub fn normalize_posix_path(path: &str) -> String {
+    if is_clean_abs_posix_path(path) {
+        return path.to_owned();
+    }
     let is_abs = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in path.split('/') {

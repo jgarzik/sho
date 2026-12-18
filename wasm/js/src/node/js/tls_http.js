@@ -350,10 +350,15 @@
       if (typeof chunk === 'function') { cb = chunk; chunk = undefined; encoding = undefined; }
       else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
       if (!this.headersSent) {
-        const buf = chunk === undefined || chunk === null
-          ? EMPTY_BUF
-          : (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8'));
-        this._sendHead(buf.length, buf.length > 0 ? buf : null);
+        if (chunk === undefined || chunk === null) {
+          this._sendHead(0, null);
+        } else if (typeof chunk === 'string' && (!encoding || encoding === 'utf8' || encoding === 'utf-8')) {
+          const byteLen = b.byteLength(chunk, 'utf8');
+          this._sendHead(byteLen, byteLen > 0 ? chunk : null);
+        } else {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding || 'utf8');
+          this._sendHead(buf.length, buf.length > 0 ? buf : null);
+        }
         chunk = undefined;
       }
       return super.end(chunk, encoding, cb);
@@ -528,15 +533,46 @@
   }
 
   const httpKeepAlivePool = new Map();
+  function evictPooledSocket(sock) {
+    const key = sock._httpPoolKey;
+    if (!key) return;
+    sock._httpPoolKey = null;
+    const list = httpKeepAlivePool.get(key);
+    if (!list) return;
+    const idx = list.indexOf(sock);
+    if (idx !== -1) list.splice(idx, 1);
+    if (list.length === 0) httpKeepAlivePool.delete(key);
+  }
+  function ensureHttpClientDispatcher(sock) {
+    if (sock._httpDispatched) return;
+    sock._httpDispatched = true;
+    sock._httpActive = null;
+    sock._httpPoolKey = null;
+    sock.on('data', (chunk) => {
+      const h = sock._httpActive;
+      if (h) h.onData(chunk);
+      else { evictPooledSocket(sock); sock.destroy(); }
+    });
+    sock.on('end', () => {
+      const h = sock._httpActive;
+      if (h) h.onEnd();
+      else evictPooledSocket(sock);
+    });
+    sock.on('error', (err) => {
+      const h = sock._httpActive;
+      if (h) h.onError(err);
+      else evictPooledSocket(sock);
+    });
+    sock.on('close', () => {
+      evictPooledSocket(sock);
+    });
+  }
   function acquirePooledHttpSocket(key) {
     const list = httpKeepAlivePool.get(key);
     if (!list) return null;
     while (list.length > 0) {
       const sock = list.pop();
-      if (sock._poolCleanup) {
-        sock._poolCleanup();
-        sock._poolCleanup = null;
-      }
+      sock._httpPoolKey = null;
       if (!sock.destroyed && !sock._closed && sock._fd) {
         if (list.length === 0) httpKeepAlivePool.delete(key);
         sock.ref();
@@ -557,31 +593,8 @@
       sock.destroy();
       return;
     }
-    const evict = () => {
-      const idx = list.indexOf(sock);
-      if (idx !== -1) list.splice(idx, 1);
-      if (list.length === 0 && httpKeepAlivePool.get(key) === list) {
-        httpKeepAlivePool.delete(key);
-      }
-      if (sock._poolCleanup) {
-        sock._poolCleanup();
-        sock._poolCleanup = null;
-      }
-    };
-    const onUnexpectedData = () => {
-      evict();
-      sock.destroy();
-    };
-    sock.on('close', evict);
-    sock.on('end', evict);
-    sock.on('error', evict);
-    sock.on('data', onUnexpectedData);
-    sock._poolCleanup = () => {
-      sock.off('close', evict);
-      sock.off('end', evict);
-      sock.off('error', evict);
-      sock.off('data', onUnexpectedData);
-    };
+    sock._httpActive = null;
+    sock._httpPoolKey = key;
     sock.unref();
     list.push(sock);
   }
@@ -716,9 +729,7 @@
         const completeSocket = (reusable) => {
           if (settled) return;
           settled = true;
-          sock.off('data', onData);
-          sock.off('end', onEnd);
-          sock.off('error', onError);
+          sock._httpActive = null;
           if (reusable && poolKey && resKeepAlive && bufOff >= buf.length) {
             releasePooledHttpSocket(poolKey, sock);
           } else {
@@ -838,9 +849,8 @@
           completeSocket(false);
           this.emit('error', err);
         };
-        sock.on('data', onData);
-        sock.on('end', onEnd);
-        sock.on('error', onError);
+        ensureHttpClientDispatcher(sock);
+        sock._httpActive = { onData, onEnd, onError };
         sock.write(payload);
       };
 

@@ -485,7 +485,8 @@ pub(super) fn b_http_parse_head(
         Err(msg) => return Err(throw_msg_error(rt, msg)),
     };
 
-    // Phase 2: materialize compact JS result objects.
+    // Phase 2: materialize compact JS result objects, sharing a single allocated
+    // JS string ref between `rawHeaders` and `headers[lk]` for non-duplicated headers.
     let mut rt = rt.shadow_scope();
     let res_ref = rt.alloc_ordinary_ref();
     let res_val = JsValue::from_object(res_ref);
@@ -496,6 +497,7 @@ pub(super) fn b_http_parse_head(
     rt.root(headers_val)?;
 
     let mut raw_elems = Vec::with_capacity(parsed.raw_pairs.len() * 2);
+    let mut raw_val_refs = Vec::with_capacity(parsed.raw_pairs.len());
     for (k, v) in parsed.raw_pairs {
         let ks = rt.alloc_string(k);
         rt.root(ks)?;
@@ -503,15 +505,23 @@ pub(super) fn b_http_parse_head(
         rt.root(vs)?;
         raw_elems.push(ks);
         raw_elems.push(vs);
+        raw_val_refs.push(vs);
     }
     let raw_headers_val = rt.alloc_array(raw_elems);
     rt.root(raw_headers_val)?;
 
-    for (lk, val) in parsed.merged_headers {
+    for (idx, (lk, val)) in parsed.merged_headers.into_iter().enumerate() {
         let sym = rt.interner.intern(&lk);
         match val {
             HeaderValue::Single(s) => {
-                let vs = rt.alloc_string(s);
+                let vs = if let Some(&rv) = raw_val_refs.get(idx)
+                    && let Some(sr) = rv.as_string_ref()
+                    && rt.heap.get_string(sr).as_ascii_str() == Some(s.as_str())
+                {
+                    rv
+                } else {
+                    rt.alloc_string(s)
+                };
                 rt.define_own_data_property(
                     headers_ref,
                     sym,
@@ -537,56 +547,78 @@ pub(super) fn b_http_parse_head(
         }
     }
 
-    set_prop(
-        &mut rt,
-        res_ref,
-        "headEnd",
-        JsValue::from_i32(parsed.head_end as i32),
-    );
     let ver_v = rt.alloc_string(parsed.http_version);
-    set_prop(&mut rt, res_ref, "httpVersion", ver_v);
-    if let Some(m) = parsed.method {
-        let mv = rt.alloc_string(m);
-        set_prop(&mut rt, res_ref, "method", mv);
-    }
-    if let Some(u) = parsed.url {
-        let uv = rt.alloc_string(u);
-        set_prop(&mut rt, res_ref, "url", uv);
-    }
-    set_prop(
-        &mut rt,
-        res_ref,
-        "statusCode",
-        JsValue::from_i32(parsed.status_code),
-    );
+    rt.root(ver_v)?;
+    let meth_v = match parsed.method {
+        Some(m) => {
+            let v = rt.alloc_string(m);
+            rt.root(v)?;
+            v
+        }
+        None => JsValue::UNDEFINED,
+    };
+    let url_v = match parsed.url {
+        Some(u) => {
+            let v = rt.alloc_string(u);
+            rt.root(v)?;
+            v
+        }
+        None => JsValue::UNDEFINED,
+    };
     let sm_v = match parsed.status_message {
-        Some(s) => rt.alloc_string(s),
+        Some(s) => {
+            let v = rt.alloc_string(s);
+            rt.root(v)?;
+            v
+        }
         None => JsValue::NULL,
     };
-    set_prop(&mut rt, res_ref, "statusMessage", sm_v);
-    set_prop(&mut rt, res_ref, "headers", headers_val);
-    set_prop(&mut rt, res_ref, "rawHeaders", raw_headers_val);
-    set_prop(
-        &mut rt,
-        res_ref,
-        "chunked",
-        JsValue::from_bool(parsed.chunked),
-    );
-    set_prop(
-        &mut rt,
-        res_ref,
-        "contentLength",
-        match parsed.content_length {
-            Some(n) => JsValue::from_number(n as f64),
-            None => JsValue::from_i32(-1),
-        },
-    );
-    set_prop(
-        &mut rt,
-        res_ref,
-        "keepAlive",
-        JsValue::from_bool(parsed.keep_alive),
-    );
+
+    let head_shape = if let Some(cached) = rt.node.as_ref().and_then(|n| n.http_head_shape) {
+        cached
+    } else {
+        let mut s = crate::gc::ShapeTable::EMPTY;
+        for name in [
+            "headEnd",
+            "httpVersion",
+            "method",
+            "url",
+            "statusCode",
+            "statusMessage",
+            "headers",
+            "rawHeaders",
+            "chunked",
+            "contentLength",
+            "keepAlive",
+        ] {
+            let sym = rt.interner.intern(name);
+            let (next, _) =
+                rt.shapes
+                    .transition_add(s, sym, crate::gc::PropertyAttrs::DATA_DEFAULT);
+            s = next;
+        }
+        if let Some(node) = rt.node.as_mut() {
+            node.http_head_shape = Some(s);
+        }
+        s
+    };
+    let o = rt.heap.get_object_mut(res_ref);
+    o.shape = head_shape;
+    o.slots.resize(11, JsValue::UNDEFINED);
+    o.slots[0] = JsValue::from_i32(parsed.head_end as i32);
+    o.slots[1] = ver_v;
+    o.slots[2] = meth_v;
+    o.slots[3] = url_v;
+    o.slots[4] = JsValue::from_i32(parsed.status_code);
+    o.slots[5] = sm_v;
+    o.slots[6] = headers_val;
+    o.slots[7] = raw_headers_val;
+    o.slots[8] = JsValue::from_bool(parsed.chunked);
+    o.slots[9] = match parsed.content_length {
+        Some(n) => JsValue::from_number(n as f64),
+        None => JsValue::from_i32(-1),
+    };
+    o.slots[10] = JsValue::from_bool(parsed.keep_alive);
     Ok(res_val)
 }
 
@@ -766,7 +798,28 @@ pub(super) fn b_http_format_head(
     }
 
     let body_borrowed = borrow_js_bytes(rt, body_val);
-    let body_len = body_borrowed.map_or(0, |(_, lo, hi)| hi - lo);
+    let body_ascii_sref = if body_borrowed.is_none() {
+        body_val
+            .as_string_ref()
+            .filter(|&sr| rt.heap.get_string(sr).as_ascii_str().is_some())
+    } else {
+        None
+    };
+    let body_utf8_owned =
+        if body_borrowed.is_none() && body_ascii_sref.is_none() && body_val.is_string() {
+            Some(rt.to_string_rust(body_val)?)
+        } else {
+            None
+        };
+    let body_len = if let Some((_, lo, hi)) = body_borrowed {
+        hi - lo
+    } else if let Some(sr) = body_ascii_sref {
+        rt.heap.get_string(sr).as_ascii_str().map_or(0, str::len)
+    } else if let Some(ref s) = body_utf8_owned {
+        s.len()
+    } else {
+        0
+    };
 
     let mut out = Vec::with_capacity(256 + body_len);
     if is_request {
@@ -814,6 +867,12 @@ pub(super) fn b_http_format_head(
         && hi > lo
     {
         out.extend_from_slice(js_buf_slice(rt, bref, lo, hi));
+    } else if let Some(sr) = body_ascii_sref
+        && let Some(ascii) = rt.heap.get_string(sr).as_ascii_str()
+    {
+        out.extend_from_slice(ascii.as_bytes());
+    } else if let Some(ref s) = body_utf8_owned {
+        out.extend_from_slice(s.as_bytes());
     }
     alloc_buffer(rt, out)
 }
