@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::cli::{BuiltinRegistry, Cli, CliError, InputType, build_node_argv};
-use crate::runner::{run_bytes, run_js_module, run_js_script, run_repl};
+use crate::runner::{RunOptions, run_bytes, run_js_module, run_js_script, run_repl};
 use crate::sandbox::{SandboxPolicy, normalize_lexical_path};
 
 fn main() -> ExitCode {
@@ -38,34 +38,25 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 "--eval/--print cannot be combined with `--input-type wasm`".to_owned(),
             ));
         }
-        let argv = build_node_argv("", cli.script_args());
         let print_result = cli.print.is_some();
+        if print_result && cli.input_type == Some(InputType::Module) {
+            return Err(CliError::Config(
+                "--print cannot be combined with `--input-type module`".to_owned(),
+            ));
+        }
+        let opts = RunOptions {
+            fuel,
+            workers: cli.workers,
+            policy: &policy,
+            argv: build_node_argv("", cli.script_args()),
+            conditions: &cli.conditions,
+            preloads: &cli.require,
+        };
         let modules = builtins.resolve_js_modules()?;
         if cli.input_type == Some(InputType::Module) {
-            return run_js_module(
-                modules,
-                None,
-                code,
-                fuel,
-                cli.workers,
-                &policy,
-                argv,
-                &cli.conditions,
-                &cli.require,
-            );
+            return run_js_module(modules, None, code, opts);
         }
-        return run_js_script(
-            modules,
-            None,
-            code,
-            print_result,
-            fuel,
-            cli.workers,
-            &policy,
-            argv,
-            &cli.conditions,
-            &cli.require,
-        );
+        return run_js_script(modules, None, code, print_result, opts);
     }
 
     // 2. Explicit file path or `-` (stdin).
@@ -76,38 +67,42 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             io::stdin()
                 .read_to_end(&mut bytes)
                 .map_err(|e| CliError::Io(format!("failed to read stdin: {e}")))?;
-            let argv = build_node_argv("-", forwarded);
+            let opts = RunOptions {
+                fuel,
+                workers: cli.workers,
+                policy: &policy,
+                argv: build_node_argv("-", forwarded),
+                conditions: &cli.conditions,
+                preloads: &cli.require,
+            };
             return run_bytes(
                 &builtins,
                 cli.input_type,
                 None,
                 &bytes,
                 &cli.wasm_func,
-                fuel,
-                cli.workers,
-                &policy,
-                argv,
-                &cli.conditions,
-                &cli.require,
+                opts,
             );
         }
         let path = Path::new(entry);
         let bytes =
             fs::read(path).map_err(|e| CliError::Io(format!("failed to read `{entry}`: {e}")))?;
         let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
-        let argv = build_node_argv(&abs_entry.to_string_lossy(), forwarded);
+        let opts = RunOptions {
+            fuel,
+            workers: cli.workers,
+            policy: &policy,
+            argv: build_node_argv(&abs_entry.to_string_lossy(), forwarded),
+            conditions: &cli.conditions,
+            preloads: &cli.require,
+        };
         return run_bytes(
             &builtins,
             cli.input_type,
             Some(&abs_entry),
             &bytes,
             &cli.wasm_func,
-            fuel,
-            cli.workers,
-            &policy,
-            argv,
-            &cli.conditions,
-            &cli.require,
+            opts,
         );
     }
 
@@ -117,19 +112,21 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         io::stdin()
             .read_to_end(&mut bytes)
             .map_err(|e| CliError::Io(format!("failed to read stdin: {e}")))?;
-        let argv = build_node_argv("", &[]);
+        let opts = RunOptions {
+            fuel,
+            workers: cli.workers,
+            policy: &policy,
+            argv: build_node_argv("", &[]),
+            conditions: &cli.conditions,
+            preloads: &cli.require,
+        };
         return run_bytes(
             &builtins,
             cli.input_type,
             None,
             &bytes,
             &cli.wasm_func,
-            fuel,
-            cli.workers,
-            &policy,
-            argv,
-            &cli.conditions,
-            &cli.require,
+            opts,
         );
     }
 
@@ -139,15 +136,15 @@ fn run(cli: Cli) -> Result<u8, CliError> {
         ));
     }
     let modules = builtins.resolve_js_modules()?;
-    run_repl(
-        modules,
+    let opts = RunOptions {
         fuel,
-        cli.workers,
-        &policy,
-        &cli.conditions,
-        &cli.require,
-    )?;
-    Ok(0)
+        workers: cli.workers,
+        policy: &policy,
+        argv: build_node_argv("", &[]),
+        conditions: &cli.conditions,
+        preloads: &cli.require,
+    };
+    run_repl(modules, opts)
 }
 
 #[cfg(test)]
@@ -160,9 +157,14 @@ mod tests {
     use clap::Parser;
     use shoken::{CapTable, DomainSpec, Kernel, Val};
 
-    use crate::cli::{BuiltinRegistry, Cli, InputType, JsModules, detect_input_type};
+    use crate::cli::{
+        BuiltinRegistry, Cli, InputType, JsModules, detect_input_type,
+        extract_top_level_json_string,
+    };
+    use crate::run;
     use crate::runner::{
-        collect_relative_esm_graph, extract_relative_esm_specifiers, run_bytes, run_repl_io,
+        RunOptions, collect_relative_esm_graph, extract_relative_esm_specifiers, run_bytes,
+        run_repl_io,
     };
     use crate::sandbox::{SandboxPolicy, build_net_policy_from_rules};
     use crate::service::{self, HostServiceBroker};
@@ -515,19 +517,23 @@ mod tests {
         let out = Arc::new(Mutex::new(Vec::new()));
         let mut err = Vec::new();
         let policy = SandboxPolicy::default();
-        run_repl_io(
+        let code = run_repl_io(
             test_modules(),
-            u64::MAX,
-            1,
             &input[..],
             Arc::clone(&out),
             &mut err,
             false,
-            &policy,
-            &[],
-            &[],
+            RunOptions {
+                fuel: u64::MAX,
+                workers: 1,
+                policy: &policy,
+                argv: vec!["shojs".into()],
+                conditions: &[],
+                preloads: &[],
+            },
         )
         .expect("repl exited cleanly");
+        assert_eq!(code, 0);
         assert_eq!(
             String::from_utf8(out.lock().unwrap().clone()).unwrap(),
             "undefined\nlive 20\n42\n21\n"
@@ -545,19 +551,23 @@ mod tests {
         let out = Arc::new(Mutex::new(Vec::new()));
         let mut err = Vec::new();
         let policy = SandboxPolicy::default();
-        run_repl_io(
+        let code = run_repl_io(
             test_modules(),
-            u64::MAX,
-            2,
             input.as_bytes(),
             Arc::clone(&out),
             &mut err,
             false,
-            &policy,
-            &[],
-            &[],
+            RunOptions {
+                fuel: u64::MAX,
+                workers: 2,
+                policy: &policy,
+                argv: vec!["shojs".into()],
+                conditions: &[],
+                preloads: &[],
+            },
         )
         .expect("repl worker_threads exited cleanly");
+        assert_eq!(code, 0);
         let stdout_str = String::from_utf8(out.lock().unwrap().clone()).unwrap();
         assert!(
             err.is_empty(),
@@ -590,13 +600,143 @@ mod tests {
             None,
             wasm,
             "_start",
-            u64::MAX,
-            1,
-            &policy,
-            vec!["shojs".into()],
-            &[],
-            &[],
+            RunOptions {
+                fuel: u64::MAX,
+                workers: 1,
+                policy: &policy,
+                argv: vec!["shojs".into()],
+                conditions: &[],
+                preloads: &[],
+            },
         )
         .expect("run wasm");
+    }
+
+    #[test]
+    fn json_package_extractor_handles_bom_and_rejects_multibyte_escapes() {
+        assert_eq!(
+            extract_top_level_json_string("\u{FEFF}{\"type\":\"module\"}", "type").as_deref(),
+            Some("module")
+        );
+        // Backslash followed by a multi-byte UTF-8 character must return None
+        // rather than slicing mid-codepoint and panicking.
+        assert_eq!(
+            extract_top_level_json_string("{\"name\":\"\\\u{00E9}\",\"type\":\"module\"}", "type"),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_rejects_print_with_module_and_deny_env_with_env_file() {
+        let cli = Cli::try_parse_from(["shojs", "--input-type", "module", "-p", "1 + 1"]).unwrap();
+        let err = run(cli).unwrap_err().to_string();
+        assert!(err.contains("--print"), "got: {err}");
+
+        let cli2 =
+            Cli::try_parse_from(["shojs", "--deny-env", "--env-file", "/tmp/does_not_matter"])
+                .unwrap();
+        let pol = SandboxPolicy::from_cli(&cli2);
+        let mut caps = CapTable::new();
+        let err2 = pol
+            .apply_to_caps(&mut caps, vec!["shojs".into()], false)
+            .unwrap_err();
+        assert!(err2.contains("--env-file"), "got: {err2}");
+    }
+
+    #[test]
+    fn broker_hardens_zlib_eviction_chdir_oracle_and_tls_limits() {
+        let kernel = Kernel::new(1);
+        let base = std::env::temp_dir().join(format!("shojs_broker_audit_{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let secret_file = base.join("secret.txt");
+        let escape_link = allowed.join("escape");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::write(&secret_file, "topsecret").unwrap();
+        std::os::unix::fs::symlink(&secret_file, &escape_link).unwrap();
+
+        let (req_tx, req_rx) = kernel.create_channel(8, 16 * 1024 * 1024);
+        let (rep_tx, rep_rx) = kernel.create_channel(8, 16 * 1024 * 1024);
+        let policy = SandboxPolicy {
+            allow_read: vec![std::fs::canonicalize(&allowed).unwrap()],
+            ..SandboxPolicy::default()
+        };
+        let broker = HostServiceBroker::new(Instant::now(), policy, None, None);
+        let th = std::thread::spawn(move || broker.run_loop(req_rx, rep_tx));
+
+        // 1. Relative chdir/realpath paths are rejected cleanly.
+        let mut rel_chdir = service::SVC_CHDIR.to_le_bytes().to_vec();
+        rel_chdir.extend_from_slice(b"relative/path");
+        req_tx.send_blocking(rel_chdir).unwrap();
+        let rep = rep_rx.recv_blocking().unwrap();
+        assert_eq!(rep[0], 1);
+        assert!(String::from_utf8_lossy(&rep[1..]).contains("EINVAL"));
+
+        // 2. Symlink to a file outside `--allow-read` returns EPERM (not ENOTDIR oracle).
+        let mut esc_chdir = service::SVC_CHDIR.to_le_bytes().to_vec();
+        esc_chdir.extend_from_slice(escape_link.to_string_lossy().as_bytes());
+        req_tx.send_blocking(esc_chdir).unwrap();
+        let rep = rep_rx.recv_blocking().unwrap();
+        assert_eq!(rep[0], 1);
+        let msg = String::from_utf8_lossy(&rep[1..]);
+        assert!(msg.contains("EPERM"), "expected EPERM, got: {msg}");
+
+        // 3. Streaming zlib error evicts the poisoned session immediately.
+        let mut open_req = service::SVC_ZLIB_OPEN.to_le_bytes().to_vec();
+        open_req.extend_from_slice(&[1u8, 0u8]); // gunzip stream
+        req_tx.send_blocking(open_req).unwrap();
+        let open_rep = rep_rx.recv_blocking().unwrap();
+        assert_eq!(open_rep[0], 0);
+        let zid = u32::from_le_bytes(open_rep[1..5].try_into().unwrap());
+
+        let mut bad_feed = service::SVC_ZLIB_FEED.to_le_bytes().to_vec();
+        bad_feed.extend_from_slice(&zid.to_le_bytes());
+        bad_feed.push(0); // finish = false
+        bad_feed.extend_from_slice(b"not-valid-gzip-bytes");
+        req_tx.send_blocking(bad_feed.clone()).unwrap();
+        let feed_rep = rep_rx.recv_blocking().unwrap();
+        assert_eq!(feed_rep[0], 1);
+
+        // Feeding the evicted session again reports unknown session.
+        req_tx.send_blocking(bad_feed).unwrap();
+        let feed_rep2 = rep_rx.recv_blocking().unwrap();
+        assert_eq!(feed_rep2[0], 1);
+        assert!(
+            String::from_utf8_lossy(&feed_rep2[1..]).contains("unknown zlib session"),
+            "got: {}",
+            String::from_utf8_lossy(&feed_rep2[1..])
+        );
+
+        // 4. TLS feed rejects >4 MiB plaintext upfront without mutating session.
+        let mut tls_new = service::SVC_TLS_CLIENT_NEW.to_le_bytes().to_vec();
+        tls_new.push(0); // reject_unauth = false
+        tls_new.extend_from_slice(&(9u16).to_le_bytes());
+        tls_new.extend_from_slice(b"localhost");
+        tls_new.extend_from_slice(&(0u32).to_le_bytes()); // ca_pem
+        tls_new.extend_from_slice(&(0u16).to_le_bytes()); // alpn
+        req_tx.send_blocking(tls_new).unwrap();
+        let tls_rep = rep_rx.recv_blocking().unwrap();
+        assert_eq!(tls_rep[0], 0);
+        let tid = u32::from_le_bytes(tls_rep[1..5].try_into().unwrap());
+
+        let oversized = vec![b'A'; 4 * 1024 * 1024 + 1];
+        let mut tls_feed = Vec::with_capacity(14 + oversized.len());
+        tls_feed.extend_from_slice(&service::SVC_TLS_FEED.to_le_bytes());
+        tls_feed.extend_from_slice(&tid.to_le_bytes());
+        tls_feed.extend_from_slice(&(oversized.len() as u32).to_le_bytes());
+        tls_feed.extend_from_slice(&oversized);
+        tls_feed.extend_from_slice(&0u32.to_le_bytes());
+        req_tx.send_blocking(tls_feed).unwrap();
+        let feed_res = rep_rx.recv_blocking().unwrap();
+        assert_eq!(feed_res[0], 1);
+        assert!(
+            String::from_utf8_lossy(&feed_res[1..]).contains("exceeds 4 MiB"),
+            "got: {}",
+            String::from_utf8_lossy(&feed_res[1..])
+        );
+
+        drop(req_tx);
+        th.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

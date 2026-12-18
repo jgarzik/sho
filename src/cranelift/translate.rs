@@ -49,6 +49,11 @@ impl Mf {
     }
 }
 
+const VAL_SLOT_BYTES: i32 = std::mem::size_of::<crate::runtime::ValSlot>() as i32;
+const _: () = assert!(std::mem::size_of::<crate::runtime::ValSlot>() == 16);
+const _: () = assert!(std::mem::size_of::<crate::runtime::RawVal>() == 8);
+const _: () = assert!(std::mem::size_of::<FuncTableEntry>() == 32);
+
 /// Converts a scalar WebAssembly [`ValType`] into its Cranelift [`Type`].
 #[inline]
 pub(super) fn clif_type(ty: ValType) -> Type {
@@ -57,7 +62,7 @@ pub(super) fn clif_type(ty: ValType) -> Type {
         ValType::I64 => I64,
         ValType::F32 => F32,
         ValType::F64 => F64,
-        other => unreachable!("unsupported Cranelift Phase-1 ValType: {other:?}"),
+        other => unreachable!("unsupported Cranelift ValType: {other:?}"),
     }
 }
 
@@ -155,10 +160,10 @@ fn store_val_slot(
     };
     builder
         .ins()
-        .store(mf.trusted, bits, base_ptr, (idx as i32) * 16);
+        .store(mf.trusted, bits, base_ptr, (idx as i32) * VAL_SLOT_BYTES);
 }
 
-/// Loads `ty` from `base_ptr + idx * 16` in `ValSlot` layout.
+/// Loads `ty` from `base_ptr + idx * VAL_SLOT_BYTES` in `ValSlot` layout.
 fn load_val_slot(
     builder: &mut FunctionBuilder<'_>,
     mf: Mf,
@@ -168,7 +173,7 @@ fn load_val_slot(
 ) -> Value {
     let bits = builder
         .ins()
-        .load(I64, mf.trusted, base_ptr, (idx as i32) * 16);
+        .load(I64, mf.trusted, base_ptr, (idx as i32) * VAL_SLOT_BYTES);
     match ty {
         ValType::I32 => builder.ins().ireduce(I32, bits),
         ValType::I64 => bits,
@@ -179,6 +184,113 @@ fn load_val_slot(
         ValType::F64 => builder.ins().bitcast(F64, mf.plain, bits),
         _ => unreachable!(),
     }
+}
+
+/// Shared Cranelift→T1/Host fallback dispatch used by both `build_import_stub_ir`
+/// and `translate_call_indirect`. Spills `wasm_args` to `store_rt.call_args`,
+/// branches on `callee_vmctx != 0` (T1 WASM vs Host callback), reloads
+/// `store_rt.call_rets` after the call, and either returns or jumps to `merge_blk`.
+#[allow(clippy::too_many_arguments)]
+fn emit_non_clif_dispatch(
+    builder: &mut FunctionBuilder<'_>,
+    mf: Mf,
+    vmctx: Value,
+    store_rt: Value,
+    resolved_base: Value,
+    resolved_off: i32,
+    callee_vmctx: Value,
+    wasm_args: &[Value],
+    ft: &FuncType,
+    clif_to_t1: FuncRef,
+    host_sig_ref: SigRef,
+    merge_blk: Option<Block>,
+) {
+    // Load `call_args` with `mf.trusted` (not `mf.readonly`) because re-entrant
+    // calls/instantiations can reallocate `Store::call_args` and `Store::call_rets`.
+    let call_args_ptr = builder.ins().load(
+        I64,
+        mf.trusted,
+        store_rt,
+        offset_of!(StoreRuntime, call_args) as i32,
+    );
+    for (i, (&val, &ty)) in wasm_args.iter().zip(ft.params.iter()).enumerate() {
+        store_val_slot(builder, mf, call_args_ptr, i, val, ty);
+    }
+
+    let t1_blk = builder.create_block();
+    let host_blk = builder.create_block();
+    let is_t1 = builder.ins().icmp_imm_s(IntCC::NotEqual, callee_vmctx, 0);
+    builder.ins().brif(is_t1, t1_blk, &[], host_blk, &[]);
+
+    let finish_rets = |builder: &mut FunctionBuilder<'_>| {
+        let rets_ptr = builder.ins().load(
+            I64,
+            mf.trusted,
+            store_rt,
+            offset_of!(StoreRuntime, call_rets) as i32,
+        );
+        let rets: Vec<Value> = ft
+            .results
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| load_val_slot(builder, mf, rets_ptr, i, ty))
+            .collect();
+        if let Some(mb) = merge_blk {
+            let bargs: Vec<BlockArg> = rets.into_iter().map(BlockArg::Value).collect();
+            builder.ins().jump(mb, &bargs);
+        } else {
+            builder.ins().return_(&rets);
+        }
+    };
+
+    // T1 WASM callee path.
+    builder.switch_to_block(t1_blk);
+    builder.seal_block(t1_blk);
+    let callee_entry = builder.ins().load(
+        I64,
+        mf.trusted,
+        resolved_base,
+        resolved_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
+    );
+    let callee_mem0 = builder.ins().load(
+        I64,
+        mf.trusted,
+        resolved_base,
+        resolved_off + offset_of!(ResolvedFunc, mem0_base) as i32,
+    );
+    builder
+        .ins()
+        .call(clif_to_t1, &[callee_vmctx, callee_entry, callee_mem0]);
+    finish_rets(builder);
+
+    // Host callback path.
+    builder.switch_to_block(host_blk);
+    builder.seal_block(host_blk);
+    let func_addr = builder.ins().load(
+        I32,
+        mf.trusted,
+        resolved_base,
+        resolved_off + offset_of!(ResolvedFunc, func_addr) as i32,
+    );
+    let helpers = builder
+        .ins()
+        .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, helpers) as i32);
+    let call_host_fn = builder.ins().load(
+        I64,
+        mf.readonly,
+        helpers,
+        offset_of!(RuntimeHelpers, call_host) as i32,
+    );
+    let fp = builder.ins().get_frame_pointer(I64);
+    let prev_fp = builder.ins().load(I64, mf.trusted, fp, 0);
+    let ra = builder.ins().get_return_address(I64);
+    let one = builder.ins().iconst(I32, 1);
+    builder.ins().call_indirect(
+        host_sig_ref,
+        call_host_fn,
+        &[vmctx, func_addr, prev_fp, ra, one],
+    );
+    finish_rets(builder);
 }
 
 /// Builds a Cranelift `CallConv::Tail` import dispatcher stub for `import_idx`:
@@ -249,8 +361,6 @@ pub(super) fn build_import_stub_ir(
 
     let clif_blk = builder.create_block();
     let non_clif_blk = builder.create_block();
-    let t1_blk = builder.create_block();
-    let host_blk = builder.create_block();
     builder.set_cold_block(non_clif_blk);
 
     let is_clif = builder.ins().icmp_imm_s(IntCC::NotEqual, clif_ptr, 0);
@@ -274,92 +384,20 @@ pub(super) fn build_import_stub_ir(
     let store_rt = builder
         .ins()
         .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, store_rt) as i32);
-    // Load `call_args` with `mf.trusted` (not `mf.readonly`) because re-entrant
-    // calls/instantiations can reallocate `Store::call_args` and `Store::call_rets`.
-    let call_args_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
+    emit_non_clif_dispatch(
+        &mut builder,
+        mf,
+        vmctx,
         store_rt,
-        offset_of!(StoreRuntime, call_args) as i32,
-    );
-    for (i, (&val, &ty)) in wasm_args.iter().zip(ft.params.iter()).enumerate() {
-        store_val_slot(&mut builder, mf, call_args_ptr, i, val, ty);
-    }
-    let is_t1 = builder.ins().icmp_imm_s(IntCC::NotEqual, callee_vmctx, 0);
-    builder.ins().brif(is_t1, t1_blk, &[], host_blk, &[]);
-
-    // T1 WASM callee path.
-    builder.switch_to_block(t1_blk);
-    builder.seal_block(t1_blk);
-    let callee_entry = builder.ins().load(
-        I64,
-        mf.trusted,
         targets_ptr,
-        base_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
-    );
-    let callee_mem0 = builder.ins().load(
-        I64,
-        mf.trusted,
-        targets_ptr,
-        base_off + offset_of!(ResolvedFunc, mem0_base) as i32,
-    );
-    builder
-        .ins()
-        .call(clif_to_t1_ref, &[callee_vmctx, callee_entry, callee_mem0]);
-    let t1_rets_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        store_rt,
-        offset_of!(StoreRuntime, call_rets) as i32,
-    );
-    let t1_rets: Vec<Value> = ft
-        .results
-        .iter()
-        .enumerate()
-        .map(|(i, &ty)| load_val_slot(&mut builder, mf, t1_rets_ptr, i, ty))
-        .collect();
-    builder.ins().return_(&t1_rets);
-
-    // Host callback path.
-    builder.switch_to_block(host_blk);
-    builder.seal_block(host_blk);
-    let func_addr = builder.ins().load(
-        I32,
-        mf.trusted,
-        targets_ptr,
-        base_off + offset_of!(ResolvedFunc, func_addr) as i32,
-    );
-    let helpers = builder
-        .ins()
-        .load(I64, mf.readonly, vmctx, offset_of!(VmCtx, helpers) as i32);
-    let call_host_fn = builder.ins().load(
-        I64,
-        mf.readonly,
-        helpers,
-        offset_of!(RuntimeHelpers, call_host) as i32,
-    );
-    let fp = builder.ins().get_frame_pointer(I64);
-    let prev_fp = builder.ins().load(I64, mf.trusted, fp, 0);
-    let ra = builder.ins().get_return_address(I64);
-    let one = builder.ins().iconst(I32, 1);
-    builder.ins().call_indirect(
+        base_off,
+        callee_vmctx,
+        wasm_args,
+        ft,
+        clif_to_t1_ref,
         host_sig_ref,
-        call_host_fn,
-        &[vmctx, func_addr, prev_fp, ra, one],
+        None,
     );
-    let host_rets_ptr = builder.ins().load(
-        I64,
-        mf.trusted,
-        store_rt,
-        offset_of!(StoreRuntime, call_rets) as i32,
-    );
-    let host_rets: Vec<Value> = ft
-        .results
-        .iter()
-        .enumerate()
-        .map(|(i, &ty)| load_val_slot(&mut builder, mf, host_rets_ptr, i, ty))
-        .collect();
-    builder.ins().return_(&host_rets);
 
     builder.finalize(frontend_config);
     func
@@ -466,9 +504,9 @@ struct Translator<'a> {
     vmctx: Value,
     store_rt: Value,
     mem0_base: Option<Value>,
-    /// Register-cached fuel counter for functions containing loops (flushed to
-    /// `store_rt.fuel_remaining` before calls/helpers/returns and reloaded on
-    /// return/refill so hot loops avoid a 5-cycle store-to-load stall per iter).
+    /// Register-cached fuel counter for pure leaf-loop functions (`has_loop && !non_leaf`),
+    /// flushed to `store_rt.fuel_remaining` before trapping ops, runtime helpers, and
+    /// returns so hot loops avoid a store-to-load stall per iteration.
     fuel_var: Option<Variable>,
     locals: Vec<Variable>,
     stack: Vec<Value>,
@@ -704,32 +742,11 @@ impl<'a> Translator<'a> {
 
     fn emit_fuel_check(&mut self) {
         let fuel_off = offset_of!(StoreRuntime, fuel_remaining) as i32;
-        if let Some(fv) = self.fuel_var {
+        let next = if let Some(fv) = self.fuel_var {
             let cur = self.builder.use_var(fv);
             let next = self.builder.ins().iadd_imm_s(cur, -1);
             self.builder.def_var(fv, next);
-            let neg = self
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedLessThan, next, 0);
-
-            let cold_blk = self.builder.create_block();
-            let cont_blk = self.builder.create_block();
-            self.builder.set_cold_block(cold_blk);
-            self.builder.ins().brif(neg, cold_blk, &[], cont_blk, &[]);
-
-            self.builder.switch_to_block(cold_blk);
-            self.builder.seal_block(cold_blk);
-            self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
-            let refilled = self
-                .builder
-                .ins()
-                .load(I64, self.mf.trusted, self.store_rt, fuel_off);
-            self.builder.def_var(fv, refilled);
-            self.builder.ins().jump(cont_blk, &[]);
-
-            self.builder.switch_to_block(cont_blk);
-            self.builder.seal_block(cont_blk);
+            next
         } else {
             let fuel = self
                 .builder
@@ -741,24 +758,32 @@ impl<'a> Translator<'a> {
             self.builder
                 .ins()
                 .store(self.mf.trusted, next, self.store_rt, fuel_off);
-            let neg = self
+            next
+        };
+        let neg = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, next, 0);
+
+        let cold_blk = self.builder.create_block();
+        let cont_blk = self.builder.create_block();
+        self.builder.set_cold_block(cold_blk);
+        self.builder.ins().brif(neg, cold_blk, &[], cont_blk, &[]);
+
+        self.builder.switch_to_block(cold_blk);
+        self.builder.seal_block(cold_blk);
+        self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
+        if let Some(fv) = self.fuel_var {
+            let refilled = self
                 .builder
                 .ins()
-                .icmp_imm_s(IntCC::SignedLessThan, next, 0);
-
-            let cold_blk = self.builder.create_block();
-            let cont_blk = self.builder.create_block();
-            self.builder.set_cold_block(cold_blk);
-            self.builder.ins().brif(neg, cold_blk, &[], cont_blk, &[]);
-
-            self.builder.switch_to_block(cold_blk);
-            self.builder.seal_block(cold_blk);
-            self.builder.ins().call(self.fuel_tramp, &[self.vmctx]);
-            self.builder.ins().jump(cont_blk, &[]);
-
-            self.builder.switch_to_block(cont_blk);
-            self.builder.seal_block(cont_blk);
+                .load(I64, self.mf.trusted, self.store_rt, fuel_off);
+            self.builder.def_var(fv, refilled);
         }
+        self.builder.ins().jump(cont_blk, &[]);
+
+        self.builder.switch_to_block(cont_blk);
+        self.builder.seal_block(cont_blk);
     }
 
     fn get_func_ref(&mut self, func_idx: u32) -> FuncRef {
@@ -797,14 +822,13 @@ impl<'a> Translator<'a> {
         sref
     }
 
-    fn call_runtime_helper_raw(
+    fn get_helper_sig(
         &mut self,
         helper_off: usize,
         param_tys: &[Type],
         ret_tys: &[Type],
-        args: &[Value],
-    ) -> Vec<Value> {
-        let sig_ref = *self.helper_sigs.entry(helper_off).or_insert_with(|| {
+    ) -> SigRef {
+        *self.helper_sigs.entry(helper_off).or_insert_with(|| {
             let mut sig = Signature::new(CallConv::SystemV);
             for &t in param_tys {
                 sig.params.push(AbiParam::new(t));
@@ -813,7 +837,17 @@ impl<'a> Translator<'a> {
                 sig.returns.push(AbiParam::new(t));
             }
             self.builder.import_signature(sig)
-        });
+        })
+    }
+
+    fn call_runtime_helper_raw(
+        &mut self,
+        helper_off: usize,
+        param_tys: &[Type],
+        ret_tys: &[Type],
+        args: &[Value],
+    ) -> Vec<Value> {
+        let sig_ref = self.get_helper_sig(helper_off, param_tys, ret_tys);
         let helpers = self.builder.ins().load(
             I64,
             self.mf.readonly,
@@ -1022,7 +1056,7 @@ impl<'a> Translator<'a> {
                 self.builder.append_block_param(merge_blk, clif_type(r));
             }
         }
-        self.flush_fuel();
+        debug_assert!(self.fuel_var.is_none());
         self.builder
             .ins()
             .brif(tid_eq, check_clif_blk, &[], slow_blk, &[]);
@@ -1110,8 +1144,6 @@ impl<'a> Translator<'a> {
 
         let slow_clif_blk = self.builder.create_block();
         let slow_other_blk = self.builder.create_block();
-        let slow_t1_blk = self.builder.create_block();
-        let slow_host_blk = self.builder.create_block();
         let has_clif = self.builder.ins().icmp_imm_s(IntCC::NotEqual, res_clif, 0);
         self.builder
             .ins()
@@ -1142,95 +1174,28 @@ impl<'a> Translator<'a> {
             self.builder.ins().jump(merge_blk, &rets);
         }
 
-        // T1 WASM or Host callback target: spill args to `store_rt.call_args`.
+        // T1 WASM or Host callback target.
         self.builder.switch_to_block(slow_other_blk);
         self.builder.seal_block(slow_other_blk);
-        let call_args_ptr = self.builder.ins().load(
-            I64,
-            self.mf.trusted,
-            self.store_rt,
-            offset_of!(StoreRuntime, call_args) as i32,
-        );
-        for (i, (&val, &ty)) in wasm_args.iter().zip(ft.params.iter()).enumerate() {
-            store_val_slot(&mut self.builder, self.mf, call_args_ptr, i, val, ty);
-        }
-        let is_t1 = self.builder.ins().icmp_imm_s(IntCC::NotEqual, res_vmctx, 0);
-        self.builder
-            .ins()
-            .brif(is_t1, slow_t1_blk, &[], slow_host_blk, &[]);
-
-        self.builder.switch_to_block(slow_t1_blk);
-        self.builder.seal_block(slow_t1_blk);
-        let res_entry = self.builder.ins().load(
-            I64,
-            self.mf.trusted,
-            self.store_rt,
-            it_off + offset_of!(ResolvedFunc, entry_ptr) as i32,
-        );
-        let res_mem0 = self.builder.ins().load(
-            I64,
-            self.mf.trusted,
-            self.store_rt,
-            it_off + offset_of!(ResolvedFunc, mem0_base) as i32,
-        );
-        self.builder
-            .ins()
-            .call(self.clif_to_t1, &[res_vmctx, res_entry, res_mem0]);
-        let t1_rets_ptr = self.builder.ins().load(
-            I64,
-            self.mf.trusted,
-            self.store_rt,
-            offset_of!(StoreRuntime, call_rets) as i32,
-        );
-        let t1_rets: Vec<Value> = ft
-            .results
-            .iter()
-            .enumerate()
-            .map(|(i, &ty)| load_val_slot(&mut self.builder, self.mf, t1_rets_ptr, i, ty))
-            .collect();
-        if is_tail {
-            self.builder.ins().return_(&t1_rets);
-        } else {
-            let bargs: Vec<BlockArg> = t1_rets.into_iter().map(BlockArg::Value).collect();
-            self.builder.ins().jump(merge_blk, &bargs);
-        }
-
-        self.builder.switch_to_block(slow_host_blk);
-        self.builder.seal_block(slow_host_blk);
-        let res_faddr = self.builder.ins().load(
-            I32,
-            self.mf.trusted,
-            self.store_rt,
-            it_off + offset_of!(ResolvedFunc, func_addr) as i32,
-        );
-        let fp = self.builder.ins().get_frame_pointer(I64);
-        let prev_fp = self.builder.ins().load(I64, self.mf.trusted, fp, 0);
-        let ra = self.builder.ins().get_return_address(I64);
-        let one = self.builder.ins().iconst(I32, 1);
-        self.call_runtime_helper_raw(
+        let host_sig_ref = self.get_helper_sig(
             offset_of!(RuntimeHelpers, call_host),
             &[I64, I32, I64, I64, I32],
             &[I64],
-            &[self.vmctx, res_faddr, prev_fp, ra, one],
         );
-        let host_rets_ptr = self.builder.ins().load(
-            I64,
-            self.mf.trusted,
+        emit_non_clif_dispatch(
+            &mut self.builder,
+            self.mf,
+            self.vmctx,
             self.store_rt,
-            offset_of!(StoreRuntime, call_rets) as i32,
+            self.store_rt,
+            it_off,
+            res_vmctx,
+            &wasm_args,
+            &ft,
+            self.clif_to_t1,
+            host_sig_ref,
+            if is_tail { None } else { Some(merge_blk) },
         );
-        let host_rets: Vec<Value> = ft
-            .results
-            .iter()
-            .enumerate()
-            .map(|(i, &ty)| load_val_slot(&mut self.builder, self.mf, host_rets_ptr, i, ty))
-            .collect();
-        if is_tail {
-            self.builder.ins().return_(&host_rets);
-        } else {
-            let bargs: Vec<BlockArg> = host_rets.into_iter().map(BlockArg::Value).collect();
-            self.builder.ins().jump(merge_blk, &bargs);
-        }
 
         if is_tail {
             self.ctrls.last_mut().unwrap().unreachable = true;
@@ -1239,7 +1204,6 @@ impl<'a> Translator<'a> {
         } else {
             self.builder.switch_to_block(merge_blk);
             self.builder.seal_block(merge_blk);
-            self.reload_fuel();
             let res_vals: Vec<Value> = self.builder.block_params(merge_blk).to_vec();
             for v in res_vals {
                 self.push(v);
@@ -1513,26 +1477,25 @@ impl<'a> Translator<'a> {
                 self.ctrls.last_mut().unwrap().unreachable = true;
             }
             Instr::Call(func_idx) => {
+                debug_assert!(self.fuel_var.is_none());
                 let nparams = self.validated.func_type(func_idx).params.len();
                 let wasm_args = self.pop_n(nparams);
                 let fref = self.get_func_ref(func_idx);
                 let mut call_args = Vec::with_capacity(nparams + 1);
                 call_args.push(self.vmctx);
                 call_args.extend(wasm_args);
-                self.flush_fuel();
                 let inst = self.builder.ins().call(fref, &call_args);
-                self.reload_fuel();
                 let rets: Vec<Value> = self.builder.inst_results(inst).to_vec();
                 self.stack.extend(rets);
             }
             Instr::ReturnCall(func_idx) => {
+                debug_assert!(self.fuel_var.is_none());
                 let nparams = self.validated.func_type(func_idx).params.len();
                 let wasm_args = self.pop_n(nparams);
                 let fref = self.get_func_ref(func_idx);
                 let mut call_args = Vec::with_capacity(nparams + 1);
                 call_args.push(self.vmctx);
                 call_args.extend(wasm_args);
-                self.flush_fuel();
                 self.builder.ins().return_call(fref, &call_args);
                 let base = self.ctrls.last().unwrap().base_height;
                 self.stack.truncate(base);
@@ -1973,11 +1936,13 @@ impl<'a> Translator<'a> {
             }
             Instr::I32TruncF32S | Instr::I32TruncF64S => {
                 let a = self.pop();
+                self.flush_fuel();
                 let r = self.builder.ins().fcvt_to_sint(I32, a);
                 self.push(r);
             }
             Instr::I32TruncF32U | Instr::I32TruncF64U => {
                 let a = self.pop();
+                self.flush_fuel();
                 let r = self.builder.ins().fcvt_to_uint(I32, a);
                 self.push(r);
             }
@@ -1993,11 +1958,13 @@ impl<'a> Translator<'a> {
             }
             Instr::I64TruncF32S | Instr::I64TruncF64S => {
                 let a = self.pop();
+                self.flush_fuel();
                 let r = self.builder.ins().fcvt_to_sint(I64, a);
                 self.push(r);
             }
             Instr::I64TruncF32U | Instr::I64TruncF64U => {
                 let a = self.pop();
+                self.flush_fuel();
                 let r = self.builder.ins().fcvt_to_uint(I64, a);
                 self.push(r);
             }

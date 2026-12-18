@@ -1,7 +1,7 @@
 use super::*;
 
 impl<'a> FuncCompiler<'a> {
-    pub(super) fn emit_gc(&mut self, gc: GcInstr) {
+    pub(super) fn emit_gc(&mut self, gc: GcInstr) -> Result<(), CompileError> {
         match gc {
             GcInstr::StructNew(type_idx) => {
                 let fields = self
@@ -31,6 +31,9 @@ impl<'a> FuncCompiler<'a> {
                             self.asm
                                 .load64(Reg::Rax, Reg::Rbp, self.stack_off(base + i));
                             self.asm.store64(Reg::R10, (i as i32) * 16, Reg::Rax);
+                        }
+                        if (i & 63) == 63 {
+                            check_compile_budget(self.asm, self.config)?;
                         }
                     }
                 }
@@ -206,15 +209,36 @@ impl<'a> FuncCompiler<'a> {
                         offset_of!(StoreRuntime, call_args) as i32,
                     );
                     let is_v128 = storage == StorageType::Val(ValType::V128);
-                    for i in 0..n {
+                    if n >= 4 {
+                        // Emit a compact loop so large `array.new_fixed` literals
+                        // stay O(1) in emitted machine code size.
+                        let stride = self.slot_bytes() as i32;
+                        self.asm.lea_mem(Reg::R11, Reg::Rbp, self.stack_off(base));
+                        self.asm.mov_ri32(Reg::Rcx, len);
+                        let loop_lbl = self.asm.label();
+                        self.asm.bind(loop_lbl);
                         if is_v128 {
-                            self.asm
-                                .movdqu_xm(Xmm::Xmm0, Reg::Rbp, self.stack_off(base + i));
-                            self.asm.movdqu_mx(Reg::R10, (i as i32) * 16, Xmm::Xmm0);
+                            self.asm.movdqu_xm(Xmm::Xmm0, Reg::R11, 0);
+                            self.asm.movdqu_mx(Reg::R10, 0, Xmm::Xmm0);
                         } else {
-                            self.asm
-                                .load64(Reg::Rax, Reg::Rbp, self.stack_off(base + i));
-                            self.asm.store64(Reg::R10, (i as i32) * 16, Reg::Rax);
+                            self.asm.load64(Reg::Rax, Reg::R11, 0);
+                            self.asm.store64(Reg::R10, 0, Reg::Rax);
+                        }
+                        self.asm.sub_ri64(Reg::R11, stride);
+                        self.asm.add_ri64(Reg::R10, 16);
+                        self.asm.sub_ri64(Reg::Rcx, 1);
+                        self.asm.jcc(Cc::Ne, loop_lbl);
+                    } else {
+                        for i in 0..n {
+                            if is_v128 {
+                                self.asm
+                                    .movdqu_xm(Xmm::Xmm0, Reg::Rbp, self.stack_off(base + i));
+                                self.asm.movdqu_mx(Reg::R10, (i as i32) * 16, Xmm::Xmm0);
+                            } else {
+                                self.asm
+                                    .load64(Reg::Rax, Reg::Rbp, self.stack_off(base + i));
+                                self.asm.store64(Reg::R10, (i as i32) * 16, Reg::Rax);
+                            }
                         }
                     }
                 }
@@ -429,9 +453,8 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.jcc(Cc::Ne, ok);
                 self.emit_trap(TrapCode::CastFailure);
                 self.asm.bind(ok);
-                if self.layout.uses_gc() {
-                    *self.vstack_gc.last_mut().unwrap() = self.val_is_gc(ValType::Ref(rt));
-                }
+                let is_gc = self.val_is_gc(ValType::Ref(rt));
+                self.vstack.set_top_gc(is_gc);
             }
             GcInstr::BrOnCast { label_idx, to, .. } => {
                 self.flush_all();
@@ -463,9 +486,7 @@ impl<'a> FuncCompiler<'a> {
             }
             GcInstr::AnyConvertExtern | GcInstr::ExternConvertAny => {
                 // Disjoint self-identifying RawVal tags make any <-> extern a zero-instruction no-op.
-                if self.layout.uses_gc() {
-                    *self.vstack_gc.last_mut().unwrap() = true;
-                }
+                self.vstack.set_top_gc(true);
             }
             GcInstr::RefI31 => {
                 let (val, idx) = self.pop_vslot();
@@ -507,5 +528,6 @@ impl<'a> FuncCompiler<'a> {
                 self.push_reg(r);
             }
         }
+        Ok(())
     }
 }

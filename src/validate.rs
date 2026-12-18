@@ -366,12 +366,15 @@ impl ValidatedModule {
     /// Returns the parameter types of validated tag `tag_idx`.
     #[inline]
     pub fn tag_params(&self, tag_idx: u32) -> &[ValType] {
-        let ty_idx = self.tags[tag_idx as usize];
-        &self
-            .module
-            .func_type(ty_idx)
-            .expect("validated tag type is a func type")
-            .params
+        self.tag_params_opt(tag_idx)
+            .expect("validated tag index is in range")
+    }
+
+    /// Returns the parameter types of tag `tag_idx`, or `None` if out of range.
+    #[inline]
+    pub fn tag_params_opt(&self, tag_idx: u32) -> Option<&[ValType]> {
+        let &ty_idx = self.tags.get(tag_idx as usize)?;
+        self.module.func_type(ty_idx).map(|ft| ft.params.as_slice())
     }
 
     /// Returns precomputed frame layouts for each local function.
@@ -714,16 +717,35 @@ pub fn validate_module_with_config(
         }
     }
 
+    // Pre-resolve canonical types for tables, globals, and element segments once
+    // so function-body validation avoids repeating type resolution per opcode.
+    let canon_table_elems: Vec<CanonRefType> = tables
+        .iter()
+        .map(|t| resolve_ref_type(&type_registry, &canon_types, t.elem_type))
+        .collect::<Result<_, _>>()?;
+    let canon_globals: Vec<CanonValType> = globals
+        .iter()
+        .map(|g| resolve_val_type(&type_registry, &canon_types, g.val_type))
+        .collect::<Result<_, _>>()?;
+    let canon_elem_types: Vec<CanonRefType> = module
+        .elements
+        .iter()
+        .map(|e| resolve_ref_type(&type_registry, &canon_types, e.elem_type))
+        .collect::<Result<_, _>>()?;
+
     // Validate all local function bodies.
     let ctx = ModuleContext {
         registry: &type_registry,
         canon_types: &canon_types,
         func_types: &func_types,
         tables: &tables,
+        canon_table_elems: &canon_table_elems,
         memories: &memories,
         globals: &globals,
+        canon_globals: &canon_globals,
         tags: &tags,
         elements: &module.elements,
+        canon_elem_types: &canon_elem_types,
         data_count: module.data_count,
         num_data: module.data.len(),
         declared_funcs: &declared_funcs,
@@ -1115,10 +1137,13 @@ struct ModuleContext<'a> {
     canon_types: &'a [CanonicalTypeId],
     func_types: &'a [u32],
     tables: &'a [TableType],
+    canon_table_elems: &'a [CanonRefType],
     memories: &'a [MemType],
     globals: &'a [GlobalType],
+    canon_globals: &'a [CanonValType],
     tags: &'a [u32],
     elements: &'a [crate::binary::ElemSegment],
+    canon_elem_types: &'a [CanonRefType],
     data_count: Option<u32>,
     num_data: usize,
     declared_funcs: &'a HashSet<u32>,
@@ -1741,9 +1766,9 @@ impl<'a> FuncValidator<'a> {
                 )));
             }
             GcInstr::ArrayNewElem { type_idx, elem_idx } => {
-                let elem = self
+                let elem_rt = *self
                     .ctx
-                    .elements
+                    .canon_elem_types
                     .get(elem_idx as usize)
                     .ok_or(ValidateError::ElemIndexOutOfBounds(elem_idx))?;
                 let (cid, at) =
@@ -1754,8 +1779,6 @@ impl<'a> FuncValidator<'a> {
                         found: format!("{:?}", at.element.storage),
                     });
                 };
-                let elem_rt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, elem.elem_type)?;
                 if !self.ctx.registry.is_subtype_ref(elem_rt, arr_rt) {
                     return Err(ValidateError::TypeMismatch {
                         expected: format!("{arr_rt:?}"),
@@ -1898,9 +1921,9 @@ impl<'a> FuncValidator<'a> {
                 )))?;
             }
             GcInstr::ArrayInitElem { type_idx, elem_idx } => {
-                let elem = self
+                let elem_rt = *self
                     .ctx
-                    .elements
+                    .canon_elem_types
                     .get(elem_idx as usize)
                     .ok_or(ValidateError::ElemIndexOutOfBounds(elem_idx))?;
                 let (cid, at) =
@@ -1917,8 +1940,6 @@ impl<'a> FuncValidator<'a> {
                         found: format!("{:?}", at.element.storage),
                     });
                 };
-                let elem_rt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, elem.elem_type)?;
                 if !self.ctx.registry.is_subtype_ref(elem_rt, arr_rt) {
                     return Err(ValidateError::TypeMismatch {
                         expected: format!("{arr_rt:?}"),
@@ -2262,8 +2283,7 @@ impl<'a> FuncValidator<'a> {
             } => {
                 check_table_idx(self.ctx.tables.len(), table_idx)?;
                 let tab = self.ctx.tables[table_idx as usize];
-                let tab_crt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, tab.elem_type)?;
+                let tab_crt = self.ctx.canon_table_elems[table_idx as usize];
                 if !self
                     .ctx
                     .registry
@@ -2297,8 +2317,7 @@ impl<'a> FuncValidator<'a> {
             } => {
                 check_table_idx(self.ctx.tables.len(), table_idx)?;
                 let tab = self.ctx.tables[table_idx as usize];
-                let tab_crt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, tab.elem_type)?;
+                let tab_crt = self.ctx.canon_table_elems[table_idx as usize];
                 if !self
                     .ctx
                     .registry
@@ -2485,12 +2504,11 @@ impl<'a> FuncValidator<'a> {
                 self.push_val(ty);
             }
             Instr::GlobalGet(idx) => {
-                let g = self
+                let cty = *self
                     .ctx
-                    .globals
+                    .canon_globals
                     .get(idx as usize)
                     .ok_or(ValidateError::GlobalIndexOutOfBounds(idx))?;
-                let cty = resolve_val_type(self.ctx.registry, self.ctx.canon_types, g.val_type)?;
                 self.push_val(cty);
             }
             Instr::GlobalSet(idx) => {
@@ -2502,22 +2520,21 @@ impl<'a> FuncValidator<'a> {
                 if !g.mutable {
                     return Err(ValidateError::ImmutableGlobalSet(idx));
                 }
-                let cty = resolve_val_type(self.ctx.registry, self.ctx.canon_types, g.val_type)?;
-                self.pop_expect(cty)?;
+                self.pop_expect(self.ctx.canon_globals[idx as usize])?;
             }
 
             // Tables
             Instr::TableGet(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
                 let tab = self.ctx.tables[idx as usize];
-                let crt = resolve_ref_type(self.ctx.registry, self.ctx.canon_types, tab.elem_type)?;
+                let crt = self.ctx.canon_table_elems[idx as usize];
                 self.pop_expect(addr_ty(tab.limits.is_64))?;
                 self.push_val(CanonValType::Ref(crt));
             }
             Instr::TableSet(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
                 let tab = self.ctx.tables[idx as usize];
-                let crt = resolve_ref_type(self.ctx.registry, self.ctx.canon_types, tab.elem_type)?;
+                let crt = self.ctx.canon_table_elems[idx as usize];
                 self.pop_expect(CanonValType::Ref(crt))?;
                 self.pop_expect(addr_ty(tab.limits.is_64))?;
             }
@@ -2532,10 +2549,8 @@ impl<'a> FuncValidator<'a> {
                     .get(elem_idx as usize)
                     .ok_or(ValidateError::ElemIndexOutOfBounds(elem_idx))?;
                 let tab = self.ctx.tables[table_idx as usize];
-                let elem_crt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, elem.elem_type)?;
-                let tab_crt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, tab.elem_type)?;
+                let elem_crt = self.ctx.canon_elem_types[elem_idx as usize];
+                let tab_crt = self.ctx.canon_table_elems[table_idx as usize];
                 if !self.ctx.registry.is_subtype_ref(elem_crt, tab_crt) {
                     return Err(ValidateError::TableTypeMismatch {
                         expected: tab.elem_type,
@@ -2556,10 +2571,8 @@ impl<'a> FuncValidator<'a> {
                 check_table_idx(self.ctx.tables.len(), src)?;
                 let dst_tab = self.ctx.tables[dst as usize];
                 let src_tab = self.ctx.tables[src as usize];
-                let dst_crt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, dst_tab.elem_type)?;
-                let src_crt =
-                    resolve_ref_type(self.ctx.registry, self.ctx.canon_types, src_tab.elem_type)?;
+                let dst_crt = self.ctx.canon_table_elems[dst as usize];
+                let src_crt = self.ctx.canon_table_elems[src as usize];
                 if !self.ctx.registry.is_subtype_ref(src_crt, dst_crt) {
                     return Err(ValidateError::TableTypeMismatch {
                         expected: dst_tab.elem_type,
@@ -2575,7 +2588,7 @@ impl<'a> FuncValidator<'a> {
             Instr::TableGrow(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
                 let tab = self.ctx.tables[idx as usize];
-                let crt = resolve_ref_type(self.ctx.registry, self.ctx.canon_types, tab.elem_type)?;
+                let crt = self.ctx.canon_table_elems[idx as usize];
                 let idx_ty = addr_ty(tab.limits.is_64);
                 self.pop_expect(idx_ty)?;
                 self.pop_expect(CanonValType::Ref(crt))?;
@@ -2588,7 +2601,7 @@ impl<'a> FuncValidator<'a> {
             Instr::TableFill(idx) => {
                 check_table_idx(self.ctx.tables.len(), idx)?;
                 let tab = self.ctx.tables[idx as usize];
-                let crt = resolve_ref_type(self.ctx.registry, self.ctx.canon_types, tab.elem_type)?;
+                let crt = self.ctx.canon_table_elems[idx as usize];
                 let idx_ty = addr_ty(tab.limits.is_64);
                 self.pop_expect(idx_ty)?;
                 self.pop_expect(CanonValType::Ref(crt))?;

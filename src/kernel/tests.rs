@@ -3770,3 +3770,198 @@ fn cranelift_trapped_leaf_loop_cannot_bypass_fuel_metering() {
     );
     assert_eq!(inst.fuel_consumed(), 20_000);
 }
+
+#[test]
+fn timeout_cancel_reclaims_active_timers() {
+    let kernel = Kernel::new(2);
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (func (export "run") (result i32)
+            ;; SQE 0 @ 0x100: OP_TIMEOUT 60s (user_data=77)
+            (i32.store (i32.const 0x100) (i32.const {OP_TIMEOUT}))
+            (i32.store (i32.const 0x104) (i32.const 0))
+            (i32.store (i32.const 0x108) (i32.const 0))
+            (i32.store (i32.const 0x10c) (i32.const 0))
+            (i64.store (i32.const 0x110) (i64.const 60000000000))
+            (i64.store (i32.const 0x118) (i64.const 77))
+
+            ;; SQE 1 @ 0x120: OP_TIMEOUT 1ms (user_data=76) so ring_enter blocks and arms both timers.
+            (i32.store (i32.const 0x120) (i32.const {OP_TIMEOUT}))
+            (i32.store (i32.const 0x124) (i32.const 0))
+            (i32.store (i32.const 0x128) (i32.const 0))
+            (i32.store (i32.const 0x12c) (i32.const 0))
+            (i64.store (i32.const 0x130) (i64.const 1000000))
+            (i64.store (i32.const 0x138) (i64.const 76))
+
+            (if (i32.ne (call $ring_enter (i32.const 0x100) (i32.const 2) (i32.const 0x200) (i32.const 4) (i32.const 1)) (i32.const 1))
+              (then (return (i32.const -1))))
+            (if (i64.ne (i64.load (i32.const 0x200)) (i64.const 76))
+              (then (return (i32.const -2))))
+            (if (i32.ne (i32.load (i32.const 0x208)) (i32.const {RING_OK}))
+              (then (return (i32.const -3))))
+
+            ;; Cancel the armed 60s timer (user_data=77) via OP_CANCEL (user_data=78).
+            (i32.store (i32.const 0x100) (i32.const {OP_CANCEL}))
+            (i64.store (i32.const 0x110) (i64.const 77))
+            (i64.store (i32.const 0x118) (i64.const 78))
+            (if (i32.ne (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 2)) (i32.const 2))
+              (then (return (i32.const -4))))
+            ;; CQE 0 (77 -> RING_ECANCELED) and CQE 1 (78 -> RING_OK)
+            (if (i32.ne (i32.load (i32.const 0x208)) (i32.const {RING_ECANCELED}))
+              (then (return (i32.const -5))))
+            (if (i32.ne (i32.load (i32.const 0x218)) (i32.const {RING_OK}))
+              (then (return (i32.const -6))))
+            (i32.const 1)
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let out = kernel.spawn(DomainSpec::new(m, "run")).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+    assert!(
+        !kernel.shared.has_pending_timers(),
+        "cancelled timer must decrement active_timers back to 0"
+    );
+}
+
+#[test]
+fn async_socket_batch_enforces_open_fd_quota_upfront() {
+    let kernel = Kernel::new(2);
+    let op_and_flags = (OP_NET_SOCKET as u32) | (((NET_AF_INET | NET_SOCK_STREAM) as u32) << 16);
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 1)
+          (func (export "run") (result i32)
+            (local $i i32)
+            (local $off i32)
+            (local $ok_count i32)
+            (local $limit_count i32)
+            (local $st i32)
+            ;; Build 4 OP_NET_SOCKET SQEs (AF_INET | SOCK_STREAM) in one batch.
+            (loop $build
+              (local.set $off (i32.add (i32.const 0x100) (i32.mul (local.get $i) (i32.const 32))))
+              (i32.store (local.get $off) (i32.const {op_and_flags}))
+              (i32.store (i32.add (local.get $off) (i32.const 4)) (i32.const 0))
+              (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 0))
+              (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 0))
+              (i64.store (i32.add (local.get $off) (i32.const 16)) (i64.const 0))
+              (i64.store (i32.add (local.get $off) (i32.const 24)) (i64.extend_i32_u (i32.add (local.get $i) (i32.const 1))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $build (i32.lt_u (local.get $i) (i32.const 4)))
+            )
+            (if (i32.ne (call $ring_enter (i32.const 0x100) (i32.const 4) (i32.const 0x400) (i32.const 8) (i32.const 4)) (i32.const 4))
+              (then (return (i32.const -1))))
+            (local.set $i (i32.const 0))
+            (loop $check
+              (local.set $st (i32.load (i32.add (i32.const 0x408) (i32.mul (local.get $i) (i32.const 16)))))
+              (if (i32.eq (local.get $st) (i32.const {RING_OK}))
+                (then (local.set $ok_count (i32.add (local.get $ok_count) (i32.const 1)))))
+              (if (i32.eq (local.get $st) (i32.const {RING_ELIMIT}))
+                (then (local.set $limit_count (i32.add (local.get $limit_count) (i32.const 1)))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $check (i32.lt_u (local.get $i) (i32.const 4)))
+            )
+            (i32.add (i32.mul (local.get $ok_count) (i32.const 10)) (local.get $limit_count))
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    spec.caps
+        .set_net_policy(crate::ipc::NetPolicy::loopback_only());
+    spec.caps.set_max_open_fds(2);
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(22)]));
+}
+
+#[test]
+fn wasm_ctl_mem_read_write_streams_over_64kib_and_returns_efault_on_oob() {
+    let kernel = Kernel::new(2);
+    let f_new = (OP_WASM_CTL as u32) | ((WASM_CTL_MEM_NEW as u32) << 16);
+    let f_write = (OP_WASM_CTL as u32) | ((WASM_CTL_MEM_WRITE as u32) << 16);
+    let f_read = (OP_WASM_CTL as u32) | ((WASM_CTL_MEM_READ as u32) << 16);
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "mem") 6)
+          (func (export "run") (result i32)
+            (local $res i32)
+            (local $i i32)
+            ;; Fill 100 KiB source buffer at 0x10000..0x29000 with deterministic bytes.
+            (loop $fill
+              (i32.store8 (i32.add (i32.const 0x10000) (local.get $i)) (i32.and (i32.add (local.get $i) (i32.const 17)) (i32.const 255)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $fill (i32.lt_u (local.get $i) (i32.const 102400)))
+            )
+
+            ;; 1. Allocate 3-page dynamic memory (min=3, has_max=1, max=4 at 0x80).
+            (i32.store (i32.const 0x80) (i32.const 3))
+            (i32.store (i32.const 0x84) (i32.const 1))
+            (i32.store (i32.const 0x88) (i32.const 4))
+            (i32.store (i32.const 0x100) (i32.const {f_new}))
+            (i32.store (i32.const 0x104) (i32.const 0))
+            (i32.store (i32.const 0x108) (i32.const 0x80))
+            (i32.store (i32.const 0x10c) (i32.const 12))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (if (i32.ne (i32.load (i32.const 0x208)) (i32.const {RING_OK}))
+              (then (return (i32.const -1))))
+            (local.set $res (i32.load (i32.const 0x20c)))
+
+            ;; 2. Write 100 KiB (102400 bytes) into dynamic memory at offset 123.
+            (i32.store (i32.const 0x100) (i32.const {f_write}))
+            (i32.store (i32.const 0x104) (local.get $res))
+            (i32.store (i32.const 0x108) (i32.const 0x10000))
+            (i32.store (i32.const 0x10c) (i32.const 102400))
+            (i64.store (i32.const 0x110) (i64.const 123))
+            (i64.store (i32.const 0x118) (i64.const 2))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (if (i32.ne (i32.load (i32.const 0x208)) (i32.const {RING_OK}))
+              (then (return (i32.const -2))))
+
+            ;; 3. Read 100 KiB back into guest memory at 0x30000..0x49000.
+            (i32.store (i32.const 0x100) (i32.const {f_read}))
+            (i32.store (i32.const 0x104) (local.get $res))
+            (i32.store (i32.const 0x108) (i32.const 0x30000))
+            (i32.store (i32.const 0x10c) (i32.const 102400))
+            (i64.store (i32.const 0x110) (i64.const 123))
+            (i64.store (i32.const 0x118) (i64.const 3))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (if (i32.ne (i32.load (i32.const 0x208)) (i32.const {RING_OK}))
+              (then (return (i32.const -3))))
+
+            ;; Verify every byte matches.
+            (local.set $i (i32.const 0))
+            (loop $verify
+              (if (i32.ne
+                    (i32.load8_u (i32.add (i32.const 0x10000) (local.get $i)))
+                    (i32.load8_u (i32.add (i32.const 0x30000) (local.get $i))))
+                (then (return (i32.const -4))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $verify (i32.lt_u (local.get $i) (i32.const 102400)))
+            )
+
+            ;; 4. OOB guest pointer returns RING_EFAULT cleanly instead of trapping.
+            (i32.store (i32.const 0x100) (i32.const {f_write}))
+            (i32.store (i32.const 0x104) (local.get $res))
+            (i32.store (i32.const 0x108) (i32.const 0x5FFF0))
+            (i32.store (i32.const 0x10c) (i32.const 64))
+            (i64.store (i32.const 0x110) (i64.const 0))
+            (i64.store (i32.const 0x118) (i64.const 4))
+            (drop (call $ring_enter (i32.const 0x100) (i32.const 1) (i32.const 0x200) (i32.const 4) (i32.const 1)))
+            (if (i32.ne (i32.load (i32.const 0x208)) (i32.const {RING_EFAULT}))
+              (then (return (i32.const -5))))
+            (i32.const 1)
+          )
+        )"#
+    );
+    let m = CompiledModule::from_bytes(&wat_bytes(&wat)).unwrap();
+    let mut spec = DomainSpec::new(m, "run");
+    spec.caps.set_allow_code_load(true);
+    let out = kernel.spawn(spec).unwrap().join();
+    assert_eq!(out.result, Ok(vec![Val::I32(1)]));
+}

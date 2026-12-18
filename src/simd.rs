@@ -20,6 +20,24 @@ pub(crate) enum SimdUnOp {
     F64x2ConvertLowI32x4U = 6,
 }
 
+impl TryFrom<u32> for SimdUnOp {
+    type Error = u32;
+
+    #[inline]
+    fn try_from(v: u32) -> Result<Self, Self::Error> {
+        match v {
+            0 => Ok(Self::I8x16Popcnt),
+            1 => Ok(Self::I32x4TruncSatF32x4S),
+            2 => Ok(Self::I32x4TruncSatF32x4U),
+            3 => Ok(Self::I32x4TruncSatF64x2SZero),
+            4 => Ok(Self::I32x4TruncSatF64x2UZero),
+            5 => Ok(Self::F32x4ConvertI32x4U),
+            6 => Ok(Self::F64x2ConvertLowI32x4U),
+            other => Err(other),
+        }
+    }
+}
+
 /// Binary helper opcodes dispatched through [`rt_simd_binary`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -30,6 +48,21 @@ pub(crate) enum SimdBinOp {
     F64x2Max = 3,
 }
 
+impl TryFrom<u32> for SimdBinOp {
+    type Error = u32;
+
+    #[inline]
+    fn try_from(v: u32) -> Result<Self, Self::Error> {
+        match v {
+            0 => Ok(Self::F32x4Min),
+            1 => Ok(Self::F32x4Max),
+            2 => Ok(Self::F64x2Min),
+            3 => Ok(Self::F64x2Max),
+            other => Err(other),
+        }
+    }
+}
+
 /// Shift helper opcodes dispatched through [`rt_simd_shift`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -38,6 +71,21 @@ pub(crate) enum SimdShiftOp {
     I8x16ShrS = 1,
     I8x16ShrU = 2,
     I64x2ShrS = 3,
+}
+
+impl TryFrom<u32> for SimdShiftOp {
+    type Error = u32;
+
+    #[inline]
+    fn try_from(v: u32) -> Result<Self, Self::Error> {
+        match v {
+            0 => Ok(Self::I8x16Shl),
+            1 => Ok(Self::I8x16ShrS),
+            2 => Ok(Self::I8x16ShrU),
+            3 => Ok(Self::I64x2ShrS),
+            other => Err(other),
+        }
+    }
 }
 
 #[inline]
@@ -231,18 +279,21 @@ fn trunc_sat_f64_u(x: f64) -> u32 {
 /// # Safety
 /// `src` and `dst` must point to valid 16-byte buffers (may alias).
 pub(crate) unsafe extern "C" fn rt_simd_unary(op: u32, src: *const u8, dst: *mut u8) {
+    let Ok(op) = SimdUnOp::try_from(op) else {
+        // Never unwind across an `extern "C"` JIT ABI boundary.
+        std::process::abort();
+    };
+    // SAFETY: Caller guarantees `src` points to a readable 16-byte operand slot.
     let a = unsafe { load_v128(src) };
     let res = match op {
-        0 => {
-            // i8x16.popcnt
+        SimdUnOp::I8x16Popcnt => {
             let mut out = [0u8; 16];
             for i in 0..16 {
                 out[i] = a[i].count_ones() as u8;
             }
             out
         }
-        1 => {
-            // i32x4.trunc_sat_f32x4_s
+        SimdUnOp::I32x4TruncSatF32x4S => {
             let f = read_f32x4(a);
             write_u32x4([
                 trunc_sat_f32_s(f[0]),
@@ -251,8 +302,7 @@ pub(crate) unsafe extern "C" fn rt_simd_unary(op: u32, src: *const u8, dst: *mut
                 trunc_sat_f32_s(f[3]),
             ])
         }
-        2 => {
-            // i32x4.trunc_sat_f32x4_u
+        SimdUnOp::I32x4TruncSatF32x4U => {
             let f = read_f32x4(a);
             write_u32x4([
                 trunc_sat_f32_u(f[0]),
@@ -261,28 +311,24 @@ pub(crate) unsafe extern "C" fn rt_simd_unary(op: u32, src: *const u8, dst: *mut
                 trunc_sat_f32_u(f[3]),
             ])
         }
-        3 => {
-            // i32x4.trunc_sat_f64x2_s_zero
+        SimdUnOp::I32x4TruncSatF64x2SZero => {
             let f = read_f64x2(a);
             write_u32x4([trunc_sat_f64_s(f[0]), trunc_sat_f64_s(f[1]), 0, 0])
         }
-        4 => {
-            // i32x4.trunc_sat_f64x2_u_zero
+        SimdUnOp::I32x4TruncSatF64x2UZero => {
             let f = read_f64x2(a);
             write_u32x4([trunc_sat_f64_u(f[0]), trunc_sat_f64_u(f[1]), 0, 0])
         }
-        5 => {
-            // f32x4.convert_i32x4_u
+        SimdUnOp::F32x4ConvertI32x4U => {
             let u = read_u32x4(a);
             write_f32x4([u[0] as f32, u[1] as f32, u[2] as f32, u[3] as f32])
         }
-        6 => {
-            // f64x2.convert_low_i32x4_u
+        SimdUnOp::F64x2ConvertLowI32x4U => {
             let u = read_u32x4(a);
             write_f64x2([u[0] as f64, u[1] as f64])
         }
-        _ => unreachable!("invalid SimdUnOp"),
     };
+    // SAFETY: Caller guarantees `dst` points to a writable 16-byte operand slot.
     unsafe { store_v128(dst, res) };
 }
 
@@ -296,10 +342,15 @@ pub(crate) unsafe extern "C" fn rt_simd_binary(
     b_ptr: *const u8,
     dst: *mut u8,
 ) {
+    let Ok(op) = SimdBinOp::try_from(op) else {
+        // Never unwind across an `extern "C"` JIT ABI boundary.
+        std::process::abort();
+    };
+    // SAFETY: Caller guarantees `a_ptr` and `b_ptr` point to readable 16-byte slots.
     let a = unsafe { load_v128(a_ptr) };
     let b = unsafe { load_v128(b_ptr) };
     let res = match op {
-        0 => {
+        SimdBinOp::F32x4Min => {
             let fa = read_f32x4(a);
             let fb = read_f32x4(b);
             write_f32x4([
@@ -309,7 +360,7 @@ pub(crate) unsafe extern "C" fn rt_simd_binary(
                 wasm_f32_min(fa[3], fb[3]),
             ])
         }
-        1 => {
+        SimdBinOp::F32x4Max => {
             let fa = read_f32x4(a);
             let fb = read_f32x4(b);
             write_f32x4([
@@ -319,18 +370,18 @@ pub(crate) unsafe extern "C" fn rt_simd_binary(
                 wasm_f32_max(fa[3], fb[3]),
             ])
         }
-        2 => {
+        SimdBinOp::F64x2Min => {
             let fa = read_f64x2(a);
             let fb = read_f64x2(b);
             write_f64x2([wasm_f64_min(fa[0], fb[0]), wasm_f64_min(fa[1], fb[1])])
         }
-        3 => {
+        SimdBinOp::F64x2Max => {
             let fa = read_f64x2(a);
             let fb = read_f64x2(b);
             write_f64x2([wasm_f64_max(fa[0], fb[0]), wasm_f64_max(fa[1], fb[1])])
         }
-        _ => unreachable!("invalid SimdBinOp"),
     };
+    // SAFETY: Caller guarantees `dst` points to a writable 16-byte operand slot.
     unsafe { store_v128(dst, res) };
 }
 
@@ -339,10 +390,14 @@ pub(crate) unsafe extern "C" fn rt_simd_binary(
 /// # Safety
 /// `a` and `dst` must point to valid 16-byte buffers (may alias).
 pub(crate) unsafe extern "C" fn rt_simd_shift(op: u32, a_ptr: *const u8, shift: u32, dst: *mut u8) {
+    let Ok(op) = SimdShiftOp::try_from(op) else {
+        // Never unwind across an `extern "C"` JIT ABI boundary.
+        std::process::abort();
+    };
+    // SAFETY: Caller guarantees `a_ptr` points to a readable 16-byte operand slot.
     let a = unsafe { load_v128(a_ptr) };
     let res = match op {
-        0 => {
-            // i8x16.shl
+        SimdShiftOp::I8x16Shl => {
             let s = shift & 7;
             let mut out = [0u8; 16];
             for i in 0..16 {
@@ -350,8 +405,7 @@ pub(crate) unsafe extern "C" fn rt_simd_shift(op: u32, a_ptr: *const u8, shift: 
             }
             out
         }
-        1 => {
-            // i8x16.shr_s
+        SimdShiftOp::I8x16ShrS => {
             let s = shift & 7;
             let mut out = [0u8; 16];
             for i in 0..16 {
@@ -359,8 +413,7 @@ pub(crate) unsafe extern "C" fn rt_simd_shift(op: u32, a_ptr: *const u8, shift: 
             }
             out
         }
-        2 => {
-            // i8x16.shr_u
+        SimdShiftOp::I8x16ShrU => {
             let s = shift & 7;
             let mut out = [0u8; 16];
             for i in 0..16 {
@@ -368,8 +421,7 @@ pub(crate) unsafe extern "C" fn rt_simd_shift(op: u32, a_ptr: *const u8, shift: 
             }
             out
         }
-        3 => {
-            // i64x2.shr_s
+        SimdShiftOp::I64x2ShrS => {
             let s = shift & 63;
             let lo = i64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
             let hi = i64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
@@ -378,7 +430,7 @@ pub(crate) unsafe extern "C" fn rt_simd_shift(op: u32, a_ptr: *const u8, shift: 
             out[8..16].copy_from_slice(&hi.wrapping_shr(s).to_le_bytes());
             out
         }
-        _ => unreachable!("invalid SimdShiftOp"),
     };
+    // SAFETY: Caller guarantees `dst` points to a writable 16-byte operand slot.
     unsafe { store_v128(dst, res) };
 }

@@ -39,6 +39,81 @@ impl<'a> FuncCompiler<'a> {
     }
 
     #[inline]
+    fn emit_simd_bin_swap_inv(&mut self, f: impl FnOnce(&mut Asm, Xmm, Xmm)) {
+        self.pop_slot128(Xmm::Xmm1);
+        self.pop_slot128(Xmm::Xmm0);
+        f(self.asm, Xmm::Xmm1, Xmm::Xmm0);
+        self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm2);
+        self.asm.pxor(Xmm::Xmm1, Xmm::Xmm2);
+        self.push_slot128(Xmm::Xmm1);
+    }
+
+    #[inline]
+    fn emit_simd_cmp_u(
+        &mut self,
+        minmax: impl FnOnce(&mut Asm, Xmm, Xmm),
+        eq: impl FnOnce(&mut Asm, Xmm, Xmm),
+        invert: bool,
+    ) {
+        self.pop_slot128(Xmm::Xmm1);
+        self.pop_slot128(Xmm::Xmm0);
+        self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
+        minmax(self.asm, Xmm::Xmm2, Xmm::Xmm1);
+        eq(self.asm, Xmm::Xmm2, Xmm::Xmm0);
+        if invert {
+            self.asm.pcmpeqd(Xmm::Xmm3, Xmm::Xmm3);
+            self.asm.pxor(Xmm::Xmm2, Xmm::Xmm3);
+        }
+        self.push_slot128(Xmm::Xmm2);
+    }
+
+    #[inline]
+    fn emit_simd_all_true(&mut self, eq: impl FnOnce(&mut Asm, Xmm, Xmm)) {
+        self.pop_slot128(Xmm::Xmm0);
+        self.asm.pxor(Xmm::Xmm1, Xmm::Xmm1);
+        eq(self.asm, Xmm::Xmm1, Xmm::Xmm0);
+        self.asm.ptest(Xmm::Xmm1, Xmm::Xmm1);
+        self.asm.setcc(Cc::E, Reg::Rax);
+        self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
+        self.push_slot(Reg::Rax);
+    }
+
+    #[inline]
+    fn emit_simd_neg(&mut self, sub: impl FnOnce(&mut Asm, Xmm, Xmm)) {
+        self.pop_slot128(Xmm::Xmm1);
+        self.asm.pxor(Xmm::Xmm0, Xmm::Xmm0);
+        sub(self.asm, Xmm::Xmm0, Xmm::Xmm1);
+        self.push_slot128(Xmm::Xmm0);
+    }
+
+    #[inline]
+    fn emit_simd_ext_high(&mut self, ext: impl FnOnce(&mut Asm, Xmm, Xmm)) {
+        self.pop_slot128(Xmm::Xmm0);
+        self.asm.psrldq_i(Xmm::Xmm0, 8);
+        ext(self.asm, Xmm::Xmm0, Xmm::Xmm0);
+        self.push_slot128(Xmm::Xmm0);
+    }
+
+    #[inline]
+    fn emit_simd_ext_mul(
+        &mut self,
+        high: bool,
+        ext: impl Fn(&mut Asm, Xmm, Xmm),
+        mul: impl FnOnce(&mut Asm, Xmm, Xmm),
+    ) {
+        self.pop_slot128(Xmm::Xmm1);
+        self.pop_slot128(Xmm::Xmm0);
+        if high {
+            self.asm.psrldq_i(Xmm::Xmm0, 8);
+            self.asm.psrldq_i(Xmm::Xmm1, 8);
+        }
+        ext(self.asm, Xmm::Xmm0, Xmm::Xmm0);
+        ext(self.asm, Xmm::Xmm1, Xmm::Xmm1);
+        mul(self.asm, Xmm::Xmm0, Xmm::Xmm1);
+        self.push_slot128(Xmm::Xmm0);
+    }
+
+    #[inline]
     pub(super) fn emit_simd_shift_imm_mask(
         &mut self,
         mask: i32,
@@ -401,164 +476,40 @@ impl<'a> FuncCompiler<'a> {
             SimdInstr::I8x16LtS => self.emit_simd_bin_swap(Asm::pcmpgtb),
             SimdInstr::I8x16GtS => self.emit_simd_bin(Asm::pcmpgtb),
             SimdInstr::I8x16LeS => self.emit_simd_bin_inv(Asm::pcmpgtb),
-            SimdInstr::I8x16GeS => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pcmpgtb(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm2);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm2);
-                self.push_slot128(Xmm::Xmm1);
-            }
-            SimdInstr::I8x16LeU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pminub(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqb(Xmm::Xmm2, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I8x16GeU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pmaxub(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqb(Xmm::Xmm2, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I8x16LtU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pmaxub(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqb(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm3, Xmm::Xmm3);
-                self.asm.pxor(Xmm::Xmm2, Xmm::Xmm3);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I8x16GtU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pminub(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqb(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm3, Xmm::Xmm3);
-                self.asm.pxor(Xmm::Xmm2, Xmm::Xmm3);
-                self.push_slot128(Xmm::Xmm2);
-            }
+            SimdInstr::I8x16GeS => self.emit_simd_bin_swap_inv(Asm::pcmpgtb),
+            SimdInstr::I8x16LeU => self.emit_simd_cmp_u(Asm::pminub, Asm::pcmpeqb, false),
+            SimdInstr::I8x16GeU => self.emit_simd_cmp_u(Asm::pmaxub, Asm::pcmpeqb, false),
+            SimdInstr::I8x16LtU => self.emit_simd_cmp_u(Asm::pmaxub, Asm::pcmpeqb, true),
+            SimdInstr::I8x16GtU => self.emit_simd_cmp_u(Asm::pminub, Asm::pcmpeqb, true),
 
             SimdInstr::I16x8Eq => self.emit_simd_bin(Asm::pcmpeqw),
             SimdInstr::I16x8Ne => self.emit_simd_bin_inv(Asm::pcmpeqw),
             SimdInstr::I16x8LtS => self.emit_simd_bin_swap(Asm::pcmpgtw),
             SimdInstr::I16x8GtS => self.emit_simd_bin(Asm::pcmpgtw),
             SimdInstr::I16x8LeS => self.emit_simd_bin_inv(Asm::pcmpgtw),
-            SimdInstr::I16x8GeS => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pcmpgtw(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm2);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm2);
-                self.push_slot128(Xmm::Xmm1);
-            }
-            SimdInstr::I16x8LeU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pminuw(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqw(Xmm::Xmm2, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I16x8GeU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pmaxuw(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqw(Xmm::Xmm2, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I16x8LtU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pmaxuw(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqw(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm3, Xmm::Xmm3);
-                self.asm.pxor(Xmm::Xmm2, Xmm::Xmm3);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I16x8GtU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pminuw(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqw(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm3, Xmm::Xmm3);
-                self.asm.pxor(Xmm::Xmm2, Xmm::Xmm3);
-                self.push_slot128(Xmm::Xmm2);
-            }
+            SimdInstr::I16x8GeS => self.emit_simd_bin_swap_inv(Asm::pcmpgtw),
+            SimdInstr::I16x8LeU => self.emit_simd_cmp_u(Asm::pminuw, Asm::pcmpeqw, false),
+            SimdInstr::I16x8GeU => self.emit_simd_cmp_u(Asm::pmaxuw, Asm::pcmpeqw, false),
+            SimdInstr::I16x8LtU => self.emit_simd_cmp_u(Asm::pmaxuw, Asm::pcmpeqw, true),
+            SimdInstr::I16x8GtU => self.emit_simd_cmp_u(Asm::pminuw, Asm::pcmpeqw, true),
 
             SimdInstr::I32x4Eq => self.emit_simd_bin(Asm::pcmpeqd),
             SimdInstr::I32x4Ne => self.emit_simd_bin_inv(Asm::pcmpeqd),
             SimdInstr::I32x4LtS => self.emit_simd_bin_swap(Asm::pcmpgtd),
             SimdInstr::I32x4GtS => self.emit_simd_bin(Asm::pcmpgtd),
             SimdInstr::I32x4LeS => self.emit_simd_bin_inv(Asm::pcmpgtd),
-            SimdInstr::I32x4GeS => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pcmpgtd(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm2);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm2);
-                self.push_slot128(Xmm::Xmm1);
-            }
-            SimdInstr::I32x4LeU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pminud(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I32x4GeU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pmaxud(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I32x4LtU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pmaxud(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm3, Xmm::Xmm3);
-                self.asm.pxor(Xmm::Xmm2, Xmm::Xmm3);
-                self.push_slot128(Xmm::Xmm2);
-            }
-            SimdInstr::I32x4GtU => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.movdqa_xx(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pminud(Xmm::Xmm2, Xmm::Xmm1);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm3, Xmm::Xmm3);
-                self.asm.pxor(Xmm::Xmm2, Xmm::Xmm3);
-                self.push_slot128(Xmm::Xmm2);
-            }
+            SimdInstr::I32x4GeS => self.emit_simd_bin_swap_inv(Asm::pcmpgtd),
+            SimdInstr::I32x4LeU => self.emit_simd_cmp_u(Asm::pminud, Asm::pcmpeqd, false),
+            SimdInstr::I32x4GeU => self.emit_simd_cmp_u(Asm::pmaxud, Asm::pcmpeqd, false),
+            SimdInstr::I32x4LtU => self.emit_simd_cmp_u(Asm::pmaxud, Asm::pcmpeqd, true),
+            SimdInstr::I32x4GtU => self.emit_simd_cmp_u(Asm::pminud, Asm::pcmpeqd, true),
 
             SimdInstr::I64x2Eq => self.emit_simd_bin(Asm::pcmpeqq),
             SimdInstr::I64x2Ne => self.emit_simd_bin_inv(Asm::pcmpeqq),
             SimdInstr::I64x2LtS => self.emit_simd_bin_swap(Asm::pcmpgtq),
             SimdInstr::I64x2GtS => self.emit_simd_bin(Asm::pcmpgtq),
             SimdInstr::I64x2LeS => self.emit_simd_bin_inv(Asm::pcmpgtq),
-            SimdInstr::I64x2GeS => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pcmpgtq(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.pcmpeqd(Xmm::Xmm2, Xmm::Xmm2);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm2);
-                self.push_slot128(Xmm::Xmm1);
-            }
+            SimdInstr::I64x2GeS => self.emit_simd_bin_swap_inv(Asm::pcmpgtq),
 
             SimdInstr::F32x4Eq => self.emit_simd_bin(|a, d, s| a.cmpps(d, s, 0)),
             SimdInstr::F32x4Ne => self.emit_simd_bin(|a, d, s| a.cmpps(d, s, 4)),
@@ -578,22 +529,9 @@ impl<'a> FuncCompiler<'a> {
             // i8x16 ops
             // ---------------------------------------------------------------
             SimdInstr::I8x16Abs => self.emit_simd_un(Asm::pabsb),
-            SimdInstr::I8x16Neg => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.asm.pxor(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.psubb(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I8x16Neg => self.emit_simd_neg(Asm::psubb),
             SimdInstr::I8x16Popcnt => self.emit_simd_un_helper(SimdUnOp::I8x16Popcnt),
-            SimdInstr::I8x16AllTrue => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pcmpeqb(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.ptest(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.setcc(Cc::E, Reg::Rax);
-                self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
-                self.push_slot(Reg::Rax);
-            }
+            SimdInstr::I8x16AllTrue => self.emit_simd_all_true(Asm::pcmpeqb),
             SimdInstr::I8x16Bitmask => {
                 self.pop_slot128(Xmm::Xmm0);
                 self.asm.pmovmskb(Reg::Rax, Xmm::Xmm0);
@@ -632,12 +570,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot128(Xmm::Xmm0);
             }
             SimdInstr::I16x8Abs => self.emit_simd_un(Asm::pabsw),
-            SimdInstr::I16x8Neg => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.asm.pxor(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.psubw(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I16x8Neg => self.emit_simd_neg(Asm::psubw),
             SimdInstr::I16x8Q15MulrSatS => {
                 self.pop_slot128(Xmm::Xmm1);
                 self.pop_slot128(Xmm::Xmm0);
@@ -649,15 +582,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot128(Xmm::Xmm0);
             }
             SimdInstr::I16x8RelaxedQ15MulrS => self.emit_simd_bin(Asm::pmulhrsw),
-            SimdInstr::I16x8AllTrue => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pcmpeqw(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.ptest(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.setcc(Cc::E, Reg::Rax);
-                self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
-                self.push_slot(Reg::Rax);
-            }
+            SimdInstr::I16x8AllTrue => self.emit_simd_all_true(Asm::pcmpeqw),
             SimdInstr::I16x8Bitmask => {
                 self.pop_slot128(Xmm::Xmm0);
                 self.asm.packsswb(Xmm::Xmm0, Xmm::Xmm0);
@@ -668,19 +593,9 @@ impl<'a> FuncCompiler<'a> {
             SimdInstr::I16x8NarrowI32x4S => self.emit_simd_bin(Asm::packssdw),
             SimdInstr::I16x8NarrowI32x4U => self.emit_simd_bin(Asm::packusdw),
             SimdInstr::I16x8ExtendLowI8x16S => self.emit_simd_un(Asm::pmovsxbw),
-            SimdInstr::I16x8ExtendHighI8x16S => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.pmovsxbw(Xmm::Xmm0, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I16x8ExtendHighI8x16S => self.emit_simd_ext_high(Asm::pmovsxbw),
             SimdInstr::I16x8ExtendLowI8x16U => self.emit_simd_un(Asm::pmovzxbw),
-            SimdInstr::I16x8ExtendHighI8x16U => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.pmovzxbw(Xmm::Xmm0, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I16x8ExtendHighI8x16U => self.emit_simd_ext_high(Asm::pmovzxbw),
             SimdInstr::I16x8Shl => self.emit_simd_shift_imm_mask(15, Asm::psllw),
             SimdInstr::I16x8ShrS => self.emit_simd_shift_imm_mask(15, Asm::psraw),
             SimdInstr::I16x8ShrU => self.emit_simd_shift_imm_mask(15, Asm::psrlw),
@@ -697,40 +612,16 @@ impl<'a> FuncCompiler<'a> {
             SimdInstr::I16x8MaxU => self.emit_simd_bin(Asm::pmaxuw),
             SimdInstr::I16x8AvgrU => self.emit_simd_bin(Asm::pavgw),
             SimdInstr::I16x8ExtMulLowI8x16S => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pmovsxbw(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovsxbw(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmullw(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(false, Asm::pmovsxbw, Asm::pmullw);
             }
             SimdInstr::I16x8ExtMulHighI8x16S => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.psrldq_i(Xmm::Xmm1, 8);
-                self.asm.pmovsxbw(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovsxbw(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmullw(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(true, Asm::pmovsxbw, Asm::pmullw);
             }
             SimdInstr::I16x8ExtMulLowI8x16U => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pmovzxbw(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovzxbw(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmullw(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(false, Asm::pmovzxbw, Asm::pmullw);
             }
             SimdInstr::I16x8ExtMulHighI8x16U => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.psrldq_i(Xmm::Xmm1, 8);
-                self.asm.pmovzxbw(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovzxbw(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmullw(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(true, Asm::pmovzxbw, Asm::pmullw);
             }
 
             // ---------------------------------------------------------------
@@ -752,40 +643,17 @@ impl<'a> FuncCompiler<'a> {
                 self.push_slot128(Xmm::Xmm0);
             }
             SimdInstr::I32x4Abs => self.emit_simd_un(Asm::pabsd),
-            SimdInstr::I32x4Neg => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.asm.pxor(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.psubd(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
-            }
-            SimdInstr::I32x4AllTrue => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pcmpeqd(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.ptest(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.setcc(Cc::E, Reg::Rax);
-                self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
-                self.push_slot(Reg::Rax);
-            }
+            SimdInstr::I32x4Neg => self.emit_simd_neg(Asm::psubd),
+            SimdInstr::I32x4AllTrue => self.emit_simd_all_true(Asm::pcmpeqd),
             SimdInstr::I32x4Bitmask => {
                 self.pop_slot128(Xmm::Xmm0);
                 self.asm.movmskps(Reg::Rax, Xmm::Xmm0);
                 self.push_slot(Reg::Rax);
             }
             SimdInstr::I32x4ExtendLowI16x8S => self.emit_simd_un(Asm::pmovsxwd),
-            SimdInstr::I32x4ExtendHighI16x8S => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.pmovsxwd(Xmm::Xmm0, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I32x4ExtendHighI16x8S => self.emit_simd_ext_high(Asm::pmovsxwd),
             SimdInstr::I32x4ExtendLowI16x8U => self.emit_simd_un(Asm::pmovzxwd),
-            SimdInstr::I32x4ExtendHighI16x8U => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.pmovzxwd(Xmm::Xmm0, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I32x4ExtendHighI16x8U => self.emit_simd_ext_high(Asm::pmovzxwd),
             SimdInstr::I32x4Shl => self.emit_simd_shift_imm_mask(31, Asm::pslld),
             SimdInstr::I32x4ShrS => self.emit_simd_shift_imm_mask(31, Asm::psrad),
             SimdInstr::I32x4ShrU => self.emit_simd_shift_imm_mask(31, Asm::psrld),
@@ -798,40 +666,16 @@ impl<'a> FuncCompiler<'a> {
             SimdInstr::I32x4MaxU => self.emit_simd_bin(Asm::pmaxud),
             SimdInstr::I32x4DotI16x8S => self.emit_simd_bin(Asm::pmaddwd),
             SimdInstr::I32x4ExtMulLowI16x8S => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pmovsxwd(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovsxwd(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmulld(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(false, Asm::pmovsxwd, Asm::pmulld);
             }
             SimdInstr::I32x4ExtMulHighI16x8S => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.psrldq_i(Xmm::Xmm1, 8);
-                self.asm.pmovsxwd(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovsxwd(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmulld(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(true, Asm::pmovsxwd, Asm::pmulld);
             }
             SimdInstr::I32x4ExtMulLowI16x8U => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pmovzxwd(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovzxwd(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmulld(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(false, Asm::pmovzxwd, Asm::pmulld);
             }
             SimdInstr::I32x4ExtMulHighI16x8U => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.psrldq_i(Xmm::Xmm1, 8);
-                self.asm.pmovzxwd(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.pmovzxwd(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pmulld(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
+                self.emit_simd_ext_mul(true, Asm::pmovzxwd, Asm::pmulld);
             }
 
             // ---------------------------------------------------------------
@@ -845,40 +689,17 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.psubq(Xmm::Xmm0, Xmm::Xmm1);
                 self.push_slot128(Xmm::Xmm0);
             }
-            SimdInstr::I64x2Neg => {
-                self.pop_slot128(Xmm::Xmm1);
-                self.asm.pxor(Xmm::Xmm0, Xmm::Xmm0);
-                self.asm.psubq(Xmm::Xmm0, Xmm::Xmm1);
-                self.push_slot128(Xmm::Xmm0);
-            }
-            SimdInstr::I64x2AllTrue => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.pxor(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.pcmpeqq(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.ptest(Xmm::Xmm1, Xmm::Xmm1);
-                self.asm.setcc(Cc::E, Reg::Rax);
-                self.asm.movzx_r8_32(Reg::Rax, Reg::Rax);
-                self.push_slot(Reg::Rax);
-            }
+            SimdInstr::I64x2Neg => self.emit_simd_neg(Asm::psubq),
+            SimdInstr::I64x2AllTrue => self.emit_simd_all_true(Asm::pcmpeqq),
             SimdInstr::I64x2Bitmask => {
                 self.pop_slot128(Xmm::Xmm0);
                 self.asm.movmskpd(Reg::Rax, Xmm::Xmm0);
                 self.push_slot(Reg::Rax);
             }
             SimdInstr::I64x2ExtendLowI32x4S => self.emit_simd_un(Asm::pmovsxdq),
-            SimdInstr::I64x2ExtendHighI32x4S => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.pmovsxdq(Xmm::Xmm0, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I64x2ExtendHighI32x4S => self.emit_simd_ext_high(Asm::pmovsxdq),
             SimdInstr::I64x2ExtendLowI32x4U => self.emit_simd_un(Asm::pmovzxdq),
-            SimdInstr::I64x2ExtendHighI32x4U => {
-                self.pop_slot128(Xmm::Xmm0);
-                self.asm.psrldq_i(Xmm::Xmm0, 8);
-                self.asm.pmovzxdq(Xmm::Xmm0, Xmm::Xmm0);
-                self.push_slot128(Xmm::Xmm0);
-            }
+            SimdInstr::I64x2ExtendHighI32x4U => self.emit_simd_ext_high(Asm::pmovzxdq),
             SimdInstr::I64x2Shl => self.emit_simd_shift_imm_mask(63, Asm::psllq),
             SimdInstr::I64x2ShrS => self.emit_simd_shift_helper(SimdShiftOp::I64x2ShrS),
             SimdInstr::I64x2ShrU => self.emit_simd_shift_imm_mask(63, Asm::psrlq),

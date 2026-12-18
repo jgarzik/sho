@@ -14,12 +14,12 @@ use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 
 use crate::binary::{
-    DataMode, DecodeConfig, ElemItems, ElemMode, ExportKind, ImportDesc, MemType, TableType,
-    ValType, decode_module_with_config,
+    DataMode, ElemItems, ElemMode, ExportKind, ImportDesc, MemType, TableType, ValType,
+    decode_module_with_config,
 };
 pub use crate::compile::{CatchKind, CompiledCatchClause, StackMapEntry, TrySpan, TryTableEntry};
 use crate::compile::{CompileConfig, CompileError, PicCompilation, compile_to_pic};
-use crate::cranelift::{can_compile_with_cranelift, compile_to_pic_cranelift};
+use crate::cranelift::can_compile_with_cranelift;
 use crate::gc::{TAG_GC_OBJ, TAG_HOST_EXTERN, TAG_I31, TAG_MASK};
 pub use crate::runtime::ValSlot;
 use crate::runtime::{
@@ -42,9 +42,14 @@ const fn fnv_mix(mut h: u64, v: u64) -> u64 {
 
 const fn compute_abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    h = fnv_mix(h, 12); // format version
+    h = fnv_mix(h, 13); // format version
+    h = fnv_mix(h, crate::memory::GUARD_SLAB_BYTES as u64);
     h = fnv_mix(h, size_of::<ValSlot>() as u64);
+    h = fnv_mix(h, offset_of!(ValSlot, lo) as u64);
+    h = fnv_mix(h, offset_of!(ValSlot, hi) as u64);
     h = fnv_mix(h, size_of::<TrapSite>() as u64);
+    h = fnv_mix(h, offset_of!(TrapSite, pc_off) as u64);
+    h = fnv_mix(h, offset_of!(TrapSite, trap_code) as u64);
     h = fnv_mix(h, size_of::<TryTableEntry>() as u64);
     h = fnv_mix(h, size_of::<TrySpan>() as u64);
     h = fnv_mix(h, size_of::<StackMapEntry>() as u64);
@@ -351,6 +356,10 @@ unsafe impl Sync for StaticModuleData {}
 
 impl StaticModuleData {
     /// Returns the linker-resolved function pointer slice.
+    ///
+    /// Precondition: `self` must be a compiler-generated descriptor produced by
+    /// [`emit_builtin`] whose `func_ptrs_ptr` points to a valid `'static` table
+    /// of `self.func_count` pointers.
     #[inline]
     pub fn func_ptrs(&self) -> &'static [*const u8] {
         if self.func_count == 0 {
@@ -493,7 +502,7 @@ fn fold_aot_module(validated: &ValidatedModule) -> Result<FoldedAotModule<'_>, A
         .tables
         .iter()
         .map(|td| match &td.init {
-            Some(expr) => eval_const_expr_slot(expr, &[], &identity_funcs).as_raw(),
+            Some(expr) => eval_const_expr_slot(expr, &folded_globals, &identity_funcs).as_raw(),
             None => RawVal::NULL_REF,
         })
         .collect();
@@ -562,14 +571,14 @@ fn fold_aot_module(validated: &ValidatedModule) -> Result<FoldedAotModule<'_>, A
         .filter_map(|t| t.as_func().map(|ft| ft.params.len()))
         .max()
         .unwrap_or(0)
-        .max(6);
+        .max(crate::runtime::MIN_CALL_ARGS_SLOTS);
     let max_results = module
         .types
         .iter()
         .filter_map(|t| t.as_func().map(|ft| ft.results.len()))
         .max()
         .unwrap_or(0)
-        .max(4);
+        .max(crate::runtime::MIN_CALL_RETS_SLOTS);
 
     Ok(FoldedAotModule {
         static_imports,
@@ -593,10 +602,10 @@ fn emit_asm_sections(
     pic: &PicCompilation,
     code_bin_str: &str,
     data_bin_str: &str,
-) -> (String, String) {
+) -> Result<(String, String), AotError> {
     let code_sym = format!("__shoken_builtin_{name}_code");
     let ptrs_sym = format!("__shoken_builtin_{name}_func_ptrs");
-    let code_bin_escaped = escape_asm_string(code_bin_str);
+    let code_bin_escaped = escape_asm_string(code_bin_str)?;
     writeln!(src, "::core::arch::global_asm!(").unwrap();
     writeln!(
         src,
@@ -649,7 +658,7 @@ fn emit_asm_sections(
         "static DATA_BLOB: &[u8] = include_bytes!({data_bin_str:?});"
     )
     .unwrap();
-    (code_sym, ptrs_sym)
+    Ok((code_sym, ptrs_sym))
 }
 
 fn emit_metadata_tables(
@@ -661,23 +670,18 @@ fn emit_metadata_tables(
     let module = validated.module();
     writeln!(src, "static TYPES: &[::shoken::aot::StaticFuncType] = &[").unwrap();
     for st in &module.types {
-        if let Some(ft) = st.as_func() {
-            write!(src, "    ::shoken::aot::StaticFuncType {{ params: &[").unwrap();
-            for p in &ft.params {
-                write!(src, "{}, ", fmt_val_type(*p)).unwrap();
-            }
-            write!(src, "], results: &[").unwrap();
-            for r in &ft.results {
-                write!(src, "{}, ", fmt_val_type(*r)).unwrap();
-            }
-            writeln!(src, "] }},").unwrap();
-        } else {
-            writeln!(
-                src,
-                "    ::shoken::aot::StaticFuncType {{ params: &[], results: &[] }},"
-            )
-            .unwrap();
+        let ft = st
+            .as_func()
+            .expect("check_aot_support ensures function-only types");
+        write!(src, "    ::shoken::aot::StaticFuncType {{ params: &[").unwrap();
+        for p in &ft.params {
+            write!(src, "{}, ", fmt_val_type(*p)).unwrap();
         }
+        write!(src, "], results: &[").unwrap();
+        for r in &ft.results {
+            write!(src, "{}, ", fmt_val_type(*r)).unwrap();
+        }
+        writeln!(src, "] }},").unwrap();
     }
     writeln!(src, "];").unwrap();
 
@@ -1044,11 +1048,11 @@ pub fn emit_builtin_from_bytes_with_config(
     validate_name(name)?;
     let decoded =
         decode_module_with_config(wasm_bytes, config.decode).map_err(CompileError::Decode)?;
-    let validated = validate_module_with_config(decoded, DecodeConfig { ..config.decode })
-        .map_err(CompileError::Validate)?;
+    let validated =
+        validate_module_with_config(decoded, config.decode).map_err(CompileError::Validate)?;
     check_aot_support(&validated)?;
     let pic = if can_compile_with_cranelift(&validated) {
-        compile_to_pic_cranelift(&validated, config)?
+        crate::cranelift::compile_to_pic_cranelift_unchecked(&validated, config)?
     } else {
         compile_to_pic(&validated, config)?
     };
@@ -1082,6 +1086,8 @@ pub fn emit_builtin_from_bytes_with_config(
         "// Auto-generated by shoken::aot::emit_builtin — do not edit."
     )
     .unwrap();
+    // Embed a content hash of the `.incbin` code blob so `rustc`'s incremental
+    // compilation invalidates this generated Rust source whenever code bytes change.
     let code_hash = pic.code.iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &b| {
         fnv_mix(acc, u64::from(b))
     });
@@ -1090,7 +1096,7 @@ pub fn emit_builtin_from_bytes_with_config(
     writeln!(src, "#[allow(dead_code)]").unwrap();
     writeln!(src, "const _AOT_CODE_HASH: u64 = {code_hash:#018x}u64;").unwrap();
 
-    let (code_sym, ptrs_sym) = emit_asm_sections(&mut src, name, &pic, code_bin_str, data_bin_str);
+    let (code_sym, ptrs_sym) = emit_asm_sections(&mut src, name, &pic, code_bin_str, data_bin_str)?;
     emit_metadata_tables(&mut src, &validated, &pic, &folded);
     emit_static_module_descriptor(
         &mut src,
@@ -1141,6 +1147,13 @@ fn check_aot_support(validated: &crate::validate::ValidatedModule) -> Result<(),
             ) || matches!(
                 i,
                 Instr::RefNull(ht) if !matches!(ht, HeapType::Func | HeapType::Extern | HeapType::Exn)
+            ) || matches!(
+                i,
+                Instr::Block(crate::binary::BlockType::Val(vt))
+                    | Instr::Loop(crate::binary::BlockType::Val(vt))
+                    | Instr::If(crate::binary::BlockType::Val(vt))
+                    | Instr::Select(Some(vt))
+                    if !is_legacy_val(*vt)
             )
         })
     };
@@ -1205,9 +1218,15 @@ fn check_aot_support(validated: &crate::validate::ValidatedModule) -> Result<(),
     Ok(())
 }
 
-fn escape_asm_string(s: &str) -> String {
+fn escape_asm_string(s: &str) -> Result<String, AotError> {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
+        if ch.is_control() {
+            return Err(AotError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "control character in AOT out_dir path",
+            )));
+        }
         match ch {
             // Double-escape backslashes (Rust string literal -> GAS string literal)
             // and escape braces (parsed by `global_asm!` template formatting).
@@ -1218,7 +1237,7 @@ fn escape_asm_string(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    Ok(out)
 }
 
 fn fmt_heap_type(ht: crate::binary::HeapType) -> String {
@@ -1281,6 +1300,7 @@ fn fmt_catch_kind(k: CatchKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binary::DecodeConfig;
     use crate::compile::CompiledModule;
     use crate::memory::CodeArena;
     use crate::runtime::{Imports, Instance, InstanceConfig, Val};

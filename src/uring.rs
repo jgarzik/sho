@@ -1073,6 +1073,7 @@ fn submit_msg_ring_wakeup(ring: &mut IoUring, target_fd: RawFd, code: u32, tag: 
         return false;
     }
     if ring.submit_and_wait(1).is_err() {
+        ring.discard_unsubmitted();
         ring.drain_cqes(|_| {});
         return false;
     }

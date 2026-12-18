@@ -13,100 +13,10 @@ use shoken::{Engine, Module};
 shoken::include_builtin!(js);
 shoken::include_builtin!(regexp);
 shoken::include_builtin!(unicode);
-shoken::include_builtin!(node_bundle_0);
-shoken::include_builtin!(node_bundle_1);
-shoken::include_builtin!(node_bundle_2);
-shoken::include_builtin!(node_bundle_3);
-shoken::include_builtin!(node_bundle_4);
-shoken::include_builtin!(node_bundle_5);
-shoken::include_builtin!(node_bundle_6);
-shoken::include_builtin!(node_bundle_7);
-shoken::include_builtin!(node_bundle_8);
-shoken::include_builtin!(node_bundle_9);
-shoken::include_builtin!(node_bundle_10);
-shoken::include_builtin!(node_bundle_11);
-shoken::include_builtin!(node_bundle_12);
 
 pub(crate) type PrecompiledNodeBundle = (u32, fn() -> Arc<Module>, &'static [u8]);
 
-fn compiled_in_node_bundles() -> Vec<PrecompiledNodeBundle> {
-    vec![
-        (
-            0,
-            node_bundle_0::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_0.meta")),
-        ),
-        (
-            1,
-            node_bundle_1::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_1.meta")),
-        ),
-        (
-            2,
-            node_bundle_2::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_2.meta")),
-        ),
-        (
-            3,
-            node_bundle_3::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_3.meta")),
-        ),
-        (
-            4,
-            node_bundle_4::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_4.meta")),
-        ),
-        (
-            5,
-            node_bundle_5::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_5.meta")),
-        ),
-        (
-            6,
-            node_bundle_6::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_6.meta")),
-        ),
-        (
-            7,
-            node_bundle_7::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_7.meta")),
-        ),
-        (
-            8,
-            node_bundle_8::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_8.meta")),
-        ),
-        (
-            9,
-            node_bundle_9::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(env!("OUT_DIR"), "/node_bundles/node_bundle_9.meta")),
-        ),
-        (
-            10,
-            node_bundle_10::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/node_bundles/node_bundle_10.meta"
-            )),
-        ),
-        (
-            11,
-            node_bundle_11::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/node_bundles/node_bundle_11.meta"
-            )),
-        ),
-        (
-            12,
-            node_bundle_12::compiled_module as fn() -> Arc<Module>,
-            include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/node_bundles/node_bundle_12.meta"
-            )),
-        ),
-    ]
-}
+include!(concat!(env!("OUT_DIR"), "/node_bundles.rs"));
 
 /// Compiled-in guest WebAssembly components embedded in this binary.
 pub(crate) const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode"];
@@ -422,7 +332,8 @@ impl BuiltinRegistry {
 
 /// Extracts a top-level string property from a JSON object without matching
 /// identically named keys inside nested objects or arrays (e.g., `repository.type`).
-fn extract_top_level_json_string(raw: &str, target_key: &str) -> Option<String> {
+pub(crate) fn extract_top_level_json_string(raw: &str, target_key: &str) -> Option<String> {
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     let skip_ws = |i: &mut usize| {
@@ -460,7 +371,9 @@ fn extract_top_level_json_string(raw: &str, target_key: &str) -> Option<String> 
                         let cp = u32::from_str_radix(hex, 16).ok()?;
                         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                     }
-                    other => out.push(other as char),
+                    // Reject non-RFC8259 escapes (especially multi-byte UTF-8
+                    // lead bytes) so `*i` always remains on a UTF-8 boundary.
+                    _ => return None,
                 }
             } else if b < 0x80 {
                 out.push(b as char);

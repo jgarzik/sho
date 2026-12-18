@@ -29,6 +29,14 @@ pub(crate) const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 /// `open_how.resolve`: block traversal through any symlink.
 pub(crate) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 
+/// Returns the current thread's OS `errno` (falling back to `EIO`).
+#[inline]
+pub(crate) fn last_errno() -> i32 {
+    io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
 /// Returns `true` when `dir_fd` refers to the host root `/` (matching device
 /// and inode of `/`). Computed once on directory capability insertion so
 /// `OP_FS_*` avoids a per-op `libc::fstat` syscall.

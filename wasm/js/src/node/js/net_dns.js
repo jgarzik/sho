@@ -209,6 +209,13 @@
           this._recvUd = 0;
           if (this._closed || this.destroyed) return;
           if (status < 0) {
+            if (status === -4 && this._recvSize > 4096) {
+              // Domain in-flight I/O byte quota hit (`RING_ELIMIT`): shrink
+              // recv reservation and retry instead of tearing down the socket.
+              this._recvSize = Math.max(4096, this._recvSize >> 1);
+              this._startRecv();
+              return;
+            }
             if (status !== -7 && status !== -2) {
               this.destroy(makeRingError(status, 'read', osErrno));
             }
@@ -222,6 +229,8 @@
           }
           if (status >= this._recvSize && this._recvSize < 65536) {
             this._recvSize = 65536;
+          } else if (status < 16384 && this._recvSize > 16384) {
+            this._recvSize = 16384;
           }
           this._resetTimeout();
           this.bytesRead += status;

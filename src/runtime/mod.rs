@@ -43,6 +43,11 @@ mod store;
 mod tests;
 mod val;
 
+/// Minimum `Store::call_args` slot floor guaranteed for `enter_jit` and `clif_to_t1_tramp`.
+pub(crate) const MIN_CALL_ARGS_SLOTS: usize = 6;
+/// Minimum `Store::call_rets` slot floor guaranteed for `enter_jit` and bridges.
+pub(crate) const MIN_CALL_RETS_SLOTS: usize = 4;
+
 pub use self::abi::Table;
 use self::abi::*;
 pub(crate) use self::abi::{

@@ -116,11 +116,7 @@ impl Engine {
     /// Decodes, validates, and compiles a WebAssembly binary with Cranelift
     /// (`opt_level=speed`, x86-64-v3) when eligible, falling back to baseline T1.
     pub fn compile_optimized(&self, wasm: &[u8]) -> Result<Arc<Module>, CompileError> {
-        let decoded = binary::decode_module_with_config(wasm, self.config.decode)
-            .map_err(CompileError::Decode)?;
-        let validated = validate::validate_module_with_config(decoded, self.config.decode)
-            .map_err(CompileError::Validate)?;
-        Module::compile_optimized_with_config(validated, self.config)
+        Module::from_bytes_optimized_with_config(wasm, self.config)
     }
 
     /// JIT-compiles a pre-validated WebAssembly module.

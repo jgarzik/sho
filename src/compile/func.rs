@@ -91,14 +91,9 @@ impl<'a> FuncCompiler<'a> {
         if !self.layout.uses_gc() {
             return;
         }
-        let mut offsets = Vec::new();
-        for idx in 0..self.layout.num_locals() {
-            if self.local_is_gc(idx as u32) {
-                offsets.push(self.local_off(idx as u32));
-            }
-        }
+        let mut offsets = self.gc_local_offsets.clone();
         for s in 0..live_stack_len {
-            if self.vstack_gc[s] {
+            if self.vstack.is_gc(s) {
                 offsets.push(self.stack_off(s));
             }
         }
@@ -151,75 +146,76 @@ impl<'a> FuncCompiler<'a> {
                 .func_type(ti)
                 .expect("validated block type is func");
             for (k, &ty) in ft.params.iter().enumerate() {
-                self.vstack_gc[base_height + k] = self.val_is_gc(ty);
+                let is_gc = self.val_is_gc(ty);
+                self.vstack.set_gc(base_height + k, is_gc);
             }
         }
     }
 
-    pub(super) fn restore_block_gc(
+    pub(super) fn reset_block_stack(
         &mut self,
         base_height: usize,
+        arity: usize,
         kind: CtrlKind,
         bt: BlockType,
         is_else: bool,
     ) {
         if !self.layout.uses_gc() {
+            self.vstack
+                .reset_block(base_height, arity, std::iter::empty());
+            self.reg_in_use = 0;
             return;
         }
-        self.vstack_gc.truncate(base_height);
-        if kind == CtrlKind::Func {
-            let tys = if is_else {
+        let tys: &[ValType] = if kind == CtrlKind::Func {
+            if is_else {
                 self.sig.params.as_slice()
             } else {
                 self.sig.results.as_slice()
-            };
-            for &ty in tys {
-                self.vstack_gc.push(self.val_is_gc(ty));
             }
-            return;
-        }
-        match bt {
-            BlockType::Empty => {}
-            BlockType::Val(vt) => {
-                if !is_else {
-                    self.vstack_gc.push(self.val_is_gc(vt));
+        } else {
+            match bt {
+                BlockType::Empty => &[],
+                BlockType::Val(ref vt) => {
+                    if is_else {
+                        &[]
+                    } else {
+                        std::slice::from_ref(vt)
+                    }
+                }
+                BlockType::TypeIdx(ti) => {
+                    let ft = self
+                        .validated
+                        .module()
+                        .func_type(ti)
+                        .expect("validated block type is func");
+                    if is_else {
+                        ft.params.as_slice()
+                    } else {
+                        ft.results.as_slice()
+                    }
                 }
             }
-            BlockType::TypeIdx(ti) => {
-                let ft = self
-                    .validated
-                    .module()
-                    .func_type(ti)
-                    .expect("validated block type is func");
-                let tys = if is_else {
-                    ft.params.as_slice()
-                } else {
-                    ft.results.as_slice()
-                };
-                for &ty in tys {
-                    self.vstack_gc.push(self.val_is_gc(ty));
-                }
-            }
+        };
+        let mut flags = Vec::with_capacity(tys.len());
+        for &ty in tys {
+            flags.push(self.val_is_gc(ty));
         }
+        self.vstack
+            .reset_block(base_height, arity, flags.into_iter());
+        self.reg_in_use = 0;
     }
 
     #[inline]
     pub(super) fn enter_unreachable(&mut self) {
-        self.vstack.clear();
         self.reg_in_use = 0;
-        let base_height = self.ctrls.last().unwrap().base_height;
-        if self.layout.uses_gc() {
-            self.vstack_gc.truncate(base_height);
-        }
-        self.ctrls.last_mut().unwrap().unreachable = true;
+        let frame = self.ctrls.last_mut().expect("active control frame");
+        self.vstack.enter_unreachable(frame.base_height);
+        frame.unreachable = true;
     }
 
     #[inline]
     pub(super) fn truncate_stack(&mut self, len: usize) {
         self.vstack.truncate(len);
-        if self.layout.uses_gc() {
-            self.vstack_gc.truncate(len);
-        }
     }
 
     #[inline]
@@ -254,8 +250,8 @@ impl<'a> FuncCompiler<'a> {
     #[inline]
     pub(super) fn emit_restore_frame(&mut self) {
         if self.save_callee_regs {
-            self.asm.load64(Reg::R14, Reg::Rbp, -24);
-            self.asm.load64(Reg::R15, Reg::Rbp, -32);
+            self.asm.load64(Reg::R14, Reg::Rbp, FRAME_OFF_R14);
+            self.asm.load64(Reg::R15, Reg::Rbp, FRAME_OFF_R15);
         }
         self.asm.mov_rr64(Reg::Rsp, Reg::Rbp);
         self.asm.pop(Reg::Rbp);
@@ -325,11 +321,11 @@ impl<'a> FuncCompiler<'a> {
         if self.is_unreachable() {
             return true;
         }
-        if self.layout.uses_gc() && self.vstack_gc.len() != self.vstack.len() {
+        if !self.vstack.is_synced() {
             return false;
         }
         let mut seen = 0u16;
-        for &slot in &self.vstack {
+        for &slot in self.vstack.slots() {
             if let VSlot::Reg(r) = slot {
                 let bit = reg_bit(r);
                 if (seen & bit) != 0 {
@@ -355,14 +351,7 @@ impl<'a> FuncCompiler<'a> {
 
     #[inline]
     pub(super) fn pop_vslot_gc(&mut self) -> (VSlot, usize, bool) {
-        let idx = self.vstack.len() - 1;
-        let slot = self.vstack.pop().expect("validated non-empty stack");
-        let is_gc = if self.layout.uses_gc() {
-            self.vstack_gc.pop().expect("synced vstack_gc")
-        } else {
-            false
-        };
-        (slot, idx, is_gc)
+        self.vstack.pop()
     }
 
     #[inline]
@@ -374,10 +363,7 @@ impl<'a> FuncCompiler<'a> {
     #[inline]
     pub(super) fn push_reg_gc(&mut self, r: Reg, is_gc: bool) {
         debug_assert!((self.reg_in_use & reg_bit(r)) != 0);
-        self.vstack.push(VSlot::Reg(r));
-        if self.layout.uses_gc() {
-            self.vstack_gc.push(is_gc);
-        }
+        self.vstack.push(VSlot::Reg(r), is_gc);
     }
 
     #[inline]
@@ -390,10 +376,7 @@ impl<'a> FuncCompiler<'a> {
         if let VSlot::Reg(r) = slot {
             debug_assert!((self.reg_in_use & reg_bit(r)) != 0);
         }
-        self.vstack.push(slot);
-        if self.layout.uses_gc() {
-            self.vstack_gc.push(is_gc);
-        }
+        self.vstack.push(slot, is_gc);
     }
 
     #[inline]
@@ -411,11 +394,11 @@ impl<'a> FuncCompiler<'a> {
         }
         // Spill the deepest `VSlot::Reg` not in `avoid_mask` to its canonical stack slot.
         for i in 0..self.vstack.len() {
-            if let VSlot::Reg(r) = self.vstack[i]
+            if let VSlot::Reg(r) = self.vstack.get(i)
                 && (avoid_mask & reg_bit(r)) == 0
             {
                 self.asm.store64(Reg::Rbp, self.stack_off(i), r);
-                self.vstack[i] = VSlot::Slot;
+                self.vstack.set(i, VSlot::Slot);
                 return r;
             }
         }
@@ -433,9 +416,9 @@ impl<'a> FuncCompiler<'a> {
             return;
         }
         for i in 0..self.vstack.len() {
-            if self.vstack[i] == VSlot::Reg(reg) {
+            if self.vstack.get(i) == VSlot::Reg(reg) {
                 self.asm.store64(Reg::Rbp, self.stack_off(i), reg);
-                self.vstack[i] = VSlot::Slot;
+                self.vstack.set(i, VSlot::Slot);
                 self.reg_in_use &= !bit;
                 return;
             }
@@ -533,7 +516,7 @@ impl<'a> FuncCompiler<'a> {
     /// before `local.set` / `local.tee` overwrites local `idx`.
     pub(super) fn spill_local_refs(&mut self, idx: u32) {
         for i in 0..self.vstack.len() {
-            if self.vstack[i] == VSlot::Local(idx) {
+            if self.vstack.get(i) == VSlot::Local(idx) {
                 if let Some(preg) = self.pinned_reg(idx) {
                     // Prefer a free volatile reg if available; otherwise store directly to stack slot.
                     if let Some(&r) = ALLOC_REGS
@@ -542,15 +525,15 @@ impl<'a> FuncCompiler<'a> {
                     {
                         self.reg_in_use |= reg_bit(r);
                         self.asm.mov_rr64(r, preg);
-                        self.vstack[i] = VSlot::Reg(r);
+                        self.vstack.set(i, VSlot::Reg(r));
                     } else {
                         self.asm.store64(Reg::Rbp, self.stack_off(i), preg);
-                        self.vstack[i] = VSlot::Slot;
+                        self.vstack.set(i, VSlot::Slot);
                     }
                 } else {
                     let r = self.alloc_reg();
                     self.asm.load64(r, Reg::Rbp, self.local_off(idx));
-                    self.vstack[i] = VSlot::Reg(r);
+                    self.vstack.set(i, VSlot::Reg(r));
                 }
             }
         }
@@ -560,15 +543,15 @@ impl<'a> FuncCompiler<'a> {
     pub(super) fn flush_prefix(&mut self, count: usize) {
         // Pass 1: flush cached GPRs in `0..count` first to free scratch registers.
         for i in 0..count {
-            if let VSlot::Reg(r) = self.vstack[i] {
+            if let VSlot::Reg(r) = self.vstack.get(i) {
                 self.asm.store64(Reg::Rbp, self.stack_off(i), r);
-                self.vstack[i] = VSlot::Slot;
+                self.vstack.set(i, VSlot::Slot);
                 self.reg_in_use &= !reg_bit(r);
             }
         }
         // Pass 2: flush lazy constants and local references in `0..count`.
         for i in 0..count {
-            match self.vstack[i] {
+            match self.vstack.get(i) {
                 VSlot::Slot => {}
                 VSlot::Reg(_) => unreachable!("flushed in pass 1"),
                 VSlot::Local(idx) => {
@@ -580,7 +563,7 @@ impl<'a> FuncCompiler<'a> {
                         self.asm.store64(Reg::Rbp, self.stack_off(i), tmp);
                         self.free_reg(tmp);
                     }
-                    self.vstack[i] = VSlot::Slot;
+                    self.vstack.set(i, VSlot::Slot);
                 }
                 VSlot::Imm32(v) => {
                     let tmp = self.alloc_reg();
@@ -591,7 +574,7 @@ impl<'a> FuncCompiler<'a> {
                     }
                     self.asm.store64(Reg::Rbp, self.stack_off(i), tmp);
                     self.free_reg(tmp);
-                    self.vstack[i] = VSlot::Slot;
+                    self.vstack.set(i, VSlot::Slot);
                 }
                 VSlot::Imm64(v) => {
                     let tmp = self.alloc_reg();
@@ -604,7 +587,7 @@ impl<'a> FuncCompiler<'a> {
                     }
                     self.asm.store64(Reg::Rbp, self.stack_off(i), tmp);
                     self.free_reg(tmp);
-                    self.vstack[i] = VSlot::Slot;
+                    self.vstack.set(i, VSlot::Slot);
                 }
             }
         }
@@ -624,10 +607,7 @@ impl<'a> FuncCompiler<'a> {
     pub(super) fn push_slot_gc(&mut self, reg: Reg, is_gc: bool) {
         let off = self.stack_off(self.vstack.len());
         self.asm.store64(Reg::Rbp, off, reg);
-        self.vstack.push(VSlot::Slot);
-        if self.layout.uses_gc() {
-            self.vstack_gc.push(is_gc);
-        }
+        self.vstack.push(VSlot::Slot, is_gc);
     }
 
     #[inline]
@@ -641,10 +621,7 @@ impl<'a> FuncCompiler<'a> {
     pub(super) fn push_rax_result_gc(&mut self, is_gc: bool) {
         if (self.reg_in_use & reg_bit(Reg::Rax)) == 0 {
             self.reg_in_use |= reg_bit(Reg::Rax);
-            self.vstack.push(VSlot::Reg(Reg::Rax));
-            if self.layout.uses_gc() {
-                self.vstack_gc.push(is_gc);
-            }
+            self.vstack.push(VSlot::Reg(Reg::Rax), is_gc);
         } else {
             self.push_slot_gc(Reg::Rax, is_gc);
         }
@@ -659,10 +636,7 @@ impl<'a> FuncCompiler<'a> {
     pub(super) fn push_slot128(&mut self, xmm: Xmm) {
         let off = self.stack_off(self.vstack.len());
         self.asm.movdqu_mx(Reg::Rbp, off, xmm);
-        self.vstack.push(VSlot::Slot);
-        if self.layout.uses_gc() {
-            self.vstack_gc.push(false);
-        }
+        self.vstack.push(VSlot::Slot, false);
     }
 
     #[inline]
@@ -811,14 +785,14 @@ impl<'a> FuncCompiler<'a> {
                     // Copy in ascending order (safe since `dst_base < src_base`):
                     // store non-Slot directly and copy Slot via a free scratch reg.
                     for k in 0..arity {
-                        let slot = self.vstack[src_base + k];
+                        let slot = self.vstack.get(src_base + k);
                         let dst_off = self.stack_off(dst_base + k);
                         match slot {
                             VSlot::Reg(r) => {
                                 self.asm.store64(Reg::Rbp, dst_off, r);
                                 // Release `r` immediately so a later `alloc_reg()` cannot spill
                                 // this already-copied entry onto overlapping `stack_off(src_base + k)`.
-                                self.vstack[src_base + k] = VSlot::Slot;
+                                self.vstack.set(src_base + k, VSlot::Slot);
                                 self.free_reg(r);
                             }
                             VSlot::Local(l) => {
@@ -880,6 +854,17 @@ impl<'a> FuncCompiler<'a> {
         self.pinned_r15 = p15;
         self.save_callee_regs = has_try_table || p14.is_some() || p15.is_some();
 
+        // Precompute GC-traceable local frame offsets once per function so
+        // `record_safepoint` stays O(live_stack) instead of O(num_locals).
+        if self.layout.uses_gc() {
+            self.gc_local_offsets.clear();
+            for idx in 0..self.layout.num_locals() {
+                if self.local_is_gc(idx as u32) {
+                    self.gc_local_offsets.push(self.local_off(idx as u32));
+                }
+            }
+        }
+
         // Fixed 16-byte-aligned stack frame with explicit stack-limit check.
         // Comparing `rsp` against `vmctx.stack_limit + frame_bytes` before
         // adjusting `rsp` prevents both skipping over the `PROT_NONE` guard slab
@@ -917,11 +902,11 @@ impl<'a> FuncCompiler<'a> {
         }
         // Save this function's own `VMCTX` and `MEM0` in fixed frame slots so
         // any callee that tail-calls across instances restores our context on return.
-        self.asm.store64(Reg::Rbp, -8, VMCTX);
-        self.asm.store64(Reg::Rbp, -16, MEM0);
+        self.asm.store64(Reg::Rbp, FRAME_OFF_VMCTX, VMCTX);
+        self.asm.store64(Reg::Rbp, FRAME_OFF_MEM0, MEM0);
         if self.save_callee_regs {
-            self.asm.store64(Reg::Rbp, -24, Reg::R14);
-            self.asm.store64(Reg::Rbp, -32, Reg::R15);
+            self.asm.store64(Reg::Rbp, FRAME_OFF_R14, Reg::R14);
+            self.asm.store64(Reg::Rbp, FRAME_OFF_R15, Reg::R15);
         }
 
         // Save incoming parameters into pinned registers or local frame slots.
@@ -1049,13 +1034,13 @@ impl<'a> FuncCompiler<'a> {
         let mut pc = 0usize;
         while pc < body.len() {
             let next = body.get(pc + 1);
-            let consumed_next = self.emit_instr(&body[pc], next);
+            let consumed_next = self.emit_instr(&body[pc], next)?;
             #[cfg(debug_assertions)]
             debug_assert!(
                 self.check_reg_invariants(),
                 "register cache invariant violated after {:?} (vstack={:?}, reg_in_use={:#x})",
                 body[pc],
-                self.vstack,
+                self.vstack.slots(),
                 self.reg_in_use
             );
             check_compile_budget(self.asm, self.config)?;
@@ -1117,8 +1102,9 @@ impl<'a> FuncCompiler<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_instr(&mut self, instr: &Instr, next: Option<&Instr>) -> bool {
-        // Control structure boundaries must always be tracked even inside unreachable code.
+    /// Handles structured control boundaries (`block`/`loop`/`if`/`try_table`/`else`/`end`)
+    /// which must be tracked even while emitting unreachable code.
+    fn emit_block_boundary(&mut self, instr: &Instr) -> bool {
         match *instr {
             Instr::Block(bt) => {
                 let (p, r) = self.resolve_block_arity(bt);
@@ -1145,7 +1131,7 @@ impl<'a> FuncCompiler<'a> {
                     unreachable: dead,
                     branched_to: false,
                 });
-                return false;
+                true
             }
             Instr::Loop(bt) => {
                 let (p, r) = self.resolve_block_arity(bt);
@@ -1175,7 +1161,7 @@ impl<'a> FuncCompiler<'a> {
                     unreachable: dead,
                     branched_to: false,
                 });
-                return false;
+                true
             }
             Instr::If(bt) => {
                 let (p, r) = self.resolve_block_arity(bt);
@@ -1209,7 +1195,7 @@ impl<'a> FuncCompiler<'a> {
                     unreachable: dead,
                     branched_to: false,
                 });
-                return false;
+                true
             }
             Instr::TryTable {
                 block_type,
@@ -1276,7 +1262,7 @@ impl<'a> FuncCompiler<'a> {
                     unreachable: dead,
                     branched_to: false,
                 });
-                return false;
+                true
             }
             Instr::Else => {
                 let parent_dead =
@@ -1292,17 +1278,14 @@ impl<'a> FuncCompiler<'a> {
                 }
                 frame.kind = CtrlKind::Else;
                 frame.unreachable = parent_dead;
-                let restored_height = frame.base_height + frame.param_arity;
+                let param_arity = frame.param_arity;
                 let base_height = frame.base_height;
                 let bt = frame.block_type;
                 if !parent_dead {
                     self.asm.bind(else_lbl);
-                    self.vstack.clear();
-                    self.vstack.resize(restored_height, VSlot::Slot);
-                    self.restore_block_gc(base_height, CtrlKind::Else, bt, true);
-                    self.reg_in_use = 0;
+                    self.reset_block_stack(base_height, param_arity, CtrlKind::Else, bt, true);
                 }
-                return false;
+                true
             }
             Instr::End => {
                 let frame = self.ctrls.pop().expect("matching control frame");
@@ -1332,27 +1315,110 @@ impl<'a> FuncCompiler<'a> {
                     }
                     self.asm.bind(frame.end_label);
                     if !is_direct_scalar_func_end {
-                        self.vstack.clear();
-                        self.vstack
-                            .resize(frame.base_height + frame.result_arity, VSlot::Slot);
-                        self.restore_block_gc(
+                        self.reset_block_stack(
                             frame.base_height,
+                            frame.result_arity,
                             frame.kind,
                             frame.block_type,
                             false,
                         );
-                        self.reg_in_use = 0;
                     }
                 }
-                return false;
+                true
             }
-            _ => {}
+            _ => false,
+        }
+    }
+
+    pub(super) fn emit_instr(
+        &mut self,
+        instr: &Instr,
+        next: Option<&Instr>,
+    ) -> Result<bool, CompileError> {
+        if self.emit_block_boundary(instr) || self.is_unreachable() {
+            return Ok(false);
         }
 
-        if self.is_unreachable() {
-            return false;
-        }
+        match *instr {
+            Instr::Unreachable
+            | Instr::Nop
+            | Instr::Br(_)
+            | Instr::BrIf(_)
+            | Instr::BrTable { .. }
+            | Instr::Return
+            | Instr::Call(_)
+            | Instr::CallIndirect { .. }
+            | Instr::ReturnCall(_)
+            | Instr::ReturnCallIndirect { .. }
+            | Instr::Throw(_)
+            | Instr::ThrowRef => self.emit_control_instr(instr)?,
 
+            Instr::RefNull(_)
+            | Instr::RefIsNull
+            | Instr::RefFunc(_)
+            | Instr::CallRef(_)
+            | Instr::ReturnCallRef(_)
+            | Instr::RefEq
+            | Instr::RefAsNonNull
+            | Instr::BrOnNull(_)
+            | Instr::BrOnNonNull(_) => self.emit_ref_instr(instr),
+
+            Instr::Gc(gc) => self.emit_gc(gc)?,
+            Instr::Simd(s) => self.emit_simd(s),
+
+            Instr::Drop
+            | Instr::Select(_)
+            | Instr::LocalGet(_)
+            | Instr::LocalSet(_)
+            | Instr::LocalTee(_)
+            | Instr::GlobalGet(_)
+            | Instr::GlobalSet(_) => self.emit_var_and_param_instr(instr),
+
+            Instr::TableGet(_)
+            | Instr::TableSet(_)
+            | Instr::TableSize(_)
+            | Instr::TableGrow(_)
+            | Instr::TableFill(_)
+            | Instr::TableCopy { .. }
+            | Instr::TableInit { .. }
+            | Instr::ElemDrop(_) => self.emit_table_instr(instr),
+
+            Instr::I32Load(_)
+            | Instr::F32Load(_)
+            | Instr::I64Load32U(_)
+            | Instr::I64Load(_)
+            | Instr::F64Load(_)
+            | Instr::I32Load8U(_)
+            | Instr::I64Load8U(_)
+            | Instr::I32Load16U(_)
+            | Instr::I64Load16U(_)
+            | Instr::I32Load8S(_)
+            | Instr::I32Load16S(_)
+            | Instr::I64Load8S(_)
+            | Instr::I64Load16S(_)
+            | Instr::I64Load32S(_)
+            | Instr::I32Store(_)
+            | Instr::F32Store(_)
+            | Instr::I64Store32(_)
+            | Instr::I64Store(_)
+            | Instr::F64Store(_)
+            | Instr::I32Store8(_)
+            | Instr::I64Store8(_)
+            | Instr::I32Store16(_)
+            | Instr::I64Store16(_)
+            | Instr::MemorySize(_)
+            | Instr::MemoryGrow(_)
+            | Instr::MemoryCopy { .. }
+            | Instr::MemoryFill(_)
+            | Instr::MemoryInit { .. }
+            | Instr::DataDrop(_) => self.emit_mem_instr(instr),
+
+            _ => return Ok(self.emit_numeric_instr(instr, next)),
+        }
+        Ok(false)
+    }
+
+    fn emit_control_instr(&mut self, instr: &Instr) -> Result<(), CompileError> {
         match *instr {
             Instr::Unreachable => {
                 self.emit_trap(TrapCode::Unreachable);
@@ -1397,7 +1463,7 @@ impl<'a> FuncCompiler<'a> {
                 ref targets,
                 default,
             } => {
-                self.emit_br_table(targets, default);
+                self.emit_br_table(targets, default)?;
                 self.enter_unreachable();
             }
             Instr::Return => {
@@ -1442,8 +1508,13 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_throw_ref();
                 self.enter_unreachable();
             }
+            _ => unreachable!("non-control instruction routed to emit_control_instr"),
+        }
+        Ok(())
+    }
 
-            // References
+    fn emit_ref_instr(&mut self, instr: &Instr) {
+        match *instr {
             Instr::RefNull(ht) => {
                 let is_gc = self.val_is_gc(ValType::Ref(RefType::new(true, ht)));
                 self.push_vslot_gc(VSlot::Imm64(NULL_REF as i64), is_gc);
@@ -1520,9 +1591,12 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.bind(skip);
                 let _ = self.pop_vslot();
             }
-            Instr::Gc(gc) => self.emit_gc(gc),
+            _ => unreachable!("non-ref instruction routed to emit_ref_instr"),
+        }
+    }
 
-            // Parametric
+    fn emit_var_and_param_instr(&mut self, instr: &Instr) {
+        match *instr {
             Instr::Drop => {
                 let (slot, _) = self.pop_vslot();
                 self.free_vslot(slot);
@@ -1531,9 +1605,9 @@ impl<'a> FuncCompiler<'a> {
                 if self.layout.uses_v128() {
                     self.flush_all();
                     self.pop_slot32(Reg::Rcx); // cond
-                    let gc2 = self.layout.uses_gc() && *self.vstack_gc.last().unwrap();
+                    let gc2 = self.vstack.top_gc();
                     self.pop_slot128(Xmm::Xmm1); // val2 (false)
-                    let gc1 = self.layout.uses_gc() && *self.vstack_gc.last().unwrap();
+                    let gc1 = self.vstack.top_gc();
                     self.pop_slot128(Xmm::Xmm0); // val1 (true)
                     let keep_true = self.asm.label();
                     self.asm.test_rr32(Reg::Rcx, Reg::Rcx);
@@ -1541,9 +1615,7 @@ impl<'a> FuncCompiler<'a> {
                     self.asm.movdqa_xx(Xmm::Xmm0, Xmm::Xmm1);
                     self.asm.bind(keep_true);
                     self.push_slot128(Xmm::Xmm0);
-                    if self.layout.uses_gc() {
-                        *self.vstack_gc.last_mut().unwrap() = gc1 || gc2;
-                    }
+                    self.vstack.set_top_gc(gc1 || gc2);
                 } else {
                     let (cond, cond_idx) = self.pop_vslot();
                     let (val2, idx2, gc2) = self.pop_vslot_gc();
@@ -1569,8 +1641,6 @@ impl<'a> FuncCompiler<'a> {
                     }
                 }
             }
-
-            // Variables
             Instr::LocalGet(idx) => {
                 if self.local_ty(idx) == ValType::V128 {
                     self.flush_all();
@@ -1670,8 +1740,12 @@ impl<'a> FuncCompiler<'a> {
                     self.free_reg(vreg);
                 }
             }
+            _ => unreachable!("non-var/param instruction routed to emit_var_and_param_instr"),
+        }
+    }
 
-            // Tables
+    fn emit_table_instr(&mut self, instr: &Instr) {
+        match *instr {
             Instr::TableGet(table_idx) => {
                 let is_64 = self.table_is_64(table_idx);
                 let is_gc = self.val_is_gc(ValType::Ref(
@@ -1762,7 +1836,12 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.mov_ri32(Reg::Rsi, elem_idx);
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, elem_drop));
             }
+            _ => unreachable!("non-table instruction routed to emit_table_instr"),
+        }
+    }
 
+    fn emit_mem_instr(&mut self, instr: &Instr) {
+        match *instr {
             // Memory loads (32-bit: zero-branch guard-page SFI; 64-bit: Spectre-clamped bounds check)
             Instr::I32Load(ma) | Instr::F32Load(ma) | Instr::I64Load32U(ma) => {
                 self.emit_mem_load(ma, MemLoadKind::U32);
@@ -1867,7 +1946,12 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.mov_ri32(Reg::Rsi, data_idx);
                 emit_call_helper(self.asm, offset_of!(RuntimeHelpers, data_drop));
             }
+            _ => unreachable!("non-memory instruction routed to emit_mem_instr"),
+        }
+    }
 
+    fn emit_numeric_instr(&mut self, instr: &Instr, next: Option<&Instr>) -> bool {
+        match *instr {
             // Constants (lazy — zero x86-64 instructions emitted until consumed)
             Instr::I32Const(v) => self.push_vslot(VSlot::Imm32(v)),
             Instr::I64Const(v) => self.push_vslot(VSlot::Imm64(v)),
@@ -1876,45 +1960,45 @@ impl<'a> FuncCompiler<'a> {
 
             // i32 comparisons (with compare+branch lookahead fusion)
             Instr::I32Eqz => return self.emit_eqz(false, next),
-            Instr::I32Eq => return self.emit_cmp32(Cc::E, next),
-            Instr::I32Ne => return self.emit_cmp32(Cc::Ne, next),
-            Instr::I32LtS => return self.emit_cmp32(Cc::L, next),
-            Instr::I32LtU => return self.emit_cmp32(Cc::B, next),
-            Instr::I32GtS => return self.emit_cmp32(Cc::G, next),
-            Instr::I32GtU => return self.emit_cmp32(Cc::A, next),
-            Instr::I32LeS => return self.emit_cmp32(Cc::Le, next),
-            Instr::I32LeU => return self.emit_cmp32(Cc::Be, next),
-            Instr::I32GeS => return self.emit_cmp32(Cc::Ge, next),
-            Instr::I32GeU => return self.emit_cmp32(Cc::Ae, next),
+            Instr::I32Eq => return self.emit_cmp(false, Cc::E, next),
+            Instr::I32Ne => return self.emit_cmp(false, Cc::Ne, next),
+            Instr::I32LtS => return self.emit_cmp(false, Cc::L, next),
+            Instr::I32LtU => return self.emit_cmp(false, Cc::B, next),
+            Instr::I32GtS => return self.emit_cmp(false, Cc::G, next),
+            Instr::I32GtU => return self.emit_cmp(false, Cc::A, next),
+            Instr::I32LeS => return self.emit_cmp(false, Cc::Le, next),
+            Instr::I32LeU => return self.emit_cmp(false, Cc::Be, next),
+            Instr::I32GeS => return self.emit_cmp(false, Cc::Ge, next),
+            Instr::I32GeU => return self.emit_cmp(false, Cc::Ae, next),
 
             // i64 comparisons (with compare+branch lookahead fusion)
             Instr::I64Eqz => return self.emit_eqz(true, next),
-            Instr::I64Eq => return self.emit_cmp64(Cc::E, next),
-            Instr::I64Ne => return self.emit_cmp64(Cc::Ne, next),
-            Instr::I64LtS => return self.emit_cmp64(Cc::L, next),
-            Instr::I64LtU => return self.emit_cmp64(Cc::B, next),
-            Instr::I64GtS => return self.emit_cmp64(Cc::G, next),
-            Instr::I64GtU => return self.emit_cmp64(Cc::A, next),
-            Instr::I64LeS => return self.emit_cmp64(Cc::Le, next),
-            Instr::I64LeU => return self.emit_cmp64(Cc::Be, next),
-            Instr::I64GeS => return self.emit_cmp64(Cc::Ge, next),
-            Instr::I64GeU => return self.emit_cmp64(Cc::Ae, next),
+            Instr::I64Eq => return self.emit_cmp(true, Cc::E, next),
+            Instr::I64Ne => return self.emit_cmp(true, Cc::Ne, next),
+            Instr::I64LtS => return self.emit_cmp(true, Cc::L, next),
+            Instr::I64LtU => return self.emit_cmp(true, Cc::B, next),
+            Instr::I64GtS => return self.emit_cmp(true, Cc::G, next),
+            Instr::I64GtU => return self.emit_cmp(true, Cc::A, next),
+            Instr::I64LeS => return self.emit_cmp(true, Cc::Le, next),
+            Instr::I64LeU => return self.emit_cmp(true, Cc::Be, next),
+            Instr::I64GeS => return self.emit_cmp(true, Cc::Ge, next),
+            Instr::I64GeU => return self.emit_cmp(true, Cc::Ae, next),
 
             // f32 comparisons
-            Instr::F32Eq => self.emit_fcmp32_eq(false),
-            Instr::F32Ne => self.emit_fcmp32_eq(true),
-            Instr::F32Lt => return self.emit_fcmp32_ord(Cc::A, true, next),
-            Instr::F32Gt => return self.emit_fcmp32_ord(Cc::A, false, next),
-            Instr::F32Le => return self.emit_fcmp32_ord(Cc::Ae, true, next),
-            Instr::F32Ge => return self.emit_fcmp32_ord(Cc::Ae, false, next),
+            Instr::F32Eq => self.emit_fcmp_eq(false, false),
+            Instr::F32Ne => self.emit_fcmp_eq(false, true),
+            Instr::F32Lt => return self.emit_fcmp_ord(false, Cc::A, true, next),
+            Instr::F32Gt => return self.emit_fcmp_ord(false, Cc::A, false, next),
+            Instr::F32Le => return self.emit_fcmp_ord(false, Cc::Ae, true, next),
+            Instr::F32Ge => return self.emit_fcmp_ord(false, Cc::Ae, false, next),
 
             // f64 comparisons
-            Instr::F64Eq => self.emit_fcmp64_eq(false),
-            Instr::F64Ne => self.emit_fcmp64_eq(true),
-            Instr::F64Lt => return self.emit_fcmp64_ord(Cc::A, true, next),
-            Instr::F64Gt => return self.emit_fcmp64_ord(Cc::A, false, next),
-            Instr::F64Le => return self.emit_fcmp64_ord(Cc::Ae, true, next),
-            Instr::F64Ge => return self.emit_fcmp64_ord(Cc::Ae, false, next),
+            Instr::F64Eq => self.emit_fcmp_eq(true, false),
+            Instr::F64Ne => self.emit_fcmp_eq(true, true),
+            Instr::F64Lt => return self.emit_fcmp_ord(true, Cc::A, true, next),
+            Instr::F64Gt => return self.emit_fcmp_ord(true, Cc::A, false, next),
+            Instr::F64Le => return self.emit_fcmp_ord(true, Cc::Ae, true, next),
+            Instr::F64Ge => return self.emit_fcmp_ord(true, Cc::Ae, false, next),
 
             // i32 numeric
             Instr::I32Clz => {
@@ -1935,21 +2019,21 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.popcnt32(r, r);
                 self.push_reg(r);
             }
-            Instr::I32Add => return self.emit_int_bin32(IntBinOp::Add, next),
-            Instr::I32Sub => return self.emit_int_bin32(IntBinOp::Sub, next),
-            Instr::I32Mul => return self.emit_int_bin32(IntBinOp::Mul, next),
-            Instr::I32And => return self.emit_int_bin32(IntBinOp::And, next),
-            Instr::I32Or => return self.emit_int_bin32(IntBinOp::Or, next),
-            Instr::I32Xor => return self.emit_int_bin32(IntBinOp::Xor, next),
-            Instr::I32Shl => return self.emit_int_bin32(IntBinOp::Shl, next),
-            Instr::I32ShrS => return self.emit_int_bin32(IntBinOp::ShrS, next),
-            Instr::I32ShrU => return self.emit_int_bin32(IntBinOp::ShrU, next),
-            Instr::I32Rotl => return self.emit_int_bin32(IntBinOp::Rotl, next),
-            Instr::I32Rotr => return self.emit_int_bin32(IntBinOp::Rotr, next),
-            Instr::I32DivS => self.emit_div_rem_32(true, false),
-            Instr::I32DivU => self.emit_div_rem_32(false, false),
-            Instr::I32RemS => self.emit_div_rem_32(true, true),
-            Instr::I32RemU => self.emit_div_rem_32(false, true),
+            Instr::I32Add => return self.emit_int_bin(false, IntBinOp::Add, next),
+            Instr::I32Sub => return self.emit_int_bin(false, IntBinOp::Sub, next),
+            Instr::I32Mul => return self.emit_int_bin(false, IntBinOp::Mul, next),
+            Instr::I32And => return self.emit_int_bin(false, IntBinOp::And, next),
+            Instr::I32Or => return self.emit_int_bin(false, IntBinOp::Or, next),
+            Instr::I32Xor => return self.emit_int_bin(false, IntBinOp::Xor, next),
+            Instr::I32Shl => return self.emit_int_bin(false, IntBinOp::Shl, next),
+            Instr::I32ShrS => return self.emit_int_bin(false, IntBinOp::ShrS, next),
+            Instr::I32ShrU => return self.emit_int_bin(false, IntBinOp::ShrU, next),
+            Instr::I32Rotl => return self.emit_int_bin(false, IntBinOp::Rotl, next),
+            Instr::I32Rotr => return self.emit_int_bin(false, IntBinOp::Rotr, next),
+            Instr::I32DivS => self.emit_div_rem(false, true, false),
+            Instr::I32DivU => self.emit_div_rem(false, false, false),
+            Instr::I32RemS => self.emit_div_rem(false, true, true),
+            Instr::I32RemU => self.emit_div_rem(false, false, true),
 
             // i64 numeric
             Instr::I64Clz => {
@@ -1970,21 +2054,21 @@ impl<'a> FuncCompiler<'a> {
                 self.asm.popcnt64(r, r);
                 self.push_reg(r);
             }
-            Instr::I64Add => return self.emit_int_bin64(IntBinOp::Add, next),
-            Instr::I64Sub => return self.emit_int_bin64(IntBinOp::Sub, next),
-            Instr::I64Mul => return self.emit_int_bin64(IntBinOp::Mul, next),
-            Instr::I64And => return self.emit_int_bin64(IntBinOp::And, next),
-            Instr::I64Or => return self.emit_int_bin64(IntBinOp::Or, next),
-            Instr::I64Xor => return self.emit_int_bin64(IntBinOp::Xor, next),
-            Instr::I64Shl => return self.emit_int_bin64(IntBinOp::Shl, next),
-            Instr::I64ShrS => return self.emit_int_bin64(IntBinOp::ShrS, next),
-            Instr::I64ShrU => return self.emit_int_bin64(IntBinOp::ShrU, next),
-            Instr::I64Rotl => return self.emit_int_bin64(IntBinOp::Rotl, next),
-            Instr::I64Rotr => return self.emit_int_bin64(IntBinOp::Rotr, next),
-            Instr::I64DivS => self.emit_div_rem_64(true, false),
-            Instr::I64DivU => self.emit_div_rem_64(false, false),
-            Instr::I64RemS => self.emit_div_rem_64(true, true),
-            Instr::I64RemU => self.emit_div_rem_64(false, true),
+            Instr::I64Add => return self.emit_int_bin(true, IntBinOp::Add, next),
+            Instr::I64Sub => return self.emit_int_bin(true, IntBinOp::Sub, next),
+            Instr::I64Mul => return self.emit_int_bin(true, IntBinOp::Mul, next),
+            Instr::I64And => return self.emit_int_bin(true, IntBinOp::And, next),
+            Instr::I64Or => return self.emit_int_bin(true, IntBinOp::Or, next),
+            Instr::I64Xor => return self.emit_int_bin(true, IntBinOp::Xor, next),
+            Instr::I64Shl => return self.emit_int_bin(true, IntBinOp::Shl, next),
+            Instr::I64ShrS => return self.emit_int_bin(true, IntBinOp::ShrS, next),
+            Instr::I64ShrU => return self.emit_int_bin(true, IntBinOp::ShrU, next),
+            Instr::I64Rotl => return self.emit_int_bin(true, IntBinOp::Rotl, next),
+            Instr::I64Rotr => return self.emit_int_bin(true, IntBinOp::Rotr, next),
+            Instr::I64DivS => self.emit_div_rem(true, true, false),
+            Instr::I64DivU => self.emit_div_rem(true, false, false),
+            Instr::I64RemS => self.emit_div_rem(true, true, true),
+            Instr::I64RemU => self.emit_div_rem(true, false, true),
 
             // f32 numeric
             Instr::F32Abs => {
@@ -2000,24 +2084,26 @@ impl<'a> FuncCompiler<'a> {
                 self.push_reg(r);
             }
             Instr::F32Ceil => {
-                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Ceil))
+                self.emit_float_unop(false, |a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Ceil));
             }
             Instr::F32Floor => {
-                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Floor));
+                self.emit_float_unop(false, |a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Floor));
             }
             Instr::F32Trunc => {
-                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Trunc));
+                self.emit_float_unop(false, |a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Trunc));
             }
             Instr::F32Nearest => {
-                self.emit_f32_unop(|a| a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::NearestEven));
+                self.emit_float_unop(false, |a| {
+                    a.roundss(Xmm::Xmm0, Xmm::Xmm0, RoundMode::NearestEven)
+                });
             }
-            Instr::F32Sqrt => self.emit_f32_unop(|a| a.sqrtss(Xmm::Xmm0, Xmm::Xmm0)),
-            Instr::F32Add => self.emit_f32_binop(|a| a.addss(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F32Sub => self.emit_f32_binop(|a| a.subss(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F32Mul => self.emit_f32_binop(|a| a.mulss(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F32Div => self.emit_f32_binop(|a| a.divss(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F32Min => self.emit_helper_bin32(offset_of!(RuntimeHelpers, f32_min)),
-            Instr::F32Max => self.emit_helper_bin32(offset_of!(RuntimeHelpers, f32_max)),
+            Instr::F32Sqrt => self.emit_float_unop(false, |a| a.sqrtss(Xmm::Xmm0, Xmm::Xmm0)),
+            Instr::F32Add => self.emit_float_binop(false, |a| a.addss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Sub => self.emit_float_binop(false, |a| a.subss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Mul => self.emit_float_binop(false, |a| a.mulss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Div => self.emit_float_binop(false, |a| a.divss(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F32Min => self.emit_helper_bin(false, offset_of!(RuntimeHelpers, f32_min)),
+            Instr::F32Max => self.emit_helper_bin(false, offset_of!(RuntimeHelpers, f32_max)),
             Instr::F32Copysign => {
                 let (rhs, ri) = self.pop_vslot();
                 let (lhs, li) = self.pop_vslot();
@@ -2050,24 +2136,26 @@ impl<'a> FuncCompiler<'a> {
                 self.push_reg(r);
             }
             Instr::F64Ceil => {
-                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Ceil))
+                self.emit_float_unop(true, |a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Ceil));
             }
             Instr::F64Floor => {
-                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Floor));
+                self.emit_float_unop(true, |a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Floor));
             }
             Instr::F64Trunc => {
-                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Trunc));
+                self.emit_float_unop(true, |a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::Trunc));
             }
             Instr::F64Nearest => {
-                self.emit_f64_unop(|a| a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::NearestEven));
+                self.emit_float_unop(true, |a| {
+                    a.roundsd(Xmm::Xmm0, Xmm::Xmm0, RoundMode::NearestEven)
+                });
             }
-            Instr::F64Sqrt => self.emit_f64_unop(|a| a.sqrtsd(Xmm::Xmm0, Xmm::Xmm0)),
-            Instr::F64Add => self.emit_f64_binop(|a| a.addsd(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F64Sub => self.emit_f64_binop(|a| a.subsd(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F64Mul => self.emit_f64_binop(|a| a.mulsd(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F64Div => self.emit_f64_binop(|a| a.divsd(Xmm::Xmm0, Xmm::Xmm1)),
-            Instr::F64Min => self.emit_helper_bin64(offset_of!(RuntimeHelpers, f64_min)),
-            Instr::F64Max => self.emit_helper_bin64(offset_of!(RuntimeHelpers, f64_max)),
+            Instr::F64Sqrt => self.emit_float_unop(true, |a| a.sqrtsd(Xmm::Xmm0, Xmm::Xmm0)),
+            Instr::F64Add => self.emit_float_binop(true, |a| a.addsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Sub => self.emit_float_binop(true, |a| a.subsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Mul => self.emit_float_binop(true, |a| a.mulsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Div => self.emit_float_binop(true, |a| a.divsd(Xmm::Xmm0, Xmm::Xmm1)),
+            Instr::F64Min => self.emit_helper_bin(true, offset_of!(RuntimeHelpers, f64_min)),
+            Instr::F64Max => self.emit_helper_bin(true, offset_of!(RuntimeHelpers, f64_max)),
             Instr::F64Copysign => {
                 let (rhs, ri) = self.pop_vslot();
                 let (lhs, li) = self.pop_vslot();
@@ -2119,28 +2207,28 @@ impl<'a> FuncCompiler<'a> {
                 }
             }
             Instr::I32TruncF32S => {
-                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i32_trunc_f32_s));
+                self.emit_helper_ctx_u(false, offset_of!(RuntimeHelpers, i32_trunc_f32_s));
             }
             Instr::I32TruncF32U => {
-                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i32_trunc_f32_u));
+                self.emit_helper_ctx_u(false, offset_of!(RuntimeHelpers, i32_trunc_f32_u));
             }
             Instr::I32TruncF64S => {
-                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i32_trunc_f64_s));
+                self.emit_helper_ctx_u(true, offset_of!(RuntimeHelpers, i32_trunc_f64_s));
             }
             Instr::I32TruncF64U => {
-                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i32_trunc_f64_u));
+                self.emit_helper_ctx_u(true, offset_of!(RuntimeHelpers, i32_trunc_f64_u));
             }
             Instr::I64TruncF32S => {
-                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i64_trunc_f32_s));
+                self.emit_helper_ctx_u(false, offset_of!(RuntimeHelpers, i64_trunc_f32_s));
             }
             Instr::I64TruncF32U => {
-                self.emit_helper_ctx_u32(offset_of!(RuntimeHelpers, i64_trunc_f32_u));
+                self.emit_helper_ctx_u(false, offset_of!(RuntimeHelpers, i64_trunc_f32_u));
             }
             Instr::I64TruncF64S => {
-                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i64_trunc_f64_s));
+                self.emit_helper_ctx_u(true, offset_of!(RuntimeHelpers, i64_trunc_f64_s));
             }
             Instr::I64TruncF64U => {
-                self.emit_helper_ctx_u64(offset_of!(RuntimeHelpers, i64_trunc_f64_u));
+                self.emit_helper_ctx_u(true, offset_of!(RuntimeHelpers, i64_trunc_f64_u));
             }
             Instr::F32ConvertI32S => {
                 let (v, i) = self.pop_vslot();
@@ -2168,7 +2256,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_reg(r);
             }
             Instr::F32ConvertI64U => {
-                self.emit_helper_un64(offset_of!(RuntimeHelpers, f32_convert_i64_u));
+                self.emit_helper_un(true, offset_of!(RuntimeHelpers, f32_convert_i64_u));
             }
             Instr::F32DemoteF64 => {
                 let (v, i) = self.pop_vslot();
@@ -2204,7 +2292,7 @@ impl<'a> FuncCompiler<'a> {
                 self.push_reg(r);
             }
             Instr::F64ConvertI64U => {
-                self.emit_helper_un64(offset_of!(RuntimeHelpers, f64_convert_i64_u));
+                self.emit_helper_un(true, offset_of!(RuntimeHelpers, f64_convert_i64_u));
             }
             Instr::F64PromoteF32 => {
                 let (v, i) = self.pop_vslot();
@@ -2255,39 +2343,31 @@ impl<'a> FuncCompiler<'a> {
 
             // Saturating float-to-int truncations
             Instr::I32TruncSatF32S => {
-                self.emit_helper_un32(offset_of!(RuntimeHelpers, i32_trunc_sat_f32_s));
+                self.emit_helper_un(false, offset_of!(RuntimeHelpers, i32_trunc_sat_f32_s));
             }
             Instr::I32TruncSatF32U => {
-                self.emit_helper_un32(offset_of!(RuntimeHelpers, i32_trunc_sat_f32_u));
+                self.emit_helper_un(false, offset_of!(RuntimeHelpers, i32_trunc_sat_f32_u));
             }
             Instr::I32TruncSatF64S => {
-                self.emit_helper_un64(offset_of!(RuntimeHelpers, i32_trunc_sat_f64_s));
+                self.emit_helper_un(true, offset_of!(RuntimeHelpers, i32_trunc_sat_f64_s));
             }
             Instr::I32TruncSatF64U => {
-                self.emit_helper_un64(offset_of!(RuntimeHelpers, i32_trunc_sat_f64_u));
+                self.emit_helper_un(true, offset_of!(RuntimeHelpers, i32_trunc_sat_f64_u));
             }
             Instr::I64TruncSatF32S => {
-                self.emit_helper_un32(offset_of!(RuntimeHelpers, i64_trunc_sat_f32_s));
+                self.emit_helper_un(false, offset_of!(RuntimeHelpers, i64_trunc_sat_f32_s));
             }
             Instr::I64TruncSatF32U => {
-                self.emit_helper_un32(offset_of!(RuntimeHelpers, i64_trunc_sat_f32_u));
+                self.emit_helper_un(false, offset_of!(RuntimeHelpers, i64_trunc_sat_f32_u));
             }
             Instr::I64TruncSatF64S => {
-                self.emit_helper_un64(offset_of!(RuntimeHelpers, i64_trunc_sat_f64_s));
+                self.emit_helper_un(true, offset_of!(RuntimeHelpers, i64_trunc_sat_f64_s));
             }
             Instr::I64TruncSatF64U => {
-                self.emit_helper_un64(offset_of!(RuntimeHelpers, i64_trunc_sat_f64_u));
+                self.emit_helper_un(true, offset_of!(RuntimeHelpers, i64_trunc_sat_f64_u));
             }
-            Instr::Simd(s) => self.emit_simd(s),
 
-            Instr::Block(_)
-            | Instr::Loop(_)
-            | Instr::If(_)
-            | Instr::Else
-            | Instr::TryTable { .. }
-            | Instr::End => {
-                unreachable!("handled above")
-            }
+            _ => unreachable!("non-numeric instruction routed to emit_numeric_instr"),
         }
         false
     }
@@ -2523,12 +2603,16 @@ impl<'a> FuncCompiler<'a> {
         }
     }
 
-    pub(super) fn emit_br_table(&mut self, targets: &[u32], default: u32) {
+    pub(super) fn emit_br_table(
+        &mut self,
+        targets: &[u32],
+        default: u32,
+    ) -> Result<(), CompileError> {
         self.flush_all();
         self.pop_slot32(Reg::Rax);
         if targets.is_empty() {
             self.emit_branch(default);
-            return;
+            return Ok(());
         }
 
         // Deduplicate branch depths so each distinct target gets one tiny forwarding stub.
@@ -2552,16 +2636,23 @@ impl<'a> FuncCompiler<'a> {
         self.asm.jmp_r(Reg::R10);
 
         self.asm.bind(table_base);
-        for &d in targets {
+        for (i, &d) in targets.iter().enumerate() {
             let stub = depth_stubs[&d];
             self.asm.emit_jump_table_entry(table_base, stub);
+            if (i & 63) == 63 {
+                check_compile_budget(self.asm, self.config)?;
+            }
         }
 
         let mut ordered: Vec<(u32, Label)> = depth_stubs.into_iter().collect();
         ordered.sort_by_key(|&(d, _)| d);
-        for (depth, stub) in ordered {
+        for (i, (depth, stub)) in ordered.into_iter().enumerate() {
             self.asm.bind(stub);
             self.emit_branch(depth);
+            if (i & 63) == 63 {
+                check_compile_budget(self.asm, self.config)?;
+            }
         }
+        Ok(())
     }
 }

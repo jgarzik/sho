@@ -6,9 +6,10 @@ use super::*;
 pub struct Store {
     pub(super) id: u64,
     pub(super) instances: Vec<InstanceState>,
-    /// Previous `CompiledModule`s retained after in-place Tier-2 upgrades so
-    /// active T1 frames on the call stack never return into unmapped code.
-    pub(super) retired_modules: Vec<Arc<CompiledModule>>,
+    /// Sorted by `start` (`[start, end)` -> `Arc<CompiledModule>`) covering BOTH
+    /// live and Tier-2-retired arenas so GC stack-map tracing and EH unwinding
+    /// always resolve active T1 frames in O(log M) after in-place upgrades.
+    pub(super) code_modules: Vec<(u64, u64, Arc<CompiledModule>)>,
     // `Box` provides address stability across `Vec::push` for raw pointers in `VmCtx`.
     #[allow(clippy::vec_box)]
     pub(super) memories: Vec<Box<MemoryEntity>>,
@@ -83,7 +84,7 @@ impl Store {
         Self {
             id: next_store_id(),
             instances: Vec::new(),
-            retired_modules: Vec::new(),
+            code_modules: Vec::new(),
             memories: Vec::new(),
             tables: Vec::new(),
             globals: Vec::new(),
@@ -118,7 +119,7 @@ impl Store {
     /// Allocates an internalized host reference (`anyref`, matching Core 3.0
     /// `any.convert_extern` / `(ref.host N)`) scoped to this store.
     pub fn new_host_any(&mut self, value: u64) -> Result<GcRef, LinkError> {
-        if self.gc.should_collect(32) {
+        if self.gc.should_collect(crate::gc::OBJECT_HEADER_BYTES) {
             self.collect_gc();
         }
         let raw = self
@@ -279,6 +280,102 @@ impl Store {
         self.gc.finish_mark_and_sweep(&self.types);
     }
 
+    /// Registers `compiled`'s executable code arena in `self.code_ranges` and
+    /// sorted `self.code_modules` (deduplicated by `start`).
+    pub(super) fn register_code_module(&mut self, compiled: &Arc<CompiledModule>) {
+        let start = compiled.arena().base() as u64;
+        let end = compiled.arena().end() as u64;
+        let traps = compiled.traps();
+        let code_range = CodeRange {
+            start,
+            end,
+            trap_table: if traps.is_empty() {
+                ptr::null()
+            } else {
+                traps.as_ptr()
+            },
+            trap_count: traps.len(),
+            fuel_in_r13: u8::from(compiled.fuel_in_r13()),
+            _pad: [0; 7],
+        };
+        if !self.code_ranges.contains(&code_range) {
+            self.code_ranges.push(code_range);
+        }
+        let pos = self.code_modules.partition_point(|&(s, _, _)| s < start);
+        if self
+            .code_modules
+            .get(pos)
+            .is_none_or(|&(s, _, _)| s != start)
+        {
+            self.code_modules
+                .insert(pos, (start, end, Arc::clone(compiled)));
+        }
+    }
+
+    /// Binary-searches live and retired compiled arenas for `pc` (`[start, end]`).
+    #[inline]
+    pub(super) fn find_code_module(&self, pc: u64) -> Option<(u64, &Arc<CompiledModule>)> {
+        let idx = self.code_modules.partition_point(|&(s, _, _)| s <= pc);
+        if idx == 0 {
+            return None;
+        }
+        let (start, end, ref compiled) = self.code_modules[idx - 1];
+        if pc <= end {
+            Some((start, compiled))
+        } else {
+            None
+        }
+    }
+
+    /// Checks whether `func` matches `expected` canonical function type,
+    /// including structural matching for standalone host functions.
+    #[inline]
+    pub(super) fn func_matches_type(&self, func: &FuncEntity, expected: CanonicalTypeId) -> bool {
+        self.types.is_subtype_id(func.canon_type_id, expected)
+            || (func.is_standalone_host
+                && self
+                    .types
+                    .is_standalone_structural_match(&func.canon_ty, expected))
+    }
+
+    /// Grows table `table_addr` by `delta` slots initialized to `fill`, enforcing
+    /// both per-table max and store-wide `max_table_elements`. Returns previous len.
+    pub(super) fn grow_table_raw(
+        &mut self,
+        table_addr: u32,
+        delta: u32,
+        fill: RawVal,
+    ) -> Result<u32, LinkError> {
+        let tab = self
+            .tables
+            .get(table_addr as usize)
+            .filter(|t| !t.released)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        let old_len = tab.elems.len();
+        let new_len = (old_len as u64)
+            .checked_add(u64::from(delta))
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_len > u64::from(u32::MAX) || tab.max.is_some_and(|m| new_len > m) {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let new_total = self
+            .total_table_elements
+            .checked_add(delta)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_total > self.max_table_elements {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let tab = &mut self.tables[table_addr as usize];
+        tab.elems
+            .try_reserve(delta as usize)
+            .map_err(|_| LinkError::Memory(MemoryError::LimitExceeded))?;
+        tab.elems.resize(new_len as usize, fill);
+        tab.sync_view();
+        self.total_table_elements = new_total;
+        self.sync_runtime_pointers();
+        Ok(old_len as u32)
+    }
+
     /// Walks a native x86-64 JIT frame pointer chain from `(cur_rbp, cur_ret_pc)`
     /// up to `enter_jit_ret_addr()`, marking every live GC-traceable slot listed
     /// in each frame's PC-indexed [`crate::compile::StackMapEntry`].
@@ -289,32 +386,20 @@ impl Store {
     pub(super) unsafe fn trace_jit_chain(&mut self, mut cur_rbp: u64, mut cur_ret_pc: u64) {
         let enter_ret = enter_jit_ret_addr();
         while cur_rbp != 0 && cur_ret_pc != 0 && cur_ret_pc != enter_ret {
-            // Cranelift frames (`fuel_in_r13 == 0`) do not store a T1 `VmCtx`
-            // at `[rbp - 8]` and carry no WasmGC stack maps in Phase 1.
-            let is_cranelift = self
-                .code_ranges
-                .iter()
-                .any(|r| r.fuel_in_r13 == 0 && cur_ret_pc >= r.start && cur_ret_pc <= r.end);
-            if !is_cranelift {
-                let frame_vmctx = unsafe { *(cur_rbp.wrapping_sub(8) as *const *mut VmCtx) };
-                if !frame_vmctx.is_null() {
-                    let inst_id = unsafe { (*frame_vmctx).instance_id as usize };
-                    if let Some(inst) = self.instances.get(inst_id) {
-                        let code_base = inst.compiled.arena().base() as u64;
-                        let code_len = inst.compiled.arena().code_len() as u64;
-                        if cur_ret_pc >= code_base && cur_ret_pc <= code_base.wrapping_add(code_len)
-                        {
-                            let rel_pc = (cur_ret_pc - code_base) as u32;
-                            if let Some(offsets) = inst.compiled.find_stack_map(rel_pc) {
-                                for &off in offsets {
-                                    let raw_bits = unsafe {
-                                        *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64)
-                                    };
-                                    self.gc.mark_raw(RawVal(raw_bits));
-                                }
-                            }
-                        }
-                    }
+            // Look up `cur_ret_pc` across both live and retired arenas so active
+            // T1 frames remain precisely GC-traced even after in-place Tier-2 upgrade.
+            let found_offsets: Option<Vec<i32>> = self
+                .find_code_module(cur_ret_pc)
+                .filter(|&(_, c)| c.fuel_in_r13())
+                .and_then(|(code_base, compiled)| {
+                    let rel_pc = (cur_ret_pc - code_base) as u32;
+                    compiled.find_stack_map(rel_pc).map(<[i32]>::to_vec)
+                });
+            if let Some(offsets) = found_offsets {
+                for off in offsets {
+                    let raw_bits =
+                        unsafe { *(cur_rbp.wrapping_add_signed(i64::from(off)) as *const u64) };
+                    self.gc.mark_raw(RawVal(raw_bits));
                 }
             }
             let prev_rbp = unsafe { *(cur_rbp as *const u64) };
@@ -424,8 +509,16 @@ impl Store {
                                 total_funcs: self.funcs.len(),
                             });
                         };
-                        let actual_ht = CanonHeapType::Canonical(func.canon_type_id);
-                        if self.types.is_subtype_heap(actual_ht, rt.heap) {
+                        let matched = match rt.heap {
+                            CanonHeapType::Canonical(target_cid) => {
+                                self.func_matches_type(func, target_cid)
+                            }
+                            other => self.types.is_subtype_heap(
+                                CanonHeapType::Canonical(func.canon_type_id),
+                                other,
+                            ),
+                        };
+                        if matched {
                             Ok(())
                         } else {
                             Err(LinkError::ArgumentTypeMismatch {
@@ -569,7 +662,7 @@ impl Store {
     pub(super) fn val_to_slot_checked(&mut self, val: Val) -> Result<ValSlot, LinkError> {
         match val {
             Val::ExternRef(Some(v)) => {
-                if self.gc.should_collect(32) {
+                if self.gc.should_collect(crate::gc::OBJECT_HEADER_BYTES) {
                     self.collect_gc();
                 }
                 let raw = self
@@ -723,12 +816,14 @@ impl Store {
             mem,
             is_64: ty.limits.is_64,
             declared_max: ty.limits.max,
+            released: false,
         }));
         self.mem_slabs.push(MemSlab {
             start: slab_start,
             end: slab_end,
         });
         self.total_memory_pages = new_total;
+        self.sync_runtime_pointers();
         Ok(MemoryHandle {
             store_id: self.id,
             id: addr,
@@ -798,6 +893,7 @@ impl Store {
             val: slot,
             ty,
             canon_val_type: canon_vt,
+            released: false,
         }));
         Ok(GlobalHandle {
             store_id: self.id,
@@ -976,33 +1072,14 @@ impl Store {
 
         // Register the new code arena's trap table & fuel ABI before exposing
         // any new entry pointers.
-        let traps = opt_compiled.traps();
-        let code_range = CodeRange {
-            start: opt_compiled.arena().base() as u64,
-            end: opt_compiled.arena().end() as u64,
-            trap_table: if traps.is_empty() {
-                ptr::null()
-            } else {
-                traps.as_ptr()
-            },
-            trap_count: traps.len(),
-            fuel_in_r13: u8::from(opt_compiled.fuel_in_r13()),
-            _pad: [0; 7],
-        };
-        if !self.code_ranges.contains(&code_range) {
-            self.code_ranges.push(code_range);
-        }
-
-        let old_compiled = std::mem::replace(
-            &mut self.instances[inst_idx].compiled,
-            Arc::clone(&opt_compiled),
-        );
-        self.retired_modules.push(old_compiled);
+        self.register_code_module(&opt_compiled);
+        // The old T1 `CompiledModule` stays alive in `self.code_modules` so active
+        // T1 frames on the call stack continue to resolve stack maps and EH tables.
+        self.instances[inst_idx].compiled = Arc::clone(&opt_compiled);
 
         let func_ptrs = opt_compiled.func_ptrs();
         let clif_deltas = opt_compiled.clif_deltas();
-        let mut upgraded: Vec<(u32, *const u8, *const u8)> =
-            Vec::with_capacity(total_funcs.saturating_sub(num_imported));
+        let mut upgraded_any = false;
 
         for (func_idx, &entry_ptr) in func_ptrs.iter().enumerate().skip(num_imported) {
             let func_addr = self.instances[inst_idx].func_addrs[func_idx];
@@ -1026,19 +1103,23 @@ impl Store {
                 ft_ent.entry_ptr = entry_ptr;
                 ft_ent.clif_delta = clif_delta;
             }
-            upgraded.push((func_addr, entry_ptr, clif_entry_ptr));
+            upgraded_any = true;
         }
 
-        // Refresh any cross-instance import caches pointing at upgraded funcs.
-        if !upgraded.is_empty() {
+        // Refresh cross-instance import caches in O(1) per target via `self.funcs`.
+        if upgraded_any {
+            let funcs = &self.funcs;
             for other in &mut self.instances {
-                for target in &mut other._import_targets {
-                    if let Some(&(_, ep, cep)) = upgraded
-                        .iter()
-                        .find(|&&(fa, _, _)| u64::from(fa) == target.func_addr)
+                for target in &mut other.import_targets {
+                    if let Some(ent) = funcs.get(target.func_addr as usize)
+                        && let FuncKind::Wasm {
+                            entry_ptr,
+                            clif_entry_ptr,
+                            ..
+                        } = ent.kind
                     {
-                        target.entry_ptr = ep;
-                        target.clif_entry_ptr = cep;
+                        target.entry_ptr = entry_ptr;
+                        target.clif_entry_ptr = clif_entry_ptr;
                     }
                 }
             }
@@ -1114,7 +1195,10 @@ impl Store {
         if mem.store_id != self.id {
             return None;
         }
-        self.memories.get(mem.id as usize).map(|m| m.mem.as_slice())
+        self.memories
+            .get(mem.id as usize)
+            .filter(|m| !m.released)
+            .map(|m| m.mem.as_slice())
     }
 
     /// Mutably accesses the committed bytes of `mem`.
@@ -1124,6 +1208,7 @@ impl Store {
         }
         self.memories
             .get_mut(mem.id as usize)
+            .filter(|m| !m.released)
             .map(|m| m.mem.as_mut_slice())
     }
 
@@ -1132,7 +1217,10 @@ impl Store {
         if global.store_id != self.id {
             return None;
         }
-        let g = self.globals.get(global.id as usize)?;
+        let g = self
+            .globals
+            .get(global.id as usize)
+            .filter(|g| !g.released)?;
         Some(self.slot_to_val(g.canon_val_type, g.val))
     }
 
@@ -1145,6 +1233,7 @@ impl Store {
             let g = self
                 .globals
                 .get(global.id as usize)
+                .filter(|g| !g.released)
                 .ok_or_else(|| LinkError::ExportNotFound(format!("global {}", global.id)))?;
             (g.ty.mutable, g.canon_val_type, g.ty.val_type)
         };
@@ -1393,7 +1482,13 @@ impl Store {
                     }
                     Err(Trap::UncaughtException(exn))
                 }
-                None => Err(Trap::HostError(err.into_string())),
+                None => {
+                    if self.store_rt.is_cancelled() {
+                        Err(Trap::Cancelled)
+                    } else {
+                        Err(Trap::HostError(err.into_string()))
+                    }
+                }
             },
             Err(payload) => Err(Trap::HostError(format_panic_payload(payload))),
         }
@@ -1416,25 +1511,49 @@ impl Store {
         let prev_tf = *self.trap_frame;
         let prev_sp_rbp = self.store_rt.gc_safepoint_rbp;
         let prev_sp_pc = self.store_rt.gc_safepoint_pc;
-        self.store_rt.gc_safepoint_rbp = 0;
-        self.store_rt.gc_safepoint_pc = 0;
+        let prev_host_err = if prev_tf.active != 0 {
+            self.last_host_error.take()
+        } else {
+            None
+        };
+        let prev_pending_trap = if prev_tf.active != 0 {
+            self.pending_trap.take()
+        } else {
+            None
+        };
+        let prev_pending_exn = if prev_tf.active != 0 {
+            self.pending_exception.take()
+        } else {
+            None
+        };
         let on_guarded_stack = self.on_external_fiber || prev_tf.active != 0;
         if !on_guarded_stack && self.owned_stack.is_none() {
-            let stack =
-                FiberStack::new(self.stack_bytes).map_err(|e| Trap::HostError(e.to_string()))?;
+            let stack = match FiberStack::new(self.stack_bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.last_host_error = prev_host_err;
+                    self.pending_trap = prev_pending_trap;
+                    self.pending_exception = prev_pending_exn;
+                    return Err(Trap::HostError(e.to_string()));
+                }
+            };
             self.apply_stack_bounds(stack.bounds());
             self.owned_stack = Some(stack);
         }
-        if self.call_args.len() < args.len().max(6) {
-            self.call_args.resize(args.len().max(6), ValSlot::ZERO);
+        self.store_rt.gc_safepoint_rbp = 0;
+        self.store_rt.gc_safepoint_pc = 0;
+        if self.call_args.len() < args.len().max(MIN_CALL_ARGS_SLOTS) {
+            self.call_args
+                .resize(args.len().max(MIN_CALL_ARGS_SLOTS), ValSlot::ZERO);
         }
-        if self.call_rets.len() < results.len().max(4) {
-            self.call_rets.resize(results.len().max(4), ValSlot::ZERO);
+        if self.call_rets.len() < results.len().max(MIN_CALL_RETS_SLOTS) {
+            self.call_rets
+                .resize(results.len().max(MIN_CALL_RETS_SLOTS), ValSlot::ZERO);
         }
         self.last_host_error = None;
         self.pending_trap = None;
         self.pending_exception = None;
-        self.trap_frame.has_trapped_fuel = 0;
+        self.trap_frame.trapped_fuel_kind = crate::trap::TrappedFuelKind::None;
         self.trap_frame.trapped_fuel = 0;
         // Convert public args into ABI slots (boxing any `Val::ExternRef(Some)`).
         // Pre-root ALL validated `Val::GcRef` inputs before boxing any `ExternRef`
@@ -1447,12 +1566,20 @@ impl Store {
             }
         }
         for (i, &v) in args.iter().enumerate() {
-            let slot = self.val_to_slot_checked(v).map_err(|e| {
-                self.active_temp_roots.truncate(temp_root_base);
-                self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
-                self.store_rt.gc_safepoint_pc = prev_sp_pc;
-                Trap::HostError(e.to_string())
-            })?;
+            let slot = match self.val_to_slot_checked(v) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.active_temp_roots.truncate(temp_root_base);
+                    self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
+                    self.store_rt.gc_safepoint_pc = prev_sp_pc;
+                    if prev_tf.active != 0 {
+                        self.last_host_error = prev_host_err;
+                        self.pending_trap = prev_pending_trap;
+                        self.pending_exception = prev_pending_exn;
+                    }
+                    return Err(Trap::HostError(e.to_string()));
+                }
+            };
             self.call_args[i] = slot;
             self.active_temp_roots.push(slot.as_raw());
         }
@@ -1503,9 +1630,9 @@ impl Store {
             call_state.code
         };
 
-        let trap_fuel_kind = self.trap_frame.has_trapped_fuel;
+        let trap_fuel_kind = self.trap_frame.trapped_fuel_kind;
         let trapped_fuel = self.trap_frame.trapped_fuel;
-        self.trap_frame.has_trapped_fuel = 0;
+        self.trap_frame.trapped_fuel_kind = crate::trap::TrappedFuelKind::None;
         self.store_rt.gc_safepoint_rbp = prev_sp_rbp;
         self.store_rt.gc_safepoint_pc = prev_sp_pc;
 
@@ -1530,19 +1657,41 @@ impl Store {
 
         if code != 0 {
             let tc = TrapCode::from_u64(code);
-            if trap_fuel_kind == 1 {
-                self.store_rt.fuel_remaining = trapped_fuel;
-            } else if trap_fuel_kind == 2 && self.store_rt.fuel_budget != u64::MAX {
-                // Forfeit the active uncharged slice on a Cranelift OOB SIGSEGV
-                // so trapped leaf-loop functions cannot bypass fuel metering.
-                self.store_rt.fuel_remaining = 0;
+            match trap_fuel_kind {
+                crate::trap::TrappedFuelKind::ExactR13 => {
+                    self.store_rt.fuel_remaining = trapped_fuel;
+                }
+                crate::trap::TrappedFuelKind::ForfeitSlice
+                    if self.store_rt.fuel_budget != u64::MAX =>
+                {
+                    // Forfeit the active uncharged slice on a Cranelift OOB SIGSEGV
+                    // or trapping fcvt so leaf-loop functions cannot bypass metering.
+                    self.store_rt.fuel_remaining = 0;
+                }
+                _ => {}
+            }
+            let inner_exn = self.pending_exception.take();
+            let inner_err = self.last_host_error.take();
+            if prev_tf.active != 0 {
+                self.last_host_error = prev_host_err;
+                if matches!(tc, TrapCode::OutOfFuel | TrapCode::Cancelled) {
+                    self.pending_trap = Some(tc);
+                } else {
+                    self.pending_trap = prev_pending_trap;
+                }
+                self.pending_exception = prev_pending_exn;
             }
             if tc == TrapCode::UncaughtException {
-                let exn = self.pending_exception.take().unwrap_or(ExnRef::INVALID);
-                return Err(Trap::UncaughtException(exn));
+                return Err(Trap::UncaughtException(
+                    inner_exn.unwrap_or(ExnRef::INVALID),
+                ));
             }
-            let err = self.last_host_error.take();
-            return Err(tc.into_trap(err));
+            return Err(tc.into_trap(inner_err));
+        }
+        if prev_tf.active != 0 {
+            self.last_host_error = prev_host_err;
+            self.pending_trap = prev_pending_trap;
+            self.pending_exception = prev_pending_exn;
         }
 
         let func = &self.funcs[func_addr as usize];

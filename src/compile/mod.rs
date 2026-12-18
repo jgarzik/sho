@@ -4,30 +4,34 @@
 //! code using [`crate::x64::Asm`] and publishes it into an immutable W^X
 //! [`CodeArena`]. There is no bytecode interpreter layer.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
-use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use crate::aot::{AOT_ABI_VERSION, StaticModuleData};
 use crate::binary::{
-    BlockType, CatchClause, DecodeConfig, ExportKind, FuncType, GcInstr, ImportDesc, Instr, MemArg,
-    RefType, SimdInstr, StorageType, ValType, decode_module_with_config,
+    BlockType, CatchClause, DecodeConfig, ExportKind, FuncType, GcInstr, Instr, MemArg, RefType,
+    SimdInstr, StorageType, ValType, decode_module_with_config,
 };
 use crate::gc::{TAG_I31, storage_may_hold_gc_ref};
 use crate::memory::{CodeArena, CodeOffset, MemoryError};
 use crate::runtime::{
     FuncTableEntry, MemoryView, NULL_REF, ResolvedFunc, RuntimeHelpers, StoreRuntime, TableView,
-    VmCtx, encode_heap_type_imm,
+    ValSlot, VmCtx, encode_heap_type_imm,
 };
 use crate::simd::{SimdBinOp, SimdShiftOp, SimdUnOp};
 use crate::trap::{TrapCode, TrapSite};
 use crate::types::CanonStorageType;
 use crate::validate::{FuncLayout, ValidatedModule, validate_module_with_config};
 use crate::x64::{Asm, AsmError, Cc, Label, Reg, RoundMode, Xmm};
+
+use perfmap::emit_perfmap_for_module;
+#[cfg(test)]
+use perfmap::{DebugFlags, format_perfmap_line, parse_debug_flags};
+
+// Compile-time guards for hardcoded stride shifts and immediate offsets in T1 codegen.
+const _: () = assert!(size_of::<FuncTableEntry>() == 32);
+const _: () = assert!(size_of::<ValSlot>() == 16);
 
 /// SysV argument registers used for the first 6 WASM call parameters.
 const ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
@@ -39,179 +43,11 @@ const MEM0: Reg = Reg::R12;
 /// Pinned remaining slice-fuel register (callee-saved).
 const FUEL: Reg = Reg::R13;
 
-/// Runtime debug flags parsed once from `SHO_DEBUG` (comma-separated).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct DebugFlags {
-    /// Write Linux `perf` JIT symbol map entries to `/tmp/perf-<pid>.map`.
-    perfmap: bool,
-}
-
-fn parse_debug_flags(raw: &str) -> Result<DebugFlags, String> {
-    let mut flags = DebugFlags::default();
-    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match token {
-            "perfmap" => flags.perfmap = true,
-            other => {
-                return Err(format!(
-                    "unknown SHO_DEBUG flag {other:?} (expected: perfmap)"
-                ));
-            }
-        }
-    }
-    Ok(flags)
-}
-
-fn debug_flags() -> &'static DebugFlags {
-    static FLAGS: OnceLock<DebugFlags> = OnceLock::new();
-    FLAGS.get_or_init(|| match std::env::var("SHO_DEBUG") {
-        Ok(raw) => match parse_debug_flags(&raw) {
-            Ok(f) => f,
-            Err(msg) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "shoken: ignoring invalid SHO_DEBUG: {msg}"
-                );
-                DebugFlags::default()
-            }
-        },
-        Err(_) => DebugFlags::default(),
-    })
-}
-
-struct PerfMapWriter {
-    file: File,
-    emitted_static_bases: HashSet<usize>,
-}
-
-fn perfmap_writer() -> Option<&'static Mutex<PerfMapWriter>> {
-    static WRITER: OnceLock<Option<Mutex<PerfMapWriter>>> = OnceLock::new();
-    WRITER
-        .get_or_init(|| {
-            if !debug_flags().perfmap {
-                return None;
-            }
-            let path = format!("/tmp/perf-{}.map", std::process::id());
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)
-                .ok()?;
-            Some(Mutex::new(PerfMapWriter {
-                file,
-                emitted_static_bases: HashSet::new(),
-            }))
-        })
-        .as_ref()
-}
-
-fn sanitize_perfmap_symbol(sym: &str) -> String {
-    sym.chars()
-        .map(|c| {
-            if c.is_ascii_whitespace() || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-fn format_perfmap_line(addr: usize, len: usize, symbol: &str) -> String {
-    format!("{addr:x} {len:x} {}\n", sanitize_perfmap_symbol(symbol))
-}
-
-fn next_perfmap_mod_seq() -> u64 {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-fn emit_perfmap_for_module(module: &CompiledModule) {
-    let Some(writer_lock) = perfmap_writer() else {
-        return;
-    };
-    let Ok(mut writer) = writer_lock.lock() else {
-        return;
-    };
-    let is_static = matches!(module.backing, CompiledBacking::Static(_));
-    let base = module.arena.base() as usize;
-    if is_static && !writer.emitted_static_bases.insert(base) {
-        return;
-    }
-
-    let seq = next_perfmap_mod_seq();
-    let prefix = if is_static { "sho_aot" } else { "sho_jit" };
-    let ptrs = module.func_ptrs();
-    let code_end = module.arena.end();
-
-    // Build per-function display names: prefer export name, then WASM `"name"`
-    // custom section name, then import `mod.name`, else `fn_<idx>`.
-    let mut names: HashMap<u32, String> = HashMap::new();
-    match &module.backing {
-        CompiledBacking::Dynamic(d) => {
-            let m = d.validated.module();
-            let mut imp_func_idx = 0u32;
-            for imp in &m.imports {
-                if matches!(imp.desc, ImportDesc::Func(_)) {
-                    names.insert(imp_func_idx, format!("imp_{}.{}", imp.module, imp.name));
-                    imp_func_idx += 1;
-                }
-            }
-            for (idx, name) in &m.func_names {
-                names.insert(*idx, name.clone());
-            }
-            for exp in &m.exports {
-                if exp.kind == ExportKind::Func {
-                    names.insert(exp.index, exp.name.clone());
-                }
-            }
-        }
-        CompiledBacking::Static(s) => {
-            let mut imp_func_idx = 0u32;
-            for imp in s.imports {
-                if matches!(imp.desc, crate::aot::StaticImportDesc::Func(_)) {
-                    names.insert(imp_func_idx, format!("imp_{}.{}", imp.module, imp.name));
-                    imp_func_idx += 1;
-                }
-            }
-            for exp in s.exports {
-                if exp.kind == ExportKind::Func {
-                    names.insert(exp.index, exp.name.to_owned());
-                }
-            }
-        }
-    }
-
-    let clif_deltas = module.clif_deltas();
-    let mut regions: Vec<(usize, String)> = Vec::with_capacity(ptrs.len() * 2);
-    for (i, &ptr) in ptrs.iter().enumerate() {
-        let base_label = match names.get(&(i as u32)) {
-            Some(n) => format!("{prefix}#{seq}::{n}"),
-            None => format!("{prefix}#{seq}::fn_{i}"),
-        };
-        let delta = clif_deltas.get(i).copied().unwrap_or(0);
-        if delta != 0 {
-            let body_addr = ptr.wrapping_offset(delta as isize) as usize;
-            regions.push((body_addr, base_label.clone()));
-            regions.push((ptr as usize, format!("{base_label}::t1_thunk")));
-        } else {
-            regions.push((ptr as usize, base_label));
-        }
-    }
-    regions.sort_unstable_by_key(|(addr, _)| *addr);
-    for (idx, (start, label)) in regions.iter().enumerate() {
-        let end = regions
-            .get(idx + 1)
-            .map_or(code_end, |(next_addr, _)| *next_addr);
-        let len = end.saturating_sub(*start);
-        if len == 0 {
-            continue;
-        }
-        let line = format_perfmap_line(*start, len, label);
-        let _ = writer.file.write_all(line.as_bytes());
-    }
-    let _ = writer.file.flush();
-}
+/// Fixed frame save offsets below `rbp` in T1 baseline frames.
+const FRAME_OFF_VMCTX: i32 = -8;
+const FRAME_OFF_MEM0: i32 = -16;
+const FRAME_OFF_R14: i32 = -24;
+const FRAME_OFF_R15: i32 = -32;
 
 /// Default hard cap on emitted x86-64 machine code per compiled module (64 MiB).
 pub const DEFAULT_MAX_CODE_BYTES: usize = 64 * 1024 * 1024;
@@ -494,37 +330,39 @@ impl CompiledModule {
     pub fn func_machine_code(&self, func_idx: usize) -> Option<&[u8]> {
         let ptrs = self.func_ptrs();
         let entry = *ptrs.get(func_idx)?;
-        let delta = self.clif_deltas().get(func_idx).copied().unwrap_or(0);
+        let deltas = self.clif_deltas();
+        let delta = deltas.get(func_idx).copied().unwrap_or(0);
         let base = self.arena.base() as usize;
         let arena_end = self.arena.end();
-        let (start, end) = if delta != 0 {
-            let body_start = entry.wrapping_offset(delta as isize) as usize;
-            let mut body_end = arena_end;
-            for (i, &p) in ptrs.iter().enumerate() {
-                let p_addr = p as usize;
-                if p_addr > body_start && p_addr < body_end {
-                    body_end = p_addr;
-                }
-                let d = self.clif_deltas().get(i).copied().unwrap_or(0);
-                if d != 0 {
-                    let b_addr = p.wrapping_offset(d as isize) as usize;
-                    if b_addr > body_start && b_addr < body_end {
-                        body_end = b_addr;
-                    }
+        let start = if delta != 0 {
+            entry.wrapping_offset(delta as isize) as usize
+        } else {
+            entry as usize
+        };
+        let mut end = arena_end;
+        for (i, &p) in ptrs.iter().enumerate() {
+            let p_addr = p as usize;
+            if p_addr > start && p_addr < end {
+                end = p_addr;
+            }
+            let d = deltas.get(i).copied().unwrap_or(0);
+            if d != 0 {
+                let b_addr = p.wrapping_offset(d as isize) as usize;
+                if b_addr > start && b_addr < end {
+                    end = b_addr;
                 }
             }
-            (body_start, body_end)
-        } else {
-            let start = entry as usize;
-            let end = ptrs.get(func_idx + 1).map_or(arena_end, |&p| p as usize);
-            (start, end)
-        };
+        }
         if start < base || end > arena_end || end < start {
             return None;
         }
         // SAFETY: `self.arena` keeps `[base, self.arena.end())` mapped readable
-        // and immutable (`PROT_READ | PROT_EXEC`) for the lifetime of `&self`.
-        Some(unsafe { std::slice::from_raw_parts(start as *const u8, end - start) })
+        // and immutable (`PROT_READ | PROT_EXEC`) for the lifetime of `&self`,
+        // and deriving the pointer via `self.arena.base().add(...)` preserves
+        // strict provenance.
+        Some(unsafe {
+            std::slice::from_raw_parts(self.arena.base().add(start - base), end - start)
+        })
     }
 
     /// Resolves an export by name (O(1) hash lookup for dynamic, binary search for static).
@@ -533,6 +371,45 @@ impl CompiledModule {
         match &self.backing {
             CompiledBacking::Dynamic(d) => d.validated.export(name),
             CompiledBacking::Static(s) => s.export(name),
+        }
+    }
+
+    /// Returns total number of exports declared by this module (dynamic or static).
+    #[inline]
+    pub(crate) fn export_count(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d.validated.module().exports.len(),
+            CompiledBacking::Static(s) => s.exports.len(),
+        }
+    }
+
+    /// Returns the number of exported memories, tables, and globals (upper bound
+    /// on newly allocated dynamic resource IDs during instantiation).
+    #[inline]
+    pub(crate) fn resource_export_count(&self) -> usize {
+        match &self.backing {
+            CompiledBacking::Dynamic(d) => d
+                .validated
+                .module()
+                .exports
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        ExportKind::Memory | ExportKind::Table | ExportKind::Global
+                    )
+                })
+                .count(),
+            CompiledBacking::Static(s) => s
+                .exports
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        ExportKind::Memory | ExportKind::Table | ExportKind::Global
+                    )
+                })
+                .count(),
         }
     }
 
@@ -903,12 +780,8 @@ pub(crate) fn compile_to_pic(
             declared_locals: &body.locals,
             layout,
             frame_bytes: 0,
-            vstack: Vec::with_capacity(layout.max_stack().min(64)),
-            vstack_gc: Vec::with_capacity(if layout.uses_gc() {
-                layout.max_stack().min(64)
-            } else {
-                0
-            }),
+            vstack: OperandStack::with_capacity(layout.max_stack().min(64), layout.uses_gc()),
+            gc_local_offsets: Vec::new(),
             reg_in_use: 0,
             pinned_r14: None,
             pinned_r15: None,
@@ -979,7 +852,7 @@ pub(crate) fn compile_to_pic(
         });
     }
 
-    let code = asm.try_finish().map_err(CompileError::Assemble)?.to_vec();
+    let code = asm.try_into_bytes().map_err(CompileError::Assemble)?;
     Ok(PicCompilation {
         code,
         func_offsets,
@@ -1069,7 +942,8 @@ fn build_try_index(try_tables: &mut [TryTableEntry]) -> Vec<TrySpan> {
 }
 
 fn check_compile_budget(asm: &Asm, config: CompileConfig) -> Result<(), CompileError> {
-    if asm.pos() > config.max_code_bytes {
+    let max_code = config.max_code_bytes.min(i32::MAX as usize);
+    if asm.pos() > max_code {
         return Err(CompileError::LimitExceeded("emitted code size"));
     }
     if asm.fixup_count() > config.max_fixups {
@@ -1251,17 +1125,6 @@ fn emit_shared_module_trampolines(asm: &mut Asm, fuel_tramp_lbl: Label, trap_tra
     // 1. PreserveAll fuel refill trampoline.
     // Entered via `call` from a 16-byte-aligned function frame (`rsp % 16 == 8`).
     // Pushing 9 volatile GPRs (72 bytes) restores 16-byte alignment (`8 + 72 = 80`).
-    const VOLATILE_GPRS: [Reg; 9] = [
-        Reg::Rax,
-        Reg::Rcx,
-        Reg::Rdx,
-        Reg::Rsi,
-        Reg::Rdi,
-        Reg::R8,
-        Reg::R9,
-        Reg::R10,
-        Reg::R11,
-    ];
     const VOLATILE_XMMS: [Xmm; 8] = [
         Xmm::Xmm0,
         Xmm::Xmm1,
@@ -1274,7 +1137,7 @@ fn emit_shared_module_trampolines(asm: &mut Asm, fuel_tramp_lbl: Label, trap_tra
     ];
 
     asm.bind(fuel_tramp_lbl);
-    for &r in &VOLATILE_GPRS {
+    for &r in &ALLOC_REGS {
         asm.push(r);
     }
     asm.sub_ri64(Reg::Rsp, 128);
@@ -1288,7 +1151,7 @@ fn emit_shared_module_trampolines(asm: &mut Asm, fuel_tramp_lbl: Label, trap_tra
         asm.movdqu_xm(x, Reg::Rsp, (i as i32) * 16);
     }
     asm.add_ri64(Reg::Rsp, 128);
-    for &r in VOLATILE_GPRS.iter().rev() {
+    for &r in ALLOC_REGS.iter().rev() {
         asm.pop(r);
     }
     asm.ret();
@@ -1408,6 +1271,141 @@ enum FusedBranch {
     },
 }
 
+/// Virtual operand stack keeping per-slot register locations and WasmGC
+/// traceability flags strictly synchronized.
+struct OperandStack {
+    slots: Vec<VSlot>,
+    gc: Vec<bool>,
+    track_gc: bool,
+}
+
+impl OperandStack {
+    fn with_capacity(cap: usize, track_gc: bool) -> Self {
+        Self {
+            slots: Vec::with_capacity(cap),
+            gc: Vec::with_capacity(if track_gc { cap } else { 0 }),
+            track_gc,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn first(&self) -> Option<&VSlot> {
+        self.slots.first()
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn slots(&self) -> &[VSlot] {
+        &self.slots
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> VSlot {
+        self.slots[idx]
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, slot: VSlot) {
+        self.slots[idx] = slot;
+    }
+
+    #[inline]
+    fn contains(&self, slot: &VSlot) -> bool {
+        self.slots.contains(slot)
+    }
+
+    #[inline]
+    fn is_gc(&self, idx: usize) -> bool {
+        self.track_gc && self.gc[idx]
+    }
+
+    #[inline]
+    fn set_gc(&mut self, idx: usize, is_gc: bool) {
+        if self.track_gc {
+            self.gc[idx] = is_gc;
+        }
+    }
+
+    #[inline]
+    fn top_gc(&self) -> bool {
+        self.track_gc && self.gc.last().copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn set_top_gc(&mut self, is_gc: bool) {
+        if self.track_gc
+            && let Some(top) = self.gc.last_mut()
+        {
+            *top = is_gc;
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, slot: VSlot, is_gc: bool) {
+        self.slots.push(slot);
+        if self.track_gc {
+            self.gc.push(is_gc);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> (VSlot, usize, bool) {
+        let idx = self.slots.len() - 1;
+        let slot = self.slots.pop().expect("validated non-empty stack");
+        let is_gc = if self.track_gc {
+            self.gc.pop().expect("synced operand stack GC flags")
+        } else {
+            false
+        };
+        (slot, idx, is_gc)
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.slots.truncate(len);
+        if self.track_gc {
+            self.gc.truncate(len);
+        }
+    }
+
+    /// Clears slots on unreachable entry while retaining outer GC prefix flags
+    /// up to `base_height` so the enclosing `else`/`end` restores them cleanly.
+    #[inline]
+    fn enter_unreachable(&mut self, base_height: usize) {
+        self.slots.clear();
+        if self.track_gc {
+            self.gc.truncate(base_height);
+        }
+    }
+
+    /// Resets the stack to `base_height` outer slots followed by `arity`
+    /// canonical `VSlot::Slot` entries with the provided GC flags.
+    fn reset_block(
+        &mut self,
+        base_height: usize,
+        arity: usize,
+        new_gc: impl Iterator<Item = bool>,
+    ) {
+        self.slots.clear();
+        self.slots.resize(base_height + arity, VSlot::Slot);
+        if self.track_gc {
+            self.gc.truncate(base_height);
+            self.gc.extend(new_gc);
+            debug_assert_eq!(self.gc.len(), self.slots.len());
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn is_synced(&self) -> bool {
+        !self.track_gc || self.gc.len() == self.slots.len()
+    }
+}
+
 struct FuncCompiler<'a> {
     asm: &'a mut Asm,
     validated: &'a ValidatedModule,
@@ -1418,8 +1416,8 @@ struct FuncCompiler<'a> {
     declared_locals: &'a [ValType],
     layout: FuncLayout,
     frame_bytes: u32,
-    vstack: Vec<VSlot>,
-    vstack_gc: Vec<bool>,
+    vstack: OperandStack,
+    gc_local_offsets: Vec<i32>,
     reg_in_use: u16,
     pinned_r14: Option<u32>,
     pinned_r15: Option<u32>,
@@ -1435,6 +1433,7 @@ struct FuncCompiler<'a> {
 mod calls;
 mod func;
 mod gc;
+mod perfmap;
 mod scalar;
 mod simd;
 #[cfg(test)]

@@ -8,6 +8,12 @@ fn compile(m: Module) -> Arc<CompiledModule> {
     CompiledModule::compile(validate_module(m).unwrap()).unwrap()
 }
 
+fn wat_bytes(src: &str) -> Vec<u8> {
+    let buf = wast::parser::ParseBuffer::new(src).expect("parse buffer");
+    let mut ast = wast::parser::parse::<wast::Wat>(&buf).expect("parse wat");
+    ast.encode().expect("encode wat")
+}
+
 #[test]
 fn host_call_and_callback_enforce_full_value_and_panic_contract() {
     // Module with:
@@ -2937,4 +2943,134 @@ fn instantiate_gc_quota_exceeded_is_transactional_and_array_ops_bounded() {
     )
     .unwrap();
     assert_eq!(copy_inst.call("test_overlap", &[]), Ok(vec![Val::I32(1)]));
+}
+
+#[test]
+fn phase2_audit_tier2_upgrade_eh_standalone_reftest_and_released_handles() {
+    // 1. Standalone host function matches open `(sub (func ...))` in both
+    //    `validate_val_canon` (call argument) and `ref.test`.
+    let reftest_mod = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module
+            (type $open_fn (sub (func (param i32) (result i32))))
+            (func (export "check") (param $f (ref null $open_fn)) (result i32)
+                (ref.test (ref $open_fn) (local.get $f)))
+        )"#,
+    ))
+    .unwrap();
+    let mut store = Store::new(InstanceConfig::default());
+    let host_fn = store
+        .new_func(vec![ValType::I32], vec![ValType::I32], |_c, args, rets| {
+            rets[0] = args[0];
+            Ok(())
+        })
+        .unwrap();
+    let inst = store.instantiate(reftest_mod, &Imports::new()).unwrap();
+    let got = store
+        .call(inst, "check", &[Val::FuncRef(Some(host_fn.id))])
+        .unwrap();
+    assert_eq!(got, vec![Val::I32(1)]);
+
+    // 2. Releasing a dynamic memory or funcref global tombstones it cleanly:
+    //    re-importing fails with ImportTypeMismatch and get_global returns None.
+    let mem_h = store
+        .new_memory(MemType {
+            limits: Limits {
+                min: 1,
+                max: Some(2),
+                is_64: false,
+            },
+        })
+        .unwrap();
+    let glob_h = store
+        .new_global(
+            GlobalType {
+                val_type: ValType::FUNCREF,
+                mutable: true,
+            },
+            Val::FuncRef(Some(host_fn.id)),
+        )
+        .unwrap();
+    let mut caller = HostCaller {
+        store: &mut store,
+        caller_inst_id: None,
+        caller_ctx: ptr::null_mut(),
+    };
+    caller.release_dynamic_memory(mem_h);
+    caller.release_dynamic_global(glob_h);
+    assert!(caller.read_dynamic_memory(mem_h, 0, 4).is_none());
+    assert!(store.memory(mem_h).is_none());
+    assert!(store.get_global(glob_h).is_none());
+    assert!(store.set_global(glob_h, Val::FuncRef(None)).is_err());
+
+    let import_mem_mod =
+        CompiledModule::from_bytes(&wat_bytes(r#"(module (import "env" "m" (memory 0)))"#))
+            .unwrap();
+    let mut bad_imps = Imports::new();
+    bad_imps.add_memory("env", "m", mem_h);
+    assert!(matches!(
+        store.instantiate(import_mem_mod, &bad_imps),
+        Err(LinkError::ImportTypeMismatch { .. })
+    ));
+
+    // 3. In-place Tier-2 upgrade while a T1 `try_table` frame is active on the
+    //    call stack must STILL resolve the retired T1 module's catch handler.
+    let t1_wat = r#"(module
+        (import "env" "upgrade_and_throw" (func $u (result i32)))
+        (tag $e (export "e") (param i32))
+        (func (export "run") (result i32)
+            (block $caught (result i32)
+                (try_table (catch $e $caught)
+                    (return (call $u)))
+                (unreachable)))
+    )"#;
+    let t1_mod = CompiledModule::from_bytes(&wat_bytes(t1_wat)).unwrap();
+    let t1_mod_alt = CompiledModule::from_bytes(&wat_bytes(t1_wat)).unwrap();
+    let mut store2 = Store::new(InstanceConfig::default());
+    let alt_clone = Arc::clone(&t1_mod_alt);
+    let mut imps2 = Imports::new();
+    imps2.add_func(
+        "env",
+        "upgrade_and_throw",
+        vec![],
+        vec![ValType::I32],
+        move |caller, _args, _rets| {
+            let cur_inst = caller.caller_instance().expect("caller inst");
+            let tag = match caller.store().export(cur_inst, "e") {
+                Some(ExternVal::Tag(t)) => t,
+                _ => unreachable!(),
+            };
+            // Replace active instance's compiled module in place, retiring the
+            // T1 arena whose `try_table` frame is currently live on the stack!
+            caller
+                .store_mut()
+                .upgrade_instance_code(cur_inst, Arc::clone(&alt_clone))
+                .expect("upgrade active instance");
+            let exn = caller
+                .new_exception(tag, &[Val::I32(4242)])
+                .expect("new_exception");
+            Err(HostError::throw(exn))
+        },
+    );
+    let inst2 = store2.instantiate(t1_mod, &imps2).unwrap();
+    assert_eq!(store2.call(inst2, "run", &[]), Ok(vec![Val::I32(4242)]));
+
+    // 4. OOB active data segment on a local memory fails BEFORE committing
+    //    local memories/quotas so subsequent instantiations still have full quota.
+    let mut store3 = Store::new(InstanceConfig {
+        max_memory_pages: 1,
+        ..InstanceConfig::default()
+    });
+    let oob_mod = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module (memory 1) (data (i32.const 65536) "x"))"#,
+    ))
+    .unwrap();
+    assert!(matches!(
+        store3.instantiate(oob_mod, &Imports::new()),
+        Err(LinkError::Trap(Trap::MemoryOutOfBounds))
+    ));
+    let ok_mod = CompiledModule::from_bytes(&wat_bytes(
+        r#"(module (memory 1) (data (i32.const 0) "ok"))"#,
+    ))
+    .unwrap();
+    assert!(store3.instantiate(ok_mod, &Imports::new()).is_ok());
 }

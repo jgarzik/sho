@@ -256,6 +256,18 @@ pub(crate) struct MemSlab {
 ///
 /// All fields are plain machine words so the Linux signal handler reads them
 /// with zero locking or allocation.
+/// Disposition of fuel reconciliation recorded by signal trap handlers.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrappedFuelKind {
+    /// No signal-side fuel override; `store_rt.fuel_remaining` is already current.
+    None = 0,
+    /// Baseline T1 frame trapped while holding exact live fuel in `r13`.
+    ExactR13 = 1,
+    /// Cranelift leaf-loop trapped with an uncharged SSA slice; forfeit the slice.
+    ForfeitSlice = 2,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TrapFrame {
@@ -275,7 +287,7 @@ pub(crate) struct TrapFrame {
     pub mem_slabs: *const MemSlab,
     pub mem_slab_count: usize,
     pub trapped_fuel: u64,
-    pub has_trapped_fuel: u64,
+    pub trapped_fuel_kind: TrappedFuelKind,
 }
 
 impl Default for TrapFrame {
@@ -297,7 +309,7 @@ impl Default for TrapFrame {
             mem_slabs: ptr::null(),
             mem_slab_count: 0,
             trapped_fuel: 0,
-            has_trapped_fuel: 0,
+            trapped_fuel_kind: TrappedFuelKind::None,
         }
     }
 }
@@ -339,6 +351,9 @@ static PREV_SIGFPE_ACTION_READY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Pointer to the currently executing domain/fiber's [`TrapFrame`] on this OS thread.
+    ///
+    /// Note: `shoken` is a static Rust library (`rlib`), so `ACTIVE_TRAP_FRAME` uses
+    /// `initial-exec`/`local-exec` static TLS (async-signal-safe without `__tls_get_addr`).
     static ACTIVE_TRAP_FRAME: AtomicPtr<TrapFrame> = const { AtomicPtr::new(ptr::null_mut()) };
     /// Fast-path flag indicating whether this OS thread already installed its alt stack.
     static ALT_STACK_READY: Cell<bool> = const { Cell::new(false) };
@@ -356,9 +371,9 @@ impl Drop for AltSignalStack {
         let _ = ALT_STACK_READY.try_with(|f| f.set(false));
         // Restore whatever alternate signal stack was previously installed on
         // this thread (e.g. Rust std's stack-overflow alt stack) BEFORE
-        // unmapping `self.region`. If restoration fails (e.g. `EPERM` because
-        // this alt stack is somehow active), intentionally leak `self.region`
-        // rather than unmapping the active stack.
+        // unmapping `self.region`. Clear `SS_ONSTACK` (a status-only bit that
+        // causes `EINVAL` if passed back to `sigaltstack`). If restoration fails,
+        // intentionally leak `self.region` rather than unmapping an active stack.
         let restore = if self.prev.ss_sp.is_null() && self.prev.ss_size == 0 {
             libc::stack_t {
                 ss_sp: ptr::null_mut(),
@@ -366,7 +381,9 @@ impl Drop for AltSignalStack {
                 ss_size: 0,
             }
         } else {
-            self.prev
+            let mut prev = self.prev;
+            prev.ss_flags &= !libc::SS_ONSTACK;
+            prev
         };
         // SAFETY: Restores prior thread alt stack prior to unmapping `self.region`.
         let rc = unsafe { libc::sigaltstack(&restore, ptr::null_mut()) };
@@ -397,7 +414,16 @@ fn ensure_thread_alt_stack_slow() -> Result<(), MemoryError> {
                 let _ = ALT_STACK_READY.try_with(|f| f.set(true));
                 return Ok(());
             }
-            let len = 64 * 1024;
+            // Query Linux auxiliary vector `AT_MINSIGSTKSZ` (51, accounts for
+            // dynamic XSAVE/AMX signal frames) with a 64 KiB floor, page-aligned.
+            const AT_MINSIGSTKSZ: libc::c_ulong = 51;
+            // SAFETY: `getauxval` has no preconditions and returns 0 if unavailable.
+            let kernel_min = unsafe { libc::getauxval(AT_MINSIGSTKSZ) } as usize;
+            let min_len = kernel_min.saturating_mul(2).max(64 * 1024);
+            let page = crate::host_page_size();
+            let len = min_len
+                .checked_add(page - 1)
+                .map_or(min_len, |n| n & !(page - 1));
             let region = MmapRegion::new(len, Prot::ReadWrite, MapKind::PrivateAnon)?;
             let ss = libc::stack_t {
                 ss_sp: region.as_ptr().cast::<libc::c_void>(),
@@ -427,13 +453,15 @@ fn ensure_thread_alt_stack_slow() -> Result<(), MemoryError> {
 /// Swaps the calling thread's active [`TrapFrame`] pointer and returns the previous one.
 #[inline(always)]
 fn swap_active_trap_frame(new_frame: *mut TrapFrame) -> *mut TrapFrame {
-    ACTIVE_TRAP_FRAME.with(|slot| {
-        compiler_fence(Ordering::SeqCst);
-        let prev = slot.load(Ordering::Relaxed);
-        slot.store(new_frame, Ordering::Relaxed);
-        compiler_fence(Ordering::SeqCst);
-        prev
-    })
+    ACTIVE_TRAP_FRAME
+        .try_with(|slot| {
+            compiler_fence(Ordering::SeqCst);
+            let prev = slot.load(Ordering::Relaxed);
+            slot.store(new_frame, Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            prev
+        })
+        .unwrap_or(ptr::null_mut())
 }
 
 /// RAII guard that activates a [`TrapFrame`] on the current OS thread and
@@ -458,61 +486,69 @@ impl Drop for TrapFrameGuard {
     }
 }
 
+/// Installs one signal handler after capturing and publishing its previous action.
+unsafe fn install_one_signal(
+    sig: libc::c_int,
+    handler: usize,
+    prev_slot: &PrevSigAction,
+    prev_ready: &AtomicBool,
+) -> Result<libc::sigaction, i32> {
+    unsafe {
+        let mut prev: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(sig, ptr::null(), &mut prev) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        prev_slot.store(prev);
+        prev_ready.store(true, Ordering::Release);
+
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handler;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+        libc::sigemptyset(&mut sa.sa_mask);
+        if libc::sigaction(sig, &sa, ptr::null_mut()) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        Ok(prev)
+    }
+}
+
 /// Installs the process-wide `SIGSEGV`, `SIGILL`, and `SIGFPE` trap handlers
 /// (once) and ensures the current thread has an alternate signal stack.
 pub fn install_signal_handler() -> Result<(), MemoryError> {
     static INSTALLED: OnceLock<Result<(), i32>> = OnceLock::new();
     let res = *INSTALLED.get_or_init(|| {
-        // SAFETY: Query and publish prior `SIGSEGV`/`SIGILL`/`SIGFPE` actions BEFORE
-        // installing our handlers so concurrent faults on sibling threads never
-        // race on `PREV_SIG*_ACTION`.
+        // SAFETY: Runs once inside `OnceLock`; rolls back already-installed handlers
+        // if a subsequent `sigaction` call fails.
         unsafe {
-            let mut prev_segv: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(libc::SIGSEGV, ptr::null(), &mut prev_segv) != 0 {
-                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            let prev_segv = install_one_signal(
+                libc::SIGSEGV,
+                segv_handler as *const () as usize,
+                &PREV_SIGACTION,
+                &PREV_SIGACTION_READY,
+            )?;
+            let prev_ill = match install_one_signal(
+                libc::SIGILL,
+                ill_handler as *const () as usize,
+                &PREV_SIGILL_ACTION,
+                &PREV_SIGILL_ACTION_READY,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    libc::sigaction(libc::SIGSEGV, &prev_segv, ptr::null_mut());
+                    return Err(e);
+                }
+            };
+            if let Err(e) = install_one_signal(
+                libc::SIGFPE,
+                fpe_handler as *const () as usize,
+                &PREV_SIGFPE_ACTION,
+                &PREV_SIGFPE_ACTION_READY,
+            ) {
+                libc::sigaction(libc::SIGILL, &prev_ill, ptr::null_mut());
+                libc::sigaction(libc::SIGSEGV, &prev_segv, ptr::null_mut());
+                return Err(e);
             }
-            PREV_SIGACTION.store(prev_segv);
-            PREV_SIGACTION_READY.store(true, Ordering::Release);
-
-            let mut prev_ill: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(libc::SIGILL, ptr::null(), &mut prev_ill) != 0 {
-                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-            }
-            PREV_SIGILL_ACTION.store(prev_ill);
-            PREV_SIGILL_ACTION_READY.store(true, Ordering::Release);
-
-            let mut prev_fpe: libc::sigaction = std::mem::zeroed();
-            if libc::sigaction(libc::SIGFPE, ptr::null(), &mut prev_fpe) != 0 {
-                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-            }
-            PREV_SIGFPE_ACTION.store(prev_fpe);
-            PREV_SIGFPE_ACTION_READY.store(true, Ordering::Release);
-
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = segv_handler as *const () as usize;
-            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-            libc::sigemptyset(&mut sa.sa_mask);
-            if libc::sigaction(libc::SIGSEGV, &sa, ptr::null_mut()) != 0 {
-                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-            }
-
-            let mut sa_ill: libc::sigaction = std::mem::zeroed();
-            sa_ill.sa_sigaction = ill_handler as *const () as usize;
-            sa_ill.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-            libc::sigemptyset(&mut sa_ill.sa_mask);
-            if libc::sigaction(libc::SIGILL, &sa_ill, ptr::null_mut()) != 0 {
-                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-            }
-
-            let mut sa_fpe: libc::sigaction = std::mem::zeroed();
-            sa_fpe.sa_sigaction = fpe_handler as *const () as usize;
-            sa_fpe.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-            libc::sigemptyset(&mut sa_fpe.sa_mask);
-            if libc::sigaction(libc::SIGFPE, &sa_fpe, ptr::null_mut()) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-            }
+            Ok(())
         }
     });
     if let Err(err) = res {
@@ -572,14 +608,15 @@ unsafe fn redirect_to_trap_frame(
         if fuel_in_r13 {
             let live_r13 = uc.uc_mcontext.gregs[libc::REG_R13 as usize];
             (*frame_ptr).trapped_fuel = live_r13.max(0) as u64;
-            (*frame_ptr).has_trapped_fuel = 1;
+            (*frame_ptr).trapped_fuel_kind = TrappedFuelKind::ExactR13;
         } else if code == TrapCode::MemoryOutOfBounds as u64 {
             // Cranelift leaf-loop functions cache the active fuel slice in an
             // SSA register; signal Store::call_func to forfeit the active slice
-            // on OOB SIGSEGV so trapped memory loops cannot bypass metering.
-            (*frame_ptr).has_trapped_fuel = 2;
+            // on OOB SIGSEGV so leaf loops cannot bypass metering (explicit traps
+            // such as `unreachable`, `div`, and `fcvt` call `flush_fuel()` first).
+            (*frame_ptr).trapped_fuel_kind = TrappedFuelKind::ForfeitSlice;
         } else {
-            (*frame_ptr).has_trapped_fuel = 0;
+            (*frame_ptr).trapped_fuel_kind = TrappedFuelKind::None;
         }
         (*frame_ptr).active = 0;
         uc.uc_mcontext.gregs[libc::REG_RAX as usize] = code as i64;
@@ -603,6 +640,7 @@ unsafe fn chain_prev_signal(
     prev_action: &PrevSigAction,
 ) {
     unsafe {
+        let is_sync_fault = !info.is_null() && (*info).si_code > 0;
         if prev_ready.load(Ordering::Acquire) {
             let old = prev_action.load();
             let handler_addr = old.sa_sigaction;
@@ -615,28 +653,40 @@ unsafe fn chain_prev_signal(
                     libc::sigemptyset(&mut dfl.sa_mask);
                     libc::sigaction(sig, &dfl, ptr::null_mut());
                 }
+                let mut saved_mask: libc::sigset_t = std::mem::zeroed();
+                let masked =
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &old.sa_mask, &mut saved_mask) == 0;
                 if (old.sa_flags & libc::SA_SIGINFO) != 0 {
                     let prev: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
                         std::mem::transmute(handler_addr);
                     prev(sig, info, uctx);
-                    return;
+                } else {
+                    let prev: extern "C" fn(libc::c_int) = std::mem::transmute(handler_addr);
+                    prev(sig);
                 }
-                let prev: extern "C" fn(libc::c_int) = std::mem::transmute(handler_addr);
-                prev(sig);
+                if masked {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &saved_mask, ptr::null_mut());
+                }
                 return;
             }
-            libc::sigaction(sig, &old, ptr::null_mut());
-        } else {
-            let mut dfl: libc::sigaction = std::mem::zeroed();
-            dfl.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut dfl.sa_mask);
-            libc::sigaction(sig, &dfl, ptr::null_mut());
+            if handler_addr == libc::SIG_IGN && !is_sync_fault {
+                return;
+            }
         }
+        let mut dfl: libc::sigaction = std::mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut dfl.sa_mask);
+        libc::sigaction(sig, &dfl, ptr::null_mut());
+
         let mut unblock: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut unblock);
         libc::sigaddset(&mut unblock, sig);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, ptr::null_mut());
-        libc::raise(sig);
+        if !is_sync_fault {
+            libc::raise(sig);
+        }
+        // For synchronous hardware faults (`si_code > 0`), returning with `SIG_DFL`
+        // re-executes the faulting instruction and preserves exact `rip`/`si_addr`.
     }
 }
 
@@ -671,7 +721,7 @@ unsafe extern "C" fn ill_handler(
     info: *mut libc::siginfo_t,
     uctx: *mut libc::c_void,
 ) {
-    if !info.is_null() && unsafe { try_recover_table_trap(uctx) } {
+    if unsafe { try_recover_table_trap(uctx) } {
         return;
     }
     unsafe {
@@ -690,7 +740,7 @@ unsafe extern "C" fn fpe_handler(
     info: *mut libc::siginfo_t,
     uctx: *mut libc::c_void,
 ) {
-    if !info.is_null() && unsafe { try_recover_table_trap(uctx) } {
+    if unsafe { try_recover_table_trap(uctx) } {
         return;
     }
     unsafe {
@@ -1147,7 +1197,8 @@ mod tests {
         };
         assert_eq!(code_ret, TrapCode::IntegerDivideByZero as u64);
         assert_eq!(
-            frame.has_trapped_fuel, 0,
+            frame.trapped_fuel_kind,
+            TrappedFuelKind::None,
             "Cranelift range (fuel_in_r13 == 0) must NOT read r13 as guest fuel"
         );
         assert_eq!(store_rt.fuel_remaining, 777);
