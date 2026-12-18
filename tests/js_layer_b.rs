@@ -481,3 +481,228 @@ fn constant_folding_preserves_ieee754_and_ecma262_edge_cases() {
         r#"{"negZero":true,"nanOps":[true,true,false,true,false],"infOps":[true,true],"bitOps":[-1,-6,4294967295,-2147483648,-1,15,250,85],"boolOps":[true,false,true,true,false,true,true]}"#
     );
 }
+
+#[test]
+fn layer_b_fresh_eyes_review_regressions() {
+    let replies = eval_batch(&[
+        r#"
+        (function() {
+            "use strict";
+            // Finding #1a: compound member assign with slot-buffer realloc + GET re-populating shape_loc.
+            let a = { x: 10, p1: 1, p2: 2, p3: 3, p4: 4 };
+            // Warm up IC + CSE cache.
+            for (let i = 0; i < 4; i++) a.x += 1;
+            // Grow `a` past inline/heap capacity inside RHS, then read `a.x` to re-populate `shape_loc`.
+            a.x += (a.p5 = 5, a.p6 = 6, a.p7 = 7, a.p8 = 8, a.p9 = 9, a.p10 = 10, a.x);
+            const reallocOk = a.x === 28 && a.p10 === 10;
+
+            // Finding #1b: compound member assign where RHS freezes `a` then reads `a.x` (must throw TypeError).
+            let f = { x: 7, y: 1 };
+            for (let i = 0; i < 4; i++) f.x += 1;
+            let freezeThrew = false;
+            try {
+                f.x += (Object.freeze(f), f.x);
+            } catch (e) {
+                freezeThrew = e instanceof TypeError;
+            }
+            const freezeOk = freezeThrew && f.x === 11;
+
+            // Finding #1c: compound member assign where RHS deletes `a.x` then reads `a.y`.
+            let d = { x: 5, y: 2 };
+            for (let i = 0; i < 4; i++) d.x += 1;
+            d.x += (delete d.x, d.y);
+            const deleteOk = d.x === 11 && Object.prototype.hasOwnProperty.call(d, "x");
+
+            // Finding #2a: `a.x = (a = b, a.x + 10)` must write old_a.x, NOT b.x!
+            let o1 = { x: 1 };
+            let o2 = { x: 100 };
+            let cur = o1;
+            // Warm CSE for `cur`
+            const warm = cur.x + cur.x;
+            cur.x = (cur = o2, cur.x + 10);
+            const crossObjOk = warm === 2 && o1.x === 110 && o2.x === 100 && cur === o2;
+
+            // Finding #2b: `a.x = (a = b, 99); a.x` must NOT poison `a`'s CSE cache with `old_a`.
+            let p1 = { x: 1 };
+            let p2 = { y: 2 };
+            let q = p1;
+            const w2 = q.x;
+            q.x = (q = p2, 99);
+            const noPoisonOther = w2 === 1 && p1.x === 99 && q.x === undefined;
+
+            let qNull = { x: 1 };
+            const w3 = qNull.x;
+            let nullThrew = false;
+            qNull.x = (qNull = null, 77);
+            try {
+                void qNull.x;
+            } catch (e) {
+                nullThrew = e instanceof TypeError;
+            }
+            const noPoisonNull = w3 === 1 && nullThrew;
+
+            // Finding #4: Array.prototype.fill must respect non-extensible/sealed sparse arrays and own setters.
+            let peThrew = false;
+            try {
+                const sp = [1, , 3];
+                Object.preventExtensions(sp);
+                sp.fill(0);
+            } catch (e) {
+                peThrew = e instanceof TypeError;
+            }
+            let sealThrew = false;
+            try {
+                const sp2 = [1, , 3];
+                Object.seal(sp2);
+                sp2.fill(0);
+            } catch (e) {
+                sealThrew = e instanceof TypeError;
+            }
+            let setterHits = [];
+            const arrSet = [1, 2, 3];
+            Object.defineProperty(arrSet, 1, {
+                set(v) { setterHits.push(v); },
+                get() { return 99; },
+                configurable: true,
+            });
+            arrSet.fill(42);
+            const fillOk = peThrew && sealThrew && setterHits.length === 1 && setterHits[0] === 42 && arrSet[0] === 42 && arrSet[2] === 42;
+
+            // Finding #3: Promise.prototype.then fast fallback roots receiver & callbacks across species GC.
+            globalThis.__species_res = null;
+            let speciesRan = false;
+            const origSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+            const pr = Promise.resolve(5);
+            const child = pr.then(
+                (Object.defineProperty(Promise, Symbol.species, {
+                    configurable: true,
+                    get() {
+                        speciesRan = true;
+                        // Trigger allocations/GC while `onFul` is only live in `js_rt_promise_then_fast`.
+                        const junk = [];
+                        for (let i = 0; i < 4000; i++) junk.push({ i });
+                        return Promise;
+                    },
+                }), (v) => { globalThis.__species_res = v * 10; return v * 10; })
+            );
+            Object.defineProperty(Promise, Symbol.species, origSpecies);
+
+            return JSON.stringify({
+                reallocOk,
+                freezeOk,
+                deleteOk,
+                crossObjOk,
+                noPoisonOther,
+                noPoisonNull,
+                fillOk,
+                speciesRan,
+                childIsPromise: child instanceof Promise,
+            });
+        })()
+        "#,
+        "String(globalThis.__species_res)",
+    ]);
+    assert_eq!(
+        replies[0],
+        r#"{"reallocOk":true,"freezeOk":true,"deleteOk":true,"crossObjOk":true,"noPoisonOther":true,"noPoisonNull":true,"fillOk":true,"speciesRan":true,"childIsPromise":true}"#
+    );
+    assert_eq!(replies[1], "50");
+}
+
+#[test]
+fn eval_self_deleting_getter_survives_gc_on_fast_call_value() {
+    let out = eval_one(
+        r#"
+        (function() {
+            // Warm the outer script past the intra-script Tier-2 threshold (262,144 calls)
+            // so `unoptimized_scripts` drops to 0 (`fast_call_disabled == 0`).
+            function spin(x) { return (x + 1) | 0; }
+            let acc = 0;
+            for (let i = 0; i < 270000; i++) acc = spin(acc);
+
+            const results = [];
+            for (let round = 0; round < 5; round++) {
+                // Eval a strict script with a hot warmup fn + a lazy self-deleting getter.
+                // After `warm()` promotes this eval script to Tier-2, `fast_call_disabled`
+                // returns to 0, so `holder.x` takes `Runtime::call_value`'s `call_compiled_fast`
+                // path. Inside `get x()`, deleting `this.x` drops the last reference to the
+                // script; the subsequent GC MUST NOT unload the running script!
+                const holder = eval(`
+                    "use strict";
+                    ({
+                        warm(x) { return (x + 1) | 0; },
+                        get x() {
+                            delete this.x;
+                            for (let i = 0; i < 20000; i++) ({ a: i, b: "s" + i });
+                            const box = { v: "alive_literal_" + ${round} };
+                            return box.v + ":ok";
+                        }
+                    })
+                `);
+                for (let j = 0; j < 6; j++) holder.warm(j);
+                delete holder.warm;
+                results.push(holder.x);
+            }
+            return results.join("|");
+        })()
+        "#,
+    );
+    assert_eq!(
+        out,
+        "alive_literal_0:ok|alive_literal_1:ok|alive_literal_2:ok|alive_literal_3:ok|alive_literal_4:ok"
+    );
+}
+
+#[test]
+fn array_map_gc_accounting_bounded_across_widening() {
+    let out = eval_one(
+        r#"
+        (function() {
+            const f = x => x + 0.5;
+            let a = new Array(20000).fill(0);
+            for (let i = 0; i < 400; i++) {
+                a = a.map(f);
+            }
+            return a.length + ":" + a[0] + ":" + a[19999];
+        })()
+        "#,
+    );
+    assert_eq!(out, "20000:200:200");
+}
+
+#[test]
+fn nested_then_and_map_set_compile_linearly() {
+    // 16 nested `.then(() => ...)` levels would compile 2^16 = 65536 times if
+    // `emit_promise_then_fast_val` duplicated its argument expressions.
+    let mut nested = String::from("Promise.resolve(v + 1)");
+    for _ in 0..16 {
+        nested = format!("Promise.resolve(v).then(v => {nested})");
+    }
+    let src = format!(
+        r#"
+        (function() {{
+            globalThis.__nest_out = null;
+            const v = 0;
+            {nested}.then(res => {{ globalThis.__nest_out = res; }});
+            // Also verify 16 nested Map.set calls + exact arg eval order on non-Promise thenable.
+            const m = new Map();
+            let k = 0;
+            const r = m.set(1, m.set(2, m.set(3, m.set(4, m.set(5, m.set(6,
+                      m.set(7, m.set(8, m.set(9, m.set(10, m.set(11, m.set(12,
+                      m.set(13, m.set(14, m.set(15, m.set(16, 42)))))))))))))))) === m;
+            let evalCount = 0;
+            const thenable = {{
+                then(a) {{ return "argc:" + arguments.length + ":" + a(); }}
+            }};
+            const tRes = thenable.then((evalCount++, () => "ok"));
+            return JSON.stringify({{ mapOk: r && m.size === 16, evalCount, tRes }});
+        }})()
+        "#
+    );
+    let replies = eval_batch(&[&src, "String(globalThis.__nest_out)"]);
+    assert_eq!(
+        replies[0],
+        r#"{"mapOk":true,"evalCount":1,"tRes":"argc:1:ok"}"#
+    );
+    assert_eq!(replies[1], "1");
+}

@@ -2064,6 +2064,17 @@ impl Runtime {
         ))
     }
 
+    /// Allocates an empty boxed-mode JS `Array` pre-reserved for `cap` non-numeric
+    /// elements (such as strings), avoiding an `i32 -> boxed` mode transition.
+    pub fn alloc_boxed_array_with_capacity(&mut self, cap: usize) -> JsValue {
+        self.maybe_gc();
+        let mut obj = JsObject::new_array(Some(self.intrinsics.array_proto), Vec::new());
+        obj.kind = ObjectKind::Array(crate::gc::JsArray::from_boxed_vec(Vec::with_capacity(cap)));
+        let r = self.heap.alloc_object(obj);
+        self.heap.charge_bytes(cap.saturating_mul(8));
+        JsValue::from_object(r)
+    }
+
     pub fn alloc_env(&mut self, parent: Option<GcRef>, count: usize) -> GcRef {
         if let Some(p) = parent {
             self.maybe_gc_with_extra(&[], &[GcRoot::Env(p)]);
@@ -3180,19 +3191,15 @@ impl Runtime {
             && cf.fast_table_slot != u32::MAX
             && cf.fast_arity <= 3
         {
+            let script_id = cf.script_id;
             let fast_table_slot = cf.fast_table_slot;
             let fast_arity = cf.fast_arity;
             let env_raw = cf.env_raw;
-            let saved_sp = if env_raw != u32::MAX {
-                let sp = self.shadow.sp();
-                if self.shadow.push(callee).is_none() {
-                    self.throw_range_error("Maximum call stack size exceeded");
-                    return Err(JsThrow);
-                }
-                Some(sp)
-            } else {
-                None
-            };
+            let saved_sp = self.shadow.sp();
+            if self.shadow.push(callee).is_none() {
+                self.throw_range_error("Maximum call stack size exceeded");
+                return Err(JsThrow);
+            }
             let a0 = args
                 .first()
                 .copied()
@@ -3200,10 +3207,12 @@ impl Runtime {
                 .to_bits();
             let a1 = args.get(1).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
             let a2 = args.get(2).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
+            self.active_scripts.push(script_id);
             self.call_depth += 1;
             let rt_ptr = self as *mut Runtime as usize as u32;
-            // SAFETY: `fast_table_slot` was produced by the compiler for `fast_arity`
-            // and `rt_ptr` points to this live `Runtime`.
+            // SAFETY: `fast_table_slot` was produced by the compiler for `fast_arity`,
+            // `script_id` is pinned on `active_scripts`, `callee` is rooted on
+            // `shadow`, and `rt_ptr` points to this live `Runtime`.
             let raw = unsafe {
                 crate::host::call_compiled_fast(
                     fast_table_slot,
@@ -3217,9 +3226,8 @@ impl Runtime {
                 )
             };
             self.call_depth -= 1;
-            if let Some(sp) = saved_sp {
-                self.shadow.pop_to(sp);
-            }
+            self.active_scripts.pop();
+            self.shadow.pop_to(saved_sp);
             if raw == crate::value::V_EMPTY {
                 return Err(JsThrow);
             }

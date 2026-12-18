@@ -10,7 +10,7 @@
 use crate::ast::{AssignOp, AssignTarget, BinOp, CallArg, Expr, LogicOp, MemberProp, UnaryOp};
 use crate::value::{
     JsValue, TAG_OBJECT, TAG_STRING, TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_I32_LO,
-    V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE, V_UNDEFINED,
+    V_INT_BIAS, V_INT_LO, V_TAG_BASE, V_UNDEFINED,
 };
 
 use super::capture::is_anonymous_fn_def;
@@ -341,10 +341,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         match expr {
-            Expr::Number(n) => {
-                self.body.f64_const(*n);
-                return Ok(());
-            }
             Expr::Ident(name) => {
                 if let Some(storage) = self.resolve_var(name) {
                     match storage {
@@ -483,20 +479,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
 
         match expr {
-            Expr::Number(n) => {
-                self.body
-                    .i64_const(JsValue::from_number(*n).to_bits() as i64);
-                Ok(())
-            }
-            Expr::Bool(b) => {
-                self.body
-                    .i64_const(if *b { V_BOOL_TRUE } else { V_BOOL_FALSE } as i64);
-                Ok(())
-            }
-            Expr::Null => {
-                self.body.i64_const(V_NULL as i64);
-                Ok(())
-            }
             Expr::This if self.is_fast_reg && !self.uses_captured_this => {
                 self.body.local_get(P_FAST_THIS);
                 Ok(())
@@ -843,45 +825,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     match (method.as_str(), args.as_slice()) {
                         ("push", [CallArg::Expr(arg_expr)]) => {
                             let res_loc = self.alloc_i64_temp();
-                            self.emit_array_push_fast_val(
-                                obj,
-                                prop,
-                                args,
-                                arg_expr,
-                                Some(res_loc),
-                            )?;
+                            self.emit_array_push_fast_val(obj, prop, arg_expr, Some(res_loc))?;
                             self.body.local_get(res_loc);
                             self.free_i64_temp(res_loc);
                             return Ok(());
                         }
                         ("charCodeAt", [CallArg::Expr(idx_expr)]) => {
                             let res_loc = self.alloc_i64_temp();
-                            self.emit_str_char_code_at_fast_val(
-                                obj, prop, args, idx_expr, res_loc,
-                            )?;
+                            self.emit_str_char_code_at_fast_val(obj, prop, idx_expr, res_loc)?;
                             self.body.local_get(res_loc);
                             self.free_i64_temp(res_loc);
                             return Ok(());
                         }
                         ("slice", [CallArg::Expr(start_expr), CallArg::Expr(end_expr)]) => {
                             let res_loc = self.alloc_i64_temp();
-                            self.emit_str_slice_fast_val(
-                                obj, prop, args, start_expr, end_expr, res_loc,
-                            )?;
+                            self.emit_str_slice_fast_val(obj, prop, start_expr, end_expr, res_loc)?;
                             self.body.local_get(res_loc);
                             self.free_i64_temp(res_loc);
                             return Ok(());
                         }
                         ("indexOf", [CallArg::Expr(needle_expr)]) => {
                             let res_loc = self.alloc_i64_temp();
-                            self.emit_str_index_of_fast_val(obj, prop, args, needle_expr, res_loc)?;
+                            self.emit_str_index_of_fast_val(obj, prop, needle_expr, res_loc)?;
                             self.body.local_get(res_loc);
                             self.free_i64_temp(res_loc);
                             return Ok(());
                         }
                         ("get", [CallArg::Expr(key_expr)]) => {
                             let res_loc = self.alloc_i64_temp();
-                            self.emit_map_get_fast_val(obj, prop, args, key_expr, Some(res_loc))?;
+                            self.emit_map_get_fast_val(obj, prop, key_expr, Some(res_loc))?;
                             self.body.local_get(res_loc);
                             self.free_i64_temp(res_loc);
                             return Ok(());
@@ -891,7 +863,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_map_set_fast_val(
                                 obj,
                                 prop,
-                                args,
                                 key_expr,
                                 val_expr,
                                 Some(res_loc),
@@ -902,7 +873,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         }
                         ("add", [CallArg::Expr(key_expr)]) => {
                             let res_loc = self.alloc_i64_temp();
-                            self.emit_set_add_fast_val(obj, prop, args, key_expr, Some(res_loc))?;
+                            self.emit_set_add_fast_val(obj, prop, key_expr, Some(res_loc))?;
                             self.body.local_get(res_loc);
                             self.free_i64_temp(res_loc);
                             return Ok(());
@@ -912,7 +883,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_map_set_bool_fast_val(
                                 obj,
                                 prop,
-                                args,
                                 key_expr,
                                 false,
                                 Some(res_loc),
@@ -926,7 +896,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_map_set_bool_fast_val(
                                 obj,
                                 prop,
-                                args,
                                 key_expr,
                                 true,
                                 Some(res_loc),
@@ -940,7 +909,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_promise_then_fast_val(
                                 obj,
                                 prop,
-                                args,
                                 ful_expr,
                                 None,
                                 Some(res_loc),
@@ -954,7 +922,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                             self.emit_promise_then_fast_val(
                                 obj,
                                 prop,
-                                args,
                                 ful_expr,
                                 Some(rej_expr),
                                 Some(res_loc),
@@ -1502,10 +1469,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let mark = self.save_temps();
                 let obj_val = self.alloc_i64_temp();
                 let val_loc = self.alloc_i64_temp();
-                let cse = self
-                    .resolve_prop_cse_var(obj)
-                    .and_then(|v| self.lookup_prop_cse(v, name))
-                    .map(|(s, b, _, sa)| (s, b, sa));
+                let cse = self.resolve_prop_cse_var(obj).and_then(|v| {
+                    self.lookup_prop_cse(v, name)
+                        .map(|(s, b, _, sa)| (v, s, b, sa))
+                });
                 self.compile_expr_i64(obj)?;
                 self.body.local_set(obj_val);
                 if !self.expr_cannot_gc(right) && !self.expr_is_const_local(obj) {
@@ -1654,40 +1621,37 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 {
                     match (method.as_str(), args.as_slice()) {
                         ("push", [CallArg::Expr(arg_expr)]) => {
-                            self.emit_array_push_fast_val(obj, prop, args, arg_expr, None)?;
+                            self.emit_array_push_fast_val(obj, prop, arg_expr, None)?;
                             return Ok(());
                         }
                         ("set", [CallArg::Expr(key_expr), CallArg::Expr(val_expr)]) => {
-                            self.emit_map_set_fast_val(obj, prop, args, key_expr, val_expr, None)?;
+                            self.emit_map_set_fast_val(obj, prop, key_expr, val_expr, None)?;
                             return Ok(());
                         }
                         ("add", [CallArg::Expr(key_expr)]) => {
-                            self.emit_set_add_fast_val(obj, prop, args, key_expr, None)?;
+                            self.emit_set_add_fast_val(obj, prop, key_expr, None)?;
                             return Ok(());
                         }
                         ("delete", [CallArg::Expr(key_expr)]) => {
-                            self.emit_map_set_bool_fast_val(obj, prop, args, key_expr, true, None)?;
+                            self.emit_map_set_bool_fast_val(obj, prop, key_expr, true, None)?;
                             return Ok(());
                         }
                         ("has", [CallArg::Expr(key_expr)]) => {
-                            self.emit_map_set_bool_fast_val(
-                                obj, prop, args, key_expr, false, None,
-                            )?;
+                            self.emit_map_set_bool_fast_val(obj, prop, key_expr, false, None)?;
                             return Ok(());
                         }
                         ("get", [CallArg::Expr(key_expr)]) => {
-                            self.emit_map_get_fast_val(obj, prop, args, key_expr, None)?;
+                            self.emit_map_get_fast_val(obj, prop, key_expr, None)?;
                             return Ok(());
                         }
                         ("then", [CallArg::Expr(ful_expr)]) => {
-                            self.emit_promise_then_fast_val(obj, prop, args, ful_expr, None, None)?;
+                            self.emit_promise_then_fast_val(obj, prop, ful_expr, None, None)?;
                             return Ok(());
                         }
                         ("then", [CallArg::Expr(ful_expr), CallArg::Expr(rej_expr)]) => {
                             self.emit_promise_then_fast_val(
                                 obj,
                                 prop,
-                                args,
                                 ful_expr,
                                 Some(rej_expr),
                                 None,
@@ -1712,29 +1676,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     // -----------------------------------------------------------------------
-    // Inline `Map.prototype.*` and `Set.prototype.*` Fast Paths
+    // Inline `Map.prototype.*`, `Set.prototype.*`, and `Promise.prototype.then`
+    // Fast Paths (single-evaluation arguments; no exponential AST duplication)
     // -----------------------------------------------------------------------
 
-    fn emit_map_get_fast_val(
+    /// Sets `out_flag` to `1` iff `obj_val` is a plain (`shape == 0`) object of
+    /// `kind_tag` whose prototype matches `*(rt + fast_proto_off)`, else `0`.
+    fn emit_check_plain_builtin_obj(
         &mut self,
-        obj: &Expr,
-        prop: &MemberProp,
-        args: &[CallArg],
-        key_expr: &Expr,
-        res_loc: Option<u32>,
-    ) -> Result<(), String> {
-        let mark = self.save_temps();
-        let obj_val = self.alloc_i64_temp();
-        let key_val = self.alloc_i64_temp();
-        self.compile_expr_i64(obj)?;
-        self.body.local_set(obj_val);
-        if !self.expr_cannot_gc(key_expr) && !self.expr_is_const_local(obj) {
-            self.emit_root_i64_across_gc(obj_val);
-        }
-
-        self.body.block_void();
-        self.wasm_depth += 1;
-
+        obj_val: u32,
+        kind_tag: u32,
+        fast_proto_off: u32,
+        out_flag: u32,
+    ) {
+        self.body.i32_const(0);
+        self.body.local_set(out_flag);
         self.body.local_get(obj_val);
         self.body.i64_const(32);
         self.body.i64_shr_u();
@@ -1742,8 +1698,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(TAG_OBJECT as i32);
         self.body.i32_eq();
         self.body.if_void();
-        self.wasm_depth += 1;
-
         self.body.local_get(P_RT);
         self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
@@ -1752,9 +1706,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_shl();
         self.body.i32_add();
         self.body.local_tee(self.l_tmp_i32_a);
-
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
-        self.body.i32_const(crate::gc::OBJ_KIND_MAP as i32);
+        self.body.i32_const(kind_tag as i32);
         self.body.i32_eq();
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
@@ -1763,14 +1716,98 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_FAST_MAP_PROTO);
+        self.body.i32_load(2, fast_proto_off);
         self.body.i32_eq();
         self.body.i32_and();
+        self.body.local_set(out_flag);
+        self.body.end();
+    }
+
+    /// When `fast_kind == 0`, resolves `obj[prop]` into `(this_slot, callee_slot)`
+    /// BEFORE argument evaluation, preserving strict ECMA-262 evaluation order
+    /// and keeping `(this_slot, callee_slot)` GC-rooted across argument expressions.
+    fn emit_resolve_slow_method_if_zero(
+        &mut self,
+        fast_kind: u32,
+        obj_val: u32,
+        prop: &MemberProp,
+        this_slot: u32,
+        callee_slot: u32,
+    ) -> Result<(), String> {
+        self.body.local_get(fast_kind);
+        self.body.i32_eqz();
         self.body.if_void();
         self.wasm_depth += 1;
+        self.emit_ensure_lazy_frame();
+        self.body.local_get(self.l_faddr);
+        self.body.local_get(obj_val);
+        self.body.i64_store(3, this_slot * 8);
+        self.emit_member_get(this_slot, prop, callee_slot)?;
+        self.body.end();
+        self.wasm_depth -= 1;
+        Ok(())
+    }
+
+    /// Invokes a pre-resolved `(callee_slot, this_slot)` method with already-
+    /// evaluated `i64` argument locals, avoiding duplicate argument compilation.
+    fn emit_slow_method_call_with_vals(
+        &mut self,
+        callee_slot: u32,
+        this_slot: u32,
+        arg_vals: &[u32],
+        res_loc: Option<u32>,
+    ) {
+        let mark_call = self.save_temps();
+        let argc = arg_vals.len() as u32;
+        let args_base = self.alloc_temp_block(argc.max(1));
+        let d_slot = self.alloc_slot();
+        for (i, &val_loc) in arg_vals.iter().enumerate() {
+            self.body.local_get(self.l_faddr);
+            self.body.local_get(val_loc);
+            self.body.i64_store(3, (args_base + i as u32) * 8);
+        }
+        self.emit_call_fast(callee_slot, this_slot, args_base, argc, d_slot);
+        if let Some(dst) = res_loc {
+            self.body.local_get(self.l_faddr);
+            self.body.i64_load(3, d_slot * 8);
+            self.body.local_set(dst);
+        }
+        self.restore_temps(mark_call);
+    }
+
+    fn emit_map_get_fast_val(
+        &mut self,
+        obj: &Expr,
+        prop: &MemberProp,
+        key_expr: &Expr,
+        res_loc: Option<u32>,
+    ) -> Result<(), String> {
+        let mark = self.save_temps();
+        let obj_val = self.alloc_i64_temp();
+        let key_val = self.alloc_i64_temp();
+        let fast_kind = self.alloc_i32_temp();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+
+        self.compile_expr_i64(obj)?;
+        self.body.local_set(obj_val);
+        if !self.expr_cannot_gc(key_expr) && !self.expr_is_const_local(obj) {
+            self.emit_root_i64_across_gc(obj_val);
+        }
+        self.emit_check_plain_builtin_obj(
+            obj_val,
+            crate::gc::OBJ_KIND_MAP,
+            crate::gc::RT_OFF_FAST_MAP_PROTO,
+            fast_kind,
+        );
+        self.emit_resolve_slow_method_if_zero(fast_kind, obj_val, prop, this_slot, callee_slot)?;
 
         self.compile_expr_i64(key_expr)?;
         self.body.local_set(key_val);
+
+        self.body.local_get(fast_kind);
+        self.body.if_void();
+        self.wasm_depth += 1;
         let f_get = self.mc.import_fn_sig_ret(
             "js_rt_map_get_fast",
             &[
@@ -1790,32 +1827,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         } else {
             self.body.drop_op();
         }
-        self.body.br(2);
-
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.body.else_op();
+        self.emit_slow_method_call_with_vals(callee_slot, this_slot, &[key_val], res_loc);
         self.body.end();
         self.wasm_depth -= 1;
 
-        // Cold slow path.
-        let mark_slow = self.save_temps();
-        let this_slot = self.alloc_slot();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, this_slot * 8);
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
-        if let Some(dst) = res_loc {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, d_slot * 8);
-            self.body.local_set(dst);
-        }
-        self.restore_temps(mark_slow);
-
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.free_i32_temp(fast_kind);
         self.free_i64_temp(key_val);
         self.free_i64_temp(obj_val);
         self.restore_temps(mark);
@@ -1826,7 +1843,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         key_expr: &Expr,
         val_expr: &Expr,
         res_loc: Option<u32>,
@@ -1835,49 +1851,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let obj_val = self.alloc_i64_temp();
         let key_val = self.alloc_i64_temp();
         let val_loc = self.alloc_i64_temp();
+        let fast_kind = self.alloc_i32_temp();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(obj_val);
         let args_can_gc = !self.expr_cannot_gc(key_expr) || !self.expr_cannot_gc(val_expr);
         if args_can_gc && !self.expr_is_const_local(obj) {
             self.emit_root_i64_across_gc(obj_val);
         }
-
-        self.body.block_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(obj_val);
-        self.body.i64_const(32);
-        self.body.i64_shr_u();
-        self.body.i32_wrap_i64();
-        self.body.i32_const(TAG_OBJECT as i32);
-        self.body.i32_eq();
-        self.body.if_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
-        self.body.local_get(obj_val);
-        self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
-
-        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
-        self.body.i32_const(crate::gc::OBJ_KIND_MAP as i32);
-        self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
-        self.body.i32_eqz();
-        self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_FAST_MAP_PROTO);
-        self.body.i32_eq();
-        self.body.i32_and();
-        self.body.if_void();
-        self.wasm_depth += 1;
+        self.emit_check_plain_builtin_obj(
+            obj_val,
+            crate::gc::OBJ_KIND_MAP,
+            crate::gc::RT_OFF_FAST_MAP_PROTO,
+            fast_kind,
+        );
+        self.emit_resolve_slow_method_if_zero(fast_kind, obj_val, prop, this_slot, callee_slot)?;
 
         self.compile_expr_i64(key_expr)?;
         self.body.local_set(key_val);
@@ -1886,6 +1876,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         self.compile_expr_i64(val_expr)?;
         self.body.local_set(val_loc);
+
+        self.body.local_get(fast_kind);
+        self.body.if_void();
+        self.wasm_depth += 1;
         let f_set = self.mc.import_fn_sig_ret(
             "js_rt_map_set_fast",
             &[
@@ -1906,32 +1900,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(obj_val);
             self.body.local_set(dst);
         }
-        self.body.br(2);
-
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.body.else_op();
+        self.emit_slow_method_call_with_vals(callee_slot, this_slot, &[key_val, val_loc], res_loc);
         self.body.end();
         self.wasm_depth -= 1;
 
-        // Cold slow path.
-        let mark_slow = self.save_temps();
-        let this_slot = self.alloc_slot();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, this_slot * 8);
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
-        if let Some(dst) = res_loc {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, d_slot * 8);
-            self.body.local_set(dst);
-        }
-        self.restore_temps(mark_slow);
-
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.free_i32_temp(fast_kind);
         self.free_i64_temp(val_loc);
         self.free_i64_temp(key_val);
         self.free_i64_temp(obj_val);
@@ -1943,58 +1917,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         key_expr: &Expr,
         res_loc: Option<u32>,
     ) -> Result<(), String> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let key_val = self.alloc_i64_temp();
+        let fast_kind = self.alloc_i32_temp();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(obj_val);
         if !self.expr_cannot_gc(key_expr) && !self.expr_is_const_local(obj) {
             self.emit_root_i64_across_gc(obj_val);
         }
-
-        self.body.block_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(obj_val);
-        self.body.i64_const(32);
-        self.body.i64_shr_u();
-        self.body.i32_wrap_i64();
-        self.body.i32_const(TAG_OBJECT as i32);
-        self.body.i32_eq();
-        self.body.if_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
-        self.body.local_get(obj_val);
-        self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
-
-        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
-        self.body.i32_const(crate::gc::OBJ_KIND_SET as i32);
-        self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
-        self.body.i32_eqz();
-        self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_FAST_SET_PROTO);
-        self.body.i32_eq();
-        self.body.i32_and();
-        self.body.if_void();
-        self.wasm_depth += 1;
+        self.emit_check_plain_builtin_obj(
+            obj_val,
+            crate::gc::OBJ_KIND_SET,
+            crate::gc::RT_OFF_FAST_SET_PROTO,
+            fast_kind,
+        );
+        self.emit_resolve_slow_method_if_zero(fast_kind, obj_val, prop, this_slot, callee_slot)?;
 
         self.compile_expr_i64(key_expr)?;
         self.body.local_set(key_val);
+
+        self.body.local_get(fast_kind);
+        self.body.if_void();
+        self.wasm_depth += 1;
         let f_add = self.mc.import_fn_sig_ret(
             "js_rt_set_add_fast",
             &[
@@ -2013,32 +1964,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(obj_val);
             self.body.local_set(dst);
         }
-        self.body.br(2);
-
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.body.else_op();
+        self.emit_slow_method_call_with_vals(callee_slot, this_slot, &[key_val], res_loc);
         self.body.end();
         self.wasm_depth -= 1;
 
-        // Cold slow path.
-        let mark_slow = self.save_temps();
-        let this_slot = self.alloc_slot();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, this_slot * 8);
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
-        if let Some(dst) = res_loc {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, d_slot * 8);
-            self.body.local_set(dst);
-        }
-        self.restore_temps(mark_slow);
-
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.free_i32_temp(fast_kind);
         self.free_i64_temp(key_val);
         self.free_i64_temp(obj_val);
         self.restore_temps(mark);
@@ -2049,7 +1980,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         key_expr: &Expr,
         is_delete: bool,
         res_loc: Option<u32>,
@@ -2058,15 +1988,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let obj_val = self.alloc_i64_temp();
         let key_val = self.alloc_i64_temp();
         let kind_tmp = self.alloc_i32_temp();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(obj_val);
         if !self.expr_cannot_gc(key_expr) && !self.expr_is_const_local(obj) {
             self.emit_root_i64_across_gc(obj_val);
         }
 
-        self.body.block_void();
-        self.wasm_depth += 1;
-
+        // `kind_tmp = 1` if plain intact Map, `2` if plain intact Set, else `0`.
+        self.body.i32_const(0);
+        self.body.local_set(kind_tmp);
         self.body.local_get(obj_val);
         self.body.i64_const(32);
         self.body.i64_shr_u();
@@ -2074,8 +2007,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(TAG_OBJECT as i32);
         self.body.i32_eq();
         self.body.if_void();
-        self.wasm_depth += 1;
-
         self.body.local_get(P_RT);
         self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
@@ -2084,16 +2015,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_shl();
         self.body.i32_add();
         self.body.local_tee(self.l_tmp_i32_a);
-
-        // `kind_tmp = 1` if plain intact Map, `2` if plain intact Set, else `0`.
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.i32_eqz();
         self.body.if_void();
-        self.wasm_depth += 1;
-
-        self.body.i32_const(0);
-        self.body.local_set(kind_tmp);
-
         self.body.local_get(self.l_tmp_i32_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.local_tee(self.l_tmp_i32_b);
@@ -2125,13 +2049,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.body.end();
         self.body.end();
+        self.body.end();
+        self.body.end();
+
+        self.emit_resolve_slow_method_if_zero(kind_tmp, obj_val, prop, this_slot, callee_slot)?;
+
+        self.compile_expr_i64(key_expr)?;
+        self.body.local_set(key_val);
 
         self.body.local_get(kind_tmp);
         self.body.if_void();
         self.wasm_depth += 1;
-
-        self.compile_expr_i64(key_expr)?;
-        self.body.local_set(key_val);
         let map_fn_name = if is_delete {
             "js_rt_map_delete_fast"
         } else {
@@ -2173,34 +2101,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         } else {
             self.body.drop_op();
         }
-        self.body.br(3);
-
-        self.body.end(); // kind_tmp != 0
-        self.wasm_depth -= 1;
-        self.body.end(); // shape == 0
-        self.wasm_depth -= 1;
-        self.body.end(); // tag == OBJECT
-        self.wasm_depth -= 1;
-
-        // Cold slow path.
-        let mark_slow = self.save_temps();
-        let this_slot = self.alloc_slot();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, this_slot * 8);
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
-        if let Some(dst) = res_loc {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, d_slot * 8);
-            self.body.local_set(dst);
-        }
-        self.restore_temps(mark_slow);
-
+        self.body.else_op();
+        self.emit_slow_method_call_with_vals(callee_slot, this_slot, &[key_val], res_loc);
         self.body.end();
         self.wasm_depth -= 1;
+
         self.free_i32_temp(kind_tmp);
         self.free_i64_temp(key_val);
         self.free_i64_temp(obj_val);
@@ -2212,7 +2117,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         ful_expr: &Expr,
         rej_expr: Option<&Expr>,
         res_loc: Option<u32>,
@@ -2222,6 +2126,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let ful_val = self.alloc_i64_temp();
         let rej_val = self.alloc_i64_temp();
         let out_tmp = self.alloc_i64_temp();
+        let fast_kind = self.alloc_i32_temp();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(obj_val);
         let args_can_gc =
@@ -2229,43 +2137,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if args_can_gc && !self.expr_is_const_local(obj) {
             self.emit_root_i64_across_gc(obj_val);
         }
-
-        self.body.block_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(obj_val);
-        self.body.i64_const(32);
-        self.body.i64_shr_u();
-        self.body.i32_wrap_i64();
-        self.body.i32_const(TAG_OBJECT as i32);
-        self.body.i32_eq();
-        self.body.if_void();
-        self.wasm_depth += 1;
-
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
-        self.body.local_get(obj_val);
-        self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
-
-        self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
-        self.body.i32_const(crate::gc::OBJ_KIND_PROMISE as i32);
-        self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
-        self.body.i32_eqz();
-        self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
-        self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_FAST_PROMISE_PROTO);
-        self.body.i32_eq();
-        self.body.i32_and();
-        self.body.if_void();
-        self.wasm_depth += 1;
+        self.emit_check_plain_builtin_obj(
+            obj_val,
+            crate::gc::OBJ_KIND_PROMISE,
+            crate::gc::RT_OFF_FAST_PROMISE_PROTO,
+            fast_kind,
+        );
+        self.emit_resolve_slow_method_if_zero(fast_kind, obj_val, prop, this_slot, callee_slot)?;
 
         self.compile_expr_i64(ful_expr)?;
         self.body.local_set(ful_val);
@@ -2279,6 +2157,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i64_const(V_UNDEFINED as i64);
             self.body.local_set(rej_val);
         }
+
+        self.body.local_get(fast_kind);
+        self.body.if_void();
+        self.wasm_depth += 1;
         let f_then = self.mc.import_fn_sig_ret(
             "js_rt_promise_then_fast",
             &[
@@ -2303,32 +2185,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(out_tmp);
             self.body.local_set(dst);
         }
-        self.body.br(2);
-
-        self.body.end();
-        self.wasm_depth -= 1;
-        self.body.end();
-        self.wasm_depth -= 1;
-
-        // Cold slow path.
-        let mark_slow = self.save_temps();
-        let this_slot = self.alloc_slot();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, this_slot * 8);
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
-        if let Some(dst) = res_loc {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, d_slot * 8);
-            self.body.local_set(dst);
+        self.body.else_op();
+        if rej_expr.is_some() {
+            self.emit_slow_method_call_with_vals(
+                callee_slot,
+                this_slot,
+                &[ful_val, rej_val],
+                res_loc,
+            );
+        } else {
+            self.emit_slow_method_call_with_vals(callee_slot, this_slot, &[ful_val], res_loc);
         }
-        self.restore_temps(mark_slow);
-
         self.body.end();
         self.wasm_depth -= 1;
+
+        self.free_i32_temp(fast_kind);
         self.free_i64_temp(out_tmp);
         self.free_i64_temp(rej_val);
         self.free_i64_temp(ful_val);
@@ -2348,28 +2219,27 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         arg_expr: &Expr,
         res_loc: Option<u32>,
     ) -> Result<(), String> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let val_loc = self.alloc_i64_temp();
+        let fast_kind = self.alloc_i32_temp();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(obj_val);
         let need_root = !self.expr_cannot_gc(arg_expr);
         if need_root && !self.expr_is_const_local(obj) {
-            let root = self.alloc_slot();
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(obj_val);
-            self.body.i64_store(3, root * 8);
+            self.emit_root_i64_across_gc(obj_val);
         }
-
-        self.body.block_void();
-        self.wasm_depth += 1;
 
         // 1. Check receiver is a plain writable Array inheriting intact `Array.prototype`
         //    BEFORE evaluating `arg_expr`.
+        self.body.i32_const(0);
+        self.body.local_set(fast_kind);
         self.body.local_get(obj_val);
         self.body.i64_const(32);
         self.body.i64_shr_u();
@@ -2377,8 +2247,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(TAG_OBJECT as i32);
         self.body.i32_eq();
         self.body.if_void();
-        self.wasm_depth += 1;
-
         self.body.local_get(P_RT);
         self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
@@ -2387,7 +2255,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_shl();
         self.body.i32_add();
         self.body.local_tee(self.l_tmp_i32_a);
-
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
         self.body.i32_eq();
@@ -2407,12 +2274,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_load(2, crate::gc::RT_OFF_FAST_ARRAY_PROTO);
         self.body.i32_eq();
         self.body.i32_and();
+        self.body.local_set(fast_kind);
+        self.body.end();
+
+        self.emit_resolve_slow_method_if_zero(fast_kind, obj_val, prop, this_slot, callee_slot)?;
+
+        // 2. Evaluate `arg_expr` exactly once.
+        self.compile_expr_i64(arg_expr)?;
+        self.body.local_set(val_loc);
+
+        // 3. Dispatch inline fast path vs pre-resolved generic method call.
+        self.body.local_get(fast_kind);
         self.body.if_void();
         self.wasm_depth += 1;
 
-        // Callee is now resolved to intrinsic `Array.prototype.push`; evaluate `arg_expr`.
-        self.compile_expr_i64(arg_expr)?;
-        self.body.local_set(val_loc);
+        self.body.block_void(); // $fast_done
+        self.wasm_depth += 1;
 
         // Reload `obj_ptr` after evaluating `arg_expr` (in case GC/alloc grew ObjectArena).
         self.body.local_get(P_RT);
@@ -2538,11 +2415,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i64_add();
             self.body.local_set(dst_loc);
         }
-        self.body.br(4); // exits $fallback (0), len<cap if (1), arr-check if (2), tag if (3), $done (4)
+        self.body.br(2); // exits $fallback (0), len<cap if (1), $fast_done (2)
         self.body.end(); // $fallback
-        self.body.end();
+        self.body.end(); // len<cap if
 
         // Intrinsic fallback (capacity growth or post-arg freeze/seal).
+        self.emit_ensure_lazy_frame();
         let mark_grow = self.save_temps();
         let a_slot = self.alloc_slot();
         let v_slot = self.alloc_slot();
@@ -2566,32 +2444,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_set(dst_loc);
         }
         self.restore_temps(mark_grow);
-        self.body.br(2); // exits arr-check if (0), tag if (1), $done (2)
 
-        self.body.end(); // arr-check if
-        self.wasm_depth -= 1;
-        self.body.end(); // tag if
+        self.body.end(); // $fast_done
         self.wasm_depth -= 1;
 
-        // Cold slow path: generic `obj.push(arg)` method lookup and invocation.
-        let mark_slow = self.save_temps();
-        let this_slot = self.alloc_slot();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, this_slot * 8);
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
-        if let Some(dst_loc) = res_loc {
-            self.body.local_get(self.l_faddr);
-            self.body.i64_load(3, d_slot * 8);
-            self.body.local_set(dst_loc);
-        }
-        self.restore_temps(mark_slow);
-
-        self.body.end(); // $done
+        self.body.else_op();
+        self.emit_slow_method_call_with_vals(callee_slot, this_slot, &[val_loc], res_loc);
+        self.body.end(); // fast_kind if
         self.wasm_depth -= 1;
+
+        self.free_i32_temp(fast_kind);
         self.free_i64_temp(val_loc);
         self.free_i64_temp(obj_val);
         self.restore_temps(mark);
@@ -2604,24 +2466,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         idx_expr: &Expr,
         res_loc: u32,
     ) -> Result<(), String> {
         let mark = self.save_temps();
         let obj_val = self.alloc_i64_temp();
         let idx_val = self.alloc_i64_temp();
+        let fast_kind = self.alloc_i32_temp();
+        let this_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(obj_val);
         if !self.expr_cannot_gc(idx_expr) && !self.expr_is_const_local(obj) {
-            let root = self.alloc_slot();
-            self.body.local_get(self.l_faddr);
-            self.body.local_get(obj_val);
-            self.body.i64_store(3, root * 8);
+            self.emit_root_i64_across_gc(obj_val);
         }
-
-        self.body.block_void();
-        self.wasm_depth += 1;
 
         self.body.local_get(obj_val);
         self.body.i64_const(32);
@@ -2634,8 +2493,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(0);
         self.body.i32_ne();
         self.body.i32_and();
-        self.body.if_void();
-        self.wasm_depth += 1;
+        self.body.local_set(fast_kind);
+
+        self.emit_resolve_slow_method_if_zero(fast_kind, obj_val, prop, this_slot, callee_slot)?;
 
         let unboxed_idx = self.expr_is_unboxed_int(idx_expr);
         if unboxed_idx {
@@ -2645,6 +2505,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.compile_expr_i64(idx_expr)?;
             self.body.local_set(idx_val);
         }
+
+        self.body.local_get(fast_kind);
+        self.body.if_void();
+        self.wasm_depth += 1;
+
+        self.body.block_void(); // $fast_done
+        self.wasm_depth += 1;
 
         // Load `str_slot = *(u32*)(P_RT + RT_OFF_STRINGS_PTR) + ((obj_val as i32) << STR_SLOT_SHIFT)`.
         self.body.local_get(P_RT);
@@ -2709,10 +2576,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_add();
         self.body.local_set(res_loc);
         self.body.end();
-        self.body.br(2);
+        self.body.br(1); // exits in-bounds if (0), $fast_done (1)
         self.body.end();
 
         // Intrinsic fallback (OOB -> NaN, non-int coercion).
+        self.emit_ensure_lazy_frame();
         let mark_fb = self.save_temps();
         let s_slot = self.alloc_slot();
         let i_slot = self.alloc_slot();
@@ -2738,28 +2606,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_load(3, d_slot * 8);
         self.body.local_set(res_loc);
         self.restore_temps(mark_fb);
-        self.body.br(1);
 
-        self.body.end();
+        self.body.end(); // $fast_done
         self.wasm_depth -= 1;
 
-        // Cold slow path (non-string or mutated `String.prototype`).
-        let mark_slow = self.save_temps();
-        let this_slot = self.alloc_slot();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.body.local_get(self.l_faddr);
-        self.body.local_get(obj_val);
-        self.body.i64_store(3, this_slot * 8);
-        self.emit_member_get(this_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, this_slot, args, false, d_slot)?;
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark_slow);
-
-        self.body.end(); // $done
+        self.body.else_op();
+        if unboxed_idx {
+            self.body.local_get(idx_val);
+            self.body.i64_const(V_INT_BIAS as i64);
+            self.body.i64_add();
+            self.body.local_set(idx_val);
+        }
+        self.emit_slow_method_call_with_vals(callee_slot, this_slot, &[idx_val], Some(res_loc));
+        self.body.end(); // fast_kind if
         self.wasm_depth -= 1;
+
+        self.free_i32_temp(fast_kind);
         self.free_i64_temp(idx_val);
         self.free_i64_temp(obj_val);
         self.restore_temps(mark);
@@ -2771,21 +2633,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         start_expr: &Expr,
         end_expr: &Expr,
         res_loc: u32,
     ) -> Result<(), String> {
         let mark = self.save_temps();
+        let fast_kind = self.alloc_i32_temp();
+        self.emit_ensure_lazy_frame();
         let s_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+        let args_base = self.alloc_temp_block(2);
+        let d_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(self.l_tmp_i64_a);
         self.body.local_get(self.l_faddr);
         self.body.local_get(self.l_tmp_i64_a);
         self.body.i64_store(3, s_slot * 8);
-
-        self.body.block_void();
-        self.wasm_depth += 1;
 
         self.body.local_get(self.l_faddr);
         self.body.i32_load(2, s_slot * 8 + 4);
@@ -2796,44 +2660,40 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(0);
         self.body.i32_ne();
         self.body.i32_and();
+        self.body.local_set(fast_kind);
+
+        self.body.local_get(fast_kind);
+        self.body.i32_eqz();
         self.body.if_void();
         self.wasm_depth += 1;
+        self.emit_member_get(s_slot, prop, callee_slot)?;
+        self.body.end();
+        self.wasm_depth -= 1;
 
-        let mark_fast = self.save_temps();
-        let a_slot = self.alloc_slot();
-        let b_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.compile_expr(start_expr, a_slot)?;
-        self.compile_expr(end_expr, b_slot)?;
+        self.compile_expr(start_expr, args_base)?;
+        self.compile_expr(end_expr, args_base + 1)?;
+
+        self.body.local_get(fast_kind);
+        self.body.if_void();
+        self.wasm_depth += 1;
         let f_sl = self.mc.import_fn("js_rt_str_slice", 5, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(s_slot);
-        self.emit_abs_slot(a_slot);
-        self.emit_abs_slot(b_slot);
+        self.emit_abs_slot(args_base);
+        self.emit_abs_slot(args_base + 1);
         self.emit_abs_slot(d_slot);
         self.body.call(f_sl);
         self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark_fast);
-        self.body.br(1);
-
+        self.body.else_op();
+        self.emit_call_fast(callee_slot, s_slot, args_base, 2, d_slot);
         self.body.end();
         self.wasm_depth -= 1;
 
-        let mark_slow = self.save_temps();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.emit_member_get(s_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, s_slot, args, false, d_slot)?;
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, d_slot * 8);
         self.body.local_set(res_loc);
-        self.restore_temps(mark_slow);
 
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.free_i32_temp(fast_kind);
         self.restore_temps(mark);
         Ok(())
     }
@@ -2843,20 +2703,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         &mut self,
         obj: &Expr,
         prop: &MemberProp,
-        args: &[CallArg],
         needle_expr: &Expr,
         res_loc: u32,
     ) -> Result<(), String> {
         let mark = self.save_temps();
+        let fast_kind = self.alloc_i32_temp();
+        self.emit_ensure_lazy_frame();
         let s_slot = self.alloc_slot();
+        let callee_slot = self.alloc_slot();
+        let args_base = self.alloc_temp_block(1);
+        let d_slot = self.alloc_slot();
+
         self.compile_expr_i64(obj)?;
         self.body.local_set(self.l_tmp_i64_a);
         self.body.local_get(self.l_faddr);
         self.body.local_get(self.l_tmp_i64_a);
         self.body.i64_store(3, s_slot * 8);
-
-        self.body.block_void();
-        self.wasm_depth += 1;
 
         self.body.local_get(self.l_faddr);
         self.body.i32_load(2, s_slot * 8 + 4);
@@ -2867,41 +2729,38 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(0);
         self.body.i32_ne();
         self.body.i32_and();
+        self.body.local_set(fast_kind);
+
+        self.body.local_get(fast_kind);
+        self.body.i32_eqz();
         self.body.if_void();
         self.wasm_depth += 1;
+        self.emit_member_get(s_slot, prop, callee_slot)?;
+        self.body.end();
+        self.wasm_depth -= 1;
 
-        let mark_fast = self.save_temps();
-        let n_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.compile_expr(needle_expr, n_slot)?;
+        self.compile_expr(needle_expr, args_base)?;
+
+        self.body.local_get(fast_kind);
+        self.body.if_void();
+        self.wasm_depth += 1;
         let f_io = self.mc.import_fn("js_rt_str_index_of", 4, true);
         self.body.local_get(P_RT);
         self.emit_abs_slot(s_slot);
-        self.emit_abs_slot(n_slot);
+        self.emit_abs_slot(args_base);
         self.emit_abs_slot(d_slot);
         self.body.call(f_io);
         self.emit_check_throw();
-        self.body.local_get(self.l_faddr);
-        self.body.i64_load(3, d_slot * 8);
-        self.body.local_set(res_loc);
-        self.restore_temps(mark_fast);
-        self.body.br(1);
-
+        self.body.else_op();
+        self.emit_call_fast(callee_slot, s_slot, args_base, 1, d_slot);
         self.body.end();
         self.wasm_depth -= 1;
 
-        let mark_slow = self.save_temps();
-        let callee_slot = self.alloc_slot();
-        let d_slot = self.alloc_slot();
-        self.emit_member_get(s_slot, prop, callee_slot)?;
-        self.emit_invoke_maybe_optional(callee_slot, s_slot, args, false, d_slot)?;
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, d_slot * 8);
         self.body.local_set(res_loc);
-        self.restore_temps(mark_slow);
 
-        self.body.end();
-        self.wasm_depth -= 1;
+        self.free_i32_temp(fast_kind);
         self.restore_temps(mark);
         Ok(())
     }
@@ -3842,11 +3701,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_set_prop_ic_val_cse(
         &mut self,
         obj_val: u32,
-        cse: Option<(u32, u32, Option<u32>)>,
+        cse: Option<(u32, u32, u32, Option<u32>)>,
         sym: SymRef,
         val_loc: u32,
     ) {
-        let Some((shape_loc, slots_base_loc, set_addr)) = cse else {
+        let Some((var_loc, shape_loc, slots_base_loc, set_addr)) = cse else {
             self.emit_set_prop_ic_val(obj_val, sym, val_loc);
             return;
         };
@@ -3858,6 +3717,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.block_void();
         self.wasm_depth += 1;
 
+        // Guard CSE fast paths and cache population with `obj_val == var_loc`:
+        // if RHS rebound `var_loc` (e.g. `a.x = (a = b, a.x + 1)`), `var_loc`'s
+        // cached shape/slots belong to `b`, NOT `obj_val` (`old_a`), so we must
+        // write to `obj_val` without touching `var_loc`'s CSE cache.
+        self.body.local_get(obj_val);
+        self.body.local_get(var_loc);
+        self.body.i64_eq();
+        self.body.if_void();
+        self.wasm_depth += 1;
+
         // Fast path 0a: direct loop-invariant writable slot address.
         if let Some(addr_loc) = set_addr {
             self.body.local_get(addr_loc);
@@ -3865,7 +3734,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(addr_loc);
             self.body.local_get(val_loc);
             self.body.i64_store(3, 0);
-            self.body.br(1);
+            self.body.br(2);
             self.body.end();
         }
 
@@ -3887,7 +3756,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         self.body.local_get(val_loc);
         self.body.i64_store(3, 0);
-        self.body.br(1);
+        self.body.br(2);
         self.body.end();
 
         self.emit_set_prop_ic_val_inner(
@@ -3897,6 +3766,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             ic,
             Some((shape_loc, slots_base_loc, set_addr)),
         );
+        self.body.br(1);
+        self.body.end();
+        self.wasm_depth -= 1;
+
+        // `var_loc` was rebound during RHS evaluation: write to captured `obj_val`
+        // without consulting or populating `var_loc`'s CSE cache.
+        self.emit_set_prop_ic_val_inner(obj_val, sym, val_loc, ic, None);
 
         self.body.end(); // $done
         self.wasm_depth -= 1;
@@ -4046,6 +3922,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
 
         // 3. Shared RHS evaluation and binary op (emitted once to avoid code bloat).
+        // Register our private `slot_addr_tmp` for call/rebind invalidation so
+        // ANY call, GC, freeze, delete, slot reallocation, or rebind during RHS
+        // permanently zeroes `slot_addr_tmp` (unlike `shape_loc`, nothing inside
+        // `right` can re-populate `slot_addr_tmp`).
+        let inval_marks = self.body.save_inval_marks();
+        self.body.register_call_inval(slot_addr_tmp);
+        self.body.register_var_inval(var_loc, slot_addr_tmp);
         if !self.expr_cannot_gc(right) {
             if !self.expr_is_const_local(obj) {
                 let root = self.alloc_slot();
@@ -4058,29 +3941,30 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(cur_val);
             self.body.i64_store(3, root * 8);
         }
-        if matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+        let rhs_res = if matches!(bin_op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
             && self.expr_prefers_f64(right)
         {
             let rhs_f = self.alloc_f64_temp();
-            self.compile_expr_f64(right)?;
-            self.body.local_set(rhs_f);
-            self.emit_binop_any_f64(bin_op, cur_val, rhs_f, res_loc);
+            let r = self.compile_expr_f64(right);
+            if r.is_ok() {
+                self.body.local_set(rhs_f);
+                self.emit_binop_any_f64(bin_op, cur_val, rhs_f, res_loc);
+            }
             self.free_f64_temp(rhs_f);
+            r
         } else {
-            self.compile_expr_i64(right)?;
-            self.body.local_set(rhs_val);
-            self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
-        }
+            let r = self.compile_expr_i64(right);
+            if r.is_ok() {
+                self.body.local_set(rhs_val);
+                self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
+            }
+            r
+        };
+        self.body.restore_inval_marks(inval_marks);
+        rhs_res?;
 
-        // 4. Write directly when `slot_addr_tmp != 0 && shape_loc != 0` (proving no
-        //    call, GC, IC miss, or reassignment of `obj` occurred during RHS/binop).
+        // 4. Write directly only if `slot_addr_tmp` survived Step 3 un-invalidated.
         self.body.local_get(slot_addr_tmp);
-        self.body.i32_const(0);
-        self.body.i32_ne();
-        self.body.local_get(shape_loc);
-        self.body.i32_const(0);
-        self.body.i32_ne();
-        self.body.i32_and();
         self.body.if_void();
         self.wasm_depth += 1;
         self.body.local_get(slot_addr_tmp);
@@ -4632,7 +4516,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         let mark = self.save_temps();
         let dst_slot = self.alloc_slot();
-        self.emit_ensure_lazy_frame();
         self.body.local_get(P_RT);
         self.emit_sym_ref(sym);
         self.emit_abs_slot(dst_slot);
@@ -4690,7 +4573,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         let mark = self.save_temps();
         let src_slot = self.alloc_slot();
-        self.emit_ensure_lazy_frame();
         self.body.local_get(self.l_faddr);
         self.body.local_get(val_loc);
         self.body.i64_store(3, src_slot * 8);

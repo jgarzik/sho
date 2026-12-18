@@ -40,7 +40,7 @@ use crate::parser::{parse_eval_program, parse_program};
 use crate::runtime::{CompiledFuncMeta, CompiledScript, Runtime, TemplateSiteEntry};
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, SymId, TAG_EMPTY, TAG_INTERNAL_I32, TAG_OBJECT, TAG_STRING,
-    TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_NULL, V_TAG_BASE,
+    TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY, V_INT_BIAS, V_INT_LO, V_TAG_BASE,
     V_UNDEFINED,
 };
 use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
@@ -3100,12 +3100,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_store_empty(&mut self, rel_slot: u32) {
         self.body.local_get(self.l_faddr);
         self.body.i64_const(V_EMPTY as i64);
-        self.body.i64_store(3, rel_slot * 8);
-    }
-
-    fn emit_store_null(&mut self, rel_slot: u32) {
-        self.body.local_get(self.l_faddr);
-        self.body.i64_const(V_NULL as i64);
         self.body.i64_store(3, rel_slot * 8);
     }
 

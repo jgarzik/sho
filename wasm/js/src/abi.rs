@@ -1089,13 +1089,27 @@ pub extern "C" fn js_rt_promise_then_fast(
             );
             return JsValue::from_object(child_ref).to_bits();
         }
-        match crate::builtins::call_native(
+        // Root receiver and both callbacks across the fallback `call_native`,
+        // which may invoke user `Symbol.species` / subclass constructors and GC.
+        let saved_sp = rt.shadow.sp();
+        let p_val = JsValue::from_object(p_ref);
+        if rt.shadow.push(p_val).is_none()
+            || rt.shadow.push(on_ful).is_none()
+            || rt.shadow.push(on_rej).is_none()
+        {
+            rt.shadow.pop_to(saved_sp);
+            rt.throw_range_error("Maximum call stack size exceeded");
+            return crate::value::V_EMPTY;
+        }
+        let res = crate::builtins::call_native(
             rt,
             crate::gc::NativeFn::PromiseProtoThen,
-            JsValue::from_object(p_ref),
+            p_val,
             &[on_ful, on_rej],
             false,
-        ) {
+        );
+        rt.shadow.pop_to(saved_sp);
+        match res {
             Ok(v) => v.to_bits(),
             Err(JsThrow) => crate::value::V_EMPTY,
         }
@@ -2389,18 +2403,21 @@ pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_s
         let Some(gen_ref) = gen_val.as_object_ref() else {
             return (u64::from(u32::MAX)) << 32;
         };
-        let Some(g) = rt.gen_data(gen_ref) else {
+        let gen_data = match &rt.heap.get_object(gen_ref).kind {
+            ObjectKind::Generator(g) => Some(g.as_ref()),
+            ObjectKind::AsyncFrame(f) => Some(&f.frame),
+            ObjectKind::AsyncGenerator(ag) => Some(&ag.frame),
+            _ => None,
+        };
+        let Some(g) = gen_data else {
             return (u64::from(u32::MAX)) << 32;
         };
         let pc = g.pc;
         let saved_env = g.saved_env.map_or(u32::MAX, |r| r.0);
         if pc > 0 {
             let n = g.saved_slots.len().min(num_slots as usize);
-            // SAFETY: `g.saved_slots` lives on the Rust heap inside `rt.heap`,
-            // disjoint from `rt.shadow`'s fixed buffer.
-            let src_ptr = g.saved_slots.as_ptr();
-            let src = unsafe { std::slice::from_raw_parts(src_ptr, n) };
-            rt.shadow.copy_from_slice(f_base as usize, src);
+            rt.shadow
+                .copy_from_slice(f_base as usize, &g.saved_slots[..n]);
         }
         u64::from(pc) | (u64::from(saved_env) << 32)
     })

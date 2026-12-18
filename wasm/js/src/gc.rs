@@ -1927,6 +1927,16 @@ impl JsArray {
     }
 
     #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        let elem_size = if self.elem_kind == ARRAY_ELEM_I32 {
+            4
+        } else {
+            8
+        };
+        self.cap.saturating_mul(elem_size)
+    }
+
+    #[inline]
     fn with_i32_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<i32>) -> R) -> R {
         debug_assert_eq!(self.elem_kind, ARRAY_ELEM_I32);
         let vec = unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
@@ -1970,11 +1980,16 @@ impl JsArray {
         f(&mut guard.vec)
     }
 
-    /// Transitions `ARRAY_ELEM_I32` -> `ARRAY_ELEM_F64` in place.
+    /// Transitions `ARRAY_ELEM_I32` -> `ARRAY_ELEM_F64` in place (unwind-safe).
     #[cold]
     fn transition_i32_to_f64(&mut self) {
         debug_assert_eq!(self.elem_kind, ARRAY_ELEM_I32);
         let old = unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
+        // Clear fields immediately so `JsArray::drop` cannot double-free `old` if
+        // `Vec::with_capacity` unwinds.
+        self.ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        self.len = 0;
+        self.cap = 0;
         let mut out = Vec::with_capacity(old.capacity().max(old.len()));
         for x in old {
             out.push(f64::from(x));
@@ -1986,7 +2001,8 @@ impl JsArray {
         self.elem_kind = ARRAY_ELEM_F64;
     }
 
-    /// Transitions `ARRAY_ELEM_I32` or `ARRAY_ELEM_F64` -> `ARRAY_ELEM_BOXED` in place.
+    /// Transitions `ARRAY_ELEM_I32` or `ARRAY_ELEM_F64` -> `ARRAY_ELEM_BOXED`
+    /// in place (unwind-safe).
     #[cold]
     pub fn ensure_boxed_mode(&mut self) {
         match self.elem_kind {
@@ -1994,6 +2010,9 @@ impl JsArray {
             ARRAY_ELEM_I32 => {
                 let old =
                     unsafe { Vec::from_raw_parts(self.ptr.cast::<i32>(), self.len, self.cap) };
+                self.ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
+                self.len = 0;
+                self.cap = 0;
                 let mut out = Vec::with_capacity(old.capacity().max(old.len()));
                 for x in old {
                     out.push(JsValue::from_i32(x));
@@ -2007,6 +2026,9 @@ impl JsArray {
             ARRAY_ELEM_F64 => {
                 let old =
                     unsafe { Vec::from_raw_parts(self.ptr.cast::<f64>(), self.len, self.cap) };
+                self.ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
+                self.len = 0;
+                self.cap = 0;
                 let mut out = Vec::with_capacity(old.capacity().max(old.len()));
                 for x in old {
                     out.push(JsValue::from_number(x));

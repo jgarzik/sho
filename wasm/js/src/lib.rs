@@ -31,7 +31,8 @@ pub mod regexp_bridge;
 pub mod regexp_builtins;
 pub mod runtime;
 pub mod shadow_realm;
-pub mod slab_alloc;
+#[cfg(any(target_arch = "wasm32", test))]
+mod slab_alloc;
 pub mod temporal;
 pub mod typed_array;
 pub mod value;

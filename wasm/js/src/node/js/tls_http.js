@@ -731,24 +731,23 @@
       if (sock) {
         this.reused = true;
       } else {
-        const opts = req._opts;
         sock = req._isHttps
           ? tlsModule.connect({
               host: this.connectHost,
               port: req.port,
-              servername: opts.servername || this.connectHost,
-              rejectUnauthorized: opts.rejectUnauthorized !== false,
-              ca: opts.ca,
-              family: opts.family,
-              autoSelectFamily: opts.autoSelectFamily,
-              lookup: opts.lookup,
+              servername: req._servername || this.connectHost,
+              rejectUnauthorized: req._rejectUnauthorized,
+              ca: req._ca,
+              family: req._family,
+              autoSelectFamily: req._autoSelectFamily,
+              lookup: req._lookup,
             })
           : netModule.connect({
               host: this.connectHost,
               port: req.port,
-              family: opts.family,
-              autoSelectFamily: opts.autoSelectFamily,
-              lookup: opts.lookup,
+              family: req._family,
+              autoSelectFamily: req._autoSelectFamily,
+              lookup: req._lookup,
             });
         if (!req._isHttps) {
           sock.once('connect', () => sock.setNoDelay(true));
@@ -875,7 +874,16 @@
       this.host = opts.hostname || opts.host || 'localhost';
       this.port = Number(opts.port) || (isHttps ? 443 : 80);
       this._isHttps = isHttps;
-      this._opts = opts;
+      // Snapshot scalar/callback request options at construction so caller
+      // mutations to `opts` after `http.request(opts)` cannot alter in-flight
+      // requests or keep-alive retries (zero extra wrapper object allocation).
+      this._agent = opts.agent;
+      this._servername = opts.servername;
+      this._rejectUnauthorized = opts.rejectUnauthorized !== false;
+      this._ca = opts.ca;
+      this._family = opts.family;
+      this._autoSelectFamily = opts.autoSelectFamily;
+      this._lookup = opts.lookup;
       this._hdrs = Object.create(null);
       this._hdrOrder = [];
       if (opts.headers) {
@@ -890,8 +898,10 @@
         const hostHdr = this.host.includes(':') && !this.host.startsWith('[')
           ? `[${this.host}]`
           : this.host;
+        const hostVal = this.port === defaultPort ? hostHdr : `${hostHdr}:${this.port}`;
+        validateHeaderToken('Host', hostVal);
         this._hdrOrder.push('host');
-        this._hdrs.host = ['Host', this.port === defaultPort ? hostHdr : `${hostHdr}:${this.port}`];
+        this._hdrs.host = ['Host', hostVal];
       }
       if (this._hdrs.connection === undefined) {
         this._hdrOrder.push('connection');
@@ -954,9 +964,9 @@
         : this.host;
       const canPool = !this._isHttps
         && !hasConnToken(this.getHeader('connection'), 'close')
-        && this._opts.agent !== false
-        && !this._opts.lookup
-        && !this._opts.family;
+        && this._agent !== false
+        && !this._lookup
+        && !this._family;
       const poolKey = canPool ? `${connectHost}:${this.port}` : null;
 
       const ex = new HttpClientExchange(this, payload, connectHost, poolKey);

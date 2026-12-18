@@ -861,16 +861,20 @@ pub(super) fn call_array_native(
             let saved_sp = root_value(rt, obj)?;
             let res = (|| -> JsResult<JsValue> {
                 let len = length_of_array_like(rt, obj)?;
-                let out_arr = crate::gc::JsArray::with_capacity_i32(len.min(1024 * 1024));
+                let cb_this = arg(1);
+                rt.maybe_gc_with_extra(&[cb, cb_this], &[]);
+                let cap = len.min(1024 * 1024);
+                let out_arr = crate::gc::JsArray::with_capacity_i32(cap);
                 let mut out_obj = JsObject::new_array(Some(rt.intrinsics.array_proto), Vec::new());
                 out_obj.kind = ObjectKind::Array(out_arr);
                 let out_ref = rt.heap.alloc_object(out_obj);
+                let initial_charged = cap.saturating_mul(4);
+                rt.heap.charge_bytes(initial_charged);
                 let out_val = JsValue::from_object(out_ref);
                 if rt.shadow.push(out_val).is_none() {
                     rt.throw_range_error("Maximum call stack size exceeded");
                     return Err(JsThrow);
                 }
-                let cb_this = arg(1);
                 let handled = if let Some(arr_ref) = obj.as_object_ref() {
                     rt.try_dense_array_compiled_loop(arr_ref, len, cb, cb_this, |rt, i, _, v| {
                         array_map_write(rt, out_ref, i, v);
@@ -892,10 +896,17 @@ pub(super) fn call_array_native(
                         array_map_write(rt, out_ref, i, v);
                     }
                 }
-                if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(out_ref).kind
-                    && elems.len() < len
-                {
-                    elems.resize(len, JsValue::EMPTY);
+                let extra_bytes =
+                    if let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(out_ref).kind {
+                        if elems.len() < len {
+                            elems.resize(len, JsValue::EMPTY);
+                        }
+                        elems.heap_bytes().saturating_sub(initial_charged)
+                    } else {
+                        0
+                    };
+                if extra_bytes > 0 {
+                    rt.heap.charge_bytes(extra_bytes);
                 }
                 Ok(out_val)
             })();
@@ -1306,13 +1317,17 @@ pub(super) fn call_array_native(
                 let b = normalize_idx(end, len_i);
                 if let Some(r) = is_plain_array(rt, obj)
                     && !proto_chain_has_indexed_or_exotic(rt, r)
-                    && !rt.heap.get_object(r).frozen_elements
+                    && {
+                        let o = rt.heap.get_object(r);
+                        o.extensible && !o.frozen_elements && !o.has_index_props
+                    }
                     && let ObjectKind::Array(elems) = &mut rt.heap.get_object_mut(r).kind
                     && elems.len() == len
                 {
                     if a == 0 && b == len {
                         if let Some(n) = value.as_i32_exact() {
                             *elems = crate::gc::JsArray::from_i32_vec(vec![n; len]);
+                            rt.heap.charge_bytes(len.saturating_mul(4));
                             return Ok(obj);
                         }
                         if let Some(f) = value.as_number() {
@@ -1322,6 +1337,7 @@ pub(super) fn call_array_native(
                                 f
                             };
                             *elems = crate::gc::JsArray::from_f64_vec(vec![cf; len]);
+                            rt.heap.charge_bytes(len.saturating_mul(8));
                             return Ok(obj);
                         }
                     }

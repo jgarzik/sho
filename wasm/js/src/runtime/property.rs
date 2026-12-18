@@ -767,7 +767,13 @@ impl Runtime {
             if let Some(key_str) = self.interner.try_get(key)
                 && let Some(idx) = parse_array_index_str(key_str)
             {
-                return self.set_array_element(obj_ref, idx, new_val, strict);
+                let has_own_desc = {
+                    let o = self.heap.get_object(obj_ref);
+                    o.has_index_props && o.lookup_prop(&self.shapes, key).is_some()
+                };
+                if !has_own_desc {
+                    return self.set_array_element(obj_ref, idx, new_val, strict);
+                }
             }
         }
 
@@ -1187,7 +1193,8 @@ impl Runtime {
             && let Some(idx) = number_to_array_index(n)
             && let Some(obj_ref) = val.as_object_ref()
         {
-            if self.heap.get_object(obj_ref).is_array() {
+            let obj = self.heap.get_object(obj_ref);
+            if obj.is_array() && !obj.has_index_props {
                 return self.set_array_element(obj_ref, idx, new_val, strict);
             }
             if matches!(

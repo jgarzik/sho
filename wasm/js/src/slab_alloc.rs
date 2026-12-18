@@ -36,12 +36,13 @@ impl ClassState {
 ///
 /// Installed as `#[global_allocator]` on `wasm32-unknown-unknown` (which is
 /// strictly single-threaded with no atomics).
-pub struct SmallSlabAlloc {
+pub(crate) struct SmallSlabAlloc {
     classes: UnsafeCell<[ClassState; NUM_CLASSES]>,
 }
 
-// SAFETY: Only installed as `#[global_allocator]` on single-threaded `wasm32`
-// (and tested single-threaded on native targets).
+// SAFETY: Only implemented on single-threaded `wasm32-unknown-unknown` where
+// `#[global_allocator]` requires `Sync` and no OS threads exist.
+#[cfg(target_arch = "wasm32")]
 unsafe impl Sync for SmallSlabAlloc {}
 
 impl Default for SmallSlabAlloc {
@@ -155,6 +156,14 @@ unsafe impl GlobalAlloc for SmallSlabAlloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size == 0 {
+            unsafe { self.dealloc(ptr, layout) };
+            return layout.align() as *mut u8;
+        }
+        if layout.size() == 0 {
+            let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            return unsafe { self.alloc(new_layout) };
+        }
         let old_eff = layout.size().max(layout.align());
         let new_eff = new_size.max(layout.align());
         if old_eff <= MAX_SMALL && new_eff <= MAX_SMALL {

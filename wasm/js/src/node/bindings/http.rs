@@ -438,10 +438,15 @@ pub(super) fn b_http_parse_head(
             )
         };
 
+        const MAX_HTTP_HEADERS: usize = 2_000;
         let mut raw_pairs: Vec<(ByteSpan, ByteSpan)> = Vec::with_capacity(8);
         let mut merged_headers: Vec<(ByteSpan, HeaderSpan)> = Vec::with_capacity(8);
+        // Lazy O(1) header dedup map promoted only when a message carries >= 32
+        // unique headers, keeping common requests zero-alloc and preventing O(N^2) DoS.
+        let mut header_index: Option<crate::fxhash::FxHashMap<String, usize>> = None;
         let mut has_te = false;
         let mut chunked = false;
+        let mut chunked_count: usize = 0;
         let mut seen_cl: Option<&[u8]> = None;
         let mut conn_close = false;
         let mut conn_keep_alive = false;
@@ -452,6 +457,9 @@ pub(super) fn b_http_parse_head(
             head_bytes.len()
         };
         while pos < head_bytes.len() {
+            if raw_pairs.len() >= MAX_HTTP_HEADERS {
+                return Err("Too many HTTP headers");
+            }
             let line_end = find_crlf(&head_bytes[pos..]).map_or(head_bytes.len(), |r| pos + r);
             let line = &head_bytes[pos..line_end];
             pos = if line_end + 2 <= head_bytes.len() {
@@ -488,6 +496,9 @@ pub(super) fn b_http_parse_head(
                 for part in val_b.split(|&b| b == b',') {
                     let t = trim_ows(part);
                     if !t.is_empty() {
+                        if t.eq_ignore_ascii_case(b"chunked") {
+                            chunked_count += 1;
+                        }
                         last_tok = Some(t);
                     }
                 }
@@ -503,33 +514,57 @@ pub(super) fn b_http_parse_head(
 
             let raw_idx = raw_pairs.len();
             raw_pairs.push((key_span, val_span));
-            if key_b.eq_ignore_ascii_case(b"set-cookie") {
-                if let Some((_, HeaderSpan::SetCookie(list))) =
-                    merged_headers.iter_mut().find(|(ks, _)| {
-                        head_bytes[ks.0 as usize..ks.1 as usize].eq_ignore_ascii_case(b"set-cookie")
-                    })
-                {
-                    list.push(raw_idx);
-                } else {
-                    merged_headers.push((key_span, HeaderSpan::SetCookie(vec![raw_idx])));
+            let is_set_cookie = key_b.eq_ignore_ascii_case(b"set-cookie");
+            if header_index.is_none() && merged_headers.len() >= 32 {
+                let mut idx_map = crate::fxhash::FxHashMap::default();
+                idx_map.reserve(merged_headers.len() * 2);
+                for (mi, &(ks, _)) in merged_headers.iter().enumerate() {
+                    let k = head_bytes[ks.0 as usize..ks.1 as usize]
+                        .iter()
+                        .map(|&b| b.to_ascii_lowercase() as char)
+                        .collect::<String>();
+                    idx_map.insert(k, mi);
                 }
-            } else if let Some((_, existing)) = merged_headers.iter_mut().find(|(ks, _)| {
-                head_bytes[ks.0 as usize..ks.1 as usize].eq_ignore_ascii_case(key_b)
-            }) {
-                match existing {
+                header_index = Some(idx_map);
+            }
+            let existing_idx = if let Some(ref map) = header_index {
+                let lk: String = key_b
+                    .iter()
+                    .map(|&b| b.to_ascii_lowercase() as char)
+                    .collect();
+                map.get(&lk).copied()
+            } else {
+                merged_headers.iter().position(|(ks, _)| {
+                    head_bytes[ks.0 as usize..ks.1 as usize].eq_ignore_ascii_case(key_b)
+                })
+            };
+            if let Some(mi) = existing_idx {
+                match &mut merged_headers[mi].1 {
                     HeaderSpan::Single(prev_idx) => {
                         let first = *prev_idx;
-                        *existing = HeaderSpan::Joined(vec![first, raw_idx]);
+                        merged_headers[mi].1 = HeaderSpan::Joined(vec![first, raw_idx]);
                     }
-                    HeaderSpan::Joined(list) => list.push(raw_idx),
-                    HeaderSpan::SetCookie(list) => list.push(raw_idx),
+                    HeaderSpan::Joined(list) | HeaderSpan::SetCookie(list) => list.push(raw_idx),
                 }
             } else {
-                merged_headers.push((key_span, HeaderSpan::Single(raw_idx)));
+                let new_idx = merged_headers.len();
+                let entry = if is_set_cookie {
+                    HeaderSpan::SetCookie(vec![raw_idx])
+                } else {
+                    HeaderSpan::Single(raw_idx)
+                };
+                merged_headers.push((key_span, entry));
+                if let Some(ref mut map) = header_index {
+                    let lk: String = key_b
+                        .iter()
+                        .map(|&b| b.to_ascii_lowercase() as char)
+                        .collect();
+                    map.insert(lk, new_idx);
+                }
             }
         }
 
-        if !is_response && has_te && (seen_cl.is_some() || !chunked) {
+        if !is_response && has_te && (seen_cl.is_some() || !chunked || chunked_count > 1) {
             return Err("Invalid or conflicting Transfer-Encoding header");
         }
         let content_length = if !has_te {
@@ -592,7 +627,7 @@ pub(super) fn b_http_parse_head(
     let headers_val = JsValue::from_object(headers_ref);
     rt.root(headers_val)?;
 
-    let raw_headers_val = rt.alloc_array(Vec::with_capacity(parsed.raw_pairs.len() * 2));
+    let raw_headers_val = rt.alloc_boxed_array_with_capacity(parsed.raw_pairs.len() * 2);
     rt.root(raw_headers_val)?;
     let raw_headers_ref = raw_headers_val.as_object_ref().expect("array");
     let mut raw_val_refs = Vec::with_capacity(parsed.raw_pairs.len());
@@ -643,7 +678,7 @@ pub(super) fn b_http_parse_head(
                 );
             }
             HeaderSpan::SetCookie(indices) => {
-                let arr_val = rt.alloc_array(Vec::with_capacity(indices.len()));
+                let arr_val = rt.alloc_boxed_array_with_capacity(indices.len());
                 let arr_ref = arr_val.as_object_ref().expect("array");
                 rt.define_own_data_property(
                     headers_ref,
@@ -1074,13 +1109,21 @@ pub(super) fn b_http_format_head(
             _ => None,
         } {
             i += 2;
-            // Zero-rooting fast path when both header name and value are ASCII strings or Int50.
+            // Zero-rooting fast path when both header name and value are valid ASCII or Int50.
             if let Some(ksr) = k_val.as_string_ref()
                 && let Some(ka) = rt.heap.get_string(ksr).as_ascii_str()
             {
+                if ka.is_empty() || !ka.bytes().all(is_tchar) {
+                    rt.throw_type_error("Invalid HTTP header name");
+                    return Err(JsThrow);
+                }
                 if let Some(vsr) = v_val.as_string_ref()
                     && let Some(va) = rt.heap.get_string(vsr).as_ascii_str()
                 {
+                    if va.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                        rt.throw_type_error("Invalid HTTP header value");
+                        return Err(JsThrow);
+                    }
                     out.extend_from_slice(ka.as_bytes());
                     out.extend_from_slice(b": ");
                     out.extend_from_slice(va.as_bytes());
